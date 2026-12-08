@@ -10,6 +10,9 @@
 //! | [`Renderer`] | High-level Three.js-style [`relic_core::Scene`] renderer (`renderer.render(...)`) |
 //! | [`EmbeddedViewport`] | Turnkey zero-copy 3D viewport (`encode_frame` + `blit`) for UI compositors & windows |
 //! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
+//! | [`SpritePass`] | Hardware-instanced camera-facing 3D billboards ([`SpriteInstance`]) |
+//! | [`LinePass`] | Hardware 3D line segments, grids, axes, and wireframe overlays ([`LineVertex`], [`LineBlend`]) |
+//! | [`PointsPass`] | Portable world-attenuated and constant-pixel 3D particles ([`PointInstance`]) |
 //! | [`RibbonPass`] | Glowing camera-facing 3D curves and splines ([`push_ribbon`], [`push_polyline_ribbon`]) |
 //! | [`OffscreenTarget`] | Color + `Depth32Float` (+ 4× MSAA resolve) target with [`OffscreenTarget::read_rgba`] |
 //! | [`BlitPass`] | Composites an offscreen texture into any rectangle of a UI or window swapchain |
@@ -44,11 +47,14 @@
 
 pub mod blit;
 pub mod context;
+pub mod line;
 pub mod mesh;
+pub mod points;
 pub mod renderer;
 pub mod ribbon;
 pub mod shader_pass;
 pub mod shadow;
+pub mod sprite;
 pub mod target;
 pub mod texture;
 
@@ -57,10 +63,14 @@ pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext, RenderError,
     SceneUniforms, TargetFormats,
 };
+pub use line::{
+    LineBlend, LinePass, LineUniforms, LineVertex, PrimBlendMode, push_transformed_segments,
+};
 pub use mesh::{
     GpuBlendMode, GpuLight, InstanceData, InstancedMeshPass, Lighting, MAX_LIGHTS, Material,
     MeshPipelineKey, SceneLighting, StandardMaterial,
 };
+pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use renderer::{EmbeddedViewport, Renderer, SceneRenderer};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
@@ -68,6 +78,7 @@ pub use shadow::{
     DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
     ShadowPass, ShadowTile, directional_shadow_matrix, spot_shadow_matrix,
 };
+pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, MaterialBindGroup,
