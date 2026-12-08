@@ -47,17 +47,31 @@ pub mod context;
 pub mod mesh;
 pub mod renderer;
 pub mod ribbon;
+pub mod shader_pass;
+pub mod shadow;
 pub mod target;
+pub mod texture;
 
 pub use blit::{BlitPass, BlitSource};
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext, RenderError,
     SceneUniforms, TargetFormats,
 };
-pub use mesh::{InstanceData, InstancedMeshPass, Lighting, Material, StandardMaterial};
+pub use mesh::{
+    GpuBlendMode, GpuLight, InstanceData, InstancedMeshPass, Lighting, MAX_LIGHTS, Material,
+    MeshPipelineKey, SceneLighting, StandardMaterial,
+};
 pub use renderer::{EmbeddedViewport, Renderer, SceneRenderer};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
+pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
+pub use shadow::{
+    DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
+    ShadowPass, ShadowTile, directional_shadow_matrix, spot_shadow_matrix,
+};
 pub use target::OffscreenTarget;
+pub use texture::{
+    DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, MaterialBindGroup,
+};
 
 /// Re-export of the `wgpu` version Relic is built against.
 pub use wgpu;
