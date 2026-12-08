@@ -28,13 +28,19 @@ Because `examples/rune-embed/Cargo.toml` declares its own empty `[workspace]`, R
 # Interactive 60-120fps native window (or `just rune-embed` from repo root):
 cargo run --manifest-path examples/rune-embed/Cargo.toml
 
-# Headless single-frame PNG snapshots:
+# Headless 3D-viewport-only PNG (rendered before any window opens; `--scene 1|2|3`, `--tier1`, `--size WxH`):
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --snap out/rune-embed-sculpture.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene shattered --snap out/rune-embed-shattered.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials --snap out/rune-embed-materials.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials-custom --snap out/rune-embed-materials-custom.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --tier1 --snap out/rune-embed-tier1.png
 
-# Format check, lint, & headless 3D raycast + PBR slider tests:
+# Headless full-window Rune snapshots (HUD + composited 3D) via Rune's tooling (`--ui-snap` maps to Rune's `--snap`):
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --ui-snap out/rune-embed-sculpture-ui.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene shattered --ui-snap out/rune-embed-shattered.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials --ui-snap out/rune-embed-materials.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials-custom --ui-snap out/rune-embed-materials-custom.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier1 --ui-snap out/rune-embed-tier1-ui.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier1-wireframe --ui-snap out/rune-embed-tier1-wireframe.png
+
+# Format check, lint, & headless 3D raycast + PBR slider + Tier 1 Lab inspector tests:
 cargo fmt --manifest-path examples/rune-embed/Cargo.toml --check
 cargo clippy --manifest-path examples/rune-embed/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path examples/rune-embed/Cargo.toml
@@ -46,6 +52,7 @@ cargo test --manifest-path examples/rune-embed/Cargo.toml
 - **`X` / `Shatter [X]`** — detonate all 492 gold ingots outward at once
 - **`R` / `Rebuild [R]`** — magnetically spiral all scattered gold ingots back into their exact home slots from left to right with an elastic `SpringValue` snap (or send a gleaming spring wave when already intact)
 - **`2` / `Materials [2]`** — Interactive 6-sphere Cook-Torrance GGX PBR Material Studio with live 60–120fps sliders (**Metallic** `0..1`, **Roughness** `0.04..1`, **Rim Fresnel** `0..1`, **Emissive Glow** `0..2`), 8 **Albedo Tint** swatches (**Gold**, **Chrome**, **Copper**, **Obsidian**, **Ceramic**, **Amber**, **Emerald**, **Cobalt**), **`Reset Preset`**, and click-to-focus `SpringCamera` fly-to
+- **`3` / `Tier 1 Lab [3]`** — Obsidian studio showcasing every Tier 1 Relic feature: `Texture2D` albedo / normal / roughness-mapped `TorusGeometry`, `CylinderGeometry`, `ConeGeometry`, and `CapsuleGeometry` sculptures on a textured stage with PCF shadows (shadow-casting `DirectionalLight` + magenta `SpotLight`), three orbiting `PointLight`s, a `HemisphereLight`, `StandardMaterial::glass` shells, an animated `ShaderMaterial::from_fragment` plasma hologram driven by custom uniforms, a `LineSegments` grid + wireframe overlays, additive `Texture2D::radial_glow` `Sprite` beacons, and an orbiting additive `Points` field. The floating glass **Raycast Inspector** shows the exact `Scene::pick` hit under the pointer (mesh name, `face_index`, `UV (u, v)`, world `normal`, point, distance) — click through the torus hole and the ray misses the torus. **Shadows**, **Wireframe**, **Glass / Shader**, and **Particles** switches toggle the features live; **`R`** sends a plasma pulse
 - **Drag** — smooth 1:1 linear damped orbit (`SpringCamera::orbit_by`); **`P` / `Orbit / Pan [P]`** — toggle pan mode (`SpringCamera::pan_pixels`)
 - **Scroll wheel** — smooth zoom (`SpringCamera::zoom_by`)
 - **`Space` / `Turntable [Space]`** — toggle continuous turntable orbit

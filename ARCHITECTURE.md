@@ -19,9 +19,9 @@ flowchart LR
 
 | Crate | Owns | Must not |
 |-------|------|----------|
-| `relic-core` | `Scene`, `Group`, `Mesh`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`), procedural `Geometry` (`BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `MeshData`), `StandardMaterial`, `AmbientLight`, `DirectionalLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
+| `relic-core` | `Scene`, `Group`, `Mesh`, `Sprite`, `LineSegments`, `Points`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`, Möller–Trumbore `TriangleHit`), procedural `Geometry` (`Box`, `Sphere`, `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule`, `MeshData`), `Texture2D`, `StandardMaterial`, `ShaderMaterial`, `BlendMode`, `AmbientLight`, `HemisphereLight`, `DirectionalLight`, `PointLight`, `SpotLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
 | `relic-physics` | `SpringValue`, `SpringVec3`, `SpringCamera` | read clocks or global RNG — `dt` is always an argument |
-| `relic-render` | High-level `Renderer`, zero-copy `EmbeddedViewport`, low-level `InstancedMeshPass`, `RibbonPass`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
+| `relic-render` | High-level `Renderer`, zero-copy `EmbeddedViewport`, low-level `InstancedMeshPass`, `ShadowAtlas` / `ShadowPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `GpuTexture2D` / `DefaultTextures`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
 | `relic` | re-exports + `prelude` | contain logic |
 
 ## Coordinate conventions
@@ -38,14 +38,27 @@ flowchart LR
 ## Rendering & shading model
 
 `Renderer` evaluates a `Scene`'s `SceneGraph` world matrices in one `O(n)` topological sweep and
-batches every visible `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, and custom `MeshData` into
-hardware-instanced `InstancedMeshPass` draws inside a single `OffscreenTarget` (`Rgba8UnormSrgb` +
-`Depth32Float`, 4× MSAA by default):
+batches every visible mesh into hardware-instanced `InstancedMeshPass` draws. Boxes, spheres, and
+planes share unit meshes scaled per instance; cylinders, cones, tori, and capsules share one batch
+per exact parameter set; custom `MeshData` batches per `Arc`. Textures upload once per
+`Texture2D::content_id`, and material bind groups are cached per texture combination (unused GPU
+resources are evicted after 240 frames). Each frame records:
 
-1. **Planes** (`InstancedMeshPass`) — opaque, writes depth.
-2. **Boxes** (`InstancedMeshPass`) — opaque, writes depth, optional face-UV edge bevel.
-3. **Spheres & custom meshes** (`InstancedMeshPass`) — opaque, smooth normals, writes depth.
-4. **Ribbons** (`RibbonPass`) — alpha-blended 3D Bézier & polyline curves, depth-tested (`LessEqual`) without depth writes.
+1. **Shadow pass** (`ShadowAtlas` + `ShadowPass`) — up to 4 shadow-casting directional/spot
+   lights each get a tile of one 2048² `Depth32Float` atlas (full atlas for one caster, 2×2
+   quadrants for 2–4). Directional frusta auto-fit the bounding sphere of opaque casters (planes
+   excluded, radius ≥ 2.5) unless `shadow_extent > 0`; spot lights use a perspective frustum over
+   their cone. Only opaque `StandardMaterial` meshes with `cast_shadow` render into the atlas.
+2. **Opaque phase** into the `OffscreenTarget` (`Rgba8UnormSrgb` + `Depth32Float`, 4× MSAA by
+   default): PBR batches grouped by `(geometry, MeshPipelineKey, material textures)`, opaque
+   `ShaderMaterial` meshes (`ShaderPass`), then opaque `LineSegments` and wireframes (`LinePass`).
+3. **Transparent phase** — translucent PBR meshes, translucent custom-shader meshes, and sprites
+   (`SpritePass`) sorted back-to-front by `(center - eye) · forward` (stable index tie-break);
+   adjacent draws sharing pass, batch, pipeline, and bind group coalesce into one call without
+   reordering. Then translucent/additive lines, `PointsPass` particles, and `RibbonPass` curves.
+
+Lighting supports up to 16 lights per frame: the primary and extra directional lights and spot
+lights first (so shadow casters are never truncated), then the hemisphere light and point lights.
 
 ### Cook-Torrance GGX material shading
 
@@ -58,6 +71,11 @@ Each `InstanceData` carries its own 80-byte transform + `StandardMaterial` (`col
 - **Analytic studio IBL:** hemisphere diffuse irradiance + roughness-filtered softbox reflection
   along `reflect(-V, N)` so polished metals (`Liquid Gold`, `Brushed Chrome`, `Burnished Copper`)
   and glazed dielectrics (`Satin Ceramic`) read cleanly without external cubemap assets.
+- **Material maps:** sRGB albedo / emissive and linear roughness (green channel) maps, plus
+  tangent-space normal maps using screen-space derivative (cotangent-frame) tangents, so every
+  geometry supports normal mapping without stored tangents.
+- **Shadows:** 3×3 9-tap hardware PCF (`textureSampleCompareLevel`) with normal-offset and
+  slope-scaled receiver bias; receivers outside a light's frustum are lit.
 - **Filmic highlight rolloff** followed by linear distance fog.
 
 To present into a window or UI framework (such as `winit` or Rune's `Compositor<S>`), use
@@ -77,4 +95,7 @@ produce identical results on every platform.
   convergence) is unit tested in `relic-core` and `relic-physics` and runs everywhere without a GPU.
 - GPU tests in `relic-render` create a `GpuContext::headless()` and **return early when no adapter
   exists**, so headless CI runners stay green while machines with GPUs exercise 1×/4× MSAA
-  rendering, `BlitPass` compositing, and pixel readback.
+  rendering, `BlitPass` compositing, and pixel readback. `tests/gpu_smoke.rs` drives complete
+  `Scene` + `Renderer` frames and asserts on pixels: PCF shadow darkening under multiple lights,
+  view-dependent back-to-front alpha ordering, custom WGSL shaders, texture maps, sprites, lines,
+  wireframes, points, and the Tier-1 primitives.

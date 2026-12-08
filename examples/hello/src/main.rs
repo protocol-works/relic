@@ -19,6 +19,7 @@ struct Args {
     width: u32,
     height: u32,
     frames: u32,
+    shadows: bool,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
@@ -27,6 +28,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         width: 1280,
         height: 720,
         frames: 1,
+        shadows: true,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -40,8 +42,9 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
                 args.height = h.parse::<u32>()?.max(1);
             }
             "--frames" => args.frames = value()?.parse::<u32>()?.max(1),
+            "--no-shadows" => args.shadows = false,
             "-h" | "--help" => {
-                println!("hello [--out PATH] [--size WxH] [--frames N]");
+                println!("hello [--out PATH] [--size WxH] [--frames N] [--no-shadows]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}").into()),
@@ -70,19 +73,25 @@ fn frame_path(base: &Path, frame: u32, frames: u32) -> PathBuf {
     base.with_file_name(format!("{stem}_{frame:03}.png"))
 }
 
-fn build_materials_scene() -> (Scene, [&'static str; 6]) {
+fn build_materials_scene(shadows: bool) -> (Scene, [&'static str; 6]) {
     let mut scene = Scene::new()
         .with_background(BG)
-        .with_ambient_light(AmbientLight::new(0xffffff, 0.38))
-        .with_directional_light(DirectionalLight::new(Vec3::new(-0.42, 0.82, 0.68), 1.15))
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.26))
+        // Low, side-swept studio key light: soft 9-tap PCF shadows from every sphere fall across
+        // its gold plate and streak onto the runway.
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.74, 0.52, 0.18), 2.0)
+                .with_color_hex(0xfff4e6)
+                .with_cast_shadow(shadows),
+        )
         .with_fog(Fog::new(BG, 14.0, 36.0));
 
-    let slate = StandardMaterial::from_hex(0x1b1e25)
-        .with_metallic(0.18)
-        .with_roughness(0.58);
-    let runway = StandardMaterial::from_hex(0x12141a)
-        .with_metallic(0.12)
-        .with_roughness(0.72);
+    let slate = StandardMaterial::from_hex(0x454a55)
+        .with_metallic(0.10)
+        .with_roughness(0.62);
+    let runway = StandardMaterial::from_hex(0x50555f)
+        .with_metallic(0.05)
+        .with_roughness(0.78);
     scene.add(Mesh::new(BoxGeometry::new(13.8, 0.16, 3.6), runway).with_xyz(0.0, 0.08, -0.05));
 
     let swatches: [(&str, StandardMaterial, u32); 6] = [
@@ -109,7 +118,7 @@ fn build_materials_scene() -> (Scene, [&'static str; 6]) {
             pedestal,
             Mesh::new(BoxGeometry::new(1.32, 0.42, 1.32), slate).with_xyz(0.0, 0.36, 0.0),
         );
-        let trim = StandardMaterial::metal_hex(trim_hex, 0.22);
+        let trim = StandardMaterial::metal_hex(trim_hex, 0.22).with_metallic(0.55);
         scene.add_mesh_to(
             pedestal,
             Mesh::new(BoxGeometry::new(1.04, 0.08, 1.04), trim)
@@ -160,7 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         TargetFormats::default(),
     );
     let mut renderer = Renderer::new(&gpu.device, target.formats());
-    let (mut scene, names) = build_materials_scene();
+    let (mut scene, names) = build_materials_scene(args.shadows);
     scene.time = 1.0;
 
     let mut rig = SpringCamera::new(Vec3::new(0.0, 1.32, 0.0), 0.08, 0.22, 12.6).with_fov_y(0.58);

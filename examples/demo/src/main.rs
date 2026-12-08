@@ -17,10 +17,18 @@
 //!   beveled pedestals (**Liquid Gold**, **Brushed Titanium**, **Burnished Copper**, **Matte
 //!   Obsidian**, **Satin Ceramic**, **Emissive Amber Core**). Click any sphere to smoothly fly
 //!   [`SpringCamera`] into a close-up inspection view.
+//! * **Scene 3 (`3`, `--tier1`)** — **Tier 1 Lab**: textured + normal/roughness-mapped torus,
+//!   cylinder, cone, and capsule sculptures casting PCF shadows under a shadow-casting key light,
+//!   a magenta spotlight, two orbiting point lights, and a hemisphere fill; sorted glass shells;
+//!   an animated custom-WGSL plasma core; a line grid with `W` wireframe toggle; additive glow
+//!   sprite beacons; and an orbiting additive particle field. Click any object to print its exact
+//!   triangle raycast (`face_index`, `uv`, `normal`); `R` surges the plasma core.
 //! * **Controls** — left-drag to orbit, right/Shift-drag to pan, scroll to zoom, click 3D objects
-//!   to shatter/focus, `R` to rebuild/wave, `X` to shatter all, `Space` for turntable, `1`/`2` to
-//!   switch scenes, `0` to reset the camera, `Esc` to quit.
+//!   to shatter/focus/inspect, `R` to rebuild/wave/pulse, `X` to shatter all, `W` for wireframe
+//!   (Scene 3), `Space` for turntable, `1`/`2`/`3` to switch scenes, `0` to reset the camera,
+//!   `Esc` to quit.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -28,6 +36,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use relic::core::math::{clamp01, ease_out_cubic, hash};
+use relic::core::{
+    CapsuleGeometry, ConeGeometry, CylinderGeometry, HemisphereLight, LineSegments, PointLight,
+    Points, PointsMaterial, ShaderMaterial, SpotLight, Sprite, Texture2D, TorusGeometry,
+};
 use relic::prelude::*;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -37,10 +49,11 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
-const CONTROL_LEGEND: &str = "Relic Demo — Click gold tile: shatter · [R] rebuild · [X] shatter all · Drag: orbit · Right/Shift-drag: pan · Scroll: zoom · [Space] turntable · [1] RELIC · [2] Materials · [0] reset · [Esc] quit";
+const CONTROL_LEGEND: &str = "Relic Demo — Click gold tile: shatter · [R] rebuild/pulse · [X] shatter all · [W] wireframe (Lab) · Drag: orbit · Right/Shift-drag: pan · Scroll: zoom · [Space] turntable · [1] RELIC · [2] Materials · [3] Tier 1 Lab · [0] reset · [Esc] quit";
 
 const RELIC_BG_HEX: u32 = 0x000000;
 const MATERIALS_BG_HEX: u32 = 0x050608;
+const LAB_BG_HEX: u32 = 0x04050a;
 
 /// World pitch between adjacent voxel centers in the `RELIC` sculpture.
 const RELIC_CELL: f32 = 0.38;
@@ -181,6 +194,8 @@ enum SceneKind {
     Relic,
     /// Scene 2: 6-sphere Cook-Torrance GGX PBR Materials Showcase with click-to-focus fly-to.
     Materials,
+    /// Scene 3: Tier 1 Lab (textures, multi-light shadows, glass, WGSL, lines, sprites, points).
+    Lab,
 }
 
 impl SceneKind {
@@ -191,6 +206,7 @@ impl SceneKind {
             // gleaming 3-cube-deep gold inner walls across `R`, `E`, `L`, `I`, `C`.
             Self::Relic => (Vec3::new(0.0, -0.26, -0.35), 0.0, 0.015, 14.3, 0.53),
             Self::Materials => (Vec3::new(0.0, 1.32, 0.0), 0.08, 0.22, 12.8, 0.60),
+            Self::Lab => (Vec3::new(0.0, 1.0, 0.1), 0.38, 0.27, 11.4, 0.58),
         }
     }
 }
@@ -203,6 +219,8 @@ struct Args {
     pulse: bool,
     shatter: bool,
     focus: Option<usize>,
+    wireframe: bool,
+    no_shadows: bool,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
@@ -214,6 +232,8 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         pulse: false,
         shatter: false,
         focus: None,
+        wireframe: false,
+        no_shadows: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -231,19 +251,24 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
                 args.scene = match s.as_str() {
                     "1" | "relic" => SceneKind::Relic,
                     "2" | "materials" => SceneKind::Materials,
+                    "3" | "tier1" | "lab" => SceneKind::Lab,
                     other => {
-                        return Err(
-                            format!("unknown --scene {other} (expected relic|materials)").into(),
-                        );
+                        return Err(format!(
+                            "unknown --scene {other} (expected relic|materials|tier1)"
+                        )
+                        .into());
                     }
                 };
             }
+            "--tier1" => args.scene = SceneKind::Lab,
+            "--wireframe" => args.wireframe = true,
+            "--no-shadows" => args.no_shadows = true,
             "--pulse" => args.pulse = true,
             "--shatter" => args.shatter = true,
             "--focus" => args.focus = Some(next_val()?.parse::<usize>()?),
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene relic|materials] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene relic|materials|tier1] [--tier1] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -863,6 +888,453 @@ impl MaterialsGallery {
     }
 }
 
+/// Animated holographic plasma surface for the Scene 3 centerpiece: fragment-only WGSL compiled on
+/// top of Relic's shader prelude (`scene.time`, `model.custom[..]`, `VertOut`).
+///
+/// `custom[0] = (speed, fresnel_power, pattern_scale, energy)`; `custom[1..=3]` hold the deep,
+/// hot, and rim **linear** colors.
+const PLASMA_FRAGMENT_WGSL: &str = r"
+@fragment
+fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+    let params = model.custom[0];
+    let t = scene.time.x * params.x;
+    let n = normalize(in.world_normal);
+    let v = normalize(scene.camera_pos.xyz - in.world_pos);
+    let fresnel = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), params.y);
+    let p = in.world_pos * params.z;
+    let w = sin(p.x * 3.1 + t)
+        + sin(p.y * 4.3 - t * 1.3)
+        + sin((p.x + p.z) * 2.7 + t * 0.7)
+        + sin(length(p.xz) * 5.0 - t * 2.0);
+    let k = 0.5 + 0.5 * sin(w * 1.6);
+    let scan = smoothstep(0.86, 1.0, 0.5 + 0.5 * sin(in.world_pos.y * 22.0 - t * 3.0));
+    let energy = params.w;
+    var color = mix(model.custom[1].rgb, model.custom[2].rgb, k) * (0.35 + 0.9 * k * energy);
+    color += model.custom[2].rgb * scan * 0.5 * energy;
+    color += model.custom[3].rgb * fresnel * (1.4 + energy);
+    let dist = distance(scene.camera_pos.xyz, in.world_pos);
+    let fog_t = select(
+        0.0,
+        clamp((dist - scene.fog_params.x) / max(scene.fog_params.y, 1e-4), 0.0, 1.0),
+        scene.fog_params.y > 0.0,
+    );
+    return vec4<f32>(mix(color, scene.fog_color.rgb, fog_t), 1.0);
+}
+";
+
+/// A named Scene 3 mesh reported by the click raycast inspector.
+struct LabObject {
+    name: &'static str,
+    node: NodeId,
+    /// sRGB edge color shown when `[W]` wireframe mode is on (`None` = never wireframed).
+    wire_hex: Option<u32>,
+}
+
+/// Scene 3: Tier 1 Lab — textured/normal/roughness-mapped primitives, multi-light PCF shadows,
+/// sorted glass, a custom WGSL plasma sculpture, line grid + wireframes, sprites, and particles.
+struct Tier1Lab {
+    scene: Scene,
+    objects: Vec<LabObject>,
+    halo: NodeId,
+    plasma: NodeId,
+    plasma_home: Vec3,
+    orbit_beacons: [NodeId; 2],
+    particles: NodeId,
+    wireframe: bool,
+    /// Original material colors of wireframe-capable meshes, restored when `[W]` turns off.
+    base_colors: HashMap<usize, [f32; 3]>,
+    energy: SpringValue,
+}
+
+impl Tier1Lab {
+    const DAIS_TOP: f32 = 0.24;
+    const ORBIT_RADIUS: f32 = 3.5;
+
+    fn new() -> Self {
+        let mut scene = Scene::new()
+            .with_background(LAB_BG_HEX)
+            .with_ambient_light(AmbientLight::new(0xb8c4ff, 0.10))
+            .with_hemisphere_light(HemisphereLight::new(0x5d72a3, 0x1d140e, 0.30))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(-0.62, 0.78, 0.55), 1.9)
+                    .with_color_hex(0xfff0dc)
+                    .with_cast_shadow(true)
+                    .with_shadow_extent(6.0),
+            )
+            .with_fog(Fog::new(LAB_BG_HEX, 9.5, 25.0))
+            .with_environment_intensity(0.65)
+            .with_box_bevel(0.0);
+
+        // Procedural textures (sRGB albedo grids/checkers, linear normal + roughness maps, glows).
+        let floor_albedo = scene.add_texture(Texture2D::uv_grid(512, 8, 3, 0x1c2333, 0x0a0c12));
+        let floor_rough = scene.add_texture(Texture2D::roughness_checker(256, 8, 0.30, 0.80));
+        let dais_albedo = scene.add_texture(Texture2D::checkerboard(512, 12, 0x3a3d47, 0x24262d));
+        let wave_normal = scene.add_texture(Texture2D::normal_wave(256, 6.0, 0.65));
+        let fine_normal = scene.add_texture(Texture2D::normal_wave(256, 14.0, 0.35));
+        let brushed_rough = scene.add_texture(Texture2D::roughness_checker(256, 16, 0.14, 0.46));
+        let copper_grid = scene.add_texture(Texture2D::uv_grid(512, 12, 4, 0xffd9a0, 0xc77a48));
+        let ceramic_check = scene.add_texture(Texture2D::checkerboard(256, 8, 0xf3efe6, 0x2b2f38));
+        let teal_grid = scene.add_texture(Texture2D::uv_grid(256, 6, 3, 0x46e0d0, 0x0b1416));
+        let glow_cyan = scene.add_texture(Texture2D::radial_glow(128, 0x6fe6ff, 2.2));
+        let glow_magenta = scene.add_texture(Texture2D::radial_glow(128, 0xff5fc8, 2.2));
+        let glow_amber = scene.add_texture(Texture2D::radial_glow(128, 0xffb347, 2.2));
+
+        let mut objects = Vec::new();
+
+        // Infinite-feeling textured studio floor (fog dissolves its edges) + line grid overlay.
+        scene.add(
+            Mesh::new(
+                PlaneGeometry::new(30.0, 30.0),
+                StandardMaterial::dielectric_hex(0xffffff, 1.0)
+                    .with_albedo_map(floor_albedo)
+                    .with_roughness_map(floor_rough)
+                    .with_uv_scale(7.5, 7.5),
+            )
+            .with_name("Studio Floor")
+            .with_cast_shadow(false)
+            .with_pickable(false),
+        );
+        scene.add_lines(LineSegments::grid(28.0, 56, 0x2a3a5c, 0.42).with_xyz(0.0, 0.004, 0.0));
+
+        // Round textured obsidian dais with a glowing amber rim.
+        let dais = scene.add(
+            Mesh::new(
+                CylinderGeometry::uniform(4.3, Self::DAIS_TOP, 96),
+                StandardMaterial::dielectric_hex(0xffffff, 1.0)
+                    .with_albedo_map(dais_albedo)
+                    .with_roughness_map(brushed_rough)
+                    .with_uv_scale(3.0, 3.0),
+            )
+            .with_name("Stage")
+            .with_xyz(0.0, Self::DAIS_TOP * 0.5, 0.0)
+            .with_cast_shadow(false),
+        );
+        objects.push(LabObject {
+            name: "Stage",
+            node: dais,
+            wire_hex: None,
+        });
+        scene.add(
+            Mesh::new(
+                TorusGeometry::new(4.3, 0.035, 12, 192),
+                StandardMaterial::emissive_hex(0xffb347, 1.1),
+            )
+            .with_xyz(0.0, Self::DAIS_TOP, 0.0)
+            .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+            .with_cast_shadow(false)
+            .with_pickable(false),
+        );
+
+        // Copper Halo: upright torus (hole along Z) with UV-grid albedo + fine normal ripples.
+        let halo = scene.add(
+            Mesh::new(
+                TorusGeometry::new(0.78, 0.24, 48, 128),
+                StandardMaterial::metal_hex(0xffffff, 1.0)
+                    .with_albedo_map(copper_grid)
+                    .with_normal_map(fine_normal)
+                    .with_normal_scale(0.8)
+                    .with_roughness_map(brushed_rough)
+                    .with_uv_scale(3.0, 1.0),
+            )
+            .with_name("Copper Halo")
+            .with_xyz(-2.55, Self::DAIS_TOP + 1.02, -0.2)
+            .with_rotation(Quat::from_rotation_y(0.55)),
+        );
+        objects.push(LabObject {
+            name: "Copper Halo",
+            node: halo,
+            wire_hex: Some(0xffa66b),
+        });
+
+        // Fluted Column: chrome cylinder; sampling the normal-wave map along a single zero-slope
+        // row (`v` scale 0 + quarter-period offset) turns it into pure vertical machined flutes.
+        let column = scene.add(
+            Mesh::new(
+                CylinderGeometry::uniform(0.42, 2.1, 64),
+                StandardMaterial::metal_hex(0xd8dee8, 1.0)
+                    .with_normal_map(wave_normal)
+                    .with_roughness_map(brushed_rough)
+                    .with_uv_scale(4.0, 0.0)
+                    .with_uv_offset(0.0, 0.25 / 6.0),
+            )
+            .with_name("Fluted Column")
+            .with_xyz(2.6, Self::DAIS_TOP + 1.05, -0.5),
+        );
+        objects.push(LabObject {
+            name: "Fluted Column",
+            node: column,
+            wire_hex: Some(0x8fe9ff),
+        });
+
+        // Ceramic Spire: checker-glazed cone with roughness-mapped glaze.
+        let spire = scene.add(
+            Mesh::new(
+                ConeGeometry::new(0.55, 1.5, 64),
+                StandardMaterial::dielectric_hex(0xffffff, 1.0)
+                    .with_albedo_map(ceramic_check)
+                    .with_normal_map(wave_normal)
+                    .with_normal_scale(0.35)
+                    .with_roughness_map(floor_rough)
+                    .with_uv_scale(2.0, 1.0),
+            )
+            .with_name("Ceramic Spire")
+            .with_xyz(-1.15, Self::DAIS_TOP + 0.75, 1.55),
+        );
+        objects.push(LabObject {
+            name: "Ceramic Spire",
+            node: spire,
+            wire_hex: Some(0xffe2f4),
+        });
+
+        // Teal Lacquer capsule inside a sorted translucent glass shell.
+        let capsule_pos = Vec3::new(1.4, Self::DAIS_TOP + 0.81, 1.45);
+        let capsule = scene.add(
+            Mesh::new(
+                CapsuleGeometry::new(0.34, 0.9, 16, 48),
+                StandardMaterial::dielectric_hex(0xffffff, 1.0)
+                    .with_albedo_map(teal_grid)
+                    .with_normal_map(fine_normal)
+                    .with_normal_scale(0.5)
+                    .with_roughness_map(brushed_rough)
+                    .with_uv_scale(2.0, 2.0),
+            )
+            .with_name("Teal Lacquer Capsule")
+            .with_position(capsule_pos),
+        );
+        objects.push(LabObject {
+            name: "Teal Lacquer Capsule",
+            node: capsule,
+            wire_hex: Some(0x5cf2dc),
+        });
+        scene.add(
+            Mesh::new(
+                CapsuleGeometry::new(0.5, 0.9, 16, 48),
+                StandardMaterial::glass(0xbff8ee, 0.16),
+            )
+            .with_name("Capsule Glass Shell")
+            .with_position(capsule_pos + Vec3::Y * 0.02)
+            .with_cast_shadow(false)
+            .with_pickable(false),
+        );
+
+        // Plasma Core: animated custom-WGSL orb on an obsidian plinth under a glass dome.
+        scene.add(
+            Mesh::new(
+                CylinderGeometry::new(0.55, 0.72, 0.5, 64),
+                StandardMaterial::obsidian(),
+            )
+            .with_xyz(0.0, Self::DAIS_TOP + 0.25, -1.0)
+            .with_pickable(false),
+        );
+        let plasma_home = Vec3::new(0.0, Self::DAIS_TOP + 1.42, -1.0);
+        let plasma = scene.add(
+            Mesh::from_shader(
+                SphereGeometry::new(0.8, 96),
+                ShaderMaterial::from_fragment(PLASMA_FRAGMENT_WGSL)
+                    .with_uniform(0, [1.1, 2.6, 1.35, 1.0])
+                    .with_uniform_color_hex(1, 0x2a0b6e, 1.0)
+                    .with_uniform_color_hex(2, 0x29e6ff, 1.0)
+                    .with_uniform_color_hex(3, 0xff6ad5, 1.0),
+            )
+            .with_name("Plasma Core")
+            .with_position(plasma_home),
+        );
+        objects.push(LabObject {
+            name: "Plasma Core",
+            node: plasma,
+            wire_hex: None,
+        });
+        scene.add(
+            Mesh::new(
+                SphereGeometry::new(1.1, 96),
+                StandardMaterial::glass(0x9fdcff, 0.14),
+            )
+            .with_name("Plasma Glass Dome")
+            .with_position(plasma_home)
+            .with_cast_shadow(false)
+            .with_pickable(false),
+        );
+
+        // Colored shadow-casting spotlight + two orbiting point lights.
+        scene.add_spot_light(
+            SpotLight::look_at(
+                Vec3::new(3.8, 5.6, 3.4),
+                Vec3::new(0.3, 0.3, 0.2),
+                0xff5fc8,
+                70.0,
+                16.0,
+                0.42,
+            )
+            .with_cast_shadow(true),
+        );
+        scene.add_point_light(PointLight::new(Vec3::ZERO, 0x4fd8ff, 4.0, 7.5));
+        scene.add_point_light(PointLight::new(Vec3::ZERO, 0xffa040, 4.0, 7.5));
+
+        // Additive radial-glow sprite beacons: two ride the orbiting lights, eight ring the dais.
+        let orbit_beacons = [
+            scene.add_sprite(
+                Sprite::from_hex(1.0, 1.0, 0xffffff, 1.0)
+                    .with_texture(glow_cyan)
+                    .additive()
+                    .with_pickable(false),
+            ),
+            scene.add_sprite(
+                Sprite::from_hex(1.0, 1.0, 0xffffff, 1.0)
+                    .with_texture(glow_amber)
+                    .additive()
+                    .with_pickable(false),
+            ),
+        ];
+        for k in 0..8 {
+            let a = TAU * (k as f32 + 0.5) / 8.0;
+            let glow = if k % 2 == 0 { glow_magenta } else { glow_cyan };
+            scene.add_sprite(
+                Sprite::from_hex(0.6, 0.6, 0xffffff, 0.9)
+                    .with_texture(glow)
+                    .additive()
+                    .with_xyz(a.cos() * 4.3, Self::DAIS_TOP + 0.12, a.sin() * 4.3)
+                    .with_pickable(false),
+            );
+        }
+
+        // Orbiting additive particle field: a softly flared galaxy disc around the stage.
+        let palette = [
+            srgb_to_linear(hex_rgb(0x58e4ff)),
+            srgb_to_linear(hex_rgb(0xff5fc8)),
+            srgb_to_linear(hex_rgb(0xffc36a)),
+        ];
+        let count = 1400;
+        let mut positions = Vec::with_capacity(count);
+        let mut colors = Vec::with_capacity(count);
+        let mut sizes = Vec::with_capacity(count);
+        for i in 0..count {
+            let seed = i as i32;
+            let arm = (i % 3) as f32;
+            let r = 4.9 + 5.5 * hash(seed, 3).powf(0.8);
+            let a = arm * TAU / 3.0 + r * 0.55 + (hash(seed, 5) - 0.5) * 0.9;
+            let y = 0.35 + hash(seed, 7).powi(2) * 4.2;
+            positions.push(Vec3::new(a.cos() * r, y, a.sin() * r));
+            let c = palette[i % 3];
+            let alpha = 0.55 + 0.45 * hash(seed, 11);
+            colors.push([c[0], c[1], c[2], alpha]);
+            sizes.push(0.45 + 1.1 * hash(seed, 13));
+        }
+        let particles = scene.add_points(
+            Points::new(
+                positions,
+                PointsMaterial::from_hex(0xffffff, 0.04).additive(),
+            )
+            .with_colors(colors)
+            .with_sizes(sizes)
+            .with_name("Particle Field"),
+        );
+
+        let base_colors = objects
+            .iter()
+            .filter(|o| o.wire_hex.is_some())
+            .filter_map(|o| {
+                scene
+                    .meshes()
+                    .iter()
+                    .find(|m| m.node == o.node)
+                    .map(|m| (o.node.index(), m.material.color))
+            })
+            .collect();
+        let mut lab = Self {
+            scene,
+            objects,
+            halo,
+            plasma,
+            plasma_home,
+            orbit_beacons,
+            particles,
+            wireframe: false,
+            base_colors,
+            energy: SpringValue::underdamped(0.0, 60.0, 0.30),
+        };
+        lab.step(0.0, 0.0);
+        lab
+    }
+
+    fn object_for_node(&self, node: NodeId) -> Option<&LabObject> {
+        self.objects.iter().find(|o| o.node == node)
+    }
+
+    /// Toggles `StandardMaterial::wireframe` on the four textured primitive sculptures.
+    fn set_wireframe(&mut self, on: bool) {
+        self.wireframe = on;
+        for obj in &self.objects {
+            let Some(wire_hex) = obj.wire_hex else {
+                continue;
+            };
+            let base = self.base_colors.get(&obj.node.index()).copied();
+            if let Some(mat) = self.scene.material_mut(obj.node) {
+                mat.wireframe = on;
+                if on {
+                    mat.color = srgb_to_linear(hex_rgb(wire_hex));
+                } else if let Some(color) = base {
+                    mat.color = color;
+                }
+            }
+        }
+    }
+
+    /// Enables or disables shadow casting on the Scene 3 key light and spotlight.
+    fn set_shadows(&mut self, on: bool) {
+        self.scene.directional_light.cast_shadow = on;
+        for spot in self.scene.spot_lights_mut() {
+            spot.cast_shadow = on;
+        }
+    }
+
+    /// Surges the plasma core's `energy` uniform with an elastic spring.
+    fn pulse(&mut self) {
+        self.energy.impulse(6.0);
+    }
+
+    /// Exact triangle raycast against the lab meshes, returning the hit object's label.
+    fn pick(&self, ray: &Ray) -> Option<(&'static str, RayHit<NodeId>)> {
+        let hit = self.scene.pick(ray)?;
+        let name = self.object_for_node(hit.tag).map_or("mesh", |o| o.name);
+        Some((name, hit))
+    }
+
+    fn step(&mut self, dt: f32, time: f32) {
+        self.scene.time = time;
+        self.energy.step(dt);
+        let energy = (1.0 + self.energy.value).max(0.2);
+
+        for (i, beacon) in self.orbit_beacons.iter().enumerate() {
+            let phase = i as f32 * std::f32::consts::PI;
+            let a = time * 0.55 + phase;
+            let pos = Vec3::new(
+                a.cos() * Self::ORBIT_RADIUS,
+                2.3 + (time * 1.3 + phase).sin() * 0.35,
+                a.sin() * Self::ORBIT_RADIUS - 0.3,
+            );
+            if let Some(light) = self.scene.point_lights_mut().get_mut(i) {
+                light.position = pos;
+            }
+            if let Some(tf) = self.scene.transform_mut(*beacon) {
+                tf.position = pos;
+            }
+        }
+        if let Some(tf) = self.scene.transform_mut(self.particles) {
+            tf.rotation = Quat::from_rotation_y(time * 0.07);
+        }
+        if let Some(tf) = self.scene.transform_mut(self.halo) {
+            tf.rotation = Quat::from_rotation_y(0.55 + (time * 0.5).sin() * 0.22);
+        }
+        if let Some(tf) = self.scene.transform_mut(self.plasma) {
+            tf.position = self.plasma_home + Vec3::Y * ((time * 1.2).sin() * 0.05);
+            tf.rotation = Quat::from_rotation_y(time * 0.4);
+        }
+        if let Some(shader) = self.scene.shader_mut(self.plasma) {
+            shader.uniforms[0][3] = energy;
+        }
+    }
+}
+
 /// Pure CPU simulation + interaction state (unit-tested without a window or GPU).
 struct DemoWorld {
     scene: SceneKind,
@@ -873,6 +1345,7 @@ struct DemoWorld {
     hovered_swatch: Option<usize>,
     relic: RelicSculpture,
     gallery: MaterialsGallery,
+    lab: Tier1Lab,
 }
 
 impl DemoWorld {
@@ -890,9 +1363,11 @@ impl DemoWorld {
             hovered_swatch: None,
             relic: RelicSculpture::new(),
             gallery: MaterialsGallery::new(),
+            lab: Tier1Lab::new(),
         };
         world.relic.step(0.0, None, world.time);
         world.gallery.step(0.0, None, world.time);
+        world.lab.step(0.0, world.time);
         world
     }
 
@@ -900,6 +1375,7 @@ impl DemoWorld {
         match self.scene {
             SceneKind::Relic => &self.relic.scene,
             SceneKind::Materials => &self.gallery.scene,
+            SceneKind::Lab => &self.lab.scene,
         }
     }
 
@@ -948,6 +1424,15 @@ impl DemoWorld {
                 let _ = self.relic.rebuild();
             }
             SceneKind::Materials => self.gallery.wave(),
+            SceneKind::Lab => self.lab.pulse(),
+        }
+    }
+
+    /// Toggles Scene 3's wireframe mode (`[W]`); a no-op in other scenes.
+    fn toggle_wireframe(&mut self) {
+        if self.scene == SceneKind::Lab {
+            let on = !self.lab.wireframe;
+            self.lab.set_wireframe(on);
         }
     }
 
@@ -991,6 +1476,11 @@ impl DemoWorld {
                 self.hovered_node = hit.map(|h| h.tag);
                 self.hovered_swatch = hit.and_then(|h| self.gallery.swatch_for_node(h.tag));
             }
+            SceneKind::Lab => {
+                let ray = cam.screen_ray(x, y, width, height);
+                self.hovered_node = self.lab.pick(&ray).map(|(_, h)| h.tag);
+                self.hovered_swatch = None;
+            }
         }
     }
 
@@ -1032,6 +1522,23 @@ impl DemoWorld {
                     0
                 }
             }
+            SceneKind::Lab => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let Some((name, hit)) = self.lab.pick(&ray) else {
+                    return 0;
+                };
+                let face = hit
+                    .face_index
+                    .map_or_else(|| String::from("-"), |f| f.to_string());
+                println!(
+                    "hit '{name}' face={face} uv=({:.3}, {:.3}) normal=({:.2}, {:.2}, {:.2}) dist={:.2}",
+                    hit.uv.x, hit.uv.y, hit.normal.x, hit.normal.y, hit.normal.z, hit.distance
+                );
+                if hit.tag == self.lab.plasma {
+                    self.lab.pulse();
+                }
+                1
+            }
         }
     }
 
@@ -1044,6 +1551,7 @@ impl DemoWorld {
         self.rig.step(dt);
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, self.time);
+        self.lab.step(dt, self.time);
     }
 }
 
@@ -1073,6 +1581,12 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(idx) = args.focus {
         world.set_scene(SceneKind::Materials);
         world.focus_swatch(idx, true);
+    }
+    if args.wireframe {
+        world.lab.set_wireframe(true);
+    }
+    if args.no_shadows {
+        world.lab.set_shadows(false);
     }
     if args.shatter {
         // Project two front-layer gold tiles (upper-right of 'E' and top of 'C') and bite clean
@@ -1473,6 +1987,8 @@ impl ApplicationHandler for DemoApp {
                     PhysicalKey::Code(KeyCode::Digit2) => {
                         self.world.set_scene(SceneKind::Materials);
                     }
+                    PhysicalKey::Code(KeyCode::Digit3) => self.world.set_scene(SceneKind::Lab),
+                    PhysicalKey::Code(KeyCode::KeyW) => self.world.toggle_wireframe(),
                     PhysicalKey::Code(KeyCode::Digit0) => self.world.reset_camera(),
                     _ => {}
                 }
@@ -1598,5 +2114,86 @@ mod tests {
 
         world.reset_camera();
         assert_eq!(world.gallery.focused, None);
+    }
+
+    #[test]
+    fn tier1_lab_composes_every_tier1_feature_and_picks_exact_triangles() {
+        let mut world = DemoWorld::new(SceneKind::Lab, false);
+        let lab = &world.lab;
+        let scene = &lab.scene;
+
+        // Every Tier 1 capability is present in the composition.
+        assert!(scene.directional_light.cast_shadow);
+        assert!(scene.hemisphere_light.is_some());
+        assert_eq!(scene.point_lights().len(), 2);
+        assert_eq!(scene.spot_lights().len(), 1);
+        assert!(scene.spot_lights()[0].cast_shadow);
+        assert!(scene.textures().len() >= 10);
+        assert_eq!(scene.sprites().len(), 10);
+        assert!(!scene.lines().is_empty());
+        assert_eq!(scene.points().len(), 1);
+        assert!(scene.meshes().iter().any(|m| m.shader.is_some()));
+        assert!(scene.meshes().iter().any(|m| m.material.is_transparent()));
+
+        // Point lights orbit with time.
+        let before = scene.point_lights()[0].position;
+        for _ in 0..30 {
+            world.step(1.0 / 60.0, false);
+        }
+        assert!(world.lab.scene.point_lights()[0].position.distance(before) > 0.3);
+
+        // `[W]` toggles wireframe on exactly the four textured primitive sculptures.
+        world.toggle_wireframe();
+        let wired = world
+            .lab
+            .scene
+            .meshes()
+            .iter()
+            .filter(|m| m.material.wireframe)
+            .count();
+        assert_eq!(wired, 4);
+        world.toggle_wireframe();
+        let column = world
+            .lab
+            .objects
+            .iter()
+            .find(|o| o.name == "Fluted Column")
+            .map(|o| o.node)
+            .expect("column");
+        assert_eq!(
+            world.lab.scene.material_mut(column).map(|m| m.color),
+            Some(srgb_to_linear(hex_rgb(0xd8dee8)))
+        );
+        assert!(
+            world
+                .lab
+                .scene
+                .meshes()
+                .iter()
+                .all(|m| !m.material.wireframe)
+        );
+
+        // Exact triangle picking: the torus ring is hit with a face index, its hole is not.
+        let (w, h) = (1408.0, 768.0);
+        let cam = world.rig.camera(w / h);
+        let halo = world.lab.halo;
+        let center = world.lab.scene.world_position(halo);
+        let ring_top = center + Vec3::Y * 0.78;
+        let [rx, ry] = cam
+            .project_to_screen(ring_top, w, h)
+            .expect("ring projects");
+        let ray = cam.screen_ray(rx, ry, w, h);
+        let (name, hit) = world.lab.pick(&ray).expect("ring hit");
+        assert_eq!(hit.tag, halo);
+        assert_eq!(name, "Copper Halo");
+        assert!(hit.face_index.is_some());
+        assert!((hit.normal.length() - 1.0).abs() < 1e-3);
+        assert!((0.0..=1.0).contains(&hit.uv.x) && (0.0..=1.0).contains(&hit.uv.y));
+
+        let [cx, cy] = cam.project_to_screen(center, w, h).expect("hole projects");
+        let through_hole = world.lab.pick(&cam.screen_ray(cx, cy, w, h));
+        assert!(through_hole.is_none_or(|(_, hit)| hit.tag != halo));
+
+        assert_eq!(world.click_at(rx, ry, w, h), 1);
     }
 }

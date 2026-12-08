@@ -20,15 +20,21 @@
 Relic gives Rust applications the pieces 3D viewports, UI compositors, editors, and interactive
 scenes actually need — without an ECS, an asset pipeline, or a mandatory window loop:
 
-- **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `BoxGeometry` / `SphereGeometry` /
-  `PlaneGeometry` / `Geometry::custom`, PBR-style `StandardMaterial` presets (`gold`, `chrome`,
-  `copper`, `obsidian`, `ceramic`, `amber_core`, `metal_hex`, `dielectric_hex`, `emissive_hex`),
-  `AmbientLight` / `DirectionalLight` / `Fog`, `PerspectiveCamera` & `OrthographicCamera`, and
-  one-line `Scene::pick_screen` / `Raycaster` picking. **No GPU required.**
-- **`relic-render`** — high-level auto-growing hardware-instanced `Renderer` (`renderer.render(...)`),
-  zero-copy `EmbeddedViewport` (`encode_frame` + `blit`) for UI compositors and window swapchains,
-  low-level Cook-Torrance GGX `InstancedMeshPass` and 3D `RibbonPass`, 4× MSAA `OffscreenTarget`
-  with `ensure_size` and RGBA8 readback, `BlitPass`, and headless `GpuContext`.
+- **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `Sprite`, `LineSegments`, `Points`,
+  `BoxGeometry` / `SphereGeometry` / `PlaneGeometry` / `CylinderGeometry` / `ConeGeometry` /
+  `TorusGeometry` / `CapsuleGeometry` / `Geometry::custom`, PBR-style `StandardMaterial` presets
+  (`gold`, `chrome`, `copper`, `obsidian`, `ceramic`, `amber_core`, `glass`, …) with
+  `Texture2D` albedo / normal / roughness / emissive maps, custom WGSL `ShaderMaterial`,
+  `AmbientLight` / `HemisphereLight` / `DirectionalLight` / `PointLight` / `SpotLight` / `Fog`,
+  `PerspectiveCamera` & `OrthographicCamera`, and exact Möller–Trumbore `Scene::pick_screen` /
+  `Raycaster` picking (hit `uv`, `normal`, `face_index`). **No GPU required.**
+- **`relic-render`** — high-level auto-growing hardware-instanced `Renderer` (`renderer.render(...)`)
+  with multi-light PBR, 2D PCF shadow atlas, back-to-front sorted transparency, custom WGSL
+  shaders, sprites, lines, wireframes, and GPU points; zero-copy `EmbeddedViewport`
+  (`encode_frame` + `blit`) for UI compositors and window swapchains; low-level
+  `InstancedMeshPass`, `ShadowPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, and 3D
+  `RibbonPass`; 4× MSAA `OffscreenTarget` with RGBA8 readback, `BlitPass`, and headless
+  `GpuContext`.
 - **`relic-physics`** — deterministic 1D/3D damped springs (`SpringValue`, `SpringVec3`) and a
   spring-eased orbit/pan/zoom/fly-to `SpringCamera` (`orbit_by`, `pan_pixels`, `zoom_by`, `fly_to`).
   **No GPU required.**
@@ -81,6 +87,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Tier 1: textures, shadows, transparency, shaders, sprites, lines & points
+
+```rust
+use relic::prelude::*;
+
+let mut scene = Scene::new()
+    .with_hemisphere_light(HemisphereLight::new(0x9ab8ff, 0x1a1410, 0.35))
+    .with_directional_light(
+        DirectionalLight::new(Vec3::new(-0.5, 0.9, 0.4), 1.1).with_cast_shadow(true),
+    );
+scene.add_spot_light(
+    SpotLight::look_at(Vec3::new(3.0, 5.0, 2.0), Vec3::ZERO, 0xff8a3d, 3.0, 14.0, 0.5)
+        .with_cast_shadow(true),
+);
+scene.add_point_light(PointLight::new(Vec3::new(-2.0, 1.5, 1.0), 0x38bdf8, 2.0, 6.0));
+
+let checker = scene.add_texture(Texture2D::checkerboard(256, 8, 0x2a2f3a, 0x14171d));
+let bumps = scene.add_texture(Texture2D::normal_wave(256, 6.0, 0.8));
+scene.add_mesh(Mesh::new(
+    PlaneGeometry::new(12.0, 12.0),
+    StandardMaterial::obsidian().with_albedo_map(checker).with_uv_scale(4.0, 4.0),
+));
+scene.add_mesh(
+    Mesh::new(TorusGeometry::new(0.8, 0.28, 32, 96), StandardMaterial::gold().with_normal_map(bumps))
+        .with_xyz(0.0, 1.3, 0.0),
+);
+scene.add_mesh(
+    Mesh::new(SphereGeometry::new(1.6, 64), StandardMaterial::glass(0x9fd8ff, 0.25))
+        .with_xyz(0.0, 1.3, 0.0),
+);
+scene.add_mesh(
+    Mesh::from_shader(
+        CapsuleGeometry::new(0.35, 0.8, 12, 32),
+        ShaderMaterial::from_fragment(
+            "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+                 let t = 0.5 + 0.5 * sin(in.world_pos.y * 8.0 + scene.time.x * 3.0);
+                 return vec4<f32>(model.custom[0].rgb * t, 1.0);
+             }",
+        )
+        .with_uniform_color_hex(0, 0xc084fc, 1.0),
+    )
+    .with_xyz(2.2, 1.0, 0.0),
+);
+let glow = scene.add_texture(Texture2D::radial_glow(128, 0xffc46b, 2.0));
+scene.add_sprite(Sprite::from_hex(0.8, 0.8, 0xffffff, 1.0).with_texture(glow).additive().with_xyz(0.0, 3.0, 0.0));
+scene.add_lines(LineSegments::grid(12.0, 24, 0x3a4150, 0.6));
+scene.add_points(Points::new(
+    (0..256).map(|i| Vec3::new((i as f32 * 0.37).sin() * 4.0, 0.5 + (i % 7) as f32 * 0.3, (i as f32 * 0.21).cos() * 4.0)).collect(),
+    PointsMaterial::from_hex(0x7dd3fc, 0.06).additive(),
+));
+// renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+```
+
 ## Examples
 
 Launch the interactive 60–120fps 3D demo window (`just demo`, or via Cargo):
@@ -94,14 +153,17 @@ to blast a 24-cube 3D chunk outward with spin, gravity, and elastic neighbor sho
 shatters all 492 ingots, `[R]` magnetically spiral-rebuilds them left-to-right), or press `[2]`
 for the **6-Material PBR Showcase** and click any sphere (**Liquid Gold**, **Brushed Titanium**,
 **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly
-`SpringCamera` into a close-up inspection view.
+`SpringCamera` into a close-up inspection view. Press `[3]` for the **Tier 1 Lab**: textured,
+normal- and roughness-mapped torus / cylinder / cone / capsule sculptures casting PCF shadows
+under directional, spot, point, and hemisphere lights, sorted glass shells, an animated custom
+WGSL hologram, sprite beacons, a line grid with wireframe toggle, and an additive particle field.
 
 | Example | What it shows | Run |
 |---------|---------------|-----|
-| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: 492-ingot beveled liquid-gold **`RELIC`** sculpture with click-to-shatter / `[X]` shatter all / `[R]` spiral rebuild & 6-material PBR showcase, `SpringCamera` orbit/pan/zoom/fly-to, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
-| [`hello`](examples/hello) | High-level `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets + ribbons) → PNG | `just hello` / `cargo run -p relic-example-hello --release` |
+| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: 492-ingot beveled liquid-gold **`RELIC`** sculpture with click-to-shatter / `[X]` shatter all / `[R]` spiral rebuild, 6-material PBR showcase & **Tier 1 Lab** (`[3]` / `--tier1`), `SpringCamera` orbit/pan/zoom/fly-to, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
+| [`hello`](examples/hello) | High-level `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF shadows + ribbons) → PNG | `just hello` / `cargo run -p relic-example-hello --release` |
 | [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` blasts a 3D cluster + spring shockwave) → PNG | `just hero` / `cargo run -p relic-example-hero --release` |
-| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D [Rune](https://github.com/anomalyco/rune) UI with floating obsidian-glass HUD and live 60–120fps PBR Material Studio sliders | `just rune-embed` |
+| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D [Rune](https://github.com/anomalyco/rune) UI with floating obsidian-glass HUD, live 60–120fps PBR Material Studio sliders, and the **Tier 1 Lab** with a live Möller–Trumbore raycast inspector | `just rune-embed` |
 
 See [`examples/README.md`](examples/README.md) for all controls and CLI flags.
 

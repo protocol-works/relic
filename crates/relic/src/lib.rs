@@ -13,9 +13,9 @@
 //!
 //! | Module | Crate | GPU? |
 //! |--------|-------|------|
-//! | [`core`] | `relic-core` — `Scene`, `Mesh`, `Geometry`, `StandardMaterial`, cameras, `Raycaster` | no |
+//! | [`core`] | `relic-core` — `Scene`, `Mesh`, `Geometry`, `StandardMaterial`, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — 1D/3D damped springs and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `EmbeddedViewport`, `InstancedMeshPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass` | yes |
+//! | [`render`] | `relic-render` — `Renderer`, `EmbeddedViewport`, `InstancedMeshPass`, `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass` | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -38,6 +38,82 @@
 //!     Some(orb),
 //! );
 //! ```
+//!
+//! Tier-1 scenes combine textures, shadow-casting lights, translucent glass, custom WGSL shaders,
+//! sprites, lines, and particles — all rendered by the same [`Renderer`](render::Renderer):
+//!
+//! ```
+//! use relic::prelude::*;
+//!
+//! let mut scene = Scene::new()
+//!     .with_hemisphere_light(HemisphereLight::new(0x9ab8ff, 0x1a1410, 0.35))
+//!     .with_directional_light(
+//!         DirectionalLight::new(Vec3::new(-0.5, 0.9, 0.4), 1.1).with_cast_shadow(true),
+//!     );
+//! scene.add_spot_light(
+//!     SpotLight::look_at(Vec3::new(3.0, 5.0, 2.0), Vec3::ZERO, 0xff8a3d, 3.0, 14.0, 0.5)
+//!         .with_cast_shadow(true),
+//! );
+//! scene.add_point_light(PointLight::new(Vec3::new(-2.0, 1.5, 1.0), 0x38bdf8, 2.0, 6.0));
+//!
+//! let checker = scene.add_texture(Texture2D::checkerboard(256, 8, 0x2a2f3a, 0x14171d));
+//! let bumps = scene.add_texture(Texture2D::normal_wave(256, 6.0, 0.8));
+//! scene.add_mesh(Mesh::new(
+//!     PlaneGeometry::new(12.0, 12.0),
+//!     StandardMaterial::obsidian().with_albedo_map(checker).with_uv_scale(4.0, 4.0),
+//! ));
+//! let torus = scene.add_mesh(
+//!     Mesh::new(
+//!         TorusGeometry::new(0.8, 0.28, 32, 96),
+//!         StandardMaterial::gold().with_normal_map(bumps),
+//!     )
+//!     .with_xyz(0.0, 1.3, 0.0),
+//! );
+//! scene.add_mesh(
+//!     Mesh::new(SphereGeometry::new(1.6, 64), StandardMaterial::glass(0x9fd8ff, 0.25))
+//!         .with_xyz(0.0, 1.3, 0.0)
+//!         .with_pickable(false),
+//! );
+//! scene.add_mesh(
+//!     Mesh::from_shader(
+//!         CapsuleGeometry::new(0.35, 0.8, 12, 32),
+//!         ShaderMaterial::from_fragment(
+//!             "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+//!                  let t = 0.5 + 0.5 * sin(in.world_pos.y * 8.0 + scene.time.x * 3.0);
+//!                  return vec4<f32>(model.custom[0].rgb * t, 1.0);
+//!              }",
+//!         )
+//!         .with_uniform_color_hex(0, 0xc084fc, 1.0),
+//!     )
+//!     .with_xyz(2.2, 1.0, 0.0),
+//! );
+//! let glow = scene.add_texture(Texture2D::radial_glow(128, 0xffc46b, 2.0));
+//! scene.add_sprite(
+//!     Sprite::from_hex(0.8, 0.8, 0xffffff, 1.0)
+//!         .with_texture(glow)
+//!         .additive()
+//!         .with_pickable(false)
+//!         .with_xyz(0.0, 3.0, 0.0),
+//! );
+//! scene.add_lines(LineSegments::grid(12.0, 24, 0x3a4150, 0.6));
+//! scene.add_points(Points::new(
+//!     (0..256)
+//!         .map(|i| {
+//!             let a = i as f32 * 0.37;
+//!             Vec3::new(a.sin() * 4.0, 0.5 + (i % 7) as f32 * 0.3, a.cos() * 4.0)
+//!         })
+//!         .collect(),
+//!     PointsMaterial::from_hex(0x7dd3fc, 0.06).additive(),
+//! ));
+//!
+//! // Exact triangle picking: the ring is hit, the open center of the torus is not.
+//! let ring = Ray::new(Vec3::new(0.8, 1.3, 5.0), Vec3::NEG_Z);
+//! let hit = scene.pick(&ring).filter(|h| h.tag == torus);
+//! assert!(hit.is_some_and(|h| (0.0..=1.0).contains(&h.uv.x) && h.face_index.is_some()));
+//! let hole = Ray::new(Vec3::new(0.0, 1.3, 5.0), Vec3::NEG_Z);
+//! assert_ne!(scene.pick(&hole).map(|h| h.tag), Some(torus));
+//! // renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -54,18 +130,28 @@ pub mod prelude {
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
     pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
     pub use relic_core::{
-        Aabb, AabbHit, AmbientLight, BoxGeometry, Camera, Collider, ColliderShape,
-        DirectionalLight, Fog, Geometry, Group, Material, Mesh, MeshData, MeshEntry, NodeId,
-        OrthographicCamera, PerspectiveCamera, PlaneGeometry, Projection, Ray, RayHit, Raycaster,
-        RibbonCurve, Scene, SceneGraph, SceneNode, SphereGeometry, StandardMaterial, Transform,
-        Vertex, box_mesh, plane_mesh, raycast_aabb, raycast_sphere, sphere_mesh,
+        Aabb, AabbHit, AmbientLight, BlendMode, BoxGeometry, Camera, CapsuleGeometry, Collider,
+        ColliderShape, ConeGeometry, CylinderGeometry, DirectionalLight, Fog, Geometry, Group,
+        HemisphereLight, LineEntry, LineSegments, LineVertexData, Material, Mesh, MeshData,
+        MeshEntry, NodeId, OrthographicCamera, PerspectiveCamera, PlaneGeometry, PointLight,
+        Points, PointsEntry, PointsMaterial, Projection, Ray, RayHit, Raycaster, RibbonCurve,
+        Scene, SceneGraph, SceneNode, ShaderMaterial, SphereGeometry, SpotLight, Sprite,
+        SpriteEntry, StandardMaterial, Texture2D, TextureFilter, TextureId, TextureWrap,
+        TorusGeometry, Transform, TriangleHit, Vertex, box_mesh, capsule_mesh, cone_mesh,
+        cylinder_mesh, plane_mesh, raycast_aabb, raycast_sphere, raycast_triangle, sphere_mesh,
+        torus_mesh,
     };
     pub use relic_physics::{SpringCamera, SpringValue, SpringVec3};
     pub use relic_render::wgpu;
     pub use relic_render::{
-        BlitPass, BlitSource, CameraBinding, EmbeddedViewport, GpuContext, InstanceData,
-        InstancedMeshPass, Lighting, OffscreenTarget, RenderError, Renderer, RibbonPass,
-        RibbonVertex, SceneRenderer, SceneUniforms, TargetFormats, push_polyline_ribbon,
-        push_ribbon,
+        BlitPass, BlitSource, CameraBinding, DefaultTextures, EmbeddedViewport, GpuBlendMode,
+        GpuContext, GpuFilterMode, GpuLight, GpuShadowSlot, GpuTexture2D, GpuTextureDesc,
+        GpuWrapMode, InstanceData, InstancedMeshPass, Lighting, LineBlend, LinePass, LineVertex,
+        MAX_LIGHTS, MAX_SHADOW_MAPS, MaterialBindGroup, MeshPipelineKey, OffscreenTarget,
+        PointInstance, PointsPass, RelicModel, RelicScene, RenderError, Renderer, RibbonPass,
+        RibbonVertex, SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass,
+        ShadowAtlas, ShadowPass, SpriteInstance, SpritePass, TargetFormats,
+        directional_shadow_matrix, push_polyline_ribbon, push_ribbon, push_transformed_segments,
+        spot_shadow_matrix,
     };
 }

@@ -8,12 +8,30 @@
 //! * **Scene 2 (`[2] Materials`)** — Interactive 6-sphere Cook-Torrance GGX PBR Materials Studio
 //!   with live 60–120fps Rune sliders (**Metallic**, **Roughness**, **Rim**, **Emissive**), 8
 //!   albedo tint swatches, **`Reset Preset`**, and click-to-focus `SpringCamera` inspection.
+//! * **Scene 3 (`[3] Tier 1 Lab`)** — Obsidian studio exercising every Tier 1 Relic feature:
+//!   textured / normal / roughness-mapped `Torus`, `Cylinder`, `Cone`, and `Capsule` sculptures
+//!   on a textured stage with PCF shadows from a shadow-casting `DirectionalLight` and a colored
+//!   `SpotLight`, orbiting `PointLight`s, a `HemisphereLight`, `StandardMaterial::glass` shells,
+//!   an animated `ShaderMaterial::from_fragment` plasma hologram, a `LineSegments` grid and
+//!   wireframe mode, additive `Texture2D::radial_glow` `Sprite` beacons, and an orbiting additive
+//!   `Points` field. A floating glass **Raycast Inspector** reports the exact triangle hit
+//!   (mesh, `face_index`, `uv`, world `normal`) under the pointer.
+//!
+//! `--snap PATH [--scene 1|2|3] [--tier1] [--size WxH]` renders the 3D viewport headlessly to a
+//! PNG before any window opens.
 
 #![forbid(unsafe_code)]
 
+use std::error::Error;
 use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use relic::core::math::{clamp01, ease_out_cubic, hash};
+use relic::core::{
+    CapsuleGeometry, ConeGeometry, CylinderGeometry, HemisphereLight, LineSegments, PointLight,
+    Points, PointsMaterial, ShaderMaterial, SpotLight, Sprite, Texture2D, TorusGeometry,
+};
 use relic::prelude::*;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::theme::srgb_decode;
@@ -28,6 +46,39 @@ const VIEWPORT_KEY: &str = "relic-3d-viewport";
 
 const RELIC_BG_HEX: u32 = 0x000000;
 const MATERIALS_BG_HEX: u32 = 0x050608;
+const TIER1_BG_HEX: u32 = 0x04050a;
+
+/// Tier 1 Lab torus ring radius (center of the tube) and tube radius; the hole radius is
+/// `LAB_TORUS_RADIUS - LAB_TORUS_TUBE`.
+const LAB_TORUS_RADIUS: f32 = 1.0;
+const LAB_TORUS_TUBE: f32 = 0.34;
+/// Number of additive particles orbiting the Tier 1 Lab stage.
+const LAB_PARTICLES: usize = 720;
+
+/// Fragment-only plasma / hologram WGSL for the Tier 1 Lab (`SHADER_PRELUDE_WGSL` supplies
+/// `scene`, `model`, and `VertOut`). Custom uniforms:
+/// * `model.custom[0]` = `(time, speed, spatial scale, intensity)`
+/// * `model.custom[1]` / `model.custom[2]` = linear plasma colors A / B.
+const PLASMA_WGSL: &str = r#"
+@fragment
+fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+    let p = model.custom[0];
+    let col_a = model.custom[1].rgb;
+    let col_b = model.custom[2].rgb;
+    let t = p.x * p.y;
+    let q = in.world_pos * p.z;
+    var v = sin(q.x * 1.7 + t) + sin(q.y * 2.3 - t * 1.3) + sin((q.x + q.z) * 1.1 + t * 0.7);
+    v = v + sin(length(q.xz) * 3.0 - t * 2.0);
+    let k = 0.5 + 0.5 * sin(v * 1.5707964);
+    let n = normalize(in.world_normal);
+    let view_dir = normalize(scene.camera_pos.xyz - in.world_pos);
+    let fres = pow(1.0 - max(dot(n, view_dir), 0.0), 2.5);
+    let scan = 0.72 + 0.28 * sin(in.world_pos.y * 38.0 - t * 6.0);
+    let base = mix(col_a, col_b, k) * scan;
+    let rgb = base * p.w + col_b * fres * 1.6;
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
 
 /// World pitch between adjacent voxel centers in the `RELIC` sculpture.
 const RELIC_CELL: f32 = 0.38;
@@ -174,6 +225,7 @@ fn liquid_gold_cube_geometry() -> Geometry {
 pub enum SceneKind {
     Relic,
     Materials,
+    Tier1,
 }
 
 impl SceneKind {
@@ -183,6 +235,8 @@ impl SceneKind {
             Self::Relic => (Vec3::new(0.0, -0.26, -0.35), 0.0, 0.015, 14.3, 0.53),
             // Framed so all 6 PBR spheres sit cleanly to the left of the floating glass Studio card:
             Self::Materials => (Vec3::new(1.85, 1.32, 0.0), 0.06, 0.22, 15.2, 0.60),
+            // Sculpture row sits left of the floating glass Raycast Inspector card:
+            Self::Tier1 => (Vec3::new(1.6, 1.25, 0.0), 0.06, 0.17, 15.8, 0.58),
         }
     }
 }
@@ -864,6 +918,496 @@ impl MaterialsGallery {
     }
 }
 
+/// Scene 3 render-feature toggles exposed as Rune switches in the Raycast Inspector card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabToggle {
+    Shadows,
+    Wireframe,
+    GlassShader,
+    Particles,
+}
+
+/// One exact `Scene::pick` result as shown by the Raycast Inspector (`node == None` is a miss).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaycastReadout {
+    node: Option<NodeId>,
+    name: &'static str,
+    face_index: Option<usize>,
+    uv: Vec2,
+    normal: Vec3,
+    point: Vec3,
+    distance: f32,
+}
+
+impl RaycastReadout {
+    const MISS: Self = Self {
+        node: None,
+        name: "Background (miss)",
+        face_index: None,
+        uv: Vec2::ZERO,
+        normal: Vec3::ZERO,
+        point: Vec3::ZERO,
+        distance: f32::INFINITY,
+    };
+}
+
+struct LabSculpture {
+    mesh: NodeId,
+    wire: NodeId,
+    base: StandardMaterial,
+    home: Vec3,
+    spin_axis: Vec3,
+    spin_speed: f32,
+}
+
+/// Scene 3 (`[3] Tier 1 Lab`): every Tier 1 Relic feature in one obsidian studio.
+struct Tier1Lab {
+    scene: Scene,
+    /// `[Torus, Cylinder, Cone, Capsule]`.
+    sculptures: Vec<LabSculpture>,
+    plasma: NodeId,
+    glass_shells: Vec<NodeId>,
+    rim_beacons: Vec<NodeId>,
+    light_beacons: Vec<NodeId>,
+    particles: NodeId,
+    named: Vec<(NodeId, &'static str)>,
+    pulse: SpringValue,
+    shadows: bool,
+    wireframe: bool,
+    glass_shader: bool,
+    particles_on: bool,
+    /// Sculpture under the pointer (emissive highlight).
+    hovered: Option<usize>,
+    /// Latest hover raycast.
+    hover: Option<RaycastReadout>,
+    /// Latest click raycast.
+    pinned: Option<RaycastReadout>,
+}
+
+impl Tier1Lab {
+    const TORUS: usize = 0;
+
+    fn new() -> Self {
+        let mut scene = Scene::new()
+            .with_background(TIER1_BG_HEX)
+            .with_ambient_light(AmbientLight::new(0xb4c0ff, 0.03))
+            .with_hemisphere_light(HemisphereLight::new(0x7f9cff, 0x20140a, 0.22))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(-0.72, 0.6, 0.26), 2.6)
+                    .with_color_hex(0xfff0d8)
+                    .with_cast_shadow(true)
+                    .with_shadow_extent(9.5),
+            )
+            // Low unshadowed studio fill/IBL so PCF shadows and colored lights read clearly.
+            .with_environment_intensity(0.32)
+            .with_fog(Fog::new(TIER1_BG_HEX, 20.0, 44.0))
+            .with_box_bevel(0.0);
+
+        let uv_grid = scene.add_texture(Texture2D::uv_grid(256, 8, 3, 0xffcb52, 0x161a22));
+        let checker = scene.add_texture(Texture2D::checkerboard(256, 8, 0xe9e4d8, 0x262b36));
+        let floor_checker = scene.add_texture(Texture2D::checkerboard(64, 2, 0x12151c, 0x0a0c11));
+        let stage_grid = scene.add_texture(Texture2D::uv_grid(512, 16, 2, 0x2dd4bf, 0x7a8396));
+        let normal_wave = scene.add_texture(Texture2D::normal_wave(256, 6.0, 0.55));
+        let rough = scene.add_texture(Texture2D::roughness_checker(256, 8, 0.12, 0.72));
+        let glow = scene.add_texture(Texture2D::radial_glow(128, 0xffffff, 2.4));
+        let spark = scene.add_texture(Texture2D::radial_glow(32, 0xffffff, 1.6));
+
+        // Textured round stage (top at `y = 0`) over a dark checkered studio floor.
+        let stage = scene.add_mesh(
+            Mesh::new(
+                CylinderGeometry::uniform(7.6, 0.3, 96),
+                StandardMaterial::dielectric_hex(0xeef1f6, 0.6)
+                    .with_map(stage_grid)
+                    .with_roughness_map(rough),
+            )
+            .with_name("Textured Stage")
+            .with_xyz(0.0, -0.15, 0.0)
+            .with_cast_shadow(false),
+        );
+        let floor = scene.add_mesh(
+            Mesh::new(
+                PlaneGeometry::new(40.0, 28.0),
+                StandardMaterial::dielectric_hex(0xffffff, 0.9)
+                    .with_map(floor_checker)
+                    .with_uv_scale(20.0, 14.0),
+            )
+            .with_name("Studio Floor")
+            .with_xyz(0.0, -0.3, 0.0)
+            .with_cast_shadow(false),
+        );
+        scene.add_lines(
+            LineSegments::grid(15.0, 30, 0x2dd4bf, 0.22)
+                .with_name("lab-grid")
+                .with_xyz(0.0, 0.004, 0.0),
+        );
+
+        let specs: [(&'static str, Geometry, StandardMaterial, Vec3, Vec3, f32); 4] = [
+            (
+                "Torus",
+                TorusGeometry::new(LAB_TORUS_RADIUS, LAB_TORUS_TUBE, 32, 96),
+                StandardMaterial::metal_hex(0xe08a5a, 0.30)
+                    .with_map(uv_grid)
+                    .with_normal_map(normal_wave)
+                    .with_normal_scale(0.6)
+                    .with_roughness_map(rough)
+                    .with_rim(0.4),
+                Vec3::new(-5.0, 1.5, 0.0),
+                // Spins in its own XY plane so the hole always faces the camera.
+                Vec3::Z,
+                0.35,
+            ),
+            (
+                "Cylinder",
+                CylinderGeometry::uniform(0.62, 2.4, 64),
+                StandardMaterial::dielectric_hex(0xffffff, 0.45)
+                    .with_map(checker)
+                    .with_uv_scale(3.0, 2.0)
+                    .with_roughness_map(rough)
+                    .with_rim(0.35),
+                Vec3::new(-2.5, 1.2, 0.0),
+                Vec3::Y,
+                0.45,
+            ),
+            (
+                "Cone",
+                ConeGeometry::new(0.82, 2.3, 64),
+                StandardMaterial::metal_hex(0xf4c75c, 0.22)
+                    .with_normal_map(normal_wave)
+                    .with_normal_scale(0.45)
+                    .with_roughness_map(rough)
+                    .with_rim(0.35),
+                Vec3::new(2.5, 1.15, 0.0),
+                Vec3::Y,
+                -0.5,
+            ),
+            (
+                "Capsule",
+                CapsuleGeometry::new(0.55, 1.2, 16, 48),
+                StandardMaterial::metal_hex(0xd8e0ea, 0.16)
+                    .with_normal_map(normal_wave)
+                    .with_normal_scale(0.8)
+                    .with_roughness_map(rough)
+                    .with_rim(0.3),
+                Vec3::new(5.0, 1.15, 0.0),
+                Vec3::Y,
+                0.3,
+            ),
+        ];
+
+        let mut named = vec![(stage, "Textured Stage"), (floor, "Studio Floor")];
+        let mut sculptures = Vec::with_capacity(specs.len());
+        for (name, geometry, base, home, spin_axis, spin_speed) in specs {
+            let wire = scene.add_lines(
+                LineSegments::wireframe(&geometry, 0x5eead4, 0.8)
+                    .with_name(format!("{name} wireframe"))
+                    .with_position(home),
+            );
+            let mesh = scene.add_mesh(
+                Mesh::new(geometry, base)
+                    .with_name(name)
+                    .with_position(home),
+            );
+            named.push((mesh, name));
+            sculptures.push(LabSculpture {
+                mesh,
+                wire,
+                base,
+                home,
+                spin_axis,
+                spin_speed,
+            });
+        }
+
+        // Animated WGSL plasma hologram floating over an obsidian plinth inside a glass shell.
+        let plinth = scene.add_mesh(
+            Mesh::new(
+                CylinderGeometry::uniform(0.72, 0.36, 64),
+                StandardMaterial::obsidian(),
+            )
+            .with_name("Obsidian Plinth")
+            .with_xyz(0.0, 0.18, 0.0),
+        );
+        let plasma = scene.add_mesh(
+            Mesh::from_shader(
+                SphereGeometry::new(0.92, 64),
+                ShaderMaterial::from_fragment(PLASMA_WGSL)
+                    .with_uniform(0, [0.0, 1.0, 1.8, 1.2])
+                    .with_uniform_color_hex(1, 0x00e5ff, 1.0)
+                    .with_uniform_color_hex(2, 0xff3df2, 1.0),
+            )
+            .with_name("Plasma Hologram")
+            .with_xyz(0.0, 1.4, 0.0),
+        );
+        named.push((plinth, "Obsidian Plinth"));
+        named.push((plasma, "Plasma Hologram"));
+
+        // Pick-through glass shells (non-pickable so the inspector reports what is inside).
+        let glass_shells = vec![
+            scene.add_mesh(
+                Mesh::new(
+                    SphereGeometry::new(1.22, 64),
+                    StandardMaterial::glass(0xa5e8ff, 0.18),
+                )
+                .with_name("Plasma Glass Shell")
+                .with_xyz(0.0, 1.4, 0.0)
+                .with_pickable(false)
+                .with_cast_shadow(false),
+            ),
+            scene.add_mesh(
+                Mesh::new(
+                    CapsuleGeometry::new(0.82, 1.3, 16, 48),
+                    StandardMaterial::glass(0xffe1a8, 0.16),
+                )
+                .with_name("Capsule Glass Shell")
+                .with_xyz(5.0, 1.5, 0.0)
+                .with_pickable(false)
+                .with_cast_shadow(false),
+            ),
+        ];
+
+        scene.add_spot_light(
+            SpotLight::look_at(
+                Vec3::new(1.0, 5.6, 3.2),
+                Vec3::new(1.0, 0.0, 0.2),
+                0xff4fd8,
+                55.0,
+                14.0,
+                0.44,
+            )
+            .with_cast_shadow(true),
+        );
+
+        let light_hexes = [0x38bdf8_u32, 0xffb347, 0x7cff9e];
+        let mut light_beacons = Vec::with_capacity(light_hexes.len());
+        for hex in light_hexes {
+            scene.add_point_light(PointLight::new(Vec3::new(0.0, 2.3, 0.0), hex, 9.0, 7.0));
+            let [r, g, b] = srgb_to_linear(hex_rgb(hex));
+            light_beacons.push(
+                scene.add_sprite(
+                    Sprite::new(Vec2::splat(0.95), [r, g, b, 0.95])
+                        .with_name("light beacon")
+                        .with_texture(glow)
+                        .additive()
+                        .with_pickable(false),
+                ),
+            );
+        }
+
+        let [gr, gg, gb] = srgb_to_linear(hex_rgb(0xffcb52));
+        let rim_beacons = (0..6)
+            .map(|k| {
+                let a = TAU * k as f32 / 6.0 + 0.26;
+                scene.add_sprite(
+                    Sprite::new(Vec2::splat(0.9), [gr, gg, gb, 0.85])
+                        .with_name("rim beacon")
+                        .with_texture(glow)
+                        .additive()
+                        .with_pickable(false)
+                        .with_xyz(a.cos() * 7.25, 0.45, a.sin() * 7.25),
+                )
+            })
+            .collect();
+
+        let cyan = srgb_to_linear(hex_rgb(0x9fe8ff));
+        let gold = srgb_to_linear(hex_rgb(0xffcb52));
+        let mut positions = Vec::with_capacity(LAB_PARTICLES);
+        let mut colors = Vec::with_capacity(LAB_PARTICLES);
+        let mut sizes = Vec::with_capacity(LAB_PARTICLES);
+        for i in 0..LAB_PARTICLES as i32 {
+            let a = TAU * hash(i, 101);
+            let r = 3.2 + 5.0 * hash(i, 103);
+            positions.push(Vec3::new(
+                a.cos() * r,
+                0.3 + 4.2 * hash(i, 107),
+                a.sin() * r,
+            ));
+            let c = mix_rgb(cyan, gold, hash(i, 109));
+            colors.push([c[0], c[1], c[2], 0.55 + 0.45 * hash(i, 113)]);
+            sizes.push(0.5 + 0.9 * hash(i, 127));
+        }
+        let particles = scene.add_points(
+            Points::new(
+                positions,
+                PointsMaterial::from_hex(0xffffff, 0.085)
+                    .additive()
+                    .with_texture(spark),
+            )
+            .with_colors(colors)
+            .with_sizes(sizes)
+            .with_name("lab-particles"),
+        );
+
+        let mut lab = Self {
+            scene,
+            sculptures,
+            plasma,
+            glass_shells,
+            rim_beacons,
+            light_beacons,
+            particles,
+            named,
+            pulse: SpringValue::underdamped(0.0, 120.0, 0.4),
+            shadows: true,
+            wireframe: false,
+            glass_shader: true,
+            particles_on: true,
+            hovered: None,
+            hover: None,
+            pinned: None,
+        };
+        lab.apply_toggles();
+        lab
+    }
+
+    fn name_of(&self, node: NodeId) -> &'static str {
+        self.named
+            .iter()
+            .find(|(n, _)| *n == node)
+            .map_or("Mesh", |(_, name)| name)
+    }
+
+    fn sculpture_index(&self, node: NodeId) -> Option<usize> {
+        self.sculptures.iter().position(|s| s.mesh == node)
+    }
+
+    fn torus(&self) -> NodeId {
+        self.sculptures[Self::TORUS].mesh
+    }
+
+    /// World-space center of the torus hole (the inspector demo clicks through it).
+    #[cfg(test)]
+    fn torus_hole_center(&self) -> Vec3 {
+        self.scene.world_position(self.torus())
+    }
+
+    /// World-space point on the torus tube centerline (`+X` in the torus's local frame).
+    fn torus_ring_point(&self) -> Vec3 {
+        self.scene
+            .world_matrix(self.torus())
+            .transform_point3(Vec3::new(LAB_TORUS_RADIUS, 0.0, 0.0))
+    }
+
+    /// Exact Möller–Trumbore `Scene::pick` translated into an inspector readout.
+    fn pick(&self, ray: &Ray) -> RaycastReadout {
+        match self.scene.pick(ray) {
+            Some(hit) => RaycastReadout {
+                node: Some(hit.tag),
+                name: self.name_of(hit.tag),
+                face_index: hit.face_index,
+                uv: hit.uv,
+                normal: hit.normal,
+                point: hit.point,
+                distance: hit.distance,
+            },
+            None => RaycastReadout::MISS,
+        }
+    }
+
+    fn toggle(&mut self, toggle: LabToggle) {
+        match toggle {
+            LabToggle::Shadows => self.shadows = !self.shadows,
+            LabToggle::Wireframe => self.wireframe = !self.wireframe,
+            LabToggle::GlassShader => self.glass_shader = !self.glass_shader,
+            LabToggle::Particles => self.particles_on = !self.particles_on,
+        }
+        self.apply_toggles();
+    }
+
+    fn toggle_state(&self, toggle: LabToggle) -> bool {
+        match toggle {
+            LabToggle::Shadows => self.shadows,
+            LabToggle::Wireframe => self.wireframe,
+            LabToggle::GlassShader => self.glass_shader,
+            LabToggle::Particles => self.particles_on,
+        }
+    }
+
+    /// Pushes the four toggle flags into the `Scene` immediately (no frame step required).
+    fn apply_toggles(&mut self) {
+        self.scene.directional_light.cast_shadow = self.shadows;
+        for spot in self.scene.spot_lights_mut() {
+            spot.cast_shadow = self.shadows;
+        }
+        for s in &self.sculptures {
+            self.scene.set_visible(s.wire, self.wireframe);
+            if let Some(mat) = self.scene.material_mut(s.mesh) {
+                mat.wireframe = self.wireframe;
+            }
+        }
+        self.scene.set_visible(self.plasma, self.glass_shader);
+        for &shell in &self.glass_shells {
+            self.scene.set_visible(shell, self.glass_shader);
+        }
+        self.scene.set_visible(self.particles, self.particles_on);
+        for &beacon in self.rim_beacons.iter().chain(&self.light_beacons) {
+            self.scene.set_visible(beacon, self.particles_on);
+        }
+    }
+
+    fn pulse(&mut self) {
+        self.pulse.impulse(4.0);
+    }
+
+    fn step(&mut self, dt: f32, time: f32) {
+        self.scene.time = time;
+        self.pulse.step(dt);
+        let pulse = self.pulse.value.abs();
+
+        for (i, s) in self.sculptures.iter().enumerate() {
+            let rotation = Quat::from_axis_angle(s.spin_axis, time * s.spin_speed);
+            for node in [s.mesh, s.wire] {
+                if let Some(tf) = self.scene.transform_mut(node) {
+                    tf.position = s.home;
+                    tf.rotation = rotation;
+                }
+            }
+            if let Some(mat) = self.scene.material_mut(s.mesh) {
+                let mut live = s.base;
+                live.wireframe = self.wireframe;
+                live.emissive += pulse * 0.12;
+                if self.hovered == Some(i) {
+                    live.emissive += 0.22;
+                }
+                *mat = live;
+            }
+        }
+
+        if let Some(tf) = self.scene.transform_mut(self.plasma) {
+            tf.position.y = 1.4 + (time * 1.3).sin() * 0.06;
+            tf.rotation = Quat::from_rotation_y(time * 0.25);
+        }
+        if let Some(shader) = self.scene.shader_mut(self.plasma) {
+            shader.uniforms[0] = [time, 1.0, 1.8, 1.2 + pulse * 0.9];
+        }
+
+        let mut light_positions = [Vec3::ZERO; 3];
+        for (k, light) in self.scene.point_lights_mut().iter_mut().enumerate() {
+            let a = time * 0.55 + k as f32 * TAU / 3.0;
+            light.position = Vec3::new(
+                a.cos() * 6.2,
+                2.3 + (time * 1.1 + k as f32).sin() * 0.45,
+                a.sin() * 2.6,
+            );
+            if let Some(slot) = light_positions.get_mut(k) {
+                *slot = light.position;
+            }
+        }
+        for (&beacon, pos) in self.light_beacons.iter().zip(light_positions) {
+            if let Some(tf) = self.scene.transform_mut(beacon) {
+                tf.position = pos;
+            }
+        }
+        for (k, &beacon) in self.rim_beacons.iter().enumerate() {
+            if let Some(tf) = self.scene.transform_mut(beacon) {
+                tf.scale = Vec3::splat(1.0 + 0.14 * (time * 2.0 + k as f32).sin() + pulse * 0.2);
+            }
+        }
+        if let Some(tf) = self.scene.transform_mut(self.particles) {
+            tf.rotation = Quat::from_rotation_y(time * 0.12);
+        }
+    }
+}
+
 pub struct AppState {
     scene: SceneKind,
     rig: SpringCamera,
@@ -875,6 +1419,7 @@ pub struct AppState {
     hovered_swatch: Option<usize>,
     relic: RelicSculpture,
     gallery: MaterialsGallery,
+    lab: Tier1Lab,
 }
 
 impl Default for AppState {
@@ -895,9 +1440,11 @@ impl Default for AppState {
             hovered_swatch: None,
             relic: RelicSculpture::new(),
             gallery: MaterialsGallery::new(),
+            lab: Tier1Lab::new(),
         };
         s.relic.step(0.0, None, s.time);
         s.gallery.step(0.0, None, s.time);
+        s.lab.step(0.0, s.time);
         s
     }
 }
@@ -907,6 +1454,7 @@ impl AppState {
         match self.scene {
             SceneKind::Relic => &self.relic.scene,
             SceneKind::Materials => &self.gallery.scene,
+            SceneKind::Tier1 => &self.lab.scene,
         }
     }
 
@@ -955,6 +1503,7 @@ impl AppState {
                 let _ = self.relic.rebuild();
             }
             SceneKind::Materials => self.gallery.wave(),
+            SceneKind::Tier1 => self.lab.pulse(),
         }
     }
 
@@ -980,6 +1529,7 @@ impl AppState {
     fn clear_hover(&mut self) {
         self.hovered_node = None;
         self.hovered_swatch = None;
+        self.lab.hovered = None;
     }
 
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
@@ -1002,6 +1552,16 @@ impl AppState {
                 let hit = self.gallery.scene.pick_screen(&cam, x, y, width, height);
                 self.hovered_node = hit.map(|h| h.tag);
                 self.hovered_swatch = hit.and_then(|h| self.gallery.swatch_for_node(h.tag));
+            }
+            SceneKind::Tier1 => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let readout = self.lab.pick(&ray);
+                self.lab.hovered = readout.node.and_then(|n| self.lab.sculpture_index(n));
+                self.hovered_node = readout
+                    .node
+                    .filter(|&n| self.lab.hovered.is_some() || n == self.lab.plasma);
+                self.hovered_swatch = None;
+                self.lab.hover = Some(readout);
             }
         }
     }
@@ -1033,6 +1593,13 @@ impl AppState {
                     0
                 }
             }
+            SceneKind::Tier1 => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let readout = self.lab.pick(&ray);
+                self.lab.pinned = Some(readout);
+                self.lab.hover = Some(readout);
+                usize::from(readout.node.is_some())
+            }
         }
     }
 
@@ -1045,6 +1612,7 @@ impl AppState {
         self.rig.step(dt);
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, self.time);
+        self.lab.step(dt, self.time);
     }
 
     fn is_moving(&self) -> bool {
@@ -1054,6 +1622,7 @@ impl AppState {
             || !self.rig.distance.is_settled(1e-4)
             || !self.rig.focus.is_settled(1e-4)
             || self.scene == SceneKind::Materials
+            || self.scene == SceneKind::Tier1
             || self
                 .relic
                 .tiles
@@ -1536,11 +2105,243 @@ fn build_materials_studio_card(s: &AppState) -> El {
     )
 }
 
+fn fmt_vec2(v: Vec2) -> String {
+    format!("({:.3}, {:.3})", v.x, v.y)
+}
+
+fn fmt_vec3(v: Vec3) -> String {
+    format!("({:.2}, {:.2}, {:.2})", v.x, v.y, v.z)
+}
+
+fn inspector_row(key: &str, label: &str, value: String, accent: bool) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(
+            row().w(66.0).child(
+                text(label)
+                    .font(font_style(10.5, 500.0))
+                    .color(ui_color(0x98a1b2, 0.92)),
+            ),
+        )
+        .child(
+            text(value)
+                .key(key)
+                .font(font_style(11.5, 620.0))
+                .color(if accent {
+                    ui_color(0xffe69c, 1.0)
+                } else {
+                    ui_color(0xf5f7fa, 1.0)
+                })
+                .grow(1.0),
+        )
+}
+
+fn lab_toggle(key: &str, label: &str, detail: &str, on: bool, toggle: LabToggle) -> El {
+    let knob_x = if on { 16.0 } else { 2.0 };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{label}: {}", if on { "on" } else { "off" }))
+        .w_full()
+        .px(9.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if on {
+            ui_color(0xffcb52, 0.10)
+        } else {
+            ui_color(0xffffff, 0.03)
+        })
+        .border(
+            1.0,
+            if on {
+                ui_color(0xffcb52, 0.42)
+            } else {
+                ui_color(0xffffff, 0.08)
+            },
+        )
+        .hover_fill(ui_color(0xffffff, 0.08))
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState| s.lab.toggle(toggle))
+        .child(
+            col()
+                .grow(1.0)
+                .gap(1.0)
+                .child(text(label).font(font_style(11.5, 600.0)).color(if on {
+                    ui_color(0xffe8a3, 1.0)
+                } else {
+                    ui_color(0xedf0f5, 0.94)
+                }))
+                .child(
+                    text(detail)
+                        .font(font_style(9.5, 440.0))
+                        .color(ui_color(0x98a1b2, 0.90)),
+                ),
+        )
+        .child(
+            el().w(30.0)
+                .h(16.0)
+                .radius(8.0)
+                .fill(if on {
+                    ui_color(0xffcb52, 0.85)
+                } else {
+                    ui_color(0xffffff, 0.14)
+                })
+                .child(
+                    el().absolute(knob_x, 2.0)
+                        .size(12.0, 12.0)
+                        .radius(6.0)
+                        .fill(ui_color(0xfff8e6, 1.0)),
+                ),
+        )
+}
+
+/// Floating glass Raycast Inspector + Tier 1 render toggles (Scene 3).
+fn build_tier1_lab_card(s: &AppState) -> El {
+    let lab = &s.lab;
+    let subtle_border = ui_color(0xffffff, 0.10);
+    let fg = ui_color(0xf5f7fa, 1.0);
+    let fg_muted = ui_color(0x98a1b2, 0.92);
+
+    let (mode, readout) = match (lab.hover, lab.pinned) {
+        (Some(h), _) => ("Hover", Some(h)),
+        (None, Some(p)) => ("Click", Some(p)),
+        (None, None) => ("Idle", None),
+    };
+    let dash = || String::from("—");
+    let rows: Vec<El> = match readout {
+        Some(r) if r.node.is_some() => vec![
+            inspector_row("inspector-mesh", "Mesh", r.name.to_string(), true),
+            inspector_row(
+                "inspector-face",
+                "Face",
+                r.face_index
+                    .map_or_else(|| String::from("analytic"), |f| format!("#{f}")),
+                false,
+            ),
+            inspector_row("inspector-uv", "UV", fmt_vec2(r.uv), false),
+            inspector_row("inspector-normal", "Normal", fmt_vec3(r.normal), false),
+            inspector_row("inspector-point", "Point", fmt_vec3(r.point), false),
+            inspector_row(
+                "inspector-distance",
+                "Distance",
+                format!("{:.2}", r.distance),
+                false,
+            ),
+        ],
+        Some(r) => vec![
+            inspector_row("inspector-mesh", "Mesh", r.name.to_string(), false),
+            inspector_row("inspector-face", "Face", dash(), false),
+            inspector_row("inspector-uv", "UV", dash(), false),
+            inspector_row("inspector-normal", "Normal", dash(), false),
+        ],
+        None => vec![
+            text("Hover or click a sculpture to raycast its exact triangle.")
+                .font(font_style(10.5, 440.0))
+                .color(fg_muted),
+        ],
+    };
+    let last_click = lab.pinned.map_or_else(
+        || String::from("Last click: —"),
+        |p| match p.face_index {
+            Some(f) => format!("Last click: {} · face #{f}", p.name),
+            None => format!("Last click: {}", p.name),
+        },
+    );
+
+    occlude_3d(
+        col()
+            .key("lab-inspector-card")
+            .w(SLIDER_TRACK_W + 44.0)
+            .px(14.0)
+            .py(13.0)
+            .gap(9.0)
+            .radius(15.0)
+            .fill(ui_color(0x090b10, 0.84))
+            .border(1.0, ui_color(0xffe8af, 0.18))
+            .box_shadow(glass_shadow())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text("Raycast Inspector")
+                            .font(font_style(11.5, 680.0))
+                            .color(fg)
+                            .grow(1.0),
+                    )
+                    .child(
+                        row()
+                            .px(7.0)
+                            .py(2.0)
+                            .radius(999.0)
+                            .fill(ui_color(0xffcb52, 0.14))
+                            .border(1.0, ui_color(0xffcb52, 0.40))
+                            .child(
+                                text(mode)
+                                    .font(font_style(9.5, 620.0))
+                                    .color(ui_color(0xffe69c, 1.0)),
+                            ),
+                    ),
+            )
+            .child(col().w_full().gap(5.0).children(rows))
+            .child(
+                text(last_click)
+                    .key("inspector-last-click")
+                    .font(font_style(10.0, 460.0))
+                    .color(fg_muted),
+            )
+            .child(el().w_full().h(1.0).fill(subtle_border))
+            .child(
+                text("Tier 1 Render Toggles")
+                    .font(font_style(10.5, 560.0))
+                    .color(fg_muted),
+            )
+            .child(
+                col().w_full().gap(5.0).children(
+                    [
+                        (
+                            "lab-toggle-shadows",
+                            "Shadows",
+                            "PCF directional + spot shadow atlas",
+                            LabToggle::Shadows,
+                        ),
+                        (
+                            "lab-toggle-wireframe",
+                            "Wireframe",
+                            "LineSegments edges + wireframe material",
+                            LabToggle::Wireframe,
+                        ),
+                        (
+                            "lab-toggle-glass",
+                            "Glass / Shader",
+                            "Glass shells + animated WGSL plasma",
+                            LabToggle::GlassShader,
+                        ),
+                        (
+                            "lab-toggle-particles",
+                            "Particles",
+                            "Additive Points field + glow Sprites",
+                            LabToggle::Particles,
+                        ),
+                    ]
+                    .map(|(key, label, detail, t)| {
+                        lab_toggle(key, label, detail, lab.toggle_state(t), t)
+                    }),
+                ),
+            ),
+    )
+}
+
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let bg = ui_color(
         match s.scene {
             SceneKind::Relic => RELIC_BG_HEX,
             SceneKind::Materials => MATERIALS_BG_HEX,
+            SceneKind::Tier1 => TIER1_BG_HEX,
         },
         1.0,
     );
@@ -1646,6 +2447,13 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             "2",
             s.scene == SceneKind::Materials,
             |s: &mut AppState| s.set_scene(SceneKind::Materials),
+        ))
+        .child(scene_segment(
+            "tab-tier1",
+            "Tier 1 Lab",
+            "3",
+            s.scene == SceneKind::Tier1,
+            |s: &mut AppState| s.set_scene(SceneKind::Tier1),
         ));
 
     let status_dot_color = match s.scene {
@@ -1657,6 +2465,13 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         SceneKind::Materials => {
             let sel = &s.gallery.swatches[s.gallery.selected];
             format!("Editing  {}", sel.name)
+        }
+        SceneKind::Tier1 => {
+            let lights = 2
+                + s.lab.scene.spot_lights().len()
+                + s.lab.scene.point_lights().len()
+                + s.lab.scene.extra_directional_lights().len();
+            format!("{lights} lights  ·  {LAB_PARTICLES} particles")
         }
     };
     let status_pill = row()
@@ -1701,16 +2516,22 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .child(occlude_3d(status_pill)),
         );
 
-    // Scene 1 stays 100% sidebar-free; Scene 2 mounts the interactive PBR Material Studio card!
-    let middle_area = if s.scene == SceneKind::Materials {
-        row()
+    // Scene 1 stays 100% sidebar-free; Scene 2 mounts the interactive PBR Material Studio card;
+    // Scene 3 mounts the Raycast Inspector + Tier 1 toggle card.
+    let middle_area = match s.scene {
+        SceneKind::Materials => row()
             .w_full()
             .grow(1.0)
             .center_y()
             .child(el().grow(1.0))
-            .child(build_materials_studio_card(s))
-    } else {
-        el().w_full().grow(1.0)
+            .child(build_materials_studio_card(s)),
+        SceneKind::Tier1 => row()
+            .w_full()
+            .grow(1.0)
+            .center_y()
+            .child(el().grow(1.0))
+            .child(build_tier1_lab_card(s)),
+        SceneKind::Relic => el().w_full().grow(1.0),
     };
 
     let mut dock = row()
@@ -1802,6 +2623,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Text(k) if k == "2" => {
             s.set_scene(SceneKind::Materials);
+            true
+        }
+        Key::Text(k) if k == "3" => {
+            s.set_scene(SceneKind::Tier1);
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("x") => {
@@ -1941,7 +2766,259 @@ fn scene_materials_custom(s: &mut AppState) {
     }
 }
 
+/// Aims a ray from the current camera eye at `target` (exact, independent of viewport size).
+fn eye_ray(s: &AppState, target: Vec3) -> Ray {
+    let origin = s.rig.eye();
+    Ray {
+        origin,
+        dir: (target - origin).normalize_or(Vec3::NEG_Z),
+    }
+}
+
+fn scene_tier1(s: &mut AppState) {
+    s.set_scene(SceneKind::Tier1);
+    let (focus, yaw, pitch, distance, _) = SceneKind::Tier1.home_camera();
+    s.rig.snap_to(focus, yaw, pitch, distance);
+    // Pin an exact torus-ring hit so the Raycast Inspector shows face / UV / normal readouts.
+    let ray = eye_ray(s, s.lab.torus_ring_point());
+    let readout = s.lab.pick(&ray);
+    s.lab.pinned = Some(readout);
+    s.lab.hover = Some(readout);
+}
+
+fn scene_tier1_wireframe(s: &mut AppState) {
+    scene_tier1(s);
+    s.lab.toggle(LabToggle::Wireframe);
+}
+
+/// Scene requested on the command line (`--scene 1|2|3`, `--tier1`) for the windowed app.
+static START_SCENE: OnceLock<SceneKind> = OnceLock::new();
+
+fn initial_state() -> AppState {
+    let mut s = AppState::default();
+    if let Some(&scene) = START_SCENE.get() {
+        s.set_scene(scene);
+        let (focus, yaw, pitch, distance, _) = scene.home_camera();
+        s.rig.snap_to(focus, yaw, pitch, distance);
+    }
+    s
+}
+
+/// Parsed `rune-embed` command line. Flags it does not own pass through to Rune's tooling.
+#[derive(Debug, PartialEq)]
+struct CliArgs {
+    snap: Option<PathBuf>,
+    ui_snap: Option<String>,
+    scene: Option<SceneKind>,
+    size: (u32, u32),
+    passthrough: Vec<String>,
+}
+
+fn parse_scene_arg(value: &str) -> Option<SceneKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "sculpture" | "relic" => Some(SceneKind::Relic),
+        "2" | "materials" => Some(SceneKind::Materials),
+        "3" | "tier1" | "tier-1" | "lab" => Some(SceneKind::Tier1),
+        _ => None,
+    }
+}
+
+fn parse_size_arg(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((16..=8192).contains(&w) && (16..=8192).contains(&h)).then_some((w, h))
+}
+
+fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
+    let mut cli = CliArgs {
+        snap: None,
+        ui_snap: None,
+        scene: None,
+        size: (1408, 768),
+        passthrough: Vec::new(),
+    };
+    let mut it = argv.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--snap" => {
+                let path = it.next().ok_or("--snap needs a PATH")?;
+                cli.snap = Some(PathBuf::from(path));
+            }
+            "--ui-snap" => cli.ui_snap = Some(it.next().ok_or("--ui-snap needs a PATH")?),
+            "--tier1" => cli.scene = Some(SceneKind::Tier1),
+            "--scene" => {
+                let value = it.next().ok_or("--scene needs a value")?;
+                match parse_scene_arg(&value) {
+                    Some(kind) => cli.scene = Some(kind),
+                    // Rune snapshot scenes such as `shattered` / `materials-custom`.
+                    None => cli.passthrough.extend([arg, value]),
+                }
+            }
+            "--size" => {
+                let value = it.next().ok_or("--size needs WxH")?;
+                cli.size = parse_size_arg(&value).ok_or_else(|| format!("bad --size {value}"))?;
+                cli.passthrough.extend([arg, value]);
+            }
+            _ => cli.passthrough.push(arg),
+        }
+    }
+    Ok(cli)
+}
+
+/// CRC-32 (IEEE) over the concatenation of `parts`, as required by PNG chunks.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut table = [0_u32; 256];
+    for (n, slot) in table.iter_mut().enumerate() {
+        let mut c = n as u32;
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *slot = c;
+    }
+    let mut crc = 0xffff_ffff_u32;
+    for part in parts {
+        for &byte in *part {
+            crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// Wraps `raw` in a zlib stream of uncompressed (stored) deflate blocks.
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = 65_535;
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / BLOCK * 5 + 16);
+    out.extend_from_slice(&[0x78, 0x01]);
+    if raw.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    let mut blocks = raw.chunks(BLOCK).peekable();
+    while let Some(block) = blocks.next() {
+        out.push(u8::from(blocks.peek().is_none()));
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for &byte in raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Dependency-free 8-bit RGBA PNG encoder for `--snap` (tightly packed, top row first).
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let row = width as usize * 4;
+    if row == 0 || rgba.len() != row * height as usize {
+        return Err(format!(
+            "expected {width}x{height} RGBA8 ({} bytes), got {}",
+            row * height as usize,
+            rgba.len()
+        ));
+    }
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgba.chunks_exact(row) {
+        raw.push(0); // filter: None
+        raw.extend_from_slice(line);
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, adaptive, no interlace
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (tag, data) in [
+        (*b"IHDR", ihdr),
+        (*b"IDAT", zlib_stored(&raw)),
+        (*b"IEND", Vec::new()),
+    ] {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(&tag);
+        png.extend_from_slice(&data);
+        png.extend_from_slice(&crc32(&[&tag, &data]).to_be_bytes());
+    }
+    Ok(png)
+}
+
+/// Renders the 3D viewport of `scene` headlessly (no window) and writes it to `out` as PNG.
+fn run_headless_snap(out: &Path, scene: SceneKind, size: (u32, u32)) -> Result<(), Box<dyn Error>> {
+    let gpu = GpuContext::headless()?;
+    let target = OffscreenTarget::new(&gpu.device, size.0, size.1, TargetFormats::default());
+    let mut renderer = Renderer::new(&gpu.device, target.formats());
+
+    let mut state = AppState::default();
+    state.set_scene(scene);
+    let (focus, yaw, pitch, distance, _) = scene.home_camera();
+    state.rig.snap_to(focus, yaw, pitch, distance);
+    for _ in 0..24 {
+        state.step(1.0 / 60.0);
+    }
+
+    let camera = state.rig.camera(target.aspect());
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        state.active_scene(),
+        &camera,
+        &target,
+    );
+    let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
+    let png = encode_png(target.width(), target.height(), &rgba)?;
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(out, png)?;
+    println!(
+        "wrote {} ({}x{}, scene={scene:?})",
+        out.display(),
+        target.width(),
+        target.height()
+    );
+    Ok(())
+}
+
 fn main() {
+    let cli = match parse_cli(std::env::args().skip(1).collect()) {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!(
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene 1|2|3] [--tier1] [--size WxH]"
+            );
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(out) = &cli.snap {
+        let scene = cli.scene.unwrap_or(SceneKind::Relic);
+        if let Err(e) = run_headless_snap(out, scene, cli.size) {
+            eprintln!("rune-embed: --snap failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(scene) = cli.scene {
+        let _ = START_SCENE.set(scene);
+    }
+    // `--ui-snap PATH` keeps Rune's full-window (HUD + composited 3D) headless snapshot.
+    let mut rune_args = cli.passthrough;
+    if let Some(path) = cli.ui_snap {
+        if let Some(scene) = cli.scene {
+            let name = match scene {
+                SceneKind::Relic => "sculpture",
+                SceneKind::Materials => "materials",
+                SceneKind::Tier1 => "tier1",
+            };
+            rune_args.extend(["--scene".to_string(), name.to_string()]);
+        }
+        rune_args.extend(["--snap".to_string(), path]);
+    }
+
     let spec = AppSpec::<AppState> {
         on_key: Some(on_key),
         scenes: &[
@@ -1949,15 +3026,20 @@ fn main() {
             ("shattered", scene_shattered),
             ("materials", scene_materials),
             ("materials-custom", scene_materials_custom),
+            ("tier1", scene_tier1),
+            ("tier1-wireframe", scene_tier1_wireframe),
         ],
         ..AppSpec::new(
             "Relic × Rune — Zero-Copy 3D Studio",
             (1408.0, 768.0),
-            AppState::default,
+            initial_state,
             view,
         )
     };
-    App::new(spec).compositor(RelicCompositor::default()).run();
+    App::new(spec)
+        .args(rune_args)
+        .compositor(RelicCompositor::default())
+        .run();
 }
 
 #[cfg(test)]
@@ -2148,5 +3230,282 @@ mod tests {
         click(&mut rt, "btn-reset-preset");
         assert!(!rt.state.gallery.swatches[2].is_modified());
         assert_eq!(rt.state.gallery.swatches[2].live_material, factory_mat);
+    }
+
+    fn mesh_entry(scene: &Scene, node: NodeId) -> &MeshEntry {
+        scene
+            .meshes()
+            .iter()
+            .find(|m| m.node == node)
+            .expect("mesh entry in scene")
+    }
+
+    /// Hovers then clicks viewport-local `(sx, sy)` through the real Rune pointer pipeline.
+    fn hover_and_click(rt: &mut Runtime<AppState>, origin: [f32; 2], local: [f32; 2]) {
+        let (x, y) = (origin[0] + local[0], origin[1] + local[1]);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn tier1_lab_raycast_inspector_misses_torus_hole_hits_ring_and_toggles_mutate_scene() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
+        rt.frame(0.0);
+
+        click(&mut rt, "tab-tier1");
+        assert_eq!(rt.state.scene, SceneKind::Tier1);
+        assert!(
+            rt.find("lab-inspector-card").is_some(),
+            "floating glass Raycast Inspector card appears in Scene 3"
+        );
+        assert!(rt.find("materials-floating-card").is_none());
+        for _ in 0..40 {
+            rt.state.step(0.05);
+        }
+        rt.frame(1.0 / 60.0);
+
+        let torus = rt.state.lab.torus();
+        let (rect, _) = rt.presented(VIEWPORT_KEY).expect("3D viewport laid out");
+        let [rx, ry, rw, rh] = rect;
+        let cam = rt.state.rig.camera(rw / rh);
+
+        // 1. Exact geometry: a ray straight down the torus axis threads the hole (the torus AABB
+        // contains this ray, so only exact triangle picking can report the miss).
+        let hole = rt.state.lab.torus_hole_center();
+        let axial = Ray {
+            origin: hole + Vec3::Z * 6.0,
+            dir: Vec3::NEG_Z,
+        };
+        assert_ne!(
+            rt.state.lab.scene.pick(&axial).map(|h| h.tag),
+            Some(torus),
+            "axial ray through the torus hole must miss the torus"
+        );
+
+        // 2. Click through the hole in the viewport: the inspector reports floor/background.
+        let [hx, hy] = cam
+            .project_to_screen(hole, rw, rh)
+            .expect("torus hole projects into the viewport");
+        hover_and_click(&mut rt, [rx, ry], [hx, hy]);
+        let through = rt.state.lab.pinned.expect("click recorded a raycast");
+        assert_ne!(
+            through.node,
+            Some(torus),
+            "clicking the hole missed the torus"
+        );
+        assert_ne!(through.name, "Torus");
+
+        // 3. Click the torus ring: exact triangle hit with face index, UV in [0,1], unit normal.
+        let ring = rt.state.lab.torus_ring_point();
+        let [tx, ty] = cam
+            .project_to_screen(ring, rw, rh)
+            .expect("torus ring projects into the viewport");
+        hover_and_click(&mut rt, [rx, ry], [tx, ty]);
+        let hit = rt.state.lab.pinned.expect("click recorded a raycast");
+        assert_eq!(hit.node, Some(torus), "clicking the ring hits the torus");
+        assert_eq!(hit.name, "Torus");
+        assert!(
+            hit.face_index.is_some(),
+            "triangle-exact hit reports face_index"
+        );
+        assert!(
+            (0.0..=1.0).contains(&hit.uv.x) && (0.0..=1.0).contains(&hit.uv.y),
+            "uv {:?} within [0,1]",
+            hit.uv
+        );
+        assert!(
+            (hit.normal.length() - 1.0).abs() < 1e-3,
+            "normal {:?} is unit length",
+            hit.normal
+        );
+        let view_ray = cam.screen_ray(tx, ty, rw, rh);
+        assert!(
+            hit.normal.dot(view_ray.dir) < 0.0,
+            "front-face normal points back toward the camera"
+        );
+        // The hit lies on the tube surface: `LAB_TORUS_TUBE` from the ring centerline circle.
+        let local = rt
+            .state
+            .lab
+            .scene
+            .world_matrix(torus)
+            .inverse()
+            .transform_point3(hit.point);
+        let ring_dist = (Vec2::new(local.x, local.y).length() - LAB_TORUS_RADIUS).hypot(local.z);
+        assert!(
+            (ring_dist - LAB_TORUS_TUBE).abs() < 0.02,
+            "hit point is on the tube surface (dist {ring_dist})"
+        );
+        assert!(rt.find("inspector-face").is_some());
+        assert_eq!(rt.state.hovered_node, Some(torus));
+
+        // 4. Toggles — each one mutates the live `Scene` immediately.
+        let sun_shadow = |rt: &Runtime<AppState>| rt.state.lab.scene.directional_light.cast_shadow;
+        assert!(sun_shadow(&rt));
+        click(&mut rt, "lab-toggle-shadows");
+        assert!(!rt.state.lab.shadows);
+        assert!(!sun_shadow(&rt));
+        assert!(
+            rt.state
+                .lab
+                .scene
+                .spot_lights()
+                .iter()
+                .all(|l| !l.cast_shadow)
+        );
+        click(&mut rt, "lab-toggle-shadows");
+        assert!(sun_shadow(&rt));
+        assert!(
+            rt.state
+                .lab
+                .scene
+                .spot_lights()
+                .iter()
+                .all(|l| l.cast_shadow)
+        );
+
+        let wire = rt.state.lab.sculptures[Tier1Lab::TORUS].wire;
+        assert!(!rt.state.lab.scene.graph().world_visible(wire));
+        click(&mut rt, "lab-toggle-wireframe");
+        assert!(rt.state.lab.wireframe);
+        rt.state.step(0.05);
+        assert!(mesh_entry(&rt.state.lab.scene, torus).material.wireframe);
+        assert!(rt.state.lab.scene.graph().world_visible(wire));
+        click(&mut rt, "lab-toggle-wireframe");
+        assert!(!mesh_entry(&rt.state.lab.scene, torus).material.wireframe);
+
+        // Glass / Shader off: the plasma hologram vanishes from rendering *and* picking.
+        let plasma = rt.state.lab.plasma;
+        let plasma_ray = eye_ray(&rt.state, rt.state.lab.scene.world_position(plasma));
+        assert_eq!(rt.state.lab.pick(&plasma_ray).node, Some(plasma));
+        click(&mut rt, "lab-toggle-glass");
+        assert!(!rt.state.lab.glass_shader);
+        assert!(!rt.state.lab.scene.graph().world_visible(plasma));
+        assert!(
+            rt.state
+                .lab
+                .glass_shells
+                .iter()
+                .all(|&g| !rt.state.lab.scene.graph().world_visible(g))
+        );
+        assert_ne!(rt.state.lab.pick(&plasma_ray).node, Some(plasma));
+        click(&mut rt, "lab-toggle-glass");
+        assert_eq!(rt.state.lab.pick(&plasma_ray).node, Some(plasma));
+
+        let particles = rt.state.lab.particles;
+        assert!(rt.state.lab.scene.graph().world_visible(particles));
+        click(&mut rt, "lab-toggle-particles");
+        assert!(!rt.state.lab.particles_on);
+        assert!(!rt.state.lab.scene.graph().world_visible(particles));
+        assert!(
+            rt.state
+                .lab
+                .rim_beacons
+                .iter()
+                .all(|&b| !rt.state.lab.scene.graph().world_visible(b))
+        );
+        click(&mut rt, "lab-toggle-particles");
+        assert!(rt.state.lab.scene.graph().world_visible(particles));
+        for t in [
+            LabToggle::Shadows,
+            LabToggle::Wireframe,
+            LabToggle::GlassShader,
+            LabToggle::Particles,
+        ] {
+            assert_eq!(
+                rt.state.lab.toggle_state(t),
+                t != LabToggle::Wireframe,
+                "{t:?} restored to its default"
+            );
+        }
+
+        // 5. Leaving the lab unmounts the card; key `3` brings it back.
+        click(&mut rt, "tab-sculpture");
+        assert_eq!(rt.state.scene, SceneKind::Relic);
+        assert!(rt.find("lab-inspector-card").is_none());
+        rt.on_key = Some(on_key);
+        rt.key(KeyEvent {
+            key: Key::Text("3".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.scene, SceneKind::Tier1);
+        assert!(rt.find("lab-inspector-card").is_some());
+    }
+
+    #[test]
+    fn tier1_lab_scene_exercises_every_tier1_primitive() {
+        let lab = Tier1Lab::new();
+        let scene = &lab.scene;
+        assert!(scene.hemisphere_light.is_some());
+        assert!(scene.directional_light.cast_shadow);
+        assert_eq!(scene.point_lights().len(), 3);
+        assert_eq!(scene.spot_lights().len(), 1);
+        assert!(scene.textures().len() >= 6);
+        assert_eq!(scene.sprites().len(), 9);
+        assert!(
+            scene
+                .sprites()
+                .iter()
+                .all(|s| s.texture.is_some() && !s.pickable)
+        );
+        assert_eq!(scene.points()[0].positions.len(), LAB_PARTICLES);
+        assert!(scene.lines().len() >= 5, "grid + 4 wireframe overlays");
+        let shader = mesh_entry(scene, lab.plasma)
+            .shader
+            .as_ref()
+            .expect("plasma uses a ShaderMaterial");
+        assert!(shader.is_fragment_only);
+        let glass = mesh_entry(scene, lab.glass_shells[0]).material;
+        assert!(glass.is_transparent());
+        let torus = mesh_entry(scene, lab.torus()).material;
+        assert!(torus.albedo_map.is_some() && torus.normal_map.is_some());
+        assert!(torus.roughness_map.is_some());
+    }
+
+    #[test]
+    fn cli_parses_snap_scene_and_passes_rune_flags_through() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let cli = parse_cli(args(&["--snap", "out.png", "--scene", "3"])).expect("valid");
+        assert_eq!(cli.snap, Some(PathBuf::from("out.png")));
+        assert_eq!(cli.scene, Some(SceneKind::Tier1));
+        assert!(cli.passthrough.is_empty());
+
+        let cli = parse_cli(args(&[
+            "--tier1",
+            "--size",
+            "640x360",
+            "--scene",
+            "shattered",
+        ]))
+        .expect("valid");
+        assert_eq!(cli.scene, Some(SceneKind::Tier1));
+        assert_eq!(cli.size, (640, 360));
+        assert_eq!(
+            cli.passthrough,
+            args(&["--size", "640x360", "--scene", "shattered"])
+        );
+        assert!(parse_cli(args(&["--snap"])).is_err());
+        let ui = parse_cli(args(&["--ui-snap", "ui.png", "--scene", "2"])).expect("valid");
+        assert_eq!(ui.ui_snap.as_deref(), Some("ui.png"));
+        assert_eq!((ui.snap, ui.scene), (None, Some(SceneKind::Materials)));
+        assert!(parse_cli(args(&["--size", "0x0"])).is_err());
+    }
+
+    #[test]
+    fn png_encoder_emits_valid_chunks_and_rejects_bad_buffers() {
+        let png = encode_png(2, 1, &[255, 0, 0, 255, 0, 255, 0, 128]).expect("valid buffer");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        // Well-known CRC of the empty IEND chunk.
+        assert_eq!(&png[png.len() - 4..], &[0xae, 0x42, 0x60, 0x82]);
+        assert!(encode_png(2, 2, &[0; 8]).is_err());
     }
 }

@@ -1,51 +1,469 @@
-//! High-level Three.js-style [`Renderer`] driving automatic instanced mesh batching and 3D
-//! ribbons from a [`relic_core::Scene`].
+//! High-level Three.js-style [`Renderer`] driving a complete Tier-1 pipeline from a
+//! [`relic_core::Scene`]: hardware-instanced PBR meshes for every [`Geometry`], cached
+//! [`relic_core::Texture2D`] material maps, multi-light lighting with a 2D PCF [`ShadowAtlas`],
+//! custom WGSL [`relic_core::ShaderMaterial`] meshes, back-to-front sorted transparency,
+//! [`relic_core::Sprite`] billboards, [`relic_core::LineSegments`] and wireframes, GPU
+//! [`relic_core::Points`], and 3D ribbons.
+//!
+//! # Frame structure
+//!
+//! 1. **Shadow pass** ([`Renderer::encode_shadows`]): every opaque shadow-casting
+//!    [`relic_core::StandardMaterial`] mesh is rendered into one tile of the shadow atlas per
+//!    shadow-casting light (up to [`MAX_SHADOW_MAPS`]).
+//! 2. **Opaque phase**: opaque PBR batches (grouped by geometry, pipeline permutation, and
+//!    material textures), opaque custom-shader meshes, then opaque lines and wireframes.
+//! 3. **Transparent phase**: translucent PBR meshes, translucent custom-shader meshes, and sprites
+//!    sorted **back-to-front** along the camera's forward axis (adjacent compatible draws are
+//!    coalesced without changing order), followed by translucent lines, point clouds, and ribbons.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
-use relic_core::{Camera, Geometry, MeshData, RibbonCurve, Scene};
+use glam::{Mat4, Quat, Vec2, Vec3};
+use relic_core::{
+    BlendMode, Camera, DirectionalLight, Geometry, MeshData, MeshEntry, RibbonCurve, Scene,
+    ShaderMaterial, StandardMaterial, TextureFilter, TextureId, TextureWrap,
+};
 
 use crate::blit::{BlitPass, BlitSource};
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
-use crate::mesh::{InstanceData, InstancedMeshPass, Lighting};
+use crate::line::{LineBlend, LinePass, LineVertex};
+use crate::mesh::{
+    GpuBlendMode, GpuLight, InstanceData, InstancedMeshPass, MAX_LIGHTS, MeshPipelineKey,
+    SceneLighting,
+};
+use crate::points::{PointInstance, PointsPass};
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
+use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
+use crate::shadow::{
+    MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, directional_shadow_matrix, spot_shadow_matrix,
+};
+use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
+use crate::texture::{DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
 
 /// Alias for [`Renderer`].
 pub type SceneRenderer = Renderer;
 
+/// Stacks of the shared unit sphere used by every [`Geometry::Sphere`] instance.
+const SPHERE_STACKS: u32 = 44;
+/// Slices of the shared unit sphere used by every [`Geometry::Sphere`] instance.
+const SPHERE_SLICES: u32 = 68;
+/// Frames a cached GPU resource (texture, bind group, geometry batch) may stay unused before
+/// it is evicted.
+const EVICT_AFTER_FRAMES: u64 = 240;
+/// Minimum bounding radius of an auto-fitted directional shadow frustum.
+const MIN_SHADOW_RADIUS: f32 = 2.5;
+/// Near plane of spot-light shadow frusta.
+const SPOT_SHADOW_NEAR: f32 = 0.15;
+/// Points-pass viewport used until a target size is known (see [`Renderer::set_viewport_size`]).
+const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
+
+/// Instancing bucket: meshes with equal keys share one [`InstancedMeshPass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GeoKey {
+    Box,
+    Sphere,
+    Plane,
+    Cylinder {
+        top: u32,
+        bottom: u32,
+        height: u32,
+        segments: u32,
+        open: bool,
+    },
+    Cone {
+        radius: u32,
+        height: u32,
+        segments: u32,
+        open: bool,
+    },
+    Torus {
+        radius: u32,
+        tube: u32,
+        radial: u32,
+        tubular: u32,
+    },
+    Capsule {
+        radius: u32,
+        length: u32,
+        cap: u32,
+        radial: u32,
+    },
+    /// Keyed by `Arc` pointer; the cache keeps the `Arc` alive so the address cannot be reused.
+    Custom(usize),
+}
+
+impl GeoKey {
+    fn of(geometry: &Geometry) -> Self {
+        match geometry {
+            Geometry::Box(_) => Self::Box,
+            Geometry::Sphere { .. } => Self::Sphere,
+            Geometry::Plane(_) => Self::Plane,
+            Geometry::Cylinder {
+                radius_top,
+                radius_bottom,
+                height,
+                radial_segments,
+                open_ended,
+            } => Self::Cylinder {
+                top: radius_top.to_bits(),
+                bottom: radius_bottom.to_bits(),
+                height: height.to_bits(),
+                segments: *radial_segments,
+                open: *open_ended,
+            },
+            Geometry::Cone {
+                radius,
+                height,
+                radial_segments,
+                open_ended,
+            } => Self::Cone {
+                radius: radius.to_bits(),
+                height: height.to_bits(),
+                segments: *radial_segments,
+                open: *open_ended,
+            },
+            Geometry::Torus {
+                radius,
+                tube,
+                radial_segments,
+                tubular_segments,
+            } => Self::Torus {
+                radius: radius.to_bits(),
+                tube: tube.to_bits(),
+                radial: *radial_segments,
+                tubular: *tubular_segments,
+            },
+            Geometry::Capsule {
+                radius,
+                length,
+                cap_segments,
+                radial_segments,
+            } => Self::Capsule {
+                radius: radius.to_bits(),
+                length: length.to_bits(),
+                cap: *cap_segments,
+                radial: *radial_segments,
+            },
+            Geometry::Custom(mesh) => Self::Custom(Arc::as_ptr(mesh) as usize),
+        }
+    }
+
+    /// Box, sphere, and plane batches are shared unit meshes that are never evicted.
+    fn is_persistent(self) -> bool {
+        matches!(self, Self::Box | Self::Sphere | Self::Plane)
+    }
+}
+
+/// Mesh uploaded for a [`GeoKey`]: unit meshes for boxes/spheres/planes (scaled per instance),
+/// exact meshes for every other geometry.
+fn base_mesh(geometry: &Geometry) -> Arc<MeshData> {
+    match geometry {
+        Geometry::Box(_) => Arc::new(MeshData::unit_box()),
+        Geometry::Sphere { .. } => Arc::new(MeshData::unit_sphere(SPHERE_STACKS, SPHERE_SLICES)),
+        Geometry::Plane(_) => Arc::new(MeshData::unit_plane()),
+        Geometry::Custom(mesh) => Arc::clone(mesh),
+        other => Arc::new(other.to_mesh_data()),
+    }
+}
+
+/// Local scale mapping [`base_mesh`] onto the authored geometry dimensions.
+fn base_scale(geometry: &Geometry) -> Vec3 {
+    match geometry {
+        Geometry::Box(size) => *size,
+        Geometry::Sphere { radius, .. } => Vec3::splat(*radius),
+        Geometry::Plane(ext) => Vec3::new(ext.x, 1.0, ext.y),
+        _ => Vec3::ONE,
+    }
+}
+
+/// Resolved GPU texture `content_id`s for the albedo, normal, roughness, and emissive slots.
+type MatTexKey = [Option<u64>; 4];
+
+const NO_TEXTURES: MatTexKey = [None; 4];
+
+fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
+    let blend = match material.blend_mode {
+        BlendMode::Additive => GpuBlendMode::Additive,
+        BlendMode::Alpha => GpuBlendMode::Alpha,
+        BlendMode::Opaque if material.opacity < 1.0 => GpuBlendMode::Alpha,
+        BlendMode::Opaque => GpuBlendMode::Opaque,
+    };
+    MeshPipelineKey::new(blend, material.depth_write, material.double_sided)
+}
+
+fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
+    let blend = match shader.blend_mode {
+        BlendMode::Additive => GpuBlendMode::Additive,
+        BlendMode::Alpha => GpuBlendMode::Alpha,
+        BlendMode::Opaque => GpuBlendMode::Opaque,
+    };
+    MeshPipelineKey::new(blend, shader.depth_write, shader.double_sided)
+}
+
+fn line_blend(mode: BlendMode) -> LineBlend {
+    match mode {
+        BlendMode::Opaque => LineBlend::Opaque,
+        BlendMode::Alpha => LineBlend::Alpha,
+        BlendMode::Additive => LineBlend::Additive,
+    }
+}
+
+fn gpu_wrap(wrap: TextureWrap) -> GpuWrapMode {
+    match wrap {
+        TextureWrap::Repeat => GpuWrapMode::Repeat,
+        TextureWrap::ClampToEdge => GpuWrapMode::ClampToEdge,
+        TextureWrap::MirrorRepeat => GpuWrapMode::MirrorRepeat,
+    }
+}
+
+fn gpu_filter(filter: TextureFilter) -> GpuFilterMode {
+    match filter {
+        TextureFilter::Linear => GpuFilterMode::Linear,
+        TextureFilter::Nearest => GpuFilterMode::Nearest,
+    }
+}
+
+/// One cached instanced geometry batch.
+#[derive(Debug)]
+struct GeoBatch {
+    pass: InstancedMeshPass,
+    _mesh: Arc<MeshData>,
+    instances: Vec<InstanceData>,
+    /// Opaque shadow casters occupy `instances[0..shadow_casters]`.
+    shadow_casters: u32,
+    /// Bevel highlight applied to this batch (box batches only).
+    bevel: bool,
+    last_used: u64,
+}
+
+/// A cached GPU value tagged with the frame it was last referenced in.
+#[derive(Debug)]
+struct Cached<T> {
+    value: T,
+    last_used: u64,
+}
+
+impl<T> Cached<T> {
+    fn new(value: T, frame: u64) -> Self {
+        Self {
+            value,
+            last_used: frame,
+        }
+    }
+}
+
+/// GPU texture cache keyed by [`relic_core::Texture2D::content_id`].
+#[derive(Debug, Default)]
+struct TextureCache {
+    map: HashMap<u64, Cached<GpuTexture2D>>,
+}
+
+impl TextureCache {
+    /// Uploads (on first use) and returns the `content_id` of the texture registered at `id`.
+    fn resolve(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: Option<TextureId>,
+        frame: u64,
+    ) -> Option<u64> {
+        let tex = scene.texture(id?)?;
+        let key = tex.content_id();
+        let entry = self.map.entry(key).or_insert_with(|| {
+            let desc = GpuTextureDesc::new(tex.width(), tex.height(), tex.srgb())
+                .with_label("relic-scene-texture")
+                .with_wrap(gpu_wrap(tex.wrap()))
+                .with_filter(gpu_filter(tex.filter()));
+            Cached::new(GpuTexture2D::new(device, queue, desc, tex.rgba()), frame)
+        });
+        entry.last_used = frame;
+        Some(key)
+    }
+
+    fn get(&self, key: Option<u64>) -> Option<&GpuTexture2D> {
+        self.map.get(&key?).map(|c| &c.value)
+    }
+}
+
+/// One instanced PBR draw (`range` into a batch's instance buffer).
+#[derive(Clone, Debug, PartialEq)]
+struct MeshDraw {
+    key: GeoKey,
+    range: Range<u32>,
+    pipeline: MeshPipelineKey,
+    tex: MatTexKey,
+}
+
+/// One line draw (`range` into the line vertex buffer).
+#[derive(Clone, Debug, PartialEq)]
+struct LineDraw {
+    range: Range<u32>,
+    blend: LineBlend,
+    depth_write: bool,
+}
+
+/// One billboard or particle draw (`range` into the sprite or points instance buffer).
+#[derive(Clone, Debug, PartialEq)]
+struct PrimDraw {
+    range: Range<u32>,
+    tex: Option<u64>,
+    additive: bool,
+    depth_write: bool,
+}
+
+/// One draw of the back-to-front sorted transparent phase.
+#[derive(Clone, Debug, PartialEq)]
+enum SortedDraw {
+    Mesh(MeshDraw),
+    Shader(Range<usize>),
+    Sprite(PrimDraw),
+}
+
+/// Per-frame PBR mesh record before instance-buffer assignment.
+#[derive(Clone, Copy, Debug)]
+struct MeshItem {
+    key: GeoKey,
+    instance: InstanceData,
+    pipeline: MeshPipelineKey,
+    tex: MatTexKey,
+    cast_shadow: bool,
+}
+
+/// Per-frame custom-shader mesh record.
+#[derive(Clone, Copy, Debug)]
+struct ShaderItem {
+    key: GeoKey,
+    entry_index: usize,
+    world: Mat4,
+    pipeline: MeshPipelineKey,
+    tex: MatTexKey,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SortedKind {
+    Mesh(MeshItem),
+    Shader(ShaderItem),
+    Sprite(SpriteInstance, Option<u64>, bool, bool),
+}
+
+/// A transparent draw awaiting back-to-front sorting.
+#[derive(Clone, Copy, Debug)]
+struct SortedItem {
+    depth: f32,
+    order: usize,
+    kind: SortedKind,
+}
+
+/// A shadow slot assignment collected while building lights.
+#[derive(Clone, Copy, Debug)]
+struct ShadowAssignment {
+    light_index: usize,
+    view_proj: Mat4,
+    bias: f32,
+}
+
+/// Accumulates world-space bounds of shadow casters for directional auto-fitting.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    min: Vec3,
+    max: Vec3,
+    any: bool,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            min: Vec3::splat(f32::INFINITY),
+            max: Vec3::splat(f32::NEG_INFINITY),
+            any: false,
+        }
+    }
+}
+
+impl Bounds {
+    fn add_box(&mut self, world: Mat4, local_min: Vec3, local_max: Vec3) {
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { local_min.x } else { local_max.x },
+                if i & 2 == 0 { local_min.y } else { local_max.y },
+                if i & 4 == 0 { local_min.z } else { local_max.z },
+            );
+            let p = world.transform_point3(corner);
+            if p.is_finite() {
+                self.min = self.min.min(p);
+                self.max = self.max.max(p);
+                self.any = true;
+            }
+        }
+    }
+
+    fn sphere(&self) -> Option<(Vec3, f32)> {
+        self.any.then(|| {
+            (
+                (self.min + self.max) * 0.5,
+                (self.max - self.min).length() * 0.5,
+            )
+        })
+    }
+}
+
 /// High-level Three.js-style scene renderer.
 ///
-/// Evaluates a [`Scene`]'s transform hierarchy, lights, fog, [`relic_core::Mesh`] instances, and
-/// [`RibbonCurve`]s, automatically batching all boxes, spheres, planes, and custom meshes into
-/// hardware-instanced [`InstancedMeshPass`] draws.
+/// Evaluates a [`Scene`]'s transform hierarchy, lights, fog, textures, meshes, custom shaders,
+/// sprites, lines, point clouds, and [`RibbonCurve`]s, automatically batching meshes of equal
+/// geometry into hardware-instanced [`InstancedMeshPass`] draws, rendering shadow maps for up to
+/// [`MAX_SHADOW_MAPS`] shadow-casting lights, and sorting translucent surfaces back-to-front.
+///
+/// Opaque [`StandardMaterial`] meshes cast shadows (when [`MeshEntry::cast_shadow`] is set);
+/// translucent, wireframe, and custom-shader meshes do not.
 #[derive(Debug)]
 pub struct Renderer {
     formats: TargetFormats,
+    frame: u64,
+    viewport: [f32; 2],
     camera_binding: CameraBinding,
-    boxes: InstancedMeshPass,
-    spheres: InstancedMeshPass,
-    planes: InstancedMeshPass,
-    custom_passes: HashMap<usize, InstancedMeshPass>,
-    custom_order: Vec<usize>,
+    material_defaults: DefaultTextures,
+    batches: HashMap<GeoKey, GeoBatch>,
+    batch_order: Vec<GeoKey>,
+    textures: TextureCache,
+    material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
+    sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
+    points_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
+    edge_cache: HashMap<GeoKey, Cached<Arc<[[Vec3; 2]]>>>,
+    shader_meshes: HashMap<GeoKey, Cached<(u64, Arc<MeshData>)>>,
+    next_shader_mesh_id: u64,
+    shadow_atlas: ShadowAtlas,
+    shadow_pass: ShadowPass,
+    shadow_count: usize,
+    shader_pass: ShaderPass,
+    sprites: SpritePass,
+    lines: LinePass,
+    points: PointsPass,
     ribbons: RibbonPass,
-    box_instances: Vec<InstanceData>,
-    sphere_instances: Vec<InstanceData>,
-    plane_instances: Vec<InstanceData>,
-    custom_instances: HashMap<usize, (Arc<MeshData>, Vec<InstanceData>)>,
+    opaque_draws: Vec<MeshDraw>,
+    opaque_shader_count: usize,
+    sorted_draws: Vec<SortedDraw>,
+    opaque_line_draws: Vec<LineDraw>,
+    transparent_line_draws: Vec<LineDraw>,
+    points_draws: Vec<PrimDraw>,
+    line_verts: Vec<LineVertex>,
+    sprite_instances: Vec<SpriteInstance>,
+    point_instances: Vec<PointInstance>,
     ribbon_verts: Vec<RibbonVertex>,
 }
 
 impl Renderer {
     /// Creates a scene renderer for `formats` with generous default capacities
-    /// (`4096` boxes, `256` spheres, `128` planes, `8192` ribbon vertices).
+    /// (`4096` boxes, `256` spheres, `8192` ribbon vertices; every buffer grows on demand).
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
         Self::with_capacities(device, formats, 4096, 256, 8192)
     }
 
-    /// Creates a scene renderer with explicit instance/vertex capacities.
+    /// Creates a scene renderer with explicit initial instance/vertex capacities.
     pub fn with_capacities(
         device: &wgpu::Device,
         formats: TargetFormats,
@@ -54,23 +472,63 @@ impl Renderer {
         ribbon_vertex_capacity: usize,
     ) -> Self {
         let camera_binding = CameraBinding::new(device);
-        let boxes = InstancedMeshPass::boxes(device, formats, box_capacity);
-        let spheres = InstancedMeshPass::spheres(device, formats, 44, 68, sphere_capacity);
-        let planes = InstancedMeshPass::planes(device, formats, 128);
         let ribbons = RibbonPass::new(device, &camera_binding, formats, ribbon_vertex_capacity);
+        let mut batches = HashMap::new();
+        let unit_meshes = [
+            (GeoKey::Box, Arc::new(MeshData::unit_box()), box_capacity),
+            (
+                GeoKey::Sphere,
+                Arc::new(MeshData::unit_sphere(SPHERE_STACKS, SPHERE_SLICES)),
+                sphere_capacity,
+            ),
+            (GeoKey::Plane, Arc::new(MeshData::unit_plane()), 128),
+        ];
+        for (key, mesh, capacity) in unit_meshes {
+            let pass = InstancedMeshPass::new(device, formats, &mesh, capacity);
+            batches.insert(
+                key,
+                GeoBatch {
+                    pass,
+                    _mesh: mesh,
+                    instances: Vec::new(),
+                    shadow_casters: 0,
+                    bevel: key == GeoKey::Box,
+                    last_used: 0,
+                },
+            );
+        }
         Self {
             formats,
+            frame: 0,
+            viewport: FALLBACK_VIEWPORT,
             camera_binding,
-            boxes,
-            spheres,
-            planes,
-            custom_passes: HashMap::new(),
-            custom_order: Vec::new(),
+            material_defaults: DefaultTextures::from_device(device),
+            batches,
+            batch_order: Vec::new(),
+            textures: TextureCache::default(),
+            material_bgs: HashMap::new(),
+            sprite_bgs: HashMap::new(),
+            points_bgs: HashMap::new(),
+            edge_cache: HashMap::new(),
+            shader_meshes: HashMap::new(),
+            next_shader_mesh_id: 1,
+            shadow_atlas: ShadowAtlas::new(device),
+            shadow_pass: ShadowPass::new(device),
+            shadow_count: 0,
+            shader_pass: ShaderPass::new(device, formats),
+            sprites: SpritePass::new(device, formats, 256),
+            lines: LinePass::new(device, formats, 4096),
+            points: PointsPass::new(device, formats, 1024),
             ribbons,
-            box_instances: Vec::with_capacity(512),
-            sphere_instances: Vec::with_capacity(64),
-            plane_instances: Vec::with_capacity(16),
-            custom_instances: HashMap::new(),
+            opaque_draws: Vec::new(),
+            opaque_shader_count: 0,
+            sorted_draws: Vec::new(),
+            opaque_line_draws: Vec::new(),
+            transparent_line_draws: Vec::new(),
+            points_draws: Vec::new(),
+            line_verts: Vec::new(),
+            sprite_instances: Vec::new(),
+            point_instances: Vec::new(),
             ribbon_verts: Vec::with_capacity(1024),
         }
     }
@@ -80,10 +538,37 @@ impl Renderer {
         self.formats
     }
 
-    /// Evaluates `scene` from `camera` and uploads all uniform/instance/ribbon buffers to the GPU.
+    /// Sets the physical viewport size in pixels used for constant-pixel-size
+    /// [`relic_core::Points`] (`size_attenuation = false`).
     ///
-    /// Call [`Self::draw`] inside your own render pass afterwards, or use [`Self::render`] /
-    /// [`Self::encode`] for one-call rendering into an [`OffscreenTarget`].
+    /// [`Self::encode_into`] (and everything built on it) sets this automatically from the
+    /// target; call it yourself only when using [`Self::prepare`] + [`Self::draw`].
+    pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        self.viewport = [width.max(1) as f32, height.max(1) as f32];
+    }
+
+    /// Number of shadow-atlas slots rendered for the most recently prepared frame.
+    pub fn shadow_count(&self) -> usize {
+        self.shadow_count
+    }
+
+    /// Number of distinct hardware-instanced geometry batches currently cached.
+    pub fn cached_batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    /// Number of scene textures currently uploaded to the GPU.
+    pub fn cached_texture_count(&self) -> usize {
+        self.textures.map.len()
+    }
+
+    /// Evaluates `scene` from `camera` and uploads every uniform, instance, vertex, texture, and
+    /// shadow-slot buffer to the GPU.
+    ///
+    /// When using your own render pass, call [`Self::encode_shadows`] on the frame encoder
+    /// *before* beginning the pass and [`Self::draw`] inside it; or use [`Self::render`] /
+    /// [`Self::encode`] / [`Self::encode_into`] for one-call rendering into an
+    /// [`OffscreenTarget`].
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -91,80 +576,385 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
     ) {
+        self.frame += 1;
+        let frame = self.frame;
+        self.shadow_atlas.ensure_initialized(queue);
+        self.material_defaults.ensure_uploaded(queue);
         let bg = scene.background;
         self.camera_binding
             .write(queue, &SceneUniforms::new(camera, bg, scene.time));
 
-        self.box_instances.clear();
-        self.sphere_instances.clear();
-        self.plane_instances.clear();
-        self.custom_order.clear();
-        for (_, list) in self.custom_instances.values_mut() {
-            list.clear();
-        }
-        self.ribbon_verts.clear();
+        self.reset_frame_state();
 
         let worlds = scene.graph().world_matrices();
-        for entry in scene.meshes() {
+        let world_of =
+            |node: relic_core::NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
+        let eye = camera.eye;
+        let forward = camera.forward();
+        let view_depth = |p: Vec3| (p - eye).dot(forward);
+
+        let mut opaque: Vec<MeshItem> = Vec::new();
+        let mut opaque_shaders: Vec<ShaderItem> = Vec::new();
+        let mut sorted: Vec<SortedItem> = Vec::new();
+        let mut caster_bounds = Bounds::default();
+        let mut plane_bounds = Bounds::default();
+
+        // 1. Meshes: PBR batches, custom shaders, and wireframes.
+        for (entry_index, entry) in scene.meshes().iter().enumerate() {
             if !scene.graph().world_visible(entry.node) {
                 continue;
             }
-            let world = worlds
-                .get(entry.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
+            let world = world_of(entry.node);
+            let key = GeoKey::of(&entry.geometry);
+            let aabb = entry.geometry.local_aabb();
+            let local_center = aabb.map_or(Vec3::ZERO, |b| (b.min + b.max) * 0.5);
+            let center = world.transform_point3(local_center);
+
+            if let Some(shader) = &entry.shader {
+                self.ensure_shader_mesh(key, &entry.geometry, frame);
+                let mut tex = NO_TEXTURES;
+                for (slot, id) in tex.iter_mut().zip(shader.textures) {
+                    *slot = self.textures.resolve(device, queue, scene, id, frame);
+                }
+                let item = ShaderItem {
+                    key,
+                    entry_index,
+                    world: world * Mat4::from_scale(base_scale(&entry.geometry)),
+                    pipeline: shader_pipeline_key(shader),
+                    tex,
+                };
+                if shader.is_transparent() {
+                    sorted.push(SortedItem {
+                        depth: view_depth(center),
+                        order: sorted.len(),
+                        kind: SortedKind::Shader(item),
+                    });
+                } else {
+                    opaque_shaders.push(item);
+                }
+                continue;
+            }
+
+            let material = &entry.material;
+            if material.wireframe {
+                self.push_wireframe(entry, key, world, frame);
+                continue;
+            }
+
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-            match &entry.geometry {
-                Geometry::Box(size) => {
-                    self.box_instances.push(
-                        InstanceData::new(
-                            world_pos,
-                            world_scale * *size,
-                            world_rot,
-                            entry.material.color,
-                        )
-                        .with_material(entry.material),
-                    );
-                }
-                Geometry::Sphere { radius, .. } => {
-                    self.sphere_instances.push(
-                        InstanceData::new(
-                            world_pos,
-                            world_scale * *radius,
-                            world_rot,
-                            entry.material.color,
-                        )
-                        .with_material(entry.material),
-                    );
-                }
-                Geometry::Plane(ext) => {
-                    self.plane_instances.push(
-                        InstanceData::new(
-                            world_pos,
-                            world_scale * Vec3::new(ext.x, 1.0, ext.y),
-                            world_rot,
-                            entry.material.color,
-                        )
-                        .with_material(entry.material),
-                    );
-                }
-                Geometry::Custom(mesh_arc) => {
-                    let key = Arc::as_ptr(mesh_arc) as usize;
-                    let bucket = self
-                        .custom_instances
-                        .entry(key)
-                        .or_insert_with(|| (Arc::clone(mesh_arc), Vec::new()));
-                    if bucket.1.is_empty() {
-                        self.custom_order.push(key);
+            let instance = Self::instance_for(entry, world_pos, world_scale, world_rot);
+            let tex = self.resolve_material_textures(device, queue, scene, material, frame);
+            self.ensure_batch(device, key, &entry.geometry, frame);
+            let item = MeshItem {
+                key,
+                instance,
+                pipeline: mesh_pipeline_key(material),
+                tex,
+                cast_shadow: entry.cast_shadow,
+            };
+            if material.is_transparent() {
+                sorted.push(SortedItem {
+                    depth: view_depth(center),
+                    order: sorted.len(),
+                    kind: SortedKind::Mesh(item),
+                });
+            } else {
+                if entry.cast_shadow
+                    && let Some(b) = aabb
+                {
+                    if matches!(entry.geometry, Geometry::Plane(_)) {
+                        plane_bounds.add_box(world, b.min, b.max);
+                    } else {
+                        caster_bounds.add_box(world, b.min, b.max);
                     }
-                    bucket.1.push(
-                        InstanceData::new(world_pos, world_scale, world_rot, entry.material.color)
-                            .with_material(entry.material),
-                    );
+                }
+                opaque.push(item);
+            }
+        }
+
+        // 2. Sprites join the sorted transparent phase.
+        for entry in scene.sprites() {
+            if !scene.graph().world_visible(entry.node) {
+                continue;
+            }
+            let world = world_of(entry.node);
+            let (scale, _, pos) = world.to_scale_rotation_translation();
+            let size = entry.size * Vec2::new(scale.x.abs(), scale.y.abs());
+            let instance = SpriteInstance::new(pos, size, entry.color)
+                .with_rotation(entry.rotation_2d)
+                .with_cylindrical(entry.cylindrical)
+                .with_uv_rect(entry.uv_rect);
+            let tex = self
+                .textures
+                .resolve(device, queue, scene, entry.texture, frame);
+            if let Some(key) = tex {
+                self.ensure_prim_bind_group(device, key, true, frame);
+            }
+            sorted.push(SortedItem {
+                depth: view_depth(pos),
+                order: sorted.len(),
+                kind: SortedKind::Sprite(
+                    instance,
+                    tex,
+                    entry.blend_mode == BlendMode::Additive,
+                    entry.depth_write,
+                ),
+            });
+        }
+
+        // 3. Line segments.
+        for entry in scene.lines() {
+            if !scene.graph().world_visible(entry.node) {
+                continue;
+            }
+            let world = world_of(entry.node);
+            let start = self.line_verts.len() as u32;
+            self.line_verts.extend(
+                entry
+                    .vertices
+                    .iter()
+                    .map(|v| LineVertex::new(world.transform_point3(v.pos), v.color)),
+            );
+            let end = self.line_verts.len() as u32;
+            Self::push_line_draw(
+                &mut self.opaque_line_draws,
+                &mut self.transparent_line_draws,
+                start..end,
+                line_blend(entry.blend_mode),
+                entry.depth_write,
+            );
+        }
+
+        // 4. Point clouds.
+        for entry in scene.points() {
+            if !scene.graph().world_visible(entry.node) {
+                continue;
+            }
+            let world = world_of(entry.node);
+            let scale = world.to_scale_rotation_translation().0.abs().max_element();
+            let mat = entry.material;
+            let start = self.point_instances.len() as u32;
+            for (i, p) in entry.positions.iter().enumerate() {
+                let size_mul = entry.sizes.get(i).copied().unwrap_or(1.0);
+                let c = entry.colors.get(i).copied().unwrap_or([1.0; 4]);
+                let color = [
+                    mat.color[0] * c[0],
+                    mat.color[1] * c[1],
+                    mat.color[2] * c[2],
+                    mat.opacity * c[3],
+                ];
+                let pos = world.transform_point3(*p);
+                self.point_instances.push(if mat.size_attenuation {
+                    PointInstance::world(pos, mat.size * size_mul * scale, color)
+                } else {
+                    PointInstance::screen_px(pos, mat.size * size_mul, color)
+                });
+            }
+            let end = self.point_instances.len() as u32;
+            let tex = self
+                .textures
+                .resolve(device, queue, scene, mat.texture, frame);
+            if let Some(key) = tex {
+                self.ensure_prim_bind_group(device, key, false, frame);
+            }
+            let draw = PrimDraw {
+                range: start..end,
+                tex,
+                additive: mat.blend_mode == BlendMode::Additive,
+                depth_write: mat.depth_write,
+            };
+            match self.points_draws.last_mut() {
+                Some(last)
+                    if last.range.end == start
+                        && last.tex == draw.tex
+                        && last.additive == draw.additive
+                        && last.depth_write == draw.depth_write =>
+                {
+                    last.range.end = end;
+                }
+                _ => self.points_draws.push(draw),
+            }
+        }
+
+        // 5. Assign instance ranges: opaque batches first (casters first within each batch).
+        let order_of = |key: &GeoKey, order: &[GeoKey]| {
+            order.iter().position(|k| k == key).unwrap_or(usize::MAX)
+        };
+        opaque.sort_by_cached_key(|item| {
+            (
+                order_of(&item.key, &self.batch_order),
+                !item.cast_shadow,
+                item.pipeline.index(),
+                item.tex,
+            )
+        });
+        for item in &opaque {
+            let Some(batch) = self.batches.get_mut(&item.key) else {
+                continue;
+            };
+            let start = batch.instances.len() as u32;
+            batch.instances.push(item.instance);
+            if item.cast_shadow {
+                batch.shadow_casters = start + 1;
+            }
+            let draw = MeshDraw {
+                key: item.key,
+                range: start..start + 1,
+                pipeline: item.pipeline,
+                tex: item.tex,
+            };
+            Self::push_mesh_draw(&mut self.opaque_draws, draw);
+        }
+
+        // 6. Back-to-front transparent phase (farthest first, stable index tie-break).
+        sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
+        let mut shader_items = opaque_shaders;
+        self.opaque_shader_count = shader_items.len();
+        for item in &sorted {
+            match item.kind {
+                SortedKind::Mesh(mesh) => {
+                    let Some(batch) = self.batches.get_mut(&mesh.key) else {
+                        continue;
+                    };
+                    let start = batch.instances.len() as u32;
+                    batch.instances.push(mesh.instance);
+                    let draw = MeshDraw {
+                        key: mesh.key,
+                        range: start..start + 1,
+                        pipeline: mesh.pipeline,
+                        tex: mesh.tex,
+                    };
+                    match self.sorted_draws.last_mut() {
+                        Some(SortedDraw::Mesh(last))
+                            if last.key == draw.key
+                                && last.pipeline == draw.pipeline
+                                && last.tex == draw.tex
+                                && last.range.end == start =>
+                        {
+                            last.range.end = start + 1;
+                        }
+                        _ => self.sorted_draws.push(SortedDraw::Mesh(draw)),
+                    }
+                }
+                SortedKind::Shader(shader) => {
+                    let index = shader_items.len();
+                    shader_items.push(shader);
+                    match self.sorted_draws.last_mut() {
+                        Some(SortedDraw::Shader(last)) if last.end == index => {
+                            last.end = index + 1;
+                        }
+                        _ => self.sorted_draws.push(SortedDraw::Shader(index..index + 1)),
+                    }
+                }
+                SortedKind::Sprite(instance, tex, additive, depth_write) => {
+                    let start = self.sprite_instances.len() as u32;
+                    self.sprite_instances.push(instance);
+                    let draw = PrimDraw {
+                        range: start..start + 1,
+                        tex,
+                        additive,
+                        depth_write,
+                    };
+                    match self.sorted_draws.last_mut() {
+                        Some(SortedDraw::Sprite(last))
+                            if last.tex == tex
+                                && last.additive == additive
+                                && last.depth_write == depth_write
+                                && last.range.end == start =>
+                        {
+                            last.range.end = start + 1;
+                        }
+                        _ => self.sorted_draws.push(SortedDraw::Sprite(draw)),
+                    }
                 }
             }
         }
 
+        // 7. Lights and shadow slots.
+        let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
+        let lighting = self.build_lighting(queue, scene, fit);
+
+        // 8. Uploads.
+        let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
+        let shadow_sampler = self.shadow_atlas.sampler();
+        for key in &self.batch_order {
+            let Some(batch) = self.batches.get_mut(key) else {
+                continue;
+            };
+            if batch.instances.is_empty() {
+                continue;
+            }
+            let batch_lighting;
+            let lighting_ref = if batch.bevel {
+                batch_lighting = SceneLighting {
+                    bevel: scene.box_bevel,
+                    ..lighting.clone()
+                };
+                &batch_lighting
+            } else {
+                &lighting
+            };
+            batch.pass.upload_lit(
+                device,
+                queue,
+                camera,
+                lighting_ref,
+                shadow_view,
+                shadow_sampler,
+                &batch.instances,
+            );
+        }
+
+        let fog = scene.fog;
+        self.lines.ensure_capacity(device, self.line_verts.len());
+        self.lines.upload(queue, camera, fog, &self.line_verts);
+        self.sprites
+            .ensure_capacity(device, self.sprite_instances.len());
+        self.sprites
+            .upload(queue, camera, fog, &self.sprite_instances);
+        self.points
+            .ensure_capacity(device, self.point_instances.len());
+        self.points
+            .upload(queue, camera, self.viewport, fog, &self.point_instances);
+
+        // Custom shader draws (opaque first, then transparent in sorted order).
+        let (fog_color, fog_near, fog_far) = match fog {
+            Some(f) => (f.color, f.near, f.far),
+            None => (bg, 0.0, 0.0),
+        };
+        let relic_scene = RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
+        let meshes = scene.meshes();
+        let calls: Vec<ShaderDrawCall<'_>> = shader_items
+            .iter()
+            .filter_map(|item| {
+                let shader = meshes.get(item.entry_index)?.shader.as_ref()?;
+                let (mesh_id, mesh) = &self.shader_meshes.get(&item.key)?.value;
+                let mut textures = [None; 4];
+                for (slot, key) in textures.iter_mut().zip(item.tex) {
+                    *slot = self.textures.get(key).map(GpuTexture2D::view);
+                }
+                let sampler = item
+                    .tex
+                    .iter()
+                    .find_map(|k| self.textures.get(*k))
+                    .map(GpuTexture2D::sampler);
+                Some(ShaderDrawCall {
+                    mesh_id: *mesh_id,
+                    mesh,
+                    wgsl: &shader.wgsl,
+                    is_fragment_only: shader.is_fragment_only,
+                    key: item.pipeline,
+                    world: item.world,
+                    custom: shader.uniforms,
+                    sampler,
+                    textures,
+                })
+            })
+            .collect();
+        self.shader_pass
+            .prepare(device, queue, &relic_scene, &calls);
+
+        // Ribbons.
         for curve in scene.ribbons() {
             match curve {
                 RibbonCurve::Bezier {
@@ -174,103 +964,501 @@ impl Renderer {
                     width,
                     color,
                     segments,
-                } => {
-                    push_ribbon(
-                        &mut self.ribbon_verts,
-                        *p0,
-                        *ctrl,
-                        *p1,
-                        *width,
-                        *color,
-                        *segments,
-                        camera.eye,
-                    );
-                }
+                } => push_ribbon(
+                    &mut self.ribbon_verts,
+                    *p0,
+                    *ctrl,
+                    *p1,
+                    *width,
+                    *color,
+                    *segments,
+                    camera.eye,
+                ),
                 RibbonCurve::Polyline {
                     points,
                     closed,
                     width,
                     color,
-                } => {
-                    push_polyline_ribbon(
-                        &mut self.ribbon_verts,
-                        points,
-                        *closed,
-                        *width,
-                        *color,
-                        camera.eye,
-                    );
-                }
-            }
-        }
-
-        let (fog_color, fog_near, fog_far) = match scene.fog {
-            Some(f) => (f.color, f.near, f.far),
-            None => (bg, 0.0, 0.0),
-        };
-        let smooth_lighting = Lighting {
-            sun_dir: scene.directional_light.direction,
-            sun_color: scene.directional_light.color,
-            ambient: scene.ambient_light.intensity,
-            ambient_color: scene.ambient_light.color,
-            diffuse: scene.directional_light.intensity,
-            specular: scene.environment_intensity,
-            rim_light: 0.45 * scene.environment_intensity,
-            bevel: 0.0,
-            fog_color,
-            fog_near,
-            fog_far,
-        };
-        let box_lighting = Lighting {
-            bevel: scene.box_bevel,
-            ..smooth_lighting
-        };
-
-        self.planes
-            .ensure_capacity(device, self.plane_instances.len());
-        self.planes
-            .upload(queue, camera, &smooth_lighting, &self.plane_instances);
-
-        self.boxes.ensure_capacity(device, self.box_instances.len());
-        self.boxes
-            .upload(queue, camera, &box_lighting, &self.box_instances);
-
-        self.spheres
-            .ensure_capacity(device, self.sphere_instances.len());
-        self.spheres
-            .upload(queue, camera, &smooth_lighting, &self.sphere_instances);
-
-        for &key in &self.custom_order {
-            if let Some((mesh_arc, list)) = self.custom_instances.get(&key) {
-                let init_cap = list.len().next_power_of_two().max(64);
-                let pass = self.custom_passes.entry(key).or_insert_with(|| {
-                    InstancedMeshPass::new(device, self.formats, mesh_arc, init_cap)
-                });
-                pass.ensure_capacity(device, list.len());
-                pass.upload(queue, camera, &smooth_lighting, list);
+                } => push_polyline_ribbon(
+                    &mut self.ribbon_verts,
+                    points,
+                    *closed,
+                    *width,
+                    *color,
+                    camera.eye,
+                ),
             }
         }
         self.ribbons
             .ensure_capacity(device, self.ribbon_verts.len());
         self.ribbons.upload(queue, &self.ribbon_verts);
+
+        self.evict_stale();
     }
 
-    /// Records all prepared mesh and ribbon draws into `pass` (call [`Self::prepare`] first).
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        self.planes.draw(pass);
-        self.boxes.draw(pass);
-        self.spheres.draw(pass);
-        for &key in &self.custom_order {
-            if let Some(custom) = self.custom_passes.get(&key) {
-                custom.draw(pass);
+    fn reset_frame_state(&mut self) {
+        for batch in self.batches.values_mut() {
+            batch.instances.clear();
+            batch.shadow_casters = 0;
+        }
+        self.batch_order.clear();
+        self.opaque_draws.clear();
+        self.opaque_shader_count = 0;
+        self.sorted_draws.clear();
+        self.opaque_line_draws.clear();
+        self.transparent_line_draws.clear();
+        self.points_draws.clear();
+        self.line_verts.clear();
+        self.sprite_instances.clear();
+        self.point_instances.clear();
+        self.ribbon_verts.clear();
+        self.shadow_count = 0;
+    }
+
+    fn instance_for(entry: &MeshEntry, pos: Vec3, scale: Vec3, rot: Quat) -> InstanceData {
+        let m = &entry.material;
+        InstanceData::new(pos, scale * base_scale(&entry.geometry), rot, m.color)
+            .with_material(*m)
+            .with_opacity(m.opacity)
+            .with_normal_scale(if m.normal_map.is_some() {
+                m.normal_scale
+            } else {
+                0.0
+            })
+            .with_uv_transform(m.uv_scale, m.uv_offset)
+            .with_receive_shadow(entry.receive_shadow)
+    }
+
+    fn ensure_batch(
+        &mut self,
+        device: &wgpu::Device,
+        key: GeoKey,
+        geometry: &Geometry,
+        frame: u64,
+    ) {
+        let formats = self.formats;
+        let batch = self.batches.entry(key).or_insert_with(|| {
+            let mesh = base_mesh(geometry);
+            GeoBatch {
+                pass: InstancedMeshPass::new(device, formats, &mesh, 64),
+                _mesh: mesh,
+                instances: Vec::new(),
+                shadow_casters: 0,
+                bevel: key == GeoKey::Box,
+                last_used: frame,
             }
+        });
+        batch.last_used = frame;
+        if !self.batch_order.contains(&key) {
+            self.batch_order.push(key);
+        }
+    }
+
+    fn ensure_shader_mesh(&mut self, key: GeoKey, geometry: &Geometry, frame: u64) {
+        let next_id = &mut self.next_shader_mesh_id;
+        let entry = self.shader_meshes.entry(key).or_insert_with(|| {
+            let id = *next_id;
+            *next_id += 1;
+            Cached::new((id, base_mesh(geometry)), frame)
+        });
+        entry.last_used = frame;
+    }
+
+    fn resolve_material_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        material: &StandardMaterial,
+        frame: u64,
+    ) -> MatTexKey {
+        let ids = [
+            material.albedo_map,
+            material.normal_map,
+            material.roughness_map,
+            material.emissive_map,
+        ];
+        let mut tex = NO_TEXTURES;
+        for (slot, id) in tex.iter_mut().zip(ids) {
+            *slot = self.textures.resolve(device, queue, scene, id, frame);
+        }
+        if tex == NO_TEXTURES {
+            return tex;
+        }
+        let textures = &self.textures;
+        let defaults = &self.material_defaults;
+        let entry = self.material_bgs.entry(tex).or_insert_with(|| {
+            let sampler = tex
+                .iter()
+                .find_map(|k| textures.get(*k))
+                .map(GpuTexture2D::sampler);
+            let view = |i: usize| textures.get(tex[i]).map(GpuTexture2D::view);
+            Cached::new(
+                defaults.create_material_bind_group(
+                    device,
+                    sampler,
+                    view(0),
+                    view(1),
+                    view(2),
+                    view(3),
+                ),
+                frame,
+            )
+        });
+        entry.last_used = frame;
+        tex
+    }
+
+    fn ensure_prim_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        key: u64,
+        sprite: bool,
+        frame: u64,
+    ) {
+        let Some(texture) = self.textures.get(Some(key)) else {
+            return;
+        };
+        let (map, bind) = if sprite {
+            (
+                &mut self.sprite_bgs,
+                &self.sprites as &dyn PrimTextureBinder,
+            )
+        } else {
+            (&mut self.points_bgs, &self.points as &dyn PrimTextureBinder)
+        };
+        let entry = map.entry(key).or_insert_with(|| {
+            Cached::new(bind.bind(device, texture.view(), texture.sampler()), frame)
+        });
+        entry.last_used = frame;
+    }
+
+    fn push_wireframe(&mut self, entry: &MeshEntry, key: GeoKey, world: Mat4, frame: u64) {
+        let cached = self.edge_cache.entry(key).or_insert_with(|| {
+            Cached::new(Arc::from(base_mesh(&entry.geometry).unique_edges()), frame)
+        });
+        cached.last_used = frame;
+        let edges = Arc::clone(&cached.value);
+        let m = &entry.material;
+        let transform = world * Mat4::from_scale(base_scale(&entry.geometry));
+        let color = [m.color[0], m.color[1], m.color[2], m.opacity];
+        let start = self.line_verts.len() as u32;
+        self.line_verts.reserve(edges.len() * 2);
+        for [a, b] in edges.iter() {
+            self.line_verts
+                .push(LineVertex::new(transform.transform_point3(*a), color));
+            self.line_verts
+                .push(LineVertex::new(transform.transform_point3(*b), color));
+        }
+        let end = self.line_verts.len() as u32;
+        let (blend, depth_write) = if m.is_transparent() {
+            let blend = if m.blend_mode == BlendMode::Additive {
+                LineBlend::Additive
+            } else {
+                LineBlend::Alpha
+            };
+            (blend, m.depth_write)
+        } else {
+            (LineBlend::Opaque, true)
+        };
+        Self::push_line_draw(
+            &mut self.opaque_line_draws,
+            &mut self.transparent_line_draws,
+            start..end,
+            blend,
+            depth_write,
+        );
+    }
+
+    fn push_line_draw(
+        opaque: &mut Vec<LineDraw>,
+        transparent: &mut Vec<LineDraw>,
+        range: Range<u32>,
+        blend: LineBlend,
+        depth_write: bool,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let list = if blend == LineBlend::Opaque {
+            opaque
+        } else {
+            transparent
+        };
+        match list.last_mut() {
+            Some(last)
+                if last.range.end == range.start
+                    && last.blend == blend
+                    && last.depth_write == depth_write =>
+            {
+                last.range.end = range.end;
+            }
+            _ => list.push(LineDraw {
+                range,
+                blend,
+                depth_write,
+            }),
+        }
+    }
+
+    fn push_mesh_draw(list: &mut Vec<MeshDraw>, draw: MeshDraw) {
+        match list.last_mut() {
+            Some(last)
+                if last.key == draw.key
+                    && last.pipeline == draw.pipeline
+                    && last.tex == draw.tex
+                    && last.range.end == draw.range.start =>
+            {
+                last.range.end = draw.range.end;
+            }
+            _ => list.push(draw),
+        }
+    }
+
+    /// Builds [`SceneLighting`] for `scene`, assigning shadow-atlas slots (and uploading their
+    /// light matrices) to up to [`MAX_SHADOW_MAPS`] shadow-casting directional and spot lights.
+    fn build_lighting(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        fit: Option<(Vec3, f32)>,
+    ) -> SceneLighting {
+        let (fog_color, fog_near, fog_far) = match scene.fog {
+            Some(f) => (f.color, f.near, f.far),
+            None => (scene.background, 0.0, 0.0),
+        };
+        let mut lighting = SceneLighting {
+            ambient_color: scene.ambient_light.color,
+            ambient_intensity: scene.ambient_light.intensity,
+            environment_intensity: scene.environment_intensity,
+            rim_intensity: 0.45 * scene.environment_intensity,
+            bevel: 0.0,
+            fog_color,
+            fog_near,
+            fog_far,
+            lights: Vec::with_capacity(MAX_LIGHTS),
+            shadow_atlas_size: self.shadow_atlas.size() as f32,
+            ..SceneLighting::default()
+        };
+        let mut assignments: Vec<ShadowAssignment> = Vec::new();
+
+        // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster.
+        let directionals =
+            std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
+        for light in directionals {
+            if lighting.lights.len() >= MAX_LIGHTS {
+                break;
+            }
+            if let Some((center, radius)) = fit
+                && Self::casts(light)
+                && assignments.len() < MAX_SHADOW_MAPS
+            {
+                let radius = if light.shadow_extent > 0.0 {
+                    light.shadow_extent
+                } else {
+                    radius.max(MIN_SHADOW_RADIUS)
+                };
+                assignments.push(ShadowAssignment {
+                    light_index: lighting.lights.len(),
+                    view_proj: directional_shadow_matrix(light.direction, center, radius),
+                    bias: light.shadow_bias,
+                });
+            }
+            lighting.lights.push(GpuLight::directional(
+                light.direction,
+                light.color,
+                light.intensity,
+            ));
+        }
+        for light in scene.spot_lights() {
+            if lighting.lights.len() >= MAX_LIGHTS {
+                break;
+            }
+            if fit.is_some()
+                && light.cast_shadow
+                && light.intensity > 0.0
+                && assignments.len() < MAX_SHADOW_MAPS
+            {
+                assignments.push(ShadowAssignment {
+                    light_index: lighting.lights.len(),
+                    view_proj: spot_shadow_matrix(
+                        light.position,
+                        light.direction,
+                        light.outer_angle,
+                        SPOT_SHADOW_NEAR,
+                        light.range.max(1.0),
+                    ),
+                    bias: light.shadow_bias,
+                });
+            }
+            lighting.lights.push(GpuLight::spot(
+                light.position,
+                light.direction,
+                light.color,
+                light.intensity,
+                light.range,
+                light.inner_angle,
+                light.outer_angle,
+            ));
+        }
+        if let Some(hemi) = scene.hemisphere_light
+            && lighting.lights.len() < MAX_LIGHTS
+        {
+            lighting.lights.push(GpuLight::hemisphere(
+                hemi.up,
+                hemi.sky_color,
+                hemi.ground_color,
+                hemi.intensity,
+            ));
+        }
+        for light in scene.point_lights() {
+            if lighting.lights.len() >= MAX_LIGHTS {
+                break;
+            }
+            lighting.lights.push(GpuLight::point(
+                light.position,
+                light.color,
+                light.intensity,
+                light.range,
+            ));
+        }
+
+        let count = assignments.len();
+        for (slot, a) in assignments.iter().enumerate() {
+            if let Some(light) = lighting.lights.get_mut(a.light_index) {
+                *light = light.with_shadow_slot(slot);
+            }
+            lighting.shadows[slot] =
+                self.shadow_atlas
+                    .slot_descriptor(slot, count, a.view_proj, a.bias);
+            self.shadow_pass.upload_slot(queue, slot, a.view_proj);
+        }
+        lighting.shadow_count = count as u32;
+        self.shadow_count = count;
+        lighting
+    }
+
+    fn casts(light: &DirectionalLight) -> bool {
+        light.cast_shadow && light.intensity > 0.0
+    }
+
+    fn evict_stale(&mut self) {
+        let frame = self.frame;
+        let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
+        self.batches
+            .retain(|key, b| key.is_persistent() || fresh(b.last_used));
+        self.textures.map.retain(|_, t| fresh(t.last_used));
+        self.material_bgs.retain(|_, b| fresh(b.last_used));
+        self.sprite_bgs.retain(|_, b| fresh(b.last_used));
+        self.points_bgs.retain(|_, b| fresh(b.last_used));
+        self.edge_cache.retain(|_, e| fresh(e.last_used));
+        let shader_pass = &mut self.shader_pass;
+        self.shader_meshes.retain(|_, m| {
+            let keep = fresh(m.last_used);
+            if !keep {
+                shader_pass.remove_mesh(m.value.0);
+            }
+            keep
+        });
+    }
+
+    /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when
+    /// no light casts shadows).
+    ///
+    /// [`Self::encode_into`] calls this automatically; when driving [`Self::prepare`] +
+    /// [`Self::draw`] yourself, call it on the frame encoder *before* beginning the render pass
+    /// that calls [`Self::draw`].
+    pub fn encode_shadows(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.shadow_atlas.ensure_dummy_cleared(encoder);
+        let count = self.shadow_count;
+        if count == 0 {
+            return;
+        }
+        let mut pass = self.shadow_atlas.begin_pass(encoder);
+        self.shadow_pass.bind_pipeline(&mut pass);
+        for slot in 0..count {
+            self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
+            let slot_bg = self.shadow_pass.slot_bind_group(slot);
+            for key in &self.batch_order {
+                if let Some(batch) = self.batches.get(key)
+                    && batch.shadow_casters > 0
+                {
+                    batch
+                        .pass
+                        .draw_shadow(&mut pass, slot_bg, 0..batch.shadow_casters);
+                }
+            }
+        }
+    }
+
+    fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, draw: &MeshDraw) {
+        let Some(batch) = self.batches.get(&draw.key) else {
+            return;
+        };
+        let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
+        batch
+            .pass
+            .draw_styled(pass, draw.pipeline, material_bg, draw.range.clone());
+    }
+
+    fn draw_lines(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[LineDraw]) {
+        for d in draws {
+            self.lines
+                .draw_range(pass, d.range.clone(), d.blend, d.depth_write);
+        }
+    }
+
+    /// Records all prepared draws into `pass`: opaque meshes, opaque custom shaders and opaque
+    /// lines, then the back-to-front sorted transparent phase, translucent lines, point clouds,
+    /// and ribbons (call [`Self::prepare`] and [`Self::encode_shadows`] first).
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        for draw in &self.opaque_draws {
+            self.draw_mesh(pass, draw);
+        }
+        self.shader_pass
+            .draw_range(pass, 0..self.opaque_shader_count);
+        self.draw_lines(pass, &self.opaque_line_draws);
+
+        for draw in &self.sorted_draws {
+            match draw {
+                SortedDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
+                SortedDraw::Shader(range) => self.shader_pass.draw_range(pass, range.clone()),
+                SortedDraw::Sprite(sprite) => {
+                    let bg = sprite
+                        .tex
+                        .and_then(|k| self.sprite_bgs.get(&k))
+                        .map(|c| &c.value);
+                    self.sprites.draw_range(
+                        pass,
+                        sprite.range.clone(),
+                        bg,
+                        sprite.additive,
+                        sprite.depth_write,
+                    );
+                }
+            }
+        }
+
+        self.draw_lines(pass, &self.transparent_line_draws);
+        for draw in &self.points_draws {
+            let bg = draw
+                .tex
+                .and_then(|k| self.points_bgs.get(&k))
+                .map(|c| &c.value);
+            self.points.draw_range(
+                pass,
+                draw.range.clone(),
+                bg,
+                draw.additive,
+                draw.depth_write,
+            );
         }
         self.ribbons.draw(pass, &self.camera_binding);
     }
 
-    /// Prepares `scene` and records its offscreen MSAA render pass directly onto an existing
-    /// `encoder` (clearing to `scene.background`) — ideal for zero-copy UI compositors like Rune
-    /// that share a single frame encoder.
+    /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass directly onto an
+    /// existing `encoder` (clearing to `scene.background`) — ideal for zero-copy UI compositors
+    /// like Rune that share a single frame encoder.
     pub fn encode_into(
         &mut self,
         device: &wgpu::Device,
@@ -280,7 +1468,9 @@ impl Renderer {
         camera: &Camera,
         target: &OffscreenTarget,
     ) {
+        self.set_viewport_size(target.width(), target.height());
         self.prepare(device, queue, scene, camera);
+        self.encode_shadows(encoder);
         let clear = wgpu::Color {
             r: f64::from(scene.background[0]),
             g: f64::from(scene.background[1]),
@@ -291,7 +1481,7 @@ impl Renderer {
         self.draw(&mut pass);
     }
 
-    /// Prepares `scene` and records a complete render pass into `target` (clearing to
+    /// Prepares `scene` and records a complete shadow + render pass into `target` (clearing to
     /// `scene.background`), returning the finished command buffer.
     pub fn encode(
         &mut self,
@@ -320,6 +1510,38 @@ impl Renderer {
     ) {
         let cmd = self.encode(device, queue, scene, camera, target);
         queue.submit([cmd]);
+    }
+}
+
+/// Creates `@group(1)` texture bind groups for [`SpritePass`] and [`PointsPass`].
+trait PrimTextureBinder {
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup;
+}
+
+impl PrimTextureBinder for SpritePass {
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        self.bind_texture(device, view, sampler)
+    }
+}
+
+impl PrimTextureBinder for PointsPass {
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        self.bind_texture(device, view, sampler)
     }
 }
 
@@ -398,7 +1620,7 @@ impl EmbeddedViewport {
     }
 
     /// Resizes the offscreen target if needed, prepares the [`BlitPass`] for `destination_format`,
-    /// and records the 3D scene pass directly onto `encoder`.
+    /// and records the 3D shadow + scene passes directly onto `encoder`.
     pub fn encode_frame(
         &mut self,
         device: &wgpu::Device,
@@ -445,5 +1667,71 @@ impl EmbeddedViewport {
             destination_format,
             encode_srgb,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geo_keys_share_equal_parametric_geometry_and_separate_custom_meshes() {
+        use relic_core::{CylinderGeometry, TorusGeometry, box_mesh};
+
+        assert_eq!(
+            GeoKey::of(&TorusGeometry::new(1.0, 0.3, 16, 48)),
+            GeoKey::of(&TorusGeometry::new(1.0, 0.3, 16, 48))
+        );
+        assert_ne!(
+            GeoKey::of(&TorusGeometry::new(1.0, 0.3, 16, 48)),
+            GeoKey::of(&TorusGeometry::new(1.0, 0.31, 16, 48))
+        );
+        assert_ne!(
+            GeoKey::of(&CylinderGeometry::uniform(0.5, 1.0, 24)),
+            GeoKey::of(&CylinderGeometry::open(0.5, 0.5, 1.0, 24))
+        );
+        let a = Geometry::custom(box_mesh(Vec3::ONE));
+        let b = Geometry::custom(box_mesh(Vec3::ONE));
+        assert_eq!(GeoKey::of(&a), GeoKey::of(&a.clone()));
+        assert_ne!(GeoKey::of(&a), GeoKey::of(&b));
+        assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
+        assert!(!GeoKey::of(&a).is_persistent());
+    }
+
+    #[test]
+    fn pipeline_keys_follow_material_blend_opacity_depth_and_culling() {
+        let opaque = mesh_pipeline_key(&StandardMaterial::gold());
+        assert_eq!(opaque, MeshPipelineKey::OPAQUE);
+        let glass = mesh_pipeline_key(&StandardMaterial::glass(0xff0000, 0.4));
+        assert_eq!(glass, MeshPipelineKey::ALPHA);
+        let faded = mesh_pipeline_key(&StandardMaterial::gold().with_opacity(0.5));
+        assert_eq!(faded.blend, GpuBlendMode::Alpha);
+        let additive = mesh_pipeline_key(
+            &StandardMaterial::emissive_hex(0x33ccff, 1.0)
+                .additive()
+                .with_double_sided(true),
+        );
+        assert_eq!(
+            additive,
+            MeshPipelineKey::new(GpuBlendMode::Additive, false, true)
+        );
+        let shader = shader_pipeline_key(&ShaderMaterial::from_fragment("").transparent());
+        assert_eq!(shader, MeshPipelineKey::ALPHA);
+    }
+
+    #[test]
+    fn bounds_fit_world_space_boxes_into_a_bounding_sphere() {
+        let mut b = Bounds::default();
+        assert!(b.sphere().is_none());
+        b.add_box(
+            Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+            Vec3::splat(-1.0),
+            Vec3::splat(1.0),
+        );
+        let Some((center, radius)) = b.sphere() else {
+            panic!("bounds should be non-empty");
+        };
+        assert!((center - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((radius - 3.0_f32.sqrt()).abs() < 1e-5);
     }
 }
