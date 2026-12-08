@@ -6,7 +6,8 @@
 //! maps, multi-light setups, [`Sprite`] billboards, [`LineSegments`], [`Points`], and procedural
 //! 3D geometry primitives — with only [`glam`] as a dependency.
 //!
-//! * [`Scene`] / [`Group`] / [`Mesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
+//! * [`Scene`] / [`Group`] / [`Mesh`] / [`SkinnedMesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
+//! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
 //! * [`StandardMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] — PBR & custom shader appearance.
@@ -45,6 +46,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod animation;
 pub mod bvh;
 pub mod camera;
 pub mod color;
@@ -55,9 +57,14 @@ pub mod material;
 pub mod math;
 pub mod raycast;
 pub mod scene;
+pub mod skin;
 pub mod texture;
 pub mod world;
 
+pub use animation::{
+    ActionId, AnimationAction, AnimationClip, AnimationMixer, ClipId, CubicKeyframes,
+    CubicMorphValues, Interpolation, KeyframeTrack, LoopMode, TrackTarget, TrackValues,
+};
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
@@ -76,6 +83,10 @@ pub use raycast::{
     raycast_sphere, raycast_triangle,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use skin::{
+    MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
+    normalize_skin_weights,
+};
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use world::{
     Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points, PointsEntry,
