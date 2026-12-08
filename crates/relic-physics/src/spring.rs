@@ -3,6 +3,8 @@
 //! Springs integrate semi-implicitly with fixed sub-steps (≤ 1/240 s), so they stay stable
 //! for stiff settings and produce identical results for identical `dt` sequences.
 
+use std::f32::consts::TAU;
+
 use glam::Vec3;
 use relic_core::Camera;
 
@@ -187,6 +189,8 @@ pub struct SpringCamera {
     pub fov_y: f32,
     /// Pitch limits `(min, max)` in radians.
     pub pitch_limits: (f32, f32),
+    /// Distance limits `(min, max)` in world units enforced by [`Self::zoom_by`] and [`Self::fly_to`].
+    pub distance_limits: (f32, f32),
 }
 
 impl SpringCamera {
@@ -199,7 +203,34 @@ impl SpringCamera {
             focus: SpringVec3::critical(focus, 60.0),
             fov_y: 0.75,
             pitch_limits: (-1.2, 1.45),
+            distance_limits: (0.1, 10_000.0),
         }
+    }
+
+    /// Sets vertical field of view in radians.
+    #[must_use]
+    pub fn with_fov_y(mut self, fov_y: f32) -> Self {
+        self.fov_y = fov_y;
+        self
+    }
+
+    /// Sets `(min, max)` pitch limits in radians.
+    #[must_use]
+    pub fn with_pitch_limits(mut self, min: f32, max: f32) -> Self {
+        let hi = max.max(min);
+        self.pitch_limits = (min, hi);
+        self
+    }
+
+    /// Sets `(min, max)` zoom distance limits in world units.
+    #[must_use]
+    pub fn with_distance_limits(mut self, min: f32, max: f32) -> Self {
+        let lo = min.max(0.01);
+        let hi = max.max(lo);
+        self.distance_limits = (lo, hi);
+        self.distance.value = self.distance.value.clamp(lo, hi);
+        self.distance.target = self.distance.target.clamp(lo, hi);
+        self
     }
 
     /// Adds `(d_yaw, d_pitch)` radians to the targets (pitch is clamped).
@@ -214,9 +245,43 @@ impl SpringCamera {
         self.focus.target += delta;
     }
 
-    /// Multiplies the target distance by `factor` (clamped to `0.1..`).
+    /// Translates the target focus point in the camera's view plane so a 3D point at the
+    /// focus depth tracks a `(dx_px, dy_px)` screen-space pointer drag 1:1.
+    pub fn pan_pixels(&mut self, dx_px: f32, dy_px: f32, viewport_height: f32) {
+        let forward = (self.focus.value - self.eye()).normalize_or(Vec3::NEG_Z);
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(forward).normalize_or(Vec3::Y);
+        let world_per_px = self.distance.value.max(0.01) * 2.0 * (self.fov_y * 0.5).tan()
+            / viewport_height.max(1.0);
+        self.pan_by((-right * dx_px + up * dy_px) * world_per_px);
+    }
+
+    /// Multiplies the target distance by `factor` (clamped to [`Self::distance_limits`]).
     pub fn zoom_by(&mut self, factor: f32) {
-        self.distance.target = (self.distance.target * factor).max(0.1);
+        self.distance.target =
+            (self.distance.target * factor).clamp(self.distance_limits.0, self.distance_limits.1);
+    }
+
+    /// Smoothly animates `(focus, yaw, pitch, distance)` towards new targets, wrapping `yaw`
+    /// along the shortest `2π` arc from the current angle and clamping pitch and distance.
+    pub fn fly_to(&mut self, focus: Vec3, yaw: f32, pitch: f32, distance: f32) {
+        let nearest_yaw = yaw + ((self.yaw.value - yaw) / TAU).round() * TAU;
+        self.focus.set_target(focus);
+        self.yaw.set_target(nearest_yaw);
+        self.pitch
+            .set_target(pitch.clamp(self.pitch_limits.0, self.pitch_limits.1));
+        self.distance
+            .set_target(distance.clamp(self.distance_limits.0, self.distance_limits.1));
+    }
+
+    /// Immediately jumps `(focus, yaw, pitch, distance)` to the given pose with zero velocity.
+    pub fn snap_to(&mut self, focus: Vec3, yaw: f32, pitch: f32, distance: f32) {
+        self.focus.snap(focus);
+        self.yaw.snap(yaw);
+        self.pitch
+            .snap(pitch.clamp(self.pitch_limits.0, self.pitch_limits.1));
+        self.distance
+            .snap(distance.clamp(self.distance_limits.0, self.distance_limits.1));
     }
 
     /// Advances every spring by `dt` seconds.
@@ -302,5 +367,27 @@ mod tests {
         assert!((cam.yaw.value - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
         assert!(cam.focus.value.distance(Vec3::new(1.0, 2.0, -1.0)) < 1e-3);
         assert!(((cam.eye() - cam.focus.value).length() - 10.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn spring_camera_pan_pixels_zoom_limits_and_fly_to_shortest_arc() {
+        let mut cam = SpringCamera::new(Vec3::ZERO, TAU * 2.0 + 0.2, 0.0, 10.0)
+            .with_fov_y(0.6)
+            .with_distance_limits(2.5, 25.0);
+
+        // Dragging right (`+dx_px`) shifts the focus left (`-X`) so the scene tracks the cursor.
+        cam.pan_pixels(120.0, -60.0, 600.0);
+        assert!(cam.focus.target.x < -0.1);
+        assert!(cam.focus.target.y < -0.05);
+
+        cam.zoom_by(0.01);
+        assert!((cam.distance.target - 2.5).abs() < 1e-6);
+        cam.zoom_by(1_000.0);
+        assert!((cam.distance.target - 25.0).abs() < 1e-6);
+
+        // `fly_to` wraps yaw=0.0 to `2*TAU` (only 0.2 rad away) instead of spinning 2 full turns.
+        cam.fly_to(Vec3::Y, 0.0, 0.15, 8.0);
+        assert!((cam.yaw.target - TAU * 2.0).abs() < 1e-6);
+        assert!((cam.distance.target - 8.0).abs() < 1e-6);
     }
 }

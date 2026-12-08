@@ -21,7 +21,7 @@ flowchart LR
 |-------|------|----------|
 | `relic-core` | `Scene`, `Group`, `Mesh`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`), procedural `Geometry` (`BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `MeshData`), `StandardMaterial`, `AmbientLight`, `DirectionalLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
 | `relic-physics` | `SpringValue`, `SpringVec3`, `SpringCamera` | read clocks or global RNG — `dt` is always an argument |
-| `relic-render` | High-level `Renderer`, low-level `InstancedMeshPass`, `RibbonPass`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
+| `relic-render` | High-level `Renderer`, zero-copy `EmbeddedViewport`, low-level `InstancedMeshPass`, `RibbonPass`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
 | `relic` | re-exports + `prelude` | contain logic |
 
 ## Coordinate conventions
@@ -60,8 +60,9 @@ Each `InstanceData` carries its own 80-byte transform + `StandardMaterial` (`col
   and glazed dielectrics (`Satin Ceramic`) read cleanly without external cubemap assets.
 - **Filmic highlight rolloff** followed by linear distance fog.
 
-To present into a window or UI framework (such as `winit` or Rune's `Compositor<S>`), bind
-`target.resolve_view()` to a `BlitPass` and draw it into the swapchain pass.
+To present into a window or UI framework (such as `winit` or Rune's `Compositor<S>`), use
+`EmbeddedViewport` (`encode_frame` + `blit`, which owns `Renderer` + auto-resizing
+`OffscreenTarget` + `BlitPass`) or bind `target.resolve_view()` directly to a `BlitPass`.
 
 ## Physics model
 

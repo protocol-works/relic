@@ -15,7 +15,7 @@
 //! |--------|-------|------|
 //! | [`core`] | `relic-core` — `Scene`, `Mesh`, `Geometry`, `StandardMaterial`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — 1D/3D damped springs and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `InstancedMeshPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass` | yes |
+//! | [`render`] | `relic-render` — `Renderer`, `EmbeddedViewport`, `InstancedMeshPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass` | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -30,11 +30,13 @@
 //!         .with_xyz(1.2, 0.8, 0.0),
 //! );
 //!
-//! let center = scene.world_matrix(orb).transform_point3(Vec3::ZERO);
+//! let center = scene.world_position(orb);
 //! let camera = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.05, 100.0)
 //!     .look_at(Vec3::new(0.0, 1.8, 2.0), center);
-//! let ray = camera.screen_ray(640.0, 360.0, 1280.0, 720.0);
-//! assert_eq!(scene.pick(&ray).map(|h| h.tag), Some(orb));
+//! assert_eq!(
+//!     scene.pick_screen(&camera, 640.0, 360.0, 1280.0, 720.0).map(|h| h.tag),
+//!     Some(orb),
+//! );
 //! ```
 
 #![forbid(unsafe_code)]
@@ -61,8 +63,9 @@ pub mod prelude {
     pub use relic_physics::{SpringCamera, SpringValue, SpringVec3};
     pub use relic_render::wgpu;
     pub use relic_render::{
-        BlitPass, BlitSource, CameraBinding, GpuContext, InstanceData, InstancedMeshPass, Lighting,
-        OffscreenTarget, RenderError, Renderer, RibbonPass, RibbonVertex, SceneRenderer,
-        SceneUniforms, TargetFormats, push_polyline_ribbon, push_ribbon,
+        BlitPass, BlitSource, CameraBinding, EmbeddedViewport, GpuContext, InstanceData,
+        InstancedMeshPass, Lighting, OffscreenTarget, RenderError, Renderer, RibbonPass,
+        RibbonVertex, SceneRenderer, SceneUniforms, TargetFormats, push_polyline_ribbon,
+        push_ribbon,
     };
 }

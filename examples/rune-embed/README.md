@@ -1,6 +1,6 @@
 # `rune-embed` — Zero-Copy Relic × Rune Integration
 
-Embeds a full-bleed 4× MSAA **Relic** 3D viewport (`Scene`, `Renderer`, custom molten-gold ingot `MeshData`, Cook-Torrance GGX `StandardMaterial` presets, `RibbonCurve`, `SpringCamera`, `SpringValue`, and `Scene::pick` raycasting) inside a 2D **[Rune](https://github.com/anomalyco/rune)** desktop UI with a whisper-clean floating obsidian-glass HUD, live interactive PBR sliders, and **zero CPU pixel readback**.
+Embeds a full-bleed 4× MSAA **Relic** 3D viewport (`EmbeddedViewport`, `Scene`, custom molten-gold ingot `MeshData`, Cook-Torrance GGX `StandardMaterial` presets, `RibbonCurve`, `SpringCamera`, `SpringValue`, and `Scene::pick_screen` raycasting) inside a 2D **[Rune](https://github.com/anomalyco/rune)** desktop UI with a whisper-clean floating obsidian-glass HUD, live interactive PBR sliders, and **zero CPU pixel readback**.
 
 Because `examples/rune-embed/Cargo.toml` declares its own empty `[workspace]`, Relic's root workspace remains 100% pure crates.io `wgpu` + `glam` with zero `[patch.crates-io]` overrides.
 
@@ -8,10 +8,19 @@ Because `examples/rune-embed/Cargo.toml` declares its own empty `[workspace]`, R
 
 1. **Full-bleed 2D layout slot with `rune::effect(RELIC_SLOT)`**:
    The slot spans the entire window on pure `#000000` black and participates in Rune's pointer hover (`on_pointer_move_local`), 1:1 linear drag (`on_drag`), and scroll zoom (`on_wheel_handler`).
-2. **Render 3D directly on Rune's GPU device & encoder (`Compositor<AppState>`)**:
-   Inside `Compositor::render(&mut self, f: &mut Frame<'_, AppState>)`, Relic queries `f.rt.presented(VIEWPORT_KEY)` for the exact laid-out pixel rectangle, steps `SpringCamera` + shatter/rebuild physics, and records `Renderer::prepare` + `Renderer::draw` into a 4× MSAA `OffscreenTarget` directly on Rune's `f.encoder`.
-3. **Blit in painter order with `BlitPass` inside `f.ui.draw_with(...)`**:
-   When Rune's UI painter reaches `site.mark == RELIC_SLOT`, `BlitPass::draw` composites `target.resolve_view()` directly into `site.instance.rect` so the floating top glass pill bar, bottom obsidian-glass dock, and Scene 2 interactive PBR Material Studio card paint crisply on top of the 3D scene.
+2. **Encode 3D directly onto Rune's GPU encoder via `EmbeddedViewport::encode_frame`**:
+   Inside `Compositor::render(&mut self, f: &mut Frame<'_, AppState>)`, Relic queries `f.rt.presented(VIEWPORT_KEY)` for the laid-out pixel rectangle, steps `SpringCamera` + shatter/rebuild physics, and calls `viewport.encode_frame(f.device, f.queue, f.encoder, scene, &camera, px_w, px_h, f.format)` — auto-resizing the 4× MSAA `OffscreenTarget` when the window changes size.
+3. **Blit in painter order with `EmbeddedViewport::blit` inside `f.ui.draw_with(...)`**:
+   When Rune's UI painter reaches `site.mark == RELIC_SLOT`, `viewport.blit(...)` composites the MSAA-resolved texture straight into `site.instance.rect` so the floating top glass pill bar, bottom obsidian-glass dock, and Scene 2 interactive PBR Material Studio card paint crisply on top of the 3D scene.
+
+## Rune × Relic Integration Tips
+
+1. **Floating 2D HUD occlusion (`occlude_3d`)**:
+   Because the `rune::effect(RELIC_SLOT)` canvas is full-bleed behind floating 2D glass panels, wrap floating cards/docks in `occlude_3d` (attaching move, drag, and wheel handlers) so pointer interactions over 2D controls never leak through to the 3D viewport.
+2. **Cumulative `Drag.dx / dy` (`last_drag`)**:
+   Rune's `on_drag` callback reports cumulative pointer displacement since `Phase::Down`. Diff `(drag.dx, drag.dy)` against `last_drag: [f32; 2]` (reset on `Phase::Down`) before calling `SpringCamera::orbit_by` or `SpringCamera::pan_pixels` so camera motion stays 1:1 linear.
+3. **Linear sRGB colors (`srgb_decode`)**:
+   `rune::Color` expects linear RGB floats (`rune::theme::srgb_decode`), matching Relic's linear GPU color pipeline (`srgb_to_linear` and `*_hex` builders).
 
 ## Run
 
@@ -37,7 +46,7 @@ cargo test --manifest-path examples/rune-embed/Cargo.toml
 - **`X` / `Shatter [X]`** — detonate all 492 gold ingots outward at once
 - **`R` / `Rebuild [R]`** — magnetically spiral all scattered gold ingots back into their exact home slots from left to right with an elastic `SpringValue` snap (or send a gleaming spring wave when already intact)
 - **`2` / `Materials [2]`** — Interactive 6-sphere Cook-Torrance GGX PBR Material Studio with live 60–120fps sliders (**Metallic** `0..1`, **Roughness** `0.04..1`, **Rim Fresnel** `0..1`, **Emissive Glow** `0..2`), 8 **Albedo Tint** swatches (**Gold**, **Chrome**, **Copper**, **Obsidian**, **Ceramic**, **Amber**, **Emerald**, **Cobalt**), **`Reset Preset`**, and click-to-focus `SpringCamera` fly-to
-- **Drag** — smooth 1:1 linear damped orbit (`SpringCamera::orbit_by`); **`P` / `Orbit / Pan [P]`** — toggle pan mode
+- **Drag** — smooth 1:1 linear damped orbit (`SpringCamera::orbit_by`); **`P` / `Orbit / Pan [P]`** — toggle pan mode (`SpringCamera::pan_pixels`)
 - **Scroll wheel** — smooth zoom (`SpringCamera::zoom_by`)
 - **`Space` / `Turntable [Space]`** — toggle continuous turntable orbit
-- **`0` / `Reset [0]`** — return `SpringCamera` to home framing
+- **`0` / `Reset [0]`** — return `SpringCamera` to home framing (`SpringCamera::fly_to`)

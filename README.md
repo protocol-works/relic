@@ -21,14 +21,17 @@ Relic gives Rust applications the pieces 3D viewports, UI compositors, editors, 
 scenes actually need — without an ECS, an asset pipeline, or a mandatory window loop:
 
 - **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `BoxGeometry` / `SphereGeometry` /
-  `PlaneGeometry`, PBR-style `StandardMaterial` presets (`gold`, `chrome`, `copper`, `obsidian`,
-  `ceramic`, `amber_core`), `AmbientLight` / `DirectionalLight` / `Fog`, `PerspectiveCamera` &
-  `OrthographicCamera`, and `Raycaster` picking. **No GPU required.**
-- **`relic-render`** — high-level hardware-instanced `Renderer` (`renderer.render(...)`), low-level
-  Cook-Torrance GGX `InstancedMeshPass` and 3D `RibbonPass`, 4× MSAA `OffscreenTarget` with RGBA8
-  readback, `BlitPass` for compositing into any swapchain or UI framework, and headless `GpuContext`.
+  `PlaneGeometry` / `Geometry::custom`, PBR-style `StandardMaterial` presets (`gold`, `chrome`,
+  `copper`, `obsidian`, `ceramic`, `amber_core`, `metal_hex`, `dielectric_hex`, `emissive_hex`),
+  `AmbientLight` / `DirectionalLight` / `Fog`, `PerspectiveCamera` & `OrthographicCamera`, and
+  one-line `Scene::pick_screen` / `Raycaster` picking. **No GPU required.**
+- **`relic-render`** — high-level auto-growing hardware-instanced `Renderer` (`renderer.render(...)`),
+  zero-copy `EmbeddedViewport` (`encode_frame` + `blit`) for UI compositors and window swapchains,
+  low-level Cook-Torrance GGX `InstancedMeshPass` and 3D `RibbonPass`, 4× MSAA `OffscreenTarget`
+  with `ensure_size` and RGBA8 readback, `BlitPass`, and headless `GpuContext`.
 - **`relic-physics`** — deterministic 1D/3D damped springs (`SpringValue`, `SpringVec3`) and a
-  spring-eased orbit/pan/zoom `SpringCamera`. **No GPU required.**
+  spring-eased orbit/pan/zoom/fly-to `SpringCamera` (`orbit_by`, `pan_pixels`, `zoom_by`, `fly_to`).
+  **No GPU required.**
 - **`relic`** — one facade crate with `relic::prelude::*`.
 
 Every pass needs only `wgpu::Features::empty()` and plain uniform buffers, so the same code runs
@@ -63,12 +66,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let camera = PerspectiveCamera::new(0.6, target.aspect(), 0.1, 100.0)
-        .look_at(Vec3::new(0.0, 2.2, 5.5), Vec3::new(0.0, 0.9, 0.0));
+        .look_at(Vec3::new(0.0, 2.2, 5.5), scene.world_position(orb));
     renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
 
     // 3D picking works directly on the CPU scene — no GPU round-trip needed.
-    let ray = camera.screen_ray(640.0, 340.0, 1280.0, 720.0);
-    assert_eq!(scene.pick(&ray).map(|hit| hit.tag), Some(orb));
+    assert_eq!(
+        scene.pick_screen(&camera, 640.0, 360.0, 1280.0, 720.0).map(|hit| hit.tag),
+        Some(orb),
+    );
 
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?; // 1280 × 720 × 4 sRGB bytes
     println!("rendered {} bytes", rgba.len());
@@ -84,56 +89,124 @@ Launch the interactive 60–120fps 3D demo window (`just demo`, or via Cargo):
 cargo run -p relic-example-demo --release
 ```
 
-Drag to orbit, right/Shift-drag to pan, scroll to zoom, **click any gold `RELIC` tile** to send an
-elastic spring wave across the sculpture (`[1]`), or switch to the **6-Material Studio Showcase**
-(`[2]`) and click any sphere (**Liquid Gold**, **Brushed Chrome**, **Burnished Copper**, **Matte
-Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly `SpringCamera` into a close-up view.
+Drag to orbit, right/Shift-drag to pan, scroll to zoom, **hover or click any gold `RELIC` ingot**
+to blast a 24-cube 3D chunk outward with spin, gravity, and elastic neighbor shockwaves (`[X]`
+shatters all 492 ingots, `[R]` magnetically spiral-rebuilds them left-to-right), or press `[2]`
+for the **6-Material PBR Showcase** and click any sphere (**Liquid Gold**, **Brushed Titanium**,
+**Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly
+`SpringCamera` into a close-up inspection view.
 
 | Example | What it shows | Run |
 |---------|---------------|-----|
-| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: golden `RELIC` sculpture & 6-material showcase, `SpringCamera` orbit/pan/zoom/fly-to, `Raycaster` picking, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
+| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: 492-ingot beveled liquid-gold **`RELIC`** sculpture with click-to-shatter / `[X]` shatter all / `[R]` spiral rebuild & 6-material PBR showcase, `SpringCamera` orbit/pan/zoom/fly-to, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
 | [`hello`](examples/hello) | High-level `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets + ribbons) → PNG | `just hello` / `cargo run -p relic-example-hello --release` |
-| [`hero`](examples/hero) | The 3D metallic gold beveled-tile **RELIC** sculpture with orbital spheres, ribbons, and `--pulse` springs → PNG | `just hero` / `cargo run -p relic-example-hero --release` |
-| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic viewport embedded inside a 2D [Rune](https://github.com/anomalyco/rune) UI via `Compositor<S>` + `BlitPass` | `just rune-embed` |
+| [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` blasts a 3D cluster + spring shockwave) → PNG | `just hero` / `cargo run -p relic-example-hero --release` |
+| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D [Rune](https://github.com/anomalyco/rune) UI with floating obsidian-glass HUD and live 60–120fps PBR Material Studio sliders | `just rune-embed` |
 
 See [`examples/README.md`](examples/README.md) for all controls and CLI flags.
 
 ## Using with Rune
 
-Relic embeds directly into a [Rune](https://github.com/anomalyco/rune) UI with **zero CPU copies**:
-render your `Scene` into a 4× MSAA `OffscreenTarget` using Rune's own `wgpu::Device` / `Queue`,
-then composite it at any `rune::effect(SLOT)` element rectangle with `BlitPass`:
+Relic embeds directly into a [Rune](https://github.com/anomalyco/rune) UI with **zero CPU copies**
+via `EmbeddedViewport`: record your 3D `Scene` onto Rune's own `f.encoder` before UI preparation,
+then composite the 4× MSAA resolved texture into any `rune::effect(RELIC_SLOT)` element inside
+`f.ui.draw_with(...)`:
 
 ```rust
 use relic::prelude::*;
-use rune::compose::{Compositor, Frame};
+use rune::compose::{Compositor, DeviceKey, Frame};
 
-const VIEWPORT_SLOT: u32 = 1;
+const RELIC_SLOT: u32 = 1;
+const VIEWPORT_KEY: &str = "relic-3d-viewport";
 
-impl Compositor<AppState> for RelicViewport {
-    fn compose(&mut self, f: &mut Frame<'_, AppState>) {
-        // 1. Render the 3D Relic scene into our 4x MSAA offscreen target on Rune's GPU queue.
-        let camera = f.state.rig.camera(self.target.aspect());
-        let scene_cmd = self.renderer.encode(f.device, f.queue, &f.state.scene, &camera, &self.target);
-        f.queue.submit([scene_cmd]);
+#[derive(Default)]
+struct RelicCompositor {
+    device_key: Option<DeviceKey>,
+    viewport: Option<EmbeddedViewport>,
+    active: bool,
+}
 
-        // 2. Blit the resolved 3D texture straight into the `rune::effect(VIEWPORT_SLOT)` rect,
-        //    allowing 2D Rune badges, toolbars, and labels to layer cleanly on top.
-        self.blit.prepare(f.device, f.format);
-        let viewport = [f.width as f32, f.height as f32];
-        let encode_srgb = !f.format.is_srgb();
-        f.ui.draw_with(f.encoder, f.view, f.clear, &mut |pass, site| {
-            if site.slot == VIEWPORT_SLOT {
-                let r = site.instance.rect;
-                self.blit.draw(f.queue, pass, &self.source, r, viewport, f.format, encode_srgb);
+impl Compositor<AppState> for RelicCompositor {
+    fn features(&self) -> wgpu::Features {
+        wgpu::Features::empty()
+    }
+
+    fn render(&mut self, f: &mut Frame<'_, AppState>) {
+        if self.device_key != Some(f.device_key()) {
+            self.device_key = Some(f.device_key());
+            self.viewport = Some(EmbeddedViewport::new(f.device));
+        }
+
+        f.rt.state.step(f.dt as f32);
+        self.active = f.rt.state.is_moving();
+
+        let Some(viewport) = self.viewport.as_mut() else {
+            return f.draw_ui();
+        };
+
+        // 1. Encode the 4x MSAA 3D pass directly onto Rune's frame CommandEncoder.
+        let scale = f.rt.env.scale.max(1.0);
+        if let Some((rect, _)) = f.rt.presented(VIEWPORT_KEY) {
+            let px_w = ((rect[2] * scale).round() as u32).max(1);
+            let px_h = ((rect[3] * scale).round() as u32).max(1);
+            let camera = f.rt.state.rig.camera(px_w as f32 / px_h as f32);
+            viewport.encode_frame(
+                f.device,
+                f.queue,
+                f.encoder,
+                &f.rt.state.scene,
+                &camera,
+                px_w,
+                px_h,
+                f.format,
+            );
+        }
+
+        // 2. Blit in painter order at `RELIC_SLOT` so 2D Rune glass HUDs draw cleanly on top.
+        let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
+        f.ui.set_fade_stops(f.rt.fade_stops());
+        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
+        f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
+            if site.mark == RELIC_SLOT {
+                let [x, y, w, h] = site.instance.rect;
+                viewport.blit(
+                    queue,
+                    pass,
+                    [x - site.origin[0], y - site.origin[1], w, h],
+                    [site.size[0] as f32, site.size[1] as f32],
+                    site.format,
+                    site.srgb_blend,
+                );
             }
         });
+    }
+
+    fn release_gpu(&mut self) {
+        self.device_key = None;
+        self.viewport = None;
+    }
+
+    fn animating(&self) -> bool {
+        self.active
     }
 }
 ```
 
-Run the standalone Rune integration example with `just rune-embed` (see
-[`examples/rune-embed`](examples/rune-embed)).
+Three Rune × Relic tips worth knowing up front (all shown in
+[`examples/rune-embed`](examples/rune-embed)):
+
+1. **Block pointer pass-through on floating 2D HUDs (`occlude_3d`)** — when layering floating 2D
+   glass cards or toolbars over a full-bleed `rune::effect(RELIC_SLOT)`, attach no-op move, drag,
+   and wheel handlers to each floating card container so hovers, drags, and scroll wheels on 2D
+   controls don't fall through to the 3D viewport underneath.
+2. **Diff cumulative `Drag.dx / dy` (`last_drag`)** — Rune's `on_drag` reports total pointer offset
+   since `Phase::Down`, not per-frame deltas. Store `last_drag: [f32; 2]` (reset to `[0.0, 0.0]` on
+   `Phase::Down`) and pass the per-frame difference to `SpringCamera::orbit_by` or
+   `SpringCamera::pan_pixels` for 1:1 linear camera response.
+3. **Linear sRGB colors** — `rune::Color` expects linear floats (`rune::theme::srgb_decode`),
+   matching Relic's linear color pipeline (`srgb_to_linear` and `*_hex` constructors).
+
+Run the standalone Rune integration example with `just rune-embed`.
 
 ## Add it
 

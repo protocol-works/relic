@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
 
+use crate::raycast::Aabb;
+
 /// One vertex of a [`MeshData`]: position, unit outward normal, and `[0..1]` UV coordinates.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +68,19 @@ impl MeshData {
     /// Whether the mesh has no triangles.
     pub fn is_empty(&self) -> bool {
         self.indices.len() < 3 || self.vertices.is_empty()
+    }
+
+    /// Local-space axis-aligned bounding box of all vertices (`None` if `vertices` is empty).
+    pub fn local_aabb(&self) -> Option<Aabb> {
+        let first = self.vertices.first()?;
+        let mut lo = Vec3::from(first.pos);
+        let mut hi = lo;
+        for v in &self.vertices[1..] {
+            let p = Vec3::from(v.pos);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        Some(Aabb::new(lo, hi))
     }
 }
 
@@ -262,6 +277,9 @@ mod tests {
         let m = BoxGeometry::new(2.0, 4.0, 6.0).to_mesh_data();
         assert_eq!((m.vertices.len(), m.indices.len()), (24, 36));
         assert_eq!(m.triangle_count(), 12);
+        let aabb = m.local_aabb().expect("non-empty box AABB");
+        assert!((aabb.min - Vec3::new(-1.0, -2.0, -3.0)).length() < 1e-6);
+        assert!((aabb.max - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6);
         for v in &m.vertices {
             assert!((v.pos[0].abs() - 1.0).abs() < 1e-6);
             assert!((v.pos[1].abs() - 2.0).abs() < 1e-6);

@@ -3,7 +3,7 @@
 
 use glam::{Mat4, Quat, Vec3};
 
-use crate::camera::Ray;
+use crate::camera::{Camera, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::geometry::Geometry;
 use crate::material::{AmbientLight, DirectionalLight, Fog, StandardMaterial};
@@ -82,6 +82,13 @@ impl Mesh {
         self
     }
 
+    /// Sets local uniform scale across all three axes.
+    #[must_use]
+    pub fn with_uniform_scale(mut self, s: f32) -> Self {
+        self.transform.scale = Vec3::splat(s);
+        self
+    }
+
     /// Controls whether [`Scene::pick`] tests this mesh.
     #[must_use]
     pub fn with_pickable(mut self, pickable: bool) -> Self {
@@ -142,6 +149,27 @@ impl RibbonCurve {
         }
     }
 
+    /// A quadratic Bézier curve from an sRGB `0xRRGGBB` hex color and `alpha`.
+    pub fn bezier_hex(
+        p0: Vec3,
+        ctrl: Vec3,
+        p1: Vec3,
+        width: f32,
+        hex_srgb: u32,
+        alpha: f32,
+        segments: u32,
+    ) -> Self {
+        Self::bezier(
+            p0,
+            ctrl,
+            p1,
+            width,
+            srgb_to_linear(hex_rgb(hex_srgb)),
+            alpha,
+            segments,
+        )
+    }
+
     /// A 3D polyline or closed loop with **linear** RGB color and `alpha`.
     pub fn polyline(
         points: Vec<Vec3>,
@@ -156,6 +184,23 @@ impl RibbonCurve {
             width,
             color: [linear_rgb[0], linear_rgb[1], linear_rgb[2], alpha],
         }
+    }
+
+    /// A 3D polyline or closed loop from an sRGB `0xRRGGBB` hex color and `alpha`.
+    pub fn polyline_hex(
+        points: Vec<Vec3>,
+        closed: bool,
+        width: f32,
+        hex_srgb: u32,
+        alpha: f32,
+    ) -> Self {
+        Self::polyline(
+            points,
+            closed,
+            width,
+            srgb_to_linear(hex_rgb(hex_srgb)),
+            alpha,
+        )
     }
 }
 
@@ -246,6 +291,13 @@ impl Scene {
         self
     }
 
+    /// Sets studio environment specular / reflection intensity (`1.0` = default).
+    #[must_use]
+    pub fn with_environment_intensity(mut self, intensity: f32) -> Self {
+        self.environment_intensity = intensity.max(0.0);
+        self
+    }
+
     /// Sets box-edge bevel strength (`0.0..=0.4`).
     #[must_use]
     pub fn with_box_bevel(mut self, bevel: f32) -> Self {
@@ -276,6 +328,12 @@ impl Scene {
         transform: Transform,
     ) -> Group {
         self.graph.add_child(parent, name, transform)
+    }
+
+    /// Three.js-style alias for [`Self::add_mesh`]: adds a root [`Mesh`] and returns its [`NodeId`].
+    #[inline]
+    pub fn add(&mut self, mesh: Mesh) -> NodeId {
+        self.add_mesh(mesh)
     }
 
     /// Adds a root [`Mesh`] and returns its [`NodeId`].
@@ -327,6 +385,11 @@ impl Scene {
         self.graph.transform_mut(id)
     }
 
+    /// Sets `id`'s local visibility flag (hiding or showing its whole subtree).
+    pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
+        self.graph.set_visible(id, visible)
+    }
+
     /// Mutates the [`StandardMaterial`] of the mesh attached to `id`.
     pub fn material_mut(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
         self.meshes
@@ -340,8 +403,14 @@ impl Scene {
         self.graph.world_matrix(id)
     }
 
+    /// Composed world-space origin of `id` ([`Vec3::ZERO`] for an unknown id).
+    pub fn world_position(&self, id: NodeId) -> Vec3 {
+        self.graph.world_position(id)
+    }
+
     /// Builds a world-space [`Raycaster`] over every visible, pickable mesh in the scene
-    /// (`Box` and `Sphere` geometries use exact bounds; planes/custom meshes compute AABBs).
+    /// (`Sphere` uses exact sphere bounds; `Box`, `Plane`, and `Custom` project local AABBs in
+    /// `O(1)` / zero heap allocations per mesh).
     pub fn raycaster(&self) -> Raycaster<NodeId> {
         let worlds = self.graph.world_matrices();
         let mut caster = Raycaster::new();
@@ -360,38 +429,29 @@ impl Scene {
                     caster.push(Collider::sphere(entry.node, pos, r));
                 }
                 Geometry::Box(size) => {
-                    let half = (*size * scale).abs() * 0.5;
-                    // Conservative world-space AABB of the rotated box: sum |R_ij| * half_j.
-                    let basis = glam::Mat3::from_quat(rot);
-                    let world_half = Vec3::new(
-                        basis.x_axis.x.abs() * half.x
-                            + basis.y_axis.x.abs() * half.y
-                            + basis.z_axis.x.abs() * half.z,
-                        basis.x_axis.y.abs() * half.x
-                            + basis.y_axis.y.abs() * half.y
-                            + basis.z_axis.y.abs() * half.z,
-                        basis.x_axis.z.abs() * half.x
-                            + basis.y_axis.z.abs() * half.y
-                            + basis.z_axis.z.abs() * half.z,
+                    let local = Aabb::from_center_half(Vec3::ZERO, size.abs() * 0.5);
+                    caster.push(Collider::aabb(
+                        entry.node,
+                        transformed_aabb(local, pos, rot, scale),
+                    ));
+                }
+                Geometry::Plane(ext) => {
+                    let local = Aabb::from_center_half(
+                        Vec3::ZERO,
+                        Vec3::new(ext.x.abs() * 0.5, 0.0, ext.y.abs() * 0.5),
                     );
                     caster.push(Collider::aabb(
                         entry.node,
-                        Aabb::from_center_half(pos, world_half),
+                        transformed_aabb(local, pos, rot, scale),
                     ));
                 }
-                Geometry::Plane(_) | Geometry::Custom(_) => {
-                    let data = entry.geometry.to_mesh_data();
-                    if data.vertices.is_empty() {
-                        continue;
+                Geometry::Custom(mesh_arc) => {
+                    if let Some(local) = mesh_arc.local_aabb() {
+                        caster.push(Collider::aabb(
+                            entry.node,
+                            transformed_aabb(local, pos, rot, scale),
+                        ));
                     }
-                    let mut lo = Vec3::splat(f32::INFINITY);
-                    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    for v in &data.vertices {
-                        let wp = world.transform_point3(Vec3::from(v.pos));
-                        lo = lo.min(wp);
-                        hi = hi.max(wp);
-                    }
-                    caster.push(Collider::aabb(entry.node, Aabb::new(lo, hi)));
                 }
             }
         }
@@ -402,6 +462,39 @@ impl Scene {
     pub fn pick(&self, ray: &Ray) -> Option<RayHit<NodeId>> {
         self.raycaster().cast(ray)
     }
+
+    /// One-liner screen-space raycast: unprojects `(sx, sy)` inside a `(width, height)` viewport
+    /// through `camera` and returns the nearest visible, pickable [`RayHit`].
+    pub fn pick_screen(
+        &self,
+        camera: &Camera,
+        sx: f32,
+        sy: f32,
+        width: f32,
+        height: f32,
+    ) -> Option<RayHit<NodeId>> {
+        self.pick(&camera.screen_ray(sx, sy, width, height))
+    }
+}
+
+/// Projects a local-space [`Aabb`] through `(world_pos, world_rot, world_scale)` into a
+/// conservative world-space [`Aabb`] (`sum |R_ij| * half_j`) with zero allocations.
+fn transformed_aabb(local: Aabb, world_pos: Vec3, world_rot: Quat, world_scale: Vec3) -> Aabb {
+    let center = world_pos + world_rot * (local.center() * world_scale);
+    let half = (local.half_extents() * world_scale).abs();
+    let basis = glam::Mat3::from_quat(world_rot);
+    let world_half = Vec3::new(
+        basis.x_axis.x.abs() * half.x
+            + basis.y_axis.x.abs() * half.y
+            + basis.z_axis.x.abs() * half.z,
+        basis.x_axis.y.abs() * half.x
+            + basis.y_axis.y.abs() * half.y
+            + basis.z_axis.y.abs() * half.z,
+        basis.x_axis.z.abs() * half.x
+            + basis.y_axis.z.abs() * half.y
+            + basis.z_axis.z.abs() * half.z,
+    );
+    Aabb::from_center_half(center, world_half)
 }
 
 #[cfg(test)]
@@ -427,12 +520,58 @@ mod tests {
             ),
         );
 
-        let sphere_world = scene.world_matrix(sphere_id).transform_point3(Vec3::ZERO);
+        let sphere_world = scene.world_position(sphere_id);
         assert!(sphere_world.distance(Vec3::new(2.0, 2.5, 0.0)) < 1e-5);
 
         let cam = PerspectiveCamera::new(0.6, 16.0 / 9.0, 0.1, 100.0)
             .look_at(Vec3::new(2.0, 2.5, 8.0), sphere_world);
-        let ray = cam.screen_ray(640.0, 360.0, 1280.0, 720.0);
-        assert_eq!(scene.pick(&ray).map(|h| h.tag), Some(sphere_id));
+        assert_eq!(
+            scene
+                .pick_screen(&cam, 640.0, 360.0, 1280.0, 720.0)
+                .map(|h| h.tag),
+            Some(sphere_id)
+        );
+    }
+
+    #[test]
+    fn custom_mesh_picking_visibility_and_hex_builders_work_without_cloning() {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_environment_intensity(1.5);
+        assert!((scene.environment_intensity - 1.5).abs() < 1e-6);
+
+        let custom = Geometry::custom(crate::geometry::box_mesh(Vec3::ONE));
+        let ingot = scene.add(
+            Mesh::new(custom, StandardMaterial::metal_hex(0xffcb52, 0.08))
+                .with_xyz(-1.5, 0.5, 0.0)
+                .with_uniform_scale(0.8)
+                .with_rotation(Quat::from_rotation_y(0.4)),
+        );
+        scene.add_ribbon(RibbonCurve::bezier_hex(
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec3::X,
+            0.05,
+            0xf4c75c,
+            0.8,
+            12,
+        ));
+
+        let target = scene.world_position(ingot);
+        let cam =
+            PerspectiveCamera::new(0.6, 1.5, 0.1, 50.0).look_at(Vec3::new(-1.5, 0.5, 5.0), target);
+        assert_eq!(
+            scene
+                .pick_screen(&cam, 450.0, 300.0, 900.0, 600.0)
+                .map(|h| h.tag),
+            Some(ingot)
+        );
+
+        assert!(scene.set_visible(ingot, false));
+        assert!(
+            scene
+                .pick_screen(&cam, 450.0, 300.0, 900.0, 600.0)
+                .is_none()
+        );
     }
 }

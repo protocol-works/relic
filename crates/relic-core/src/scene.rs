@@ -44,6 +44,20 @@ impl Transform {
         }
     }
 
+    /// Replaces the local position.
+    #[must_use]
+    pub fn with_position(mut self, position: Vec3) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Replaces the local `(x, y, z)` position.
+    #[must_use]
+    pub fn with_xyz(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.position = Vec3::new(x, y, z);
+        self
+    }
+
     /// Replaces the rotation.
     #[must_use]
     pub fn with_rotation(mut self, rotation: Quat) -> Self {
@@ -173,6 +187,16 @@ impl SceneGraph {
         self.nodes.get_mut(id.0).map(|n| &mut n.transform)
     }
 
+    /// Sets `id`'s local visibility flag; returns `false` if `id` is unknown.
+    pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
+        if let Some(node) = self.nodes.get_mut(id.0) {
+            node.transform.visible = visible;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Iterates `(id, node)` pairs in creation (topological) order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &SceneNode)> + '_ {
         self.nodes.iter().enumerate().map(|(i, n)| (NodeId(i), n))
@@ -212,6 +236,11 @@ impl SceneGraph {
             Some(p) if p.0 < id.0 => self.world_matrix(p) * local,
             _ => local,
         }
+    }
+
+    /// Composed world-space origin of `id` ([`Vec3::ZERO`] for an unknown id).
+    pub fn world_position(&self, id: NodeId) -> Vec3 {
+        self.world_matrix(id).transform_point3(Vec3::ZERO)
     }
 
     /// World matrices for every node, indexed by [`NodeId::index`], in one O(n) sweep.
@@ -257,8 +286,8 @@ mod tests {
                 .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
                 .with_uniform_scale(2.0),
         );
-        let child = g.add_child(root, "child", Transform::from_xyz(1.0, 0.0, 0.0));
-        let p = g.world_matrix(child).transform_point3(Vec3::ZERO);
+        let child = g.add_child(root, "child", Transform::IDENTITY.with_xyz(1.0, 0.0, 0.0));
+        let p = g.world_position(child);
         // +X rotated 90° about Y becomes -Z, scaled by 2, then offset by (10, 0, 0).
         assert!(p.distance(Vec3::new(10.0, 0.0, -2.0)) < 1e-5, "{p}");
 
@@ -273,9 +302,7 @@ mod tests {
         let root = g.add_root("root", Transform::IDENTITY.with_visible(false));
         let child = g.add_child(root, "child", Transform::IDENTITY);
         assert!(!g.world_visible(child));
-        if let Some(t) = g.transform_mut(root) {
-            t.visible = true;
-        }
+        assert!(g.set_visible(root, true));
         assert!(g.world_visible(child));
     }
 }

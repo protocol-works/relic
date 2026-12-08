@@ -60,10 +60,22 @@ impl StandardMaterial {
         Self::new(color, 1.0, roughness)
     }
 
+    /// Pure metallic conductor (`metallic = 1.0`) from an sRGB `0xRRGGBB` hex color and `roughness`.
+    #[inline]
+    pub fn metal_hex(hex_srgb: u32, roughness: f32) -> Self {
+        Self::metal(srgb_to_linear(hex_rgb(hex_srgb)), roughness)
+    }
+
     /// Non-metallic dielectric (`metallic = 0.0`) such as ceramic, stone, or plastic.
     #[inline]
     pub const fn dielectric(color: [f32; 3], roughness: f32) -> Self {
         Self::new(color, 0.0, roughness)
+    }
+
+    /// Non-metallic dielectric (`metallic = 0.0`) from an sRGB `0xRRGGBB` hex color and `roughness`.
+    #[inline]
+    pub fn dielectric_hex(hex_srgb: u32, roughness: f32) -> Self {
+        Self::dielectric(srgb_to_linear(hex_rgb(hex_srgb)), roughness)
     }
 
     /// Self-luminous glowing material.
@@ -76,6 +88,12 @@ impl StandardMaterial {
             emissive: strength,
             rim: 0.4,
         }
+    }
+
+    /// Self-luminous glowing material from an sRGB `0xRRGGBB` hex color and `strength`.
+    #[inline]
+    pub fn emissive_hex(hex_srgb: u32, strength: f32) -> Self {
+        Self::emissive(srgb_to_linear(hex_rgb(hex_srgb)), strength)
     }
 
     /// Preset: mirror-polished **Liquid Gold** (`0xf4c75c`, `metallic = 1.0`, `roughness = 0.07`).

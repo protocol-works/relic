@@ -30,11 +30,13 @@
 //!         .with_xyz(0.0, 1.1, 0.0),
 //! );
 //!
-//! let target = scene.world_matrix(orb).transform_point3(Vec3::ZERO);
+//! let target = scene.world_position(orb);
 //! let camera = PerspectiveCamera::new(0.65, 16.0 / 9.0, 0.1, 100.0)
 //!     .look_at(Vec3::new(0.0, 2.2, 7.0), target);
-//! let ray = camera.screen_ray(640.0, 360.0, 1280.0, 720.0);
-//! assert_eq!(scene.pick(&ray).map(|hit| hit.tag), Some(orb));
+//! assert_eq!(
+//!     scene.pick_screen(&camera, 640.0, 360.0, 1280.0, 720.0).map(|hit| hit.tag),
+//!     Some(orb),
+//! );
 //! ```
 
 #![forbid(unsafe_code)]

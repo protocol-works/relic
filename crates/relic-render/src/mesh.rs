@@ -172,8 +172,12 @@ impl InstanceData {
 pub struct Lighting {
     /// Direction *towards* the primary key light (normalized in the shader).
     pub sun_dir: Vec3,
+    /// **Linear** RGB tint of the primary key light (`[1.0, 1.0, 1.0]` = neutral white).
+    pub sun_color: [f32; 3],
     /// Ambient / studio fill intensity.
     pub ambient: f32,
+    /// **Linear** RGB tint of the ambient hemisphere fill (`[1.0, 1.0, 1.0]` = neutral white).
+    pub ambient_color: [f32; 3],
     /// Key light radiance multiplier.
     pub diffuse: f32,
     /// Studio reflection & GGX specular intensity multiplier (`1.0` = standard PBR studio).
@@ -194,7 +198,9 @@ impl Default for Lighting {
     fn default() -> Self {
         Self {
             sun_dir: Vec3::new(-0.45, 0.78, 0.72),
+            sun_color: [1.0, 1.0, 1.0],
             ambient: 0.36,
+            ambient_color: [1.0, 1.0, 1.0],
             diffuse: 1.15,
             specular: 1.0,
             rim_light: 0.42,
@@ -218,6 +224,10 @@ struct MeshUniforms {
     params: [f32; 4],
     /// `x` specular/reflection scale, `y` rim/fill intensity, `zw` reserved.
     extra: [f32; 4],
+    /// `xyz` linear key light RGB tint, `w` reserved.
+    sun_color: [f32; 4],
+    /// `xyz` linear ambient fill RGB tint, `w` reserved.
+    ambient_color: [f32; 4],
 }
 
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
@@ -240,6 +250,8 @@ struct Uniforms {
     sun_dir: vec4<f32>,
     params: vec4<f32>,
     extra: vec4<f32>,
+    sun_color: vec4<f32>,
+    ambient_color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -313,7 +325,7 @@ fn f_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f3
     return f0 + (max_f - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-fn studio_env(refl: vec3<f32>, key_dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+fn studio_env(refl: vec3<f32>, key_dir: vec3<f32>, key_tint: vec3<f32>, roughness: f32) -> vec3<f32> {
     let sky_t = smoothstep(-0.2, 0.9, refl.y);
     let ground = vec3<f32>(0.025, 0.022, 0.02);
     let zenith = vec3<f32>(0.24, 0.27, 0.34);
@@ -322,7 +334,7 @@ fn studio_env(refl: vec3<f32>, key_dir: vec3<f32>, roughness: f32) -> vec3<f32> 
     // Overhead studio softbox + secondary cool rim panel, blurred as roughness rises.
     let soft_sharp = mix(28.0, 2.5, roughness);
     let softbox = pow(max(dot(refl, normalize(key_dir + vec3<f32>(0.0, 0.45, 0.0))), 0.0), soft_sharp)
-        * (1.6 - 1.05 * roughness) * vec3<f32>(1.0, 0.96, 0.88);
+        * (1.6 - 1.05 * roughness) * vec3<f32>(1.0, 0.96, 0.88) * key_tint;
     let cool_panel = pow(max(dot(refl, normalize(vec3<f32>(0.7, 0.35, -0.6))), 0.0), mix(18.0, 2.0, roughness))
         * (0.75 - 0.45 * roughness) * vec3<f32>(0.68, 0.82, 1.0);
 
@@ -379,8 +391,10 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let f0 = mix(vec3<f32>(0.045), albedo, metallic);
         let spec_scale = max(u.extra.x, 0.0);
 
-        // Key light (warm studio sun) + counter-fill light (cool slate rim).
-        let key_rad = vec3<f32>(1.0, 0.97, 0.92) * (u.params.w * 2.35);
+        // Key light (tinted studio sun) + counter-fill light (cool slate rim).
+        let key_tint = u.sun_color.rgb;
+        let amb_tint = u.ambient_color.rgb;
+        let key_rad = vec3<f32>(1.0, 0.97, 0.92) * key_tint * (u.params.w * 2.35);
         let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (u.extra.y * 1.45);
         var lo = brdf_light(n, v, key_dir, key_rad, albedo, f0, metallic, roughness, spec_scale)
             + brdf_light(n, v, fill_dir, fill_rad, albedo, f0, metallic, roughness, spec_scale);
@@ -389,10 +403,10 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let f_env = f_schlick_roughness(ndotv, f0, roughness);
         let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
         let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
-        let ambient_diff = kd_env * albedo * hemi * u.params.z;
+        let ambient_diff = kd_env * albedo * hemi * amb_tint * u.params.z;
 
         let refl = reflect(-v, n);
-        let env_spec = studio_env(refl, key_dir, roughness) * f_env * spec_scale;
+        let env_spec = studio_env(refl, key_dir, key_tint, roughness) * f_env * spec_scale;
 
         // Subtle grazing rim + optional box-face UV bevel highlight.
         let fresnel_rim = pow(1.0 - ndotv, 3.5) * rim_strength * u.extra.y
@@ -587,6 +601,22 @@ impl InstancedMeshPass {
         self.capacity
     }
 
+    /// Grows the GPU instance buffer (rounding up to the next power of two) when `needed`
+    /// exceeds [`Self::capacity`], so dynamic scenes never silently drop instances.
+    pub fn ensure_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.capacity {
+            return;
+        }
+        let new_cap = needed.next_power_of_two().max(1);
+        self.instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-mesh-instances"),
+            size: (new_cap * std::mem::size_of::<InstanceData>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.capacity = new_cap;
+    }
+
     /// Instances uploaded by the last [`Self::upload`].
     pub fn count(&self) -> u32 {
         self.count
@@ -624,6 +654,18 @@ impl InstancedMeshPass {
                 lighting.diffuse,
             ],
             extra: [lighting.specular, lighting.rim_light, 0.0, 0.0],
+            sun_color: [
+                lighting.sun_color[0],
+                lighting.sun_color[1],
+                lighting.sun_color[2],
+                0.0,
+            ],
+            ambient_color: [
+                lighting.ambient_color[0],
+                lighting.ambient_color[1],
+                lighting.ambient_color[2],
+                0.0,
+            ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = instances.len().min(self.capacity);

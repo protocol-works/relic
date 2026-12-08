@@ -188,7 +188,6 @@ impl BlitPass {
     /// is a *non*-sRGB format that expects sRGB-encoded values.
     ///
     /// Returns `false` (drawing nothing) if [`Self::prepare`] was not called for `format`.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         queue: &wgpu::Queue,

@@ -1,5 +1,5 @@
-//! `rune-embed` — Zero-copy Relic 3D `Scene` + Cook-Torrance GGX PBR `Renderer` embedded
-//! inside a full-bleed 2D Rune desktop UI with a floating obsidian-glass HUD (`Compositor<S>` + `BlitPass`).
+//! `rune-embed` — Zero-copy Relic 3D `Scene` + Cook-Torrance GGX PBR `EmbeddedViewport`
+//! inside a full-bleed 2D Rune desktop UI with a floating obsidian-glass HUD (`Compositor<S>`).
 //!
 //! * **Scene 1 (`[1] Sculpture`)** — Poster-accurate 3-layer-deep (`492`-ingot) 3D rounded/beveled
 //!   liquid-gold **`RELIC`** sculpture floating in pure `#000000` space (ported 1:1 from
@@ -267,8 +267,8 @@ impl RelicSculpture {
             .with_directional_light(
                 DirectionalLight::new(Vec3::new(-0.18, 0.32, 0.93), 2.15).with_color_hex(0xfff6e0),
             )
+            .with_environment_intensity(1.62)
             .with_box_bevel(0.0);
-        scene.environment_intensity = 1.62;
 
         let cube_geo = liquid_gold_cube_geometry();
         let gold_warm = srgb_to_linear(hex_rgb(0xffcb52));
@@ -337,12 +337,10 @@ impl RelicSculpture {
                             StandardMaterial::metal(shaded_color, base_roughness).with_rim(0.42);
                         let node = scene.add_mesh_to(
                             letter_group,
-                            Mesh::new(cube_geo.clone(), mat).with_transform(Transform {
-                                position: home_pos,
-                                rotation: home_rot,
-                                scale: Vec3::splat(tile_size),
-                                visible: true,
-                            }),
+                            Mesh::new(cube_geo.clone(), mat)
+                                .with_position(home_pos)
+                                .with_rotation(home_rot)
+                                .with_uniform_scale(tile_size),
                         );
 
                         let tile_idx = tiles.len();
@@ -737,7 +735,7 @@ impl MaterialsGallery {
                 ped,
                 Mesh::new(SphereGeometry::new(0.76, 64), material).with_xyz(0.0, 1.48, 0.0),
             );
-            let sphere_home = scene.world_matrix(sphere_node).transform_point3(Vec3::ZERO);
+            let sphere_home = scene.world_position(sphere_node);
             swatches.push(MaterialSwatch {
                 name,
                 short_name,
@@ -883,8 +881,9 @@ impl Default for AppState {
     fn default() -> Self {
         let scene = SceneKind::Relic;
         let (focus, yaw, pitch, distance, fov_y) = scene.home_camera();
-        let mut rig = SpringCamera::new(focus, yaw, pitch, distance);
-        rig.fov_y = fov_y;
+        let rig = SpringCamera::new(focus, yaw, pitch, distance)
+            .with_fov_y(fov_y)
+            .with_distance_limits(MIN_DISTANCE, MAX_DISTANCE);
         let mut s = Self {
             scene,
             rig,
@@ -929,11 +928,7 @@ impl AppState {
         self.auto_orbit = false;
         let (focus, home_yaw, pitch, distance, fov_y) = self.scene.home_camera();
         self.rig.fov_y = fov_y;
-        let nearest_yaw = home_yaw + ((self.rig.yaw.value - home_yaw) / TAU).round() * TAU;
-        self.rig.yaw.set_target(nearest_yaw);
-        self.rig.pitch.set_target(pitch);
-        self.rig.distance.set_target(distance);
-        self.rig.focus.set_target(focus);
+        self.rig.fly_to(focus, home_yaw, pitch, distance);
     }
 
     fn focus_swatch(&mut self, index: usize) {
@@ -951,11 +946,7 @@ impl AppState {
         let target_yaw = (swatch.sphere_home.x * 0.045).clamp(-0.35, 0.35);
         self.gallery.selected = index;
         self.gallery.focused = Some(index);
-        let nearest_yaw = target_yaw + ((self.rig.yaw.value - target_yaw) / TAU).round() * TAU;
-        self.rig.focus.set_target(focus);
-        self.rig.yaw.set_target(nearest_yaw);
-        self.rig.pitch.set_target(0.18);
-        self.rig.distance.set_target(4.1);
+        self.rig.fly_to(focus, target_yaw, 0.18, 4.1);
     }
 
     fn trigger_rebuild_or_wave(&mut self) {
@@ -978,20 +969,12 @@ impl AppState {
             .orbit_by(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
     }
 
-    fn pan_drag(&mut self, dx: f32, dy: f32, viewport_w: f32, viewport_h: f32) {
-        let aspect = viewport_w.max(1.0) / viewport_h.max(1.0);
-        let cam = self.rig.camera(aspect);
-        let forward = cam.forward();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = right.cross(forward).normalize_or(Vec3::Y);
-        let world_per_px =
-            self.rig.distance.value * 2.0 * (self.rig.fov_y * 0.5).tan() / viewport_h.max(1.0);
-        self.rig.pan_by((-right * dx + up * dy) * world_per_px);
+    fn pan_drag(&mut self, dx: f32, dy: f32, _viewport_w: f32, viewport_h: f32) {
+        self.rig.pan_pixels(dx, dy, viewport_h);
     }
 
     fn zoom_wheel(&mut self, factor: f32) {
         self.rig.zoom_by(factor);
-        self.rig.distance.target = self.rig.distance.target.clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
     fn clear_hover(&mut self) {
@@ -1005,12 +988,10 @@ impl AppState {
             self.hovered_swatch = None;
             return;
         }
-        let ray = self
-            .rig
-            .camera(width / height)
-            .screen_ray(x, y, width, height);
+        let cam = self.rig.camera(width / height);
         match self.scene {
             SceneKind::Relic => {
+                let ray = cam.screen_ray(x, y, width, height);
                 self.hovered_node = self
                     .relic
                     .pick_intact(&ray)
@@ -1018,7 +999,7 @@ impl AppState {
                 self.hovered_swatch = None;
             }
             SceneKind::Materials => {
-                let hit = self.gallery.scene.pick(&ray);
+                let hit = self.gallery.scene.pick_screen(&cam, x, y, width, height);
                 self.hovered_node = hit.map(|h| h.tag);
                 self.hovered_swatch = hit.and_then(|h| self.gallery.swatch_for_node(h.tag));
             }
@@ -1029,12 +1010,10 @@ impl AppState {
         if width <= 0.0 || height <= 0.0 {
             return 0;
         }
-        let ray = self
-            .rig
-            .camera(width / height)
-            .screen_ray(x, y, width, height);
+        let cam = self.rig.camera(width / height);
         match self.scene {
             SceneKind::Relic => {
+                let ray = cam.screen_ray(x, y, width, height);
                 if let Some((tile_idx, hit_pt)) = self.relic.pick_intact(&ray) {
                     let taken = self.relic.shatter_around(tile_idx, hit_pt, SHATTER_BITE);
                     self.hovered_node = None;
@@ -1043,7 +1022,7 @@ impl AppState {
                 0
             }
             SceneKind::Materials => {
-                let hit = self.gallery.scene.pick(&ray);
+                let hit = self.gallery.scene.pick_screen(&cam, x, y, width, height);
                 if let Some(idx) = hit.and_then(|h| self.gallery.swatch_for_node(h.tag)) {
                     self.focus_swatch(idx);
                     1
@@ -1849,63 +1828,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
-struct GpuViewport {
-    renderer: Renderer,
-    blit: BlitPass,
-    target: Option<(OffscreenTarget, BlitSource)>,
-    target_px: (u32, u32),
-}
-
-impl GpuViewport {
-    fn new(device: &wgpu::Device) -> Self {
-        Self {
-            renderer: Renderer::new(device, TargetFormats::default()),
-            blit: BlitPass::new(device),
-            target: None,
-            target_px: (0, 0),
-        }
-    }
-
-    fn ensure_target(&mut self, device: &wgpu::Device, px_w: u32, px_h: u32) {
-        if self.target.is_none() || self.target_px != (px_w, px_h) {
-            let target = OffscreenTarget::new(device, px_w, px_h, TargetFormats::default());
-            let source = self.blit.bind(device, target.resolve_view());
-            self.target = Some((target, source));
-            self.target_px = (px_w, px_h);
-        }
-    }
-
-    fn encode_scene(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        state: &AppState,
-        px_w: u32,
-        px_h: u32,
-    ) {
-        self.ensure_target(device, px_w, px_h);
-        let (target, _) = self.target.as_ref().expect("offscreen target allocated");
-        let aspect = px_w as f32 / px_h.max(1) as f32;
-        let camera = state.rig.camera(aspect);
-        let scene = state.active_scene();
-
-        self.renderer.prepare(device, queue, scene, &camera);
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
-        let mut pass = target.begin(encoder, clear);
-        self.renderer.draw(&mut pass);
-    }
-}
-
 #[derive(Default)]
 struct RelicCompositor {
     device_key: Option<DeviceKey>,
-    gpu: Option<GpuViewport>,
+    viewport: Option<EmbeddedViewport>,
     active: bool,
 }
 
@@ -1917,7 +1843,7 @@ impl Compositor<AppState> for RelicCompositor {
     fn render(&mut self, f: &mut Frame<'_, AppState>) {
         if self.device_key != Some(f.device_key()) {
             self.device_key = Some(f.device_key());
-            self.gpu = Some(GpuViewport::new(f.device));
+            self.viewport = Some(EmbeddedViewport::new(f.device));
         }
 
         f.rt.state.step(f.dt as f32);
@@ -1931,13 +1857,22 @@ impl Compositor<AppState> for RelicCompositor {
             )
         });
 
-        let Some(gpu) = self.gpu.as_mut() else {
+        let Some(viewport) = self.viewport.as_mut() else {
             return f.draw_ui();
         };
-        gpu.blit.prepare(f.device, f.format);
 
         if let Some((px_w, px_h)) = slot_px {
-            gpu.encode_scene(f.device, f.queue, f.encoder, &f.rt.state, px_w, px_h);
+            let camera = f.rt.state.rig.camera(px_w as f32 / px_h.max(1) as f32);
+            viewport.encode_frame(
+                f.device,
+                f.queue,
+                f.encoder,
+                f.rt.state.active_scene(),
+                &camera,
+                px_w,
+                px_h,
+                f.format,
+            );
         }
 
         let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
@@ -1947,14 +1882,10 @@ impl Compositor<AppState> for RelicCompositor {
             if site.mark != RELIC_SLOT {
                 return;
             }
-            let Some((_, ref source)) = gpu.target else {
-                return;
-            };
             let [x, y, w, h] = site.instance.rect;
-            gpu.blit.draw(
+            viewport.blit(
                 queue,
                 pass,
-                source,
                 [x - site.origin[0], y - site.origin[1], w, h],
                 [site.size[0] as f32, site.size[1] as f32],
                 site.format,
@@ -1965,7 +1896,7 @@ impl Compositor<AppState> for RelicCompositor {
 
     fn release_gpu(&mut self) {
         self.device_key = None;
-        self.gpu = None;
+        self.viewport = None;
     }
 
     fn animating(&self) -> bool {

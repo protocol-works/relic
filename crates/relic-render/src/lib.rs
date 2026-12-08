@@ -8,6 +8,7 @@
 //! | Type | Purpose |
 //! |------|---------|
 //! | [`Renderer`] | High-level Three.js-style [`relic_core::Scene`] renderer (`renderer.render(...)`) |
+//! | [`EmbeddedViewport`] | Turnkey zero-copy 3D viewport (`encode_frame` + `blit`) for UI compositors & windows |
 //! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
 //! | [`RibbonPass`] | Glowing camera-facing 3D curves and splines ([`push_ribbon`], [`push_polyline_ribbon`]) |
 //! | [`OffscreenTarget`] | Color + `Depth32Float` (+ 4× MSAA resolve) target with [`OffscreenTarget::read_rgba`] |
@@ -54,7 +55,7 @@ pub use context::{
     SceneUniforms, TargetFormats,
 };
 pub use mesh::{InstanceData, InstancedMeshPass, Lighting, Material, StandardMaterial};
-pub use renderer::{Renderer, SceneRenderer};
+pub use renderer::{EmbeddedViewport, Renderer, SceneRenderer};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use target::OffscreenTarget;
 

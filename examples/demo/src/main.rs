@@ -6,9 +6,10 @@
 //! * **Scene 1 (`1`)** — monumental 3-layer-deep, 3D beveled liquid-gold **`RELIC`** voxel
 //!   sculpture floating in pure `#000000` obsidian space (matching `demo/relic-poster.png`).
 //!   * **Hover** any gold tile to brighten its molten specular glint.
-//!   * **Click** any gold tile (`scene.pick(&ray)`) to **shatter** a cluster of 12 gleaming gold
-//!     cubes outward with 3D tumble spin, gravity, and an elastic shockwave across neighboring
-//!     tiles (knocked-loose cubes automatically spiral back after a few seconds).
+//!   * **Click** any gold tile (`scene.pick(&ray)`) to **shatter** a 3D cluster of 24 gleaming
+//!     gold ingots outward across all 3 depth layers with 3D tumble spin, gravity, and an elastic
+//!     shockwave across neighboring tiles (knocked-loose cubes automatically spiral back after
+//!     `4.6s`).
 //!   * Press **`X`** to **shatter the entire `RELIC` sculpture** at once, or **`R`** to
 //!     magnetically **spiral-rebuild** all scattered gold cubes from left to right with an elastic
 //!     [`SpringValue`] snap!
@@ -324,8 +325,8 @@ impl RelicSculpture {
             .with_directional_light(
                 DirectionalLight::new(Vec3::new(-0.18, 0.32, 0.93), 2.15).with_color_hex(0xfff6e0),
             )
+            .with_environment_intensity(1.62)
             .with_box_bevel(0.0);
-        scene.environment_intensity = 1.62;
 
         let cube_geo = liquid_gold_cube_geometry();
         let gold_warm = srgb_to_linear(hex_rgb(0xffcb52));
@@ -400,12 +401,10 @@ impl RelicSculpture {
                             StandardMaterial::metal(shaded_color, base_roughness).with_rim(0.42);
                         let node = scene.add_mesh_to(
                             letter_group,
-                            Mesh::new(cube_geo.clone(), mat).with_transform(Transform {
-                                position: home_pos,
-                                rotation: home_rot,
-                                scale: Vec3::splat(tile_size),
-                                visible: true,
-                            }),
+                            Mesh::new(cube_geo.clone(), mat)
+                                .with_position(home_pos)
+                                .with_rotation(home_rot)
+                                .with_uniform_scale(tile_size),
                         );
 
                         let tile_idx = tiles.len();
@@ -727,7 +726,7 @@ impl MaterialsGallery {
 
         let slate = StandardMaterial::new(srgb_to_linear(hex_rgb(0x1b1e25)), 0.18, 0.58);
         let slate_dark = StandardMaterial::new(srgb_to_linear(hex_rgb(0x12141a)), 0.12, 0.72);
-        scene.add_mesh(
+        scene.add(
             Mesh::new(BoxGeometry::new(13.8, 0.16, 3.6), slate_dark)
                 .with_xyz(0.0, 0.08, -0.05)
                 .with_pickable(false),
@@ -778,7 +777,7 @@ impl MaterialsGallery {
                 ped,
                 Mesh::new(SphereGeometry::new(0.76, 64), material).with_xyz(0.0, 1.48, 0.0),
             );
-            let sphere_home = scene.world_matrix(sphere_node).transform_point3(Vec3::ZERO);
+            let sphere_home = scene.world_position(sphere_node);
             swatches.push(MaterialSwatch {
                 name,
                 sphere_node,
@@ -879,8 +878,9 @@ struct DemoWorld {
 impl DemoWorld {
     fn new(scene: SceneKind, auto_orbit: bool) -> Self {
         let (focus, yaw, pitch, distance, fov_y) = scene.home_camera();
-        let mut rig = SpringCamera::new(focus, yaw, pitch, distance);
-        rig.fov_y = fov_y;
+        let rig = SpringCamera::new(focus, yaw, pitch, distance)
+            .with_fov_y(fov_y)
+            .with_distance_limits(MIN_DISTANCE, MAX_DISTANCE);
         let mut world = Self {
             scene,
             rig,
@@ -920,11 +920,7 @@ impl DemoWorld {
         self.gallery.focused = None;
         let (focus, home_yaw, pitch, distance, fov_y) = self.scene.home_camera();
         self.rig.fov_y = fov_y;
-        let nearest_yaw = home_yaw + ((self.rig.yaw.value - home_yaw) / TAU).round() * TAU;
-        self.rig.yaw.set_target(nearest_yaw);
-        self.rig.pitch.set_target(pitch);
-        self.rig.distance.set_target(distance);
-        self.rig.focus.set_target(focus);
+        self.rig.fly_to(focus, home_yaw, pitch, distance);
     }
 
     fn focus_swatch(&mut self, index: usize, snap: bool) {
@@ -936,16 +932,9 @@ impl DemoWorld {
         let target_yaw = (focus.x * 0.045).clamp(-0.35, 0.35);
         self.gallery.focused = Some(index);
         if snap {
-            self.rig.focus.snap(focus);
-            self.rig.yaw.snap(target_yaw);
-            self.rig.pitch.snap(0.18);
-            self.rig.distance.snap(3.8);
+            self.rig.snap_to(focus, target_yaw, 0.18, 3.8);
         } else {
-            let nearest_yaw = target_yaw + ((self.rig.yaw.value - target_yaw) / TAU).round() * TAU;
-            self.rig.focus.set_target(focus);
-            self.rig.yaw.set_target(nearest_yaw);
-            self.rig.pitch.set_target(0.18);
-            self.rig.distance.set_target(3.8);
+            self.rig.fly_to(focus, target_yaw, 0.18, 3.8);
         }
     }
 
@@ -973,20 +962,12 @@ impl DemoWorld {
             .orbit_by(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
     }
 
-    fn pan_drag(&mut self, dx: f32, dy: f32, viewport_w: f32, viewport_h: f32) {
-        let aspect = viewport_w.max(1.0) / viewport_h.max(1.0);
-        let cam = self.rig.camera(aspect);
-        let forward = cam.forward();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = right.cross(forward).normalize_or(Vec3::Y);
-        let world_per_px =
-            self.rig.distance.value * 2.0 * (self.rig.fov_y * 0.5).tan() / viewport_h.max(1.0);
-        self.rig.pan_by((-right * dx + up * dy) * world_per_px);
+    fn pan_drag(&mut self, dx: f32, dy: f32, _viewport_w: f32, viewport_h: f32) {
+        self.rig.pan_pixels(dx, dy, viewport_h);
     }
 
     fn zoom_wheel(&mut self, factor: f32) {
         self.rig.zoom_by(factor);
-        self.rig.distance.target = self.rig.distance.target.clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
@@ -995,12 +976,10 @@ impl DemoWorld {
             self.hovered_swatch = None;
             return;
         }
-        let ray = self
-            .rig
-            .camera(width / height)
-            .screen_ray(x, y, width, height);
+        let cam = self.rig.camera(width / height);
         match self.scene {
             SceneKind::Relic => {
+                let ray = cam.screen_ray(x, y, width, height);
                 self.hovered_node = self
                     .relic
                     .pick_intact(&ray)
@@ -1008,26 +987,24 @@ impl DemoWorld {
                 self.hovered_swatch = None;
             }
             SceneKind::Materials => {
-                let hit = self.gallery.scene.pick(&ray);
+                let hit = self.gallery.scene.pick_screen(&cam, x, y, width, height);
                 self.hovered_node = hit.map(|h| h.tag);
                 self.hovered_swatch = hit.and_then(|h| self.gallery.swatch_for_node(h.tag));
             }
         }
     }
 
-    /// Casts a picking ray through `(x, y)` and triggers either a 12-cube gold shatter blast
+    /// Casts a picking ray through `(x, y)` and triggers either a 24-ingot gold shatter blast
     /// (Scene 1) or camera fly-to material inspection (Scene 2). Returns affected object count.
     fn click_at(&mut self, x: f32, y: f32, width: f32, height: f32) -> usize {
         if width <= 0.0 || height <= 0.0 {
             return 0;
         }
-        let ray = self
-            .rig
-            .camera(width / height)
-            .screen_ray(x, y, width, height);
+        let cam = self.rig.camera(width / height);
 
         match self.scene {
             SceneKind::Relic => {
+                let ray = cam.screen_ray(x, y, width, height);
                 if let Some((tile_idx, hit_pt)) = self.relic.pick_intact(&ray) {
                     let taken = self.relic.shatter_around(tile_idx, hit_pt, SHATTER_BITE);
                     self.hovered_node = None;
@@ -1036,7 +1013,7 @@ impl DemoWorld {
                 0
             }
             SceneKind::Materials => {
-                let hit = self.gallery.scene.pick(&ray);
+                let hit = self.gallery.scene.pick_screen(&cam, x, y, width, height);
                 if let Some(idx) = hit.and_then(|h| self.gallery.swatch_for_node(h.tag)) {
                     self.focus_swatch(idx, false);
                     let s = &self.gallery.swatches[idx];
@@ -1154,7 +1131,7 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Windowed swapchain + 4× MSAA offscreen target + [`Renderer`] + [`BlitPass`].
+/// Windowed swapchain + zero-copy 4× MSAA [`EmbeddedViewport`].
 ///
 /// Field order ensures `surface` drops before `window`.
 struct WindowGpu {
@@ -1162,10 +1139,7 @@ struct WindowGpu {
     surface_config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    target: OffscreenTarget,
-    renderer: Renderer,
-    blit: BlitPass,
-    blit_source: BlitSource,
+    viewport: EmbeddedViewport,
     window: Arc<Window>,
 }
 
@@ -1220,21 +1194,14 @@ impl WindowGpu {
         };
         surface.configure(&device, &surface_config);
 
-        let target = OffscreenTarget::new(&device, width, height, TargetFormats::default());
-        let renderer = Renderer::new(&device, target.formats());
-        let mut blit = BlitPass::new(&device);
-        blit.prepare(&device, surface_format);
-        let blit_source = blit.bind(&device, target.resolve_view());
+        let viewport = EmbeddedViewport::new(&device);
 
         Ok(Self {
             surface,
             surface_config,
             device,
             queue,
-            target,
-            renderer,
-            blit,
-            blit_source,
+            viewport,
             window,
         })
     }
@@ -1252,8 +1219,6 @@ impl WindowGpu {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
-        self.target = OffscreenTarget::new(&self.device, width, height, TargetFormats::default());
-        self.blit_source = self.blit.bind(&self.device, self.target.resolve_view());
     }
 
     fn reconfigure(&mut self) {
@@ -1273,25 +1238,29 @@ impl WindowGpu {
             | wgpu::CurrentSurfaceTexture::Validation => return,
         };
 
-        let camera = world.rig.camera(self.target.aspect());
-        let scene_cmd = self.renderer.encode(
+        let (px_w, px_h) = (self.surface_config.width, self.surface_config.height);
+        let camera = world.rig.camera(px_w as f32 / px_h.max(1) as f32);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic-demo-frame-encoder"),
+            });
+        self.viewport.encode_frame(
             &self.device,
             &self.queue,
+            &mut encoder,
             world.active_scene(),
             &camera,
-            &self.target,
+            px_w,
+            px_h,
+            self.surface_config.format,
         );
 
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut blit_encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("relic-demo-blit-encoder"),
-                });
         {
-            let mut pass = blit_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("relic-demo-present-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &frame_view,
@@ -1307,13 +1276,11 @@ impl WindowGpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let w = self.surface_config.width as f32;
-            let h = self.surface_config.height as f32;
+            let (w, h) = (px_w as f32, px_h as f32);
             let encode_srgb = !self.surface_config.format.is_srgb();
-            self.blit.draw(
+            self.viewport.blit(
                 &self.queue,
                 &mut pass,
-                &self.blit_source,
                 [0.0, 0.0, w, h],
                 [w, h],
                 self.surface_config.format,
@@ -1321,7 +1288,7 @@ impl WindowGpu {
             );
         }
 
-        self.queue.submit([scene_cmd, blit_encoder.finish()]);
+        self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
 

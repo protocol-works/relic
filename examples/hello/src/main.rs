@@ -83,7 +83,7 @@ fn build_materials_scene() -> (Scene, [&'static str; 6]) {
     let runway = StandardMaterial::from_hex(0x12141a)
         .with_metallic(0.12)
         .with_roughness(0.72);
-    scene.add_mesh(Mesh::new(BoxGeometry::new(13.8, 0.16, 3.6), runway).with_xyz(0.0, 0.08, -0.05));
+    scene.add(Mesh::new(BoxGeometry::new(13.8, 0.16, 3.6), runway).with_xyz(0.0, 0.08, -0.05));
 
     let swatches: [(&str, StandardMaterial, u32); 6] = [
         ("Liquid Gold", StandardMaterial::gold(), 0xf4c75c),
@@ -109,7 +109,7 @@ fn build_materials_scene() -> (Scene, [&'static str; 6]) {
             pedestal,
             Mesh::new(BoxGeometry::new(1.32, 0.42, 1.32), slate).with_xyz(0.0, 0.36, 0.0),
         );
-        let trim = StandardMaterial::metal(srgb_to_linear(hex_rgb(trim_hex)), 0.22);
+        let trim = StandardMaterial::metal_hex(trim_hex, 0.22);
         scene.add_mesh_to(
             pedestal,
             Mesh::new(BoxGeometry::new(1.04, 0.08, 1.04), trim)
@@ -124,7 +124,6 @@ fn build_materials_scene() -> (Scene, [&'static str; 6]) {
         );
     }
 
-    let gold_rgb = StandardMaterial::gold().color;
     let ring_pts: Vec<Vec3> = (0..72)
         .map(|k| {
             let a = TAU * k as f32 / 72.0;
@@ -135,13 +134,15 @@ fn build_materials_scene() -> (Scene, [&'static str; 6]) {
             )
         })
         .collect();
-    scene.add_ribbon(RibbonCurve::polyline(ring_pts, true, 0.055, gold_rgb, 0.65));
-    scene.add_ribbon(RibbonCurve::bezier(
+    scene.add_ribbon(RibbonCurve::polyline_hex(
+        ring_pts, true, 0.055, 0xf4c75c, 0.65,
+    ));
+    scene.add_ribbon(RibbonCurve::bezier_hex(
         Vec3::new(-5.8, 2.5, -1.2),
         Vec3::new(0.0, 3.35, -2.0),
         Vec3::new(5.8, 2.5, -1.2),
         0.06,
-        gold_rgb,
+        0xf4c75c,
         0.55,
         40,
     ));
@@ -162,8 +163,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (mut scene, names) = build_materials_scene();
     scene.time = 1.0;
 
-    let mut rig = SpringCamera::new(Vec3::new(0.0, 1.32, 0.0), 0.08, 0.22, 12.6);
-    rig.fov_y = 0.58;
+    let mut rig = SpringCamera::new(Vec3::new(0.0, 1.32, 0.0), 0.08, 0.22, 12.6).with_fov_y(0.58);
 
     for frame in 0..args.frames {
         let spin = TAU * frame as f32 / args.frames as f32;

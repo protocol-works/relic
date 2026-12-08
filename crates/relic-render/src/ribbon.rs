@@ -239,6 +239,27 @@ impl RibbonPass {
         }
     }
 
+    /// Current vertex capacity before [`Self::ensure_capacity`] reallocates.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Grows the GPU ribbon vertex buffer (rounding up to the next power of two) when
+    /// `needed_vertices` exceeds [`Self::capacity`].
+    pub fn ensure_capacity(&mut self, device: &wgpu::Device, needed_vertices: usize) {
+        if needed_vertices <= self.capacity {
+            return;
+        }
+        let new_cap = needed_vertices.next_power_of_two().max(6);
+        self.vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-ribbon-vb"),
+            size: (new_cap * std::mem::size_of::<RibbonVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.capacity = new_cap;
+    }
+
     /// Uploads vertices (whole triangles beyond capacity are dropped). Returns the count.
     pub fn upload(&mut self, queue: &wgpu::Queue, verts: &[RibbonVertex]) -> u32 {
         let n = verts.len().min(self.capacity) / 3 * 3;

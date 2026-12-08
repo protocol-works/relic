@@ -91,6 +91,18 @@ impl OffscreenTarget {
         self.width as f32 / self.height as f32
     }
 
+    /// Reallocates GPU attachments in place only when `(width, height)` (clamped to `>= 1`)
+    /// differs from the current dimensions. Returns `true` when reallocated (so callers holding a
+    /// [`crate::BlitSource`] over [`Self::resolve_view`] know to rebind).
+    pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
+        let (w, h) = (width.max(1), height.max(1));
+        if self.width == w && self.height == h {
+            return false;
+        }
+        *self = Self::new(device, w, h, self.formats);
+        true
+    }
+
     /// The formats passes must be built with to draw into this target.
     pub fn formats(&self) -> TargetFormats {
         self.formats

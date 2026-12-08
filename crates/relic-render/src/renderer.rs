@@ -7,6 +7,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, Geometry, MeshData, RibbonCurve, Scene};
 
+use crate::blit::{BlitPass, BlitSource};
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::mesh::{InstanceData, InstancedMeshPass, Lighting};
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
@@ -209,7 +210,9 @@ impl Renderer {
         };
         let smooth_lighting = Lighting {
             sun_dir: scene.directional_light.direction,
+            sun_color: scene.directional_light.color,
             ambient: scene.ambient_light.intensity,
+            ambient_color: scene.ambient_light.color,
             diffuse: scene.directional_light.intensity,
             specular: scene.environment_intensity,
             rim_light: 0.45 * scene.environment_intensity,
@@ -224,21 +227,31 @@ impl Renderer {
         };
 
         self.planes
+            .ensure_capacity(device, self.plane_instances.len());
+        self.planes
             .upload(queue, camera, &smooth_lighting, &self.plane_instances);
+
+        self.boxes.ensure_capacity(device, self.box_instances.len());
         self.boxes
             .upload(queue, camera, &box_lighting, &self.box_instances);
+
+        self.spheres
+            .ensure_capacity(device, self.sphere_instances.len());
         self.spheres
             .upload(queue, camera, &smooth_lighting, &self.sphere_instances);
 
         for &key in &self.custom_order {
             if let Some((mesh_arc, list)) = self.custom_instances.get(&key) {
-                let pass = self
-                    .custom_passes
-                    .entry(key)
-                    .or_insert_with(|| InstancedMeshPass::new(device, self.formats, mesh_arc, 512));
+                let init_cap = list.len().next_power_of_two().max(64);
+                let pass = self.custom_passes.entry(key).or_insert_with(|| {
+                    InstancedMeshPass::new(device, self.formats, mesh_arc, init_cap)
+                });
+                pass.ensure_capacity(device, list.len());
                 pass.upload(queue, camera, &smooth_lighting, list);
             }
         }
+        self.ribbons
+            .ensure_capacity(device, self.ribbon_verts.len());
         self.ribbons.upload(queue, &self.ribbon_verts);
     }
 
@@ -255,6 +268,29 @@ impl Renderer {
         self.ribbons.draw(pass, &self.camera_binding);
     }
 
+    /// Prepares `scene` and records its offscreen MSAA render pass directly onto an existing
+    /// `encoder` (clearing to `scene.background`) — ideal for zero-copy UI compositors like Rune
+    /// that share a single frame encoder.
+    pub fn encode_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target: &OffscreenTarget,
+    ) {
+        self.prepare(device, queue, scene, camera);
+        let clear = wgpu::Color {
+            r: f64::from(scene.background[0]),
+            g: f64::from(scene.background[1]),
+            b: f64::from(scene.background[2]),
+            a: 1.0,
+        };
+        let mut pass = target.begin(encoder, clear);
+        self.draw(&mut pass);
+    }
+
     /// Prepares `scene` and records a complete render pass into `target` (clearing to
     /// `scene.background`), returning the finished command buffer.
     pub fn encode(
@@ -265,20 +301,10 @@ impl Renderer {
         camera: &Camera,
         target: &OffscreenTarget,
     ) -> wgpu::CommandBuffer {
-        self.prepare(device, queue, scene, camera);
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("relic-scene-renderer"),
         });
-        {
-            let mut pass = target.begin(&mut encoder, clear);
-            self.draw(&mut pass);
-        }
+        self.encode_into(device, queue, &mut encoder, scene, camera, target);
         encoder.finish()
     }
 
@@ -294,5 +320,130 @@ impl Renderer {
     ) {
         let cmd = self.encode(device, queue, scene, camera, target);
         queue.submit([cmd]);
+    }
+}
+
+/// Turnkey zero-copy 3D viewport for embedding Relic inside external [`wgpu`] UI compositors
+/// (such as Rune) or windowed swapchains without any UI-framework dependency.
+///
+/// Owns a [`Renderer`], a [`BlitPass`], and a lazily-allocated, auto-resizing
+/// `(`[`OffscreenTarget`]`, `[`BlitSource`]`)` pair — collapsing ~55 lines of resize checks,
+/// 4× MSAA resolve setup, bind-group rebinding, and format preparation down to two calls per frame:
+/// [`Self::encode_frame`] before the host render pass and [`Self::blit`] inside it.
+#[derive(Debug)]
+pub struct EmbeddedViewport {
+    formats: TargetFormats,
+    renderer: Renderer,
+    blit: BlitPass,
+    surface: Option<(OffscreenTarget, BlitSource)>,
+}
+
+impl EmbeddedViewport {
+    /// Creates an embedded 3D viewport using [`TargetFormats::default`] (4× MSAA + `Depth32Float`).
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_formats(device, TargetFormats::default())
+    }
+
+    /// Creates an embedded 3D viewport with explicit offscreen [`TargetFormats`].
+    pub fn with_formats(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self {
+            formats,
+            renderer: Renderer::new(device, formats),
+            blit: BlitPass::new(device),
+            surface: None,
+        }
+    }
+
+    /// Offscreen [`TargetFormats`] used by this viewport.
+    pub fn formats(&self) -> TargetFormats {
+        self.formats
+    }
+
+    /// Mutable access to the underlying [`Renderer`].
+    pub fn renderer_mut(&mut self) -> &mut Renderer {
+        &mut self.renderer
+    }
+
+    /// Currently allocated [`OffscreenTarget`], if at least one frame has been encoded.
+    pub fn target(&self) -> Option<&OffscreenTarget> {
+        self.surface.as_ref().map(|(t, _)| t)
+    }
+
+    /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`), reallocating and
+    /// rebinding its [`BlitSource`] only when dimensions change.
+    pub fn ensure_target(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> &OffscreenTarget {
+        let (w, h) = (width.max(1), height.max(1));
+        match &mut self.surface {
+            Some((target, source)) => {
+                if target.ensure_size(device, w, h) {
+                    *source = self.blit.bind(device, target.resolve_view());
+                }
+            }
+            None => {
+                let target = OffscreenTarget::new(device, w, h, self.formats);
+                let source = self.blit.bind(device, target.resolve_view());
+                self.surface = Some((target, source));
+            }
+        }
+        // Guaranteed `Some` immediately above.
+        match &self.surface {
+            Some((target, _)) => target,
+            None => unreachable!(),
+        }
+    }
+
+    /// Resizes the offscreen target if needed, prepares the [`BlitPass`] for `destination_format`,
+    /// and records the 3D scene pass directly onto `encoder`.
+    pub fn encode_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        destination_format: wgpu::TextureFormat,
+    ) {
+        self.ensure_target(device, width, height);
+        self.blit.prepare(device, destination_format);
+        if let Some((target, _)) = &self.surface {
+            self.renderer
+                .encode_into(device, queue, encoder, scene, camera, target);
+        }
+    }
+
+    /// Composites the most recently encoded 3D frame into `rect = [x, y, w, h]` (physical pixels,
+    /// top-left origin) of `pass` (`surface_size = [width, height]` physical pixels).
+    ///
+    /// Pass `encode_srgb = false` when `destination_format` is an `*Srgb` surface (hardware sRGB
+    /// write) and `true` when writing linear floats into a non-sRGB surface that expects manual
+    /// sRGB encoding (for example `site.srgb_blend` in Rune).
+    pub fn blit(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        rect: [f32; 4],
+        surface_size: [f32; 2],
+        destination_format: wgpu::TextureFormat,
+        encode_srgb: bool,
+    ) -> bool {
+        let Some((_, source)) = &self.surface else {
+            return false;
+        };
+        self.blit.draw(
+            queue,
+            pass,
+            source,
+            rect,
+            surface_size,
+            destination_format,
+            encode_srgb,
+        )
     }
 }

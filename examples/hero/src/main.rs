@@ -3,9 +3,9 @@
 //!
 //! Exercises every layer of Relic in one frame:
 //!
-//! * **relic-core** — hierarchical [`Scene`] (`word → letters → 483 beveled gold meshes`),
-//!   [`PerspectiveCamera`], procedural rounded/beveled [`MeshData`], and [`Scene::pick`] raycasting.
-//! * **relic-render** — [`Renderer`] hardware-instancing all 483 Cook-Torrance GGX [`StandardMaterial`]
+//! * **relic-core** — hierarchical [`Scene`] (`word → letters → 492 beveled gold meshes`),
+//!   [`PerspectiveCamera`], procedural rounded/beveled [`MeshData`], and [`Scene::pick_screen`] raycasting.
+//! * **relic-render** — [`Renderer`] hardware-instancing all 492 Cook-Torrance GGX [`StandardMaterial`]
 //!   liquid-gold ingots into a 4× MSAA [`OffscreenTarget`].
 //! * **relic-physics** — with `--pulse`, blasts a cluster of gold cubes outward in 3D flight while
 //!   propagating an underdamped [`SpringValue`] shockwave across neighboring letters.
@@ -190,8 +190,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_directional_light(
             DirectionalLight::new(Vec3::new(-0.18, 0.32, 0.93), 2.15).with_color_hex(0xfff6e0),
         )
+        .with_environment_intensity(1.62)
         .with_box_bevel(0.0);
-    scene.environment_intensity = 1.62;
 
     let cube_geo = liquid_gold_cube_geometry();
     let gold_warm = srgb_to_linear(hex_rgb(0xffcb52));
@@ -276,12 +276,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .with_emissive(emissive);
                     scene.add_mesh_to(
                         letter_group,
-                        Mesh::new(cube_geo.clone(), mat).with_transform(Transform {
-                            position: pos,
-                            rotation: rot,
-                            scale: Vec3::splat(tile_size),
-                            visible: true,
-                        }),
+                        Mesh::new(cube_geo.clone(), mat)
+                            .with_position(pos)
+                            .with_rotation(rot)
+                            .with_uniform_scale(tile_size),
                     );
                 }
             }
@@ -292,14 +290,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let camera = PerspectiveCamera::new(0.53, target.aspect(), 0.1, 80.0)
         .look_at(Vec3::new(0.0, -0.05, 13.95), Vec3::new(0.0, -0.26, -0.35));
 
-    // relic-core picking: verify center ray hits the 3D beveled gold sculpture.
-    let center_ray = camera.screen_ray(
-        target.width() as f32 * 0.5,
-        target.height() as f32 * 0.5,
-        target.width() as f32,
-        target.height() as f32,
-    );
-    if let Some(hit) = scene.pick(&center_ray) {
+    // relic-core picking: verify center screen ray hits the 3D beveled gold sculpture.
+    let (w, h) = (target.width() as f32, target.height() as f32);
+    if let Some(hit) = scene.pick_screen(&camera, w * 0.5, h * 0.5, w, h) {
         println!(
             "center ray struck gold node #{} at {:.2?}",
             hit.tag.index(),
