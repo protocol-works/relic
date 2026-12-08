@@ -1,8 +1,13 @@
-//! Rays vs. axis-aligned boxes, spheres, and tagged prioritized collider sets ([`Raycaster`]).
+//! Rays vs. spheres, axis-aligned and oriented boxes, finite quads, exact Möller–Trumbore
+//! triangle meshes, and tagged prioritized collider sets ([`Raycaster`]).
 
-use glam::{IVec3, Vec3};
+use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
+
+use glam::{IVec3, Mat4, Vec2, Vec3};
 
 use crate::camera::Ray;
+use crate::geometry::MeshData;
 
 /// An axis-aligned bounding box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +62,23 @@ pub struct AabbHit {
     pub normal: IVec3,
 }
 
+/// Exact triangle intersection result from [`MeshData::raycast`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TriangleHit {
+    /// Distance along the queried [`Ray`] (`>= 0.0`).
+    pub distance: f32,
+    /// Intersection point in the queried ray's coordinate space.
+    pub point: Vec3,
+    /// Unit surface normal facing the incoming ray.
+    pub normal: Vec3,
+    /// Barycentrically interpolated texture coordinates.
+    pub uv: Vec2,
+    /// Barycentric weights `(w, u, v)` (`w = 1 - u - v`) for triangle vertices `(a, b, c)`.
+    pub barycentric: Vec3,
+    /// Zero-based triangle index (`indices[face_index * 3 .. face_index * 3 + 3]`).
+    pub face_index: usize,
+}
+
 /// Slab-test intersection of `ray` with `aabb`.
 pub fn raycast_aabb(ray: &Ray, aabb: &Aabb) -> Option<AabbHit> {
     let mut t_min = 0.0_f32;
@@ -97,33 +119,313 @@ pub fn raycast_sphere(ray: &Ray, center: Vec3, radius: f32) -> Option<f32> {
     ray.intersect_sphere(center, radius)
 }
 
-/// Collider geometry.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Exact Möller–Trumbore ray–triangle intersection against counter-clockwise triangle `(a, b, c)`.
+///
+/// Returns `Some((t, u, v))` where `t >= 0.0`, `u >= 0.0`, `v >= 0.0`, `u + v <= 1.0`, and the
+/// hit point is `(1 - u - v) * a + u * b + v * c`. When `cull_backfaces` is `true`, only front
+/// faces (`((b - a) × (c - a)) · ray.dir < 0`) register hits.
+pub fn raycast_triangle(
+    ray: &Ray,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    cull_backfaces: bool,
+) -> Option<(f32, f32, f32)> {
+    const DET_EPS: f32 = 1e-8;
+    const BARY_EPS: f32 = 1e-6;
+
+    let edge1 = b - a;
+    let edge2 = c - a;
+    let pvec = ray.dir.cross(edge2);
+    let det = edge1.dot(pvec);
+    if cull_backfaces {
+        if det <= DET_EPS {
+            return None;
+        }
+    } else if det.abs() <= DET_EPS {
+        return None;
+    }
+
+    let inv_det = 1.0 / det;
+    let tvec = ray.origin - a;
+    let raw_u = tvec.dot(pvec) * inv_det;
+    if !(-BARY_EPS..=1.0 + BARY_EPS).contains(&raw_u) {
+        return None;
+    }
+
+    let qvec = tvec.cross(edge1);
+    let raw_v = ray.dir.dot(qvec) * inv_det;
+    if raw_v < -BARY_EPS || raw_u + raw_v > 1.0 + BARY_EPS {
+        return None;
+    }
+
+    let t = edge2.dot(qvec) * inv_det;
+    if t < 0.0 {
+        return None;
+    }
+
+    let mut u = raw_u.clamp(0.0, 1.0);
+    let mut v = raw_v.clamp(0.0, 1.0);
+    let sum = u + v;
+    if sum > 1.0 {
+        let inv_sum = 1.0 / sum;
+        u *= inv_sum;
+        v *= inv_sum;
+    }
+    Some((t, u, v))
+}
+
+fn sphere_uv(outward: Vec3) -> Vec2 {
+    let phi = outward.y.clamp(-1.0, 1.0).acos();
+    let v = (phi / PI).clamp(0.0, 1.0);
+    let theta = outward.z.atan2(outward.x);
+    let wrapped = if theta < 0.0 { theta + TAU } else { theta };
+    let u = (wrapped / TAU).clamp(0.0, 1.0);
+    Vec2::new(u, v)
+}
+
+fn aabb_face_uv(point: Vec3, aabb: &Aabb, normal: IVec3) -> Vec2 {
+    let span = aabb.size().max(Vec3::splat(1e-6));
+    let rel = ((point - aabb.min) / span).clamp(Vec3::ZERO, Vec3::ONE);
+    match (normal.x, normal.y, normal.z) {
+        (0, 0, 1) => Vec2::new(rel.x, rel.y),
+        (0, 0, -1) => Vec2::new(1.0 - rel.x, rel.y),
+        (1, 0, 0) => Vec2::new(1.0 - rel.z, rel.y),
+        (-1, 0, 0) => Vec2::new(rel.z, rel.y),
+        (0, 1, 0) => Vec2::new(rel.x, 1.0 - rel.z),
+        (0, -1, 0) => Vec2::new(rel.x, rel.z),
+        _ => Vec2::new(rel.x, rel.z),
+    }
+}
+
+/// Collider geometry tested by [`Raycaster`].
+#[derive(Clone, Debug, PartialEq)]
 pub enum ColliderShape {
-    /// A sphere.
+    /// A world-space sphere.
     Sphere {
         /// Center in world space.
         center: Vec3,
-        /// Radius.
+        /// Sphere radius.
         radius: f32,
     },
-    /// An axis-aligned box.
+    /// A transformed sphere (rotated and/or non-uniformly scaled into an ellipsoid) tested in `O(1)`.
+    Ellipsoid {
+        /// Local sphere radius before `world` transform.
+        radius: f32,
+        /// Local → world transform matrix.
+        world: Mat4,
+    },
+    /// A world-space axis-aligned bounding box.
     Aabb(Aabb),
+    /// An exact oriented (and optionally non-uniformly scaled) 3D box (`-half_extents..=+half_extents`
+    /// in the local space of `world`).
+    Obb {
+        /// Local half-dimensions `(hx, hy, hz)`.
+        half_extents: Vec3,
+        /// Local → world transform matrix.
+        world: Mat4,
+    },
+    /// An exact finite oriented horizontal quad on local `Y = 0` (`-hx..=hx`, `-hz..=hz`, front normal `+Y`).
+    PlaneQuad {
+        /// Local `(half_width, half_depth)` on `X` and `Z`.
+        half_extents: Vec2,
+        /// Local → world transform matrix.
+        world: Mat4,
+        /// When `true`, hits register from both `+Y` and `-Y` sides.
+        double_sided: bool,
+    },
+    /// An exact indexed triangle mesh collider with `O(1)` local [`Aabb`] early-out and
+    /// Möller–Trumbore triangle testing.
+    Mesh {
+        /// Shared CPU triangle mesh.
+        mesh: Arc<MeshData>,
+        /// Precomputed local-space bounding box of `mesh`.
+        local_aabb: Aabb,
+        /// Local → world transform matrix.
+        world: Mat4,
+        /// When `true`, back-facing triangles also register hits.
+        double_sided: bool,
+    },
 }
 
 impl ColliderShape {
     /// Distance along `ray` to the shape, if hit.
     pub fn raycast(&self, ray: &Ray) -> Option<f32> {
-        match *self {
-            Self::Sphere { center, radius } => ray.intersect_sphere(center, radius),
-            Self::Aabb(aabb) => raycast_aabb(ray, &aabb).map(|h| h.t),
+        self.raycast_hit(ray).map(|(distance, ..)| distance)
+    }
+
+    /// Full `(distance, world_normal, uv, face_index)` intersection against `ray`.
+    pub fn raycast_hit(&self, ray: &Ray) -> Option<(f32, Vec3, Vec2, Option<usize>)> {
+        match self {
+            Self::Sphere { center, radius } => {
+                let t = ray.intersect_sphere(*center, *radius)?;
+                let hit_pt = ray.at(t);
+                let outward = (hit_pt - *center).normalize_or(Vec3::Y);
+                let uv = sphere_uv(outward);
+                let normal = if outward.dot(ray.dir) > 0.0 {
+                    -outward
+                } else {
+                    outward
+                };
+                Some((t, normal, uv, None))
+            }
+            Self::Ellipsoid { radius, world } => {
+                if ray.dir.length_squared() < 1e-12 || world.determinant().abs() <= 1e-12 {
+                    return None;
+                }
+                let inv = world.inverse();
+                let local_origin = inv.transform_point3(ray.origin);
+                let local_dir_unnorm = inv.transform_vector3(ray.dir);
+                let local_dir_len = local_dir_unnorm.length();
+                if local_dir_len <= 1e-12 {
+                    return None;
+                }
+                let local_ray = Ray {
+                    origin: local_origin,
+                    dir: local_dir_unnorm / local_dir_len,
+                };
+                let local_t = local_ray.intersect_sphere(Vec3::ZERO, radius.abs())?;
+                let local_pt = local_ray.at(local_t);
+                let local_outward = local_pt.normalize_or(Vec3::Y);
+                let uv = sphere_uv(local_outward);
+                let world_pt = world.transform_point3(local_pt);
+                let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
+                let mut normal = inv
+                    .transpose()
+                    .transform_vector3(local_outward)
+                    .normalize_or(Vec3::Y);
+                if normal.dot(ray.dir) > 0.0 {
+                    normal = -normal;
+                }
+                Some((distance, normal, uv, None))
+            }
+            Self::Aabb(aabb) => {
+                let hit = raycast_aabb(ray, aabb)?;
+                let pt = ray.at(hit.t);
+                let uv = aabb_face_uv(pt, aabb, hit.normal);
+                let normal = if hit.normal == IVec3::ZERO {
+                    (-ray.dir).normalize_or(Vec3::Y)
+                } else {
+                    hit.normal.as_vec3()
+                };
+                Some((hit.t, normal, uv, None))
+            }
+            Self::Obb {
+                half_extents,
+                world,
+            } => {
+                if ray.dir.length_squared() < 1e-12 || world.determinant().abs() <= 1e-12 {
+                    return None;
+                }
+                let inv = world.inverse();
+                let local_origin = inv.transform_point3(ray.origin);
+                let local_dir_unnorm = inv.transform_vector3(ray.dir);
+                let local_dir_len = local_dir_unnorm.length();
+                if local_dir_len <= 1e-12 {
+                    return None;
+                }
+                let local_ray = Ray {
+                    origin: local_origin,
+                    dir: local_dir_unnorm / local_dir_len,
+                };
+                let local_aabb = Aabb::from_center_half(Vec3::ZERO, half_extents.abs());
+                let hit = raycast_aabb(&local_ray, &local_aabb)?;
+                let local_pt = local_ray.at(hit.t);
+                let uv = aabb_face_uv(local_pt, &local_aabb, hit.normal);
+                let world_pt = world.transform_point3(local_pt);
+                let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
+                let local_n = if hit.normal == IVec3::ZERO {
+                    (-local_ray.dir).normalize_or(Vec3::Y)
+                } else {
+                    hit.normal.as_vec3()
+                };
+                let mut normal = inv
+                    .transpose()
+                    .transform_vector3(local_n)
+                    .normalize_or(Vec3::Y);
+                if normal.dot(ray.dir) > 0.0 {
+                    normal = -normal;
+                }
+                Some((distance, normal, uv, None))
+            }
+            Self::PlaneQuad {
+                half_extents,
+                world,
+                double_sided,
+            } => {
+                if ray.dir.length_squared() < 1e-12 {
+                    return None;
+                }
+                let det = world.determinant();
+                if det.abs() <= 1e-12 {
+                    return None;
+                }
+                let inv = world.inverse();
+                let local_origin = inv.transform_point3(ray.origin);
+                let local_dir_unnorm = inv.transform_vector3(ray.dir);
+                let local_dir_len = local_dir_unnorm.length();
+                if local_dir_len <= 1e-12 {
+                    return None;
+                }
+                let local_ray = Ray {
+                    origin: local_origin,
+                    dir: local_dir_unnorm / local_dir_len,
+                };
+                if local_ray.dir.y.abs() <= 1e-7 {
+                    return None;
+                }
+                let front_sign = if det >= 0.0 { 1.0 } else { -1.0 };
+                if !*double_sided && local_ray.dir.y * front_sign >= 0.0 {
+                    return None;
+                }
+                let local_t = -local_ray.origin.y / local_ray.dir.y;
+                if local_t < 0.0 {
+                    return None;
+                }
+                let local_pt = local_ray.at(local_t);
+                let hx = half_extents.x.abs();
+                let hz = half_extents.y.abs();
+                if local_pt.x.abs() > hx + 1e-6 || local_pt.z.abs() > hz + 1e-6 {
+                    return None;
+                }
+                let u = if hx > 1e-7 {
+                    (local_pt.x / (2.0 * hx) + 0.5).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let v = if hz > 1e-7 {
+                    (0.5 - local_pt.z / (2.0 * hz)).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let world_pt = world.transform_point3(local_pt);
+                let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
+                let local_n = Vec3::new(0.0, front_sign, 0.0);
+                let mut normal = inv
+                    .transpose()
+                    .transform_vector3(local_n)
+                    .normalize_or(Vec3::Y);
+                if normal.dot(ray.dir) > 0.0 {
+                    normal = -normal;
+                }
+                Some((distance, normal, Vec2::new(u, v), None))
+            }
+            Self::Mesh {
+                mesh,
+                local_aabb,
+                world,
+                double_sided,
+            } => {
+                let hit = mesh.raycast_world_with_aabb(ray, local_aabb, *world, *double_sided)?;
+                Some((hit.distance, hit.normal, hit.uv, Some(hit.face_index)))
+            }
         }
     }
 }
 
 /// A tagged, prioritized collider. Higher `priority` wins over nearer lower-priority hits,
 /// which lets small interactive props sit inside a large ambient background collider.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Collider<T> {
     /// Caller-defined tag returned on hit.
     pub tag: T,
@@ -143,11 +445,64 @@ impl<T> Collider<T> {
         }
     }
 
-    /// A box collider with priority `0`.
+    /// A transformed sphere / ellipsoid collider (`O(1)` local-space intersection) with priority `0`.
+    pub fn ellipsoid(tag: T, radius: f32, world: Mat4) -> Self {
+        Self {
+            tag,
+            shape: ColliderShape::Ellipsoid { radius, world },
+            priority: 0,
+        }
+    }
+
+    /// An axis-aligned box collider with priority `0`.
     pub fn aabb(tag: T, aabb: Aabb) -> Self {
         Self {
             tag,
             shape: ColliderShape::Aabb(aabb),
+            priority: 0,
+        }
+    }
+
+    /// An exact oriented box collider (`-half_extents..=+half_extents` transformed by `world`)
+    /// with priority `0`.
+    pub fn obb(tag: T, half_extents: Vec3, world: Mat4) -> Self {
+        Self {
+            tag,
+            shape: ColliderShape::Obb {
+                half_extents,
+                world,
+            },
+            priority: 0,
+        }
+    }
+
+    /// An exact finite oriented horizontal quad collider (`Y = 0`, `±half_extents` on `X`/`Z`)
+    /// with priority `0`.
+    pub fn plane_quad(tag: T, half_extents: Vec2, world: Mat4, double_sided: bool) -> Self {
+        Self {
+            tag,
+            shape: ColliderShape::PlaneQuad {
+                half_extents,
+                world,
+                double_sided,
+            },
+            priority: 0,
+        }
+    }
+
+    /// An exact triangle-mesh collider with cached local [`Aabb`] early-out and priority `0`.
+    pub fn mesh(tag: T, mesh: Arc<MeshData>, world: Mat4, double_sided: bool) -> Self {
+        let local_aabb = mesh
+            .local_aabb()
+            .unwrap_or_else(|| Aabb::new(Vec3::ZERO, Vec3::ZERO));
+        Self {
+            tag,
+            shape: ColliderShape::Mesh {
+                mesh,
+                local_aabb,
+                world,
+                double_sided,
+            },
             priority: 0,
         }
     }
@@ -160,7 +515,7 @@ impl<T> Collider<T> {
     }
 }
 
-/// A raycast result from a [`Raycaster`].
+/// A raycast result from a [`Raycaster`] or [`crate::Scene::pick`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayHit<T> {
     /// Tag of the collider that won.
@@ -169,6 +524,12 @@ pub struct RayHit<T> {
     pub distance: f32,
     /// World-space hit point.
     pub point: Vec3,
+    /// Unit world-space surface normal facing the incoming ray.
+    pub normal: Vec3,
+    /// Surface `[u, v]` coordinates at the hit point.
+    pub uv: Vec2,
+    /// Zero-based triangle index when [`ColliderShape::Mesh`] (or a triangle-tested [`crate::Geometry`]) was hit.
+    pub face_index: Option<usize>,
 }
 
 /// A reusable set of tagged colliders.
@@ -208,22 +569,29 @@ impl<T: Copy> Raycaster<T> {
 
     /// Returns the winning hit: highest priority first, then nearest.
     pub fn cast(&self, ray: &Ray) -> Option<RayHit<T>> {
-        let mut best: Option<(i32, f32, T)> = None;
+        let mut best: Option<(i32, RayHit<T>)> = None;
         for c in &self.colliders {
-            let Some(t) = c.shape.raycast(ray) else {
+            let Some((distance, normal, uv, face_index)) = c.shape.raycast_hit(ray) else {
                 continue;
             };
-            let better =
-                best.is_none_or(|(bp, bt, _)| c.priority > bp || (c.priority == bp && t < bt));
+            let better = best.is_none_or(|(bp, bh)| {
+                c.priority > bp || (c.priority == bp && distance < bh.distance)
+            });
             if better {
-                best = Some((c.priority, t, c.tag));
+                best = Some((
+                    c.priority,
+                    RayHit {
+                        tag: c.tag,
+                        distance,
+                        point: ray.at(distance),
+                        normal,
+                        uv,
+                        face_index,
+                    },
+                ));
             }
         }
-        best.map(|(_, distance, tag)| RayHit {
-            tag,
-            distance,
-            point: ray.at(distance),
-        })
+        best.map(|(_, hit)| hit)
     }
 }
 
@@ -235,7 +603,10 @@ impl<T> Extend<Collider<T>> for Raycaster<T> {
 
 #[cfg(test)]
 mod tests {
+    use glam::Quat;
+
     use super::*;
+    use crate::geometry::{TorusGeometry, Vertex};
 
     #[test]
     fn aabb_entry_normal_faces_the_ray_and_queries_bounds() {
@@ -263,5 +634,87 @@ mod tests {
         assert_eq!(rc.cast(&ray).map(|h| h.tag), Some("prop"));
         let miss_prop = Ray::new(Vec3::new(2.0, 0.0, 10.0), Vec3::NEG_Z);
         assert_eq!(rc.cast(&miss_prop).map(|h| h.tag), Some("ambient"));
+    }
+
+    #[test]
+    fn moller_trumbore_interpolates_uvs_culls_backfaces_and_misses_torus_hole() {
+        let tri = MeshData::new(
+            vec![
+                Vertex::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.1, 0.2]),
+                Vertex::new([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.9, 0.2]),
+                Vertex::new([0.0, 2.0, 0.0], [0.0, 0.0, 1.0], [0.1, 0.8]),
+            ],
+            vec![0, 1, 2],
+        );
+
+        // Exact hit at corner B (2, 0, 0) -> uv = (0.9, 0.2).
+        let corner_ray = Ray::new(Vec3::new(2.0, 0.0, 3.0), Vec3::NEG_Z);
+        let corner_hit = tri.raycast(&corner_ray).expect("corner B hit");
+        assert!((corner_hit.distance - 3.0).abs() < 1e-5);
+        assert!((corner_hit.normal - Vec3::Z).length() < 1e-5);
+        assert!((corner_hit.uv - Vec2::new(0.9, 0.2)).length() < 1e-5);
+        assert_eq!(corner_hit.face_index, 0);
+
+        // Exact hit at interior (0.5, 0.5, 0) -> u = 0.25, v = 0.25, w = 0.5.
+        let inner_ray = Ray::new(Vec3::new(0.5, 0.5, 4.0), Vec3::NEG_Z);
+        let inner_hit = tri.raycast(&inner_ray).expect("interior hit");
+        let expected_uv =
+            Vec2::new(0.1, 0.2) * 0.5 + Vec2::new(0.9, 0.2) * 0.25 + Vec2::new(0.1, 0.8) * 0.25;
+        assert!((inner_hit.uv - expected_uv).length() < 1e-5);
+        assert!((inner_hit.barycentric - Vec3::new(0.5, 0.25, 0.25)).length() < 1e-5);
+
+        // Backface ray misses when single-sided, hits when double_sided = true.
+        let back_ray = Ray::new(Vec3::new(0.5, 0.5, -4.0), Vec3::Z);
+        assert!(tri.raycast(&back_ray).is_none());
+        let back_hit = tri
+            .raycast_sided(&back_ray, true)
+            .expect("double-sided hit");
+        assert!((back_hit.normal - Vec3::NEG_Z).length() < 1e-5);
+
+        // Torus hole miss vs ring hit.
+        let torus = TorusGeometry::new(2.0, 0.4, 24, 48).to_mesh_data();
+        let center_ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z);
+        assert!(
+            torus.raycast(&center_ray).is_none(),
+            "ray through torus hole must miss"
+        );
+        let ring_ray = Ray::new(Vec3::new(2.0, 0.0, 5.0), Vec3::NEG_Z);
+        let ring_hit = torus
+            .raycast(&ring_ray)
+            .expect("ray onto torus ring must hit");
+        assert!((ring_hit.point.z - 0.4).abs() < 0.03);
+        assert!(ring_hit.normal.z > 0.95);
+    }
+
+    #[test]
+    fn obb_and_plane_quad_handle_rotation_and_non_uniform_scale() {
+        let rot = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let world =
+            Mat4::from_scale_rotation_translation(Vec3::new(2.0, 0.5, 1.0), rot, Vec3::ZERO);
+        let obb = Collider::obb(1_u32, Vec3::splat(0.5), world);
+
+        // Corner of axis-aligned world AABB (1.0, 1.0) is outside the rotated thin OBB.
+        let miss = Ray::new(Vec3::new(0.95, 0.95, 5.0), Vec3::NEG_Z);
+        assert!(obb.shape.raycast(&miss).is_none());
+
+        // Hit top rotated face from above and verify normal matches rotated +Y.
+        let expected_n = (rot * Vec3::Y).normalize();
+        let above = Ray::new(expected_n * 3.0, -expected_n);
+        let (_, normal, uv, _) = obb.shape.raycast_hit(&above).expect("obb hit");
+        assert!(
+            (normal - expected_n).length() < 1e-5,
+            "{normal} vs {expected_n}"
+        );
+        assert!((uv - Vec2::splat(0.5)).length() < 1e-5);
+
+        // PlaneQuad culls backfaces unless double_sided is enabled.
+        let quad_single = Collider::plane_quad(2_u32, Vec2::new(2.0, 1.0), Mat4::IDENTITY, false);
+        let below = Ray::new(Vec3::new(1.0, -3.0, -0.5), Vec3::Y);
+        assert!(quad_single.shape.raycast(&below).is_none());
+        let quad_double = Collider::plane_quad(2_u32, Vec2::new(2.0, 1.0), Mat4::IDENTITY, true);
+        let (dist, qn, quv, _) = quad_double.shape.raycast_hit(&below).expect("double quad");
+        assert!((dist - 3.0).abs() < 1e-5);
+        assert!((qn - Vec3::NEG_Y).length() < 1e-5);
+        assert!((quv - Vec2::new(0.75, 0.75)).length() < 1e-5);
     }
 }

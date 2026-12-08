@@ -1,15 +1,17 @@
 //! # relic-core
 //!
 //! The GPU-free core of [Relic](https://github.com/protocol-works/relic): a Three.js-style
-//! [`Scene`] hierarchy, perspective and orthographic cameras, picking rays, raycasting,
-//! [`StandardMaterial`] presets, lights, fog, and procedural 3D geometry primitives — with only
-//! [`glam`] as a dependency.
+//! [`Scene`] hierarchy, perspective and orthographic cameras, exact Möller–Trumbore picking rays,
+//! [`StandardMaterial`] and custom WGSL [`ShaderMaterial`] descriptors, [`Texture2D`] procedural
+//! maps, multi-light setups, [`Sprite`] billboards, [`LineSegments`], [`Points`], and procedural
+//! 3D geometry primitives — with only [`glam`] as a dependency.
 //!
-//! * [`Scene`] / [`Group`] / [`Mesh`] — high-level scene container built on [`SceneGraph`].
+//! * [`Scene`] / [`Group`] / [`Mesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
-//! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] — procedural [`Geometry`] & [`MeshData`].
-//! * [`StandardMaterial`] / [`AmbientLight`] / [`DirectionalLight`] / [`Fog`] — PBR-style appearance.
-//! * [`Raycaster`] — rays vs. boxes and spheres with tagged, prioritized [`Collider`] sets.
+//! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
+//! * [`StandardMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] — PBR & custom shader appearance.
+//! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
+//! * [`Raycaster`] — exact rays vs. spheres, OBBs, quads, and Möller–Trumbore triangle meshes.
 //! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
@@ -49,19 +51,29 @@ pub mod material;
 pub mod math;
 pub mod raycast;
 pub mod scene;
+pub mod texture;
 pub mod world;
 
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use geometry::{
-    BoxGeometry, Geometry, MeshData, PlaneGeometry, SphereGeometry, Vertex, box_mesh, plane_mesh,
-    sphere_mesh,
+    BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
+    PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
+    cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
-pub use material::{AmbientLight, DirectionalLight, Fog, Material, StandardMaterial};
+pub use material::{
+    AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material, PointLight,
+    ShaderMaterial, SpotLight, StandardMaterial,
+};
 pub use raycast::{
-    Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, raycast_aabb, raycast_sphere,
+    Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
+    raycast_sphere, raycast_triangle,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
-pub use world::{Group, Mesh, MeshEntry, RibbonCurve, Scene};
+pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
+pub use world::{
+    Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points, PointsEntry,
+    PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry,
+};
 
 /// Re-export of the math library used throughout Relic's public API.
 pub use glam;

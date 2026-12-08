@@ -1,14 +1,17 @@
 //! Procedural 3D triangle mesh primitives ([`MeshData`], [`Vertex`]) and Three.js-style
-//! [`Geometry`] descriptors ([`BoxGeometry`], [`SphereGeometry`], [`PlaneGeometry`]).
+//! [`Geometry`] descriptors ([`BoxGeometry`], [`SphereGeometry`], [`PlaneGeometry`],
+//! [`CylinderGeometry`], [`ConeGeometry`], [`TorusGeometry`], [`CapsuleGeometry`]).
 //!
 //! All meshes use right-handed `+Y`-up coordinates and counter-clockwise outward front faces.
 
-use std::f32::consts::{PI, TAU};
+use std::collections::HashSet;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
-use crate::raycast::Aabb;
+use crate::camera::Ray;
+use crate::raycast::{Aabb, TriangleHit, raycast_aabb, raycast_triangle};
 
 /// One vertex of a [`MeshData`]: position, unit outward normal, and `[0..1]` UV coordinates.
 #[repr(C)]
@@ -70,6 +73,16 @@ impl MeshData {
         self.indices.len() < 3 || self.vertices.is_empty()
     }
 
+    /// Scales every vertex's UV coordinates by `scale`.
+    #[must_use]
+    pub fn with_uv_scale(mut self, scale: Vec2) -> Self {
+        for v in &mut self.vertices {
+            v.uv[0] *= scale.x;
+            v.uv[1] *= scale.y;
+        }
+        self
+    }
+
     /// Local-space axis-aligned bounding box of all vertices (`None` if `vertices` is empty).
     pub fn local_aabb(&self) -> Option<Aabb> {
         let first = self.vertices.first()?;
@@ -82,13 +95,182 @@ impl MeshData {
         }
         Some(Aabb::new(lo, hi))
     }
+
+    /// Deduplicated undirected 3D triangle edges suitable for wireframe [`crate::LineSegments`].
+    ///
+    /// Endpoints are matched by quantized 3D position so split-normal faces (such as the 24
+    /// vertices of [`box_mesh`]) and UV seams share edges without duplicate segments, and
+    /// zero-length pole edges are omitted.
+    pub fn unique_edges(&self) -> Vec<[Vec3; 2]> {
+        let Some(aabb) = self.local_aabb() else {
+            return Vec::new();
+        };
+        if self.indices.len() < 3 {
+            return Vec::new();
+        }
+        let extent = aabb.size().max_element().max(1e-4);
+        let inv = 1e5 / extent;
+        let quantize = |p: Vec3| -> [i64; 3] {
+            [
+                (p.x * inv).round() as i64,
+                (p.y * inv).round() as i64,
+                (p.z * inv).round() as i64,
+            ]
+        };
+
+        let tri_count = self.triangle_count();
+        let mut seen: HashSet<([i64; 3], [i64; 3])> = HashSet::with_capacity(tri_count * 2);
+        let mut edges = Vec::with_capacity(tri_count * 2);
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (Some(v0), Some(v1), Some(v2)) = (
+                self.vertices.get(tri[0] as usize),
+                self.vertices.get(tri[1] as usize),
+                self.vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let p0 = Vec3::from(v0.pos);
+            let p1 = Vec3::from(v1.pos);
+            let p2 = Vec3::from(v2.pos);
+            for (a, b) in [(p0, p1), (p1, p2), (p2, p0)] {
+                let ka = quantize(a);
+                let kb = quantize(b);
+                if ka == kb {
+                    continue;
+                }
+                let key = if ka < kb { (ka, kb) } else { (kb, ka) };
+                if seen.insert(key) {
+                    edges.push([a, b]);
+                }
+            }
+        }
+        edges
+    }
+
+    /// Exact local-space Möller–Trumbore raycast culling backfaces (`double_sided = false`).
+    pub fn raycast(&self, ray: &Ray) -> Option<TriangleHit> {
+        self.raycast_sided(ray, false)
+    }
+
+    /// Exact local-space Möller–Trumbore raycast, testing backfaces when `double_sided` is `true`.
+    pub fn raycast_sided(&self, ray: &Ray, double_sided: bool) -> Option<TriangleHit> {
+        if ray.dir.length_squared() < 1e-12 {
+            return None;
+        }
+        self.raycast_local_inner(ray, double_sided, false)
+    }
+
+    /// Exact world-space raycast against this mesh transformed by `world`.
+    ///
+    /// Performs a local-space [`Aabb`] slab test first, runs Möller–Trumbore on triangles, and
+    /// transforms the winning hit point, ray distance, and normal (`(world⁻¹)ᵀ`) back to world space.
+    pub fn raycast_world(&self, ray: &Ray, world: Mat4, double_sided: bool) -> Option<TriangleHit> {
+        let aabb = self.local_aabb()?;
+        self.raycast_world_with_aabb(ray, &aabb, world, double_sided)
+    }
+
+    pub(crate) fn raycast_world_with_aabb(
+        &self,
+        ray: &Ray,
+        local_aabb: &Aabb,
+        world: Mat4,
+        double_sided: bool,
+    ) -> Option<TriangleHit> {
+        if ray.dir.length_squared() < 1e-12 {
+            return None;
+        }
+        let det = world.determinant();
+        if det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv = world.inverse();
+        let local_origin = inv.transform_point3(ray.origin);
+        let local_dir_unnorm = inv.transform_vector3(ray.dir);
+        let local_dir_len = local_dir_unnorm.length();
+        if local_dir_len <= 1e-12 {
+            return None;
+        }
+        let local_ray = Ray {
+            origin: local_origin,
+            dir: local_dir_unnorm / local_dir_len,
+        };
+        raycast_aabb(&local_ray, local_aabb)?;
+        let local_hit = self.raycast_local_inner(&local_ray, double_sided, det < 0.0)?;
+        let point = world.transform_point3(local_hit.point);
+        let distance = (point - ray.origin).dot(ray.dir).max(0.0);
+        let mut normal = inv
+            .transpose()
+            .transform_vector3(local_hit.normal)
+            .normalize_or(Vec3::Y);
+        if normal.dot(ray.dir) > 0.0 {
+            normal = -normal;
+        }
+        Some(TriangleHit {
+            distance,
+            point,
+            normal,
+            uv: local_hit.uv,
+            barycentric: local_hit.barycentric,
+            face_index: local_hit.face_index,
+        })
+    }
+
+    fn raycast_local_inner(
+        &self,
+        ray: &Ray,
+        double_sided: bool,
+        flip_winding: bool,
+    ) -> Option<TriangleHit> {
+        let cull_backfaces = !double_sided;
+        let mut best: Option<(f32, f32, f32, usize, Vertex, Vertex, Vertex)> = None;
+        for (face_index, tri) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            let (Some(&va), Some(&vb), Some(&vc)) = (
+                self.vertices.get(tri[0] as usize),
+                self.vertices.get(tri[1] as usize),
+                self.vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let a = Vec3::from(va.pos);
+            let b = Vec3::from(vb.pos);
+            let c = Vec3::from(vc.pos);
+            let hit = if flip_winding && cull_backfaces {
+                raycast_triangle(ray, a, c, b, true).map(|(t, u_ac, v_ab)| (t, v_ab, u_ac))
+            } else {
+                raycast_triangle(ray, a, b, c, cull_backfaces)
+            };
+            let Some((t, u, v)) = hit else {
+                continue;
+            };
+            if best.is_none_or(|(bt, ..)| t < bt) {
+                best = Some((t, u, v, face_index, va, vb, vc));
+            }
+        }
+        let (distance, u, v, face_index, va, vb, vc) = best?;
+        let w = (1.0 - u - v).max(0.0);
+        let a = Vec3::from(va.pos);
+        let b = Vec3::from(vb.pos);
+        let c = Vec3::from(vc.pos);
+        let mut normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+        if normal.dot(ray.dir) > 0.0 {
+            normal = -normal;
+        }
+        let uv = Vec2::from(va.uv) * w + Vec2::from(vb.uv) * u + Vec2::from(vc.uv) * v;
+        Some(TriangleHit {
+            distance,
+            point: ray.at(distance),
+            normal,
+            uv,
+            barycentric: Vec3::new(w, u, v),
+            face_index,
+        })
+    }
 }
 
 /// High-level geometry descriptor attached to a [`crate::Mesh`].
 ///
-/// Parametric shapes (`Box`, `Sphere`, `Plane`) allow `relic-render`'s `Renderer` to hardware-instance
-/// meshes of different dimensions together in a single draw call while still supporting arbitrary
-/// [`Geometry::custom`] triangle meshes.
+/// Parametric shapes allow `relic-render`'s `Renderer` to hardware-instance meshes of identical
+/// topology together while supporting arbitrary [`Geometry::custom`] triangle meshes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Geometry {
     /// Axis-aligned box of `(width, height, depth)` centered at the local origin.
@@ -102,6 +284,53 @@ pub enum Geometry {
     },
     /// Horizontal `XZ` plane of `(width, depth)` on `Y = 0` facing `+Y`.
     Plane(Vec2),
+    /// Vertical cylinder or tapered frustum along `Y` (`-height/2..=+height/2`).
+    Cylinder {
+        /// Radius of the top cap at `+height / 2` (`>= 0.0`).
+        radius_top: f32,
+        /// Radius of the bottom cap at `-height / 2` (`>= 0.0`).
+        radius_bottom: f32,
+        /// Total height along `Y`.
+        height: f32,
+        /// Radial slice subdivisions around `Y`.
+        radial_segments: u32,
+        /// When `true`, omits top and bottom disc caps.
+        open_ended: bool,
+    },
+    /// Vertical cone along `Y` with apex at `+height / 2` and circular base at `-height / 2`.
+    Cone {
+        /// Base radius at `-height / 2`.
+        radius: f32,
+        /// Total height along `Y`.
+        height: f32,
+        /// Radial slice subdivisions around `Y`.
+        radial_segments: u32,
+        /// When `true`, omits the bottom disc cap.
+        open_ended: bool,
+    },
+    /// Torus ring in the `XY` plane centered at the origin (hole along `Z`, matching Three.js).
+    Torus {
+        /// Major ring radius from the origin to the center of the tube.
+        radius: f32,
+        /// Minor cross-sectional tube radius.
+        tube: f32,
+        /// Subdivisions around the minor tube cross-section.
+        radial_segments: u32,
+        /// Subdivisions around the major ring circumference.
+        tubular_segments: u32,
+    },
+    /// Vertical capsule along `Y`: a cylinder of height `length` capped by two hemispheres of `radius`
+    /// (total height `length + 2 * radius`).
+    Capsule {
+        /// Hemisphere and shaft radius.
+        radius: f32,
+        /// Straight cylindrical shaft height between hemisphere centers.
+        length: f32,
+        /// Latitude rings per hemispherical cap.
+        cap_segments: u32,
+        /// Longitudinal slices around `Y`.
+        radial_segments: u32,
+    },
     /// Arbitrary caller-supplied indexed triangle mesh.
     Custom(Arc<MeshData>),
 }
@@ -110,6 +339,52 @@ impl Geometry {
     /// Wraps custom indexed triangle [`MeshData`].
     pub fn custom(mesh: MeshData) -> Self {
         Self::Custom(Arc::new(mesh))
+    }
+
+    /// Analytic `O(1)` local-space bounding box for parametric shapes, or [`MeshData::local_aabb`]
+    /// for [`Self::Custom`].
+    pub fn local_aabb(&self) -> Option<Aabb> {
+        match self {
+            Self::Box(size) => Some(Aabb::from_center_half(Vec3::ZERO, size.abs() * 0.5)),
+            Self::Sphere { radius, .. } => {
+                let r = radius.abs().max(1e-5);
+                Some(Aabb::from_center_half(Vec3::ZERO, Vec3::splat(r)))
+            }
+            Self::Plane(ext) => Some(Aabb::from_center_half(
+                Vec3::ZERO,
+                Vec3::new(ext.x.abs() * 0.5, 0.0, ext.y.abs() * 0.5),
+            )),
+            Self::Cylinder {
+                radius_top,
+                radius_bottom,
+                height,
+                ..
+            } => {
+                let r = radius_top.abs().max(radius_bottom.abs()).max(1e-5);
+                let hh = height.abs().max(1e-5) * 0.5;
+                Some(Aabb::from_center_half(Vec3::ZERO, Vec3::new(r, hh, r)))
+            }
+            Self::Cone { radius, height, .. } => {
+                let r = radius.abs().max(1e-5);
+                let hh = height.abs().max(1e-5) * 0.5;
+                Some(Aabb::from_center_half(Vec3::ZERO, Vec3::new(r, hh, r)))
+            }
+            Self::Torus { radius, tube, .. } => {
+                let major = radius.abs().max(1e-5);
+                let minor = tube.abs().max(1e-5);
+                let outer = major + minor;
+                Some(Aabb::from_center_half(
+                    Vec3::ZERO,
+                    Vec3::new(outer, outer, minor),
+                ))
+            }
+            Self::Capsule { radius, length, .. } => {
+                let r = radius.abs().max(1e-5);
+                let hh = length.abs() * 0.5 + r;
+                Some(Aabb::from_center_half(Vec3::ZERO, Vec3::new(r, hh, r)))
+            }
+            Self::Custom(data) => data.local_aabb(),
+        }
     }
 
     /// Materializes the CPU [`MeshData`] for this geometry.
@@ -122,6 +397,37 @@ impl Geometry {
                 sphere_mesh(*radius, stacks, slices)
             }
             Self::Plane(ext) => plane_mesh(ext.x, ext.y),
+            Self::Cylinder {
+                radius_top,
+                radius_bottom,
+                height,
+                radial_segments,
+                open_ended,
+            } => cylinder_mesh(
+                *radius_top,
+                *radius_bottom,
+                *height,
+                *radial_segments,
+                *open_ended,
+            ),
+            Self::Cone {
+                radius,
+                height,
+                radial_segments,
+                open_ended,
+            } => cone_mesh(*radius, *height, *radial_segments, *open_ended),
+            Self::Torus {
+                radius,
+                tube,
+                radial_segments,
+                tubular_segments,
+            } => torus_mesh(*radius, *tube, *radial_segments, *tubular_segments),
+            Self::Capsule {
+                radius,
+                length,
+                cap_segments,
+                radial_segments,
+            } => capsule_mesh(*radius, *length, *cap_segments, *radial_segments),
             Self::Custom(data) => (**data).clone(),
         }
     }
@@ -180,6 +486,118 @@ impl PlaneGeometry {
     }
 }
 
+/// Three.js-style cylinder / frustum geometry builder (`CylinderGeometry::new(r_top, r_bot, h, segs)`).
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderGeometry;
+
+impl CylinderGeometry {
+    /// A capped cylinder or tapered frustum along `Y` centered at the origin.
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "Three.js-style geometry constructor returning the unified Geometry enum"
+    )]
+    pub fn new(radius_top: f32, radius_bottom: f32, height: f32, radial_segments: u32) -> Geometry {
+        Geometry::Cylinder {
+            radius_top: radius_top.abs(),
+            radius_bottom: radius_bottom.abs(),
+            height: height.abs().max(1e-5),
+            radial_segments: radial_segments.clamp(3, 4096),
+            open_ended: false,
+        }
+    }
+
+    /// A capped cylinder of uniform `radius` and `height`.
+    pub fn uniform(radius: f32, height: f32, radial_segments: u32) -> Geometry {
+        Self::new(radius, radius, height, radial_segments)
+    }
+
+    /// An open-ended cylinder or frustum (without top or bottom disc caps).
+    pub fn open(
+        radius_top: f32,
+        radius_bottom: f32,
+        height: f32,
+        radial_segments: u32,
+    ) -> Geometry {
+        Geometry::Cylinder {
+            radius_top: radius_top.abs(),
+            radius_bottom: radius_bottom.abs(),
+            height: height.abs().max(1e-5),
+            radial_segments: radial_segments.clamp(3, 4096),
+            open_ended: true,
+        }
+    }
+}
+
+/// Three.js-style cone geometry builder (`ConeGeometry::new(radius, height, radial_segments)`).
+#[derive(Clone, Copy, Debug)]
+pub struct ConeGeometry;
+
+impl ConeGeometry {
+    /// A capped vertical cone with apex at `+height / 2` and circular base of `radius` at `-height / 2`.
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "Three.js-style geometry constructor returning the unified Geometry enum"
+    )]
+    pub fn new(radius: f32, height: f32, radial_segments: u32) -> Geometry {
+        Geometry::Cone {
+            radius: radius.abs().max(1e-5),
+            height: height.abs().max(1e-5),
+            radial_segments: radial_segments.clamp(3, 4096),
+            open_ended: false,
+        }
+    }
+
+    /// An open-ended vertical cone (without the bottom disc cap).
+    pub fn open(radius: f32, height: f32, radial_segments: u32) -> Geometry {
+        Geometry::Cone {
+            radius: radius.abs().max(1e-5),
+            height: height.abs().max(1e-5),
+            radial_segments: radial_segments.clamp(3, 4096),
+            open_ended: true,
+        }
+    }
+}
+
+/// Three.js-style torus geometry builder (`TorusGeometry::new(radius, tube, radial_segments, tubular_segments)`).
+#[derive(Clone, Copy, Debug)]
+pub struct TorusGeometry;
+
+impl TorusGeometry {
+    /// A torus ring in the `XY` plane centered at the origin (major `radius`, minor `tube` radius).
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "Three.js-style geometry constructor returning the unified Geometry enum"
+    )]
+    pub fn new(radius: f32, tube: f32, radial_segments: u32, tubular_segments: u32) -> Geometry {
+        Geometry::Torus {
+            radius: radius.abs().max(1e-5),
+            tube: tube.abs().max(1e-5),
+            radial_segments: radial_segments.clamp(3, 250),
+            tubular_segments: tubular_segments.clamp(3, 250),
+        }
+    }
+}
+
+/// Three.js-style capsule geometry builder (`CapsuleGeometry::new(radius, length, cap_segments, radial_segments)`).
+#[derive(Clone, Copy, Debug)]
+pub struct CapsuleGeometry;
+
+impl CapsuleGeometry {
+    /// A vertical capsule along `Y` with straight shaft `length` and hemispherical end caps of `radius`.
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "Three.js-style geometry constructor returning the unified Geometry enum"
+    )]
+    pub fn new(radius: f32, length: f32, cap_segments: u32, radial_segments: u32) -> Geometry {
+        Geometry::Capsule {
+            radius: radius.abs().max(1e-5),
+            length: length.abs(),
+            cap_segments: cap_segments.clamp(2, 120),
+            radial_segments: radial_segments.clamp(3, 240),
+        }
+    }
+}
+
 /// Builds a flat-shaded box of `size` (`(width, height, depth)`) centered at the origin
 /// (24 vertices, 36 indices, counter-clockwise outward faces, per-face `0..=1` UVs).
 pub fn box_mesh(size: Vec3) -> MeshData {
@@ -229,7 +647,7 @@ pub fn sphere_mesh(radius: f32, stacks: u32, slices: u32) -> MeshData {
         let (sin_phi, cos_phi) = phi.sin_cos();
         for j in 0..=slices {
             let u = j as f32 / slices as f32;
-            let theta = u * TAU;
+            let theta = if j == slices { 0.0 } else { u * TAU };
             let n = [sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin()];
             let pos = [n[0] * radius, n[1] * radius, n[2] * radius];
             vertices.push(Vertex::new(pos, n, [u, v]));
@@ -263,6 +681,290 @@ pub fn plane_mesh(width: f32, depth: f32) -> MeshData {
     MeshData::new(vertices, indices)
 }
 
+/// Builds a vertical cylinder or tapered frustum along `Y` centered at the origin (`-height/2..=+height/2`),
+/// with sloped unit lateral normals, separate flat cap vertices, `[0..=1]` UVs, and `u16`-safe clamping.
+pub fn cylinder_mesh(
+    radius_top: f32,
+    radius_bottom: f32,
+    height: f32,
+    radial_segments: u32,
+    open_ended: bool,
+) -> MeshData {
+    let mut r_top = radius_top.abs();
+    let mut r_bot = radius_bottom.abs();
+    if r_top <= 1e-6 && r_bot <= 1e-6 {
+        r_top = 1e-5;
+        r_bot = 1e-5;
+    }
+    let h = height.abs().max(1e-5);
+    let half_h = h * 0.5;
+    let seg = radial_segments.clamp(3, 4096);
+
+    let slope_len = h.hypot(r_bot - r_top);
+    let n_radial = h / slope_len;
+    let n_y = (r_bot - r_top) / slope_len;
+
+    let mut vertices = Vec::with_capacity((4 * (seg + 1) + 2) as usize);
+    let mut indices = Vec::with_capacity((seg * 12) as usize);
+
+    let has_top_ring = r_top > 1e-6;
+    let has_bot_ring = r_bot > 1e-6;
+
+    if has_top_ring && has_bot_ring {
+        for j in 0..=seg {
+            let u = j as f32 / seg as f32;
+            let theta = if j == seg { 0.0 } else { u * TAU };
+            let (sin_t, cos_t) = theta.sin_cos();
+            let n = [n_radial * sin_t, n_y, n_radial * cos_t];
+            vertices.push(Vertex::new(
+                [r_top * sin_t, half_h, r_top * cos_t],
+                n,
+                [u, 0.0],
+            ));
+            vertices.push(Vertex::new(
+                [r_bot * sin_t, -half_h, r_bot * cos_t],
+                n,
+                [u, 1.0],
+            ));
+        }
+        for j in 0..seg {
+            let t0 = (j * 2) as u16;
+            let b0 = t0 + 1;
+            let t1 = t0 + 2;
+            let b1 = t0 + 3;
+            indices.extend_from_slice(&[t0, b0, b1, t0, b1, t1]);
+        }
+    } else if has_bot_ring {
+        // Apex at +half_h (standard cone): one non-degenerate triangle per radial slice.
+        let apex_base = vertices.len() as u16;
+        for j in 0..seg {
+            let u_mid = (j as f32 + 0.5) / seg as f32;
+            let (sin_m, cos_m) = (u_mid * TAU).sin_cos();
+            let n = [n_radial * sin_m, n_y, n_radial * cos_m];
+            vertices.push(Vertex::new([0.0, half_h, 0.0], n, [u_mid, 0.0]));
+        }
+        let ring_base = vertices.len() as u16;
+        for j in 0..=seg {
+            let u = j as f32 / seg as f32;
+            let theta = if j == seg { 0.0 } else { u * TAU };
+            let (sin_t, cos_t) = theta.sin_cos();
+            let n = [n_radial * sin_t, n_y, n_radial * cos_t];
+            vertices.push(Vertex::new(
+                [r_bot * sin_t, -half_h, r_bot * cos_t],
+                n,
+                [u, 1.0],
+            ));
+        }
+        for j in 0..seg {
+            let apex = apex_base + j as u16;
+            let b0 = ring_base + j as u16;
+            let b1 = b0 + 1;
+            indices.extend_from_slice(&[apex, b0, b1]);
+        }
+    } else {
+        // Inverted cone: apex at -half_h, ring at +half_h.
+        let apex_base = vertices.len() as u16;
+        for j in 0..seg {
+            let u_mid = (j as f32 + 0.5) / seg as f32;
+            let (sin_m, cos_m) = (u_mid * TAU).sin_cos();
+            let n = [n_radial * sin_m, n_y, n_radial * cos_m];
+            vertices.push(Vertex::new([0.0, -half_h, 0.0], n, [u_mid, 1.0]));
+        }
+        let ring_base = vertices.len() as u16;
+        for j in 0..=seg {
+            let u = j as f32 / seg as f32;
+            let theta = if j == seg { 0.0 } else { u * TAU };
+            let (sin_t, cos_t) = theta.sin_cos();
+            let n = [n_radial * sin_t, n_y, n_radial * cos_t];
+            vertices.push(Vertex::new(
+                [r_top * sin_t, half_h, r_top * cos_t],
+                n,
+                [u, 0.0],
+            ));
+        }
+        for j in 0..seg {
+            let t0 = ring_base + j as u16;
+            let t1 = t0 + 1;
+            let apex = apex_base + j as u16;
+            indices.extend_from_slice(&[t0, apex, t1]);
+        }
+    }
+
+    if !open_ended && has_top_ring {
+        let center_idx = vertices.len() as u16;
+        vertices.push(Vertex::new([0.0, half_h, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5]));
+        let ring_start = vertices.len() as u16;
+        for j in 0..=seg {
+            let u = j as f32 / seg as f32;
+            let theta = if j == seg { 0.0 } else { u * TAU };
+            let (sin_t, cos_t) = theta.sin_cos();
+            vertices.push(Vertex::new(
+                [r_top * sin_t, half_h, r_top * cos_t],
+                [0.0, 1.0, 0.0],
+                [0.5 + 0.5 * sin_t, 0.5 + 0.5 * cos_t],
+            ));
+        }
+        for j in 0..seg {
+            let p0 = ring_start + j as u16;
+            indices.extend_from_slice(&[center_idx, p0, p0 + 1]);
+        }
+    }
+
+    if !open_ended && has_bot_ring {
+        let center_idx = vertices.len() as u16;
+        vertices.push(Vertex::new(
+            [0.0, -half_h, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.5, 0.5],
+        ));
+        let ring_start = vertices.len() as u16;
+        for j in 0..=seg {
+            let u = j as f32 / seg as f32;
+            let theta = if j == seg { 0.0 } else { u * TAU };
+            let (sin_t, cos_t) = theta.sin_cos();
+            vertices.push(Vertex::new(
+                [r_bot * sin_t, -half_h, r_bot * cos_t],
+                [0.0, -1.0, 0.0],
+                [0.5 + 0.5 * sin_t, 0.5 - 0.5 * cos_t],
+            ));
+        }
+        for j in 0..seg {
+            let p0 = ring_start + j as u16;
+            indices.extend_from_slice(&[center_idx, p0 + 1, p0]);
+        }
+    }
+
+    MeshData::new(vertices, indices)
+}
+
+/// Builds a vertical cone along `Y` with apex at `+height / 2` and circular base of `radius` at `-height / 2`.
+pub fn cone_mesh(radius: f32, height: f32, radial_segments: u32, open_ended: bool) -> MeshData {
+    cylinder_mesh(
+        0.0,
+        radius.abs().max(1e-5),
+        height,
+        radial_segments,
+        open_ended,
+    )
+}
+
+/// Builds a smooth torus ring in the `XY` plane centered at the origin (major `radius` around `Z`,
+/// cross-sectional `tube` radius, clamped so vertex count fits in `u16`).
+pub fn torus_mesh(radius: f32, tube: f32, radial_segments: u32, tubular_segments: u32) -> MeshData {
+    let major = radius.abs().max(1e-5);
+    let minor = tube.abs().max(1e-5);
+    let rad_seg = radial_segments.clamp(3, 250);
+    let tub_seg = tubular_segments.clamp(3, 250);
+
+    let mut vertices = Vec::with_capacity(((rad_seg + 1) * (tub_seg + 1)) as usize);
+    let mut indices = Vec::with_capacity((rad_seg * tub_seg * 6) as usize);
+
+    for i in 0..=rad_seg {
+        let v = i as f32 / rad_seg as f32;
+        let phi = if i == rad_seg { 0.0 } else { v * TAU };
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        for j in 0..=tub_seg {
+            let u = j as f32 / tub_seg as f32;
+            let theta = if j == tub_seg { 0.0 } else { u * TAU };
+            let (sin_theta, cos_theta) = theta.sin_cos();
+            let ring_r = major + minor * cos_phi;
+            let pos = [ring_r * cos_theta, ring_r * sin_theta, minor * sin_phi];
+            let n = [cos_phi * cos_theta, cos_phi * sin_theta, sin_phi];
+            vertices.push(Vertex::new(pos, n, [u, v]));
+        }
+    }
+
+    let stride = tub_seg + 1;
+    for i in 0..rad_seg {
+        for j in 0..tub_seg {
+            let a = (i * stride + j) as u16;
+            let b = (i * stride + j + 1) as u16;
+            let c = ((i + 1) * stride + j + 1) as u16;
+            let d = ((i + 1) * stride + j) as u16;
+            indices.extend_from_slice(&[a, b, d, b, c, d]);
+        }
+    }
+
+    MeshData::new(vertices, indices)
+}
+
+/// Builds a smooth vertical capsule along `Y` centered at the origin (`length` straight cylinder
+/// shaft plus two hemispherical caps of `radius`, clamped so vertex count fits in `u16`).
+pub fn capsule_mesh(radius: f32, length: f32, cap_segments: u32, radial_segments: u32) -> MeshData {
+    let r = radius.abs().max(1e-5);
+    let len = length.abs();
+    let half_len = len * 0.5;
+    let cap_seg = cap_segments.clamp(2, 120);
+    let rad_seg = radial_segments.clamp(3, 240);
+
+    let total_arc = (PI * r + len).max(1e-5);
+    let has_shaft = len > 1e-6;
+    let ring_count = if has_shaft {
+        2 * cap_seg + 2
+    } else {
+        2 * cap_seg + 1
+    };
+
+    let mut vertices = Vec::with_capacity((ring_count * (rad_seg + 1)) as usize);
+    let mut indices = Vec::with_capacity(((ring_count - 1) * rad_seg * 6) as usize);
+
+    // Top hemisphere: north pole (+half_len + r) down to upper equator (+half_len).
+    for k in 0..=cap_seg {
+        let t = k as f32 / cap_seg as f32;
+        let phi = t * FRAC_PI_2;
+        let v = ((phi * r) / total_arc).clamp(0.0, 1.0);
+        push_capsule_ring(&mut vertices, r, half_len, phi, v, rad_seg);
+    }
+
+    // Bottom hemisphere: lower equator (-half_len) down to south pole (-half_len - r).
+    let start_k = if has_shaft { 0 } else { 1 };
+    for k in start_k..=cap_seg {
+        let t = k as f32 / cap_seg as f32;
+        let phi = FRAC_PI_2 + t * FRAC_PI_2;
+        let arc = FRAC_PI_2 * r + len + t * FRAC_PI_2 * r;
+        let v = (arc / total_arc).clamp(0.0, 1.0);
+        push_capsule_ring(&mut vertices, r, -half_len, phi, v, rad_seg);
+    }
+
+    let stride = rad_seg + 1;
+    let bands = ring_count - 1;
+    for row in 0..bands {
+        for j in 0..rad_seg {
+            let a = (row * stride + j) as u16;
+            let b = ((row + 1) * stride + j) as u16;
+            let c = ((row + 1) * stride + j + 1) as u16;
+            let d = (row * stride + j + 1) as u16;
+            if row > 0 {
+                indices.extend_from_slice(&[a, d, b]);
+            }
+            if row + 1 < bands {
+                indices.extend_from_slice(&[b, d, c]);
+            }
+        }
+    }
+
+    MeshData::new(vertices, indices)
+}
+
+fn push_capsule_ring(
+    vertices: &mut Vec<Vertex>,
+    radius: f32,
+    center_y: f32,
+    phi: f32,
+    v: f32,
+    rad_seg: u32,
+) {
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    for j in 0..=rad_seg {
+        let u = j as f32 / rad_seg as f32;
+        let theta = if j == rad_seg { 0.0 } else { u * TAU };
+        let (sin_t, cos_t) = theta.sin_cos();
+        let n = [sin_phi * cos_t, cos_phi, sin_phi * sin_t];
+        let pos = [n[0] * radius, center_y + n[1] * radius, n[2] * radius];
+        vertices.push(Vertex::new(pos, n, [u, v]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,11 +974,66 @@ mod tests {
         (b - a).cross(c - a)
     }
 
+    fn assert_valid_outward_mesh(geom: &Geometry) {
+        let mesh = geom.to_mesh_data();
+        assert!(!mesh.is_empty());
+        assert!(mesh.vertices.len() <= usize::from(u16::MAX));
+
+        let analytic_aabb = geom.local_aabb().expect("analytic AABB");
+        let mesh_aabb = mesh.local_aabb().expect("mesh AABB");
+        assert!(analytic_aabb.size().min_element() >= 0.0);
+        assert!(
+            mesh_aabb
+                .min
+                .cmpge(analytic_aabb.min - Vec3::splat(1e-4))
+                .all()
+        );
+        assert!(
+            mesh_aabb
+                .max
+                .cmple(analytic_aabb.max + Vec3::splat(1e-4))
+                .all()
+        );
+
+        for v in &mesh.vertices {
+            let n_len = Vec3::from(v.normal).length();
+            assert!((n_len - 1.0).abs() < 1e-4, "unnormalized normal: {n_len}");
+            assert!(
+                (0.0..=1.0).contains(&v.uv[0]),
+                "u out of bounds: {}",
+                v.uv[0]
+            );
+            assert!(
+                (0.0..=1.0).contains(&v.uv[1]),
+                "v out of bounds: {}",
+                v.uv[1]
+            );
+        }
+
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let va = mesh.vertices[tri[0] as usize];
+            let vb = mesh.vertices[tri[1] as usize];
+            let vc = mesh.vertices[tri[2] as usize];
+            let face_n = tri_normal([va.pos, vb.pos, vc.pos]);
+            assert!(
+                face_n.length_squared() > 1e-12,
+                "degenerate zero-area triangle emitted"
+            );
+            let avg_vertex_n =
+                (Vec3::from(va.normal) + Vec3::from(vb.normal) + Vec3::from(vc.normal)) / 3.0;
+            assert!(
+                face_n.dot(avg_vertex_n) > 0.0,
+                "triangle winds opposite its outward vertex normals: face={face_n}, vn={avg_vertex_n}"
+            );
+        }
+    }
+
     #[test]
     fn box_geometry_and_mesh_wind_outward_and_respect_extents() {
         let m = BoxGeometry::new(2.0, 4.0, 6.0).to_mesh_data();
         assert_eq!((m.vertices.len(), m.indices.len()), (24, 36));
         assert_eq!(m.triangle_count(), 12);
+        assert_eq!(m.unique_edges().len(), 18);
         let aabb = m.local_aabb().expect("non-empty box AABB");
         assert!((aabb.min - Vec3::new(-1.0, -2.0, -3.0)).length() < 1e-6);
         assert!((aabb.max - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6);
@@ -322,6 +1079,7 @@ mod tests {
     fn plane_geometry_lies_on_xz_and_faces_positive_y() {
         let m = PlaneGeometry::new(10.0, 6.0).to_mesh_data();
         assert_eq!((m.vertices.len(), m.indices.len()), (4, 6));
+        assert_eq!(m.unique_edges().len(), 5);
         for tri in m.indices.as_chunks::<3>().0 {
             let p = [
                 m.vertices[tri[0] as usize].pos,
@@ -330,5 +1088,34 @@ mod tests {
             ];
             assert!(tri_normal(p).dot(Vec3::Y) > 0.0);
         }
+    }
+
+    #[test]
+    fn cylinder_cone_torus_and_capsule_wind_ccw_outward_with_valid_uvs_and_aabbs() {
+        for geom in [
+            CylinderGeometry::uniform(1.0, 2.5, 24),
+            CylinderGeometry::new(0.4, 1.2, 2.0, 20),
+            CylinderGeometry::open(0.6, 1.0, 1.8, 16),
+            ConeGeometry::new(1.1, 2.4, 24),
+            ConeGeometry::open(1.1, 2.4, 16),
+            TorusGeometry::new(1.8, 0.45, 20, 36),
+            CapsuleGeometry::new(0.6, 1.8, 10, 24),
+        ] {
+            assert_valid_outward_mesh(&geom);
+            assert!(!geom.to_mesh_data().unique_edges().is_empty());
+        }
+
+        // Verify extreme subdivision counts clamp safely into u16.
+        let big_torus = torus_mesh(2.0, 0.5, 9999, 9999);
+        assert!(big_torus.vertices.len() <= usize::from(u16::MAX));
+        let big_cyl = cylinder_mesh(1.0, 1.0, 2.0, 999_999, false);
+        assert!(big_cyl.vertices.len() <= usize::from(u16::MAX));
+
+        // Verify with_uv_scale multiplies UV coordinates cleanly.
+        let scaled = PlaneGeometry::new(2.0, 2.0)
+            .to_mesh_data()
+            .with_uv_scale(Vec2::new(4.0, 2.0));
+        assert!((scaled.vertices[2].uv[0] - 4.0).abs() < 1e-6);
+        assert!((scaled.vertices[2].uv[1] - 2.0).abs() < 1e-6);
     }
 }
