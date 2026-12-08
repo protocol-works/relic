@@ -1,0 +1,337 @@
+//! Camera view-frustum culling ([`Frustum`], [`FrustumPlane`]) for wgpu / WebGPU `0..=1`
+//! clip-space depth and allocation-free [`Aabb`] transform helpers ([`transform_aabb`],
+//! [`bounding_sphere_of_aabb`]).
+
+use glam::{Mat4, Vec3, Vec4};
+
+use crate::camera::Camera;
+use crate::raycast::Aabb;
+
+/// One inward-facing half-space plane `normal · p + d >= 0` of a [`Frustum`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrustumPlane {
+    /// Inward-pointing unit plane normal.
+    pub normal: Vec3,
+    /// Signed plane offset (`normal · p + d == 0` on the plane).
+    pub d: f32,
+}
+
+impl FrustumPlane {
+    /// Creates a frustum plane directly from `(normal, d)`.
+    #[inline]
+    pub const fn new(normal: Vec3, d: f32) -> Self {
+        Self { normal, d }
+    }
+
+    /// Normalizes raw homogeneous plane coefficients `(a, b, c, d)` so `normal` has unit length.
+    #[inline]
+    pub fn from_vec4_normalized(coeffs: Vec4) -> Self {
+        let normal = coeffs.truncate();
+        let len = normal.length();
+        if len > 1e-12 {
+            let inv = 1.0 / len;
+            Self {
+                normal: normal * inv,
+                d: coeffs.w * inv,
+            }
+        } else {
+            Self {
+                normal: Vec3::ZERO,
+                d: coeffs.w,
+            }
+        }
+    }
+
+    /// Signed Euclidean distance from `p` to this plane (`>= 0.0` inside the frustum half-space).
+    #[inline]
+    pub fn signed_distance(&self, p: Vec3) -> f32 {
+        self.normal.dot(p) + self.d
+    }
+}
+
+/// Six-plane camera view frustum (`[Left, Right, Bottom, Top, Near, Far]`) with inward-pointing
+/// unit normals extracted for wgpu / WebGPU `0..=1` clip-space depth (`0 <= z_clip <= w_clip`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frustum {
+    /// Frustum half-space planes in `[Left, Right, Bottom, Top, Near, Far]` order.
+    pub planes: [FrustumPlane; 6],
+}
+
+impl Frustum {
+    /// Index of the left frustum plane (`x_clip >= -w_clip`).
+    pub const LEFT: usize = 0;
+    /// Index of the right frustum plane (`x_clip <= w_clip`).
+    pub const RIGHT: usize = 1;
+    /// Index of the bottom frustum plane (`y_clip >= -w_clip`).
+    pub const BOTTOM: usize = 2;
+    /// Index of the top frustum plane (`y_clip <= w_clip`).
+    pub const TOP: usize = 3;
+    /// Index of the near frustum plane (`z_clip >= 0` in wgpu `0..=1` depth).
+    pub const NEAR: usize = 4;
+    /// Index of the far frustum plane (`z_clip <= w_clip`).
+    pub const FAR: usize = 5;
+
+    /// Extracts the 6 normalized inward-pointing frustum planes from a `world → clip` matrix using
+    /// Gribb–Hartmann extraction for wgpu / WebGPU `0..=1` clip-space depth.
+    #[inline]
+    pub fn from_view_proj(view_proj: Mat4) -> Self {
+        let row0 = view_proj.row(0);
+        let row1 = view_proj.row(1);
+        let row2 = view_proj.row(2);
+        let row3 = view_proj.row(3);
+        Self {
+            planes: [
+                FrustumPlane::from_vec4_normalized(row3 + row0),
+                FrustumPlane::from_vec4_normalized(row3 - row0),
+                FrustumPlane::from_vec4_normalized(row3 + row1),
+                FrustumPlane::from_vec4_normalized(row3 - row1),
+                FrustumPlane::from_vec4_normalized(row2),
+                FrustumPlane::from_vec4_normalized(row3 - row2),
+            ],
+        }
+    }
+
+    /// Extracts the world-space view frustum of `camera` (`Self::from_view_proj(camera.view_proj())`).
+    #[inline]
+    pub fn from_camera(camera: &Camera) -> Self {
+        Self::from_view_proj(camera.view_proj())
+    }
+
+    /// Returns `true` when `p` lies inside or on the boundary of all 6 frustum planes.
+    #[inline]
+    pub fn contains_point(&self, p: Vec3) -> bool {
+        self.planes
+            .iter()
+            .all(|plane| plane.signed_distance(p) >= 0.0)
+    }
+
+    /// Conservative sphere–frustum test; returns `false` only when the sphere of `radius` around
+    /// `center` lies completely outside at least one frustum plane.
+    #[inline]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        let r = radius.max(0.0);
+        self.planes
+            .iter()
+            .all(|plane| plane.signed_distance(center) >= -r)
+    }
+
+    /// Conservative `O(1)` world-space [`Aabb`]–frustum test using the positive corner (`p-vertex`)
+    /// against each of the 6 inward frustum planes.
+    #[inline]
+    pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        let lo = aabb.min.min(aabb.max);
+        let hi = aabb.min.max(aabb.max);
+        for plane in &self.planes {
+            let n = plane.normal;
+            let p_vertex = Vec3::new(
+                if n.x >= 0.0 { hi.x } else { lo.x },
+                if n.y >= 0.0 { hi.y } else { lo.y },
+                if n.z >= 0.0 { hi.z } else { lo.z },
+            );
+            if plane.signed_distance(p_vertex) < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Conservative `O(1)` frustum test for a local-space [`Aabb`] transformed into world space by `world`.
+    #[inline]
+    pub fn intersects_local_aabb(&self, local: Aabb, world: Mat4) -> bool {
+        self.intersects_aabb(&transform_aabb(local, world))
+    }
+}
+
+/// Zero-allocation exact affine transformation of a local-space [`Aabb`] into a tight world-space
+/// [`Aabb`] under `world` (`world_center ± Σ |M_ij| · half_j`).
+#[inline]
+pub fn transform_aabb(local: Aabb, world: Mat4) -> Aabb {
+    let center = local.center();
+    let half = (local.max - local.min).abs() * 0.5;
+    let world_center = world.transform_point3(center);
+    let col0 = world.x_axis.truncate().abs();
+    let col1 = world.y_axis.truncate().abs();
+    let col2 = world.z_axis.truncate().abs();
+    let world_half = col0 * half.x + col1 * half.y + col2 * half.z;
+    Aabb {
+        min: world_center - world_half,
+        max: world_center + world_half,
+    }
+}
+
+/// Returns `(center, radius)` of the tightest bounding sphere enclosing `aabb`.
+#[inline]
+pub fn bounding_sphere_of_aabb(aabb: Aabb) -> (Vec3, f32) {
+    let center = aabb.center();
+    let radius = (aabb.max - aabb.min).abs().length() * 0.5;
+    (center, radius)
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Quat;
+
+    use super::*;
+    use crate::camera::{OrthographicCamera, PerspectiveCamera};
+
+    #[test]
+    fn perspective_frustum_respects_zero_to_one_near_far_and_side_planes() {
+        let near = 0.5_f32;
+        let far = 50.0_f32;
+        let fov_y = std::f32::consts::FRAC_PI_2; // 90 deg -> half-angle 45 deg, tan = 1.0
+        let aspect = 1.5_f32;
+        let cam = PerspectiveCamera::new(fov_y, aspect, near, far)
+            .look_at(Vec3::ZERO, Vec3::NEG_Z)
+            .into_camera();
+        let frustum = Frustum::from_camera(&cam);
+
+        for plane in &frustum.planes {
+            assert!((plane.normal.length() - 1.0).abs() < 1e-5);
+        }
+
+        // Just inside [near + eps, far - eps] along -Z: visible.
+        assert!(frustum.contains_point(Vec3::new(0.0, 0.0, -(near + 1e-3))));
+        assert!(frustum.contains_point(Vec3::new(0.0, 0.0, -(far - 1e-2))));
+        assert!(frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(0.0, 0.0, -(near + 0.02)),
+            Vec3::splat(0.05),
+        )));
+
+        // CRITICAL 0..=1 depth check: at near - eps (in front of eye, z = -0.4 < 0, but closer than near = 0.5),
+        // point & small box/sphere MUST be culled! (An erroneous OpenGL row3 + row2 near plane would keep z_ndc in -1..0!)
+        let before_near = Vec3::new(0.0, 0.0, -(near - 0.08));
+        assert!(!frustum.contains_point(before_near));
+        assert!(!frustum.intersects_sphere(before_near, 0.05));
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(before_near, Vec3::splat(0.05))));
+
+        // Behind camera eye (+Z) and beyond far (-far - eps): culled.
+        assert!(!frustum.contains_point(Vec3::new(0.0, 0.0, 0.2)));
+        assert!(!frustum.intersects_sphere(Vec3::new(0.0, 0.0, 2.0), 0.5));
+        let beyond_far = Vec3::new(0.0, 0.0, -(far + 0.5));
+        assert!(!frustum.contains_point(beyond_far));
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(beyond_far, Vec3::splat(0.2))));
+
+        // At z = -10 with fov_y = 90 deg and aspect = 1.5: visible half-height = 10.0, half-width = 15.0.
+        // Grazing boxes intersecting left/right/top/bottom boundaries MUST NOT be falsely culled.
+        assert!(frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(-15.1, 0.0, -10.0),
+            Vec3::splat(0.25),
+        )));
+        assert!(frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(15.1, 0.0, -10.0),
+            Vec3::splat(0.25),
+        )));
+        assert!(frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(0.0, -10.1, -10.0),
+            Vec3::splat(0.25),
+        )));
+        assert!(frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(0.0, 10.1, -10.0),
+            Vec3::splat(0.25),
+        )));
+
+        // Completely outside left, right, bottom, and top planes: culled.
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(-16.5, 0.0, -10.0),
+            Vec3::splat(0.4),
+        )));
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(16.5, 0.0, -10.0),
+            Vec3::splat(0.4),
+        )));
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(0.0, -11.5, -10.0),
+            Vec3::splat(0.4),
+        )));
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(0.0, 11.5, -10.0),
+            Vec3::splat(0.4),
+        )));
+    }
+
+    #[test]
+    fn orthographic_and_rotated_camera_frustum_culls_accurately() {
+        let near = 1.0_f32;
+        let far = 25.0_f32;
+        let half_h = 4.0_f32;
+        let aspect = 2.0_f32; // half_w = 8.0
+        // Position camera at (10, 3, 0) looking down +X!
+        let eye = Vec3::new(10.0, 3.0, 0.0);
+        let cam = OrthographicCamera::new(half_h, aspect, near, far)
+            .look_at(eye, eye + Vec3::X)
+            .into_camera();
+        let frustum = Frustum::from_camera(&cam);
+
+        // Forward is +X, up is +Y, right is +Z.
+        // Just inside near (x = 11.01) and far (x = 34.99): visible.
+        assert!(frustum.contains_point(Vec3::new(10.0 + near + 1e-3, 3.0, 0.0)));
+        assert!(frustum.contains_point(Vec3::new(10.0 + far - 1e-3, 3.0, 0.0)));
+
+        // Grazing top (y = 7.0) and right (z = 8.0) planes: NOT culled.
+        assert!(frustum.intersects_sphere(Vec3::new(18.0, 7.2, 0.0), 0.25));
+        assert!(frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(18.0, 3.0, 8.2),
+            Vec3::splat(0.25),
+        )));
+
+        // At near - eps (x = 10.7, in front of eye at 10.0 but < 10.0 + near): culled!
+        assert!(!frustum.contains_point(Vec3::new(10.7, 3.0, 0.0)));
+        assert!(!frustum.intersects_aabb(&Aabb::from_center_half(
+            Vec3::new(10.7, 3.0, 0.0),
+            Vec3::splat(0.2),
+        )));
+
+        // Behind camera (x = 9.0), beyond far (x = 35.6), and outside side planes: culled!
+        assert!(!frustum.contains_point(Vec3::new(9.0, 3.0, 0.0)));
+        assert!(!frustum.intersects_sphere(Vec3::new(35.6, 3.0, 0.0), 0.4));
+        assert!(!frustum.intersects_sphere(Vec3::new(18.0, 7.6, 0.0), 0.4));
+        assert!(!frustum.intersects_sphere(Vec3::new(18.0, 3.0, -8.6), 0.4));
+    }
+
+    #[test]
+    fn transform_aabb_and_bounding_sphere_match_transformed_corners() {
+        let local = Aabb::new(Vec3::new(-1.5, -0.25, 0.5), Vec3::new(2.0, 3.0, 2.5));
+        let world = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, -0.75, 1.5),
+            Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 1.1),
+            Vec3::new(-4.0, 6.0, 3.5),
+        );
+        let fast = transform_aabb(local, world);
+
+        let xs = [local.min.x, local.max.x];
+        let ys = [local.min.y, local.max.y];
+        let zs = [local.min.z, local.max.z];
+        let mut exact_min = Vec3::splat(f32::INFINITY);
+        let mut exact_max = Vec3::splat(f32::NEG_INFINITY);
+        for x in xs {
+            for y in ys {
+                for z in zs {
+                    let wp = world.transform_point3(Vec3::new(x, y, z));
+                    exact_min = exact_min.min(wp);
+                    exact_max = exact_max.max(wp);
+                }
+            }
+        }
+        assert!(fast.min.distance(exact_min) < 1e-5);
+        assert!(fast.max.distance(exact_max) < 1e-5);
+
+        let (center, radius) = bounding_sphere_of_aabb(fast);
+        assert!(center.distance(fast.center()) < 1e-6);
+        for x in [fast.min.x, fast.max.x] {
+            for y in [fast.min.y, fast.max.y] {
+                for z in [fast.min.z, fast.max.z] {
+                    assert!((Vec3::new(x, y, z).distance(center) - radius).abs() < 1e-4);
+                }
+            }
+        }
+
+        // Verify intersects_local_aabb agrees with transformed world AABB culling.
+        let cam = PerspectiveCamera::new(0.9, 1.3, 0.1, 100.0)
+            .look_at(Vec3::new(-4.0, 6.0, 15.0), Vec3::new(-4.0, 6.0, 3.5))
+            .into_camera();
+        let frustum = Frustum::from_camera(&cam);
+        assert!(frustum.intersects_local_aabb(local, world));
+        let offscreen_world = Mat4::from_translation(Vec3::new(200.0, 0.0, 0.0)) * world;
+        assert!(!frustum.intersects_local_aabb(local, offscreen_world));
+    }
+}

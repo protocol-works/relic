@@ -11,7 +11,8 @@
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
 //! * [`StandardMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] — PBR & custom shader appearance.
 //! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
-//! * [`Raycaster`] — exact rays vs. spheres, OBBs, quads, and Möller–Trumbore triangle meshes.
+//! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
+//! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
 //! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
@@ -44,9 +45,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod bvh;
 pub mod camera;
 pub mod color;
+pub mod cull;
 pub mod geometry;
+pub mod lod;
 pub mod material;
 pub mod math;
 pub mod raycast;
@@ -54,12 +58,15 @@ pub mod scene;
 pub mod texture;
 pub mod world;
 
+pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
+pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
     cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
+pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material, PointLight,
     ShaderMaterial, SpotLight, StandardMaterial,

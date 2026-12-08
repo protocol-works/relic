@@ -6,10 +6,11 @@
 
 use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3};
 
+use crate::bvh::Bvh;
 use crate::camera::Ray;
 use crate::raycast::{Aabb, TriangleHit, raycast_aabb, raycast_triangle};
 
@@ -34,18 +35,66 @@ impl Vertex {
 }
 
 /// CPU-side indexed triangle mesh (`u16` indices, counter-clockwise front faces).
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Meshes with at least 24 triangles lazily construct and cache an internal [`Bvh`] on the first
+/// raycast (or [`MeshData::bvh`] call). If [`Self::vertices`] or [`Self::indices`] are mutated in
+/// place after caching, call [`MeshData::rebuild_bvh`] to refresh the hierarchy.
+#[derive(Debug, Default)]
 pub struct MeshData {
     /// Vertex buffer data.
     pub vertices: Vec<Vertex>,
     /// Triangle list indices (`indices.len()` is a multiple of 3).
     pub indices: Vec<u16>,
+    bvh_cache: OnceLock<Arc<Bvh>>,
+}
+
+impl Clone for MeshData {
+    fn clone(&self) -> Self {
+        let bvh_cache = OnceLock::new();
+        if let Some(cached) = self.bvh_cache.get() {
+            let _ = bvh_cache.set(Arc::clone(cached));
+        }
+        Self {
+            vertices: self.vertices.clone(),
+            indices: self.indices.clone(),
+            bvh_cache,
+        }
+    }
+}
+
+impl PartialEq for MeshData {
+    fn eq(&self, other: &Self) -> bool {
+        self.vertices == other.vertices && self.indices == other.indices
+    }
 }
 
 impl MeshData {
     /// Wraps `vertices` and `indices`.
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u16>) -> Self {
-        Self { vertices, indices }
+        Self {
+            vertices,
+            indices,
+            bvh_cache: OnceLock::new(),
+        }
+    }
+
+    /// Returns the lazily constructed 12-bin SAH [`Bvh`] over this mesh's triangles.
+    pub fn bvh(&self) -> &Bvh {
+        self.bvh_cache
+            .get_or_init(|| Arc::new(Bvh::build(&self.vertices, &self.indices)))
+    }
+
+    /// Returns `true` if this mesh's acceleration [`Bvh`] has already been built and cached.
+    #[inline]
+    pub fn has_cached_bvh(&self) -> bool {
+        self.bvh_cache.get().is_some()
+    }
+
+    /// Discards any stale cached hierarchy and immediately rebuilds the [`Bvh`] from the current
+    /// [`Self::vertices`] and [`Self::indices`].
+    pub fn rebuild_bvh(&mut self) {
+        self.bvh_cache = OnceLock::new();
+        let _ = self.bvh();
     }
 
     /// A unit `1 × 1 × 1` box centered at the origin (`-0.5..=0.5` on every axis).
@@ -153,6 +202,8 @@ impl MeshData {
     }
 
     /// Exact local-space Möller–Trumbore raycast, testing backfaces when `double_sided` is `true`.
+    ///
+    /// Automatically accelerates meshes of `>= 24` triangles via [`Self::bvh`].
     pub fn raycast_sided(&self, ray: &Ray, double_sided: bool) -> Option<TriangleHit> {
         if ray.dir.length_squared() < 1e-12 {
             return None;
@@ -216,6 +267,32 @@ impl MeshData {
     }
 
     fn raycast_local_inner(
+        &self,
+        ray: &Ray,
+        double_sided: bool,
+        flip_winding: bool,
+    ) -> Option<TriangleHit> {
+        const BVH_MIN_TRIANGLES: usize = 24;
+        if self.triangle_count() >= BVH_MIN_TRIANGLES {
+            let bvh = self.bvh();
+            if bvh.triangle_count() == self.triangle_count()
+                && bvh.matches_source(&self.vertices, &self.indices)
+            {
+                return bvh
+                    .raycast_inner(
+                        &self.vertices,
+                        &self.indices,
+                        ray,
+                        double_sided,
+                        flip_winding,
+                    )
+                    .0;
+            }
+        }
+        self.raycast_brute_force(ray, double_sided, flip_winding)
+    }
+
+    fn raycast_brute_force(
         &self,
         ray: &Ray,
         double_sided: bool,
