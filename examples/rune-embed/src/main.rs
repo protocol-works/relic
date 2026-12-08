@@ -154,6 +154,7 @@ pub struct AppState {
     camera: SpringCamera,
     turntable: bool,
     pan_mode: bool,
+    last_drag: [f32; 2],
     drag_travel: f32,
     time: f32,
     pulse_count: u32,
@@ -174,6 +175,7 @@ impl Default for AppState {
             camera: Self::home_camera(StudioMode::Sculpture),
             turntable: false,
             pan_mode: false,
+            last_drag: [0.0, 0.0],
             drag_travel: 0.0,
             time: 0.0,
             pulse_count: 0,
@@ -676,19 +678,25 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .on_drag(
             |s: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
                 Phase::Down => {
+                    s.last_drag = [0.0, 0.0];
                     s.drag_travel = 0.0;
                 }
                 Phase::Move => {
-                    s.drag_travel += d.dx.hypot(d.dy);
+                    // Rune's `Drag.dx`/`dy` is cumulative from `Phase::Down`;
+                    // diff against the previous move so orbit/pan is linear, not quadratic.
+                    let step_dx = d.dx - s.last_drag[0];
+                    let step_dy = d.dy - s.last_drag[1];
+                    s.last_drag = [d.dx, d.dy];
+                    s.drag_travel += step_dx.hypot(step_dy);
                     if s.pan_mode {
                         let scale = s.camera.distance.value * 0.0014;
                         let cam = s.camera.camera(1.0);
                         let forward = (cam.target - cam.eye).normalize_or_zero();
                         let right = forward.cross(Vec3::Y).normalize_or_zero();
                         let up = right.cross(forward).normalize_or_zero();
-                        s.camera.pan_by((-right * d.dx + up * d.dy) * scale);
+                        s.camera.pan_by((-right * step_dx + up * step_dy) * scale);
                     } else {
-                        s.camera.orbit_by(-d.dx * 0.0072, d.dy * 0.0056);
+                        s.camera.orbit_by(-step_dx * 0.0065, step_dy * 0.0052);
                     }
                 }
                 Phase::Up => {
