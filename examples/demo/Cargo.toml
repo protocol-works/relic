@@ -15,6 +15,7 @@ path = "src/main.rs"
 png.workspace = true
 pollster.workspace = true
 relic.workspace = true
+relic-example-scenes = { path = "../scenes" }
 winit.workspace = true
 
 [lints]

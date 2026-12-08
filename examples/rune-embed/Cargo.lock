@@ -2642,7 +2642,16 @@ name = "relic-example-rune-embed"
 version = "0.1.0-dev"
 dependencies = [
  "relic",
+ "relic-example-scenes",
  "rune",
+]
+
+[[package]]
+name = "relic-example-scenes"
+version = "0.1.0-dev"
+dependencies = [
+ "relic-core",
+ "relic-physics",
 ]
 
 [[package]]

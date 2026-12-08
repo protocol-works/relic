@@ -1,0 +1,16 @@
+[package]
+name = "relic-example-scenes"
+description = "Shared GPU- and UI-free 3D showcase scenes, raycast picking, and stress-test controllers for Relic examples."
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+relic-core = { path = "../../crates/relic-core" }
+relic-physics = { path = "../../crates/relic-physics" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"

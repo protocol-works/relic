@@ -1416,6 +1416,7 @@ dependencies = [
  "png",
  "pollster",
  "relic",
+ "relic-example-scenes",
  "winit",
 ]
 
@@ -1433,6 +1434,15 @@ version = "0.1.0-dev"
 dependencies = [
  "png",
  "relic",
+ "relic-example-scenes",
+]
+
+[[package]]
+name = "relic-example-scenes"
+version = "0.1.0-dev"
+dependencies = [
+ "relic-core",
+ "relic-physics",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 png.workspace = true
 relic.workspace = true
+relic-example-scenes = { path = "../scenes" }
 
 [lints]
 workspace = true
