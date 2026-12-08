@@ -15,6 +15,7 @@ pub struct OffscreenTarget {
     msaa_view: Option<wgpu::TextureView>,
     resolve_texture: wgpu::Texture,
     resolve_view: wgpu::TextureView,
+    depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
 }
 
@@ -58,13 +59,13 @@ impl OffscreenTarget {
                 | wgpu::TextureUsages::COPY_SRC,
         );
         let resolve_view = resolve_texture.create_view(&Default::default());
-        let depth_view = texture(
+        let depth_texture = texture(
             "relic-target-depth",
             samples,
             formats.depth,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&Default::default());
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let depth_view = depth_texture.create_view(&Default::default());
         Self {
             width,
             height,
@@ -72,6 +73,7 @@ impl OffscreenTarget {
             msaa_view,
             resolve_texture,
             resolve_view,
+            depth_texture,
             depth_view,
         }
     }
@@ -108,6 +110,12 @@ impl OffscreenTarget {
         self.formats
     }
 
+    /// MSAA sample count (`>= 1`) of the color and depth attachments.
+    #[inline]
+    pub fn samples(&self) -> u32 {
+        self.formats.samples
+    }
+
     /// The single-sample color texture (the MSAA resolve destination).
     pub fn resolve_texture(&self) -> &wgpu::Texture {
         &self.resolve_texture
@@ -116,6 +124,18 @@ impl OffscreenTarget {
     /// A view of [`Self::resolve_texture`].
     pub fn resolve_view(&self) -> &wgpu::TextureView {
         &self.resolve_view
+    }
+
+    /// The depth attachment texture (`1×` or multisampled matching [`Self::samples`]).
+    #[inline]
+    pub fn depth_texture(&self) -> &wgpu::Texture {
+        &self.depth_texture
+    }
+
+    /// A view of [`Self::depth_texture`] suitable for post-processing passes such as SSAO.
+    #[inline]
+    pub fn depth_view(&self) -> &wgpu::TextureView {
+        &self.depth_view
     }
 
     /// Begins a render pass that clears color to `clear` (in the target's encoding) and
@@ -148,7 +168,7 @@ impl OffscreenTarget {
                 view: &self.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),

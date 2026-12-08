@@ -10,6 +10,8 @@
 //! | [`Renderer`] | High-level Three.js-style [`relic_core::Scene`] renderer (`renderer.render(...)`) |
 //! | [`EmbeddedViewport`] | Turnkey zero-copy 3D viewport (`encode_frame` + `blit`) for UI compositors & windows |
 //! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
+//! | [`SkinnedMeshPass`] | 4-bone linear-blend GPU skeletal skinning + shadow pass ([`GpuSkinVertex`], [`SkinnedDrawUniforms`]) |
+//! | [`EffectComposer`] | HDR post-processing pipeline: SSAO, dual-filter Bloom, ACES/AgX [`ToneMapping`], and FXAA |
 //! | [`SpritePass`] | Hardware-instanced camera-facing 3D billboards ([`SpriteInstance`]) |
 //! | [`LinePass`] | Hardware 3D line segments, grids, axes, and wireframe overlays ([`LineVertex`], [`LineBlend`]) |
 //! | [`PointsPass`] | Portable world-attenuated and constant-pixel 3D particles ([`PointInstance`]) |
@@ -50,10 +52,12 @@ pub mod context;
 pub mod line;
 pub mod mesh;
 pub mod points;
+pub mod post;
 pub mod renderer;
 pub mod ribbon;
 pub mod shader_pass;
 pub mod shadow;
+pub mod skinned;
 pub mod sprite;
 pub mod target;
 pub mod texture;
@@ -71,12 +75,18 @@ pub use mesh::{
     MeshPipelineKey, SceneLighting, StandardMaterial,
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
+pub use post::{
+    BloomConfig, EffectComposer, MAX_BLOOM_MIPS, PostProcessConfig, SsaoConfig, ToneMapping,
+};
 pub use renderer::{EmbeddedViewport, Renderer, SceneRenderer};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
 pub use shadow::{
     DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
     ShadowPass, ShadowTile, directional_shadow_matrix, spot_shadow_matrix,
+};
+pub use skinned::{
+    GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
 };
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;

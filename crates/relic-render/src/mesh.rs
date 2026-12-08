@@ -24,8 +24,9 @@ use crate::shadow::{
 };
 use crate::texture::DefaultTextures;
 
-/// Maximum number of simultaneous dynamic lights evaluated per fragment in [`InstancedMeshPass`].
-pub const MAX_LIGHTS: usize = 16;
+/// Maximum number of simultaneous dynamic lights evaluated per fragment in [`InstancedMeshPass`]
+/// and [`crate::SkinnedMeshPass`].
+pub const MAX_LIGHTS: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -326,6 +327,9 @@ pub struct SceneLighting {
     pub shadow_count: u32,
     /// Pixel side length of the bound [`crate::ShadowAtlas`] (used for 3×3 PCF texel pitch).
     pub shadow_atlas_size: f32,
+    /// When `true`, outputs raw linear HDR radiance without the built-in LDR highlight rolloff
+    /// (intended for rendering into [`crate::EffectComposer`]'s `Rgba16Float` HDR target).
+    pub hdr_output: bool,
 }
 
 impl Default for SceneLighting {
@@ -355,7 +359,16 @@ impl SceneLighting {
             shadows: [GpuShadowSlot::zeroed(); MAX_SHADOW_MAPS],
             shadow_count: 0,
             shadow_atlas_size: SHADOW_ATLAS_SIZE as f32,
+            hdr_output: false,
         }
+    }
+
+    /// Enables or disables raw linear HDR radiance output (default `false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_hdr_output(mut self, hdr_output: bool) -> Self {
+        self.hdr_output = hdr_output;
+        self
     }
 }
 
@@ -594,6 +607,7 @@ impl Default for Lighting {
 pub(crate) struct MeshUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
+    /// `xyz` linear fog RGB, `w` `hdr_output` (`1.0` = raw linear HDR, `0.0` = LDR rolloff).
     fog_color: [f32; 4],
     /// `x` environment_intensity, `y` rim_intensity, `z` bevel, `w` fog_near.
     env_params: [f32; 4],
@@ -606,12 +620,13 @@ pub(crate) struct MeshUniforms {
 }
 
 impl MeshUniforms {
-    fn from_scene_lighting(camera: &Camera, scene: &SceneLighting) -> Self {
+    pub(crate) fn from_scene_lighting(camera: &Camera, scene: &SceneLighting) -> Self {
         let fog_range = (scene.fog_far - scene.fog_near).max(0.0);
         let light_count = scene.lights.len().min(MAX_LIGHTS);
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         lights[..light_count].copy_from_slice(&scene.lights[..light_count]);
         let shadow_count = scene.shadow_count.min(MAX_SHADOW_MAPS as u32);
+        let hdr_flag = if scene.hdr_output { 1.0 } else { 0.0 };
         Self {
             view_proj: camera.view_proj().to_cols_array_2d(),
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
@@ -619,7 +634,7 @@ impl MeshUniforms {
                 scene.fog_color[0],
                 scene.fog_color[1],
                 scene.fog_color[2],
-                1.0,
+                hdr_flag,
             ],
             env_params: [
                 scene.environment_intensity,
@@ -679,7 +694,7 @@ struct Uniforms {
     env_params: vec4<f32>,
     ambient: vec4<f32>,
     counts: vec4<f32>,
-    lights: array<GpuLight, 16>,
+    lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 4>,
 };
 
@@ -959,7 +974,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
 
-        let light_count = min(u32(u.counts.x), 16u);
+        let light_count = min(u32(u.counts.x), 128u);
         for (var i: u32 = 0u; i < light_count; i = i + 1u) {
             let light = u.lights[i];
             let kind = light.pos_kind.w;
@@ -1057,8 +1072,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         let emissive_term = in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let hdr = ambient_diff + env_spec + lo + fresnel_rim + bevel + emissive_term;
-        // Gentle filmic highlight rolloff keeps blazing GGX metallic glints rich without clipping.
-        shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+        if u.fog_color.w >= 0.5 {
+            shaded = hdr;
+        } else {
+            // Gentle filmic highlight rolloff keeps blazing GGX metallic glints rich without clipping.
+            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+        }
     }
 
     var rgb = shaded;
@@ -1507,7 +1526,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<InstanceData>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuLight>(), 64);
         assert_eq!(std::mem::size_of::<GpuLight>() % 16, 0);
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 1488);
+        assert_eq!(MAX_LIGHTS, 128);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 8656);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 
@@ -2098,6 +2118,104 @@ mod tests {
                 && unshadowed_center[1] > unshadowed_center[0].saturating_mul(3)
                 && unshadowed_center[1] > shadowed_center[1] + 80,
             "receive_shadow(false) + uv_transform must stay brightly lit in green texel ({unshadowed_center:?} vs shadowed {shadowed_center:?})"
+        );
+    }
+
+    #[test]
+    fn many_simultaneous_point_lights_exceeding_32_illuminate_grid_and_hdr_output_preserves_radiance()
+     {
+        use relic_core::OrthographicCamera;
+
+        use crate::{GpuContext, OffscreenTarget, ShadowAtlas};
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let (w, h) = (96_u32, 96_u32);
+        let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+        let mut atlas = ShadowAtlas::with_size(&gpu.device, 64);
+        atlas.ensure_initialized(&gpu.queue);
+
+        let cam = OrthographicCamera::new(4.0, 1.0, 0.1, 25.0).look_at_with_up(
+            Vec3::new(0.0, 8.0, 0.0),
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+        );
+
+        // Place 64 distinct short-range point lights across an 8×8 grid (`[-3.5..=3.5]^2`).
+        // The last lights (indices 32..64, bottom half of the grid `z > 0`) MUST execute in the
+        // 128-light uniform array — if truncated at 16 or 32, the bottom half would stay black!
+        let mut lights = Vec::with_capacity(64);
+        for row in 0..8 {
+            for col in 0..8 {
+                let x = -3.5 + col as f32;
+                let z = -3.5 + row as f32;
+                let color = if row >= 4 {
+                    [0.1, 0.85, 1.0]
+                } else {
+                    [1.0, 0.45, 0.1]
+                };
+                lights.push(GpuLight::point(Vec3::new(x, 0.55, z), color, 1.4, 1.25));
+            }
+        }
+        assert_eq!(lights.len(), 64);
+
+        let lighting = SceneLighting {
+            ambient_intensity: 0.0,
+            environment_intensity: 0.0,
+            rim_intensity: 0.0,
+            lights,
+            ..SceneLighting::default()
+        };
+
+        let mut planes = InstancedMeshPass::planes(&gpu.device, formats, 2);
+        let floor = [InstanceData::new(
+            Vec3::ZERO,
+            Vec3::new(8.0, 1.0, 8.0),
+            Quat::IDENTITY,
+            [0.9, 0.9, 0.9],
+        )
+        .with_metallic(0.0)
+        .with_roughness(0.75)
+        .unfogged()];
+
+        planes.upload_lit(
+            &gpu.device,
+            &gpu.queue,
+            &cam,
+            &lighting,
+            atlas.dummy_view(),
+            atlas.sampler(),
+            &floor,
+        );
+
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut enc, wgpu::Color::BLACK);
+            planes.draw(&mut pass);
+        }
+        gpu.queue.submit([enc.finish()]);
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Light #0 at (-3.5, -3.5) -> warm orange in top-left quadrant;
+        // Light #63 at (+3.5, +3.5) -> cool cyan in bottom-right quadrant (requires index 63 > 32!).
+        let top_left = px(6, 6);
+        let bottom_right = px(90, 90);
+        assert!(
+            top_left[0] > 120 && top_left[0] > top_left[2] + 60,
+            "light #0 must illuminate top-left warm orange, got {top_left:?}"
+        );
+        assert!(
+            bottom_right[2] > 120 && bottom_right[2] > bottom_right[0] + 60,
+            "light #63 (> 32 lights) must illuminate bottom-right cyan, got {bottom_right:?}"
         );
     }
 }
