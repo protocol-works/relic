@@ -1,19 +1,24 @@
 //! `demo` — interactive 60–120fps 3D viewer for Relic on `winit` + `wgpu`.
 //!
-//! Exercises every crate in the Relic workspace live in a resizable native window (and
-//! headlessly via `--snap PATH` for CI and coding agents):
+//! Exercises [`Scene`], [`Renderer`], [`StandardMaterial`], [`Raycaster`], and [`SpringCamera`] /
+//! [`SpringValue`] live in a resizable native window (and headlessly via `--snap PATH` for CI):
 //!
-//! * **Scene 1 (`1`)** — gleaming 3D metallic gold beveled-tile **`RELIC`** sculpture on an
-//!   architectural slate plinth with orbiting metallic spheres and glowing [`RibbonPass`] trails.
-//!   Click any tile or satellite (`Raycaster`) to send an elastic [`SpringValue`] ripple across
-//!   the sculpture.
-//! * **Scene 2 (`2`)** — **Signature Materials Showcase**: 6 high-subdivision spheres on beveled
-//!   pedestals (**Liquid Gold**, **Brushed Titanium**, **Burnished Copper**, **Matte Obsidian**,
-//!   **Satin Ceramic**, **Emissive Amber Core**). Click any sphere to smoothly fly [`SpringCamera`]
-//!   into a close-up inspection view.
+//! * **Scene 1 (`1`)** — monumental 3-layer-deep, 3D beveled liquid-gold **`RELIC`** voxel
+//!   sculpture floating in pure `#000000` obsidian space (matching `demo/relic-poster.png`).
+//!   * **Hover** any gold tile to brighten its molten specular glint.
+//!   * **Click** any gold tile (`scene.pick(&ray)`) to **shatter** a cluster of 12 gleaming gold
+//!     cubes outward with 3D tumble spin, gravity, and an elastic shockwave across neighboring
+//!     tiles (knocked-loose cubes automatically spiral back after a few seconds).
+//!   * Press **`X`** to **shatter the entire `RELIC` sculpture** at once, or **`R`** to
+//!     magnetically **spiral-rebuild** all scattered gold cubes from left to right with an elastic
+//!     [`SpringValue`] snap!
+//! * **Scene 2 (`2`)** — **Signature PBR Materials Showcase**: 6 high-subdivision spheres on
+//!   beveled pedestals (**Liquid Gold**, **Brushed Titanium**, **Burnished Copper**, **Matte
+//!   Obsidian**, **Satin Ceramic**, **Emissive Amber Core**). Click any sphere to smoothly fly
+//!   [`SpringCamera`] into a close-up inspection view.
 //! * **Controls** — left-drag to orbit, right/Shift-drag to pan, scroll to zoom, click 3D objects
-//!   to pulse/focus, `R` for a wave pulse, `Space` for turntable, `1`/`2` to switch scenes,
-//!   `0` to reset the camera, `Esc` to quit.
+//!   to shatter/focus, `R` to rebuild/wave, `X` to shatter all, `Space` for turntable, `1`/`2` to
+//!   switch scenes, `0` to reset the camera, `Esc` to quit.
 
 use std::error::Error;
 use std::f32::consts::TAU;
@@ -21,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use relic::core::math::hash;
+use relic::core::math::{clamp01, ease_out_cubic, hash};
 use relic::prelude::*;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -31,63 +36,160 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
-const CONTROL_LEGEND: &str = "Relic Demo — Drag: orbit · Right/Shift-drag: pan · Scroll: zoom · Click: pulse/focus · [R] wave · [Space] turntable · [1] RELIC · [2] Materials · [0] reset · [Esc] quit";
+const CONTROL_LEGEND: &str = "Relic Demo — Click gold tile: shatter · [R] rebuild · [X] shatter all · Drag: orbit · Right/Shift-drag: pan · Scroll: zoom · [Space] turntable · [1] RELIC · [2] Materials · [0] reset · [Esc] quit";
 
-const BG_HEX: u32 = 0x07080b;
-const RELIC_CELL: f32 = 0.34;
-const LETTER_GAP: f32 = 1.6;
+const RELIC_BG_HEX: u32 = 0x000000;
+const MATERIALS_BG_HEX: u32 = 0x050608;
+
+/// World pitch between adjacent voxel centers in the `RELIC` sculpture.
+const RELIC_CELL: f32 = 0.38;
+/// Individual beveled gold cube scale (`< 1.0` leaves razor-sharp `#000000` crevices between tiles).
+const TILE_FILL: f32 = 0.925;
+/// Extruded Z-depth layers (`z = 0, -1, -2` -> 3 cubes deep, 492 beveled gold cubes total).
+const DEPTH_LAYERS: usize = 3;
+/// Spacing in voxel columns between adjacent letters.
+const LETTER_GAP_COLS: f32 = 0.88;
+/// Number of nearest intact gold cubes blasted loose by a single click (~8 XY cells × 3 Z layers).
+const SHATTER_BITE: usize = 24;
+/// Seconds before a shattered cube automatically begins spiraling home if `[R]` wasn't pressed yet.
+const AUTO_REBUILD_AFTER: f32 = 4.6;
+/// Duration of one cube's spiral-home flight during rebuild.
+const REBUILD_FLIGHT_SECS: f32 = 0.68;
+/// Left-to-right stagger across the word during `[R]` rebuild.
+const REBUILD_SWEEP_SECS: f32 = 0.55;
+
 const ORBIT_SENSITIVITY: f32 = 0.0072;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
 const MIN_DISTANCE: f32 = 2.6;
 const MAX_DISTANCE: f32 = 42.0;
 
-const GLYPHS: [(char, [&str; 7]); 5] = [
+/// Poster-accurate 10-row chunky sans-serif `R E L I C` voxel letterforms (`164` cells × `3` layers = `492` cubes).
+const POSTER_GLYPHS: [(char, &[&str]); 5] = [
     (
         'R',
-        [
-            "####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#",
+        &[
+            "#####.", "######", "##..##", "##..##", "######", "#####.", "##.##.", "##..##",
+            "##..##", "##..##",
         ],
     ),
     (
         'E',
-        [
-            "#####", "#....", "#....", "####.", "#....", "#....", "#####",
+        &[
+            "#####", "#####", "##...", "##...", "####.", "####.", "##...", "##...", "#####",
+            "#####",
         ],
     ),
     (
         'L',
-        [
-            "#....", "#....", "#....", "#....", "#....", "#....", "#####",
+        &[
+            "##...", "##...", "##...", "##...", "##...", "##...", "##...", "##...", "#####",
+            "#####",
         ],
     ),
     (
         'I',
-        [
-            "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####",
-        ],
+        &["##", "##", "##", "##", "##", "##", "##", "##", "##", "##"],
     ),
     (
         'C',
-        [
-            ".####", "#....", "#....", "#....", "#....", "#....", ".####",
+        &[
+            "..###.", ".#####", "##..##", "##..##", "##....", "##....", "##..##", "##..##",
+            ".#####", "..###.",
         ],
     ),
 ];
 
+/// Builds a seamless 3D rounded/beveled liquid-gold ingot (`[-0.5, 0.5]^3`) with smooth
+/// quarter-circle chamfered edge/corner normals, a crisp ingot border rim, and a sculpted
+/// molten-gold reflection wave inside each face.
+fn liquid_gold_cube_geometry() -> Geometry {
+    const STOPS: [f32; 11] = [
+        -0.50, -0.45, -0.38, -0.31, -0.17, 0.0, 0.17, 0.31, 0.38, 0.45, 0.50,
+    ];
+    const INNER: f32 = 0.38;
+    const BEVEL_R: f32 = 0.12;
+
+    // Right-handed `(out, right, up)` face frames (`right × up == out` -> guaranteed CCW front faces).
+    let faces: [(Vec3, Vec3, Vec3, f32); 6] = [
+        (Vec3::Z, Vec3::X, Vec3::Y, 0.35),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y, 1.45),
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y, 2.55),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y, 3.65),
+        (Vec3::Y, Vec3::X, Vec3::NEG_Z, 4.75),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z, 5.85),
+    ];
+
+    let n = STOPS.len();
+    let mut vertices = Vec::with_capacity(6 * n * n);
+    let mut indices = Vec::with_capacity(6 * (n - 1) * (n - 1) * 6);
+
+    for (out, right, up, phase) in faces {
+        let base = vertices.len() as u16;
+        for (j, &sj) in STOPS.iter().enumerate() {
+            for (i, &si) in STOPS.iter().enumerate() {
+                let p_box = out * 0.5 + right * si + up * sj;
+                let core = p_box.clamp(Vec3::splat(-INNER), Vec3::splat(INNER));
+                let diff = p_box - core;
+                let dir = diff.normalize_or(out);
+                let mut pos = core + dir * BEVEL_R;
+
+                // Molten-gold interior relief + crisp ingot frame border (tapering strictly to 0
+                // at `±INNER` so rounded bevel seams remain 100% watertight).
+                let nx = (si / INNER).clamp(-1.0, 1.0);
+                let ny = (sj / INNER).clamp(-1.0, 1.0);
+                let pool = ((1.0 - nx * nx) * (1.0 - ny * ny)).max(0.0);
+
+                let a = nx * 1.45 + ny * 0.95 + phase;
+                let b = ny * 1.60 - nx * 0.85 - phase * 0.7;
+                let dish = -0.016 * pool + (0.014 * a.sin() + 0.010 * b.cos()) * pool;
+                pos += out * dish;
+
+                // Analytic normal perturbation: broad half-wave molten pillow across `±0.42 rad`
+                // so every cube catches smooth dark-amber pools (`refl.y < -0.3`) beside blazing
+                // Cook-Torrance GGX champagne-gold crests, framed by a crisp golden rim.
+                let rim_x = nx * (1.0 - nx * nx) * 0.30 * (1.0 - ny * ny);
+                let rim_y = ny * (1.0 - ny * ny) * 0.30 * (1.0 - nx * nx);
+                let wave_r = (-0.38 * a.cos() + 0.22 * b.sin()) * pool + rim_x;
+                let wave_u = (-0.32 * a.cos() - 0.36 * b.sin()) * pool + rim_y;
+                let normal = (dir + right * wave_r + up * wave_u).normalize_or(dir);
+
+                let uv = [i as f32 / (n - 1) as f32, j as f32 / (n - 1) as f32];
+                vertices.push(Vertex::new(pos.to_array(), normal.to_array(), uv));
+            }
+        }
+
+        let stride = n as u16;
+        for j in 0..(n as u16 - 1) {
+            for i in 0..(n as u16 - 1) {
+                let p00 = base + j * stride + i;
+                let p10 = p00 + 1;
+                let p01 = p00 + stride;
+                let p11 = p01 + 1;
+                indices.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
+            }
+        }
+    }
+
+    Geometry::custom(MeshData::new(vertices, indices))
+}
+
 /// Active interactive 3D scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SceneKind {
-    /// Scene 1: 3D metallic gold beveled-tile `RELIC` sculpture + orbital spheres & ribbons.
+    /// Scene 1: Poster-accurate 3D beveled liquid-gold `RELIC` sculpture with shatter & rebuild.
     Relic,
-    /// Scene 2: 6-sphere PBR-style Materials Showcase with click-to-focus camera fly-to.
+    /// Scene 2: 6-sphere Cook-Torrance GGX PBR Materials Showcase with click-to-focus fly-to.
     Materials,
 }
 
 impl SceneKind {
-    fn home_camera(self) -> (Vec3, f32, f32, f32) {
+    fn home_camera(self) -> (Vec3, f32, f32, f32, f32) {
         match self {
-            Self::Relic => (Vec3::new(0.0, 1.55, 0.0), 0.11, 0.18, 14.1),
-            Self::Materials => (Vec3::new(0.0, 1.32, 0.0), 0.08, 0.22, 12.8),
+            // Centered straight-on poster framing matching `demo/relic-poster.png`:
+            // slightly above vertical center (`y = -0.26` target) with perspective revealing
+            // gleaming 3-cube-deep gold inner walls across `R`, `E`, `L`, `I`, `C`.
+            Self::Relic => (Vec3::new(0.0, -0.26, -0.35), 0.0, 0.015, 14.3, 0.53),
+            Self::Materials => (Vec3::new(0.0, 1.32, 0.0), 0.08, 0.22, 12.8, 0.60),
         }
     }
 }
@@ -98,16 +200,18 @@ struct Args {
     height: u32,
     scene: SceneKind,
     pulse: bool,
+    shatter: bool,
     focus: Option<usize>,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
     let mut args = Args {
         snap: None,
-        width: 1280,
-        height: 760,
+        width: 1408,
+        height: 768,
         scene: SceneKind::Relic,
         pulse: false,
+        shatter: false,
         focus: None,
     };
     let mut it = std::env::args().skip(1);
@@ -134,10 +238,11 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
                 };
             }
             "--pulse" => args.pulse = true,
+            "--shatter" => args.shatter = true,
             "--focus" => args.focus = Some(next_val()?.parse::<usize>()?),
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene relic|materials] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene relic|materials] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -147,191 +252,559 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
     Ok(args)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PickTag {
-    Tile(usize),
-    Letter(usize),
-    Satellite(usize),
-    Swatch(usize),
+#[derive(Clone, Copy, Debug)]
+enum TileMotion {
+    Intact,
+    Shattered {
+        pos: Vec3,
+        vel: Vec3,
+        rot: Quat,
+        ang_axis: Vec3,
+        ang_speed: f32,
+        age: f32,
+    },
+    Rebuilding {
+        from_pos: Vec3,
+        from_rot: Quat,
+        elapsed: f32,
+        delay: f32,
+        swirl_sign: f32,
+    },
 }
 
-struct RelicTile {
-    letter: usize,
-    home: Vec3,
-    shade: f32,
-    spring: SpringValue,
+struct GoldTile {
+    node: NodeId,
+    home_pos: Vec3,
+    home_rot: Quat,
+    along_x: f32,
+    base_color: [f32; 3],
+    base_roughness: f32,
+    seed: i32,
+    shock: SpringValue,
+    motion: TileMotion,
+}
+
+impl GoldTile {
+    fn is_intact(&self) -> bool {
+        matches!(self.motion, TileMotion::Intact)
+    }
+
+    fn current_pos(&self) -> Vec3 {
+        match self.motion {
+            TileMotion::Intact => self.home_pos + Vec3::Z * (self.shock.value * 0.22),
+            TileMotion::Shattered { pos, .. } => pos,
+            TileMotion::Rebuilding {
+                from_pos,
+                elapsed,
+                delay,
+                swirl_sign,
+                ..
+            } => {
+                let t = clamp01((elapsed - delay) / REBUILD_FLIGHT_SECS);
+                let e = ease_out_cubic(t);
+                let arc = (t * std::f32::consts::PI).sin() * 0.65;
+                from_pos.lerp(self.home_pos, e)
+                    + Vec3::new(0.0, arc * 0.45 * swirl_sign, arc * 0.75)
+            }
+        }
+    }
 }
 
 struct RelicSculpture {
-    tiles: Vec<RelicTile>,
-    letter_bounds: Vec<Aabb>,
+    scene: Scene,
+    tiles: Vec<GoldTile>,
+    node_to_tile: Vec<Option<usize>>,
 }
 
 impl RelicSculpture {
     fn new() -> Self {
-        let mut scene = SceneGraph::new();
-        let plinth = scene.add_root("plinth", Transform::from_xyz(0.0, 0.42, 0.0));
-        let word_width = GLYPHS.len() as f32 * 5.0 * RELIC_CELL
-            + (GLYPHS.len() - 1) as f32 * LETTER_GAP * RELIC_CELL;
+        let mut scene = Scene::new()
+            .with_background(RELIC_BG_HEX)
+            .with_ambient_light(AmbientLight::new(0xffdca0, 0.12))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(-0.18, 0.32, 0.93), 2.15).with_color_hex(0xfff6e0),
+            )
+            .with_box_bevel(0.0);
+        scene.environment_intensity = 1.62;
 
-        let mut tiles = Vec::new();
-        let mut letter_bounds = Vec::with_capacity(GLYPHS.len());
+        let cube_geo = liquid_gold_cube_geometry();
+        let gold_warm = srgb_to_linear(hex_rgb(0xffcb52));
+        let gold_deep = srgb_to_linear(hex_rgb(0xf2ad2c));
 
-        for (li, (ch, rows)) in GLYPHS.iter().enumerate() {
-            let x0 = -word_width * 0.5 + li as f32 * (5.0 + LETTER_GAP) * RELIC_CELL;
-            let node = scene.add_child(
-                plinth,
-                ch.to_string(),
-                Transform::from_xyz(x0, 0.0, 0.0).with_rotation(Quat::from_rotation_x(-0.08)),
-            );
-            let world = scene.world_matrix(node);
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let total_cols: f32 = POSTER_GLYPHS
+            .iter()
+            .map(|(_, rows)| rows[0].len() as f32)
+            .sum::<f32>()
+            + (POSTER_GLYPHS.len() - 1) as f32 * LETTER_GAP_COLS;
+        let word_width = total_cols * RELIC_CELL;
+        let rows_h = POSTER_GLYPHS[0].1.len() as f32;
+        let tile_size = RELIC_CELL * TILE_FILL;
+
+        let root = scene.add_group("relic-word", Transform::IDENTITY);
+        let mut tiles = Vec::with_capacity(512);
+        let mut node_to_tile = Vec::new();
+
+        let mut cursor_cols = 0.0_f32;
+        for (li, (ch, rows)) in POSTER_GLYPHS.iter().enumerate() {
+            let letter_cols = rows[0].len() as f32;
+            let letter_x0 = -word_width * 0.5 + cursor_cols * RELIC_CELL;
+            let letter_group = scene.add_group_to(root, ch.to_string(), Transform::IDENTITY);
 
             for (row, line) in rows.iter().enumerate() {
                 for (col, byte) in line.bytes().enumerate() {
                     if byte != b'#' {
                         continue;
                     }
-                    let local = Vec3::new(
-                        (col as f32 + 0.5) * RELIC_CELL,
-                        (6.5 - row as f32) * RELIC_CELL,
-                        0.0,
-                    );
-                    let home = world.transform_point3(local);
-                    lo = lo.min(home);
-                    hi = hi.max(home);
-                    let shade = hash((li * 64 + row * 8 + col) as i32, 3);
-                    tiles.push(RelicTile {
-                        letter: li,
-                        home,
-                        shade,
-                        spring: SpringValue::underdamped(0.0, 150.0, 0.34),
-                    });
+                    for z_layer in 0..DEPTH_LAYERS {
+                        let seed = (li * 512 + row * 32 + col * 4 + z_layer) as i32;
+                        let h1 = hash(seed, 3);
+                        let h2 = hash(seed, 7);
+                        let h3 = hash(seed, 11);
+
+                        let x = letter_x0 + (col as f32 + 0.5) * RELIC_CELL;
+                        let y = ((rows_h - 1.0) * 0.5 - row as f32) * RELIC_CELL;
+                        let z = -(z_layer as f32) * RELIC_CELL;
+                        let home_pos = Vec3::new(x, y, z);
+                        let along_x =
+                            ((x + word_width * 0.5) / word_width.max(1e-3)).clamp(0.0, 1.0);
+
+                        // Deterministic 90° Z-quadrant roll + micro-facet tilt (`±0.08 rad`) so
+                        // every cube's molten liquid-gold wave swirls in an organic orientation
+                        // while sharing a single 486-instance hardware draw call.
+                        let quadrant = ((seed.unsigned_abs() as usize)
+                            .wrapping_mul(7)
+                            .wrapping_add(row * 3 + col * 5))
+                            % 4;
+                        let roll_z =
+                            quadrant as f32 * std::f32::consts::FRAC_PI_2 + (h3 - 0.5) * 0.04;
+                        let tilt_x = (h1 - 0.5) * 0.21;
+                        let tilt_y = (h2 - 0.5) * 0.21;
+                        let home_rot = Quat::from_rotation_x(tilt_x)
+                            * Quat::from_rotation_y(tilt_y)
+                            * Quat::from_rotation_z(roll_z);
+
+                        // Cohesive 24k molten gold alloy across every cube (zero brown checkerboard;
+                        // bright/dark contrast comes naturally from the sculpted molten wave normals!).
+                        let base_color = mix_rgb(gold_deep, gold_warm, 0.35 + 0.55 * h1);
+                        let base_roughness = 0.058 + 0.026 * h2;
+
+                        // Deeper Z layers sit darker inside the 3D extrusion crevices for rich AO.
+                        let depth_ao = 1.0 - z_layer as f32 * 0.20;
+                        let shaded_color = [
+                            base_color[0] * depth_ao,
+                            base_color[1] * depth_ao,
+                            base_color[2] * depth_ao,
+                        ];
+
+                        let mat =
+                            StandardMaterial::metal(shaded_color, base_roughness).with_rim(0.42);
+                        let node = scene.add_mesh_to(
+                            letter_group,
+                            Mesh::new(cube_geo.clone(), mat).with_transform(Transform {
+                                position: home_pos,
+                                rotation: home_rot,
+                                scale: Vec3::splat(tile_size),
+                                visible: true,
+                            }),
+                        );
+
+                        let tile_idx = tiles.len();
+                        if node.index() >= node_to_tile.len() {
+                            node_to_tile.resize(node.index() + 1, None);
+                        }
+                        node_to_tile[node.index()] = Some(tile_idx);
+
+                        tiles.push(GoldTile {
+                            node,
+                            home_pos,
+                            home_rot,
+                            along_x,
+                            base_color: shaded_color,
+                            base_roughness,
+                            seed,
+                            shock: SpringValue::underdamped(0.0, 190.0, 0.34),
+                            motion: TileMotion::Intact,
+                        });
+                    }
                 }
             }
-            let pad = Vec3::splat(RELIC_CELL * 0.65);
-            letter_bounds.push(Aabb::new(lo - pad, hi + pad));
+
+            cursor_cols += letter_cols + LETTER_GAP_COLS;
         }
 
         Self {
+            scene,
             tiles,
-            letter_bounds,
+            node_to_tile,
         }
     }
 
-    fn ripple_from(&mut self, origin: Vec3, strength: f32) -> usize {
-        let mut affected = 0;
-        for tile in &mut self.tiles {
-            let dist = tile.home.distance(origin);
-            if dist < 2.2 {
-                let falloff = (1.0 - dist / 2.2).powi(2);
-                tile.spring.impulse(strength * (0.35 + 0.65 * falloff));
-                affected += 1;
+    fn tile_for_node(&self, node: NodeId) -> Option<usize> {
+        self.node_to_tile.get(node.index()).copied().flatten()
+    }
+
+    fn intact_count(&self) -> usize {
+        self.tiles.iter().filter(|t| t.is_intact()).count()
+    }
+
+    /// Blasts loose `hit_idx` + its nearest `bite - 1` intact neighbors, sending gleaming gold
+    /// cubes tumbling through 3D space while delivering an elastic shockwave to nearby intact tiles.
+    fn shatter_around(&mut self, hit_idx: usize, impact_point: Vec3, bite: usize) -> usize {
+        let Some(origin) = self.tiles.get(hit_idx).map(|t| t.home_pos) else {
+            return 0;
+        };
+
+        let mut candidates: Vec<(f32, usize)> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.is_intact())
+            .map(|(i, t)| {
+                // Weight XY tighter than Z so a single click bites cleanly through all 3 Z layers!
+                let d = t.home_pos - origin;
+                let metric = d.x * d.x + d.y * d.y + (d.z * 0.28).powi(2);
+                (metric, i)
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let take = bite.min(candidates.len());
+        for (rank, &(_, idx)) in candidates.iter().take(take).enumerate() {
+            self.launch_tile(idx, impact_point, 1.0 - rank as f32 * 0.04);
+        }
+
+        // Elastic shockwave across neighboring intact gold tiles just outside the blast crater.
+        for &(dist_sq, idx) in candidates.iter().skip(take) {
+            let dist = dist_sq.sqrt();
+            if dist < 2.1 {
+                let falloff = (1.0 - dist / 2.1).powi(2);
+                self.tiles[idx].shock.impulse(6.8 * falloff);
             }
         }
-        affected
+
+        take
     }
 
-    fn wave(&mut self) {
+    /// Detonates every remaining intact gold tile outward from the sculpture center (`[X]`).
+    fn shatter_all(&mut self) -> usize {
+        let mut count = 0;
+        for idx in 0..self.tiles.len() {
+            if self.tiles[idx].is_intact() {
+                self.launch_tile(idx, Vec3::new(0.0, 0.0, -0.6), 1.35);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn launch_tile(&mut self, idx: usize, blast_origin: Vec3, power: f32) {
+        let tile = &mut self.tiles[idx];
+        let start_pos = tile.current_pos();
+        let h1 = hash(tile.seed, 21) - 0.5;
+        let h2 = hash(tile.seed, 23) - 0.5;
+        let h3 = hash(tile.seed, 29) - 0.5;
+
+        let radial = (start_pos - blast_origin + Vec3::new(h1 * 0.45, h2 * 0.45, 0.55))
+            .normalize_or(Vec3::Z);
+        let speed = (3.2 + 3.4 * hash(tile.seed, 31)) * power;
+        let vel = Vec3::new(
+            radial.x * speed * 1.15,
+            radial.y * speed + 1.85 * power,
+            radial.z.abs() * speed * 0.95 + 1.35 * power + h3 * 1.4,
+        );
+        let ang_axis = Vec3::new(h1 + 0.12, h2 - 0.08, h3 + 0.15).normalize_or(Vec3::Y);
+        let ang_speed = 5.5 + 9.5 * hash(tile.seed, 37);
+
+        tile.motion = TileMotion::Shattered {
+            pos: start_pos,
+            vel,
+            rot: tile.home_rot,
+            ang_axis,
+            ang_speed,
+            age: 0.0,
+        };
+    }
+
+    /// Smoothly spirals every shattered gold tile back into its exact home slot from left to right (`[R]`).
+    fn rebuild(&mut self) -> usize {
+        let mut rebuilt = 0;
         for tile in &mut self.tiles {
-            let phase = (tile.home.x + 6.0) * 0.45;
-            tile.spring.impulse(6.5 + phase.sin() * 2.2);
+            match tile.motion {
+                TileMotion::Shattered { pos, rot, .. } => {
+                    let swirl_sign = if hash(tile.seed, 41) >= 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    tile.motion = TileMotion::Rebuilding {
+                        from_pos: pos,
+                        from_rot: rot,
+                        elapsed: 0.0,
+                        delay: tile.along_x * REBUILD_SWEEP_SECS,
+                        swirl_sign,
+                    };
+                    rebuilt += 1;
+                }
+                TileMotion::Rebuilding { .. } => {
+                    rebuilt += 1;
+                }
+                TileMotion::Intact => {}
+            }
+        }
+        if rebuilt == 0 {
+            // If every tile is already intact, send a gleaming left-to-right spring ripple across `RELIC`!
+            for tile in &mut self.tiles {
+                let phase = tile.along_x * TAU;
+                tile.shock.impulse(4.8 + phase.sin() * 1.8);
+            }
+        }
+        rebuilt
+    }
+
+    fn step(&mut self, dt: f32, hovered_node: Option<NodeId>, time: f32) {
+        self.scene.time = time;
+        let tile_base_scale = RELIC_CELL * TILE_FILL;
+        let gold_hot = srgb_to_linear(hex_rgb(0xfff1be));
+
+        for tile in &mut self.tiles {
+            tile.shock.step(dt);
+            let is_hovered = hovered_node == Some(tile.node) && tile.is_intact();
+
+            let (pos, rot, scale_mul, flash, pickable) = match &mut tile.motion {
+                TileMotion::Intact => {
+                    let lift = tile.shock.value;
+                    let p = tile.home_pos + Vec3::new(0.0, lift * 0.05, lift * 0.24);
+                    let r = Quat::from_rotation_y(lift * 0.22) * tile.home_rot;
+                    let s = if is_hovered { 1.05 } else { 1.0 };
+                    let glow = (lift.abs() * 0.35 + if is_hovered { 0.24 } else { 0.0 }).min(0.85);
+                    (p, r, s, glow, true)
+                }
+                TileMotion::Shattered {
+                    pos,
+                    vel,
+                    rot,
+                    ang_axis,
+                    ang_speed,
+                    age,
+                } => {
+                    *age += dt;
+                    // Ballistic gravity + subtle air drag + invisible obsidian floor bounce at `y = -3.35`
+                    vel.y -= 9.6 * dt;
+                    *vel *= (1.0 - 0.35 * dt).max(0.0);
+                    *pos += *vel * dt;
+                    if pos.y < -3.35 {
+                        pos.y = -3.35;
+                        if vel.y < 0.0 {
+                            vel.y = -vel.y * 0.44;
+                            vel.x *= 0.80;
+                            vel.z *= 0.80;
+                            *ang_speed *= 0.72;
+                        }
+                    }
+                    *rot = Quat::from_axis_angle(*ang_axis, *ang_speed * dt) * *rot;
+
+                    let impact_flash = (0.95 * (-*age * 8.5).exp()).max(0.0);
+                    if *age >= AUTO_REBUILD_AFTER {
+                        let from_p = *pos;
+                        let from_r = *rot;
+                        let swirl_sign = if hash(tile.seed, 41) >= 0.5 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        tile.motion = TileMotion::Rebuilding {
+                            from_pos: from_p,
+                            from_rot: from_r,
+                            elapsed: 0.0,
+                            delay: 0.0,
+                            swirl_sign,
+                        };
+                        (from_p, from_r, 1.0, 0.15, false)
+                    } else {
+                        (*pos, *rot, 1.0, impact_flash, false)
+                    }
+                }
+                TileMotion::Rebuilding {
+                    from_pos,
+                    from_rot,
+                    elapsed,
+                    delay,
+                    swirl_sign,
+                } => {
+                    *elapsed += dt;
+                    let raw = (*elapsed - *delay) / REBUILD_FLIGHT_SECS;
+                    if raw >= 1.0 {
+                        tile.motion = TileMotion::Intact;
+                        tile.shock.impulse(3.1);
+                        (tile.home_pos, tile.home_rot, 1.0, 0.30, true)
+                    } else if raw <= 0.0 {
+                        (*from_pos, *from_rot, 1.0, 0.05, false)
+                    } else {
+                        let e = ease_out_cubic(raw);
+                        let arc = (raw * std::f32::consts::PI).sin();
+                        let spiral_angle = (1.0 - e) * 4.2 * *swirl_sign;
+                        let p = from_pos.lerp(tile.home_pos, e)
+                            + Vec3::new(
+                                spiral_angle.sin() * 0.28 * arc,
+                                arc * 0.42 * *swirl_sign,
+                                arc * 0.78,
+                            );
+                        let r = from_rot.slerp(tile.home_rot, e);
+                        (p, r, 0.92 + 0.08 * e, 0.25 * arc, false)
+                    }
+                }
+            };
+
+            if let Some(tf) = self.scene.transform_mut(tile.node) {
+                tf.position = pos;
+                tf.rotation = rot;
+                tf.scale = Vec3::splat(tile_base_scale * scale_mul);
+            }
+            if let Some(mat) = self.scene.material_mut(tile.node) {
+                mat.color = if is_hovered {
+                    mix_rgb(tile.base_color, gold_hot, 0.38)
+                } else if flash > 0.05 {
+                    mix_rgb(tile.base_color, gold_hot, (flash * 0.45).min(0.45))
+                } else {
+                    tile.base_color
+                };
+                mat.roughness = if is_hovered {
+                    (tile.base_roughness * 0.65).max(0.045)
+                } else {
+                    tile.base_roughness
+                };
+                mat.emissive = flash;
+            }
+            let _ = pickable;
         }
     }
 
-    fn step(&mut self, dt: f32) {
-        for tile in &mut self.tiles {
-            tile.spring.step(dt);
+    /// Raycasts only currently **intact** gold tiles so flying debris never blocks clicks on the logo.
+    fn pick_intact(&self, ray: &Ray) -> Option<(usize, Vec3)> {
+        let half = Vec3::splat(RELIC_CELL * TILE_FILL * 0.5);
+        let mut caster = Raycaster::new();
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            if !tile.is_intact() {
+                continue;
+            }
+            let pos = tile.current_pos();
+            caster.push(Collider::aabb(idx, Aabb::from_center_half(pos, half)));
         }
+        // Verify `Scene::pick` works on the scene hierarchy while preferring intact tiles when debris overlaps.
+        if let Some(scene_hit) = self.scene.pick(ray)
+            && let Some(idx) = self.tile_for_node(scene_hit.tag)
+            && self.tiles[idx].is_intact()
+        {
+            return Some((idx, scene_hit.point));
+        }
+        caster.cast(ray).map(|h| (h.tag, h.point))
     }
 }
 
 struct MaterialSwatch {
     name: &'static str,
-    material: Material,
-    accent: [f32; 3],
-    pedestal_pos: Vec3,
+    sphere_node: NodeId,
+    trim_node: NodeId,
+    base_material: StandardMaterial,
     sphere_home: Vec3,
     bob: SpringValue,
 }
 
 struct MaterialsGallery {
+    scene: Scene,
     swatches: Vec<MaterialSwatch>,
     focused: Option<usize>,
 }
 
 impl MaterialsGallery {
     fn new() -> Self {
-        let gold = srgb_to_linear(hex_rgb(0xf4c75c));
-        let titanium = srgb_to_linear(hex_rgb(0xd4dce6));
-        let copper = srgb_to_linear(hex_rgb(0xd6754b));
-        let obsidian = srgb_to_linear(hex_rgb(0x161920));
-        let ceramic = srgb_to_linear(hex_rgb(0xf0ece3));
-        let amber = srgb_to_linear(hex_rgb(0xff9a28));
+        let mut scene = Scene::new()
+            .with_background(MATERIALS_BG_HEX)
+            .with_ambient_light(AmbientLight::new(0xffffff, 0.38))
+            .with_directional_light(DirectionalLight::new(Vec3::new(-0.42, 0.82, 0.68), 1.15))
+            .with_fog(Fog::new(MATERIALS_BG_HEX, 14.0, 38.0))
+            .with_box_bevel(0.14);
 
-        let specs: [(&str, Material, [f32; 3]); 6] = [
-            (
-                "Liquid Gold",
-                Material::metal(gold, 0.07).with_rim(0.35),
-                gold,
-            ),
-            (
-                "Brushed Titanium",
-                Material::metal(titanium, 0.24).with_rim(0.3),
-                titanium,
-            ),
-            (
-                "Burnished Copper",
-                Material::metal(copper, 0.16).with_rim(0.35),
-                copper,
-            ),
+        let slate = StandardMaterial::new(srgb_to_linear(hex_rgb(0x1b1e25)), 0.18, 0.58);
+        let slate_dark = StandardMaterial::new(srgb_to_linear(hex_rgb(0x12141a)), 0.12, 0.72);
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(13.8, 0.16, 3.6), slate_dark)
+                .with_xyz(0.0, 0.08, -0.05)
+                .with_pickable(false),
+        );
+
+        let gold = StandardMaterial::gold();
+        let chrome = StandardMaterial::chrome();
+        let copper = StandardMaterial::copper();
+        let obsidian = StandardMaterial::obsidian();
+        let ceramic = StandardMaterial::ceramic();
+        let amber = StandardMaterial::amber_core();
+
+        let specs: [(&str, StandardMaterial, [f32; 3]); 6] = [
+            ("Liquid Gold", gold, gold.color),
+            ("Brushed Titanium", chrome, chrome.color),
+            ("Burnished Copper", copper, copper.color),
             (
                 "Matte Obsidian",
-                Material::new(obsidian, 0.06, 0.86).with_rim(0.45),
+                obsidian,
                 srgb_to_linear(hex_rgb(0x4f9e9b)),
             ),
-            (
-                "Satin Ceramic",
-                Material::dielectric(ceramic, 0.18).with_rim(0.32),
-                gold,
-            ),
-            (
-                "Emissive Amber Core",
-                Material::emissive(amber, 1.65),
-                amber,
-            ),
+            ("Satin Ceramic", ceramic, gold.color),
+            ("Emissive Amber Core", amber, amber.color),
         ];
 
-        let mut scene = SceneGraph::new();
-        let stage = scene.add_root("stage", Transform::IDENTITY);
         let mut swatches = Vec::with_capacity(specs.len());
         for (i, (name, material, accent)) in specs.into_iter().enumerate() {
             let t = i as f32 / (specs.len() - 1) as f32 - 0.5;
             let x = t * 10.6;
             let z = (t.abs() * 1.8).powi(2) * 0.45 - 0.35;
-            let ped = scene.add_child(stage, name, Transform::from_xyz(x, 0.0, z));
-            let orb = scene.add_child(ped, "sphere", Transform::from_xyz(0.0, 1.48, 0.0));
+            let ped = scene.add_group(name, Transform::from_xyz(x, 0.0, z));
+            scene.add_mesh_to(
+                ped,
+                Mesh::new(BoxGeometry::new(1.32, 0.42, 1.32), slate)
+                    .with_xyz(0.0, 0.36, 0.0)
+                    .with_pickable(false),
+            );
+            let trim_node = scene.add_mesh_to(
+                ped,
+                Mesh::new(
+                    BoxGeometry::new(1.06, 0.08, 1.06),
+                    StandardMaterial::metal(accent, 0.20),
+                )
+                .with_xyz(0.0, 0.61, 0.0)
+                .with_pickable(false),
+            );
+            let sphere_node = scene.add_mesh_to(
+                ped,
+                Mesh::new(SphereGeometry::new(0.76, 64), material).with_xyz(0.0, 1.48, 0.0),
+            );
+            let sphere_home = scene.world_matrix(sphere_node).transform_point3(Vec3::ZERO);
             swatches.push(MaterialSwatch {
                 name,
-                material,
-                accent,
-                pedestal_pos: scene.world_matrix(ped).transform_point3(Vec3::ZERO),
-                sphere_home: scene.world_matrix(orb).transform_point3(Vec3::ZERO),
+                sphere_node,
+                trim_node,
+                base_material: material,
+                sphere_home,
                 bob: SpringValue::underdamped(0.0, 110.0, 0.36),
             });
         }
 
         Self {
+            scene,
             swatches,
             focused: None,
         }
     }
 
+    #[cfg(test)]
     fn sphere_pos(&self, index: usize, time: f32) -> Vec3 {
         let s = &self.swatches[index];
         let idle = (time * 1.4 + index as f32 * 0.9).sin() * 0.035;
         s.sphere_home + Vec3::Y * (idle + s.bob.value * 0.22)
+    }
+
+    fn swatch_for_node(&self, node: NodeId) -> Option<usize> {
+        self.swatches.iter().position(|s| s.sphere_node == node)
     }
 
     fn wave(&mut self) {
@@ -340,50 +813,55 @@ impl MaterialsGallery {
         }
     }
 
-    fn step(&mut self, dt: f32) {
-        for s in &mut self.swatches {
+    fn step(&mut self, dt: f32, hovered_swatch: Option<usize>, time: f32) {
+        self.scene.time = time;
+        for (i, s) in self.swatches.iter_mut().enumerate() {
             s.bob.step(dt);
+            let selected = self.focused == Some(i) || hovered_swatch == Some(i);
+            let idle = (time * 1.4 + i as f32 * 0.9).sin() * 0.035;
+            if let Some(tf) = self.scene.transform_mut(s.sphere_node) {
+                tf.position.y = 1.48 + idle + s.bob.value * 0.22;
+                tf.scale = Vec3::splat(if selected { 0.80 / 0.76 } else { 1.0 });
+            }
+            if let Some(tf) = self.scene.transform_mut(s.trim_node) {
+                tf.rotation = Quat::from_rotation_y(i as f32 * 0.12 + time * 0.15);
+            }
+            if let Some(mat) = self.scene.material_mut(s.trim_node) {
+                mat.emissive = if selected { 0.45 } else { 0.0 };
+            }
+            if let Some(mat) = self.scene.material_mut(s.sphere_node) {
+                let mut m = s.base_material;
+                if selected && m.emissive < 0.5 {
+                    m.rim = (m.rim + 0.25).min(1.0);
+                }
+                *mat = m;
+            }
         }
-    }
-}
 
-fn relic_satellites(time: f32) -> [(Vec3, f32, Material, [f32; 3]); 3] {
-    let titanium = srgb_to_linear(hex_rgb(0xd4dce6));
-    let copper = srgb_to_linear(hex_rgb(0xd6754b));
-    let gold_hi = srgb_to_linear(hex_rgb(0xf6d57a));
-    let t = time * 0.55;
-    [
-        (
-            Vec3::new(
-                -5.3 + (t * 0.9).sin() * 0.35,
-                3.35 + (t * 1.3).cos() * 0.18,
-                -1.5 + (t * 0.7).cos() * 0.3,
-            ),
-            0.52,
-            Material::metal(titanium, 0.12).with_rim(0.4),
-            titanium,
-        ),
-        (
-            Vec3::new(
-                5.15 + (t * 0.8 + 1.4).cos() * 0.35,
-                3.0 + (t * 1.1 + 0.8).sin() * 0.18,
-                -1.2 + (t * 0.9).sin() * 0.3,
-            ),
-            0.58,
-            Material::metal(copper, 0.14).with_rim(0.4),
-            copper,
-        ),
-        (
-            Vec3::new(
-                0.35 + (t * 0.6).sin() * 0.45,
-                4.25 + (t * 1.4 + 2.1).sin() * 0.16,
-                -3.2 + (t * 0.6).cos() * 0.25,
-            ),
-            0.44,
-            Material::metal(gold_hi, 0.07).with_emissive(0.25),
-            gold_hi,
-        ),
-    ]
+        let gold = self.swatches[0].base_material.color;
+        self.scene.clear_ribbons();
+        let ring_pts: Vec<Vec3> = (0..72)
+            .map(|k| {
+                let a = TAU * k as f32 / 72.0 + time * 0.25;
+                Vec3::new(
+                    a.cos() * 6.6,
+                    0.2 + (a * 2.0).sin() * 0.08,
+                    a.sin() * 1.9 - 0.05,
+                )
+            })
+            .collect();
+        self.scene
+            .add_ribbon(RibbonCurve::polyline(ring_pts, true, 0.055, gold, 0.65));
+        self.scene.add_ribbon(RibbonCurve::bezier(
+            Vec3::new(-5.8, 2.5, -1.2),
+            Vec3::new(0.0, 3.35 + (time * 0.8).sin() * 0.18, -2.0),
+            Vec3::new(5.8, 2.5, -1.2),
+            0.06,
+            gold,
+            0.55,
+            40,
+        ));
+    }
 }
 
 /// Pure CPU simulation + interaction state (unit-tested without a window or GPU).
@@ -392,24 +870,36 @@ struct DemoWorld {
     rig: SpringCamera,
     auto_orbit: bool,
     time: f32,
-    hovered: Option<PickTag>,
+    hovered_node: Option<NodeId>,
+    hovered_swatch: Option<usize>,
     relic: RelicSculpture,
     gallery: MaterialsGallery,
 }
 
 impl DemoWorld {
     fn new(scene: SceneKind, auto_orbit: bool) -> Self {
-        let (focus, yaw, pitch, distance) = scene.home_camera();
+        let (focus, yaw, pitch, distance, fov_y) = scene.home_camera();
         let mut rig = SpringCamera::new(focus, yaw, pitch, distance);
-        rig.fov_y = 0.60;
-        Self {
+        rig.fov_y = fov_y;
+        let mut world = Self {
             scene,
             rig,
             auto_orbit,
             time: 1.2,
-            hovered: None,
+            hovered_node: None,
+            hovered_swatch: None,
             relic: RelicSculpture::new(),
             gallery: MaterialsGallery::new(),
+        };
+        world.relic.step(0.0, None, world.time);
+        world.gallery.step(0.0, None, world.time);
+        world
+    }
+
+    fn active_scene(&self) -> &Scene {
+        match self.scene {
+            SceneKind::Relic => &self.relic.scene,
+            SceneKind::Materials => &self.gallery.scene,
         }
     }
 
@@ -418,14 +908,18 @@ impl DemoWorld {
             return;
         }
         self.scene = scene;
-        self.hovered = None;
+        self.hovered_node = None;
+        self.hovered_swatch = None;
         self.gallery.focused = None;
+        let (_, _, _, _, fov_y) = scene.home_camera();
+        self.rig.fov_y = fov_y;
         self.reset_camera();
     }
 
     fn reset_camera(&mut self) {
         self.gallery.focused = None;
-        let (focus, home_yaw, pitch, distance) = self.scene.home_camera();
+        let (focus, home_yaw, pitch, distance, fov_y) = self.scene.home_camera();
+        self.rig.fov_y = fov_y;
         let nearest_yaw = home_yaw + ((self.rig.yaw.value - home_yaw) / TAU).round() * TAU;
         self.rig.yaw.set_target(nearest_yaw);
         self.rig.pitch.set_target(pitch);
@@ -459,10 +953,18 @@ impl DemoWorld {
         self.auto_orbit = !self.auto_orbit;
     }
 
-    fn trigger_wave(&mut self) {
+    fn trigger_rebuild_or_wave(&mut self) {
         match self.scene {
-            SceneKind::Relic => self.relic.wave(),
+            SceneKind::Relic => {
+                let _ = self.relic.rebuild();
+            }
             SceneKind::Materials => self.gallery.wave(),
+        }
+    }
+
+    fn trigger_shatter_all(&mut self) {
+        if self.scene == SceneKind::Relic {
+            let _ = self.relic.shatter_all();
         }
     }
 
@@ -487,52 +989,34 @@ impl DemoWorld {
         self.rig.distance.target = self.rig.distance.target.clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
-    fn build_raycaster(&self) -> Raycaster<PickTag> {
-        let mut caster = Raycaster::new();
-        match self.scene {
-            SceneKind::Relic => {
-                for (li, &bounds) in self.relic.letter_bounds.iter().enumerate() {
-                    caster.push(Collider::aabb(PickTag::Letter(li), bounds));
-                }
-                let half = Vec3::new(0.48, 0.48, 0.36) * RELIC_CELL;
-                for (i, tile) in self.relic.tiles.iter().enumerate() {
-                    let pos = tile.home + Vec3::Z * (tile.spring.value * 0.45);
-                    caster.push(
-                        Collider::aabb(PickTag::Tile(i), Aabb::from_center_half(pos, half))
-                            .with_priority(1),
-                    );
-                }
-                for (si, &(pos, radius, _, _)) in relic_satellites(self.time).iter().enumerate() {
-                    caster.push(
-                        Collider::sphere(PickTag::Satellite(si), pos, radius * 1.15)
-                            .with_priority(1),
-                    );
-                }
-            }
-            SceneKind::Materials => {
-                for i in 0..self.gallery.swatches.len() {
-                    let pos = self.gallery.sphere_pos(i, self.time);
-                    caster.push(Collider::sphere(PickTag::Swatch(i), pos, 0.82));
-                }
-            }
-        }
-        caster
-    }
-
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
         if width <= 0.0 || height <= 0.0 {
-            self.hovered = None;
+            self.hovered_node = None;
+            self.hovered_swatch = None;
             return;
         }
         let ray = self
             .rig
             .camera(width / height)
             .screen_ray(x, y, width, height);
-        self.hovered = self.build_raycaster().cast(&ray).map(|h| h.tag);
+        match self.scene {
+            SceneKind::Relic => {
+                self.hovered_node = self
+                    .relic
+                    .pick_intact(&ray)
+                    .map(|(idx, _)| self.relic.tiles[idx].node);
+                self.hovered_swatch = None;
+            }
+            SceneKind::Materials => {
+                let hit = self.gallery.scene.pick(&ray);
+                self.hovered_node = hit.map(|h| h.tag);
+                self.hovered_swatch = hit.and_then(|h| self.gallery.swatch_for_node(h.tag));
+            }
+        }
     }
 
-    /// Casts a picking ray through `(x, y)` and triggers either a tile ripple (Scene 1) or
-    /// camera fly-to material inspection (Scene 2). Returns affected object count.
+    /// Casts a picking ray through `(x, y)` and triggers either a 12-cube gold shatter blast
+    /// (Scene 1) or camera fly-to material inspection (Scene 2). Returns affected object count.
     fn click_at(&mut self, x: f32, y: f32, width: f32, height: f32) -> usize {
         if width <= 0.0 || height <= 0.0 {
             return 0;
@@ -541,37 +1025,36 @@ impl DemoWorld {
             .rig
             .camera(width / height)
             .screen_ray(x, y, width, height);
-        let hit = self.build_raycaster().cast(&ray);
-        self.hovered = hit.map(|h| h.tag);
 
-        match (self.scene, hit.map(|h| h.tag)) {
-            (SceneKind::Relic, Some(PickTag::Tile(idx))) => {
-                let origin = self.relic.tiles[idx].home;
-                self.relic.ripple_from(origin, 8.2)
-            }
-            (SceneKind::Relic, Some(PickTag::Letter(li))) => {
-                let origin = hit.map_or_else(|| self.relic.letter_bounds[li].center(), |h| h.point);
-                self.relic.ripple_from(origin, 7.6)
-            }
-            (SceneKind::Relic, Some(PickTag::Satellite(si))) => {
-                let letter_idx = [0usize, 4, 2][si.min(2)];
-                let center = self.relic.letter_bounds[letter_idx].center();
-                self.relic.ripple_from(center, 9.0)
-            }
-            (SceneKind::Materials, Some(PickTag::Swatch(idx))) => {
-                self.focus_swatch(idx, false);
-                let s = &self.gallery.swatches[idx];
-                println!(
-                    "focused '{}' (metallic={:.2}, roughness={:.2}, emissive={:.2})",
-                    s.name, s.material.metallic, s.material.roughness, s.material.emissive
-                );
-                1
-            }
-            (SceneKind::Materials, None) if self.gallery.focused.is_some() => {
-                self.reset_camera();
+        match self.scene {
+            SceneKind::Relic => {
+                if let Some((tile_idx, hit_pt)) = self.relic.pick_intact(&ray) {
+                    let taken = self.relic.shatter_around(tile_idx, hit_pt, SHATTER_BITE);
+                    self.hovered_node = None;
+                    return taken;
+                }
                 0
             }
-            _ => 0,
+            SceneKind::Materials => {
+                let hit = self.gallery.scene.pick(&ray);
+                if let Some(idx) = hit.and_then(|h| self.gallery.swatch_for_node(h.tag)) {
+                    self.focus_swatch(idx, false);
+                    let s = &self.gallery.swatches[idx];
+                    println!(
+                        "focused '{}' (metallic={:.2}, roughness={:.2}, emissive={:.2})",
+                        s.name,
+                        s.base_material.metallic,
+                        s.base_material.roughness,
+                        s.base_material.emissive
+                    );
+                    1
+                } else if self.gallery.focused.is_some() {
+                    self.reset_camera();
+                    0
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -579,328 +1062,11 @@ impl DemoWorld {
         let dt = dt.clamp(0.0, 0.05);
         self.time += dt;
         if self.auto_orbit && !pointer_dragging {
-            self.rig.yaw.target += dt * 0.20;
+            self.rig.yaw.target += dt * 0.24;
         }
         self.rig.step(dt);
-        self.relic.step(dt);
-        self.gallery.step(dt);
-    }
-}
-
-/// GPU render passes targeting a 4× MSAA [`OffscreenTarget`].
-struct ScenePasses {
-    camera_binding: CameraBinding,
-    boxes: InstancedMeshPass,
-    spheres: InstancedMeshPass,
-    ribbons: RibbonPass,
-    box_instances: Vec<InstanceData>,
-    sphere_instances: Vec<InstanceData>,
-    ribbon_verts: Vec<RibbonVertex>,
-}
-
-impl ScenePasses {
-    fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let camera_binding = CameraBinding::new(device);
-        let boxes = InstancedMeshPass::boxes(device, formats, 4096);
-        let spheres = InstancedMeshPass::spheres(device, formats, 40, 64, 64);
-        let ribbons = RibbonPass::new(device, &camera_binding, formats, 4096);
-        Self {
-            camera_binding,
-            boxes,
-            spheres,
-            ribbons,
-            box_instances: Vec::with_capacity(512),
-            sphere_instances: Vec::with_capacity(32),
-            ribbon_verts: Vec::with_capacity(1024),
-        }
-    }
-
-    fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target: &OffscreenTarget,
-        world: &DemoWorld,
-    ) -> wgpu::CommandBuffer {
-        let bg = srgb_to_linear(hex_rgb(BG_HEX));
-        let camera = world.rig.camera(target.aspect());
-        self.camera_binding
-            .write(queue, &SceneUniforms::new(&camera, bg, world.time));
-
-        self.box_instances.clear();
-        self.sphere_instances.clear();
-        self.ribbon_verts.clear();
-
-        match world.scene {
-            SceneKind::Relic => self.prepare_relic(queue, &camera, bg, world),
-            SceneKind::Materials => self.prepare_materials(queue, &camera, bg, world),
-        }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-demo-scene-encoder"),
-        });
-        {
-            let clear = wgpu::Color {
-                r: f64::from(bg[0]),
-                g: f64::from(bg[1]),
-                b: f64::from(bg[2]),
-                a: 1.0,
-            };
-            let mut pass = target.begin(&mut encoder, clear);
-            self.boxes.draw(&mut pass);
-            self.spheres.draw(&mut pass);
-            self.ribbons.draw(&mut pass, &self.camera_binding);
-        }
-        encoder.finish()
-    }
-
-    fn prepare_relic(
-        &mut self,
-        queue: &wgpu::Queue,
-        camera: &Camera,
-        bg: [f32; 3],
-        world: &DemoWorld,
-    ) {
-        let gold_hi = srgb_to_linear(hex_rgb(0xf6d57a));
-        let gold = srgb_to_linear(hex_rgb(0xdba93e));
-        let gold_lo = srgb_to_linear(hex_rgb(0x9a6f20));
-        let slate = srgb_to_linear(hex_rgb(0x1b1d23));
-        let slate_hi = srgb_to_linear(hex_rgb(0x272a32));
-        let tilt = Quat::from_rotation_x(-0.08);
-
-        let hovered_letter = match world.hovered {
-            Some(PickTag::Tile(idx)) => Some(world.relic.tiles[idx].letter),
-            Some(PickTag::Letter(li)) => Some(li),
-            _ => None,
-        };
-
-        for (i, tile) in world.relic.tiles.iter().enumerate() {
-            let lift = tile.spring.value;
-            let is_hovered =
-                world.hovered == Some(PickTag::Tile(i)) || hovered_letter == Some(tile.letter);
-            let (base_rgb, rough) = if tile.shade > 0.66 {
-                (mix_rgb(gold, gold_hi, 0.65), 0.10)
-            } else if tile.shade < 0.2 {
-                (mix_rgb(gold, gold_lo, 0.45), 0.24)
-            } else {
-                (gold, 0.16)
-            };
-            let face_rgb = if is_hovered {
-                mix_rgb(base_rgb, gold_hi, 0.35)
-            } else {
-                base_rgb
-            };
-            let glow = (lift.abs() * 0.42 + if is_hovered { 0.14 } else { 0.0 }).min(0.95);
-            let face_mat = Material::metal(face_rgb, rough)
-                .with_emissive(glow)
-                .with_rim(0.35);
-            let back_mat = Material::metal(gold_lo, 0.34);
-
-            let rot = Quat::from_rotation_y(lift * 0.32) * tilt;
-            let pos = tile.home + Vec3::new(0.0, lift * 0.14, lift * 0.45);
-            self.box_instances.push(
-                InstanceData::box_at(pos, Vec3::new(0.9, 0.9, 0.42) * RELIC_CELL, rot, face_rgb)
-                    .with_material(face_mat),
-            );
-            self.box_instances.push(
-                InstanceData::box_at(
-                    pos + rot * Vec3::new(0.0, 0.0, -0.3 * RELIC_CELL),
-                    Vec3::new(0.98, 0.98, 0.5) * RELIC_CELL,
-                    rot,
-                    gold_lo,
-                )
-                .with_material(back_mat),
-            );
-        }
-
-        for (step, &(w, h, y)) in [(14.0_f32, 0.22_f32, 0.11_f32), (13.2, 0.2, 0.32)]
-            .iter()
-            .enumerate()
-        {
-            let segments = 24;
-            for k in 0..segments {
-                let x = -w * 0.5 + (k as f32 + 0.5) * w / segments as f32;
-                let c = if (k + step) % 2 == 0 { slate } else { slate_hi };
-                let mat = Material::new(c, 0.2, 0.62);
-                self.box_instances.push(
-                    InstanceData::box_at(
-                        Vec3::new(x, y, 0.0),
-                        Vec3::new(w / segments as f32 * 0.97, h, 1.5 - step as f32 * 0.25),
-                        Quat::IDENTITY,
-                        c,
-                    )
-                    .with_material(mat),
-                );
-            }
-        }
-
-        let sats = relic_satellites(world.time);
-        for (si, &(pos, radius, mut mat, color)) in sats.iter().enumerate() {
-            if world.hovered == Some(PickTag::Satellite(si)) {
-                mat.emissive += 0.35;
-            }
-            self.sphere_instances
-                .push(InstanceData::sphere(pos, radius, mat.color).with_material(mat));
-
-            let anchor = Vec3::new(pos.x * 0.35, 2.0, 0.0);
-            let ctrl = (pos + anchor) * 0.5 + Vec3::Y * 1.2;
-            push_ribbon(
-                &mut self.ribbon_verts,
-                anchor,
-                ctrl,
-                pos,
-                0.065,
-                [color[0], color[1], color[2], 0.72],
-                32,
-                camera.eye,
-            );
-        }
-
-        let ring_pts: Vec<Vec3> = (0..80)
-            .map(|k| {
-                let a = TAU * k as f32 / 80.0;
-                Vec3::new(a.cos() * 7.2, 0.06, a.sin() * 1.35)
-            })
-            .collect();
-        push_polyline_ribbon(
-            &mut self.ribbon_verts,
-            &ring_pts,
-            true,
-            0.055,
-            [gold_hi[0], gold_hi[1], gold_hi[2], 0.78],
-            camera.eye,
-        );
-
-        let box_lighting = Lighting {
-            sun_dir: Vec3::new(-0.45, 0.82, 0.68),
-            ambient: 0.36,
-            diffuse: 1.18,
-            specular: 1.05,
-            rim_light: 0.45,
-            bevel: 0.16,
-            fog_color: bg,
-            fog_near: 14.0,
-            fog_far: 36.0,
-        };
-        let sphere_lighting = Lighting {
-            bevel: 0.0,
-            ..box_lighting
-        };
-        self.boxes
-            .upload(queue, camera, &box_lighting, &self.box_instances);
-        self.spheres
-            .upload(queue, camera, &sphere_lighting, &self.sphere_instances);
-        self.ribbons.upload(queue, &self.ribbon_verts);
-    }
-
-    fn prepare_materials(
-        &mut self,
-        queue: &wgpu::Queue,
-        camera: &Camera,
-        bg: [f32; 3],
-        world: &DemoWorld,
-    ) {
-        let slate = Material::new(srgb_to_linear(hex_rgb(0x1b1e25)), 0.18, 0.58);
-        let slate_dark = Material::new(srgb_to_linear(hex_rgb(0x12141a)), 0.12, 0.72);
-
-        self.box_instances.push(
-            InstanceData::box_at(
-                Vec3::new(0.0, 0.08, -0.05),
-                Vec3::new(13.8, 0.16, 3.6),
-                Quat::IDENTITY,
-                slate_dark.color,
-            )
-            .with_material(slate_dark),
-        );
-
-        for (i, swatch) in world.gallery.swatches.iter().enumerate() {
-            let selected =
-                world.gallery.focused == Some(i) || world.hovered == Some(PickTag::Swatch(i));
-            let ped = swatch.pedestal_pos;
-            self.box_instances.push(
-                InstanceData::box_at(
-                    ped + Vec3::Y * 0.36,
-                    Vec3::new(1.32, 0.42, 1.32),
-                    Quat::IDENTITY,
-                    slate.color,
-                )
-                .with_material(slate),
-            );
-            let trim_mat = Material::metal(swatch.accent, 0.20).with_emissive(if selected {
-                0.45
-            } else {
-                0.0
-            });
-            self.box_instances.push(
-                InstanceData::box_at(
-                    ped + Vec3::Y * 0.61,
-                    Vec3::new(1.06, 0.08, 1.06),
-                    Quat::from_rotation_y(i as f32 * 0.12 + world.time * 0.15),
-                    swatch.accent,
-                )
-                .with_material(trim_mat),
-            );
-
-            let mut mat = swatch.material;
-            if selected && mat.emissive < 0.5 {
-                mat.rim = (mat.rim + 0.25).min(1.0);
-            }
-            let orb_pos = world.gallery.sphere_pos(i, world.time);
-            let radius = if selected { 0.80 } else { 0.76 };
-            self.sphere_instances
-                .push(InstanceData::sphere(orb_pos, radius, mat.color).with_material(mat));
-        }
-
-        let gold = world.gallery.swatches[0].accent;
-        let ring_pts: Vec<Vec3> = (0..72)
-            .map(|k| {
-                let a = TAU * k as f32 / 72.0 + world.time * 0.25;
-                Vec3::new(
-                    a.cos() * 6.6,
-                    0.2 + (a * 2.0).sin() * 0.08,
-                    a.sin() * 1.9 - 0.05,
-                )
-            })
-            .collect();
-        push_polyline_ribbon(
-            &mut self.ribbon_verts,
-            &ring_pts,
-            true,
-            0.055,
-            [gold[0], gold[1], gold[2], 0.65],
-            camera.eye,
-        );
-        push_ribbon(
-            &mut self.ribbon_verts,
-            Vec3::new(-5.8, 2.5, -1.2),
-            Vec3::new(0.0, 3.35 + (world.time * 0.8).sin() * 0.18, -2.0),
-            Vec3::new(5.8, 2.5, -1.2),
-            0.06,
-            [gold[0], gold[1], gold[2], 0.55],
-            40,
-            camera.eye,
-        );
-
-        let box_lighting = Lighting {
-            sun_dir: Vec3::new(-0.42, 0.82, 0.68),
-            ambient: 0.38,
-            diffuse: 1.15,
-            specular: 1.0,
-            rim_light: 0.45,
-            bevel: 0.14,
-            fog_color: bg,
-            fog_near: 14.0,
-            fog_far: 38.0,
-        };
-        let sphere_lighting = Lighting {
-            bevel: 0.0,
-            ..box_lighting
-        };
-        self.boxes
-            .upload(queue, camera, &box_lighting, &self.box_instances);
-        self.spheres
-            .upload(queue, camera, &sphere_lighting, &self.sphere_instances);
-        self.ribbons.upload(queue, &self.ribbon_verts);
+        self.relic.step(dt, self.hovered_node, self.time);
+        self.gallery.step(dt, self.hovered_swatch, self.time);
     }
 }
 
@@ -924,35 +1090,71 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
         args.height,
         TargetFormats::default(),
     );
-    let mut passes = ScenePasses::new(&gpu.device, target.formats());
+    let mut renderer = Renderer::new(&gpu.device, target.formats());
     let mut world = DemoWorld::new(args.scene, false);
 
     if let Some(idx) = args.focus {
         world.set_scene(SceneKind::Materials);
         world.focus_swatch(idx, true);
     }
-    if args.pulse {
-        world.trigger_wave();
+    if args.shatter {
+        // Project two front-layer gold tiles (upper-right of 'E' and top of 'C') and bite clean
+        // 3D chunks out of both letters, stepping 0.36s so gleaming gold cubes tumble mid-air!
+        let w = args.width as f32;
+        let h = args.height as f32;
+        let cam = world.rig.camera(w / h);
+        for target_x in [-1.55_f32, 3.35_f32] {
+            if let Some(tile) = world
+                .relic
+                .tiles
+                .iter()
+                .filter(|t| t.is_intact() && t.home_pos.z == 0.0 && t.home_pos.y > 0.55)
+                .min_by(|a, b| {
+                    (a.home_pos.x - target_x)
+                        .abs()
+                        .total_cmp(&(b.home_pos.x - target_x).abs())
+                })
+                .map(|t| t.home_pos)
+                && let Some([sx, sy]) = cam.project_to_screen(tile, w, h)
+            {
+                let _ = world.click_at(sx, sy, w, h);
+            }
+        }
+        for _ in 0..22 {
+            world.step(1.0 / 60.0, false);
+        }
+    } else if args.pulse {
+        world.trigger_rebuild_or_wave();
         for _ in 0..14 {
             world.step(1.0 / 60.0, false);
         }
+    } else {
+        world.step(0.0, false);
     }
 
-    let cmd = passes.render(&gpu.device, &gpu.queue, &target, &world);
-    gpu.queue.submit([cmd]);
+    let camera = world.rig.camera(target.aspect());
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        world.active_scene(),
+        &camera,
+        &target,
+    );
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     write_png(out, target.width(), target.height(), &rgba)?;
     println!(
-        "wrote {} ({}x{}, scene={:?})",
+        "wrote {} ({}x{}, scene={:?}, intact={}/{})",
         out.display(),
         target.width(),
         target.height(),
-        world.scene
+        world.scene,
+        world.relic.intact_count(),
+        world.relic.tiles.len()
     );
     Ok(())
 }
 
-/// Windowed swapchain + 4× MSAA offscreen target + blit pipeline.
+/// Windowed swapchain + 4× MSAA offscreen target + [`Renderer`] + [`BlitPass`].
 ///
 /// Field order ensures `surface` drops before `window`.
 struct WindowGpu {
@@ -961,7 +1163,7 @@ struct WindowGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     target: OffscreenTarget,
-    passes: ScenePasses,
+    renderer: Renderer,
     blit: BlitPass,
     blit_source: BlitSource,
     window: Arc<Window>,
@@ -1019,7 +1221,7 @@ impl WindowGpu {
         surface.configure(&device, &surface_config);
 
         let target = OffscreenTarget::new(&device, width, height, TargetFormats::default());
-        let passes = ScenePasses::new(&device, target.formats());
+        let renderer = Renderer::new(&device, target.formats());
         let mut blit = BlitPass::new(&device);
         blit.prepare(&device, surface_format);
         let blit_source = blit.bind(&device, target.resolve_view());
@@ -1030,7 +1232,7 @@ impl WindowGpu {
             device,
             queue,
             target,
-            passes,
+            renderer,
             blit,
             blit_source,
             window,
@@ -1071,9 +1273,14 @@ impl WindowGpu {
             | wgpu::CurrentSurfaceTexture::Validation => return,
         };
 
-        let scene_cmd = self
-            .passes
-            .render(&self.device, &self.queue, &self.target, world);
+        let camera = world.rig.camera(self.target.aspect());
+        let scene_cmd = self.renderer.encode(
+            &self.device,
+            &self.queue,
+            world.active_scene(),
+            &camera,
+            &self.target,
+        );
 
         let frame_view = frame
             .texture
@@ -1143,7 +1350,7 @@ impl DemoApp {
     fn new(width: u32, height: u32, scene: SceneKind) -> Self {
         Self {
             initial_size: (width, height),
-            world: DemoWorld::new(scene, true),
+            world: DemoWorld::new(scene, false),
             gpu: None,
             init_error: None,
             last_frame: Instant::now(),
@@ -1224,14 +1431,14 @@ impl ApplicationHandler for DemoApp {
                 ..
             } => {
                 let next = Vec2::new(x as f32, y as f32);
+                let (vw, vh) = self.gpu.as_ref().map_or((1408.0, 768.0), |g| {
+                    (
+                        g.surface_config.width as f32,
+                        g.surface_config.height as f32,
+                    )
+                });
                 if let Some(prev) = self.cursor_pos {
                     let delta = next - prev;
-                    let (vw, vh) = self.gpu.as_ref().map_or((1280.0, 760.0), |g| {
-                        (
-                            g.surface_config.width as f32,
-                            g.surface_config.height as f32,
-                        )
-                    });
                     if self.right_down || (self.left_down && self.modifiers.shift_key()) {
                         self.left_dragged = true;
                         self.world.pan_drag(delta.x, delta.y, vw, vh);
@@ -1247,6 +1454,8 @@ impl ApplicationHandler for DemoApp {
                     } else {
                         self.world.update_hover(next.x, next.y, vw, vh);
                     }
+                } else {
+                    self.world.update_hover(next.x, next.y, vw, vh);
                 }
                 self.cursor_pos = Some(next);
             }
@@ -1290,7 +1499,8 @@ impl ApplicationHandler for DemoApp {
             {
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
-                    PhysicalKey::Code(KeyCode::KeyR) => self.world.trigger_wave(),
+                    PhysicalKey::Code(KeyCode::KeyR) => self.world.trigger_rebuild_or_wave(),
+                    PhysicalKey::Code(KeyCode::KeyX) => self.world.trigger_shatter_all(),
                     PhysicalKey::Code(KeyCode::Space) => self.world.toggle_turntable(),
                     PhysicalKey::Code(KeyCode::Digit1) => self.world.set_scene(SceneKind::Relic),
                     PhysicalKey::Code(KeyCode::Digit2) => {
@@ -1338,41 +1548,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn center_click_ripples_relic_sculpture_and_settles() {
+    fn click_shatters_gold_tiles_and_rebuild_reassembles_relic_sculpture() {
         let mut world = DemoWorld::new(SceneKind::Relic, false);
-        assert_eq!(world.relic.tiles.len(), 75);
-
-        let affected = world.click_at(640.0, 380.0, 1280.0, 760.0);
-        assert!(affected > 0, "expected center click on 'L' to ripple tiles");
-        world.step(1.0 / 60.0, false);
-        assert!(
-            world
-                .relic
-                .tiles
-                .iter()
-                .any(|t| t.spring.value.abs() > 1e-3),
-            "struck tiles must spring forward"
+        let total = world.relic.tiles.len();
+        assert_eq!(
+            total, 492,
+            "expected 164 cells × 3 Z-layers = 492 beveled gold cubes"
         );
+        assert_eq!(world.relic.intact_count(), total);
 
-        for _ in 0..240 {
+        // Project a front-layer tile on 'E' to screen and click it to shatter a 12-cube bite.
+        let (w, h) = (1408.0, 768.0);
+        let cam = world.rig.camera(w / h);
+        let target_tile = world
+            .relic
+            .tiles
+            .iter()
+            .find(|t| t.home_pos.z == 0.0 && t.home_pos.x.abs() < 1.5)
+            .expect("front center tile");
+        let [sx, sy] = cam
+            .project_to_screen(target_tile.home_pos, w, h)
+            .expect("tile projects to screen");
+
+        // Hover brightens the struck tile's material before clicking.
+        world.update_hover(sx, sy, w, h);
+        assert!(world.hovered_node.is_some());
+        world.step(1.0 / 60.0, false);
+
+        let shattered = world.click_at(sx, sy, w, h);
+        assert_eq!(shattered, SHATTER_BITE);
+        assert_eq!(world.relic.intact_count(), total - SHATTER_BITE);
+
+        // Step physics so knocked-loose gold cubes fly outward under velocity + gravity.
+        for _ in 0..20 {
             world.step(1.0 / 60.0, false);
         }
-        assert!(
-            world.relic.tiles.iter().all(|t| t.spring.is_settled(1e-2)),
-            "tile springs settle cleanly back to rest"
-        );
+
+        // Trigger `[R]` rebuild and verify every cube spirals smoothly back to its home slot.
+        world.trigger_rebuild_or_wave();
+        for _ in 0..100 {
+            world.step(1.0 / 60.0, false);
+        }
+        assert_eq!(world.relic.intact_count(), total);
+
+        // Trigger `[X]` shatter-all and `[R]` full reassembly.
+        world.trigger_shatter_all();
+        assert_eq!(world.relic.intact_count(), 0);
+        world.step(0.1, false);
+        world.trigger_rebuild_or_wave();
+        for _ in 0..110 {
+            world.step(1.0 / 60.0, false);
+        }
+        assert_eq!(world.relic.intact_count(), total);
     }
 
     #[test]
     fn materials_scene_click_flies_camera_to_focused_sphere() {
         let mut world = DemoWorld::new(SceneKind::Materials, false);
-        let cam = world.rig.camera(1280.0 / 760.0);
+        let (w, h) = (1280.0, 760.0);
+        let cam = world.rig.camera(w / h);
         let target_sphere = world.gallery.sphere_pos(0, world.time);
         let [sx, sy] = cam
-            .project_to_screen(target_sphere, 1280.0, 760.0)
+            .project_to_screen(target_sphere, w, h)
             .expect("Liquid Gold sphere projects");
 
-        let hit_count = world.click_at(sx, sy, 1280.0, 760.0);
+        let hit_count = world.click_at(sx, sy, w, h);
         assert_eq!(hit_count, 1);
         assert_eq!(world.gallery.focused, Some(0));
 

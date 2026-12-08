@@ -1,5 +1,6 @@
 # Build output
-/target/
+target/
+**/target/
 **/*.rs.bk
 
 # Rendered images from headless runs (demo/*.png stays tracked)
