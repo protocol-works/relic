@@ -1,0 +1,19 @@
+[package]
+name = "relic-example-hello"
+description = "Relic hello: a spinning voxel artifact rendered headlessly to PNG."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hello"
+path = "src/main.rs"
+
+[dependencies]
+png.workspace = true
+relic.workspace = true
+
+[lints]
+workspace = true

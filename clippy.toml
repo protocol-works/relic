@@ -1,0 +1,5 @@
+# Pipelines and passes take explicit device/format/sample parameters by design.
+too-many-arguments-threshold = 9
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

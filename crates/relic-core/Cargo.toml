@@ -1,0 +1,19 @@
+[package]
+name = "relic-core"
+description = "Relic core: scene graph, cameras, rays, raycasters, and the canonical 16³ voxel grid. No GPU required."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+glam.workspace = true
+
+[lints]
+workspace = true

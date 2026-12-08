@@ -1,0 +1,22 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# Rendered images from headless runs (demo/*.png stays tracked)
+out/
+**/out/
+*.png
+!demo/*.png
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea/
+.vscode/
+.zed/
+.fleet/
+*.swp
+*.swo
+*~

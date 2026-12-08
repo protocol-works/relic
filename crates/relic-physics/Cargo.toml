@@ -1,0 +1,20 @@
+[package]
+name = "relic-physics"
+description = "Relic physics: damped springs, spring cameras, and deterministic voxel scatter/regrowth simulation."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+glam.workspace = true
+relic-core.workspace = true
+
+[lints]
+workspace = true

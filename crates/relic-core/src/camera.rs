@@ -1,0 +1,286 @@
+//! Perspective and orthographic cameras, 3D → 2D projection, and 2D → 3D picking rays.
+//!
+//! Conventions: right-handed, `+Y` up, clip-space depth in `0..=1` (wgpu / WebGPU),
+//! screen coordinates in logical pixels with the origin at the top-left.
+
+use glam::{Mat4, Vec3, Vec4};
+
+/// Camera projection mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Projection {
+    /// Pinhole perspective with a vertical field of view in radians.
+    Perspective {
+        /// Vertical field of view in radians.
+        fov_y_rad: f32,
+        /// Viewport width / height.
+        aspect: f32,
+        /// Near clip distance (`> 0`).
+        near: f32,
+        /// Far clip distance.
+        far: f32,
+    },
+    /// Parallel projection sized by its half height in world units.
+    Orthographic {
+        /// Half of the visible world height.
+        half_height: f32,
+        /// Viewport width / height.
+        aspect: f32,
+        /// Near clip distance.
+        near: f32,
+        /// Far clip distance.
+        far: f32,
+    },
+}
+
+/// A look-at camera with either projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    /// Eye position in world space.
+    pub eye: Vec3,
+    /// Point the camera looks at.
+    pub target: Vec3,
+    /// World up hint (usually [`Vec3::Y`]).
+    pub up: Vec3,
+    /// Projection parameters.
+    pub projection: Projection,
+}
+
+impl Camera {
+    /// Creates a perspective camera.
+    pub fn perspective(
+        eye: Vec3,
+        target: Vec3,
+        up: Vec3,
+        fov_y_rad: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        Self {
+            eye,
+            target,
+            up,
+            projection: Projection::Perspective {
+                fov_y_rad,
+                aspect: aspect.max(1e-4),
+                near,
+                far,
+            },
+        }
+    }
+
+    /// Creates an orthographic camera whose view spans `2 * half_height` world units vertically.
+    pub fn orthographic(
+        eye: Vec3,
+        target: Vec3,
+        up: Vec3,
+        half_height: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        Self {
+            eye,
+            target,
+            up,
+            projection: Projection::Orthographic {
+                half_height: half_height.max(1e-4),
+                aspect: aspect.max(1e-4),
+                near,
+                far,
+            },
+        }
+    }
+
+    /// Returns a copy with the projection's aspect ratio replaced.
+    #[must_use]
+    pub fn with_aspect(mut self, new_aspect: f32) -> Self {
+        let a = new_aspect.max(1e-4);
+        match &mut self.projection {
+            Projection::Perspective { aspect, .. } | Projection::Orthographic { aspect, .. } => {
+                *aspect = a;
+            }
+        }
+        self
+    }
+
+    /// Unit forward vector (`target - eye`).
+    pub fn forward(&self) -> Vec3 {
+        (self.target - self.eye).normalize_or(Vec3::NEG_Z)
+    }
+
+    /// World → view matrix.
+    pub fn view_matrix(&self) -> Mat4 {
+        Mat4::look_at_rh(self.eye, self.target, self.up)
+    }
+
+    /// View → clip matrix (depth `0..=1`).
+    pub fn proj_matrix(&self) -> Mat4 {
+        match self.projection {
+            Projection::Perspective {
+                fov_y_rad,
+                aspect,
+                near,
+                far,
+            } => Mat4::perspective_rh(fov_y_rad, aspect, near, far),
+            Projection::Orthographic {
+                half_height,
+                aspect,
+                near,
+                far,
+            } => {
+                let half_w = half_height * aspect;
+                Mat4::orthographic_rh(-half_w, half_w, -half_height, half_height, near, far)
+            }
+        }
+    }
+
+    /// World → clip matrix.
+    pub fn view_proj(&self) -> Mat4 {
+        self.proj_matrix() * self.view_matrix()
+    }
+
+    /// Projects a world-space point to logical viewport pixels, or `None` when it is
+    /// behind the camera or outside the depth range.
+    pub fn project_to_screen(&self, world: Vec3, width: f32, height: f32) -> Option<[f32; 2]> {
+        let clip = self.view_proj() * Vec4::new(world.x, world.y, world.z, 1.0);
+        if clip.w.abs() < 1e-6 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        Some([(ndc.x * 0.5 + 0.5) * width, (0.5 - ndc.y * 0.5) * height])
+    }
+
+    /// Casts a world-space picking ray through logical viewport pixel `(sx, sy)`.
+    ///
+    /// Works for both projections: perspective rays fan out from the eye, orthographic
+    /// rays are parallel and start on the near plane.
+    pub fn screen_ray(&self, sx: f32, sy: f32, width: f32, height: f32) -> Ray {
+        let ndc_x = (sx / width.max(1.0)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (sy / height.max(1.0)) * 2.0;
+        self.ndc_ray(ndc_x, ndc_y)
+    }
+
+    /// Casts a world-space ray through normalized device coordinates (`-1..=1`, `+Y` up).
+    pub fn ndc_ray(&self, ndc_x: f32, ndc_y: f32) -> Ray {
+        let inv_vp = self.view_proj().inverse();
+        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = near_h.truncate() / near_h.w;
+        let far = far_h.truncate() / far_h.w;
+        Ray::new(near, far - near)
+    }
+}
+
+/// A half-line in world space. `dir` is always unit length (or zero for a degenerate ray).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ray {
+    /// Ray origin.
+    pub origin: Vec3,
+    /// Unit direction.
+    pub dir: Vec3,
+}
+
+impl Ray {
+    /// Creates a ray, normalizing `dir`.
+    pub fn new(origin: Vec3, dir: Vec3) -> Self {
+        Self {
+            origin,
+            dir: dir.normalize_or_zero(),
+        }
+    }
+
+    /// Point at distance `t` along the ray.
+    #[inline]
+    pub fn at(&self, t: f32) -> Vec3 {
+        self.origin + self.dir * t
+    }
+
+    /// Nearest non-negative distance at which the ray meets a sphere.
+    pub fn intersect_sphere(&self, center: Vec3, radius: f32) -> Option<f32> {
+        let oc = self.origin - center;
+        let b = oc.dot(self.dir);
+        let c = oc.dot(oc) - radius * radius;
+        let disc = b * b - c;
+        if disc < 0.0 {
+            return None;
+        }
+        let sqrt_d = disc.sqrt();
+        let t0 = -b - sqrt_d;
+        if t0 >= 0.0 {
+            return Some(t0);
+        }
+        let t1 = -b + sqrt_d;
+        (t1 >= 0.0).then_some(t1)
+    }
+
+    /// Distance along the ray to the plane `dot(normal, p) = offset`, if hit in front.
+    pub fn intersect_plane(&self, normal: Vec3, offset: f32) -> Option<f32> {
+        let denom = normal.dot(self.dir);
+        if denom.abs() < 1e-7 {
+            return None;
+        }
+        let t = (offset - normal.dot(self.origin)) / denom;
+        (t >= 0.0).then_some(t)
+    }
+
+    /// Returns this ray expressed in the local space of `world` (the inverse transform is
+    /// applied to origin and direction; `dir` is renormalized).
+    pub fn to_local(&self, world: Mat4) -> Ray {
+        let inv = world.inverse();
+        Ray::new(
+            inv.transform_point3(self.origin),
+            inv.transform_vector3(self.dir),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_center_ray_hits_the_target() {
+        let (w, h) = (800.0, 600.0);
+        for cam in [
+            Camera::perspective(
+                Vec3::new(3.0, 4.0, 5.0),
+                Vec3::ZERO,
+                Vec3::Y,
+                0.9,
+                w / h,
+                0.1,
+                100.0,
+            ),
+            Camera::orthographic(
+                Vec3::new(3.0, 4.0, 5.0),
+                Vec3::ZERO,
+                Vec3::Y,
+                4.0,
+                w / h,
+                0.1,
+                100.0,
+            ),
+        ] {
+            let p = Vec3::new(0.4, 0.2, -0.3);
+            let [sx, sy] = cam.project_to_screen(p, w, h).expect("in view");
+            let ray = cam.screen_ray(sx, sy, w, h);
+            let t = ray
+                .intersect_sphere(p, 0.01)
+                .expect("ray passes through point");
+            assert!(ray.at(t).distance(p) < 0.02);
+        }
+    }
+
+    #[test]
+    fn points_behind_the_camera_do_not_project() {
+        let cam = Camera::perspective(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y, 1.0, 1.0, 0.1, 10.0);
+        assert!(
+            cam.project_to_screen(Vec3::new(0.0, 0.0, 2.0), 100.0, 100.0)
+                .is_none()
+        );
+    }
+}
