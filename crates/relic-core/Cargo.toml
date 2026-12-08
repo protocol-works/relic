@@ -1,6 +1,6 @@
 [package]
 name = "relic-core"
-description = "Relic core: scene graph, cameras, rays, raycasters, and the canonical 16³ voxel grid. No GPU required."
+description = "Relic core: hierarchical scene graph, perspective/orthographic cameras, raycasting, and procedural 3D mesh geometry. No GPU required."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

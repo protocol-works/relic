@@ -1,0 +1,21 @@
+[package]
+name = "relic-example-demo"
+description = "Relic demo: interactive 60-120fps 3D RELIC sculpture and PBR materials showcase on winit + wgpu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "demo"
+path = "src/main.rs"
+
+[dependencies]
+png.workspace = true
+pollster.workspace = true
+relic.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

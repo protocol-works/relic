@@ -1,6 +1,6 @@
 [package]
 name = "relic-render"
-description = "Relic render: portable wgpu passes for instanced voxels, studio floors, ribbons, and glass orbs, plus MSAA offscreen targets."
+description = "Relic render: portable wgpu passes for instanced 3D meshes, camera-facing ribbons, MSAA offscreen targets, and swapchain blitting."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

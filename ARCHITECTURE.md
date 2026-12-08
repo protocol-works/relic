@@ -8,7 +8,7 @@ flowchart LR
     physics["relic-physics<br/>glam + core"]
     render["relic-render<br/>wgpu + bytemuck + core"]
     facade["relic<br/>facade + prelude"]
-    examples["examples/hello, examples/hero"]
+    examples["examples/demo, hello, hero"]
     core --> physics
     core --> render
     core --> facade
@@ -19,59 +19,61 @@ flowchart LR
 
 | Crate | Owns | Must not |
 |-------|------|----------|
-| `relic-core` | `SceneGraph`, `Transform`, `Camera`, `Ray`, raycasting (`Aabb`, `Raycaster`, `pick_cube`, voxel/floor casts), `VoxelGrid` + hex codec, `SliceAxis`, `VoxelTool`, color & math helpers | depend on a GPU crate, allocate per call on hot paths beyond result vectors |
-| `relic-physics` | `SpringValue`, `SpringVec3`, `SpringCamera`, `VoxelScatterSim` | read clocks or global RNG — time is always an argument |
-| `relic-render` | wgpu passes, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext`, CPU mesh builders | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
+| `relic-core` | `Scene`, `Group`, `Mesh`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`), procedural `Geometry` (`BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `MeshData`), `StandardMaterial`, `AmbientLight`, `DirectionalLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
+| `relic-physics` | `SpringValue`, `SpringVec3`, `SpringCamera` | read clocks or global RNG — `dt` is always an argument |
+| `relic-render` | High-level `Renderer`, low-level `InstancedMeshPass`, `RibbonPass`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
 | `relic` | re-exports + `prelude` | contain logic |
 
 ## Coordinate conventions
 
 - **World:** right-handed, `+Y` up, cameras look down `-Z` by default. Clip depth is `0..=1`
-  (wgpu). Screen pixels have a top-left origin.
-- **Voxel grid:** cells are `[x, y, z]` in `0..16` — `x` left→right, **`y` front→back**
-  (`y = 0` faces the viewer), **`z` floor→up**. Rendering maps grid `x → +X`, `z → +Y`,
-  `y → −Z` through `GridOrigin::voxel_position`. `GridOrigin::CENTERED` stands the full grid on
-  `Y = 0`; `GridFrame::origin()` grounds just the occupied cells.
-- **Hex codec:** 4 lowercase hex digits per occupied cell, ascending by
-  `pos = x + 16·y + 256·z`, `word = pos << 4 | tone`. Decoding rejects bad lengths, digits, and
-  non-ascending positions; encoding is canonical, so `encode(decode(s)) == s` for valid input.
-- **Face normals** returned by voxel raycasts are in the grid's local render space; use
-  `raycast::render_normal_to_grid_step` to convert to a grid step (this is how `beside` is
-  computed for the `Add` tool).
+  (wgpu / WebGPU). Screen pixels have a top-left origin.
+- **Meshes:** all procedural geometries (`box_mesh`, `sphere_mesh`, `plane_mesh`) are centered at
+  their local origin (`plane_mesh` lies on `Y = 0` with `+Y` normal) and wind front faces
+  counter-clockwise outward.
+- **Colors:** GPU passes shade in **linear** light. High-level builders (`Scene::with_background`,
+  `StandardMaterial::from_hex`, `AmbientLight::new`, `Fog::new`) convert sRGB `0xRRGGBB` literals
+  automatically via `color::srgb_to_linear`.
 
-## Rendering model
+## Rendering & shading model
 
-All passes render into an `OffscreenTarget` (color + `Depth32Float`, optional MSAA resolve).
-Recommended order inside one render pass:
+`Renderer` evaluates a `Scene`'s `SceneGraph` world matrices in one `O(n)` topological sweep and
+batches every visible `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, and custom `MeshData` into
+hardware-instanced `InstancedMeshPass` draws inside a single `OffscreenTarget` (`Rgba8UnormSrgb` +
+`Depth32Float`, 4× MSAA by default):
 
-1. `StudioFloorPass` — opaque, writes depth.
-2. `InstancedVoxelPass` — opaque, writes depth, back-face culled.
-3. `GlassOrbPass::draw_dots` — opaque glowing dots.
-4. `TubeCurvePass` — alpha-blended, depth-tested, no depth writes.
-5. `GlassOrbPass::draw_glass` — alpha-blended; sort with `sort_back_to_front` first.
+1. **Planes** (`InstancedMeshPass`) — opaque, writes depth.
+2. **Boxes** (`InstancedMeshPass`) — opaque, writes depth, optional face-UV edge bevel.
+3. **Spheres & custom meshes** (`InstancedMeshPass`) — opaque, smooth normals, writes depth.
+4. **Ribbons** (`RibbonPass`) — alpha-blended 3D Bézier & polyline curves, depth-tested (`LessEqual`) without depth writes.
 
-Colors passed to the GPU are **linear**; author in sRGB and convert with
-`color::srgb_to_linear`. With the default `Rgba8UnormSrgb` target, `read_rgba` returns
-sRGB-encoded bytes ready for PNG. To composite into a UI swapchain, bind the target's
-`resolve_view()` to a `BlitPass` and draw it at the widget rectangle.
+### Cook-Torrance GGX material shading
 
-Uniform blocks are `#[repr(C)]` `bytemuck::Pod` structs sized to multiples of 16 bytes; unit
-tests assert those layouts. Shaders are WGSL strings next to the Rust that feeds them.
+Each `InstanceData` carries its own 80-byte transform + `StandardMaterial` (`color`, `metallic`,
+`roughness`, `emissive`, `rim`). The fragment shader evaluates:
+
+- **Direct lighting:** Cook-Torrance GGX (`D_GGX` + Smith Schlick-GGX + Schlick Fresnel, with
+  `F0 = mix(0.045, albedo, metallic)`) across a warm directional key light and a cool counter-fill
+  rim light.
+- **Analytic studio IBL:** hemisphere diffuse irradiance + roughness-filtered softbox reflection
+  along `reflect(-V, N)` so polished metals (`Liquid Gold`, `Brushed Chrome`, `Burnished Copper`)
+  and glazed dielectrics (`Satin Ceramic`) read cleanly without external cubemap assets.
+- **Filmic highlight rolloff** followed by linear distance fog.
+
+To present into a window or UI framework (such as `winit` or Rune's `Compositor<S>`), bind
+`target.resolve_view()` to a `BlitPass` and draw it into the swapchain pass.
 
 ## Physics model
 
-`VoxelScatterSim` stores only *release times* per cube; `pose(i, t)` is a pure function of
-`(homes, pokes, t)`. That makes rendering side-effect free, keeps replays deterministic, and lets
-you sample any moment (the hero example renders `t = 0.42 s` after a strike). Call `step(t)` once
-per frame to retire finished regrowth/rebuilds so cubes become pickable again.
-
-Springs integrate semi-implicitly with fixed ≤ 1/240 s sub-steps; identical `dt` sequences give
-identical results on every platform.
+`SpringValue` and `SpringVec3` integrate damped Hooke's-law springs semi-implicitly with fixed
+`≤ 1/240 s` sub-steps, supporting both critically damped motion (`SpringValue::critical`, zero
+overshoot) and underdamped elastic bounce (`SpringValue::underdamped`). Identical `dt` sequences
+produce identical results on every platform.
 
 ## Testing strategy
 
-- CPU logic (math, raycasts, codec, editing, physics, mesh winding, uniform layouts) is unit
-  tested and runs everywhere.
-- GPU tests create a `GpuContext::headless()` and **return early when no adapter exists**, so CI
-  runners without GPUs stay green while developer machines exercise real pipelines and readback.
-- Examples double as visual regression tools: they are deterministic and write PNGs.
+- CPU logic (`Scene` hierarchy, `Scene::pick`, raycasting, geometry winding, color/math, spring
+  convergence) is unit tested in `relic-core` and `relic-physics` and runs everywhere without a GPU.
+- GPU tests in `relic-render` create a `GpuContext::headless()` and **return early when no adapter
+  exists**, so headless CI runners stay green while machines with GPUs exercise 1×/4× MSAA
+  rendering, `BlitPass` compositing, and pixel readback.

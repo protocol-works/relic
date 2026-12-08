@@ -5,6 +5,7 @@ members = [
     "crates/relic-render",
     "crates/relic-physics",
     "crates/relic",
+    "examples/demo",
     "examples/hello",
     "examples/hero",
 ]
@@ -13,9 +14,11 @@ default-members = [
     "crates/relic-render",
     "crates/relic-physics",
     "crates/relic",
+    "examples/demo",
     "examples/hello",
     "examples/hero",
 ]
+exclude = ["examples/rune-embed"]
 
 [workspace.package]
 version = "0.1.0-dev"
@@ -25,7 +28,7 @@ license = "MIT OR Apache-2.0"
 authors = ["Protocol Works"]
 repository = "https://github.com/protocol-works/relic"
 homepage = "https://github.com/protocol-works/relic"
-keywords = ["3d", "voxel", "wgpu", "scene-graph", "raycast"]
+keywords = ["3d", "wgpu", "scene-graph", "raycast", "instancing"]
 categories = ["graphics", "rendering", "game-development"]
 
 [workspace.dependencies]
@@ -39,6 +42,7 @@ glam = "0.29"
 png = "0.18"
 pollster = "1"
 wgpu = { version = "~30.0.1", default-features = false }
+winit = "0.30"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,6 +1,6 @@
 [package]
 name = "relic-physics"
-description = "Relic physics: damped springs, spring cameras, and deterministic voxel scatter/regrowth simulation."
+description = "Relic physics: deterministic 1D/3D damped springs and a spring-eased 3D orbit camera."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

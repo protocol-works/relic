@@ -1,6 +1,6 @@
 [package]
 name = "relic-example-hello"
-description = "Relic hello: a spinning voxel artifact rendered headlessly to PNG."
+description = "Relic hello: a 6-sphere PBR-style materials showcase rendered headlessly to PNG."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,32 +1,40 @@
 //! # relic-core
 //!
-//! The GPU-free heart of [Relic](https://github.com/protocol-works/relic): everything you
-//! need to place, pick, and edit things in 3D, with only [`glam`] as a dependency.
+//! The GPU-free core of [Relic](https://github.com/protocol-works/relic): a Three.js-style
+//! [`Scene`] hierarchy, perspective and orthographic cameras, picking rays, raycasting,
+//! [`StandardMaterial`] presets, lights, fog, and procedural 3D geometry primitives — with only
+//! [`glam`] as a dependency.
 //!
-//! * [`SceneGraph`] / [`Transform`] — arena-backed parent → child transforms.
-//! * [`Camera`] / [`Ray`] — perspective and orthographic cameras, projection, picking rays.
-//! * [`raycast`] — rays vs. boxes, spheres, voxel grids, and tagged [`Raycaster`] sets.
-//! * [`VoxelGrid`] — the canonical `16³` voxel grid with a compact hex codec, slicing,
-//!   mirroring, and `Add` / `Paint` / `Erase` editing.
-//! * [`color`] and [`math`] — small sRGB and easing helpers.
+//! * [`Scene`] / [`Group`] / [`Mesh`] — high-level scene container built on [`SceneGraph`].
+//! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
+//! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] — procedural [`Geometry`] & [`MeshData`].
+//! * [`StandardMaterial`] / [`AmbientLight`] / [`DirectionalLight`] / [`Fog`] — PBR-style appearance.
+//! * [`Raycaster`] — rays vs. boxes and spheres with tagged, prioritized [`Collider`] sets.
+//! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
-//! use relic_core::{Camera, GridOrigin, VoxelGrid, VoxelTool, SliceAxis};
-//! use glam::{Mat4, Vec3};
+//! use relic_core::{
+//!     BoxGeometry, Mesh, PerspectiveCamera, Scene, SphereGeometry, StandardMaterial, Transform,
+//! };
+//! use glam::Vec3;
 //!
-//! let mut grid = VoxelGrid::new();
-//! grid.set([7, 7, 0], Some(2));
+//! let mut scene = Scene::new().with_background(0x07080b);
+//! let group = scene.add_group("pedestal", Transform::from_xyz(0.0, 0.5, 0.0));
+//! let _base = scene.add_mesh_to(
+//!     group,
+//!     Mesh::new(BoxGeometry::new(1.4, 0.4, 1.4), StandardMaterial::obsidian()),
+//! );
+//! let orb = scene.add_mesh_to(
+//!     group,
+//!     Mesh::new(SphereGeometry::new(0.75, 32), StandardMaterial::gold())
+//!         .with_xyz(0.0, 1.1, 0.0),
+//! );
 //!
-//! // Aim the camera at the center of cell [7, 7, 0] and click the middle of the viewport.
-//! let target = GridOrigin::CENTERED.voxel_position([7, 7, 0], 1.0);
-//! let camera = Camera::perspective(Vec3::new(0.0, 12.0, 24.0), target,
-//!     Vec3::Y, 0.8, 16.0 / 9.0, 0.1, 100.0);
+//! let target = scene.world_matrix(orb).transform_point3(Vec3::ZERO);
+//! let camera = PerspectiveCamera::new(0.65, 16.0 / 9.0, 0.1, 100.0)
+//!     .look_at(Vec3::new(0.0, 2.2, 7.0), target);
 //! let ray = camera.screen_ray(640.0, 360.0, 1280.0, 720.0);
-//! let edit = grid.apply_ray_edit(&ray, Mat4::IDENTITY, GridOrigin::CENTERED, 1.0,
-//!     VoxelTool::Add, 3, false, SliceAxis::Front);
-//! assert!(edit.is_some_and(|e| e.changed));
-//! assert_eq!(grid.len(), 2);
-//! assert_eq!(VoxelGrid::decode_hex(&grid.encode_hex()), Ok(grid));
+//! assert_eq!(scene.pick(&ray).map(|hit| hit.tag), Some(orb));
 //! ```
 
 #![forbid(unsafe_code)]
@@ -34,21 +42,24 @@
 
 pub mod camera;
 pub mod color;
+pub mod geometry;
+pub mod material;
 pub mod math;
 pub mod raycast;
 pub mod scene;
-pub mod voxel;
+pub mod world;
 
-pub use camera::{Camera, Projection, Ray};
+pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
+pub use geometry::{
+    BoxGeometry, Geometry, MeshData, PlaneGeometry, SphereGeometry, Vertex, box_mesh, plane_mesh,
+    sphere_mesh,
+};
+pub use material::{AmbientLight, DirectionalLight, Fog, Material, StandardMaterial};
 pub use raycast::{
-    Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, VoxelHit, pick_cube, raycast_aabb,
-    raycast_grid_floor, raycast_sphere, raycast_voxel_grid,
+    Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, raycast_aabb, raycast_sphere,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
-pub use voxel::{
-    EditOutcome, GRID_CELLS, GRID_EDGE, GridFrame, GridOrigin, HexError, MAX_TONE, SliceAxis,
-    Voxel, VoxelGrid, VoxelTool,
-};
+pub use world::{Group, Mesh, MeshEntry, RibbonCurve, Scene};
 
 /// Re-export of the math library used throughout Relic's public API.
 pub use glam;

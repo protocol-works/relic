@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="demo/relic-poster.png" alt="Relic — a gold voxel RELIC sculpture rendered with relic-render" width="100%">
+  <img src="demo/relic-poster.png" alt="Relic — a 3D gold beveled-tile RELIC sculpture rendered with relic-render" width="100%">
 </p>
 
 <h1 align="center">Relic</h1>
 
 <p align="center">
-  <b>A small, portable 3D voxel engine for Rust — scene graph, raycasting, instanced rendering, and spring physics on <code>wgpu</code> + <code>glam</code>.</b>
+  <b>A small, portable, Three.js-style embeddable 3D engine for Rust — scene graph, PBR materials, raycasting, automatic instanced rendering, and damped springs on <code>wgpu</code> + <code>glam</code>.</b>
 </p>
 
 <p align="center">
@@ -17,20 +17,19 @@
 
 ---
 
-Relic is the 3D layer behind Protocol Works' Rabbithole desktop app, extracted into a
-standalone, framework-agnostic library. It gives you the pieces most 3D UIs, editors, and toys
-actually need — and nothing you have to fight:
+Relic gives Rust applications the pieces 3D viewports, UI compositors, editors, and interactive
+scenes actually need — without an ECS, an asset pipeline, or a mandatory window loop:
 
-- **`relic-core`** — an arena scene graph, perspective/orthographic cameras, picking rays,
-  ray-vs-box/sphere/voxel raycasting with tagged, prioritized colliders, and a canonical
-  `16³` voxel grid with a compact hex codec, slicing, mirroring, and `Add`/`Paint`/`Erase`
-  editing. **No GPU required.**
-- **`relic-render`** — portable `wgpu` passes: instanced lit voxels with fog, an analytic studio
-  floor with light pools and a membrane contour, glowing ribbons, Fresnel glass orbs, MSAA
-  offscreen targets with pixel readback, and a blit pass for compositing into any UI.
-- **`relic-physics`** — stable damped springs, a spring-eased orbit camera, and a deterministic
-  voxel scatter/regrowth simulation (knock cubes loose, regrow or rebuild them).
-- **`relic`** — one facade crate with a `prelude`.
+- **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `BoxGeometry` / `SphereGeometry` /
+  `PlaneGeometry`, PBR-style `StandardMaterial` presets (`gold`, `chrome`, `copper`, `obsidian`,
+  `ceramic`, `amber_core`), `AmbientLight` / `DirectionalLight` / `Fog`, `PerspectiveCamera` &
+  `OrthographicCamera`, and `Raycaster` picking. **No GPU required.**
+- **`relic-render`** — high-level hardware-instanced `Renderer` (`renderer.render(...)`), low-level
+  Cook-Torrance GGX `InstancedMeshPass` and 3D `RibbonPass`, 4× MSAA `OffscreenTarget` with RGBA8
+  readback, `BlitPass` for compositing into any swapchain or UI framework, and headless `GpuContext`.
+- **`relic-physics`** — deterministic 1D/3D damped springs (`SpringValue`, `SpringVec3`) and a
+  spring-eased orbit/pan/zoom `SpringCamera`. **No GPU required.**
+- **`relic`** — one facade crate with `relic::prelude::*`.
 
 Every pass needs only `wgpu::Features::empty()` and plain uniform buffers, so the same code runs
 on **Metal, Vulkan, DX12, and WebGPU**. All crates are `#![forbid(unsafe_code)]`.
@@ -42,51 +41,99 @@ use relic::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gpu = GpuContext::headless()?;
-    let target = OffscreenTarget::new(&gpu.device, 960, 540, TargetFormats::default());
-    let mut voxels = InstancedVoxelPass::new(&gpu.device, target.formats(), 4096);
+    let target = OffscreenTarget::new(&gpu.device, 1280, 720, TargetFormats::default());
+    let mut renderer = Renderer::new(&gpu.device, target.formats());
 
-    // A tiny voxel figure: two stacked cells on the 16³ grid.
-    let mut grid = VoxelGrid::new();
-    grid.set([7, 7, 0], Some(0));
-    grid.set([7, 7, 1], Some(1));
+    let mut scene = Scene::new()
+        .with_background(0x07080b)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.38))
+        .with_directional_light(DirectionalLight::new(Vec3::new(-0.45, 0.82, 0.68), 1.15))
+        .with_fog(Fog::new(0x07080b, 14.0, 36.0));
 
-    let palette = [srgb_to_linear(hex_rgb(0xb78a48)), srgb_to_linear(hex_rgb(0xd9d4c7))];
-    let mut instances = Vec::new();
-    append_grid_instances(&mut instances, &grid, Mat4::IDENTITY, GridOrigin::CENTERED, 1.0, &palette, 0.04);
+    let group = scene.add_group("pedestal", Transform::IDENTITY);
+    scene.add_mesh_to(
+        group,
+        Mesh::new(BoxGeometry::new(1.4, 0.4, 1.4), StandardMaterial::obsidian())
+            .with_xyz(0.0, 0.2, 0.0),
+    );
+    let orb = scene.add_mesh_to(
+        group,
+        Mesh::new(SphereGeometry::new(0.75, 64), StandardMaterial::gold())
+            .with_xyz(0.0, 1.15, 0.0),
+    );
 
-    let camera = SpringCamera::new(Vec3::new(0.0, 1.0, 0.0), 0.6, 0.4, 8.0).camera(target.aspect());
-    voxels.upload(&gpu.queue, &camera, &VoxelLighting::default(), &instances);
+    let camera = PerspectiveCamera::new(0.6, target.aspect(), 0.1, 100.0)
+        .look_at(Vec3::new(0.0, 2.2, 5.5), Vec3::new(0.0, 0.9, 0.0));
+    renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
 
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
-        voxels.draw(&mut pass);
-    }
-    gpu.queue.submit([encoder.finish()]);
-    let rgba = target.read_rgba(&gpu.device, &gpu.queue)?; // 960 × 540 × 4 sRGB bytes
+    // 3D picking works directly on the CPU scene — no GPU round-trip needed.
+    let ray = camera.screen_ray(640.0, 340.0, 1280.0, 720.0);
+    assert_eq!(scene.pick(&ray).map(|hit| hit.tag), Some(orb));
+
+    let rgba = target.read_rgba(&gpu.device, &gpu.queue)?; // 1280 × 720 × 4 sRGB bytes
     println!("rendered {} bytes", rgba.len());
     Ok(())
 }
 ```
 
-Picking is just as short — cast a ray from the cursor and edit the grid:
+## Examples
 
-```rust
-let ray = camera.screen_ray(cursor_x, cursor_y, width, height);
-if let Some(edit) = grid.apply_ray_edit(&ray, Mat4::IDENTITY, GridOrigin::CENTERED, 1.0,
-                                        VoxelTool::Add, tone, /* mirror */ true, SliceAxis::Front) {
-    undo_stack.push(edit); // prev/next tones for both mirrored cells
-}
+Launch the interactive 60–120fps 3D demo window (`just demo`, or via Cargo):
+
+```bash
+cargo run -p relic-example-demo --release
 ```
 
-## Examples
+Drag to orbit, right/Shift-drag to pan, scroll to zoom, **click any gold `RELIC` tile** to send an
+elastic spring wave across the sculpture (`[1]`), or switch to the **6-Material Studio Showcase**
+(`[2]`) and click any sphere (**Liquid Gold**, **Brushed Chrome**, **Burnished Copper**, **Matte
+Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly `SpringCamera` into a close-up view.
 
 | Example | What it shows | Run |
 |---------|---------------|-----|
-| [`hello`](examples/hello) | A `16³` voxel idol, spring orbit camera, MSAA → PNG | `cargo run -p relic-example-hello --release` |
-| [`hero`](examples/hero) | The gold beveled-tile **RELIC** sculpture: scene graph, floor membrane, glass orbs, ribbons, raycast picking, and `--scatter` physics | `cargo run -p relic-example-hero --release` |
+| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: golden `RELIC` sculpture & 6-material showcase, `SpringCamera` orbit/pan/zoom/fly-to, `Raycaster` picking, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
+| [`hello`](examples/hello) | High-level `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets + ribbons) → PNG | `just hello` / `cargo run -p relic-example-hello --release` |
+| [`hero`](examples/hero) | The 3D metallic gold beveled-tile **RELIC** sculpture with orbital spheres, ribbons, and `--pulse` springs → PNG | `just hero` / `cargo run -p relic-example-hero --release` |
+| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic viewport embedded inside a 2D [Rune](https://github.com/anomalyco/rune) UI via `Compositor<S>` + `BlitPass` | `just rune-embed` |
 
-Both render headlessly and write PNGs to `out/`. See [`examples/README.md`](examples/README.md).
+See [`examples/README.md`](examples/README.md) for all controls and CLI flags.
+
+## Using with Rune
+
+Relic embeds directly into a [Rune](https://github.com/anomalyco/rune) UI with **zero CPU copies**:
+render your `Scene` into a 4× MSAA `OffscreenTarget` using Rune's own `wgpu::Device` / `Queue`,
+then composite it at any `rune::effect(SLOT)` element rectangle with `BlitPass`:
+
+```rust
+use relic::prelude::*;
+use rune::compose::{Compositor, Frame};
+
+const VIEWPORT_SLOT: u32 = 1;
+
+impl Compositor<AppState> for RelicViewport {
+    fn compose(&mut self, f: &mut Frame<'_, AppState>) {
+        // 1. Render the 3D Relic scene into our 4x MSAA offscreen target on Rune's GPU queue.
+        let camera = f.state.rig.camera(self.target.aspect());
+        let scene_cmd = self.renderer.encode(f.device, f.queue, &f.state.scene, &camera, &self.target);
+        f.queue.submit([scene_cmd]);
+
+        // 2. Blit the resolved 3D texture straight into the `rune::effect(VIEWPORT_SLOT)` rect,
+        //    allowing 2D Rune badges, toolbars, and labels to layer cleanly on top.
+        self.blit.prepare(f.device, f.format);
+        let viewport = [f.width as f32, f.height as f32];
+        let encode_srgb = !f.format.is_srgb();
+        f.ui.draw_with(f.encoder, f.view, f.clear, &mut |pass, site| {
+            if site.slot == VIEWPORT_SLOT {
+                let r = site.instance.rect;
+                self.blit.draw(f.queue, pass, &self.source, r, viewport, f.format, encode_srgb);
+            }
+        });
+    }
+}
+```
+
+Run the standalone Rune integration example with `just rune-embed` (see
+[`examples/rune-embed`](examples/rune-embed)).
 
 ## Add it
 
@@ -109,16 +156,16 @@ Relic is designed to be driven by coding agents as well as people:
 
 - **[`AGENTS.md`](AGENTS.md)** is the canonical guide: layout, invariants, commands, and the
   definition of done. `CLAUDE.md` simply includes it.
-- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** explains the crate boundaries and coordinate
-  conventions — read it before adding a pass or changing the voxel grid.
+- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** explains the crate boundaries, shading model, and
+  coordinate conventions — read it before adding a pass or geometry type.
 - **`scripts/check.sh`** runs exactly what CI runs: `fmt`, `clippy -D warnings`, `test`, `doc`.
 - GPU tests **skip cleanly** when no adapter exists, so agents in sandboxes get green runs and
   real machines get real coverage.
-- Examples are deterministic headless renderers: an agent can render, open the PNG, and verify
-  visually.
+- Every example supports deterministic headless PNG rendering (`--out` / `--snap`), so an agent can
+  render, inspect the PNG, and verify visually.
 
-A good first prompt: *"Read AGENTS.md and ARCHITECTURE.md, then add a `--angle` flag to the
-hero example and verify the PNG."*
+A good first prompt: *"Read AGENTS.md and ARCHITECTURE.md, then add an anodized emerald preset to
+`StandardMaterial` and showcase it in `examples/hello`."*
 
 ## Project
 

@@ -3,6 +3,8 @@
 //! Conventions: right-handed, `+Y` up, clip-space depth in `0..=1` (wgpu / WebGPU),
 //! screen coordinates in logical pixels with the origin at the top-left.
 
+use std::ops::{Deref, DerefMut};
+
 use glam::{Mat4, Vec3, Vec4};
 
 /// Camera projection mode.
@@ -32,7 +34,7 @@ pub enum Projection {
     },
 }
 
-/// A look-at camera with either projection.
+/// A look-at camera with either perspective or orthographic projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     /// Eye position in world space.
@@ -90,6 +92,23 @@ impl Camera {
                 far,
             },
         }
+    }
+
+    /// Positions the camera at `eye` looking towards `target` (keeping `self.up`).
+    #[must_use]
+    pub fn look_at(mut self, eye: Vec3, target: Vec3) -> Self {
+        self.eye = eye;
+        self.target = target;
+        self
+    }
+
+    /// Positions the camera at `eye` looking towards `target` with an explicit `up` vector.
+    #[must_use]
+    pub fn look_at_with_up(mut self, eye: Vec3, target: Vec3, up: Vec3) -> Self {
+        self.eye = eye;
+        self.target = target;
+        self.up = up;
+        self
     }
 
     /// Returns a copy with the projection's aspect ratio replaced.
@@ -175,6 +194,139 @@ impl Camera {
     }
 }
 
+impl AsRef<Camera> for Camera {
+    #[inline]
+    fn as_ref(&self) -> &Camera {
+        self
+    }
+}
+
+/// Three.js-style perspective camera builder (`PerspectiveCamera::new(fov, aspect, near, far).look_at(eye, target)`).
+///
+/// Dereferences to [`Camera`], so it can be passed anywhere `&Camera` is expected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerspectiveCamera(pub Camera);
+
+impl PerspectiveCamera {
+    /// Creates a perspective camera at `(0, 0, 5)` looking at the origin with `+Y` up.
+    pub fn new(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Self {
+        Self(Camera::perspective(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            fov_y_rad,
+            aspect,
+            near,
+            far,
+        ))
+    }
+
+    /// Sets `eye` and `target`.
+    #[must_use]
+    pub fn look_at(mut self, eye: Vec3, target: Vec3) -> Self {
+        self.0 = self.0.look_at(eye, target);
+        self
+    }
+
+    /// Unwraps into the underlying [`Camera`].
+    #[inline]
+    pub fn into_camera(self) -> Camera {
+        self.0
+    }
+}
+
+impl Deref for PerspectiveCamera {
+    type Target = Camera;
+    #[inline]
+    fn deref(&self) -> &Camera {
+        &self.0
+    }
+}
+
+impl DerefMut for PerspectiveCamera {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Camera {
+        &mut self.0
+    }
+}
+
+impl AsRef<Camera> for PerspectiveCamera {
+    #[inline]
+    fn as_ref(&self) -> &Camera {
+        &self.0
+    }
+}
+
+impl From<PerspectiveCamera> for Camera {
+    #[inline]
+    fn from(c: PerspectiveCamera) -> Self {
+        c.0
+    }
+}
+
+/// Three.js-style orthographic camera builder (`OrthographicCamera::new(half_h, aspect, near, far).look_at(eye, target)`).
+///
+/// Dereferences to [`Camera`], so it can be passed anywhere `&Camera` is expected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrthographicCamera(pub Camera);
+
+impl OrthographicCamera {
+    /// Creates an orthographic camera at `(0, 0, 5)` looking at the origin with `+Y` up.
+    pub fn new(half_height: f32, aspect: f32, near: f32, far: f32) -> Self {
+        Self(Camera::orthographic(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            half_height,
+            aspect,
+            near,
+            far,
+        ))
+    }
+
+    /// Sets `eye` and `target`.
+    #[must_use]
+    pub fn look_at(mut self, eye: Vec3, target: Vec3) -> Self {
+        self.0 = self.0.look_at(eye, target);
+        self
+    }
+
+    /// Unwraps into the underlying [`Camera`].
+    #[inline]
+    pub fn into_camera(self) -> Camera {
+        self.0
+    }
+}
+
+impl Deref for OrthographicCamera {
+    type Target = Camera;
+    #[inline]
+    fn deref(&self) -> &Camera {
+        &self.0
+    }
+}
+
+impl DerefMut for OrthographicCamera {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Camera {
+        &mut self.0
+    }
+}
+
+impl AsRef<Camera> for OrthographicCamera {
+    #[inline]
+    fn as_ref(&self) -> &Camera {
+        &self.0
+    }
+}
+
+impl From<OrthographicCamera> for Camera {
+    #[inline]
+    fn from(c: OrthographicCamera) -> Self {
+        c.0
+    }
+}
+
 /// A half-line in world space. `dir` is always unit length (or zero for a degenerate ray).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
@@ -246,24 +398,12 @@ mod tests {
     fn projected_center_ray_hits_the_target() {
         let (w, h) = (800.0, 600.0);
         for cam in [
-            Camera::perspective(
-                Vec3::new(3.0, 4.0, 5.0),
-                Vec3::ZERO,
-                Vec3::Y,
-                0.9,
-                w / h,
-                0.1,
-                100.0,
-            ),
-            Camera::orthographic(
-                Vec3::new(3.0, 4.0, 5.0),
-                Vec3::ZERO,
-                Vec3::Y,
-                4.0,
-                w / h,
-                0.1,
-                100.0,
-            ),
+            PerspectiveCamera::new(0.9, w / h, 0.1, 100.0)
+                .look_at(Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO)
+                .into_camera(),
+            OrthographicCamera::new(4.0, w / h, 0.1, 100.0)
+                .look_at(Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO)
+                .into_camera(),
         ] {
             let p = Vec3::new(0.4, 0.2, -0.3);
             let [sx, sy] = cam.project_to_screen(p, w, h).expect("in view");
@@ -277,7 +417,7 @@ mod tests {
 
     #[test]
     fn points_behind_the_camera_do_not_project() {
-        let cam = Camera::perspective(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y, 1.0, 1.0, 0.1, 10.0);
+        let cam = PerspectiveCamera::new(1.0, 1.0, 0.1, 10.0).look_at(Vec3::ZERO, Vec3::NEG_Z);
         assert!(
             cam.project_to_screen(Vec3::new(0.0, 0.0, 2.0), 100.0, 100.0)
                 .is_none()

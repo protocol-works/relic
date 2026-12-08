@@ -1,14 +1,15 @@
-//! Glowing camera-facing ribbons along curves ([`TubeCurvePass`]) — links, arcs, trails.
+//! Glowing camera-facing 3D curves and ribbons ([`RibbonPass`]) — splines, orbital paths, arcs,
+//! and trails.
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use crate::context::{CameraBinding, TargetFormats, color_target};
 
-/// One ribbon vertex.
+/// One ribbon vertex (36 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct ArcVertex {
+pub struct RibbonVertex {
     /// World position.
     pub pos: [f32; 3],
     /// `x`: across the ribbon `0..1`; `y`: along the curve `0..1`.
@@ -20,7 +21,7 @@ pub struct ArcVertex {
 /// Appends a camera-facing ribbon following the quadratic Bézier `p0 → ctrl → p1`
 /// (`segments` quads, 6 vertices each) to `out`.
 pub fn push_ribbon(
-    out: &mut Vec<ArcVertex>,
+    out: &mut Vec<RibbonVertex>,
     p0: Vec3,
     ctrl: Vec3,
     p1: Vec3,
@@ -40,7 +41,7 @@ pub fn push_ribbon(
         let s = tangent(t).cross(eye - p).normalize_or(Vec3::Y);
         (p, s * (width * 0.5))
     };
-    let vert = |pos: Vec3, across: f32, along: f32| ArcVertex {
+    let vert = |pos: Vec3, across: f32, along: f32| RibbonVertex {
         pos: pos.to_array(),
         uv: [across, along],
         color: linear_rgba,
@@ -61,10 +62,72 @@ pub fn push_ribbon(
     }
 }
 
-const ARC_ATTRS: [wgpu::VertexAttribute; 3] =
+/// Appends a camera-facing ribbon along a 3D polyline `points` (at least 2 points; when `closed`
+/// is `true`, connects the last point back to the first without tip fade).
+pub fn push_polyline_ribbon(
+    out: &mut Vec<RibbonVertex>,
+    points: &[Vec3],
+    closed: bool,
+    width: f32,
+    linear_rgba: [f32; 4],
+    eye: Vec3,
+) {
+    let n = points.len();
+    if n < 2 {
+        return;
+    }
+    let seg_count = if closed { n } else { n - 1 };
+    let tangent_at = |idx: usize| -> Vec3 {
+        let prev = if idx == 0 {
+            if closed { points[n - 1] } else { points[0] }
+        } else {
+            points[idx - 1]
+        };
+        let next = if idx + 1 >= n {
+            if closed { points[0] } else { points[n - 1] }
+        } else {
+            points[idx + 1]
+        };
+        (next - prev).normalize_or(Vec3::X)
+    };
+    let side_at = |idx: usize| {
+        let p = points[idx % n];
+        let s = tangent_at(idx % n).cross(eye - p).normalize_or(Vec3::Y);
+        (p, s * (width * 0.5))
+    };
+    let vert = |pos: Vec3, across: f32, along: f32| RibbonVertex {
+        pos: pos.to_array(),
+        uv: [across, along],
+        color: linear_rgba,
+    };
+    for i in 0..seg_count {
+        let (pa, sa) = side_at(i);
+        let (pb, sb) = side_at(i + 1);
+        // Closed loops keep `uv.y = 0.5` so tip-fade does not pinch the seam.
+        let (ta, tb) = if closed {
+            (0.5, 0.5)
+        } else {
+            (
+                i as f32 / seg_count as f32,
+                (i + 1) as f32 / seg_count as f32,
+            )
+        };
+        let (a0, a1, b0, b1) = (pa - sa, pa + sa, pb - sb, pb + sb);
+        out.extend_from_slice(&[
+            vert(a0, 0.0, ta),
+            vert(a1, 1.0, ta),
+            vert(b1, 1.0, tb),
+            vert(a0, 0.0, ta),
+            vert(b1, 1.0, tb),
+            vert(b0, 0.0, tb),
+        ]);
+    }
+}
+
+const RIBBON_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
 
-const ARC_WGSL: &str = r#"
+const RIBBON_WGSL: &str = r#"
 struct Camera {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
@@ -100,22 +163,22 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let across = 1.0 - abs(in.uv.x * 2.0 - 1.0);
     let profile = smoothstep(0.0, 0.65, across);
     let end_fade = smoothstep(0.0, 0.12, in.uv.y) * smoothstep(1.0, 0.88, in.uv.y);
-    let pulse = 0.72 + 0.28 * sin(in.uv.y * 12.0 - cam.params.x * 3.0);
+    let pulse = 0.78 + 0.22 * sin(in.uv.y * 12.0 - cam.params.x * 3.0);
     let alpha = in.color.a * profile * end_fade * pulse;
     return vec4<f32>(in.color.rgb * (1.1 + 0.35 * profile), alpha);
 }
 "#;
 
-/// Alpha-blended ribbons that read depth but do not write it.
+/// Alpha-blended 3D curves and ribbons that test against depth without writing it.
 #[derive(Debug)]
-pub struct TubeCurvePass {
+pub struct RibbonPass {
     pipeline: wgpu::RenderPipeline,
     vertex_buf: wgpu::Buffer,
     capacity: usize,
     count: u32,
 }
 
-impl TubeCurvePass {
+impl RibbonPass {
     /// Builds the pipeline with room for `capacity` vertices.
     pub fn new(
         device: &wgpu::Device,
@@ -125,7 +188,7 @@ impl TubeCurvePass {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-ribbon-shader"),
-            source: wgpu::ShaderSource::Wgsl(ARC_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(RIBBON_WGSL.into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-ribbon-pl"),
@@ -140,9 +203,9 @@ impl TubeCurvePass {
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<ArcVertex>() as u64,
+                    array_stride: std::mem::size_of::<RibbonVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ARC_ATTRS,
+                    attributes: &RIBBON_ATTRS,
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -164,7 +227,7 @@ impl TubeCurvePass {
         let capacity = capacity.max(6);
         let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-ribbon-vb"),
-            size: (capacity * std::mem::size_of::<ArcVertex>()) as u64,
+            size: (capacity * std::mem::size_of::<RibbonVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -177,7 +240,7 @@ impl TubeCurvePass {
     }
 
     /// Uploads vertices (whole triangles beyond capacity are dropped). Returns the count.
-    pub fn upload(&mut self, queue: &wgpu::Queue, verts: &[ArcVertex]) -> u32 {
+    pub fn upload(&mut self, queue: &wgpu::Queue, verts: &[RibbonVertex]) -> u32 {
         let n = verts.len().min(self.capacity) / 3 * 3;
         if n > 0 {
             queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&verts[..n]));
@@ -220,5 +283,22 @@ mod tests {
         assert!((v[47].uv[1] - 1.0).abs() < 1e-6);
         let w = Vec3::from(v[0].pos).distance(Vec3::from(v[1].pos));
         assert!((w - 0.2).abs() < 1e-4, "ribbon width {w}");
+    }
+
+    #[test]
+    fn closed_polyline_ribbon_wraps_last_segment_to_first() {
+        let pts = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        ];
+        let mut open = Vec::new();
+        push_polyline_ribbon(&mut open, &pts, false, 0.1, [1.0; 4], Vec3::Z * 5.0);
+        assert_eq!(open.len(), 3 * 6);
+
+        let mut closed = Vec::new();
+        push_polyline_ribbon(&mut closed, &pts, true, 0.1, [1.0; 4], Vec3::Z * 5.0);
+        assert_eq!(closed.len(), 4 * 6);
     }
 }

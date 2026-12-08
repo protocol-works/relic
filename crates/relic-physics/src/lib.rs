@@ -1,35 +1,34 @@
 //! # relic-physics
 //!
-//! Small, deterministic motion helpers for [Relic](https://github.com/protocol-works/relic):
+//! Deterministic damped springs and spring-eased orbit camera helpers for
+//! [Relic](https://github.com/protocol-works/relic):
 //!
-//! * [`SpringValue`], [`SpringVec3`], [`SpringCamera`] — stable damped springs and a
-//!   spring-eased orbit camera.
-//! * [`VoxelScatterSim`] — knock voxels loose, fling them with gravity and tumble, then regrow
-//!   them in place or rebuild them on demand.
+//! * [`SpringValue`] and [`SpringVec3`] — 1D and 3D damped springs integrated with fixed
+//!   sub-steps (≤ 1/240 s) so stiff and elastic springs stay stable at any framerate.
+//! * [`SpringCamera`] — smooth damped orbit, pan, and zoom camera controller.
 //!
-//! Everything here is a pure function of the inputs you feed it: no clocks, no global RNG.
+//! Everything here is a pure function of the `dt` inputs you feed it: no clocks, no global RNG.
 //!
 //! ```
-//! use relic_physics::{ScatterConfig, VoxelScatterSim, CubeState};
+//! use relic_physics::{SpringCamera, SpringValue};
 //! use glam::Vec3;
 //!
-//! let homes: Vec<Vec3> = (0..16).map(|i| Vec3::new(i as f32, 0.0, 0.0)).collect();
-//! let mut sim = VoxelScatterSim::new(homes, ScatterConfig::default());
-//! assert_eq!(sim.poke(8, 0.0), 7);
-//! assert_eq!(sim.pose(8, 0.5).state, CubeState::Flying);
-//! sim.step(10.0);
-//! assert_eq!(sim.intact_count(10.0), 16);
+//! let mut pulse = SpringValue::underdamped(0.0, 140.0, 0.45);
+//! pulse.impulse(6.0);
+//! assert!(pulse.step(1.0 / 60.0) > 0.0);
+//!
+//! let mut rig = SpringCamera::new(Vec3::ZERO, 0.4, 0.3, 10.0);
+//! rig.orbit_by(0.25, -0.1);
+//! rig.step(1.0 / 60.0);
+//! let cam = rig.camera(16.0 / 9.0);
+//! assert!(cam.eye.length() > 9.0);
 //! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod scatter;
 pub mod spring;
 
-pub use scatter::{
-    CubePose, CubeState, Recovery, ScatterConfig, VoxelScatterSim, ease_out_back, nearest_indices,
-};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};
 
 /// Re-export of the math library used in this crate's public API.

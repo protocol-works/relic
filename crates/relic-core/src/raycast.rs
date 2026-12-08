@@ -1,9 +1,8 @@
-//! Rays vs. boxes, spheres, voxel grids, and tagged collider sets.
+//! Rays vs. axis-aligned boxes, spheres, and tagged prioritized collider sets ([`Raycaster`]).
 
-use glam::{IVec3, Mat4, Vec3};
+use glam::{IVec3, Vec3};
 
 use crate::camera::Ray;
-use crate::voxel::{GRID_EDGE, GridOrigin, VoxelGrid};
 
 /// An axis-aligned bounding box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +30,21 @@ impl Aabb {
     /// Box center.
     pub fn center(&self) -> Vec3 {
         (self.min + self.max) * 0.5
+    }
+
+    /// Box half extents (`(max - min) * 0.5`).
+    pub fn half_extents(&self) -> Vec3 {
+        (self.max - self.min) * 0.5
+    }
+
+    /// Full box dimensions (`max - min`).
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
+    }
+
+    /// Whether `point` lies inside or on the boundary of the box.
+    pub fn contains(&self, point: Vec3) -> bool {
+        point.cmpge(self.min).all() && point.cmple(self.max).all()
     }
 }
 
@@ -83,124 +97,6 @@ pub fn raycast_sphere(ray: &Ray, center: Vec3, radius: f32) -> Option<f32> {
     ray.intersect_sphere(center, radius)
 }
 
-/// A hit on a [`VoxelGrid`] (or on its floor plane).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VoxelHit {
-    /// The occupied cell that was struck, or `None` for a floor hit.
-    pub voxel: Option<[u8; 3]>,
-    /// Outward face normal in the grid's **local Y-up render space**
-    /// (`+X` right, `+Y` up, `+Z` towards the front).
-    pub normal: IVec3,
-    /// The cell in front of the struck face (or the floor cell), if it is on the grid.
-    /// This is where an "add" tool places a new voxel.
-    pub beside: Option<[u8; 3]>,
-    /// World-space distance from the ray origin.
-    pub distance: f32,
-}
-
-#[inline]
-fn grid_cell(x: i32, y: i32, z: i32) -> Option<[u8; 3]> {
-    let g = GRID_EDGE as i32;
-    ((0..g).contains(&x) && (0..g).contains(&y) && (0..g).contains(&z))
-        .then_some([x as u8, y as u8, z as u8])
-}
-
-/// Converts a local render-space normal into a grid-space step `(dx, dy, dz)`.
-///
-/// Render `+X` = grid `+x`, render `+Y` = grid `+z` (up), render `+Z` = grid `−y` (front).
-#[inline]
-pub fn render_normal_to_grid_step(normal: IVec3) -> IVec3 {
-    IVec3::new(normal.x, -normal.z, normal.y)
-}
-
-/// Raycasts every occupied voxel of `grid` placed by `world * voxel_position(.., origin, unit)`
-/// and returns the nearest struck face.
-pub fn raycast_voxel_grid(
-    ray: &Ray,
-    grid: &VoxelGrid,
-    world: Mat4,
-    origin: GridOrigin,
-    unit: f32,
-) -> Option<VoxelHit> {
-    let local = ray.to_local(world);
-    if local.dir == Vec3::ZERO {
-        return None;
-    }
-    let half = Vec3::splat(unit * 0.5);
-    let mut best: Option<(f32, [u8; 3], IVec3)> = None;
-    for voxel in grid.iter() {
-        let c = origin.voxel_position(voxel.coord(), unit);
-        if let Some(hit) = raycast_aabb(&local, &Aabb::from_center_half(c, half))
-            && best.is_none_or(|(bt, _, _)| hit.t < bt)
-        {
-            best = Some((hit.t, voxel.coord(), hit.normal));
-        }
-    }
-    let (t, voxel, normal) = best?;
-    let world_pt = world.transform_point3(local.at(t));
-    let step = render_normal_to_grid_step(normal);
-    Some(VoxelHit {
-        voxel: Some(voxel),
-        normal,
-        beside: grid_cell(
-            voxel[0] as i32 + step.x,
-            voxel[1] as i32 + step.y,
-            voxel[2] as i32 + step.z,
-        ),
-        distance: world_pt.distance(ray.origin),
-    })
-}
-
-/// Intersects the grid's local floor plane (`y = 0` in render space) and returns the
-/// floor cell under the ray, if it is on the grid.
-///
-/// Assumes the floor is centered (`origin.x = origin.y = (GRID_EDGE - 1) / 2`).
-pub fn raycast_grid_floor(ray: &Ray, world: Mat4, unit: f32) -> Option<VoxelHit> {
-    let local = ray.to_local(world);
-    let t = local.intersect_plane(Vec3::Y, 0.0)?;
-    let p = local.at(t);
-    let half = GRID_EDGE as f32 * 0.5;
-    let beside = grid_cell(
-        (p.x / unit + half).floor() as i32,
-        (half - p.z / unit).floor() as i32,
-        0,
-    )?;
-    Some(VoxelHit {
-        voxel: None,
-        normal: IVec3::Y,
-        beside: Some(beside),
-        distance: world.transform_point3(p).distance(ray.origin),
-    })
-}
-
-/// Forgiving "pick the cube under the cursor" test used for small, moving instances.
-///
-/// Each entry is `[x, y, z, half_size]`; entries with `half_size <= 0` are skipped. A cube
-/// is hit when the ray passes within `max(1.5 * half_size, 0.012 * distance)` of its center,
-/// so distant tiny cubes stay clickable. Returns the nearest hit index.
-pub fn pick_cube(ray: &Ray, cubes: &[[f32; 4]]) -> Option<usize> {
-    let mut best = None;
-    let mut nearest = f32::INFINITY;
-    for (index, cube) in cubes.iter().enumerate() {
-        let half = cube[3];
-        if half <= 0.0 {
-            continue;
-        }
-        let d = Vec3::new(cube[0], cube[1], cube[2]) - ray.origin;
-        let along = d.dot(ray.dir);
-        if along <= 0.0 || along >= nearest {
-            continue;
-        }
-        let miss = d.length_squared() - along * along;
-        let reach = (half * 1.5).max(along * 0.012);
-        if miss <= reach * reach {
-            nearest = along;
-            best = Some(index);
-        }
-    }
-    best
-}
-
 /// Collider geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ColliderShape {
@@ -226,7 +122,7 @@ impl ColliderShape {
 }
 
 /// A tagged, prioritized collider. Higher `priority` wins over nearer lower-priority hits,
-/// which lets small interactive props sit inside a large ambient "background" collider.
+/// which lets small interactive props sit inside a large ambient background collider.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Collider<T> {
     /// Caller-defined tag returned on hit.
@@ -342,8 +238,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aabb_entry_normal_faces_the_ray() {
+    fn aabb_entry_normal_faces_the_ray_and_queries_bounds() {
         let b = Aabb::from_center_half(Vec3::ZERO, Vec3::ONE);
+        assert_eq!(b.center(), Vec3::ZERO);
+        assert_eq!(b.half_extents(), Vec3::ONE);
+        assert_eq!(b.size(), Vec3::splat(2.0));
+        assert!(b.contains(Vec3::new(0.5, -0.5, 1.0)));
+        assert!(!b.contains(Vec3::new(1.1, 0.0, 0.0)));
+
         let hit = raycast_aabb(&Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z), &b).expect("hit");
         assert!((hit.t - 4.0).abs() < 1e-5);
         assert_eq!(hit.normal, IVec3::Z);
@@ -361,16 +263,5 @@ mod tests {
         assert_eq!(rc.cast(&ray).map(|h| h.tag), Some("prop"));
         let miss_prop = Ray::new(Vec3::new(2.0, 0.0, 10.0), Vec3::NEG_Z);
         assert_eq!(rc.cast(&miss_prop).map(|h| h.tag), Some("ambient"));
-    }
-
-    #[test]
-    fn pick_cube_returns_nearest() {
-        let cubes = [
-            [0.0, 0.0, -5.0, 0.1],
-            [0.0, 0.0, -2.0, 0.1],
-            [0.0, 0.0, -1.0, 0.0],
-        ];
-        let ray = Ray::new(Vec3::ZERO, Vec3::NEG_Z);
-        assert_eq!(pick_cube(&ray, &cubes), Some(1));
     }
 }

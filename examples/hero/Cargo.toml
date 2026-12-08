@@ -1,6 +1,6 @@
 [package]
 name = "relic-example-hero"
-description = "Relic hero: a gold beveled-tile RELIC voxel sculpture on a studio floor, rendered headlessly to PNG."
+description = "Relic hero: a 3D gold beveled-tile RELIC sculpture with metallic materials and orbital ribbons, rendered headlessly to PNG."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

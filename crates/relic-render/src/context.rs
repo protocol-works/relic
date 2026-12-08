@@ -134,7 +134,7 @@ impl TargetFormats {
     }
 }
 
-/// The camera block shared by the floor, ribbon, and orb passes (WGSL `Camera`).
+/// Shared camera/scene uniform block bound at group 0, binding 0 (WGSL `Camera`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct SceneUniforms {

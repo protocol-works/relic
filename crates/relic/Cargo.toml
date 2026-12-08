@@ -1,6 +1,6 @@
 [package]
 name = "relic"
-description = "Relic: a small, portable 3D voxel engine on wgpu + glam — scene graph, raycasting, instanced voxel rendering, and spring physics."
+description = "Relic: a small, portable, embeddable 3D engine on wgpu + glam — scene graph, raycasting, instanced mesh rendering, ribbons, and spring physics."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

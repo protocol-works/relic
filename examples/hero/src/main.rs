@@ -1,22 +1,27 @@
-//! `hero` — a gold, beveled-tile `RELIC` voxel sculpture.
+//! `hero` — a 3D metallic gold, beveled-tile `RELIC` sculpture.
 //!
 //! Exercises every layer of Relic in one frame:
 //!
-//! * **relic-core** — a [`SceneGraph`] (plinth → letters → tiles), cameras, a [`Raycaster`]
-//!   that reports which letter sits under the viewport center.
-//! * **relic-render** — [`StudioFloorPass`] with a gold membrane around the word,
-//!   [`InstancedVoxelPass`] for ~200 beveled tiles, [`GlassOrbPass`] satellites, and
-//!   [`TubeCurvePass`] ribbons, all into a 4× MSAA [`OffscreenTarget`].
-//! * **relic-physics** — with `--scatter`, the "C" is struck and its tiles are mid-flight.
+//! * **relic-core** — a [`SceneGraph`] (plinth → letters → tiles), perspective [`Camera`],
+//!   procedural [`box_mesh`] / [`sphere_mesh`], and a [`Raycaster`] that reports which letter
+//!   sits under the viewport center.
+//! * **relic-render** — [`InstancedMeshPass`] with per-instance Cook-Torrance [`Material`]
+//!   (`metallic`, `roughness`, `emissive`) for ~200 beveled gold tiles, architectural plinth,
+//!   and orbital metallic spheres, plus [`RibbonPass`] light curves into a 4× MSAA
+//!   [`OffscreenTarget`].
+//! * **relic-physics** — with `--pulse`, an elastic [`SpringValue`] wave elevates and tilts the
+//!   rightmost tiles as if struck.
 //!
 //! ```text
 //! cargo run -p relic-example-hero --release -- --out out/hero.png
-//! cargo run -p relic-example-hero --release -- --scatter --out out/hero-scatter.png
+//! cargo run -p relic-example-hero --release -- --pulse --out out/hero-pulse.png
 //! ```
 
 use std::error::Error;
+use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 
+use relic::core::math::hash;
 use relic::prelude::*;
 
 const GLYPHS: [(char, [&str; 7]); 5] = [
@@ -55,13 +60,13 @@ const GLYPHS: [(char, [&str; 7]); 5] = [
 /// World size of one tile cell.
 const CELL: f32 = 0.34;
 const LETTER_GAP: f32 = 1.6;
-const BG: u32 = 0x07080a;
+const BG: u32 = 0x07080b;
 
 struct Args {
     out: PathBuf,
     width: u32,
     height: u32,
-    scatter: bool,
+    pulse: bool,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
@@ -69,7 +74,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         out: PathBuf::from("out/hero.png"),
         width: 1600,
         height: 900,
-        scatter: false,
+        pulse: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -78,12 +83,12 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             "--size" => {
                 let v = it.next().ok_or("--size needs WxH")?;
                 let (w, h) = v.split_once('x').ok_or("--size expects WxH")?;
-                args.width = w.parse()?;
-                args.height = h.parse()?;
+                args.width = w.parse::<u32>()?.max(1);
+                args.height = h.parse::<u32>()?.max(1);
             }
-            "--scatter" => args.scatter = true,
+            "--pulse" => args.pulse = true,
             "-h" | "--help" => {
-                println!("hero [--out PATH] [--size WxH] [--scatter]");
+                println!("hero [--out PATH] [--size WxH] [--pulse]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}").into()),
@@ -92,7 +97,6 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
     Ok(args)
 }
 
-/// One gold tile of the word, in world space.
 struct Tile {
     letter: usize,
     center: Vec3,
@@ -107,7 +111,6 @@ fn build_word(scene: &mut SceneGraph) -> (Vec<Tile>, Vec<(usize, Aabb)>) {
     let mut bounds = Vec::new();
     for (li, (name, rows)) in GLYPHS.iter().enumerate() {
         let x0 = -word_width * 0.5 + li as f32 * (5.0 + LETTER_GAP) * CELL;
-        // Each letter leans back slightly on its own node, like type set on a stand.
         let letter = scene.add_child(
             plinth,
             name.to_string(),
@@ -125,7 +128,7 @@ fn build_word(scene: &mut SceneGraph) -> (Vec<Tile>, Vec<(usize, Aabb)>) {
                 let center = world.transform_point3(local);
                 lo = lo.min(center);
                 hi = hi.max(center);
-                let shade = relic::core::math::hash((li * 64 + row * 8 + col) as i32, 3);
+                let shade = hash((li * 64 + row * 8 + col) as i32, 3);
                 tiles.push(Tile {
                     letter: li,
                     center,
@@ -165,12 +168,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let formats = target.formats();
 
     let camera_binding = CameraBinding::new(&gpu.device);
-    let floor = StudioFloorPass::new(&gpu.device, &camera_binding, formats);
-    let mut voxels = InstancedVoxelPass::new(&gpu.device, formats, 4096);
-    let mut orbs = GlassOrbPass::new(&gpu.device, &camera_binding, formats, 64, 16);
-    let mut ribbons = TubeCurvePass::new(&gpu.device, &camera_binding, formats, 2048);
+    let mut boxes = InstancedMeshPass::boxes(&gpu.device, formats, 4096);
+    let mut spheres = InstancedMeshPass::spheres(&gpu.device, formats, 32, 48, 64);
+    let mut ribbons = RibbonPass::new(&gpu.device, &camera_binding, formats, 4096);
 
-    // --- Scene -------------------------------------------------------------------------
     let mut scene = SceneGraph::new();
     let (tiles, letter_bounds) = build_word(&mut scene);
 
@@ -184,7 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         80.0,
     );
 
-    // relic-core picking: which letter is under the viewport center?
+    // relic-core picking: which letter sits under the viewport center?
     let mut picker = Raycaster::new();
     picker.extend(letter_bounds.iter().map(|&(li, b)| Collider::aabb(li, b)));
     let center_ray = camera.screen_ray(
@@ -197,70 +198,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("center of frame looks at '{}'", GLYPHS[hit.tag].0);
     }
 
-    // relic-physics: optionally strike the "C".
-    let mut sim = VoxelScatterSim::new(
-        tiles.iter().map(|t| t.center).collect(),
-        ScatterConfig {
-            bite: 9,
-            throw: 0.9,
-            gravity: Vec3::new(0.0, -2.2, 0.0),
-            spin_rate: 4.0,
-            ..ScatterConfig::default()
-        },
-    );
-    let sample_time = if args.scatter {
-        let struck = tiles
-            .iter()
-            .position(|t| t.letter == 4)
-            .ok_or("no tiles for C")?;
-        sim.poke(struck + 6, 0.0);
-        0.42
-    } else {
-        0.0
-    };
-
-    // --- Instances ---------------------------------------------------------------------
-    let gold_hi = srgb_to_linear(hex_rgb(0xf1cf78));
-    let gold = srgb_to_linear(hex_rgb(0xd4a63c));
-    let gold_lo = srgb_to_linear(hex_rgb(0x9c7224));
-    let slate = srgb_to_linear(hex_rgb(0x1d1f24));
-    let slate_hi = srgb_to_linear(hex_rgb(0x2a2d33));
+    let gold_hi = srgb_to_linear(hex_rgb(0xf6d57a));
+    let gold = srgb_to_linear(hex_rgb(0xdba93e));
+    let gold_lo = srgb_to_linear(hex_rgb(0x9a6f20));
+    let slate = srgb_to_linear(hex_rgb(0x1b1d23));
+    let slate_hi = srgb_to_linear(hex_rgb(0x272a32));
     let tilt = Quat::from_rotation_x(-0.08);
 
-    let mut instances = Vec::with_capacity(tiles.len() * 2 + 256);
+    let mut box_instances = Vec::with_capacity(tiles.len() * 2 + 128);
     for (i, tile) in tiles.iter().enumerate() {
-        let pose = sim.pose(i, sample_time);
-        if pose.scale <= 0.0 {
-            continue;
+        let mut spring = SpringValue::underdamped(0.0, 140.0, 0.38);
+        if args.pulse && tile.letter >= 3 {
+            spring.impulse(7.5 - (i % 5) as f32 * 0.9);
+            for _ in 0..14 {
+                spring.step(1.0 / 60.0);
+            }
         }
-        let face = if tile.shade > 0.66 {
-            mix_rgb(gold, gold_hi, 0.6)
+        let lift = spring.value;
+        let (face_rgb, rough) = if tile.shade > 0.66 {
+            (mix_rgb(gold, gold_hi, 0.65), 0.10)
         } else if tile.shade < 0.2 {
-            mix_rgb(gold, gold_lo, 0.5)
+            (mix_rgb(gold, gold_lo, 0.45), 0.24)
         } else {
-            gold
+            (gold, 0.16)
         };
-        let rot = pose.rotation * tilt;
-        let s = pose.scale;
-        // Beveled face tile + a darker, deeper backing tile gives an extruded, inlaid look.
-        instances.push(
-            VoxelInstance::cuboid(
-                pose.position,
-                Vec3::new(0.9, 0.9, 0.42) * CELL * s,
-                rot,
-                face,
-            )
-            .with_glow(0.08),
+        let face_mat = Material::metal(face_rgb, rough)
+            .with_emissive((lift.abs() * 0.45).min(0.8))
+            .with_rim(0.35);
+        let back_mat = Material::metal(gold_lo, 0.34);
+
+        let rot = Quat::from_rotation_y(lift * 0.35) * tilt;
+        let pos = tile.center + Vec3::new(0.0, lift * 0.18, lift * 0.55);
+        box_instances.push(
+            InstanceData::box_at(pos, Vec3::new(0.9, 0.9, 0.42) * CELL, rot, face_rgb)
+                .with_material(face_mat),
         );
-        instances.push(VoxelInstance::cuboid(
-            pose.position + rot * Vec3::new(0.0, 0.0, -0.3 * CELL),
-            Vec3::new(0.98, 0.98, 0.5) * CELL * s,
-            rot,
-            gold_lo,
-        ));
+        box_instances.push(
+            InstanceData::box_at(
+                pos + rot * Vec3::new(0.0, 0.0, -0.3 * CELL),
+                Vec3::new(0.98, 0.98, 0.5) * CELL,
+                rot,
+                gold_lo,
+            )
+            .with_material(back_mat),
+        );
     }
-    // A stepped slate plinth under the word.
-    for (step, (w, h, y)) in [(14.0f32, 0.22f32, 0.11f32), (13.2, 0.2, 0.32)]
+
+    // Stepped dark-slate architectural plinth.
+    for (step, &(w, h, y)) in [(14.0_f32, 0.22_f32, 0.11_f32), (13.2, 0.2, 0.32)]
         .iter()
         .enumerate()
     {
@@ -268,73 +253,69 @@ fn main() -> Result<(), Box<dyn Error>> {
         for k in 0..segments {
             let x = -w * 0.5 + (k as f32 + 0.5) * w / segments as f32;
             let c = if (k + step) % 2 == 0 { slate } else { slate_hi };
-            instances.push(VoxelInstance::cuboid(
-                Vec3::new(x, *y, 0.0),
-                Vec3::new(w / segments as f32 * 0.97, *h, 1.5 - step as f32 * 0.25),
-                Quat::IDENTITY,
-                c,
-            ));
+            let mat = Material::new(c, 0.2, 0.62);
+            box_instances.push(
+                InstanceData::box_at(
+                    Vec3::new(x, y, 0.0),
+                    Vec3::new(w / segments as f32 * 0.97, h, 1.5 - step as f32 * 0.25),
+                    Quat::IDENTITY,
+                    c,
+                )
+                .with_material(mat),
+            );
         }
     }
 
     let bg = srgb_to_linear(hex_rgb(BG));
-    let lighting = VoxelLighting {
-        sun_dir: Vec3::new(-0.45, 0.8, 0.65),
-        ambient: 0.42,
-        diffuse: 0.78,
-        fog_color: bg,
-        fog_near: 13.0,
-        fog_far: 32.0,
+    let box_lighting = Lighting {
+        sun_dir: Vec3::new(-0.45, 0.82, 0.68),
+        ambient: 0.36,
+        diffuse: 1.18,
+        specular: 1.05,
+        rim_light: 0.45,
         bevel: 0.16,
+        fog_color: bg,
+        fog_near: 14.0,
+        fog_far: 34.0,
     };
-    voxels.upload(&gpu.queue, &camera, &lighting, &instances);
-
-    // Floor: one membrane-enclosed footprint per letter, so a gold contour hugs the word.
-    let rings: Vec<GroundRing> = letter_bounds
-        .iter()
-        .map(|(li, b)| {
-            let c = b.center();
-            let kind = if *li == 2 {
-                RingKind::Home
-            } else {
-                RingKind::Member
-            };
-            GroundRing::new(c.x, 0.15, 0.55, kind, gold)
-        })
-        .collect();
-    let style = FloorStyle {
-        membrane_line: mix_rgb(gold, gold_hi, 0.3),
-        membrane_fill: [0.03, 0.022, 0.01],
-        membrane_pad: 0.95,
-        membrane_blend: 1.4,
-        fade_start: 6.5,
-        fade_end: 15.0,
-        extent: 20.0,
+    let sphere_lighting = Lighting {
+        bevel: 0.0,
+        ..box_lighting
     };
-    floor.upload(&gpu.queue, &style, &rings);
-    camera_binding.write(&gpu.queue, &SceneUniforms::new(&camera, bg, 1.2));
+    boxes.upload(&gpu.queue, &camera, &box_lighting, &box_instances);
 
-    // Satellites: glass orbs with glowing cores, linked to the word by ribbons.
-    let teal = srgb_to_linear(hex_rgb(0x4f9e9b));
-    let clay = srgb_to_linear(hex_rgb(0xc4704f));
+    // Orbital metallic & emissive accent spheres linked by glowing 3D ribbons.
+    let titanium = srgb_to_linear(hex_rgb(0xd4dce6));
+    let copper = srgb_to_linear(hex_rgb(0xd6754b));
     let satellites = [
-        (Vec3::new(-5.4, 3.4, -1.6), 0.55, teal),
-        (Vec3::new(5.2, 3.0, -1.2), 0.62, clay),
-        (Vec3::new(0.4, 4.3, -3.4), 0.45, gold_hi),
+        (
+            Vec3::new(-5.3, 3.35, -1.5),
+            0.52,
+            Material::metal(titanium, 0.12).with_rim(0.4),
+            titanium,
+        ),
+        (
+            Vec3::new(5.15, 3.0, -1.2),
+            0.58,
+            Material::metal(copper, 0.14).with_rim(0.4),
+            copper,
+        ),
+        (
+            Vec3::new(0.35, 4.25, -3.2),
+            0.44,
+            Material::metal(gold_hi, 0.07).with_emissive(0.25),
+            gold_hi,
+        ),
     ];
-    let mut orb_list: Vec<SphereInstance> = satellites
+    let sphere_instances: Vec<InstanceData> = satellites
         .iter()
-        .map(|&(p, r, c)| SphereInstance::orb(p, r, c).highlighted(0.35))
+        .map(|&(p, r, mat, _)| InstanceData::sphere(p, r, mat.color).with_material(mat))
         .collect();
-    sort_back_to_front(&mut orb_list, camera.eye);
-    let dots: Vec<SphereInstance> = satellites
-        .iter()
-        .map(|&(p, r, c)| SphereInstance::dot(p, r * 0.22, c, 0.9))
-        .collect();
-    orbs.upload(&gpu.queue, &dots, &orb_list);
+    spheres.upload(&gpu.queue, &camera, &sphere_lighting, &sphere_instances);
 
+    camera_binding.write(&gpu.queue, &SceneUniforms::new(&camera, bg, 1.2));
     let mut ribbon_verts = Vec::new();
-    for &(p, _, c) in &satellites {
+    for &(p, _, _, c) in &satellites {
         let anchor = Vec3::new(p.x * 0.35, 2.0, 0.0);
         let ctrl = (p + anchor) * 0.5 + Vec3::Y * 1.2;
         push_ribbon(
@@ -342,15 +323,28 @@ fn main() -> Result<(), Box<dyn Error>> {
             anchor,
             ctrl,
             p,
-            0.07,
-            [c[0], c[1], c[2], 0.7],
+            0.065,
+            [c[0], c[1], c[2], 0.72],
             32,
             camera.eye,
         );
     }
+    let ring_pts: Vec<Vec3> = (0..80)
+        .map(|k| {
+            let a = TAU * k as f32 / 80.0;
+            Vec3::new(a.cos() * 7.2, 0.06, a.sin() * 1.35)
+        })
+        .collect();
+    push_polyline_ribbon(
+        &mut ribbon_verts,
+        &ring_pts,
+        true,
+        0.055,
+        [gold_hi[0], gold_hi[1], gold_hi[2], 0.78],
+        camera.eye,
+    );
     ribbons.upload(&gpu.queue, &ribbon_verts);
 
-    // --- Render ------------------------------------------------------------------------
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
         let clear = wgpu::Color {
@@ -360,22 +354,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             a: 1.0,
         };
         let mut pass = target.begin(&mut encoder, clear);
-        floor.draw(&mut pass);
-        voxels.draw(&mut pass);
-        orbs.draw_dots(&mut pass, &camera_binding);
+        boxes.draw(&mut pass);
+        spheres.draw(&mut pass);
         ribbons.draw(&mut pass, &camera_binding);
-        orbs.draw_glass(&mut pass, &camera_binding);
     }
     gpu.queue.submit([encoder.finish()]);
 
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     write_png(&args.out, target.width(), target.height(), &rgba)?;
     println!(
-        "wrote {} ({} tiles, {} instances{})",
+        "wrote {} ({} tiles, {} box instances{})",
         args.out.display(),
         tiles.len(),
-        instances.len(),
-        if args.scatter { ", scattered" } else { "" }
+        box_instances.len(),
+        if args.pulse { ", pulsed" } else { "" }
     );
     Ok(())
 }

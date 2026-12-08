@@ -1,50 +1,27 @@
-# Relic workspace recipes (`just --list` to browse)
+# Common commands for developing and running Relic.
 
-set shell := ["bash", "-euo", "pipefail", "-c"]
+default: demo
 
-# List available recipes
-default:
-    @just --list
+# Launch the interactive 60-120fps 3D demo window
+demo *ARGS:
+    cargo run -p relic-example-demo --release -- {{ARGS}}
 
-# Run the full local CI gate (fmt, clippy, test, doc)
-check: fmt-check clippy test doc
-
-# Format all crates
-fmt:
-    cargo fmt --all
-
-# Check formatting without modifying files
-fmt-check:
-    cargo fmt --all --check
-
-# Run Clippy across all targets with warnings denied
-clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
-
-# Run all workspace unit, GPU smoke, and doc tests
-test:
-    cargo test --workspace
-
-# Run tests matching FILTER
-test-one FILTER:
-    cargo test --workspace {{FILTER}}
-
-# Build rustdoc with warnings denied
-doc:
-    RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
-
-# Render the minimal obelisk example to out/hello.png
+# Render the headless 6-material studio showcase PNG
 hello *ARGS:
-    cargo run -p relic-example-hello -- {{ARGS}}
+    cargo run -p relic-example-hello --release -- {{ARGS}}
 
-# Render the gold RELIC hero sculpture to out/hero.png
+# Render the headless 3D metallic gold RELIC sculpture PNG
 hero *ARGS:
-    cargo run -p relic-example-hero -- {{ARGS}}
+    cargo run -p relic-example-hero --release -- {{ARGS}}
 
-# Render the gold RELIC hero sculpture with scattered tiles
-hero-scatter:
-    cargo run -p relic-example-hero -- --scatter
+# Run the standalone zero-copy Rune UI embedding example
+rune-embed *ARGS:
+    cargo run --manifest-path examples/rune-embed/Cargo.toml --release -- {{ARGS}}
 
-# Clean build artifacts
-clean:
-    cargo clean
+# Run the full CI verification suite (fmt, clippy, test, doc)
+check:
+    ./scripts/check.sh
+
+# Run workspace tests
+test *ARGS:
+    cargo test --workspace {{ARGS}}

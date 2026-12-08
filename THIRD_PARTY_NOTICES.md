@@ -14,6 +14,7 @@ texts are included in each crate's source distribution on
 | [`bytemuck`](https://github.com/Lokathor/bytemuck) | Safe casting of GPU buffer data | Zlib OR Apache-2.0 OR MIT |
 | [`pollster`](https://github.com/zesterer/pollster) | Minimal async executor        | MIT OR Apache-2.0            |
 | [`png`](https://github.com/image-rs/image-png)   | PNG encoding for headless output | MIT OR Apache-2.0          |
+| [`winit`](https://github.com/rust-windowing/winit) | Cross-platform windowing (`examples/demo`) | Apache-2.0         |
 
 Transitive dependencies are covered by their own licenses; run
 `cargo tree --workspace` to list them.

@@ -58,9 +58,9 @@ making larger changes.
 We use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```text
-feat(render): add glass orb fresnel term
+feat(render): add GGX specular roughness rolloff
 fix(core): handle zero-length ray direction in raycaster
-docs: clarify voxel hex codec layout
+docs: clarify SceneGraph topological world matrix sweep
 ```
 
 Common types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci`,

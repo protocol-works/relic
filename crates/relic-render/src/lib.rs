@@ -1,42 +1,37 @@
 //! # relic-render
 //!
-//! Portable [`wgpu`] passes for [Relic](https://github.com/protocol-works/relic) scenes.
-//! Every pass requires only [`wgpu::Features::empty()`], uses plain uniform buffers, and
-//! renders into `Depth32Float` with optional 4× MSAA — the same code runs on Metal, Vulkan,
-//! DX12, and WebGPU.
+//! Portable [`wgpu`] passes and high-level [`Renderer`] for
+//! [Relic](https://github.com/protocol-works/relic) 3D scenes. Every pass requires only
+//! [`wgpu::Features::empty()`], uses plain uniform buffers, and renders into `Depth32Float`
+//! with optional 4× MSAA — the same code runs on Metal, Vulkan, DX12, and WebGPU.
 //!
-//! | Pass | Draws |
-//! |------|-------|
-//! | [`InstancedVoxelPass`] | lit, fogged, instanced boxes ([`VoxelInstance`]) |
-//! | [`StudioFloorPass`] | an analytic floor with light pools, rings, and a membrane contour |
-//! | [`TubeCurvePass`] | glowing camera-facing ribbons ([`push_ribbon`]) |
-//! | [`GlassOrbPass`] | Fresnel glass orbs and luminous dots ([`SphereInstance`]) |
-//! | [`BlitPass`] | an offscreen texture into any rectangle of another target |
-//!
-//! [`OffscreenTarget`] owns color/depth (+MSAA) attachments and can read pixels back;
-//! [`GpuContext::headless`] creates a device without a window.
+//! | Type | Purpose |
+//! |------|---------|
+//! | [`Renderer`] | High-level Three.js-style [`relic_core::Scene`] renderer (`renderer.render(...)`) |
+//! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
+//! | [`RibbonPass`] | Glowing camera-facing 3D curves and splines ([`push_ribbon`], [`push_polyline_ribbon`]) |
+//! | [`OffscreenTarget`] | Color + `Depth32Float` (+ 4× MSAA resolve) target with [`OffscreenTarget::read_rgba`] |
+//! | [`BlitPass`] | Composites an offscreen texture into any rectangle of a UI or window swapchain |
 //!
 //! ```no_run
-//! use relic_core::{Camera, glam::{Quat, Vec3}};
-//! use relic_render::{GpuContext, InstancedVoxelPass, OffscreenTarget, TargetFormats,
-//!     VoxelInstance, VoxelLighting};
+//! use relic_core::{
+//!     BoxGeometry, Mesh, PerspectiveCamera, Scene, SphereGeometry, StandardMaterial, glam::Vec3,
+//! };
+//! use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 //!
 //! # fn main() -> Result<(), relic_render::RenderError> {
 //! let gpu = GpuContext::headless()?;
 //! let target = OffscreenTarget::new(&gpu.device, 640, 360, TargetFormats::default());
-//! let mut voxels = InstancedVoxelPass::new(&gpu.device, target.formats(), 1024);
+//! let mut renderer = Renderer::new(&gpu.device, target.formats());
 //!
-//! let camera = Camera::perspective(Vec3::new(2.0, 2.0, 3.0), Vec3::ZERO, Vec3::Y,
-//!     0.8, target.aspect(), 0.1, 50.0);
-//! let cube = VoxelInstance::cube(Vec3::ZERO, 1.0, Quat::IDENTITY, [0.8, 0.5, 0.2]);
-//! voxels.upload(&gpu.queue, &camera, &VoxelLighting::default(), &[cube]);
+//! let mut scene = Scene::new().with_background(0x07080b);
+//! scene.add_mesh(Mesh::new(SphereGeometry::new(0.8, 48), StandardMaterial::gold()).with_xyz(0.0, 0.8, 0.0));
+//! scene.add_mesh(Mesh::new(BoxGeometry::new(2.0, 0.2, 2.0), StandardMaterial::obsidian()).with_xyz(0.0, -0.1, 0.0));
 //!
-//! let mut encoder = gpu.device.create_command_encoder(&Default::default());
-//! {
-//!     let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
-//!     voxels.draw(&mut pass);
-//! }
-//! gpu.queue.submit([encoder.finish()]);
+//! let camera = PerspectiveCamera::new(0.6, target.aspect(), 0.1, 80.0)
+//!     .look_at(Vec3::new(0.0, 1.8, 4.5), Vec3::new(0.0, 0.6, 0.0));
+//! renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+//!
 //! let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
 //! assert_eq!(rgba.len(), 640 * 360 * 4);
 //! # Ok(())
@@ -48,23 +43,20 @@
 
 pub mod blit;
 pub mod context;
-pub mod floor;
 pub mod mesh;
-pub mod orbs;
+pub mod renderer;
+pub mod ribbon;
 pub mod target;
-pub mod tubes;
-pub mod voxel;
 
 pub use blit::{BlitPass, BlitSource};
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext, RenderError,
     SceneUniforms, TargetFormats,
 };
-pub use floor::{FloorStyle, GroundRing, MAX_GROUND_RINGS, RingKind, StudioFloorPass};
-pub use orbs::{GlassOrbPass, SphereInstance, sort_back_to_front};
+pub use mesh::{InstanceData, InstancedMeshPass, Lighting, Material, StandardMaterial};
+pub use renderer::{Renderer, SceneRenderer};
+pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use target::OffscreenTarget;
-pub use tubes::{ArcVertex, TubeCurvePass, push_ribbon};
-pub use voxel::{InstancedVoxelPass, VoxelInstance, VoxelLighting, append_grid_instances};
 
 /// Re-export of the `wgpu` version Relic is built against.
 pub use wgpu;

@@ -36,9 +36,15 @@ impl SpringValue {
         }
     }
 
-    /// A critically damped spring at rest at `initial`.
+    /// A critically damped spring at rest at `initial` (no overshoot).
     pub fn critical(initial: f32, stiffness: f32) -> Self {
         Self::new(initial, stiffness, 2.0 * stiffness.max(0.0).sqrt())
+    }
+
+    /// A spring with explicit damping `ratio` (`1.0` = critical, `0.3..0.7` = elastic bounce).
+    pub fn underdamped(initial: f32, stiffness: f32, ratio: f32) -> Self {
+        let crit = 2.0 * stiffness.max(0.0).sqrt();
+        Self::new(initial, stiffness, crit * ratio.max(0.0))
     }
 
     /// Sets the rest position.
@@ -102,15 +108,45 @@ pub struct SpringVec3 {
 }
 
 impl SpringVec3 {
-    /// A critically damped spring at rest at `initial`.
-    pub fn critical(initial: Vec3, stiffness: f32) -> Self {
+    /// A 3D spring at rest at `initial`.
+    pub const fn new(initial: Vec3, stiffness: f32, damping: f32) -> Self {
         Self {
             value: initial,
             target: initial,
             velocity: Vec3::ZERO,
             stiffness,
-            damping: 2.0 * stiffness.max(0.0).sqrt(),
+            damping,
         }
+    }
+
+    /// A critically damped spring at rest at `initial`.
+    pub fn critical(initial: Vec3, stiffness: f32) -> Self {
+        Self::new(initial, stiffness, 2.0 * stiffness.max(0.0).sqrt())
+    }
+
+    /// Sets the rest position.
+    #[inline]
+    pub fn set_target(&mut self, target: Vec3) {
+        self.target = target;
+    }
+
+    /// Adds instantaneous 3D velocity.
+    #[inline]
+    pub fn impulse(&mut self, dv: Vec3) {
+        self.velocity += dv;
+    }
+
+    /// Jumps to `value` and stops.
+    #[inline]
+    pub fn snap(&mut self, value: Vec3) {
+        self.value = value;
+        self.target = value;
+        self.velocity = Vec3::ZERO;
+    }
+
+    /// Whether all three axes are settled within `eps`.
+    pub fn is_settled(&self, eps: f32) -> bool {
+        (self.target - self.value).length() <= eps && self.velocity.length() <= eps
     }
 
     /// Advances by `dt` seconds and returns the new value.
@@ -126,14 +162,17 @@ impl SpringVec3 {
             self.velocity += accel * h;
             self.value += self.velocity * h;
         }
+        if self.is_settled(1e-5) {
+            self.snap(self.target);
+        }
         self.value
     }
 }
 
 /// An orbit camera whose yaw, pitch, distance, and focus point ease with springs.
 ///
-/// Set targets from input (drag → yaw/pitch, wheel → distance) and call [`Self::step`]
-/// once per frame; [`Self::camera`] yields the current [`Camera`].
+/// Set targets from input (drag → yaw/pitch, right-drag → pan, wheel → distance) and call
+/// [`Self::step`] once per frame; [`Self::camera`] yields the current [`Camera`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringCamera {
     /// Rotation about world `+Y`, radians.
@@ -168,6 +207,11 @@ impl SpringCamera {
         self.yaw.target += d_yaw;
         self.pitch.target =
             (self.pitch.target + d_pitch).clamp(self.pitch_limits.0, self.pitch_limits.1);
+    }
+
+    /// Translates the target focus point by `delta` in world space.
+    pub fn pan_by(&mut self, delta: Vec3) {
+        self.focus.target += delta;
     }
 
     /// Multiplies the target distance by `factor` (clamped to `0.1..`).
@@ -222,6 +266,18 @@ mod tests {
     }
 
     #[test]
+    fn underdamped_spring_overshoots_before_settling() {
+        let mut s = SpringValue::underdamped(0.0, 120.0, 0.35);
+        s.set_target(1.0);
+        let mut peak = 0.0_f32;
+        for _ in 0..180 {
+            peak = peak.max(s.step(1.0 / 60.0));
+        }
+        assert!(peak > 1.15, "expected elastic overshoot, got {peak}");
+        assert!(s.is_settled(1e-2));
+    }
+
+    #[test]
     fn identical_dt_sequences_are_deterministic() {
         let run = || {
             let mut s = SpringValue::new(0.0, 120.0, 6.0);
@@ -235,14 +291,16 @@ mod tests {
     }
 
     #[test]
-    fn spring_camera_orbits_towards_target() {
+    fn spring_camera_orbits_and_pans_towards_targets() {
         let mut cam = SpringCamera::new(Vec3::ZERO, 0.0, 0.3, 10.0);
         cam.orbit_by(std::f32::consts::FRAC_PI_2, 5.0);
+        cam.pan_by(Vec3::new(1.0, 2.0, -1.0));
         assert!((cam.pitch.target - cam.pitch_limits.1).abs() < 1e-6);
         for _ in 0..240 {
             cam.step(1.0 / 60.0);
         }
         assert!((cam.yaw.value - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
-        assert!((cam.eye().length() - 10.0).abs() < 1e-2);
+        assert!(cam.focus.value.distance(Vec3::new(1.0, 2.0, -1.0)) < 1e-3);
+        assert!(((cam.eye() - cam.focus.value).length() - 10.0).abs() < 1e-2);
     }
 }
