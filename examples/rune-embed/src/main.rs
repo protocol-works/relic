@@ -994,6 +994,11 @@ impl AppState {
         self.rig.distance.target = self.rig.distance.target.clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
+    fn clear_hover(&mut self) {
+        self.hovered_node = None;
+        self.hovered_swatch = None;
+    }
+
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
         if width <= 0.0 || height <= 0.0 {
             self.hovered_node = None;
@@ -1285,6 +1290,15 @@ fn pbr_slider(key: &str, label: &str, value: f32, min: f32, max: f32, param: Pbr
         )
 }
 
+/// Blocks pointer hover, click/drag, and scroll-wheel events on floating 2D HUD
+/// panels so pointer interaction never falls through to the 3D viewport underneath.
+fn occlude_3d(panel: El) -> El {
+    panel
+        .on_pointer_move_local(|s: &mut AppState, _p, _tx| s.clear_hover())
+        .on_drag(|_s: &mut AppState, _d: &mut Drag, _tx: &mut Tx| {})
+        .on_wheel_handler(WheelHandler::new(|_s: &mut AppState, _ev, _| true))
+}
+
 fn build_materials_studio_card(s: &AppState) -> El {
     let glass_border = ui_color(0xffe8af, 0.18);
     let subtle_border = ui_color(0xffffff, 0.10);
@@ -1444,101 +1458,103 @@ fn build_materials_studio_card(s: &AppState) -> El {
                 ),
         );
 
-    col()
-        .key("materials-floating-card")
-        .w(SLIDER_TRACK_W + 28.0)
-        .px(14.0)
-        .py(13.0)
-        .gap(10.0)
-        .radius(15.0)
-        .fill(ui_color(0x090b10, 0.84))
-        .border(1.0, glass_border)
-        .box_shadow(glass_shadow())
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text("PBR Material Studio")
-                        .font(font_style(11.5, 680.0))
-                        .color(fg)
-                        .grow(1.0),
-                )
-                .child(if s.gallery.focused.is_some() {
-                    row()
-                        .key("btn-all-spheres")
-                        .role("button")
-                        .label("All 6 Spheres")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(999.0)
-                        .fill(ui_color(0xffffff, 0.07))
-                        .border(1.0, subtle_border)
-                        .hover_fill(ui_color(0xffffff, 0.13))
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState| s.reset_camera())
-                        .child(
-                            text("All 6 Spheres")
-                                .font(font_style(10.0, 540.0))
-                                .color(fg_muted),
-                        )
-                } else {
-                    text("Click sphere to zoom")
-                        .font(font_style(10.0, 420.0))
-                        .color(fg_muted)
-                }),
-        )
-        .child(col().w_full().gap(5.5).children(preset_rows))
-        .child(el().w_full().h(1.0).fill(subtle_border))
-        .child(header_actions)
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(
-                    text("Albedo Tint")
-                        .font(font_style(10.5, 540.0))
-                        .color(fg_muted),
-                )
-                .child(row().w_full().gap(8.0).center_y().children(tint_dots)),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(pbr_slider(
-                    "slider-metallic",
-                    "Metallic",
-                    live.metallic,
-                    0.0,
-                    1.0,
-                    PbrParam::Metallic,
-                ))
-                .child(pbr_slider(
-                    "slider-roughness",
-                    "Roughness",
-                    live.roughness,
-                    0.04,
-                    1.0,
-                    PbrParam::Roughness,
-                ))
-                .child(pbr_slider(
-                    "slider-rim",
-                    "Rim Fresnel",
-                    live.rim,
-                    0.0,
-                    1.0,
-                    PbrParam::Rim,
-                ))
-                .child(pbr_slider(
-                    "slider-emissive",
-                    "Emissive Glow",
-                    live.emissive,
-                    0.0,
-                    2.0,
-                    PbrParam::Emissive,
-                )),
-        )
+    occlude_3d(
+        col()
+            .key("materials-floating-card")
+            .w(SLIDER_TRACK_W + 28.0)
+            .px(14.0)
+            .py(13.0)
+            .gap(10.0)
+            .radius(15.0)
+            .fill(ui_color(0x090b10, 0.84))
+            .border(1.0, glass_border)
+            .box_shadow(glass_shadow())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text("PBR Material Studio")
+                            .font(font_style(11.5, 680.0))
+                            .color(fg)
+                            .grow(1.0),
+                    )
+                    .child(if s.gallery.focused.is_some() {
+                        row()
+                            .key("btn-all-spheres")
+                            .role("button")
+                            .label("All 6 Spheres")
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(999.0)
+                            .fill(ui_color(0xffffff, 0.07))
+                            .border(1.0, subtle_border)
+                            .hover_fill(ui_color(0xffffff, 0.13))
+                            .cursor(Cursor::Pointer)
+                            .on_press(|s: &mut AppState| s.reset_camera())
+                            .child(
+                                text("All 6 Spheres")
+                                    .font(font_style(10.0, 540.0))
+                                    .color(fg_muted),
+                            )
+                    } else {
+                        text("Click sphere to zoom")
+                            .font(font_style(10.0, 420.0))
+                            .color(fg_muted)
+                    }),
+            )
+            .child(col().w_full().gap(5.5).children(preset_rows))
+            .child(el().w_full().h(1.0).fill(subtle_border))
+            .child(header_actions)
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(
+                        text("Albedo Tint")
+                            .font(font_style(10.5, 540.0))
+                            .color(fg_muted),
+                    )
+                    .child(row().w_full().gap(8.0).center_y().children(tint_dots)),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(pbr_slider(
+                        "slider-metallic",
+                        "Metallic",
+                        live.metallic,
+                        0.0,
+                        1.0,
+                        PbrParam::Metallic,
+                    ))
+                    .child(pbr_slider(
+                        "slider-roughness",
+                        "Roughness",
+                        live.roughness,
+                        0.04,
+                        1.0,
+                        PbrParam::Roughness,
+                    ))
+                    .child(pbr_slider(
+                        "slider-rim",
+                        "Rim Fresnel",
+                        live.rim,
+                        0.0,
+                        1.0,
+                        PbrParam::Rim,
+                    ))
+                    .child(pbr_slider(
+                        "slider-emissive",
+                        "Emissive Glow",
+                        live.emissive,
+                        0.0,
+                        2.0,
+                        PbrParam::Emissive,
+                    )),
+            ),
+    )
 }
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -1697,9 +1713,14 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let top_bar = row()
         .w_full()
         .center_y()
-        .child(row().grow(1.0).child(brand_pill))
-        .child(switcher_pill)
-        .child(row().grow(1.0).child(el().grow(1.0)).child(status_pill));
+        .child(row().grow(1.0).child(occlude_3d(brand_pill)))
+        .child(occlude_3d(switcher_pill))
+        .child(
+            row()
+                .grow(1.0)
+                .child(el().grow(1.0))
+                .child(occlude_3d(status_pill)),
+        );
 
     // Scene 1 stays 100% sidebar-free; Scene 2 mounts the interactive PBR Material Studio card!
     let middle_area = if s.scene == SceneKind::Materials {
@@ -1784,7 +1805,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .py(18.0)
         .child(top_bar)
         .child(middle_area)
-        .child(row().w_full().center().child(dock));
+        .child(row().w_full().center().child(occlude_3d(dock)));
 
     el().key("app-root")
         .w_full()
