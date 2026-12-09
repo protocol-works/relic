@@ -13,9 +13,9 @@
 //!
 //! | Module | Crate | GPU? |
 //! |--------|-------|------|
-//! | [`core`] | `relic-core` — `Scene`, `Mesh`, `Geometry`, `StandardMaterial`, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
+//! | [`core`] | `relic-core` — `Scene`, `Mesh`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `AnimationMixer`, OBJ/glTF/GLB loaders, `StandardMaterial`, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — 1D/3D damped springs and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `EmbeddedViewport`, `InstancedMeshPass`, `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass` | yes |
+//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `EffectComposer`, `SkinnedMeshPass`, `InstancedMeshPass`, `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass` | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -130,27 +130,42 @@ pub mod prelude {
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
     pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
     pub use relic_core::{
-        Aabb, AabbHit, AmbientLight, BlendMode, BoxGeometry, Camera, CapsuleGeometry, Collider,
-        ColliderShape, ConeGeometry, CylinderGeometry, DirectionalLight, Fog, Geometry, Group,
-        HemisphereLight, LineEntry, LineSegments, LineVertexData, Material, Mesh, MeshData,
-        MeshEntry, NodeId, OrthographicCamera, PerspectiveCamera, PlaneGeometry, PointLight,
+        Aabb, AabbHit, ActionId, AmbientLight, AnimationAction, AnimationClip, AnimationMixer,
+        AssetError, BlendMode, BoxGeometry, Bvh, BvhStats, BvhTraverseStats, Camera,
+        CapsuleGeometry, ClipId, Collider, ColliderShape, ConeGeometry, CubicKeyframes,
+        CubicMorphValues, CylinderGeometry, DirectionalLight, Fog, Frustum, FrustumPlane, Geometry,
+        GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions, GltfSceneInstance, Group,
+        HemisphereLight, ImageDecoder, ImportedAlphaMode, ImportedAnimation,
+        ImportedAnimationChannel, ImportedChannelProperty, ImportedImage, ImportedInterpolation,
+        ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode, ImportedPrimitive,
+        ImportedScene, ImportedSkin, ImportedTexture, Interpolation, KeyframeTrack, LineEntry,
+        LineSegments, LineVertexData, Lod, LodEntry, LodLevel, LoopMode, MAX_SKIN_JOINTS,
+        MAX_SUBMESH_VERTICES, Material, Mesh, MeshData, MeshEntry, MorphTarget, NodeId, ObjAsset,
+        ObjObject, ObjSubmesh, OrthographicCamera, PerspectiveCamera, PlaneGeometry, PointLight,
         Points, PointsEntry, PointsMaterial, Projection, Ray, RayHit, Raycaster, RibbonCurve,
-        Scene, SceneGraph, SceneNode, ShaderMaterial, SphereGeometry, SpotLight, Sprite,
-        SpriteEntry, StandardMaterial, Texture2D, TextureFilter, TextureId, TextureWrap,
-        TorusGeometry, Transform, TriangleHit, Vertex, box_mesh, capsule_mesh, cone_mesh,
-        cylinder_mesh, plane_mesh, raycast_aabb, raycast_sphere, raycast_triangle, sphere_mesh,
-        torus_mesh,
+        Scene, SceneGraph, SceneNode, ShaderMaterial, Skeleton, SkinnedMesh, SkinnedMeshEntry,
+        SphereGeometry, SpotLight, Sprite, SpriteEntry, StandardMaterial, Texture2D, TextureFilter,
+        TextureId, TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform, TriangleHit,
+        Vertex, bounding_sphere_of_aabb, box_mesh, capsule_mesh, cone_mesh, cylinder_mesh,
+        evaluate_morph_vertices, load_glb_from_path, load_glb_from_path_with_options,
+        load_gltf_from_path, load_gltf_from_path_with_options, load_obj_from_path,
+        normalize_skin_weights, parse_glb, parse_glb_with_options, parse_gltf,
+        parse_gltf_with_options, parse_gltf_with_resolver, parse_mtl, parse_obj,
+        parse_obj_with_mtl, plane_mesh, raycast_aabb, raycast_aabb_distance, raycast_sphere,
+        raycast_triangle, sphere_mesh, torus_mesh, transform_aabb, write_obj,
     };
     pub use relic_physics::{SpringCamera, SpringValue, SpringVec3};
     pub use relic_render::wgpu;
     pub use relic_render::{
-        BlitPass, BlitSource, CameraBinding, DefaultTextures, EmbeddedViewport, GpuBlendMode,
-        GpuContext, GpuFilterMode, GpuLight, GpuShadowSlot, GpuTexture2D, GpuTextureDesc,
-        GpuWrapMode, InstanceData, InstancedMeshPass, Lighting, LineBlend, LinePass, LineVertex,
-        MAX_LIGHTS, MAX_SHADOW_MAPS, MaterialBindGroup, MeshPipelineKey, OffscreenTarget,
-        PointInstance, PointsPass, RelicModel, RelicScene, RenderError, Renderer, RibbonPass,
-        RibbonVertex, SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass,
-        ShadowAtlas, ShadowPass, SpriteInstance, SpritePass, TargetFormats,
+        BlitPass, BlitSource, BloomConfig, CameraBinding, DefaultTextures, EffectComposer,
+        EmbeddedViewport, GpuBlendMode, GpuContext, GpuFilterMode, GpuLight, GpuShadowSlot,
+        GpuSkinVertex, GpuTexture2D, GpuTextureDesc, GpuWrapMode, InstanceData, InstancedMeshPass,
+        Lighting, LineBlend, LinePass, LineVertex, MAX_BLOOM_MIPS, MAX_GPU_JOINTS, MAX_LIGHTS,
+        MAX_SHADOW_MAPS, MaterialBindGroup, MeshPipelineKey, OffscreenTarget, PointInstance,
+        PointsPass, PostProcessConfig, RelicModel, RelicScene, RenderError, RenderStats, Renderer,
+        RibbonPass, RibbonVertex, SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall,
+        ShaderPass, ShadowAtlas, ShadowPass, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
+        SpriteInstance, SpritePass, SsaoConfig, TargetFormats, ToneMapping,
         directional_shadow_matrix, push_polyline_ribbon, push_ribbon, push_transformed_segments,
         spot_shadow_matrix,
     };

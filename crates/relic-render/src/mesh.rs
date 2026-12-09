@@ -1105,6 +1105,7 @@ pub struct InstancedMeshPass {
     dummy_shadow_sampler: wgpu::Sampler,
     dummy_shadow_init_cmd: Option<wgpu::CommandBuffer>,
     vertex_buf: wgpu::Buffer,
+    vertex_capacity: usize,
     index_buf: wgpu::Buffer,
     index_count: u32,
     instance_buf: wgpu::Buffer,
@@ -1225,10 +1226,11 @@ impl InstancedMeshPass {
             &mesh.indices
         };
 
+        let vertex_capacity = gpu_verts.len();
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-mesh-vb"),
             contents: bytemuck::cast_slice(&gpu_verts),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-mesh-ib"),
@@ -1289,6 +1291,7 @@ impl InstancedMeshPass {
             dummy_shadow_sampler,
             dummy_shadow_init_cmd,
             vertex_buf,
+            vertex_capacity,
             index_buf,
             index_count: mesh.indices.len() as u32,
             instance_buf,
@@ -1324,6 +1327,45 @@ impl InstancedMeshPass {
     /// Convenience constructor for instanced unit horizontal planes ([`MeshData::unit_plane`]).
     pub fn planes(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
         Self::new(device, formats, &MeshData::unit_plane(), capacity)
+    }
+
+    /// Updates the vertex buffer in place from `mesh` (growing vertex and index buffers if the
+    /// vertex or index count changed, e.g. for morph-target deformation).
+    pub fn update_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshData) {
+        let gpu_verts: Vec<GpuVertex> = if mesh.vertices.is_empty() {
+            vec![GpuVertex::zeroed()]
+        } else {
+            mesh.vertices
+                .iter()
+                .map(|v| GpuVertex {
+                    pos: v.pos,
+                    normal: v.normal,
+                    uv: v.uv,
+                })
+                .collect()
+        };
+        if gpu_verts.len() <= self.vertex_capacity && mesh.indices.len() as u32 == self.index_count
+        {
+            queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&gpu_verts));
+        } else {
+            self.vertex_capacity = gpu_verts.len();
+            self.vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-mesh-vb"),
+                contents: bytemuck::cast_slice(&gpu_verts),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            let indices: &[u16] = if mesh.indices.is_empty() {
+                &[0, 0, 0]
+            } else {
+                &mesh.indices
+            };
+            self.index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-mesh-ib"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            self.index_count = mesh.indices.len() as u32;
+        }
     }
 
     /// Maximum instances per frame before [`Self::ensure_capacity`] reallocates.

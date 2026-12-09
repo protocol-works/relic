@@ -9,10 +9,14 @@ use std::path::Path;
 
 use glam::{Mat4, Quat, Vec3};
 
+use crate::animation::{
+    AnimationClip, AnimationMixer, ClipId, Interpolation, KeyframeTrack, TrackTarget, TrackValues,
+};
 use crate::color::srgb_to_linear;
 use crate::geometry::{Geometry, MeshData, Vertex};
 use crate::material::{BlendMode, StandardMaterial};
 use crate::scene::{NodeId, Transform};
+use crate::skin::{MorphTarget, Skeleton, SkinnedMesh};
 use crate::texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 use crate::world::{Mesh, Scene};
 
@@ -2055,6 +2059,18 @@ pub struct GltfSceneInstance {
     pub textures: Vec<Option<TextureId>>,
 }
 
+/// Result of instantiating a rigged, morphed, and animated [`GltfAsset`] into a [`Scene`] and
+/// [`AnimationMixer`] via [`GltfAsset::instantiate_animated_into`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GltfAnimatedInstance {
+    /// Spawned scene root [`NodeId`]s, glTF-to-scene node table, and registered [`TextureId`]s.
+    pub scene: GltfSceneInstance,
+    /// [`ClipId`] handles registered in the [`AnimationMixer`] (1:1 with [`GltfAsset::animations`]).
+    pub clips: Vec<ClipId>,
+    /// Scene [`NodeId`]s onto which [`SkinnedMesh`] primitives were spawned.
+    pub skinned_nodes: Vec<NodeId>,
+}
+
 /// Complete decoded glTF 2.0 / GLB asset.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GltfAsset {
@@ -2092,23 +2108,7 @@ impl GltfAsset {
         let mut node_map: Vec<Option<NodeId>> = vec![None; self.nodes.len()];
         let mut visited: Vec<bool> = vec![false; self.nodes.len()];
 
-        let root_indices: Vec<usize> = if let Some(scene_idx) = self
-            .default_scene
-            .filter(|&i| i < self.scenes.len())
-            .or_else(|| (!self.scenes.is_empty()).then_some(0))
-        {
-            self.scenes[scene_idx].nodes.clone()
-        } else {
-            let mut has_parent = vec![false; self.nodes.len()];
-            for n in &self.nodes {
-                for &c in &n.children {
-                    if let Some(slot) = has_parent.get_mut(c) {
-                        *slot = true;
-                    }
-                }
-            }
-            (0..self.nodes.len()).filter(|&i| !has_parent[i]).collect()
-        };
+        let root_indices = self.default_root_indices();
 
         let mut root_nodes = Vec::with_capacity(root_indices.len());
         for root_idx in root_indices {
@@ -2129,6 +2129,399 @@ impl GltfAsset {
             node_map,
             textures,
         }
+    }
+
+    /// Instantiates the full glTF 2.0 node hierarchy, [`Texture2D`] maps, [`SkinnedMesh`]es
+    /// (with [`Skeleton`] joint [`NodeId`]s, inverse-bind matrices, and [`MorphTarget`]s),
+    /// unskinned morphed [`Mesh`]es, and keyframe [`AnimationClip`]s (`Translation`, `Rotation`,
+    /// `Scale`, and `MorphWeights` across `Step`, `Linear`, and `CubicSpline`) into `scene` and
+    /// `mixer`.
+    pub fn instantiate_animated_into(
+        &self,
+        scene: &mut Scene,
+        mixer: &mut AnimationMixer,
+    ) -> GltfAnimatedInstance {
+        let textures: Vec<Option<TextureId>> = self
+            .textures
+            .iter()
+            .map(|t| t.texture.clone().map(|tex2d| scene.add_texture(tex2d)))
+            .collect();
+
+        let mut node_map: Vec<Option<NodeId>> = vec![None; self.nodes.len()];
+        let mut visited: Vec<bool> = vec![false; self.nodes.len()];
+        let mut spawn_order: Vec<usize> = Vec::with_capacity(self.nodes.len());
+
+        let root_indices = self.default_root_indices();
+        let mut root_nodes = Vec::with_capacity(root_indices.len());
+        for root_idx in root_indices {
+            if let Some(id) = self.spawn_graph_node_recursive(
+                root_idx,
+                None,
+                scene,
+                &mut node_map,
+                &mut visited,
+                &mut spawn_order,
+            ) {
+                root_nodes.push(id);
+            }
+        }
+
+        // Ensure any joint referenced by an active skin is spawned even if its armature root was
+        // omitted from `scenes[default_scene].nodes`.
+        let mut parent_of: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        for (pi, n) in self.nodes.iter().enumerate() {
+            for &ci in &n.children {
+                if let Some(slot) = parent_of.get_mut(ci) {
+                    *slot = Some(pi);
+                }
+            }
+        }
+        let used_skins: Vec<usize> = spawn_order
+            .iter()
+            .filter_map(|&ni| self.nodes.get(ni).and_then(|n| n.skin))
+            .collect();
+        for skin_idx in used_skins {
+            let Some(skin) = self.skins.get(skin_idx) else {
+                continue;
+            };
+            for &joint_idx in &skin.joints {
+                if joint_idx >= self.nodes.len() || visited[joint_idx] {
+                    continue;
+                }
+                let mut top = joint_idx;
+                let mut guard = 0usize;
+                while let Some(p) = parent_of[top] {
+                    if visited[p] || guard >= self.nodes.len() {
+                        break;
+                    }
+                    top = p;
+                    guard += 1;
+                }
+                let attach_parent = parent_of[top].and_then(|p| node_map[p]);
+                if let Some(id) = self.spawn_graph_node_recursive(
+                    top,
+                    attach_parent,
+                    scene,
+                    &mut node_map,
+                    &mut visited,
+                    &mut spawn_order,
+                ) && attach_parent.is_none()
+                {
+                    root_nodes.push(id);
+                }
+            }
+        }
+
+        // Stage 2: Attach SkinnedMesh / Mesh primitives now that all joint NodeIds exist.
+        let mut skinned_nodes = Vec::new();
+        let mut morph_nodes_for_gltf: Vec<Vec<NodeId>> = vec![Vec::new(); self.nodes.len()];
+
+        for &node_idx in &spawn_order {
+            let Some(node) = self.nodes.get(node_idx) else {
+                continue;
+            };
+            let Some(node_id) = node_map[node_idx] else {
+                continue;
+            };
+            let Some(imported_mesh) = node.mesh.and_then(|mi| self.meshes.get(mi)) else {
+                continue;
+            };
+            if imported_mesh.primitives.is_empty() {
+                continue;
+            }
+
+            let initial_weights = if !node.weights.is_empty() {
+                node.weights.clone()
+            } else {
+                imported_mesh.weights.clone()
+            };
+            let node_name = if node.name.is_empty() {
+                format!("gltf_node_{node_idx}")
+            } else {
+                node.name.clone()
+            };
+            let resolved_skin = node
+                .skin
+                .and_then(|si| self.skins.get(si))
+                .filter(|sk| !sk.joints.is_empty())
+                .and_then(|sk| {
+                    let mut joint_ids = Vec::with_capacity(sk.joints.len());
+                    let mut ibms = Vec::with_capacity(sk.joints.len());
+                    for (k, &j_idx) in sk.joints.iter().enumerate() {
+                        if let Some(j_id) = node_map.get(j_idx).copied().flatten() {
+                            joint_ids.push(j_id);
+                            ibms.push(
+                                sk.inverse_bind_matrices
+                                    .get(k)
+                                    .copied()
+                                    .unwrap_or(Mat4::IDENTITY),
+                            );
+                        }
+                    }
+                    (!joint_ids.is_empty()).then(|| Skeleton::new(joint_ids, ibms))
+                });
+
+            let single_prim = imported_mesh.primitives.len() == 1;
+            for (pi, prim) in imported_mesh.primitives.iter().enumerate() {
+                let mat = prim
+                    .material
+                    .and_then(|idx| self.materials.get(idx))
+                    .map_or_else(StandardMaterial::default, |im| {
+                        im.to_standard_material(&textures)
+                    });
+                let morph_targets = convert_imported_morph_targets(&prim.morph_targets);
+                let has_morphs = !morph_targets.is_empty();
+                let prim_name = if single_prim {
+                    node_name.clone()
+                } else {
+                    format!("{node_name}_prim_{pi}")
+                };
+
+                if let Some(skeleton) = &resolved_skin
+                    && !prim.skin_joints.is_empty()
+                {
+                    let mut skinned = SkinnedMesh::new(
+                        prim.mesh.clone(),
+                        prim.skin_joints.clone(),
+                        prim.skin_weights.clone(),
+                        skeleton.clone(),
+                        mat,
+                    )
+                    .with_name(prim_name);
+                    if has_morphs {
+                        skinned =
+                            skinned.with_morph_targets(morph_targets, initial_weights.clone());
+                    }
+                    let spawned_id = if single_prim {
+                        scene.attach_skinned_mesh_on_node(node_id, skinned);
+                        node_id
+                    } else {
+                        scene.add_skinned_mesh_to(node_id, skinned)
+                    };
+                    skinned_nodes.push(spawned_id);
+                    if has_morphs {
+                        morph_nodes_for_gltf[node_idx].push(spawned_id);
+                    }
+                } else {
+                    let mut mesh_obj =
+                        Mesh::new(Geometry::custom(prim.mesh.clone()), mat).with_name(prim_name);
+                    if has_morphs {
+                        mesh_obj =
+                            mesh_obj.with_morph_targets(morph_targets, initial_weights.clone());
+                    }
+                    let spawned_id = if single_prim {
+                        scene.attach_mesh_on_node(node_id, mesh_obj);
+                        node_id
+                    } else {
+                        scene.add_mesh_to(node_id, mesh_obj)
+                    };
+                    if has_morphs {
+                        morph_nodes_for_gltf[node_idx].push(spawned_id);
+                    }
+                }
+            }
+        }
+
+        // Stage 3: Convert ImportedAnimation clips into KeyframeTracks registered in `mixer`.
+        let mut clips = Vec::with_capacity(self.animations.len());
+        for (ai, anim) in self.animations.iter().enumerate() {
+            let clip_name = if anim.name.is_empty() {
+                format!("gltf_clip_{ai}")
+            } else {
+                anim.name.clone()
+            };
+            let mut tracks = Vec::with_capacity(anim.channels.len());
+            for ch in &anim.channels {
+                let Some(target_node_id) = node_map.get(ch.target_node).copied().flatten() else {
+                    continue;
+                };
+                let interp = match ch.interpolation {
+                    ImportedInterpolation::Step => Interpolation::Step,
+                    ImportedInterpolation::Linear => Interpolation::Linear,
+                    ImportedInterpolation::CubicSpline => Interpolation::CubicSpline,
+                };
+                match ch.property {
+                    ImportedChannelProperty::Translation => {
+                        let vals: Vec<Vec3> = ch
+                            .values
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|&[x, y, z]| Vec3::new(x, y, z))
+                            .collect();
+                        if !ch.times.is_empty() && !vals.is_empty() {
+                            tracks.push(KeyframeTrack::new(
+                                TrackTarget::Translation(target_node_id),
+                                interp,
+                                ch.times.clone(),
+                                TrackValues::Vec3(vals),
+                            ));
+                        }
+                    }
+                    ImportedChannelProperty::Scale => {
+                        let vals: Vec<Vec3> = ch
+                            .values
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|&[x, y, z]| Vec3::new(x, y, z))
+                            .collect();
+                        if !ch.times.is_empty() && !vals.is_empty() {
+                            tracks.push(KeyframeTrack::new(
+                                TrackTarget::Scale(target_node_id),
+                                interp,
+                                ch.times.clone(),
+                                TrackValues::Vec3(vals),
+                            ));
+                        }
+                    }
+                    ImportedChannelProperty::Rotation => {
+                        let vals: Vec<Quat> = ch
+                            .values
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&[x, y, z, w]| Quat::from_xyzw(x, y, z, w))
+                            .collect();
+                        if !ch.times.is_empty() && !vals.is_empty() {
+                            tracks.push(KeyframeTrack::new(
+                                TrackTarget::Rotation(target_node_id),
+                                interp,
+                                ch.times.clone(),
+                                TrackValues::Quat(vals),
+                            ));
+                        }
+                    }
+                    ImportedChannelProperty::MorphWeights => {
+                        if ch.times.is_empty() || ch.values.is_empty() {
+                            continue;
+                        }
+                        let per_key: usize = match interp {
+                            Interpolation::CubicSpline => 3,
+                            Interpolation::Step | Interpolation::Linear => 1,
+                        };
+                        let mesh_stride = self
+                            .nodes
+                            .get(ch.target_node)
+                            .and_then(|n| n.mesh)
+                            .and_then(|mi| self.meshes.get(mi))
+                            .and_then(|m| {
+                                m.primitives
+                                    .first()
+                                    .map(|p| p.morph_targets.len())
+                                    .filter(|&len| len > 0)
+                                    .or_else(|| (!m.weights.is_empty()).then_some(m.weights.len()))
+                            });
+                        let stride = mesh_stride.unwrap_or_else(|| {
+                            ch.values
+                                .len()
+                                .checked_div(per_key.saturating_mul(ch.times.len()))
+                                .unwrap_or(0)
+                        });
+                        if stride == 0 {
+                            continue;
+                        }
+                        let targets = morph_nodes_for_gltf
+                            .get(ch.target_node)
+                            .filter(|v| !v.is_empty());
+                        if let Some(prim_nodes) = targets {
+                            for &prim_id in prim_nodes {
+                                tracks.push(KeyframeTrack::new(
+                                    TrackTarget::MorphWeights(prim_id),
+                                    interp,
+                                    ch.times.clone(),
+                                    TrackValues::MorphWeights {
+                                        stride,
+                                        values: ch.values.clone(),
+                                    },
+                                ));
+                            }
+                        } else {
+                            tracks.push(KeyframeTrack::new(
+                                TrackTarget::MorphWeights(target_node_id),
+                                interp,
+                                ch.times.clone(),
+                                TrackValues::MorphWeights {
+                                    stride,
+                                    values: ch.values.clone(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            clips.push(mixer.add_clip(AnimationClip::new(clip_name, tracks)));
+        }
+
+        GltfAnimatedInstance {
+            scene: GltfSceneInstance {
+                root_nodes,
+                node_map,
+                textures,
+            },
+            clips,
+            skinned_nodes,
+        }
+    }
+
+    fn default_root_indices(&self) -> Vec<usize> {
+        if let Some(scene_idx) = self
+            .default_scene
+            .filter(|&i| i < self.scenes.len())
+            .or_else(|| (!self.scenes.is_empty()).then_some(0))
+        {
+            self.scenes[scene_idx].nodes.clone()
+        } else {
+            let mut has_parent = vec![false; self.nodes.len()];
+            for n in &self.nodes {
+                for &c in &n.children {
+                    if let Some(slot) = has_parent.get_mut(c) {
+                        *slot = true;
+                    }
+                }
+            }
+            (0..self.nodes.len()).filter(|&i| !has_parent[i]).collect()
+        }
+    }
+
+    fn spawn_graph_node_recursive(
+        &self,
+        node_idx: usize,
+        parent: Option<NodeId>,
+        scene: &mut Scene,
+        node_map: &mut [Option<NodeId>],
+        visited: &mut [bool],
+        spawn_order: &mut Vec<usize>,
+    ) -> Option<NodeId> {
+        let node = self.nodes.get(node_idx)?;
+        if *visited.get(node_idx)? {
+            return None;
+        }
+        visited[node_idx] = true;
+
+        let node_name = if node.name.is_empty() {
+            format!("gltf_node_{node_idx}")
+        } else {
+            node.name.clone()
+        };
+        let id = match parent {
+            Some(p) => scene.add_group_to(p, node_name, node.transform),
+            None => scene.add_group(node_name, node.transform),
+        };
+        node_map[node_idx] = Some(id);
+        spawn_order.push(node_idx);
+
+        for &child_idx in &node.children {
+            let _ = self.spawn_graph_node_recursive(
+                child_idx,
+                Some(id),
+                scene,
+                node_map,
+                visited,
+                spawn_order,
+            );
+        }
+        Some(id)
     }
 
     fn instantiate_node_recursive(
@@ -2162,9 +2555,20 @@ impl GltfAsset {
                     .map_or_else(StandardMaterial::default, |im| {
                         im.to_standard_material(textures)
                     });
-                let mesh_obj = Mesh::new(Geometry::custom(prim.mesh.clone()), mat)
+                let mut mesh_obj = Mesh::new(Geometry::custom(prim.mesh.clone()), mat)
                     .with_name(node_name)
                     .with_transform(node.transform);
+                if !prim.morph_targets.is_empty() {
+                    let initial_w = if !node.weights.is_empty() {
+                        node.weights.clone()
+                    } else {
+                        m.weights.clone()
+                    };
+                    mesh_obj = mesh_obj.with_morph_targets(
+                        convert_imported_morph_targets(&prim.morph_targets),
+                        initial_w,
+                    );
+                }
                 match parent {
                     Some(p) => scene.add_mesh_to(p, mesh_obj),
                     None => scene.add_mesh(mesh_obj),
@@ -2207,6 +2611,19 @@ impl GltfAsset {
         }
         Some(id)
     }
+}
+
+fn convert_imported_morph_targets(imported: &[ImportedMorphTarget]) -> Vec<MorphTarget> {
+    imported
+        .iter()
+        .map(|mt| {
+            let mut target = MorphTarget::new(mt.name.clone(), mt.position_deltas.clone());
+            if !mt.normal_deltas.is_empty() {
+                target = target.with_normal_deltas(mt.normal_deltas.clone());
+            }
+            target
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -5357,5 +5774,188 @@ mod tests {
             ),
             Err(AssetError::Base64(_))
         ));
+    }
+
+    #[test]
+    fn instantiate_animated_into_roundtrips_rigged_morphed_animated_glb_and_deforms_pick() {
+        use std::f32::consts::FRAC_PI_2;
+
+        use crate::camera::Ray;
+        use crate::geometry::box_mesh;
+
+        // Build a vertical bar centered at (0, 1.0, 0) of size (0.4, 2.0, 0.4) -> y in [0.0, 2.0].
+        let mut bar = box_mesh(Vec3::new(0.4, 2.0, 0.4));
+        for v in &mut bar.vertices {
+            v.pos[1] += 1.0;
+        }
+        let vert_count = bar.vertices.len();
+        // Bottom vertices (y < 1.0) bound to joint 0 (base at origin); top vertices (y >= 1.0)
+        // bound to joint 1 (elbow at (0, 1.0, 0)).
+        let mut skin_joints = Vec::with_capacity(vert_count);
+        let mut skin_weights = Vec::with_capacity(vert_count);
+        let mut tip_expand_deltas = Vec::with_capacity(vert_count);
+        for v in &bar.vertices {
+            if v.pos[1] >= 1.0 {
+                skin_joints.push([1, 0, 0, 0]);
+                skin_weights.push([1.0, 0.0, 0.0, 0.0]);
+                // Morph target stretches the upper tip further along +Y by +0.6 in bind space!
+                tip_expand_deltas.push([0.0, 0.6, 0.0]);
+            } else {
+                skin_joints.push([0, 0, 0, 0]);
+                skin_weights.push([1.0, 0.0, 0.0, 0.0]);
+                tip_expand_deltas.push([0.0, 0.0, 0.0]);
+            }
+        }
+
+        // Also build an unskinned morphed cube at (-3.0, 0.0, 0.0) to verify unskinned morph animation!
+        let orb_base = box_mesh(Vec3::splat(0.6));
+        let orb_deltas: Vec<[f32; 3]> = orb_base
+            .vertices
+            .iter()
+            .map(|v| {
+                if v.pos[1] > 0.0 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
+
+        let mut builder = GlbBuilder::new();
+        let mat_idx = builder.add_standard_material("arm_gold", &StandardMaterial::gold());
+        let skinned_mesh_idx = builder.add_skinned_mesh(
+            "rigged_arm_mesh",
+            bar,
+            Some(mat_idx),
+            skin_joints,
+            skin_weights,
+            vec![ImportedMorphTarget::new("tip_extend", tip_expand_deltas)],
+            vec![0.0],
+        );
+        let unskinned_morph_mesh_idx = builder.add_skinned_mesh(
+            "breathing_cube",
+            orb_base,
+            Some(mat_idx),
+            Vec::new(),
+            Vec::new(),
+            vec![ImportedMorphTarget::new("grow_y", orb_deltas)],
+            vec![0.0],
+        );
+
+        // Intentionally add the skinned mesh node BEFORE the joint nodes to prove two-stage
+        // order-independent joint resolution!
+        let skinned_node_idx = builder.add_node(
+            ImportedNode::new("arm_skin_node", Transform::IDENTITY)
+                .with_mesh(skinned_mesh_idx)
+                .with_skin(0),
+        );
+        let elbow_node_idx = builder.add_node(ImportedNode::new(
+            "elbow",
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ));
+        let base_joint_idx = builder.add_node(
+            ImportedNode::new("base", Transform::IDENTITY).with_children(vec![elbow_node_idx]),
+        );
+        let unskinned_node_idx = builder.add_node(
+            ImportedNode::new("orb_node", Transform::from_xyz(-3.0, 0.0, 0.0))
+                .with_mesh(unskinned_morph_mesh_idx),
+        );
+        builder.set_root_nodes(vec![skinned_node_idx, base_joint_idx, unskinned_node_idx]);
+
+        // Bind pose: base at (0,0,0) -> IBM = I; elbow at (0,1,0) -> IBM = translate(0, -1, 0).
+        builder.add_skin(ImportedSkin::new(
+            "arm_rig",
+            vec![base_joint_idx, elbow_node_idx],
+            vec![
+                Mat4::IDENTITY,
+                Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+            ],
+        ));
+
+        // At t = 0.5 (halfway through 0.0 -> 1.0):
+        // - Linear rotation bends elbow by -90 deg around Z (full -180 deg at t=1.0, so -90 deg at t=0.5)!
+        //   Wait: let's target -90 deg at t=0.5 directly by animating 0 deg at t=0.0 -> -90 deg at t=0.5 -> -90 deg at t=1.0!
+        // - CubicSpline morph weight on skinned arm reaches 1.0 at t=0.5 (extending bind tip y from 2.0 to 2.6,
+        //   which after -90 deg Z bend around elbow (0,1,0) puts tip X at 1.0..1.6 around y=1.0!).
+        // - Step scale on unskinned node + Linear morph weight on unskinned node.
+        let q0 = Quat::IDENTITY;
+        let q_bend = Quat::from_rotation_z(-FRAC_PI_2);
+        builder.add_animation(ImportedAnimation::new(
+            "bend_and_extend",
+            vec![
+                ImportedAnimationChannel::new(
+                    elbow_node_idx,
+                    ImportedChannelProperty::Rotation,
+                    ImportedInterpolation::Linear,
+                    vec![0.0, 0.5, 1.0],
+                    vec![
+                        q0.x, q0.y, q0.z, q0.w, q_bend.x, q_bend.y, q_bend.z, q_bend.w, q_bend.x,
+                        q_bend.y, q_bend.z, q_bend.w,
+                    ],
+                ),
+                ImportedAnimationChannel::new(
+                    skinned_node_idx,
+                    ImportedChannelProperty::MorphWeights,
+                    ImportedInterpolation::CubicSpline,
+                    vec![0.0, 0.5],
+                    // [in_0, val_0, out_0, in_1, val_1, out_1]
+                    vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                ),
+                ImportedAnimationChannel::new(
+                    unskinned_node_idx,
+                    ImportedChannelProperty::Scale,
+                    ImportedInterpolation::Step,
+                    vec![0.0, 0.4],
+                    vec![1.0, 1.0, 1.0, 1.0, 1.5, 1.0],
+                ),
+                ImportedAnimationChannel::new(
+                    unskinned_node_idx,
+                    ImportedChannelProperty::MorphWeights,
+                    ImportedInterpolation::Linear,
+                    vec![0.0, 0.5],
+                    vec![0.0, 1.0],
+                ),
+            ],
+        ));
+
+        let glb_bytes = builder.build();
+        let parsed = parse_glb(&glb_bytes).expect("parse rigged + morphed + animated GLB");
+
+        let mut scene = Scene::new();
+        let mut mixer = AnimationMixer::new();
+        let inst = parsed.instantiate_animated_into(&mut scene, &mut mixer);
+
+        assert_eq!(inst.clips.len(), 1);
+        assert_eq!(inst.skinned_nodes.len(), 1);
+        let skinned_id = inst.skinned_nodes[0];
+        let orb_id = inst.scene.node_map[unskinned_node_idx].expect("orb node");
+
+        // Before playback (bind pose): arm stands straight up along Y (x in [-0.2, 0.2], y in [0, 2.0]).
+        // A ray aimed at the bent+extended tip (1.45, 1.0, 5.0) along -Z misses completely!
+        let bent_tip_ray = Ray::new(Vec3::new(1.45, 1.0, 5.0), Vec3::NEG_Z);
+        assert!(scene.pick(&bent_tip_ray).is_none());
+        let upright_tip_ray = Ray::new(Vec3::new(0.0, 1.8, 5.0), Vec3::NEG_Z);
+        assert_eq!(
+            scene.pick(&upright_tip_ray).map(|h| h.tag),
+            Some(skinned_id)
+        );
+
+        // Play the imported clip and advance 0.5s:
+        // - Elbow bends -90 deg around Z AND morph target extends tip +0.6 (so bent horizontal segment
+        //   now spans x in [0.0, 1.6], y in [0.8, 1.2])! Without morph extension it would stop at x=1.0,
+        //   so hitting x=1.45 proves BOTH skeletal skinning AND morph deformation round-tripped!
+        mixer.play(inst.clips[0]);
+        mixer.update(0.5, &mut scene);
+
+        assert!(scene.pick(&upright_tip_ray).is_none());
+        let bent_hit = scene
+            .pick(&bent_tip_ray)
+            .expect("deformed skinned + morphed arm hit at x=1.45");
+        assert_eq!(bent_hit.tag, skinned_id);
+        assert!((bent_hit.point.z - 0.2).abs() < 1e-3);
+
+        // Unskinned morphed + Step-scaled orb at x=-3.0 grew top face from y=0.3 -> (0.3 + 1.0)*1.5 = 1.95!
+        let stretched_orb_ray = Ray::new(Vec3::new(-3.0, 1.7, 5.0), Vec3::NEG_Z);
+        assert_eq!(scene.pick(&stretched_orb_ray).map(|h| h.tag), Some(orb_id));
     }
 }

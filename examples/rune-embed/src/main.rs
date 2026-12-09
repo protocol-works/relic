@@ -13,9 +13,16 @@
 //!   with `examples/demo`: **Raycast Inspector** (`face_index`, `uv`, `normal`, `point`, `distance`),
 //!   live **`Lights` (`0..=128`)** and **`Particles` (`0..=250_000`)** stress sliders, and 4 Tier 1
 //!   render toggles (**Shadows**, **Wireframe**, **Glass / Shader**, **Particles**).
+//! * **Scene 4 (`[4] Tier 2 Lab`)** — Unified HDR **PostFX & Animation Studio** shared 1:1 with
+//!   `examples/demo`: imported glTF/GLB 4-bone kinetic arm with live `Sweep` ↔ `Pulse`
+//!   [`AnimationMixer`] crossfading, Wavefront OBJ+MTL crystal, morph-target breathing sculpture,
+//!   3-tier [`Lod`] colonnade, camera-frustum culling ring, 12-bin SAH [`Bvh`] torus, and live
+//!   **ACES / AgX / Reinhard / None** tone mapping, **Exposure**, **HDR Bloom**, **SSAO**, and
+//!   **FXAA 3.11** controls.
 //! * **Performance Overlay (`F3` / top-right pill / `--perf`)** — Toggleable obsidian-glass
 //!   telemetry card with smoothed FPS, avg/max `ms/frame`, a 60-frame color-graded frame-time bar
-//!   sparkline, and live GPU draw/triangle/light/cache counters.
+//!   sparkline, and 1:1 GPU `EmbeddedViewport::stats()` counters (including `Culled Meshes` and
+//!   `Active LODs`).
 
 #![forbid(unsafe_code)]
 
@@ -25,10 +32,11 @@ use std::sync::OnceLock;
 
 use relic::prelude::*;
 use relic_example_scenes::{
-    ALBEDO_TINTS, FRAME_HISTORY_LEN, FrameStats, LabPickInfo, LabToggle, MAX_LAB_LIGHTS,
-    MAX_LAB_PARTICLES, MaterialsStudio, PbrParam, RelicSculpture, RenderStatsSnapshot,
-    SHATTER_BITE, SceneKind, Tier1Lab, format_compact_u64, format_particle_count,
-    particles_from_slider_frac, slider_frac_from_particles, step_light_count, step_particle_count,
+    ALBEDO_TINTS, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats, LabPickInfo, LabToggle,
+    MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio,
+    PbrParam, RelicSculpture, RenderStatsSnapshot, SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab,
+    format_compact_u64, format_particle_count, particles_from_slider_frac,
+    slider_frac_from_particles, step_light_count, step_particle_count,
 };
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::theme::srgb_decode;
@@ -54,10 +62,57 @@ struct StartupConfig {
     scene: Option<SceneKind>,
     lights: Option<usize>,
     particles: Option<usize>,
+    postfx: Option<bool>,
     perf: bool,
 }
 
 static START_CONFIG: OnceLock<StartupConfig> = OnceLock::new();
+
+fn default_tier2_postfx() -> PostProcessConfig {
+    PostProcessConfig::new()
+        .with_exposure(DEFAULT_TIER2_EXPOSURE)
+        .with_bloom(
+            BloomConfig::default()
+                .with_threshold(0.82)
+                .with_intensity(0.46),
+        )
+        .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
+}
+
+const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
+    match tm {
+        ToneMapping::Aces => ToneMapping::AgX,
+        ToneMapping::AgX => ToneMapping::Reinhard,
+        ToneMapping::Reinhard => ToneMapping::None,
+        ToneMapping::None => ToneMapping::Aces,
+    }
+}
+
+const fn tone_mapping_label(tm: ToneMapping) -> &'static str {
+    match tm {
+        ToneMapping::Aces => "ACES",
+        ToneMapping::AgX => "AgX",
+        ToneMapping::Reinhard => "Reinhard",
+        ToneMapping::None => "None",
+    }
+}
+
+fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
+    RenderStatsSnapshot {
+        draw_calls: s.draw_calls,
+        instances: s.instances,
+        culled_meshes: s.culled_meshes,
+        active_lods: s.active_lods,
+        triangles: s.triangles,
+        active_lights: s.active_lights,
+        shadow_tiles: s.shadow_tiles,
+        particles: s.particles,
+        sprites: s.sprites,
+        lines: s.lines,
+        cached_batches: s.cached_batches,
+        cached_textures: s.cached_textures,
+    }
+}
 
 pub struct AppState {
     scene: SceneKind,
@@ -65,6 +120,8 @@ pub struct AppState {
     auto_orbit: bool,
     pan_mode: bool,
     show_perf_overlay: bool,
+    postfx_enabled: bool,
+    postfx_config: PostProcessConfig,
     last_drag: [f32; 2],
     time: f32,
     hovered_node: Option<NodeId>,
@@ -72,6 +129,7 @@ pub struct AppState {
     relic: RelicSculpture,
     gallery: MaterialsStudio,
     lab: Tier1Lab,
+    tier2: Tier2Lab,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
 }
@@ -89,6 +147,8 @@ impl Default for AppState {
             auto_orbit: false,
             pan_mode: false,
             show_perf_overlay: false,
+            postfx_enabled: false,
+            postfx_config: default_tier2_postfx(),
             last_drag: [0.0, 0.0],
             time: 1.2,
             hovered_node: None,
@@ -96,12 +156,14 @@ impl Default for AppState {
             relic: RelicSculpture::new(),
             gallery: MaterialsStudio::new(),
             lab: Tier1Lab::new(),
+            tier2: Tier2Lab::new(),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
         s.relic.step(0.0, None, s.time);
         s.gallery.step(0.0, None, true, s.time);
         s.lab.step(0.0, s.time);
+        s.tier2.step(0.0, s.time);
         s.refresh_cpu_render_stats();
         s
     }
@@ -124,8 +186,16 @@ impl AppState {
             self.rig
                 .snap_to(home.focus, home.yaw, home.pitch, home.distance);
         }
+        if let Some(postfx) = cfg.postfx {
+            self.postfx_enabled = postfx;
+        }
         self.lab.step(0.0, self.time);
+        self.tier2.step(0.0, self.time);
         self.refresh_cpu_render_stats();
+    }
+
+    fn active_postfx(&self) -> Option<PostProcessConfig> {
+        self.postfx_enabled.then_some(self.postfx_config)
     }
 
     fn active_scene(&self) -> &Scene {
@@ -133,10 +203,12 @@ impl AppState {
             SceneKind::Sculpture => &self.relic.scene,
             SceneKind::Materials => &self.gallery.scene,
             SceneKind::Tier1Lab => &self.lab.scene,
+            SceneKind::Tier2Lab => &self.tier2.scene,
         }
     }
 
     fn refresh_cpu_render_stats(&mut self) {
+        let cam = self.rig.camera(1408.0 / 768.0);
         let active = self.active_scene();
         let shadow_tiles = usize::from(
             active.directional_light.cast_shadow && active.directional_light.intensity > 0.0,
@@ -147,8 +219,13 @@ impl AppState {
             .count();
         let batches = self.render_stats.cached_batches.max(3) as usize;
         let textures = active.textures().len();
-        self.render_stats =
-            RenderStatsSnapshot::from_scene(active, shadow_tiles, batches, textures);
+        self.render_stats = RenderStatsSnapshot::from_scene_with_camera(
+            active,
+            Some(&cam),
+            shadow_tiles,
+            batches,
+            textures,
+        );
     }
 
     fn set_scene(&mut self, scene: SceneKind) {
@@ -156,10 +233,12 @@ impl AppState {
             return;
         }
         self.scene = scene;
+        self.postfx_enabled = scene == SceneKind::Tier2Lab;
         self.hovered_node = None;
         self.hovered_swatch = None;
         self.gallery.focused = None;
         self.lab.clear_hover();
+        self.tier2.clear_hover();
         let home = scene.home_camera_with_hud(true);
         self.rig.fov_y = home.fov_y;
         self.reset_camera();
@@ -195,7 +274,68 @@ impl AppState {
             }
             SceneKind::Materials => self.gallery.wave(),
             SceneKind::Tier1Lab => self.lab.surge_plasma(),
+            SceneKind::Tier2Lab => {
+                let _ = self.tier2.crossfade_next_clip();
+            }
         }
+    }
+
+    fn set_tone_mapping(&mut self, tm: ToneMapping) {
+        self.postfx_enabled = true;
+        self.postfx_config.tone_mapping = tm;
+    }
+
+    fn cycle_tone_mapping(&mut self) {
+        self.postfx_enabled = true;
+        self.postfx_config.tone_mapping = next_tone_mapping(self.postfx_config.tone_mapping);
+    }
+
+    fn set_exposure_frac(&mut self, frac: f32) {
+        self.postfx_enabled = true;
+        let f = frac.clamp(0.0, 1.0);
+        self.postfx_config.exposure =
+            MIN_TIER2_EXPOSURE + f * (MAX_TIER2_EXPOSURE - MIN_TIER2_EXPOSURE);
+    }
+
+    fn step_exposure(&mut self, up: bool, fine: bool) {
+        self.postfx_enabled = true;
+        let delta = if fine { 0.05 } else { 0.15 };
+        let signed = if up { delta } else { -delta };
+        self.postfx_config.exposure =
+            (self.postfx_config.exposure + signed).clamp(MIN_TIER2_EXPOSURE, MAX_TIER2_EXPOSURE);
+    }
+
+    fn set_bloom_intensity_frac(&mut self, frac: f32) {
+        self.postfx_enabled = true;
+        let intensity = frac.clamp(0.0, 1.0) * 1.20;
+        self.postfx_config.bloom.intensity = intensity;
+        self.postfx_config.bloom.enabled = intensity > 0.01;
+    }
+
+    fn toggle_bloom(&mut self) {
+        self.postfx_enabled = true;
+        self.postfx_config.bloom.enabled = !self.postfx_config.bloom.enabled;
+        if self.postfx_config.bloom.enabled && self.postfx_config.bloom.intensity <= 0.01 {
+            self.postfx_config.bloom.intensity = 0.46;
+        }
+    }
+
+    fn toggle_ssao(&mut self) {
+        self.postfx_enabled = true;
+        self.postfx_config.ssao.enabled = !self.postfx_config.ssao.enabled;
+    }
+
+    fn toggle_fxaa(&mut self) {
+        self.postfx_enabled = true;
+        self.postfx_config.fxaa = !self.postfx_config.fxaa;
+    }
+
+    fn toggle_postfx(&mut self) {
+        self.postfx_enabled = !self.postfx_enabled;
+    }
+
+    fn crossfade_tier2(&mut self) {
+        let _ = self.tier2.crossfade_next_clip();
     }
 
     fn trigger_shatter_all(&mut self) {
@@ -236,6 +376,7 @@ impl AppState {
         self.hovered_node = None;
         self.hovered_swatch = None;
         self.lab.clear_hover();
+        self.tier2.clear_hover();
     }
 
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
@@ -261,6 +402,12 @@ impl AppState {
             SceneKind::Tier1Lab => {
                 let ray = cam.screen_ray(x, y, width, height);
                 let hit = self.lab.update_hover(&ray);
+                self.hovered_node = hit.map(|h| h.node);
+                self.hovered_swatch = None;
+            }
+            SceneKind::Tier2Lab => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let hit = self.tier2.update_hover(&ray);
                 self.hovered_node = hit.map(|h| h.node);
                 self.hovered_swatch = None;
             }
@@ -300,6 +447,12 @@ impl AppState {
                 self.hovered_node = hit.map(|h| h.node);
                 usize::from(hit.is_some())
             }
+            SceneKind::Tier2Lab => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let hit = self.tier2.record_click(&ray);
+                self.hovered_node = hit.map(|h| h.node);
+                usize::from(hit.is_some())
+            }
         }
     }
 
@@ -314,11 +467,23 @@ impl AppState {
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, true, self.time);
         self.lab.step(dt, self.time);
+        self.tier2.step(dt, self.time);
     }
 
     fn status_pill_label(&self) -> String {
         let fps = self.frame_stats.smoothed_fps();
         let ms = self.frame_stats.frame_ms();
+        if self.scene == SceneKind::Tier2Lab {
+            let tm = if self.postfx_enabled {
+                tone_mapping_label(self.postfx_config.tone_mapping)
+            } else {
+                "LDR"
+            };
+            return format!(
+                "{fps:.0} FPS · {ms:.2} ms · {tm} · {} culled · {} LODs",
+                self.render_stats.culled_meshes, self.render_stats.active_lods,
+            );
+        }
         let (lights, particles) = match self.scene {
             SceneKind::Tier1Lab => (self.lab.light_count() as u32, self.lab.particle_count()),
             _ => (
@@ -340,6 +505,7 @@ impl AppState {
             || !self.rig.focus.is_settled(1e-4)
             || self.scene == SceneKind::Materials
             || self.scene == SceneKind::Tier1Lab
+            || self.scene == SceneKind::Tier2Lab
             || self.relic.is_animating()
     }
 }
@@ -1130,6 +1296,349 @@ fn build_tier1_lab_card(s: &AppState) -> El {
     )
 }
 
+fn postfx_toggle_row(
+    key: &str,
+    label: &str,
+    detail: &str,
+    on: bool,
+    on_click: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let knob_x = if on { 16.0 } else { 2.0 };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{label}: {}", if on { "on" } else { "off" }))
+        .w_full()
+        .px(8.5)
+        .py(3.5)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if on {
+            ui_color(0xffcb52, 0.10)
+        } else {
+            ui_color(0xffffff, 0.03)
+        })
+        .border(
+            1.0,
+            if on {
+                ui_color(0xffcb52, 0.42)
+            } else {
+                ui_color(0xffffff, 0.08)
+            },
+        )
+        .hover_fill(ui_color(0xffffff, 0.08))
+        .cursor(Cursor::Pointer)
+        .on_press(on_click)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(0.5)
+                .child(text(label).font(font_style(10.8, 600.0)).color(if on {
+                    ui_color(0xffe8a3, 1.0)
+                } else {
+                    ui_color(0xedf0f5, 0.94)
+                }))
+                .child(
+                    text(detail)
+                        .font(font_style(9.0, 440.0))
+                        .color(ui_color(0x98a1b2, 0.90)),
+                ),
+        )
+        .child(
+            el().w(30.0)
+                .h(16.0)
+                .radius(8.0)
+                .fill(if on {
+                    ui_color(0xffcb52, 0.85)
+                } else {
+                    ui_color(0xffffff, 0.14)
+                })
+                .child(
+                    el().absolute(knob_x, 2.0)
+                        .size(12.0, 12.0)
+                        .radius(6.0)
+                        .fill(ui_color(0xfff8e6, 1.0)),
+                ),
+        )
+}
+
+fn tone_map_pill(key: &str, label: &str, active: bool, target: ToneMapping) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Tone Mapping: {label}"))
+        .grow(1.0)
+        .w(0.0)
+        .py(4.5)
+        .center()
+        .radius(7.0)
+        .fill(if active {
+            ui_color(0xffcb52, 0.20)
+        } else {
+            ui_color(0xffffff, 0.04)
+        })
+        .border(
+            1.0,
+            if active {
+                ui_color(0xffcb52, 0.62)
+            } else {
+                ui_color(0xffffff, 0.09)
+            },
+        )
+        .hover_fill(ui_color(0xffffff, 0.09))
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState| s.set_tone_mapping(target))
+        .child(
+            text(label)
+                .font(font_style(10.5, if active { 640.0 } else { 510.0 }))
+                .color(if active {
+                    ui_color(0xffe8a3, 1.0)
+                } else {
+                    ui_color(0xd8dee9, 0.92)
+                }),
+        )
+}
+
+/// Floating obsidian-glass PostFX & Animation Studio + Raycast Inspector card (Scene 4).
+fn build_tier2_lab_card(s: &AppState) -> El {
+    const T2_TRACK_W: f32 = 264.0;
+
+    let cfg = s.postfx_config;
+    let enabled = s.postfx_enabled;
+    let subtle_border = ui_color(0xffffff, 0.10);
+    let fg = ui_color(0xf5f7fa, 1.0);
+    let fg_muted = ui_color(0x98a1b2, 0.92);
+
+    let ev_frac = ((cfg.exposure - MIN_TIER2_EXPOSURE)
+        / (MAX_TIER2_EXPOSURE - MIN_TIER2_EXPOSURE).max(1e-5))
+    .clamp(0.0, 1.0);
+    let exposure_slider = slider_widget(
+        "slider-exposure",
+        "Exposure",
+        format!("{:.2} EV", cfg.exposure),
+        ev_frac,
+        T2_TRACK_W,
+        |s: &mut AppState, frac| s.set_exposure_frac(frac),
+    );
+
+    let bloom_frac = (cfg.bloom.intensity / 1.20).clamp(0.0, 1.0);
+    let bloom_slider = slider_widget(
+        "slider-bloom",
+        "Bloom Intensity",
+        format!("{:.2}", cfg.bloom.intensity),
+        bloom_frac,
+        T2_TRACK_W,
+        |s: &mut AppState, frac| s.set_bloom_intensity_frac(frac),
+    );
+
+    let tm = cfg.tone_mapping;
+    let tm_row = row()
+        .w_full()
+        .gap(5.0)
+        .child(tone_map_pill(
+            "tm-aces",
+            "ACES",
+            enabled && tm == ToneMapping::Aces,
+            ToneMapping::Aces,
+        ))
+        .child(tone_map_pill(
+            "tm-agx",
+            "AgX",
+            enabled && tm == ToneMapping::AgX,
+            ToneMapping::AgX,
+        ))
+        .child(tone_map_pill(
+            "tm-reinhard",
+            "Reinhard",
+            enabled && tm == ToneMapping::Reinhard,
+            ToneMapping::Reinhard,
+        ))
+        .child(tone_map_pill(
+            "tm-none",
+            "None",
+            enabled && tm == ToneMapping::None,
+            ToneMapping::None,
+        ));
+
+    let active_hit: Option<LabPickInfo> = s.tier2.hovered().or_else(|| s.tier2.last_clicked());
+    let hit_rows: Vec<El> = match active_hit {
+        Some(r) => vec![
+            inspector_row("inspector-mesh", "Mesh", r.name.to_string(), true),
+            inspector_row(
+                "inspector-face",
+                "Face",
+                r.face_index.map_or_else(
+                    || String::from("analytic"),
+                    |f| format!("#{f} · UV ({:.2}, {:.2})", r.uv.x, r.uv.y),
+                ),
+                false,
+            ),
+            inspector_row("inspector-normal", "Normal", fmt_vec3(r.normal), false),
+        ],
+        None => vec![
+            text("Hover or click GLB rig, OBJ crystal, Morph orb, LOD, or SAH BVH torus.")
+                .font(font_style(9.8, 440.0))
+                .color(fg_muted),
+        ],
+    };
+
+    occlude_3d(
+        col()
+            .key("tier2-studio-card")
+            .w(T2_TRACK_W + 28.0)
+            .px(14.0)
+            .py(10.5)
+            .gap(6.0)
+            .radius(15.0)
+            .fill(ui_color(0x090b10, 0.86))
+            .border(1.0, ui_color(0xffe8af, 0.20))
+            .box_shadow(glass_shadow())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text("PostFX & Animation Studio")
+                            .font(font_style(11.5, 680.0))
+                            .color(fg)
+                            .grow(1.0),
+                    )
+                    .child(
+                        row()
+                            .key("t2-toggle-postfx")
+                            .role("button")
+                            .label("Toggle HDR EffectComposer")
+                            .px(7.5)
+                            .py(2.0)
+                            .radius(999.0)
+                            .fill(if enabled {
+                                ui_color(0x34d399, 0.16)
+                            } else {
+                                ui_color(0xffffff, 0.07)
+                            })
+                            .border(
+                                1.0,
+                                if enabled {
+                                    ui_color(0x34d399, 0.55)
+                                } else {
+                                    subtle_border
+                                },
+                            )
+                            .cursor(Cursor::Pointer)
+                            .on_press(|s: &mut AppState| s.toggle_postfx())
+                            .child(
+                                text(if enabled { "HDR ON" } else { "HDR OFF" })
+                                    .font(font_style(9.5, 640.0))
+                                    .color(if enabled {
+                                        ui_color(0x6ee7b7, 1.0)
+                                    } else {
+                                        fg_muted
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.5)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .child(
+                                text("Tone Mapping")
+                                    .font(font_style(10.0, 560.0))
+                                    .color(fg_muted)
+                                    .grow(1.0),
+                            )
+                            .child(keycap_pill("T", false)),
+                    )
+                    .child(tm_row),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.5)
+                    .child(exposure_slider)
+                    .child(bloom_slider),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.5)
+                    .child(postfx_toggle_row(
+                        "t2-toggle-bloom",
+                        "HDR Bloom",
+                        "5-mip Jimenez dual-filter halo [B]",
+                        enabled && cfg.bloom.enabled,
+                        |s: &mut AppState| s.toggle_bloom(),
+                    ))
+                    .child(postfx_toggle_row(
+                        "t2-toggle-ssao",
+                        "SSAO",
+                        "Depth-reconstructed bilateral AO [O]",
+                        enabled && cfg.ssao.enabled,
+                        |s: &mut AppState| s.toggle_ssao(),
+                    ))
+                    .child(postfx_toggle_row(
+                        "t2-toggle-fxaa",
+                        "FXAA 3.11",
+                        "Perceptual luma anti-aliasing [F]",
+                        enabled && cfg.fxaa,
+                        |s: &mut AppState| s.toggle_fxaa(),
+                    )),
+            )
+            .child(el().w_full().h(1.0).fill(subtle_border))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(1.0)
+                            .child(
+                                text(format!("GLB Rig · {}", s.tier2.active_clip_name()))
+                                    .key("tier2-active-clip")
+                                    .font(font_style(11.0, 640.0))
+                                    .color(ui_color(0xffe69c, 1.0)),
+                            )
+                            .child(
+                                text("4-bone SkinnedMesh + Morph + OBJ")
+                                    .font(font_style(9.2, 440.0))
+                                    .color(fg_muted),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("btn-crossfade")
+                            .role("button")
+                            .label("Crossfade Clip (C)")
+                            .px(9.5)
+                            .py(5.0)
+                            .gap(5.5)
+                            .center_y()
+                            .radius(7.5)
+                            .fill(ui_color(0xffcb52, 0.18))
+                            .border(1.0, ui_color(0xffcb52, 0.56))
+                            .hover_fill(ui_color(0xffcb52, 0.27))
+                            .cursor(Cursor::Pointer)
+                            .on_press(|s: &mut AppState| s.crossfade_tier2())
+                            .child(
+                                text("Crossfade Clip")
+                                    .font(font_style(10.5, 620.0))
+                                    .color(ui_color(0xffe8a3, 1.0)),
+                            )
+                            .child(keycap_pill("C", true)),
+                    ),
+            )
+            .child(el().w_full().h(1.0).fill(subtle_border))
+            .child(col().w_full().gap(2.5).children(hit_rows)),
+    )
+}
+
 fn perf_stat_row(key: &str, label: &str, value: String) -> El {
     row()
         .w_full()
@@ -1250,6 +1759,16 @@ fn build_perf_overlay_card(s: &AppState) -> El {
                         "perf-instances",
                         "Instances",
                         rs.instances.to_string(),
+                    ))
+                    .child(perf_stat_row(
+                        "perf-culled",
+                        "Culled Meshes",
+                        rs.culled_meshes.to_string(),
+                    ))
+                    .child(perf_stat_row(
+                        "perf-lods",
+                        "Active LODs",
+                        rs.active_lods.to_string(),
                     ))
                     .child(perf_stat_row(
                         "perf-triangles",
@@ -1393,6 +1912,13 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             "3",
             s.scene == SceneKind::Tier1Lab,
             |s: &mut AppState| s.set_scene(SceneKind::Tier1Lab),
+        ))
+        .child(scene_segment(
+            "tab-tier2",
+            "Tier 2 Lab",
+            "4",
+            s.scene == SceneKind::Tier2Lab,
+            |s: &mut AppState| s.set_scene(SceneKind::Tier2Lab),
         ));
 
     let status_dot_color = if s.show_perf_overlay {
@@ -1458,6 +1984,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let scene_card = match s.scene {
         SceneKind::Materials => Some(build_materials_studio_card(s)),
         SceneKind::Tier1Lab => Some(build_tier1_lab_card(s)),
+        SceneKind::Tier2Lab => Some(build_tier2_lab_card(s)),
         SceneKind::Sculpture => None,
     };
     let middle_area = match (s.show_perf_overlay, scene_card) {
@@ -1510,6 +2037,16 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 |s: &mut AppState| s.trigger_rebuild_or_wave(),
             ))
             .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+    } else if s.scene == SceneKind::Tier2Lab {
+        dock = dock
+            .child(dock_action(
+                "btn-rebuild",
+                "Crossfade",
+                "C",
+                false,
+                |s: &mut AppState| s.crossfade_tier2(),
+            ))
+            .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
     } else {
         dock = dock
             .child(dock_action(
@@ -1523,6 +2060,13 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     }
 
     dock = dock
+        .child(dock_action(
+            "btn-postfx",
+            "PostFX",
+            "V",
+            s.postfx_enabled,
+            |s: &mut AppState| s.toggle_postfx(),
+        ))
         .child(dock_action(
             "btn-turntable",
             "Turntable",
@@ -1582,6 +2126,34 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.set_scene(SceneKind::Tier1Lab);
             true
         }
+        Key::Text(k) if k == "4" => {
+            s.set_scene(SceneKind::Tier2Lab);
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("b") => {
+            s.toggle_bloom();
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("o") => {
+            s.toggle_ssao();
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("t") => {
+            s.cycle_tone_mapping();
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("f") => {
+            s.toggle_fxaa();
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("v") => {
+            s.toggle_postfx();
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("c") => {
+            s.crossfade_tier2();
+            true
+        }
         Key::Text(k) if k.eq_ignore_ascii_case("x") => {
             s.trigger_shatter_all();
             true
@@ -1599,15 +2171,23 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             true
         }
         Key::Text(k) if k == "[" || k == "{" => {
-            s.set_scene(SceneKind::Tier1Lab);
-            let next = step_light_count(s.lab.light_count(), false, fine);
-            s.set_lab_lights(next);
+            if s.scene == SceneKind::Tier2Lab {
+                s.step_exposure(false, fine);
+            } else {
+                s.set_scene(SceneKind::Tier1Lab);
+                let next = step_light_count(s.lab.light_count(), false, fine);
+                s.set_lab_lights(next);
+            }
             true
         }
         Key::Text(k) if k == "]" || k == "}" => {
-            s.set_scene(SceneKind::Tier1Lab);
-            let next = step_light_count(s.lab.light_count(), true, fine);
-            s.set_lab_lights(next);
+            if s.scene == SceneKind::Tier2Lab {
+                s.step_exposure(true, fine);
+            } else {
+                s.set_scene(SceneKind::Tier1Lab);
+                let next = step_light_count(s.lab.light_count(), true, fine);
+                s.set_lab_lights(next);
+            }
             true
         }
         Key::Text(k) if k == "-" || k == "_" => {
@@ -1669,6 +2249,7 @@ impl Compositor<AppState> for RelicCompositor {
 
         if let Some((px_w, px_h)) = slot_px {
             let camera = f.rt.state.rig.camera(px_w as f32 / px_h.max(1) as f32);
+            viewport.set_post_processing(f.rt.state.active_postfx());
             viewport.encode_frame(
                 f.device,
                 f.queue,
@@ -1679,13 +2260,7 @@ impl Compositor<AppState> for RelicCompositor {
                 px_h,
                 f.format,
             );
-            let r = viewport.renderer_mut();
-            f.rt.state.render_stats = RenderStatsSnapshot::from_scene(
-                f.rt.state.active_scene(),
-                r.shadow_count(),
-                r.cached_batch_count(),
-                r.cached_texture_count(),
-            );
+            f.rt.state.render_stats = snapshot_from_gpu_stats(viewport.stats());
         }
 
         let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
@@ -1780,6 +2355,23 @@ fn scene_tier1_wireframe(s: &mut AppState) {
     s.toggle_lab(LabToggle::Wireframe);
 }
 
+fn scene_tier2(s: &mut AppState) {
+    s.set_scene(SceneKind::Tier2Lab);
+    let home = SceneKind::Tier2Lab.home_camera_with_hud(true);
+    s.rig
+        .snap_to(home.focus, home.yaw, home.pitch, home.distance);
+    if s.frame_stats.frames() <= 2 {
+        for _ in 0..60 {
+            s.frame_stats.record_frame(1.0 / 120.0);
+        }
+    }
+    s.step(1.0 / 120.0);
+    let ray = eye_ray(s, s.tier2.bvh_knot_pick_point());
+    let readout = s.tier2.pick(&ray);
+    s.tier2.pin_hit(readout);
+    s.refresh_cpu_render_stats();
+}
+
 fn initial_state() -> AppState {
     let mut s = AppState::default();
     if let Some(&cfg) = START_CONFIG.get() {
@@ -1796,6 +2388,7 @@ struct CliArgs {
     scene: Option<SceneKind>,
     lights: Option<usize>,
     particles: Option<usize>,
+    postfx: Option<bool>,
     perf: bool,
     size: (u32, u32),
     passthrough: Vec<String>,
@@ -1825,6 +2418,7 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
         scene: None,
         lights: None,
         particles: None,
+        postfx: None,
         perf: false,
         size: (1408, 768),
         passthrough: Vec::new(),
@@ -1838,6 +2432,9 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
             }
             "--ui-snap" => cli.ui_snap = Some(it.next().ok_or("--ui-snap needs a PATH")?),
             "--tier1" => cli.scene = Some(SceneKind::Tier1Lab),
+            "--tier2" => cli.scene = Some(SceneKind::Tier2Lab),
+            "--postfx" => cli.postfx = Some(true),
+            "--no-postfx" => cli.postfx = Some(false),
             "--lights" => {
                 let value = it.next().ok_or("--lights needs 0..=128")?;
                 cli.lights = Some(parse_bounded_usize(&value, "--lights", MAX_LAB_LIGHTS)?);
@@ -1972,13 +2569,31 @@ fn run_headless_snap(
     }
 
     let camera = state.rig.camera(target.aspect());
-    renderer.render(
-        &gpu.device,
-        &gpu.queue,
-        state.active_scene(),
-        &camera,
-        &target,
-    );
+    if let Some(postfx_cfg) = state.active_postfx() {
+        let mut composer = EffectComposer::with_config(
+            &gpu.device,
+            target.width(),
+            target.height(),
+            target.formats().samples,
+            postfx_cfg,
+        );
+        renderer.render_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            state.active_scene(),
+            &camera,
+            &target,
+        );
+    } else {
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            state.active_scene(),
+            &camera,
+            &target,
+        );
+    }
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     let png = encode_png(target.width(), target.height(), &rgba)?;
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -2001,7 +2616,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene 1|2|3] [--tier1] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene 1|2|3|4] [--tier1] [--tier2] [--postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
             );
             std::process::exit(2);
         }
@@ -2011,6 +2626,7 @@ fn main() {
         scene: cli.scene,
         lights: cli.lights,
         particles: cli.particles,
+        postfx: cli.postfx,
         perf: cli.perf,
     };
 
@@ -2031,6 +2647,7 @@ fn main() {
                 SceneKind::Sculpture => "sculpture",
                 SceneKind::Materials => "materials",
                 SceneKind::Tier1Lab => "tier1",
+                SceneKind::Tier2Lab => "tier2",
             };
             rune_args.extend(["--scene".to_string(), name.to_string()]);
         }
@@ -2046,6 +2663,7 @@ fn main() {
             ("materials-custom", scene_materials_custom),
             ("tier1", scene_tier1),
             ("tier1-wireframe", scene_tier1_wireframe),
+            ("tier2", scene_tier2),
         ],
         ..AppSpec::new(
             "Relic × Rune — Zero-Copy 3D Studio",
@@ -2664,5 +3282,106 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.show_perf_overlay);
         assert!(rt.find("perf-overlay-card").is_some());
+    }
+
+    #[test]
+    fn tier2_lab_postfx_controls_tonemapping_exposure_and_animation_crossfade_mutate_live() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        assert!(!rt.state.postfx_enabled);
+        click(&mut rt, "tab-tier2");
+        assert_eq!(rt.state.scene, SceneKind::Tier2Lab);
+        assert!(
+            rt.state.postfx_enabled,
+            "Scene 4 enables PostProcessConfig by default"
+        );
+        assert!(rt.find("tier2-studio-card").is_some());
+        assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::Aces);
+        assert!(rt.state.postfx_config.bloom.enabled);
+        assert!(rt.state.postfx_config.ssao.enabled);
+        assert!(rt.state.postfx_config.fxaa);
+        assert!(rt.state.render_stats.culled_meshes > 0);
+        assert!(rt.state.render_stats.active_lods > 0);
+
+        // 1. Toggle Bloom, SSAO, and FXAA via UI switches.
+        click(&mut rt, "t2-toggle-bloom");
+        assert!(!rt.state.postfx_config.bloom.enabled);
+        click(&mut rt, "t2-toggle-bloom");
+        assert!(rt.state.postfx_config.bloom.enabled);
+
+        click(&mut rt, "t2-toggle-ssao");
+        assert!(!rt.state.postfx_config.ssao.enabled);
+        click(&mut rt, "t2-toggle-ssao");
+        assert!(rt.state.postfx_config.ssao.enabled);
+
+        click(&mut rt, "t2-toggle-fxaa");
+        assert!(!rt.state.postfx_config.fxaa);
+        click(&mut rt, "t2-toggle-fxaa");
+        assert!(rt.state.postfx_config.fxaa);
+
+        // 2. Switch ToneMapping pills ACES -> AgX -> Reinhard -> None -> ACES.
+        click(&mut rt, "tm-agx");
+        assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::AgX);
+        click(&mut rt, "tm-reinhard");
+        assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::Reinhard);
+        click(&mut rt, "tm-none");
+        assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::None);
+        click(&mut rt, "tm-aces");
+        assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::Aces);
+
+        // 3. Drag `"slider-exposure"` across `0.25..=2.50`.
+        let (erect, _) = rt
+            .presented("slider-exposure")
+            .expect("slider-exposure presented");
+        let ey = erect[1] + erect[3] * 0.5;
+        let ex_target = erect[0] + erect[2] * 0.80;
+        rt.pointer_down(erect[0] + 4.0, ey);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(ex_target, ey);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(ex_target, ey);
+        rt.frame(1.0 / 60.0);
+        let expected_ev = MIN_TIER2_EXPOSURE + 0.80 * (MAX_TIER2_EXPOSURE - MIN_TIER2_EXPOSURE);
+        assert!(
+            (rt.state.postfx_config.exposure - expected_ev).abs() < 0.05,
+            "expected exposure ~{expected_ev:.2}, got {:.2}",
+            rt.state.postfx_config.exposure
+        );
+
+        // 4. Click `"btn-crossfade"` and verify `AnimationMixer` state mutates live (`Sweep` -> `Pulse`).
+        assert_eq!(rt.state.tier2.active_clip_name(), "Sweep");
+        assert_eq!(rt.state.tier2.crossfade_count(), 0);
+        let prev_action = rt.state.tier2.active_arm_action();
+        click(&mut rt, "btn-crossfade");
+        assert_eq!(rt.state.tier2.active_clip_name(), "Pulse");
+        assert_eq!(rt.state.tier2.crossfade_count(), 1);
+        let next_action = rt.state.tier2.active_arm_action();
+        assert_ne!(prev_action, next_action);
+        for _ in 0..3 {
+            rt.state.step(0.08);
+        }
+        rt.frame(1.0 / 60.0);
+        let pulse_weight = rt
+            .state
+            .tier2
+            .mixer
+            .action(next_action)
+            .expect("pulse action active")
+            .weight;
+        assert!(
+            pulse_weight > 0.45,
+            "crossfade action weight must ramp up during step, got {pulse_weight}"
+        );
+
+        // 5. Open F3 perf overlay in Scene 4 and verify `"perf-culled"` & `"perf-lods"` rows exist.
+        click(&mut rt, "perf-status-pill");
+        assert!(rt.find("perf-culled").is_some());
+        assert!(rt.find("perf-lods").is_some());
     }
 }

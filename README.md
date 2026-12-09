@@ -20,21 +20,26 @@
 Relic gives Rust applications the pieces 3D viewports, UI compositors, editors, and interactive
 scenes actually need — without an ECS, an asset pipeline, or a mandatory window loop:
 
-- **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `Sprite`, `LineSegments`, `Points`,
-  `BoxGeometry` / `SphereGeometry` / `PlaneGeometry` / `CylinderGeometry` / `ConeGeometry` /
-  `TorusGeometry` / `CapsuleGeometry` / `Geometry::custom`, PBR-style `StandardMaterial` presets
-  (`gold`, `chrome`, `copper`, `obsidian`, `ceramic`, `amber_core`, `glass`, …) with
-  `Texture2D` albedo / normal / roughness / emissive maps, custom WGSL `ShaderMaterial`,
-  `AmbientLight` / `HemisphereLight` / `DirectionalLight` / `PointLight` / `SpotLight` / `Fog`,
-  `PerspectiveCamera` & `OrthographicCamera`, and exact Möller–Trumbore `Scene::pick_screen` /
-  `Raycaster` picking (hit `uv`, `normal`, `face_index`). **No GPU required.**
-- **`relic-render`** — high-level auto-growing hardware-instanced `Renderer` (`renderer.render(...)`)
-  with multi-light PBR, 2D PCF shadow atlas, back-to-front sorted transparency, custom WGSL
-  shaders, sprites, lines, wireframes, and GPU points; zero-copy `EmbeddedViewport`
-  (`encode_frame` + `blit`) for UI compositors and window swapchains; low-level
-  `InstancedMeshPass`, `ShadowPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, and 3D
-  `RibbonPass`; 4× MSAA `OffscreenTarget` with RGBA8 readback, `BlitPass`, and headless
-  `GpuContext`.
+- **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`,
+  `LineSegments`, `Points`, `BoxGeometry` / `SphereGeometry` / `PlaneGeometry` / `CylinderGeometry` /
+  `ConeGeometry` / `TorusGeometry` / `CapsuleGeometry` / `Geometry::custom`, PBR-style
+  `StandardMaterial` presets (`gold`, `chrome`, `copper`, `obsidian`, `ceramic`, `amber_core`,
+  `glass`, …) with `Texture2D` albedo / normal / roughness / emissive maps, custom WGSL
+  `ShaderMaterial`, keyframe `AnimationMixer` (`Step`, `Linear`, `CubicSpline`, `crossfade`),
+  `MorphTarget` blend shapes, 64-joint `Skeleton` skinning, zero-dependency Wavefront `.obj`/`.mtl`
+  & glTF 2.0 / `.glb` loaders (`parse_glb`, `GltfAsset::instantiate_animated_into`), `AmbientLight` /
+  `HemisphereLight` / `DirectionalLight` / `PointLight` / `SpotLight` / `Fog`, `PerspectiveCamera` &
+  `OrthographicCamera`, 6-plane `Frustum` culling, and 12-bin SAH `Bvh` accelerated Möller–Trumbore
+  `Scene::pick_screen` / `Raycaster` picking (hit `uv`, `normal`, `face_index`). **No GPU required.**
+- **`relic-render`** — high-level auto-growing hardware-instanced `Renderer` (`renderer.render(...)`
+  & `renderer.render_with_composer(...)`) with 128-light PBR, 2D PCF shadow atlas (with per-slot
+  frustum culling keeping off-camera shadow casters live), 4-bone GPU `SkinnedMeshPass`, `Lod`
+  batching, camera frustum culling, `RenderStats` telemetry, back-to-front sorted transparency,
+  custom WGSL shaders, sprites, lines, wireframes, and GPU points; HDR `EffectComposer` (`Rgba16Float`,
+  hemisphere SSAO + bilateral blur, 5-mip Jimenez Bloom, ACES / AgX / Reinhard `ToneMapping`, and
+  FXAA 3.11); zero-copy `EmbeddedViewport` (`encode_frame` + `blit`, with built-in
+  `set_post_processing`) for UI compositors and window swapchains; 4× MSAA `OffscreenTarget` with
+  RGBA8 readback, `BlitPass`, and headless `GpuContext`.
 - **`relic-physics`** — deterministic 1D/3D damped springs (`SpringValue`, `SpringVec3`) and a
   spring-eased orbit/pan/zoom/fly-to `SpringCamera` (`orbit_by`, `pan_pixels`, `zoom_by`, `fly_to`).
   **No GPU required.**
@@ -140,6 +145,38 @@ scene.add_points(Points::new(
 // renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
 ```
 
+### Tier 2: glTF skeletal animation, LOD, frustum culling & HDR PostFX
+
+```rust
+use relic::prelude::*;
+
+let mut scene = Scene::new()
+    .with_directional_light(DirectionalLight::new(Vec3::new(-0.5, 0.9, 0.4), 1.3).with_cast_shadow(true));
+let mut mixer = AnimationMixer::new();
+
+// Load a rigged + animated glTF 2.0 binary (.glb) directly into Scene + AnimationMixer.
+let gltf = parse_glb(&glb_bytes)?;
+let instance = gltf.instantiate_animated_into(&mut scene, &mut mixer);
+if let Some(&clip) = instance.clips.first() {
+    mixer.play(clip);
+}
+mixer.update(1.0 / 60.0, &mut scene);
+
+// Add a 3-tier distance-switched LOD sculpture (hardware-instanced per active level).
+scene.add_lod(
+    Lod::new(StandardMaterial::gold())
+        .with_level(0.0, SphereGeometry::new(0.8, 64))
+        .with_level(12.0, SphereGeometry::new(0.8, 24))
+        .with_level(28.0, SphereGeometry::new(0.8, 10))
+        .with_xyz(3.0, 1.0, 0.0),
+);
+
+// Render through the HDR EffectComposer: SSAO + 5-mip Jimenez Bloom + ACES/AgX ToneMapping + FXAA.
+let mut composer = EffectComposer::new(&gpu.device, 1280, 720, 4, PostProcessConfig::default());
+renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &camera, &target);
+let stats = renderer.stats(); // draw_calls, triangles, culled_meshes, active_lods, active_lights, ...
+```
+
 ## Examples
 
 Launch the interactive 60–120fps 3D demo window (`just demo`, or via Cargo):
@@ -153,17 +190,21 @@ to blast a 24-cube 3D chunk outward with spin, gravity, and elastic neighbor sho
 shatters all 492 ingots, `[R]` magnetically spiral-rebuilds them left-to-right), or press `[2]`
 for the **6-Material PBR Showcase** and click any sphere (**Liquid Gold**, **Brushed Titanium**,
 **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly
-`SpringCamera` into a close-up inspection view. Press `[3]` for the **Tier 1 Lab**: textured,
-normal- and roughness-mapped torus / cylinder / cone / capsule sculptures casting PCF shadows
-under directional, spot, point, and hemisphere lights, sorted glass shells, an animated custom
-WGSL hologram, sprite beacons, a line grid with wireframe toggle, and an additive particle field.
+`SpringCamera` into a close-up inspection view. Press `[3]` for the **Tier 1 Lab** (up to 128
+dynamic lights & 250k GPU particles) or `[4]` for the **Tier 2 Lab**: an imported 4-bone `.glb`
+articulated kinetic arm flexing via `AnimationMixer` (`[C]` crossfades clips) and casting live PCF
+shadows across a 90° stepped SSAO plinth, an imported Wavefront `.obj`+`.mtl` crystal, a
+morph-target breathing orb, HDR emissive neon rings under Jimenez Bloom + ACES / AgX tone mapping +
+FXAA, 3-tier `Lod` colonnade pillars, and SAH `Bvh` high-poly picking (`[F3]` toggles live
+`RenderStats`).
 
 | Example | What it shows | Run |
 |---------|---------------|-----|
-| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: 492-ingot beveled liquid-gold **`RELIC`** sculpture with click-to-shatter / `[X]` shatter all / `[R]` spiral rebuild, 6-material PBR showcase & **Tier 1 Lab** (`[3]` / `--tier1`), `SpringCamera` orbit/pan/zoom/fly-to, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
+| [`scenes`](examples/scenes) | Shared GPU/UI-free scene suite (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`), `0..=128` lights & `0..=250k` particle stress engine, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
+| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app: **`RELIC`** sculpture, 6-material PBR showcase, **Tier 1 Lab** (`[3]` / `--tier1`) & **Tier 2 Lab** (`[4]` / `--tier2`, `B`/`O`/`T`/`F` live PostFX, `C` clip crossfade), `F3` `RenderStats`, plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --release` |
 | [`hello`](examples/hello) | High-level `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF shadows + ribbons) → PNG | `just hello` / `cargo run -p relic-example-hello --release` |
 | [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` blasts a 3D cluster + spring shockwave) → PNG | `just hero` / `cargo run -p relic-example-hero --release` |
-| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D [Rune](https://github.com/anomalyco/rune) UI with floating obsidian-glass HUD, live 60–120fps PBR Material Studio sliders, and the **Tier 1 Lab** with a live Möller–Trumbore raycast inspector | `just rune-embed` |
+| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D [Rune](https://github.com/anomalyco/rune) UI with floating obsidian-glass HUD, PBR Material Studio, **Tier 1 Lab** (`Lights` `0..=128` & `Particles` `0..=250k` stress sliders), **Tier 2 Lab** (**PostFX & Animation Studio** card), and `F3` 60-frame sparkline + `RenderStats` overlay | `just rune-embed` |
 
 See [`examples/README.md`](examples/README.md) for all controls and CLI flags.
 

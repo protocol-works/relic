@@ -1148,3 +1148,615 @@ fn cylinder_cone_torus_capsule_render_with_open_torus_hole_at_1x_and_4x_msaa() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Tier-2 End-to-End GPU Pixel Tests: Animated GLB + Skinning + PostFX + Culling + LOD
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn tier2_imported_glb_animated_skinned_morphed_mesh_casts_live_shadows() {
+    use relic_core::glam::Mat4;
+    use relic_core::{
+        AnimationMixer, GlbBuilder, ImportedAnimation, ImportedAnimationChannel,
+        ImportedChannelProperty, ImportedInterpolation, ImportedMorphTarget, ImportedNode,
+        ImportedSkin, parse_glb,
+    };
+
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (224_u32, 144_u32);
+
+    // Build a 2-bone articulated bar (height 2.0 along +Y, centered at (0, 1.0, 0)) with a
+    // bind-space tip-extension morph target, serialized into an in-memory binary .glb container.
+    let mut bar = box_mesh(Vec3::new(0.45, 2.0, 0.45));
+    for v in &mut bar.vertices {
+        v.pos[1] += 1.0;
+    }
+    let mut skin_joints = Vec::with_capacity(bar.vertices.len());
+    let mut skin_weights = Vec::with_capacity(bar.vertices.len());
+    let mut morph_deltas = Vec::with_capacity(bar.vertices.len());
+    for v in &bar.vertices {
+        if v.pos[1] >= 1.0 {
+            skin_joints.push([1, 0, 0, 0]);
+            skin_weights.push([1.0, 0.0, 0.0, 0.0]);
+            morph_deltas.push([0.0, 0.55, 0.0]);
+        } else {
+            skin_joints.push([0, 0, 0, 0]);
+            skin_weights.push([1.0, 0.0, 0.0, 0.0]);
+            morph_deltas.push([0.0, 0.0, 0.0]);
+        }
+    }
+
+    let mut builder = GlbBuilder::new();
+    let mat_idx = builder.add_standard_material(
+        "arm_gold",
+        &StandardMaterial::emissive_hex(0xffb830, 0.35).with_roughness(0.25),
+    );
+    let mesh_idx = builder.add_skinned_mesh(
+        "kinetic_arm",
+        bar,
+        Some(mat_idx),
+        skin_joints,
+        skin_weights,
+        vec![ImportedMorphTarget::new("extend_tip", morph_deltas)],
+        vec![0.0],
+    );
+    let elbow_idx = builder.add_node(ImportedNode::new(
+        "elbow",
+        Transform::from_xyz(0.0, 1.0, 0.0),
+    ));
+    let base_idx = builder
+        .add_node(ImportedNode::new("base", Transform::IDENTITY).with_children(vec![elbow_idx]));
+    let arm_node_idx = builder.add_node(
+        ImportedNode::new("arm_mesh", Transform::IDENTITY)
+            .with_mesh(mesh_idx)
+            .with_skin(0),
+    );
+    builder.set_root_nodes(vec![base_idx, arm_node_idx]);
+    builder.add_skin(ImportedSkin::new(
+        "arm_skin",
+        vec![base_idx, elbow_idx],
+        vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+        ],
+    ));
+
+    let q0 = Quat::IDENTITY;
+    let q_bend = Quat::from_rotation_z(-FRAC_PI_2);
+    builder.add_animation(ImportedAnimation::new(
+        "bend_over_floor",
+        vec![
+            ImportedAnimationChannel::new(
+                elbow_idx,
+                ImportedChannelProperty::Rotation,
+                ImportedInterpolation::Linear,
+                vec![0.0, 0.5],
+                vec![
+                    q0.x, q0.y, q0.z, q0.w, q_bend.x, q_bend.y, q_bend.z, q_bend.w,
+                ],
+            ),
+            ImportedAnimationChannel::new(
+                arm_node_idx,
+                ImportedChannelProperty::MorphWeights,
+                ImportedInterpolation::Linear,
+                vec![0.0, 0.5],
+                vec![0.0, 1.0],
+            ),
+        ],
+    ));
+
+    let glb = builder.build();
+    let asset = parse_glb(&glb).expect("parse rigged GLB");
+
+    let mut scene = Scene::new()
+        .with_background(0x05060a)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.14))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(0.0, 1.0, 0.08), 1.45)
+                .with_cast_shadow(true)
+                .with_shadow_extent(4.5),
+        );
+    scene.add_mesh(Mesh::new(
+        PlaneGeometry::new(10.0, 10.0),
+        StandardMaterial::dielectric_hex(0x9a9ea8, 0.85),
+    ));
+
+    let mut mixer = AnimationMixer::new();
+    let inst = asset.instantiate_animated_into(&mut scene, &mut mixer);
+    assert_eq!(inst.skinned_nodes.len(), 1);
+
+    let cam = PerspectiveCamera::new(0.62, w as f32 / h as f32, 0.1, 40.0)
+        .look_at(Vec3::new(0.55, 2.35, 4.8), Vec3::new(0.55, 0.65, 0.0))
+        .into_camera();
+
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+
+    // Frame A: bind pose (arm stands straight up at x = 0).
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let stats_bind = renderer.stats();
+    assert_eq!(stats_bind.shadow_tiles, 1);
+    assert_eq!(stats_bind.instances, 2);
+    let frame_bind = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("bind readback"),
+    };
+
+    // Advance AnimationMixer to t = 0.5s (`play_once` clamps cleanly at the end of the 0.5s clip
+    // rather than wrapping `0.5 % 0.5 -> 0.0` in `LoopMode::Loop`): elbow bends -90 deg over +X
+    // and morph target extends tip to x = 1.55!
+    mixer.play_once(inst.clips[0]);
+    mixer.update(0.5, &mut scene);
+
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let frame_posed = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("posed readback"),
+    };
+
+    // 1. Deformed morphed tip at (1.32, 1.0, 0.22) is now occupied by the golden skinned arm!
+    let tip_world = Vec3::new(1.32, 1.0, 0.22);
+    let tip_before = frame_bind.at(&cam, tip_world, 1);
+    let tip_after = frame_posed.at(&cam, tip_world, 1);
+    assert!(
+        tip_after[0] > tip_after[2] + 80.0 && (tip_before[0] - tip_before[2]).abs() < 25.0,
+        "animated + morphed GLB arm tip must transition from neutral floor to warm gold at {tip_world}: before={tip_before:?}, after={tip_after:?}"
+    );
+
+    // 2. Floor point beneath the bent horizontal arm (1.05, 0.0, -0.08) now receives a live PCF shadow!
+    let floor_under_arm = Vec3::new(1.05, 0.0, -0.08);
+    let floor_before = luma(frame_bind.at(&cam, floor_under_arm, 2));
+    let floor_after = luma(frame_posed.at(&cam, floor_under_arm, 2));
+    assert!(
+        floor_after + 18.0 < floor_before,
+        "bent SkinnedMesh must cast a live PCF shadow onto floor: unshadowed={floor_before:.1}, shadowed={floor_after:.1}"
+    );
+}
+
+#[test]
+fn tier2_renderer_composer_and_embedded_viewport_postfx_bloom_ssao_tonemap_fxaa() {
+    use relic_render::{BloomConfig, EffectComposer, PostProcessConfig, SsaoConfig, ToneMapping};
+
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (192_u32, 128_u32);
+    let out_formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let output = OffscreenTarget::new(&gpu.device, w, h, out_formats);
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let mut composer = EffectComposer::default_hdr(&gpu.device, w, h);
+
+    // 1. HDR Bloom halo + ACES vs AgX highlight desaturation.
+    let mut glow_scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.05));
+    glow_scene.add_mesh(Mesh::new(
+        SphereGeometry::new(0.45, 32),
+        StandardMaterial::emissive_hex(0xff2810, 6.5),
+    ));
+    let glow_cam = PerspectiveCamera::new(0.6, w as f32 / h as f32, 0.1, 30.0)
+        .look_at(Vec3::new(0.0, 0.0, 3.6), Vec3::ZERO)
+        .into_camera();
+
+    composer.set_config(PostProcessConfig::new().without_bloom().without_ssao());
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &glow_scene,
+        &glow_cam,
+        &output,
+    );
+    let no_bloom = Frame {
+        w,
+        h,
+        rgba: output.read_rgba(&gpu.device, &gpu.queue).expect("no_bloom"),
+    };
+
+    composer.set_config(
+        PostProcessConfig::new().without_ssao().with_bloom(
+            BloomConfig::default()
+                .with_threshold(0.7)
+                .with_intensity(0.95),
+        ),
+    );
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &glow_scene,
+        &glow_cam,
+        &output,
+    );
+    let with_bloom = Frame {
+        w,
+        h,
+        rgba: output
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("with_bloom"),
+    };
+
+    // Sample outside the sphere silhouette (x = 0.62 > r = 0.45): Bloom halo illuminates background!
+    let halo_pt = Vec3::new(0.62, 0.0, 0.0);
+    let halo_off = luma(no_bloom.at(&glow_cam, halo_pt, 2));
+    let halo_on = luma(with_bloom.at(&glow_cam, halo_pt, 2));
+    assert!(
+        halo_on > halo_off + 12.0,
+        "HDR Bloom must produce a glowing halo outside emitter silhouette: off={halo_off:.1}, on={halo_on:.1}"
+    );
+
+    // ACES vs AgX on intense saturated red HDR core: AgX desaturates bright highlights more smoothly
+    // (lifting green/blue channels relative to ACES).
+    composer.set_config(
+        PostProcessConfig::new()
+            .without_bloom()
+            .without_ssao()
+            .with_tone_mapping(ToneMapping::Aces),
+    );
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &glow_scene,
+        &glow_cam,
+        &output,
+    );
+    let aces_px = Frame {
+        w,
+        h,
+        rgba: output.read_rgba(&gpu.device, &gpu.queue).expect("aces"),
+    }
+    .at(&glow_cam, Vec3::ZERO, 2);
+
+    composer.set_config(
+        PostProcessConfig::new()
+            .without_bloom()
+            .without_ssao()
+            .with_tone_mapping(ToneMapping::AgX),
+    );
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &glow_scene,
+        &glow_cam,
+        &output,
+    );
+    let agx_px = Frame {
+        w,
+        h,
+        rgba: output.read_rgba(&gpu.device, &gpu.queue).expect("agx"),
+    }
+    .at(&glow_cam, Vec3::ZERO, 2);
+    assert!(
+        (aces_px[1] - agx_px[1]).abs() > 8.0 || (aces_px[2] - agx_px[2]).abs() > 8.0,
+        "ACES and AgX tone mapping must produce distinct highlight chroma: aces={aces_px:?}, agx={agx_px:?}"
+    );
+
+    // 2. SSAO concave 90-degree architectural crease darkening.
+    let mut crease_scene = Scene::new()
+        .with_background(0x101218)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.95))
+        .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0))
+        .with_environment_intensity(0.0)
+        .with_box_bevel(0.0);
+    let matte = StandardMaterial::dielectric_hex(0xd8dce4, 1.0).with_rim(0.0);
+    // Horizontal floor slab + vertical back wall meeting along the concave crease (y = 0, z = 0).
+    crease_scene
+        .add_mesh(Mesh::new(BoxGeometry::new(6.0, 0.4, 6.0), matte).with_xyz(0.0, -0.2, 1.5));
+    crease_scene
+        .add_mesh(Mesh::new(BoxGeometry::new(6.0, 4.0, 0.4), matte).with_xyz(0.0, 1.8, -0.2));
+    let crease_cam = PerspectiveCamera::new(0.65, w as f32 / h as f32, 0.1, 25.0)
+        .look_at(Vec3::new(0.0, 1.7, 3.6), Vec3::new(0.0, 0.35, 0.0))
+        .into_camera();
+
+    composer.set_config(PostProcessConfig::new().without_bloom().without_ssao());
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &crease_scene,
+        &crease_cam,
+        &output,
+    );
+    let no_ssao = Frame {
+        w,
+        h,
+        rgba: output.read_rgba(&gpu.device, &gpu.queue).expect("no_ssao"),
+    };
+
+    composer.set_config(
+        PostProcessConfig::new()
+            .without_bloom()
+            .with_ssao(SsaoConfig::default().with_radius(0.75).with_intensity(1.85)),
+    );
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &crease_scene,
+        &crease_cam,
+        &output,
+    );
+    let with_ssao = Frame {
+        w,
+        h,
+        rgba: output
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("with_ssao"),
+    };
+    let crease_pt = Vec3::new(0.0, 0.06, 0.06);
+    let crease_luma_off = luma(no_ssao.at(&crease_cam, crease_pt, 2));
+    let crease_luma_on = luma(with_ssao.at(&crease_cam, crease_pt, 2));
+    assert!(
+        crease_luma_on + 10.0 < crease_luma_off,
+        "SSAO must darken 90-degree concave step crease: off={crease_luma_off:.1}, on={crease_luma_on:.1}"
+    );
+
+    // 3. FXAA 3.11 edge smoothing on a 1x-sampled tilted high-contrast bar + EmbeddedViewport PostFX blit.
+    let mut diag_scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    diag_scene.add_mesh(
+        Mesh::new(
+            BoxGeometry::new(0.45, 3.4, 0.2),
+            StandardMaterial::emissive_hex(0xffffff, 2.2),
+        )
+        .with_rotation(Quat::from_rotation_z(0.42)),
+    );
+    let mut composer_1x = EffectComposer::new(&gpu.device, w, h, 1);
+    composer_1x.set_config(
+        PostProcessConfig::new()
+            .without_bloom()
+            .without_ssao()
+            .without_fxaa(),
+    );
+    renderer.render_with_composer(
+        &mut composer_1x,
+        &gpu.device,
+        &gpu.queue,
+        &diag_scene,
+        &glow_cam,
+        &output,
+    );
+    let raw_1x = output.read_rgba(&gpu.device, &gpu.queue).expect("raw_1x");
+
+    composer_1x.set_config(
+        PostProcessConfig::new()
+            .without_bloom()
+            .without_ssao()
+            .with_fxaa(true),
+    );
+    renderer.render_with_composer(
+        &mut composer_1x,
+        &gpu.device,
+        &gpu.queue,
+        &diag_scene,
+        &glow_cam,
+        &output,
+    );
+    let fxaa_1x = output.read_rgba(&gpu.device, &gpu.queue).expect("fxaa_1x");
+
+    let count_mid_grays = |rgba: &[u8]| {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| (24..=230).contains(&px[0]))
+            .count()
+    };
+    assert!(
+        count_mid_grays(&fxaa_1x) > count_mid_grays(&raw_1x) + 25,
+        "FXAA must smooth jagged 1x diagonal edges with intermediate anti-aliased pixels (raw={}, fxaa={})",
+        count_mid_grays(&raw_1x),
+        count_mid_grays(&fxaa_1x),
+    );
+
+    // 4. EmbeddedViewport zero-copy PostFX pipeline.
+    let mut viewport = EmbeddedViewport::new(&gpu.device);
+    viewport.set_post_processing(Some(
+        PostProcessConfig::new().without_ssao().with_bloom(
+            BloomConfig::default()
+                .with_threshold(0.7)
+                .with_intensity(0.95),
+        ),
+    ));
+    assert!(viewport.post_processing().is_some());
+    viewport.post_processing_mut().expect("postfx").exposure = 1.15;
+
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    viewport.encode_frame(
+        &gpu.device,
+        &gpu.queue,
+        &mut enc,
+        &glow_scene,
+        &glow_cam,
+        w,
+        h,
+        output.formats().color,
+    );
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vp-postfx-blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output.resolve_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        assert!(viewport.blit(
+            &gpu.queue,
+            &mut pass,
+            [0.0, 0.0, w as f32, h as f32],
+            [w as f32, h as f32],
+            output.formats().color,
+            false,
+        ));
+    }
+    gpu.queue.submit([enc.finish()]);
+    let vp_frame = Frame {
+        w,
+        h,
+        rgba: output
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("vp_postfx"),
+    };
+    assert_eq!(viewport.stats().instances, 1);
+    assert!(
+        luma(vp_frame.at(&glow_cam, halo_pt, 2)) > halo_off + 12.0,
+        "EmbeddedViewport with PostProcessConfig must blit HDR Bloom halo cleanly"
+    );
+}
+
+#[test]
+fn tier2_frustum_culling_preserves_offcamera_shadows_and_lod_switches_by_distance() {
+    use relic_core::Lod;
+
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (192_u32, 128_u32);
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+
+    // Part A: Camera looks forward at visible floor around z = -1.0 from eye = (0, 1.5, 4.0).
+    // 4 meshes sit behind the camera (z = +14.0), AND an elevated shadow-casting awning sits high
+    // above the camera's top frustum plane at (0.0, 4.8, -0.2) — completely outside the camera
+    // frustum, yet casting a directional sun shadow straight down onto (0.0, 0.0, -1.16) on screen!
+    let build_cull_scene = |offcamera_casts_shadow: bool| {
+        let mut scene = Scene::new()
+            .with_background(0x05060a)
+            .with_environment_intensity(0.2)
+            .with_ambient_light(AmbientLight::new(0xffffff, 0.10))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(0.0, 1.0, 0.2), 1.6)
+                    .with_cast_shadow(true)
+                    .with_shadow_extent(7.0),
+            );
+        scene.add_mesh(Mesh::new(
+            PlaneGeometry::new(12.0, 12.0),
+            StandardMaterial::dielectric_hex(0x9ca0aa, 0.88),
+        ));
+        for i in 0..4 {
+            scene.add_mesh(
+                Mesh::new(BoxGeometry::cube(0.8), StandardMaterial::gold()).with_xyz(
+                    (i as f32 - 1.5) * 2.0,
+                    1.0,
+                    14.0,
+                ),
+            );
+        }
+        // Overhead off-camera shadow caster (outside top camera frustum plane!).
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(1.8, 0.3, 1.8),
+                StandardMaterial::obsidian(),
+            )
+            .with_xyz(0.0, 4.8, -0.2)
+            .with_cast_shadow(offcamera_casts_shadow),
+        );
+        scene
+    };
+
+    let cull_cam = PerspectiveCamera::new(0.55, w as f32 / h as f32, 0.1, 50.0)
+        .look_at(Vec3::new(0.0, 1.35, 4.2), Vec3::new(0.0, 0.0, -1.2))
+        .into_camera();
+
+    let scene_with_caster = build_cull_scene(true);
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        &scene_with_caster,
+        &cull_cam,
+        &target,
+    );
+    let stats_cull = renderer.stats();
+    assert_eq!(
+        stats_cull.culled_meshes, 5,
+        "4 behind-camera boxes + 1 overhead off-camera shadow caster must all be camera-frustum culled"
+    );
+    assert_eq!(
+        stats_cull.instances, 1,
+        "only the visible floor plane should be drawn in the camera pass"
+    );
+    let shadowed_frame = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("shadowed_cull"),
+    };
+
+    let scene_no_caster = build_cull_scene(false);
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        &scene_no_caster,
+        &cull_cam,
+        &target,
+    );
+    let lit_frame = Frame {
+        w,
+        h,
+        rgba: target.read_rgba(&gpu.device, &gpu.queue).expect("lit_cull"),
+    };
+
+    let shadow_spot = Vec3::new(0.0, 0.0, -1.16);
+    let luma_with_offcamera_caster = luma(shadowed_frame.at(&cull_cam, shadow_spot, 2));
+    let luma_without_caster = luma(lit_frame.at(&cull_cam, shadow_spot, 2));
+    assert!(
+        luma_with_offcamera_caster + 20.0 < luma_without_caster,
+        "off-camera shadow caster must still cast shadow into view: with_caster={luma_with_offcamera_caster:.1}, without={luma_without_caster:.1}"
+    );
+
+    // Part B: 3-tier discrete distance LOD switching reduces rendered triangle count with distance.
+    let mut lod_scene = Scene::new()
+        .with_background(0x05060a)
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(0.3, 0.9, 0.5), 1.2).with_cast_shadow(false),
+        );
+    lod_scene.add_lod(
+        Lod::new(StandardMaterial::gold())
+            .add_level(0.0, TorusGeometry::new(0.9, 0.28, 36, 64))
+            .add_level(8.0, TorusGeometry::new(0.9, 0.28, 14, 24))
+            .add_level(18.0, BoxGeometry::cube(1.4)),
+    );
+
+    let cam_at = |dist: f32| {
+        PerspectiveCamera::new(0.6, w as f32 / h as f32, 0.1, 80.0)
+            .look_at(Vec3::new(0.0, 0.4, dist), Vec3::ZERO)
+            .into_camera()
+    };
+
+    renderer.render(&gpu.device, &gpu.queue, &lod_scene, &cam_at(4.0), &target);
+    let stats_close = renderer.stats();
+    renderer.render(&gpu.device, &gpu.queue, &lod_scene, &cam_at(12.0), &target);
+    let stats_mid = renderer.stats();
+    renderer.render(&gpu.device, &gpu.queue, &lod_scene, &cam_at(24.0), &target);
+    let stats_far = renderer.stats();
+
+    assert_eq!(stats_close.active_lods, 1);
+    assert_eq!(stats_mid.active_lods, 1);
+    assert_eq!(stats_far.active_lods, 1);
+    assert!(
+        stats_close.triangles > stats_mid.triangles && stats_mid.triangles > stats_far.triangles,
+        "LOD triangle count must step down across [close={}, mid={}, far={}]",
+        stats_close.triangles,
+        stats_mid.triangles,
+        stats_far.triangles,
+    );
+}

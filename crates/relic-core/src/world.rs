@@ -8,6 +8,7 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 use crate::camera::{Camera, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::geometry::{Geometry, MeshData};
+use crate::lod::{Lod, LodEntry};
 use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
     SpotLight, StandardMaterial,
@@ -44,6 +45,8 @@ pub struct Mesh {
     pub cast_shadow: bool,
     /// Whether this mesh receives shadows from shadow-casting lights (default `true`).
     pub receive_shadow: bool,
+    /// Whether camera frustum culling may skip this mesh when offscreen (default `true`).
+    pub frustum_culled: bool,
 }
 
 impl Mesh {
@@ -60,6 +63,7 @@ impl Mesh {
             pickable: true,
             cast_shadow: true,
             receive_shadow: true,
+            frustum_culled: true,
         }
     }
 
@@ -76,6 +80,7 @@ impl Mesh {
             pickable: true,
             cast_shadow: true,
             receive_shadow: true,
+            frustum_culled: true,
         }
     }
 
@@ -168,6 +173,13 @@ impl Mesh {
         self.receive_shadow = receive_shadow;
         self
     }
+
+    /// Controls whether camera frustum culling may skip this mesh when offscreen.
+    #[must_use]
+    pub fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
+        self.frustum_culled = frustum_culled;
+        self
+    }
 }
 
 /// Stored mesh attachment for a node in [`Scene`].
@@ -193,6 +205,8 @@ pub struct MeshEntry {
     pub cast_shadow: bool,
     /// Whether this mesh receives shadows.
     pub receive_shadow: bool,
+    /// Whether camera frustum culling applies to this mesh.
+    pub frustum_culled: bool,
 }
 
 impl MeshEntry {
@@ -204,18 +218,21 @@ impl MeshEntry {
             .map_or(self.material.double_sided, |s| s.double_sided)
     }
 
+    /// Whether [`Self::morph_targets`] is non-empty and at least one weight has `|w| > 1e-6`.
+    #[inline]
+    pub fn has_active_morphs(&self) -> bool {
+        !self.morph_targets.is_empty()
+            && self
+                .morph_targets
+                .iter()
+                .zip(self.morph_weights.iter())
+                .any(|(_, &w)| w.is_finite() && w.abs() > 1e-6)
+    }
+
     /// Materializes a morph-deformed [`MeshData`] when [`Self::morph_targets`] is non-empty and
     /// at least one target weight is non-zero (`|w| > 1e-6`); returns `None` when unmorphed.
     pub fn morphed_mesh_data(&self) -> Option<MeshData> {
-        if self.morph_targets.is_empty() {
-            return None;
-        }
-        let any_active = self
-            .morph_targets
-            .iter()
-            .zip(self.morph_weights.iter())
-            .any(|(_, &w)| w.is_finite() && w.abs() > 1e-6);
-        if !any_active {
+        if !self.has_active_morphs() {
             return None;
         }
         let base = self.geometry.to_mesh_data();
@@ -256,6 +273,8 @@ pub struct Sprite {
     /// Whether [`Scene::pick`] includes this sprite as a bounding sphere (`true` by default; pass
     /// `.with_pickable(false)` for decorative glow halos).
     pub pickable: bool,
+    /// Whether camera frustum culling may skip this sprite when offscreen (default `true`).
+    pub frustum_culled: bool,
 }
 
 impl Sprite {
@@ -273,6 +292,7 @@ impl Sprite {
             depth_write: false,
             cylindrical: false,
             pickable: true,
+            frustum_culled: true,
         }
     }
 
@@ -380,6 +400,13 @@ impl Sprite {
         self.pickable = pickable;
         self
     }
+
+    /// Controls whether camera frustum culling may skip this sprite when offscreen.
+    #[must_use]
+    pub fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
+        self.frustum_culled = frustum_culled;
+        self
+    }
 }
 
 /// Stored sprite attachment for a node in [`Scene`].
@@ -405,6 +432,8 @@ pub struct SpriteEntry {
     pub cylindrical: bool,
     /// Whether [`Scene::pick`] tests this sprite.
     pub pickable: bool,
+    /// Whether camera frustum culling applies to this sprite.
+    pub frustum_culled: bool,
 }
 
 /// One colored endpoint vertex of a [`LineSegments`] object.
@@ -942,6 +971,7 @@ pub struct Scene {
     graph: SceneGraph,
     meshes: Vec<MeshEntry>,
     skinned_meshes: Vec<SkinnedMeshEntry>,
+    lods: Vec<LodEntry>,
     sprites: Vec<SpriteEntry>,
     lines: Vec<LineEntry>,
     points: Vec<PointsEntry>,
@@ -981,6 +1011,7 @@ impl Scene {
             graph: SceneGraph::new(),
             meshes: Vec::new(),
             skinned_meshes: Vec::new(),
+            lods: Vec::new(),
             sprites: Vec::new(),
             lines: Vec::new(),
             points: Vec::new(),
@@ -1177,11 +1208,16 @@ impl Scene {
         self.push_mesh_entry(Some(parent), mesh)
     }
 
-    fn push_mesh_entry(&mut self, parent: Option<Group>, mut mesh: Mesh) -> NodeId {
+    fn push_mesh_entry(&mut self, parent: Option<Group>, mesh: Mesh) -> NodeId {
         let node = match parent {
-            Some(p) => self.graph.add_child(p, mesh.name, mesh.transform),
-            None => self.graph.add_root(mesh.name, mesh.transform),
+            Some(p) => self.graph.add_child(p, &mesh.name, mesh.transform),
+            None => self.graph.add_root(&mesh.name, mesh.transform),
         };
+        self.attach_mesh_on_node(node, mesh);
+        node
+    }
+
+    pub(crate) fn attach_mesh_on_node(&mut self, node: NodeId, mut mesh: Mesh) {
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
         }
@@ -1196,8 +1232,8 @@ impl Scene {
             pickable: mesh.pickable,
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
+            frustum_culled: mesh.frustum_culled,
         });
-        node
     }
 
     /// Adds a root [`SkinnedMesh`] and returns its [`NodeId`].
@@ -1210,11 +1246,16 @@ impl Scene {
         self.push_skinned_mesh_entry(Some(parent), mesh)
     }
 
-    fn push_skinned_mesh_entry(&mut self, parent: Option<Group>, mut mesh: SkinnedMesh) -> NodeId {
+    fn push_skinned_mesh_entry(&mut self, parent: Option<Group>, mesh: SkinnedMesh) -> NodeId {
         let node = match parent {
-            Some(p) => self.graph.add_child(p, mesh.name, mesh.transform),
-            None => self.graph.add_root(mesh.name, mesh.transform),
+            Some(p) => self.graph.add_child(p, &mesh.name, mesh.transform),
+            None => self.graph.add_root(&mesh.name, mesh.transform),
         };
+        self.attach_skinned_mesh_on_node(node, mesh);
+        node
+    }
+
+    pub(crate) fn attach_skinned_mesh_on_node(&mut self, node: NodeId, mut mesh: SkinnedMesh) {
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
         }
@@ -1231,8 +1272,8 @@ impl Scene {
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             pickable: mesh.pickable,
+            frustum_culled: mesh.frustum_culled,
         });
-        node
     }
 
     /// Registered skinned meshes.
@@ -1253,6 +1294,45 @@ impl Scene {
     /// Removes all [`SkinnedMeshEntry`] attachments (preserving vector capacity).
     pub fn clear_skinned_meshes(&mut self) {
         self.skinned_meshes.clear();
+    }
+
+    /// Adds a root [`Lod`] multi-resolution object and returns its [`NodeId`].
+    pub fn add_lod(&mut self, lod: Lod) -> NodeId {
+        self.push_lod_entry(None, lod)
+    }
+
+    /// Adds a [`Lod`] multi-resolution object as a child of `parent` and returns its [`NodeId`].
+    pub fn add_lod_to(&mut self, parent: Group, lod: Lod) -> NodeId {
+        self.push_lod_entry(Some(parent), lod)
+    }
+
+    fn push_lod_entry(&mut self, parent: Option<Group>, lod: Lod) -> NodeId {
+        let node = match parent {
+            Some(p) => self.graph.add_child(p, &lod.name, lod.transform),
+            None => self.graph.add_root(&lod.name, lod.transform),
+        };
+        self.lods.push(lod.into_entry(node));
+        node
+    }
+
+    /// Registered multi-resolution [`LodEntry`] objects.
+    pub fn lods(&self) -> &[LodEntry] {
+        &self.lods
+    }
+
+    /// Looks up the [`LodEntry`] attached to `id`.
+    pub fn lod(&self, id: NodeId) -> Option<&LodEntry> {
+        self.lods.iter().find(|l| l.node == id)
+    }
+
+    /// Mutable access to the [`LodEntry`] attached to `id`.
+    pub fn lod_mut(&mut self, id: NodeId) -> Option<&mut LodEntry> {
+        self.lods.iter_mut().find(|l| l.node == id)
+    }
+
+    /// Removes all [`LodEntry`] attachments (preserving vector capacity).
+    pub fn clear_lods(&mut self) {
+        self.lods.clear();
     }
 
     /// Adds a root [`Sprite`] billboard and returns its [`NodeId`].
@@ -1281,6 +1361,7 @@ impl Scene {
             depth_write: sprite.depth_write,
             cylindrical: sprite.cylindrical,
             pickable: sprite.pickable,
+            frustum_culled: sprite.frustum_culled,
         });
         node
     }
@@ -1416,15 +1497,18 @@ impl Scene {
         self.graph.set_visible(id, visible)
     }
 
-    /// Mutates the [`StandardMaterial`] of the mesh or skinned mesh attached to `id`.
+    /// Mutates the [`StandardMaterial`] of the mesh, skinned mesh, or LOD object attached to `id`.
     pub fn material_mut(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
         if let Some(m) = self.meshes.iter_mut().find(|m| m.node == id) {
             return Some(&mut m.material);
         }
-        self.skinned_meshes
+        if let Some(s) = self.skinned_meshes.iter_mut().find(|s| s.node == id) {
+            return Some(&mut s.material);
+        }
+        self.lods
             .iter_mut()
-            .find(|s| s.node == id)
-            .map(|s| &mut s.material)
+            .find(|l| l.node == id)
+            .map(|l| &mut l.material)
     }
 
     /// Updates morph-target weights on the [`MeshEntry`] or [`SkinnedMeshEntry`] attached to `id`,
@@ -1507,53 +1591,33 @@ impl Scene {
                 ));
                 continue;
             }
-            match &entry.geometry {
-                Geometry::Sphere { radius, .. } => {
-                    let (scale, rot, pos) = world.to_scale_rotation_translation();
-                    let abs_scale = scale.abs();
-                    let uniform = (abs_scale.max_element() - abs_scale.min_element()) <= 1e-5;
-                    let unrotated = rot.angle_between(Quat::IDENTITY) <= 1e-5;
-                    if uniform && unrotated {
-                        caster.push(Collider::sphere(
-                            entry.node,
-                            pos,
-                            radius.abs() * abs_scale.x,
-                        ));
-                    } else {
-                        caster.push(Collider::ellipsoid(entry.node, radius.abs(), world));
-                    }
-                }
-                Geometry::Box(size) => {
-                    caster.push(Collider::obb(entry.node, size.abs() * 0.5, world));
-                }
-                Geometry::Plane(ext) => {
-                    caster.push(Collider::plane_quad(
-                        entry.node,
-                        ext.abs() * 0.5,
-                        world,
-                        double_sided,
-                    ));
-                }
-                Geometry::Custom(mesh_arc) => {
-                    caster.push(Collider::mesh(
-                        entry.node,
-                        Arc::clone(mesh_arc),
-                        world,
-                        double_sided,
-                    ));
-                }
-                Geometry::Cylinder { .. }
-                | Geometry::Cone { .. }
-                | Geometry::Torus { .. }
-                | Geometry::Capsule { .. } => {
-                    caster.push(Collider::mesh(
-                        entry.node,
-                        Arc::new(entry.geometry.to_mesh_data()),
-                        world,
-                        double_sided,
-                    ));
-                }
+            push_geometry_collider(
+                &mut caster,
+                entry.node,
+                &entry.geometry,
+                world,
+                double_sided,
+            );
+        }
+
+        for lod in &self.lods {
+            if !lod.pickable || !self.graph.world_visible(lod.node) {
+                continue;
             }
+            let Some((_, geometry)) = lod.select_level_at_distance(0.0) else {
+                continue;
+            };
+            let world = worlds
+                .get(lod.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            push_geometry_collider(
+                &mut caster,
+                lod.node,
+                geometry,
+                world,
+                lod.material.double_sided,
+            );
         }
 
         for skinned in &self.skinned_meshes {
@@ -1623,64 +1687,7 @@ impl Scene {
                     .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
                     .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
             } else {
-                match &entry.geometry {
-                    Geometry::Sphere { radius, .. } => {
-                        let (scale, rot, pos) = world.to_scale_rotation_translation();
-                        let abs_scale = scale.abs();
-                        let uniform = (abs_scale.max_element() - abs_scale.min_element()) <= 1e-5;
-                        let unrotated = rot.angle_between(Quat::IDENTITY) <= 1e-5;
-                        let shape = if uniform && unrotated {
-                            ColliderShape::Sphere {
-                                center: pos,
-                                radius: radius.abs() * abs_scale.x,
-                            }
-                        } else {
-                            ColliderShape::Ellipsoid {
-                                radius: radius.abs(),
-                                world,
-                            }
-                        };
-                        shape.raycast_hit(ray)
-                    }
-                    Geometry::Box(size) => ColliderShape::Obb {
-                        half_extents: size.abs() * 0.5,
-                        world,
-                    }
-                    .raycast_hit(ray),
-                    Geometry::Plane(ext) => ColliderShape::PlaneQuad {
-                        half_extents: ext.abs() * 0.5,
-                        world,
-                        double_sided,
-                    }
-                    .raycast_hit(ray),
-                    Geometry::Custom(mesh_arc) => {
-                        let Some(local_aabb) = mesh_arc.local_aabb() else {
-                            continue;
-                        };
-                        if !pierces_local_aabb_closer(ray, &local_aabb, world, best.as_ref()) {
-                            continue;
-                        }
-                        mesh_arc
-                            .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
-                            .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
-                    }
-                    Geometry::Cylinder { .. }
-                    | Geometry::Cone { .. }
-                    | Geometry::Torus { .. }
-                    | Geometry::Capsule { .. } => {
-                        let Some(local_aabb) = entry.geometry.local_aabb() else {
-                            continue;
-                        };
-                        if !pierces_local_aabb_closer(ray, &local_aabb, world, best.as_ref()) {
-                            continue;
-                        }
-                        entry
-                            .geometry
-                            .to_mesh_data()
-                            .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
-                            .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
-                    }
-                }
+                raycast_geometry_entry(&entry.geometry, world, double_sided, ray, best.as_ref())
             };
 
             if let Some((distance, normal, uv, face_index)) = candidate
@@ -1688,6 +1695,37 @@ impl Scene {
             {
                 best = Some(RayHit {
                     tag: entry.node,
+                    distance,
+                    point: ray.at(distance),
+                    normal,
+                    uv,
+                    face_index,
+                });
+            }
+        }
+
+        for lod in &self.lods {
+            if !lod.pickable || !self.graph.world_visible(lod.node) {
+                continue;
+            }
+            let world = worlds
+                .get(lod.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let world_pos = world.w_axis.truncate();
+            let Some((_, geometry)) = lod.select_level(ray.origin, world_pos) else {
+                continue;
+            };
+            if let Some((distance, normal, uv, face_index)) = raycast_geometry_entry(
+                geometry,
+                world,
+                lod.material.double_sided,
+                ray,
+                best.as_ref(),
+            ) && best.is_none_or(|bh| distance < bh.distance)
+            {
+                best = Some(RayHit {
+                    tag: lod.node,
                     distance,
                     point: ray.at(distance),
                     normal,
@@ -1770,6 +1808,120 @@ impl Scene {
         height: f32,
     ) -> Option<RayHit<NodeId>> {
         self.pick(&camera.screen_ray(sx, sy, width, height))
+    }
+}
+
+fn push_geometry_collider(
+    caster: &mut Raycaster<NodeId>,
+    node: NodeId,
+    geometry: &Geometry,
+    world: Mat4,
+    double_sided: bool,
+) {
+    match geometry {
+        Geometry::Sphere { radius, .. } => {
+            let (scale, rot, pos) = world.to_scale_rotation_translation();
+            let abs_scale = scale.abs();
+            let uniform = (abs_scale.max_element() - abs_scale.min_element()) <= 1e-5;
+            let unrotated = rot.angle_between(Quat::IDENTITY) <= 1e-5;
+            if uniform && unrotated {
+                caster.push(Collider::sphere(node, pos, radius.abs() * abs_scale.x));
+            } else {
+                caster.push(Collider::ellipsoid(node, radius.abs(), world));
+            }
+        }
+        Geometry::Box(size) => {
+            caster.push(Collider::obb(node, size.abs() * 0.5, world));
+        }
+        Geometry::Plane(ext) => {
+            caster.push(Collider::plane_quad(
+                node,
+                ext.abs() * 0.5,
+                world,
+                double_sided,
+            ));
+        }
+        Geometry::Custom(mesh_arc) => {
+            caster.push(Collider::mesh(
+                node,
+                Arc::clone(mesh_arc),
+                world,
+                double_sided,
+            ));
+        }
+        Geometry::Cylinder { .. }
+        | Geometry::Cone { .. }
+        | Geometry::Torus { .. }
+        | Geometry::Capsule { .. } => {
+            caster.push(Collider::mesh(
+                node,
+                Arc::new(geometry.to_mesh_data()),
+                world,
+                double_sided,
+            ));
+        }
+    }
+}
+
+fn raycast_geometry_entry(
+    geometry: &Geometry,
+    world: Mat4,
+    double_sided: bool,
+    ray: &Ray,
+    best: Option<&RayHit<NodeId>>,
+) -> Option<(f32, Vec3, Vec2, Option<usize>)> {
+    match geometry {
+        Geometry::Sphere { radius, .. } => {
+            let (scale, rot, pos) = world.to_scale_rotation_translation();
+            let abs_scale = scale.abs();
+            let uniform = (abs_scale.max_element() - abs_scale.min_element()) <= 1e-5;
+            let unrotated = rot.angle_between(Quat::IDENTITY) <= 1e-5;
+            let shape = if uniform && unrotated {
+                ColliderShape::Sphere {
+                    center: pos,
+                    radius: radius.abs() * abs_scale.x,
+                }
+            } else {
+                ColliderShape::Ellipsoid {
+                    radius: radius.abs(),
+                    world,
+                }
+            };
+            shape.raycast_hit(ray)
+        }
+        Geometry::Box(size) => ColliderShape::Obb {
+            half_extents: size.abs() * 0.5,
+            world,
+        }
+        .raycast_hit(ray),
+        Geometry::Plane(ext) => ColliderShape::PlaneQuad {
+            half_extents: ext.abs() * 0.5,
+            world,
+            double_sided,
+        }
+        .raycast_hit(ray),
+        Geometry::Custom(mesh_arc) => {
+            let local_aabb = mesh_arc.local_aabb()?;
+            if !pierces_local_aabb_closer(ray, &local_aabb, world, best) {
+                return None;
+            }
+            mesh_arc
+                .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
+                .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+        }
+        Geometry::Cylinder { .. }
+        | Geometry::Cone { .. }
+        | Geometry::Torus { .. }
+        | Geometry::Capsule { .. } => {
+            let local_aabb = geometry.local_aabb()?;
+            if !pierces_local_aabb_closer(ray, &local_aabb, world, best) {
+                return None;
+            }
+            geometry
+                .to_mesh_data()
+                .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
+                .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+        }
     }
 }
 
@@ -2124,5 +2276,59 @@ mod tests {
             scene.raycaster().cast(&stretched_ray).map(|h| h.tag),
             Some(mesh_id)
         );
+    }
+
+    #[test]
+    fn scene_lod_picks_active_level_at_ray_origin_distance_and_supports_frustum_culled() {
+        let mut scene = Scene::new();
+        let m = scene.add_mesh(
+            Mesh::new(BoxGeometry::cube(0.5), StandardMaterial::obsidian())
+                .with_xyz(-5.0, 0.0, 0.0)
+                .with_frustum_culled(false),
+        );
+        assert!(!scene.meshes()[0].frustum_culled);
+        let sp = scene.add_sprite(
+            Sprite::from_hex(1.0, 1.0, 0xffffff, 1.0)
+                .with_xyz(5.0, 0.0, 0.0)
+                .with_frustum_culled(false),
+        );
+        assert!(!scene.sprite_mut(sp).expect("sprite").frustum_culled);
+        let _ = m;
+
+        let group = scene.add_group("pillars", Transform::from_xyz(0.0, 1.0, 0.0));
+        // Tier 0 (< 10m): wide torus of major radius 1.5 (open hole in center x=0, ring at x=1.5).
+        // Tier 1 (>= 10m): solid cube of size 1.0 centered at local origin (hits x=0, misses x=1.5).
+        let lod_id = scene.add_lod_to(
+            group,
+            Lod::new(StandardMaterial::gold())
+                .with_name("lod_pillar")
+                .add_level(0.0, TorusGeometry::new(1.5, 0.3, 12, 24))
+                .add_level(10.0, BoxGeometry::cube(1.0)),
+        );
+        assert_eq!(scene.lods().len(), 1);
+        assert!(scene.lod_mut(lod_id).expect("lod").frustum_culled);
+
+        // Close ray (distance from (0, 1, 5) to (0, 1, 0) is ~5.0 < 10.0 -> Tier 0 torus):
+        // Center ray passes cleanly through the torus hole, while ring ray hits!
+        let close_center = Ray::new(Vec3::new(0.0, 1.0, 5.0), Vec3::NEG_Z);
+        assert!(scene.pick(&close_center).is_none());
+        let close_ring = Ray::new(Vec3::new(1.5, 1.0, 5.0), Vec3::NEG_Z);
+        assert_eq!(scene.pick(&close_ring).map(|h| h.tag), Some(lod_id));
+        assert_eq!(
+            scene.raycaster().cast(&close_ring).map(|h| h.tag),
+            Some(lod_id)
+        );
+
+        // Far ray (distance from (0, 1, 15) to (0, 1, 0) is 15.0 >= 10.0 -> Tier 1 solid cube):
+        // Center ray hits the solid cube, while x=1.5 misses!
+        let far_center = Ray::new(Vec3::new(0.0, 1.0, 15.0), Vec3::NEG_Z);
+        let far_hit = scene.pick(&far_center).expect("far LOD tier 1 cube hit");
+        assert_eq!(far_hit.tag, lod_id);
+        assert!((far_hit.distance - 14.5).abs() < 1e-4);
+        let far_ring = Ray::new(Vec3::new(1.5, 1.0, 15.0), Vec3::NEG_Z);
+        assert!(scene.pick(&far_ring).is_none());
+
+        scene.clear_lods();
+        assert!(scene.lods().is_empty());
     }
 }

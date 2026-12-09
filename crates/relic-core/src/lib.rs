@@ -67,11 +67,11 @@ pub use animation::{
     CubicMorphValues, Interpolation, KeyframeTrack, LoopMode, TrackTarget, TrackValues,
 };
 pub use assets::{
-    AssetError, GlbBuilder, GltfAsset, GltfLoadOptions, GltfSceneInstance, ImageDecoder,
-    ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty,
-    ImportedImage, ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget,
-    ImportedNode, ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture,
-    MAX_SUBMESH_VERTICES, ObjAsset, ObjObject, ObjSubmesh, load_glb_from_path,
+    AssetError, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions, GltfSceneInstance,
+    ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,
+    ImportedChannelProperty, ImportedImage, ImportedInterpolation, ImportedMaterial, ImportedMesh,
+    ImportedMorphTarget, ImportedNode, ImportedPrimitive, ImportedScene, ImportedSkin,
+    ImportedTexture, MAX_SUBMESH_VERTICES, ObjAsset, ObjObject, ObjSubmesh, load_glb_from_path,
     load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
     load_obj_from_path, parse_glb, parse_glb_with_options, parse_gltf, parse_gltf_with_options,
     parse_gltf_with_resolver, parse_mtl, parse_obj, parse_obj_with_mtl, write_obj,

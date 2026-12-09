@@ -224,6 +224,8 @@ pub struct SkinnedMesh {
     pub receive_shadow: bool,
     /// Whether [`crate::Scene::pick`] tests this skinned mesh (default `true`).
     pub pickable: bool,
+    /// Whether camera frustum culling may skip this skinned mesh when offscreen (default `true`).
+    pub frustum_culled: bool,
 }
 
 impl SkinnedMesh {
@@ -252,6 +254,7 @@ impl SkinnedMesh {
             cast_shadow: true,
             receive_shadow: true,
             pickable: true,
+            frustum_culled: true,
         }
     }
 
@@ -337,6 +340,13 @@ impl SkinnedMesh {
         self.pickable = pickable;
         self
     }
+
+    /// Controls whether camera frustum culling may skip this skinned mesh when offscreen.
+    #[must_use]
+    pub fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
+        self.frustum_culled = frustum_culled;
+        self
+    }
 }
 
 /// Stored [`SkinnedMesh`] attachment for a node in [`crate::Scene`].
@@ -366,6 +376,8 @@ pub struct SkinnedMeshEntry {
     pub receive_shadow: bool,
     /// Whether [`crate::Scene::pick`] includes this skinned mesh.
     pub pickable: bool,
+    /// Whether camera frustum culling applies to this skinned mesh.
+    pub frustum_culled: bool,
 }
 
 impl SkinnedMeshEntry {
@@ -574,6 +586,7 @@ mod tests {
             cast_shadow: true,
             receive_shadow: true,
             pickable: true,
+            frustum_culled: true,
         };
         let deformed = entry.deformed_world_mesh(&posed_worlds);
         assert!(Vec3::from(deformed.vertices[0].pos).length() < 1e-5);

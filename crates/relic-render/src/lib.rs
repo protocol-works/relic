@@ -78,7 +78,7 @@ pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
     BloomConfig, EffectComposer, MAX_BLOOM_MIPS, PostProcessConfig, SsaoConfig, ToneMapping,
 };
-pub use renderer::{EmbeddedViewport, Renderer, SceneRenderer};
+pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
 pub use shadow::{

@@ -11,6 +11,9 @@
 //!   presets and live `metallic` / `roughness` / `rim` / `emissive` / albedo-tint authoring.
 //! * [`tier1_lab`] — Unified 1:1 Tier 1 Lab composition with exact triangle raycast inspector
 //!   ([`LabPickInfo`]) and live `#lights` (`0..=128`) & `#particles` (`0..=250_000`) stress engine.
+//! * [`tier2_lab`] — Unified 1:1 Tier 2 Lab composition with animated glTF/GLB skeletal rig,
+//!   Wavefront OBJ+MTL crystal, morph-target sculpture, HDR neon emitters, 3-tier LOD colonnade,
+//!   outer culling ring, and 6,144-triangle SAH BVH torus.
 //! * [`perf`] — [`SceneKind`], [`CameraPreset`], 60-frame rolling [`FrameStats`],
 //!   [`RenderStatsSnapshot`], and [`PerfSnapshot`].
 
@@ -21,6 +24,7 @@ pub mod materials;
 pub mod perf;
 pub mod sculpture;
 pub mod tier1_lab;
+pub mod tier2_lab;
 
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
@@ -39,4 +43,8 @@ pub use tier1_lab::{
     DEFAULT_LAB_LIGHTS, DEFAULT_LAB_PARTICLES, LAB_TORUS_RADIUS, LAB_TORUS_TUBE, LabPickInfo,
     LabToggle, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, PARTICLE_STEP_LADDER, TIER1_BG_HEX, Tier1Lab,
     particles_from_slider_frac, slider_frac_from_particles, step_light_count, step_particle_count,
+};
+pub use tier2_lab::{
+    DEFAULT_TIER2_EXPOSURE, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, TIER2_BG_HEX, TIER2_CLIP_NAMES,
+    Tier2Lab,
 };

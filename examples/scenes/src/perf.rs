@@ -1,12 +1,13 @@
 //! Scene selection presets, camera framing, 60-frame rolling frame-time sparkline stats, and
 //! [`RenderStatsSnapshot`] telemetry shared across `demo` and `rune-embed`.
 
-use relic_core::glam::Vec3;
-use relic_core::{Geometry, Scene};
+use relic_core::glam::{Mat4, Vec2, Vec3};
+use relic_core::{Camera, Frustum, Geometry, Scene, transform_aabb};
 
 use crate::materials::MATERIALS_BG_HEX;
 use crate::sculpture::RELIC_BG_HEX;
 use crate::tier1_lab::TIER1_BG_HEX;
+use crate::tier2_lab::TIER2_BG_HEX;
 
 /// Number of frame-time samples retained in [`FrameStats`]'s rolling sparkline ring buffer.
 pub const FRAME_HISTORY_LEN: usize = 60;
@@ -39,15 +40,18 @@ pub enum SceneKind {
     Materials,
     /// Scene 3: Unified Tier 1 Lab with raycast inspector and `0..=128` lights / `0..=250k` particles.
     Tier1Lab,
+    /// Scene 4: Unified Tier 2 Lab with animated glTF/GLB rig, OBJ crystal, morph orb, LODs, culling, and HDR PostFX.
+    Tier2Lab,
 }
 
 impl SceneKind {
-    /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`tier1`/`tier-1`/`lab`).
+    /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`tier1`, `4`/`tier2`/`postfx`).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "relic" | "sculpture" => Some(Self::Sculpture),
             "2" | "materials" => Some(Self::Materials),
             "3" | "tier1" | "tier-1" | "lab" => Some(Self::Tier1Lab),
+            "4" | "tier2" | "tier-2" | "postfx" => Some(Self::Tier2Lab),
             _ => None,
         }
     }
@@ -58,6 +62,7 @@ impl SceneKind {
             Self::Sculpture => "Sculpture",
             Self::Materials => "Materials",
             Self::Tier1Lab => "Tier 1 Lab",
+            Self::Tier2Lab => "Tier 2 Lab",
         }
     }
 
@@ -67,6 +72,7 @@ impl SceneKind {
             Self::Sculpture => RELIC_BG_HEX,
             Self::Materials => MATERIALS_BG_HEX,
             Self::Tier1Lab => TIER1_BG_HEX,
+            Self::Tier2Lab => TIER2_BG_HEX,
         }
     }
 
@@ -112,20 +118,32 @@ impl SceneKind {
                 distance: 13.4,
                 fov_y: 0.56,
             },
+            // Unified left-framed camera for `Tier2Lab`: keeps the stepped SSAO plinth, animated
+            // GLB kinetic arm, OBJ crystal, morph orb, HDR neon rings, and inner LOD pillars
+            // cleanly left-of-center, completely unobstructed by Rune's right-hand PostFX card.
+            Self::Tier2Lab => CameraPreset {
+                focus: Vec3::new(1.28, 1.18, -0.10),
+                yaw: 0.16,
+                pitch: 0.24,
+                distance: 13.2,
+                fov_y: 0.55,
+            },
         }
     }
 }
 
-/// Per-frame GPU draw, geometry, lighting, and cache counters displayed in the performance HUD.
-///
-/// Populated initially from [`Scene`] + `Renderer` cache counters via [`Self::from_scene`], and
-/// designed to map 1:1 onto `relic_render::RenderStats`.
+/// Per-frame GPU draw, culling, LOD, geometry, lighting, and cache counters displayed in the
+/// performance HUD (`1:1` mirror of `relic_render::RenderStats`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStatsSnapshot {
     /// Total GPU draw calls issued for the frame (including shadow-atlas draws).
     pub draw_calls: u32,
-    /// Visible 3D mesh instances submitted across all instanced and custom-shader batches.
+    /// Visible 3D mesh, skinned-mesh, custom-shader, and LOD instances submitted.
     pub instances: u32,
+    /// Camera-frustum-culled mesh, skinned-mesh, LOD, and sprite objects skipped this frame.
+    pub culled_meshes: u32,
+    /// Visible [`relic_core::LodEntry`] objects evaluated in the camera pass.
+    pub active_lods: u32,
     /// Total rasterized triangles (opaque + shadow passes + transparent + particles + sprites).
     pub triangles: u64,
     /// Active non-zero dynamic lights in the scene (`Directional` + `Spot` + `Hemisphere` + `Point`).
@@ -145,27 +163,57 @@ pub struct RenderStatsSnapshot {
 }
 
 impl RenderStatsSnapshot {
-    /// Computes [`RenderStatsSnapshot`] in `O(meshes + sprites + lines + points)` with zero heap
-    /// allocations from `scene` and `Renderer`'s shadow/cache counters.
+    /// Estimates [`RenderStatsSnapshot`] from `scene` without a camera frustum (used before the
+    /// first GPU `Renderer::stats()` readback when no camera is supplied).
     pub fn from_scene(
         scene: &Scene,
         shadow_tiles: usize,
         cached_batches: usize,
         cached_textures: usize,
     ) -> Self {
+        Self::from_scene_with_camera(scene, None, shadow_tiles, cached_batches, cached_textures)
+    }
+
+    /// Computes [`RenderStatsSnapshot`] from `scene` and an optional `camera` (evaluating exact
+    /// [`Frustum`] culling and [`relic_core::Lod`] tier selection prior to the first GPU frame;
+    /// live frames overwrite this `1:1` with `Renderer::stats()`).
+    pub fn from_scene_with_camera(
+        scene: &Scene,
+        camera: Option<&Camera>,
+        shadow_tiles: usize,
+        cached_batches: usize,
+        cached_textures: usize,
+    ) -> Self {
         let graph = scene.graph();
+        let worlds = graph.world_matrices();
+        let world_of =
+            |id: relic_core::NodeId| worlds.get(id.index()).copied().unwrap_or(Mat4::IDENTITY);
+        let frustum = camera.map(Frustum::from_camera);
+        let eye = camera.map_or(Vec3::ZERO, |c| c.eye);
         let shadow_tiles_u32 = shadow_tiles as u32;
 
         let mut instances = 0_u32;
+        let mut culled_meshes = 0_u32;
+        let mut active_lods = 0_u32;
         let mut triangles = 0_u64;
         let mut lines = 0_u32;
         let mut opaque_meshes = 0_u32;
         let mut transparent_meshes = 0_u32;
         let mut shader_meshes = 0_u32;
+        let mut skinned_draws = 0_u32;
         let mut shadow_caster_meshes = 0_u32;
 
         for entry in scene.meshes() {
             if !graph.world_visible(entry.node) {
+                continue;
+            }
+            let world = world_of(entry.node);
+            if let Some(f) = &frustum
+                && entry.frustum_culled
+                && let Some(local_b) = entry.geometry.local_aabb()
+                && !f.intersects_aabb(&transform_aabb(local_b, world))
+            {
+                culled_meshes = culled_meshes.saturating_add(1);
                 continue;
             }
             if entry.shader.is_some() {
@@ -192,11 +240,78 @@ impl RenderStatsSnapshot {
             }
         }
 
-        let sprites = scene
-            .sprites()
-            .iter()
-            .filter(|s| graph.world_visible(s.node))
-            .count() as u32;
+        for lod in scene.lods() {
+            if !graph.world_visible(lod.node) {
+                continue;
+            }
+            let world = world_of(lod.node);
+            let world_pos = world.w_axis.truncate();
+            let Some((_, geometry)) = lod.select_level(eye, world_pos) else {
+                continue;
+            };
+            if let Some(f) = &frustum
+                && lod.frustum_culled
+                && let Some(local_b) = geometry.local_aabb().or_else(|| lod.local_aabb())
+                && !f.intersects_aabb(&transform_aabb(local_b, world))
+            {
+                culled_meshes = culled_meshes.saturating_add(1);
+                continue;
+            }
+            active_lods = active_lods.saturating_add(1);
+            instances = instances.saturating_add(1);
+            let tris = geometry_triangle_count(geometry);
+            triangles = triangles.saturating_add(tris);
+            if lod.material.is_transparent() {
+                transparent_meshes = transparent_meshes.saturating_add(1);
+            } else {
+                opaque_meshes = opaque_meshes.saturating_add(1);
+                if lod.cast_shadow && shadow_tiles_u32 > 0 {
+                    shadow_caster_meshes = shadow_caster_meshes.saturating_add(1);
+                    triangles = triangles.saturating_add(tris * u64::from(shadow_tiles_u32));
+                }
+            }
+        }
+
+        for entry in scene.skinned_meshes() {
+            if !graph.world_visible(entry.node) || entry.base_mesh.is_empty() {
+                continue;
+            }
+            if let Some(f) = &frustum
+                && entry.frustum_culled
+                && let Some(wb) = entry.world_aabb(&worlds)
+                && !f.intersects_aabb(&wb)
+            {
+                culled_meshes = culled_meshes.saturating_add(1);
+                continue;
+            }
+            instances = instances.saturating_add(1);
+            skinned_draws = skinned_draws.saturating_add(1);
+            let tris = (entry.base_mesh.indices.len() / 3) as u64;
+            triangles = triangles.saturating_add(tris);
+            if !entry.material.is_transparent() && entry.cast_shadow && shadow_tiles_u32 > 0 {
+                triangles = triangles.saturating_add(tris * u64::from(shadow_tiles_u32));
+                skinned_draws = skinned_draws.saturating_add(shadow_tiles_u32);
+            }
+        }
+
+        let mut sprites = 0_u32;
+        for s in scene.sprites() {
+            if !graph.world_visible(s.node) {
+                continue;
+            }
+            if let Some(f) = &frustum
+                && s.frustum_culled
+            {
+                let world = world_of(s.node);
+                let (scale, _, pos) = world.to_scale_rotation_translation();
+                let size = s.size * Vec2::new(scale.x.abs(), scale.y.abs());
+                if !f.intersects_sphere(pos, 0.5 * size.length()) {
+                    culled_meshes = culled_meshes.saturating_add(1);
+                    continue;
+                }
+            }
+            sprites = sprites.saturating_add(1);
+        }
         triangles = triangles.saturating_add(u64::from(sprites) * 2);
 
         for entry in scene.lines() {
@@ -242,6 +357,7 @@ impl RenderStatsSnapshot {
         };
         let draw_calls = shadow_draws
             + batch_draws
+            + skinned_draws
             + transparent_meshes
             + shader_meshes
             + u32::from(sprites > 0)
@@ -252,8 +368,10 @@ impl RenderStatsSnapshot {
         Self {
             draw_calls,
             instances,
+            culled_meshes,
+            active_lods,
             triangles,
-            active_lights,
+            active_lights: active_lights.min(128),
             shadow_tiles: shadow_tiles_u32,
             particles,
             sprites,

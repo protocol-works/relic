@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Tier 2 (Scale, Animation, PostFX & Asset Loaders)
+
+- `relic-core`: 12-bin Surface Area Heuristic `Bvh` (`MeshData::bvh`, `ensure_bvh`, O(log n)
+  triangle raycasting); 6-plane Gribb–Hartmann `Frustum` (`from_camera`, `from_view_proj`,
+  `intersects_aabb`, `intersects_sphere`), `transform_aabb`, and `BoundingSphere`; distance-switched
+  `Lod` / `LodEntry` (`Scene::add_lod`, `add_lod_to`, `lods`, `lod_mut`, `clear_lods`, plus
+  distance-aware `Scene::pick` and `Scene::raycaster`) and per-object `frustum_culled` flags;
+  keyframe `AnimationClip` / `KeyframeTrack` (`Step`, `Linear`, `CubicSpline` across `Translation`,
+  `Rotation`, `Scale`, and `MorphWeights`) and `AnimationMixer` (`play`, `play_once`,
+  `play_ping_pong`, `crossfade`); `MorphTarget` (`evaluate_morphed_vertices`,
+  `Mesh::with_morph_targets`); 64-joint `Skeleton`, `SkinWeights`, and `SkinnedMesh` /
+  `SkinnedMeshEntry` (`deformed_mesh_data`, exact deformed picking); zero-dependency Wavefront
+  `.obj` + `.mtl` (`parse_obj`, `parse_mtl`, `parse_obj_with_mtl`, `load_obj_file`,
+  `ObjAsset::instantiate_into`) and glTF 2.0 / `.glb` (`parse_glb`, `parse_gltf_json`,
+  `load_gltf_file`, `GlbBuilder`, `GltfAsset::instantiate_into`,
+  `GltfAsset::instantiate_animated_into`) loaders.
+- `relic-render`: 128-light Cook-Torrance PBR (`MAX_LIGHTS = 128`); `SkinnedMeshPass` (4-bone
+  linear-blend GPU vertex skinning, dynamic morph vertex updates, skeletal `ShadowAtlas` casting,
+  and opaque + back-to-front transparent draws); `EffectComposer` + `PostProcessConfig` HDR
+  post-processing pipeline (`Rgba16Float` 1×/4× MSAA HDR target, depth-reconstructed hemisphere
+  `SsaoSettings` + depth-aware bilateral blur, 5-mip Jimenez dual-filter `BloomSettings`,
+  `Exposure` + `ToneMapping::{None, Reinhard, AcesFilmic, AgX}` + sRGB OETF, and quality
+  `FXAA 3.11`); `Renderer` camera frustum culling & per-slot shadow frustum culling (keeping
+  off-camera shadow casters active), `LodEntry` hardware-instanced batching, cached morphed mesh
+  uploads, `RenderStats` frame counters (`Renderer::stats()`, `EmbeddedViewport::stats()`),
+  `Renderer::{set_hdr_output, encode_with_composer, render_with_composer}`, and zero-copy
+  `EmbeddedViewport::set_post_processing`.
+- `relic::prelude` re-exports all Tier-2 `relic-core` and `relic-render` types.
+- Examples: shared GPU/UI-free `relic-example-scenes` crate (`RelicSculpture`, `MaterialsStudio`,
+  `Tier1Lab`, `Tier2Lab`, `0..=128` dynamic lights & `0..=250_000` GPU particle stress controls,
+  60-frame rolling `FrameStats` & 1:1 `RenderStatsSnapshot`); new **Scene 4 `[4] Tier 2 Lab`** in
+  `demo` (`4`, `--tier2`, `--scene 4`, `B` Bloom, `O` SSAO, `T` ToneMapping cycle, `F` FXAA, `C`
+  animation clip crossfade, `[`/`]` exposure) and `rune-embed` (`[4] Tier 2 Lab` tab, **PostFX &
+  Animation Studio** HUD card, `Lights` / `Particles` stress sliders, and `F3` 60-frame sparkline +
+  live `RenderStats` overlay).
+
 ### Added — Tier 1 (Three.js parity)
 
 - `relic-core`: `Texture2D` (procedural `checkerboard`, `uv_grid`, `radial_glow`, `normal_wave`,
