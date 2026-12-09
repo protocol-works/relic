@@ -10,6 +10,10 @@ demo *ARGS:
 hello *ARGS:
     cargo run -p relic-example-hello --release -- {{ARGS}}
 
+# Render the headless procedural curve/shape/sweep geometry gallery PNG
+geometry *ARGS:
+    cargo run -p relic-example-geometry --release -- {{ARGS}}
+
 # Render the headless 3D metallic gold RELIC sculpture PNG
 hero *ARGS:
     cargo run -p relic-example-hero --release -- {{ARGS}}

@@ -10,6 +10,7 @@
 //! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
+//! * [`Curve`] / [`CurvePath`] / [`CurveFrames`] / [`Path2D`] / [`Shape2D`] / [`ShapeGeometry`] / [`ExtrudeGeometry`] / [`TubeGeometry`] / [`LatheGeometry`] — Bézier, Catmull-Rom & elliptical curves with arc-length sampling and parallel-transport frames, hole-aware triangulated 2D shapes, and beveled extrusions, tubes & lathes.
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/sheen, HDR IBL & custom shader appearance.
 //! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
@@ -54,8 +55,10 @@ pub mod bvh;
 pub mod camera;
 pub mod color;
 pub mod cull;
+pub mod curve;
 pub mod decal;
 pub mod environment;
+pub mod extrude;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
@@ -63,9 +66,13 @@ pub mod helpers;
 pub mod lod;
 pub mod material;
 pub mod math;
+#[cfg(test)]
+pub(crate) mod mesh_tests;
 pub mod raycast;
 pub mod scene;
+pub mod shape;
 pub mod skin;
+pub mod sweep;
 pub mod texture;
 pub mod view;
 pub mod world;
@@ -87,10 +94,19 @@ pub use assets::{
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
+pub use curve::{
+    ArcLengthTable, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,
+    CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, Curve, Curve2, Curve3, CurveFrames,
+    CurvePath, CurvePath2, CurvePath3, CurvePoint, DEFAULT_ARC_DIVISIONS, EllipseCurve, LineCurve,
+    LineCurve2, LineCurve3, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3,
+};
 pub use decal::{DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, decal_mesh};
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,
     parse_hdr, write_hdr,
+};
+pub use extrude::{
+    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, extrude_along_mesh, extrude_mesh,
 };
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
@@ -117,10 +133,15 @@ pub use raycast::{
     raycast_sphere, raycast_triangle,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use shape::{
+    DEFAULT_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry, ShapePoints, shape_mesh,
+    triangulate_polygon,
+};
 pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
     normalize_skin_weights,
 };
+pub use sweep::{LatheGeometry, TubeGeometry, lathe_mesh, tube_mesh};
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{
     CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,

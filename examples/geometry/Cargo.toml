@@ -1,0 +1,19 @@
+[package]
+name = "relic-example-geometry"
+description = "Relic geometry: a gallery of procedural shapes, extrusions, tubes, and lathes rendered headlessly to PNG."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "geometry"
+path = "src/main.rs"
+
+[dependencies]
+png.workspace = true
+relic.workspace = true
+
+[lints]
+workspace = true
