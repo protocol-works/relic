@@ -30,8 +30,7 @@ use std::sync::Arc;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::{
     Aabb, BlendMode, Camera, DirectionalLight, Frustum, Geometry, MeshData, MeshEntry, NodeId,
-    RibbonCurve, Scene, ShaderMaterial, SkinnedMeshEntry, StandardMaterial, TextureFilter,
-    TextureId, TextureWrap, Vertex, transform_aabb,
+    RibbonCurve, Scene, ShaderMaterial, SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
@@ -52,8 +51,9 @@ use crate::shadow::{
 use crate::skinned::{GpuSkinVertex, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
-use crate::texture::{DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
+use crate::texture::{DefaultTextures, GpuTexture2D};
 use crate::vat::VatMeshPass;
+use texture_cache::TextureCache;
 use vat_encode::{
     AssignedVatCaster, DecodedVideoVatCache, VatDraw, VatFrameState, VatItem, push_outline_vat_draw,
 };
@@ -264,21 +264,6 @@ fn line_blend(mode: BlendMode) -> LineBlend {
     }
 }
 
-fn gpu_wrap(wrap: TextureWrap) -> GpuWrapMode {
-    match wrap {
-        TextureWrap::Repeat => GpuWrapMode::Repeat,
-        TextureWrap::ClampToEdge => GpuWrapMode::ClampToEdge,
-        TextureWrap::MirrorRepeat => GpuWrapMode::MirrorRepeat,
-    }
-}
-
-fn gpu_filter(filter: TextureFilter) -> GpuFilterMode {
-    match filter {
-        TextureFilter::Linear => GpuFilterMode::Linear,
-        TextureFilter::Nearest => GpuFilterMode::Nearest,
-    }
-}
-
 /// One cached instanced geometry batch.
 #[derive(Debug)]
 struct GeoBatch {
@@ -319,40 +304,6 @@ impl<T> Cached<T> {
             value,
             last_used: frame,
         }
-    }
-}
-
-/// GPU texture cache keyed by [`relic_core::Texture2D::content_id`].
-#[derive(Debug, Default)]
-struct TextureCache {
-    map: HashMap<u64, Cached<GpuTexture2D>>,
-}
-
-impl TextureCache {
-    /// Uploads (on first use) and returns the `content_id` of the texture registered at `id`.
-    fn resolve(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        id: Option<TextureId>,
-        frame: u64,
-    ) -> Option<u64> {
-        let tex = scene.texture(id?)?;
-        let key = tex.content_id();
-        let entry = self.map.entry(key).or_insert_with(|| {
-            let desc = GpuTextureDesc::new(tex.width(), tex.height(), tex.srgb())
-                .with_label("relic-scene-texture")
-                .with_wrap(gpu_wrap(tex.wrap()))
-                .with_filter(gpu_filter(tex.filter()));
-            Cached::new(GpuTexture2D::new(device, queue, desc, tex.rgba()), frame)
-        });
-        entry.last_used = frame;
-        Some(key)
-    }
-
-    fn get(&self, key: Option<u64>) -> Option<&GpuTexture2D> {
-        self.map.get(&key?).map(|c| &c.value)
     }
 }
 
@@ -3266,6 +3217,7 @@ impl PrimTextureBinder for PointsPass {
     }
 }
 
+mod texture_cache;
 mod vat_encode;
 mod viewport;
 

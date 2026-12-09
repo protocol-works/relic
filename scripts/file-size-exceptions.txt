@@ -7,7 +7,7 @@ crates/relic-physics/src/collide.rs 2102
 crates/relic-render/src/ibl.rs 1768
 crates/relic-render/src/mesh.rs 1518
 crates/relic-render/src/post.rs 2906
-crates/relic-render/src/renderer.rs 3273
+crates/relic-render/src/renderer.rs 3225
 crates/relic-render/src/skinned.rs 2124
 examples/demo/src/main.rs 2025
 examples/rune-embed/src/main.rs 3943

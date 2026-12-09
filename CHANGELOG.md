@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Texture Mipmaps & Anisotropic Filtering
+
+- `relic-core` & `relic-render` (automatic mipmaps, opt-in anisotropy): `TextureFilter::Linear`
+  textures are now uploaded with a full mip chain and sampled trilinearly, removing Moiré aliasing
+  on minified and grazing-angle surfaces (about `33%` more GPU memory per texture). A blit-based
+  `MipGenerator` builds missing levels on upload with render passes only (`wgpu::Features::empty()`,
+  no compute or storage textures) and averages sRGB color in linear light. `Texture2D` gains
+  `with_mip_levels` / `try_with_mip_levels` (precomputed chains, uploaded as-is),
+  `with_cpu_mipmaps` (deterministic CPU box filter), `with_generate_mipmaps(false)` (opt out), and
+  `with_anisotropy(1..=16)` (default `1`, off; limited to adapter support). `GpuTextureDesc` gains
+  `with_mip_level_count` / `with_full_mip_chain` / `with_anisotropy`, and `GpuTexture2D` gains
+  `write_mip_level`. `TextureFilter::Nearest` textures and directly constructed `GpuTexture2D`s keep
+  a single level. New `texture_filtering` example renders the comparison.
+
 ### Changed
 
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
