@@ -2,27 +2,28 @@
 //!
 //! Thin native window + headless `--snap PATH` shell driving [`relic_example_scenes`]:
 //!
-//! * **Scene 1 (`1`)** — 492-ingot 3D beveled liquid-gold **`RELIC`** sculpture (`Click` to shatter
-//!   24 ingots, `X` to shatter all, `R` to spiral-rebuild).
-//! * **Scene 2 (`2`)** — 6-sphere Cook-Torrance GGX PBR **Materials Showcase** (`Click` to fly
-//!   [`SpringCamera`] into close-up inspection, `R` for spring wave).
-//! * **Scene 3 (`3`, `--tier1`)** — Unified **Tier 1 Lab** & GPU Stress Test (`0..=128` dynamic
+//! * **Scene 1 (`1`, `--sculpture`)** — 492-ingot 3D beveled liquid-gold **`RELIC`** sculpture
+//!   (`Click` to shatter 24 ingots, `X` to shatter all, `R` to spiral-rebuild).
+//! * **Scene 2 (`2`, `--materials`)** — 6-sphere Cook-Torrance GGX PBR **Materials** showcase
+//!   (`Click` to fly [`SpringCamera`] into close-up inspection, `R` for spring wave).
+//! * **Scene 3 (`3`, `--raycast`)** — Unified **Raycast** & GPU Stress Lab (`0..=128` dynamic
 //!   lights via `[` / `]` or `--lights N`; `0..=250_000` instanced GPU particles via `-` / `=` or
 //!   `--particles N`; `W` wireframe; `R` plasma surge; `Click` exact triangle raycast printout).
-//! * **Scene 4 (`4`, `--tier2`)** — Unified **Tier 2 Lab** & HDR PostFX Studio (animated glTF/GLB
-//!   4-bone kinetic arm with `[C]`/`[R]` live crossfade, Wavefront OBJ+MTL crystal, morph-target
-//!   orb, 3-tier `Lod` pillars, frustum culling, `[B]` Bloom, `[O]` SSAO, `[T]` ToneMapping cycle
-//!   `ACES → AgX → Reinhard → None`, `[F]` FXAA, `[[/]]` exposure, `[V]` PostFX toggle).
-//! * **Scene 5 (`5`, `--tier3`)** — Unified **Tier 3 Studio** (HDR IBL skybox presets via `[I]`/`[R]`,
+//! * **Scene 4 (`4`, `--animation` / `--scene postfx`)** — Unified **PostFX** & Animation Studio
+//!   (animated glTF/GLB 4-bone kinetic arm with `[C]`/`[R]` live crossfade, Wavefront OBJ+MTL
+//!   crystal, morph-target orb, 3-tier `Lod` pillars, frustum culling, `[B]` Bloom, `[O]` SSAO,
+//!   `[T]` ToneMapping cycle `ACES → AgX → Reinhard → None`, `[F]` FXAA, `[[/]]` exposure,
+//!   `[V]` PostFX toggle).
+//! * **Scene 5 (`5`, `--studio`)** — Unified **Studio** (HDR IBL skybox presets via `[I]`/`[R]`,
 //!   `[[/]]` skybox blur, `PhysicalMaterial` clearcoat / refractive glass / diamond / velvet /
 //!   alpha-cutout shadows, 3-cascade CSM + 6-face `PointLight` shadows, BVH `DecalGeometry`,
 //!   interactive 3D `TransformControls` gizmo `[W/E/S]`/`[M]` + `[L]` space + gold selection
 //!   outline + `[H]` debug helpers).
-//! * **Scene 6 (`6`, `--tier4`)** — Unified **Tier 4 Arena** (deterministic `PhysicsWorld` concave
-//!   `TriMesh` basin, 4-point SAT masonry towers, `DistanceJoint` wrecking-ball pendulum,
-//!   `HingeJoint` gate, `Click`/`[Space]` physical cannonball launcher, `[R]` reset, plus opt-in
-//!   `--features compute` `1,048,576` zero-copy WebGPU compute curl-noise particles `[G]`/`[-/=]`
-//!   and `48×32` wind-blown `GpuSpringCloth` banner `[C]`/`[[/]]`).
+//! * **Scene 6 (`6`, `--physics` / `--arena`)** — Unified **Physics** Arena (deterministic
+//!   `PhysicsWorld` concave `TriMesh` basin, 4-point SAT masonry towers, `DistanceJoint`
+//!   wrecking-ball pendulum, `HingeJoint` gate, `Click`/`[Space]` ballistic cannonball launcher,
+//!   `[R]` reset, plus opt-in `--features compute` `1,048,576` zero-copy WebGPU compute curl-noise
+//!   particles `[G]`/`[-/=]` and `48×32` wind-blown PBD `GpuSpringCloth` banner `[C]`/`[[/]]`).
 //! * **Telemetry (`F3`, `--perf`)** — throttled ~4 Hz live window title (`FPS · ms · draws · tris ·
 //!   lights · particles`) and toggleable `F3` console performance readout with live `Renderer::stats()`.
 
@@ -51,7 +52,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
-const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Scene 5) · [1..6] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Scene 6) · [Space] turntable / cannon (Scene 6) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
+const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Studio) · [1..6] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Physics) · [Space] turntable / cannon (Physics) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
 
 const ORBIT_SENSITIVITY: f32 = 0.0072;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -76,6 +77,7 @@ struct Args {
     frames: Option<u32>,
     wind: Option<f32>,
     fire_cannon: bool,
+    fire_at_cloth: bool,
     postfx: Option<bool>,
     perf: bool,
 }
@@ -192,6 +194,7 @@ where
         frames: None,
         wind: None,
         fire_cannon: false,
+        fire_at_cloth: false,
         postfx: None,
         perf: false,
     };
@@ -210,14 +213,16 @@ where
                 let s = next_val()?;
                 args.scene = SceneKind::parse(&s).ok_or_else(|| {
                     format!(
-                        "unknown --scene {s} (expected relic|materials|tier1|tier2|tier3|tier4)"
+                        "unknown --scene {s} (expected sculpture|materials|raycast|postfx|studio|physics)"
                     )
                 })?;
             }
-            "--tier1" => args.scene = SceneKind::Tier1Lab,
-            "--tier2" => args.scene = SceneKind::Tier2Lab,
-            "--tier3" => args.scene = SceneKind::Tier3Studio,
-            "--tier4" => args.scene = SceneKind::Tier4Arena,
+            "--sculpture" | "--relic" => args.scene = SceneKind::Sculpture,
+            "--materials" => args.scene = SceneKind::Materials,
+            "--raycast" | "--tier1" => args.scene = SceneKind::Tier1Lab,
+            "--animation" | "--tier2" => args.scene = SceneKind::Tier2Lab,
+            "--studio" | "--tier3" => args.scene = SceneKind::Tier3Studio,
+            "--physics" | "--arena" | "--tier4" => args.scene = SceneKind::Tier4Arena,
             "--postfx" => args.postfx = Some(true),
             "--no-postfx" => args.postfx = Some(false),
             "--wireframe" => args.wireframe = true,
@@ -259,10 +264,11 @@ where
                 args.wind = Some(w);
             }
             "--fire-cannon" => args.fire_cannon = true,
+            "--fire-at-cloth" => args.fire_at_cloth = true,
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene relic|materials|tier1|tier2|tier3|tier4] [--tier1] [--tier2] [--tier3] [--tier4] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -517,6 +523,11 @@ impl DemoWorld {
         if let Some(wind) = args.wind {
             self.tier4.set_wind_strength(wind);
         }
+        if args.fire_at_cloth && self.scene == SceneKind::Tier4Arena {
+            let eye = self.rig.eye();
+            let dir = (Vec3::new(-0.35, -0.05, 0.48) - eye).normalize_or(Vec3::NEG_Z);
+            let _ = self.tier4.fire_cannon(Ray::new(eye, dir));
+        }
         if args.fire_cannon && self.scene == SceneKind::Tier4Arena {
             let eye = self.rig.eye();
             let _ = self.tier4.fire_cannon_at_citadel(eye);
@@ -662,17 +673,17 @@ impl DemoWorld {
             SceneKind::Tier1Lab => self.lab.surge_plasma(),
             SceneKind::Tier2Lab => {
                 let (_, clip_name) = self.tier2.crossfade_next_clip();
-                println!("crossfaded GLB kinetic arm -> clip '{clip_name}'");
+                println!("postfx: crossfaded GLB kinetic arm -> clip '{clip_name}'");
             }
             SceneKind::Tier3Studio => {
                 let preset = self.tier3.cycle_env_preset();
-                println!("tier3: HDR Environment = '{}'", preset.full_name());
+                println!("studio: HDR Environment = '{}'", preset.full_name());
             }
             SceneKind::Tier4Arena => {
                 self.tier4.reset();
                 self.tier4_needs_gpu_reset = true;
                 self.refresh_cpu_render_stats();
-                println!("tier4: Arena reset");
+                println!("physics: Arena reset");
             }
         }
     }
@@ -1242,11 +1253,11 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     write_png(out, target.width(), target.height(), &rgba)?;
     println!(
-        "wrote {} ({}x{}, scene={:?}, postfx={}, draws={}, tris={}, shadows={}, particles={})",
+        "wrote {} ({}x{}, scene={}, postfx={}, draws={}, tris={}, shadows={}, particles={})",
         out.display(),
         target.width(),
         target.height(),
-        world.scene,
+        world.scene.label(),
         world.postfx_enabled,
         world.render_stats.draw_calls,
         world.render_stats.triangles,
@@ -1525,7 +1536,7 @@ impl DemoApp {
 
     fn print_stress_status(&self) {
         println!(
-            "stress: {} lights · {} particles · {:.0} FPS ({:.2} ms/frame)",
+            "raycast: {} lights · {} particles · {:.0} FPS ({:.2} ms/frame)",
             self.world.lab.light_count(),
             format_particle_count(self.world.lab.particle_count()),
             self.world.frame_stats.smoothed_fps(),
@@ -1696,7 +1707,7 @@ impl ApplicationHandler for DemoApp {
                             let _ = self.world.tier4.fire_cannon_at_citadel(eye);
                             self.world.refresh_cpu_render_stats();
                             println!(
-                                "tier4: Fired cannonball #{} ({} active bodies)",
+                                "physics: Fired cannonball #{} ({} active bodies)",
                                 self.world.tier4.shots_fired(),
                                 self.world.tier4.body_count()
                             );
@@ -1758,12 +1769,12 @@ impl ApplicationHandler for DemoApp {
                         if self.world.scene == SceneKind::Tier4Arena {
                             let on = self.world.tier4.toggle_compute_cloth();
                             println!(
-                                "tier4: Zero-copy GpuSpringCloth = {}",
+                                "physics: Zero-copy GpuSpringCloth = {}",
                                 if on { "ON" } else { "OFF" }
                             );
                         } else {
                             let clip = self.world.crossfade_tier2_clip();
-                            println!("tier2: crossfaded GLB arm -> '{clip}'");
+                            println!("postfx: crossfaded GLB arm -> '{clip}'");
                         }
                         self.refresh_window_title_now();
                     }
@@ -1772,7 +1783,7 @@ impl ApplicationHandler for DemoApp {
                             let on = self.world.tier4.toggle_compute_particles();
                             self.world.refresh_cpu_render_stats();
                             println!(
-                                "tier4: 1.05M WebGPU Compute Particles = {}",
+                                "physics: 1.05M WebGPU Compute Particles = {}",
                                 if on { "ON" } else { "OFF" }
                             );
                             self.refresh_window_title_now();
@@ -1781,7 +1792,7 @@ impl ApplicationHandler for DemoApp {
                     PhysicalKey::Code(KeyCode::KeyW) => {
                         if self.world.scene == SceneKind::Tier3Studio {
                             self.world.tier3.set_gizmo_mode(GizmoMode::Translate);
-                            println!("tier3: GizmoMode = Translate");
+                            println!("studio: GizmoMode = Translate");
                         } else {
                             self.world.toggle_wireframe();
                         }
@@ -1790,14 +1801,14 @@ impl ApplicationHandler for DemoApp {
                     PhysicalKey::Code(KeyCode::KeyE) => {
                         if self.world.scene == SceneKind::Tier3Studio {
                             self.world.tier3.set_gizmo_mode(GizmoMode::Rotate);
-                            println!("tier3: GizmoMode = Rotate");
+                            println!("studio: GizmoMode = Rotate");
                             self.refresh_window_title_now();
                         }
                     }
                     PhysicalKey::Code(KeyCode::KeyS) => {
                         if self.world.scene == SceneKind::Tier3Studio {
                             self.world.tier3.set_gizmo_mode(GizmoMode::Scale);
-                            println!("tier3: GizmoMode = Scale");
+                            println!("studio: GizmoMode = Scale");
                             self.refresh_window_title_now();
                         }
                     }
@@ -1805,14 +1816,14 @@ impl ApplicationHandler for DemoApp {
                         if self.world.scene == SceneKind::Tier3Studio {
                             let next = next_gizmo_mode(self.world.tier3.gizmo_mode());
                             self.world.tier3.set_gizmo_mode(next);
-                            println!("tier3: GizmoMode = {next:?}");
+                            println!("studio: GizmoMode = {next:?}");
                             self.refresh_window_title_now();
                         }
                     }
                     PhysicalKey::Code(KeyCode::KeyL) => {
                         if self.world.scene == SceneKind::Tier3Studio {
                             let space = self.world.tier3.toggle_gizmo_space();
-                            println!("tier3: GizmoSpace = {space:?}");
+                            println!("studio: GizmoSpace = {space:?}");
                             self.refresh_window_title_now();
                         }
                     }
@@ -1821,7 +1832,7 @@ impl ApplicationHandler for DemoApp {
                             let next = !self.world.tier3.show_helpers();
                             self.world.tier3.set_show_helpers(next);
                             println!(
-                                "tier3: Debug Helpers (Box / Light / BVH) = {}",
+                                "studio: Debug Helpers (Box / Light / BVH) = {}",
                                 if next { "ON" } else { "OFF" }
                             );
                         }
@@ -1829,7 +1840,7 @@ impl ApplicationHandler for DemoApp {
                     PhysicalKey::Code(KeyCode::KeyI) => {
                         if self.world.scene == SceneKind::Tier3Studio {
                             let preset = self.world.tier3.cycle_env_preset();
-                            println!("tier3: HDR Environment = '{}'", preset.full_name());
+                            println!("studio: HDR Environment = '{}'", preset.full_name());
                             self.refresh_window_title_now();
                         }
                     }
@@ -1844,14 +1855,14 @@ impl ApplicationHandler for DemoApp {
                                 let step = if fine { 0.03 } else { 0.10 };
                                 let next = (self.world.tier3.skybox_blur() - step).clamp(0.0, 1.0);
                                 self.world.tier3.set_skybox_blur(next);
-                                println!("tier3: Skybox Blur = {next:.2}");
+                                println!("studio: Skybox Blur = {next:.2}");
                             }
                             SceneKind::Tier4Arena => {
                                 let step = if fine { 0.05 } else { 0.20 };
                                 let next =
                                     (self.world.tier4.wind_strength() - step).clamp(0.0, 2.5);
                                 self.world.tier4.set_wind_strength(next);
-                                println!("tier4: Cloth Wind = {next:.2}x");
+                                println!("physics: Cloth Wind = {next:.2}x");
                             }
                             _ => {
                                 self.world.set_scene(SceneKind::Tier1Lab);
@@ -1871,14 +1882,14 @@ impl ApplicationHandler for DemoApp {
                                 let step = if fine { 0.03 } else { 0.10 };
                                 let next = (self.world.tier3.skybox_blur() + step).clamp(0.0, 1.0);
                                 self.world.tier3.set_skybox_blur(next);
-                                println!("tier3: Skybox Blur = {next:.2}");
+                                println!("studio: Skybox Blur = {next:.2}");
                             }
                             SceneKind::Tier4Arena => {
                                 let step = if fine { 0.05 } else { 0.20 };
                                 let next =
                                     (self.world.tier4.wind_strength() + step).clamp(0.0, 2.5);
                                 self.world.tier4.set_wind_strength(next);
-                                println!("tier4: Cloth Wind = {next:.2}x");
+                                println!("physics: Cloth Wind = {next:.2}x");
                             }
                             _ => {
                                 self.world.set_scene(SceneKind::Tier1Lab);
@@ -1898,7 +1909,7 @@ impl ApplicationHandler for DemoApp {
                             self.world.tier4.set_compute_particle_count(next);
                             self.world.refresh_cpu_render_stats();
                             println!(
-                                "tier4: Compute Particles = {}",
+                                "physics: Compute Particles = {}",
                                 format_particle_count(next as usize)
                             );
                         } else {
@@ -1918,7 +1929,7 @@ impl ApplicationHandler for DemoApp {
                             self.world.tier4.set_compute_particle_count(next);
                             self.world.refresh_cpu_render_stats();
                             println!(
-                                "tier4: Compute Particles = {}",
+                                "physics: Compute Particles = {}",
                                 format_particle_count(next as usize)
                             );
                         } else {
@@ -2136,7 +2147,7 @@ mod tests {
     #[test]
     fn cli_and_steppers_drive_lights_particles_and_window_title_stats() {
         let args = parse_args_from([
-            "--tier1",
+            "--raycast",
             "--lights",
             "128",
             "--particles",
@@ -2145,6 +2156,18 @@ mod tests {
         ])
         .expect("valid stress CLI");
         assert_eq!(args.scene, SceneKind::Tier1Lab);
+        assert_eq!(
+            parse_args_from(["--tier1"]).expect("legacy tier1").scene,
+            SceneKind::Tier1Lab
+        );
+        assert_eq!(
+            parse_args_from(["--sculpture"]).expect("sculpture").scene,
+            SceneKind::Sculpture
+        );
+        assert_eq!(
+            parse_args_from(["--materials"]).expect("materials").scene,
+            SceneKind::Materials
+        );
         assert_eq!(args.lights, Some(128));
         assert_eq!(args.particles, Some(100_000));
         assert!(args.perf);
@@ -2155,6 +2178,7 @@ mod tests {
         world.apply_cli(&args);
         world.step(1.0 / 60.0, false);
         let title = world.format_window_title();
+        assert!(title.starts_with("Relic — Raycast ·"));
         assert!(title.contains("60 FPS"));
         assert!(title.contains("128 lights"));
         assert!(title.contains("100.0k particles"));
@@ -2165,11 +2189,22 @@ mod tests {
 
     #[test]
     fn tier2_cli_postfx_hotkeys_crossfade_and_stats_work() {
-        let args = parse_args_from(["--tier2", "--perf"]).expect("valid tier2 CLI");
+        let args = parse_args_from(["--animation", "--perf"]).expect("valid postfx/animation CLI");
         assert_eq!(args.scene, SceneKind::Tier2Lab);
+        assert_eq!(
+            parse_args_from(["--scene", "postfx"])
+                .expect("scene postfx")
+                .scene,
+            SceneKind::Tier2Lab
+        );
+        assert_eq!(
+            parse_args_from(["--tier2"]).expect("legacy tier2").scene,
+            SceneKind::Tier2Lab
+        );
 
         let mut world = DemoWorld::new(args.scene, false);
         world.apply_cli(&args);
+        assert!(world.format_window_title().starts_with("Relic — PostFX ·"));
         assert!(world.active_postfx().is_some());
         assert_eq!(world.postfx_config.tone_mapping, ToneMapping::Aces);
         assert!(world.render_stats.culled_meshes > 0);
@@ -2198,11 +2233,16 @@ mod tests {
 
     #[test]
     fn tier3_gizmo_drag_suppresses_orbit_and_tier4_clicks_launch_cannonballs() {
-        // 1. Scene 5 (`--tier3`): gold outline active + gizmo drag moves hero without orbiting camera!
-        let args = parse_args_from(["--tier3"]).expect("valid tier3 CLI");
+        // 1. Scene 5 (`--studio` / `--tier3`): gold outline active + gizmo drag moves hero without orbiting camera!
+        let args = parse_args_from(["--studio"]).expect("valid studio CLI");
         assert_eq!(args.scene, SceneKind::Tier3Studio);
+        assert_eq!(
+            parse_args_from(["--tier3"]).expect("legacy tier3").scene,
+            SceneKind::Tier3Studio
+        );
         let mut world = DemoWorld::new(args.scene, false);
         world.apply_cli(&args);
+        assert!(world.format_window_title().starts_with("Relic — Studio ·"));
         assert!(world.active_postfx().expect("postfx on").outline.enabled);
         assert_eq!(world.render_stats.shadow_tiles, 9); // 3 CSM cascades + 6 point faces
 
@@ -2229,28 +2269,41 @@ mod tests {
         assert!(world.end_pointer_up());
         assert!(world.tier3.scene.world_position(hero0_node).x > hero0_start.x + 0.25);
 
-        // 2. Scene 6 (`--tier4`): click launches physical cannonballs, CLI `--frames`/`--wind`/
-        //    `--fire-cannon` parse & apply cleanly, and title reports 1.05M particles!
+        // 2. Scene 6 (`--physics` / `--arena` / `--tier4`): click launches physical cannonballs,
+        //    CLI `--frames`/`--wind`/`--fire-cannon`/`--fire-at-cloth` parse & apply cleanly,
+        //    and title reports `Relic — Physics` + 1.05M particles!
         let args4 = parse_args_from([
-            "--tier4",
+            "--physics",
             "--frames",
             "240",
             "--wind",
             "0.0",
             "--fire-cannon",
+            "--fire-at-cloth",
         ])
-        .expect("valid tier4 timeline CLI");
+        .expect("valid physics timeline CLI");
         assert_eq!(args4.scene, SceneKind::Tier4Arena);
+        assert_eq!(
+            parse_args_from(["--arena"]).expect("arena").scene,
+            SceneKind::Tier4Arena
+        );
+        assert_eq!(
+            parse_args_from(["--tier4"]).expect("legacy tier4").scene,
+            SceneKind::Tier4Arena
+        );
         assert_eq!(args4.frames, Some(240));
         assert_eq!(args4.wind, Some(0.0));
         assert!(args4.fire_cannon);
+        assert!(args4.fire_at_cloth);
         assert!(parse_args_from(["--frames", "3601"]).is_err());
         assert!(parse_args_from(["--wind", "-0.1"]).is_err());
         assert!(parse_args_from(["--wind", "2.6"]).is_err());
 
         world.set_scene(SceneKind::Tier4Arena);
         assert_eq!(world.render_stats.particles, DEFAULT_COMPUTE_PARTICLES);
-        assert!(world.format_window_title().contains("1.05M particles"));
+        let title4 = world.format_window_title();
+        assert!(title4.starts_with("Relic — Physics ·"));
+        assert!(title4.contains("1.05M particles"));
 
         let bodies_before = world.tier4.body_count();
         assert_eq!(world.click_at(704.0, 384.0, w, h), 1);
@@ -2259,6 +2312,6 @@ mod tests {
 
         world.apply_cli(&args4);
         assert!((world.tier4.wind_strength() - 0.0).abs() < 1e-6);
-        assert_eq!(world.tier4.shots_fired(), 2);
+        assert_eq!(world.tier4.shots_fired(), 3);
     }
 }

@@ -35,31 +35,33 @@ pub struct CameraPreset {
 /// Active interactive showcase scene shared across `examples/demo` and `examples/rune-embed`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SceneKind {
-    /// Scene 1: 492-ingot 3D beveled liquid-gold `RELIC` sculpture with shatter and spiral rebuild.
+    /// Scene 1 (`Sculpture`): 492-ingot 3D beveled liquid-gold `RELIC` sculpture with shatter and spiral rebuild.
     #[default]
     Sculpture,
-    /// Scene 2: 6-sphere Cook-Torrance GGX PBR Materials Studio with click-to-focus inspection.
+    /// Scene 2 (`Materials`): 6-sphere Cook-Torrance GGX PBR Materials Studio with click-to-focus inspection.
     Materials,
-    /// Scene 3: Unified Tier 1 Lab with raycast inspector and `0..=128` lights / `0..=250k` particles.
+    /// Scene 3 (`Raycast`): exact triangle raycast inspector, shadows, custom WGSL plasma, and `0..=128` lights / `0..=250k` particles.
     Tier1Lab,
-    /// Scene 4: Unified Tier 2 Lab with animated glTF/GLB rig, OBJ crystal, morph orb, LODs, culling, and HDR PostFX.
+    /// Scene 4 (`PostFX`): animated glTF/GLB rig, OBJ crystal, morph orb, LODs, culling, and HDR Bloom/SSAO/ACES/AgX PostFX.
     Tier2Lab,
-    /// Scene 5: Unified Tier 3 Studio with HDR IBL skybox, physical clearcoat/refraction/sheen/cutout, CSM & point shadows, 3D gizmos, decals, outlines, and 2D HUD anchors.
+    /// Scene 5 (`Studio`): HDR IBL skybox, physical clearcoat/refraction/sheen/cutout, CSM & point shadows, 3D gizmos, decals, outlines, and 2D HUD anchors.
     Tier3Studio,
-    /// Scene 6: Unified Tier 4 Arena with deterministic `PhysicsWorld` rigid bodies & joints plus opt-in 1,048,576 zero-copy WebGPU compute particles & spring cloth.
+    /// Scene 6 (`Physics`): deterministic `PhysicsWorld` rigid bodies & joints plus opt-in 1,048,576 zero-copy WebGPU compute particles & PBD spring cloth.
     Tier4Arena,
 }
 
 impl SceneKind {
-    /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`tier1`, `4`/`tier2`, `5`/`tier3`/`studio`, `6`/`tier4`/`arena`/`physics`).
+    /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`raycast`/`lighting`,
+    /// `4`/`postfx`/`animation`, `5`/`studio`/`ibl`, `6`/`physics`/`arena`/`compute`, plus legacy
+    /// `tier1..tier4` and `tier-1..tier-4` aliases).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "relic" | "sculpture" => Some(Self::Sculpture),
             "2" | "materials" => Some(Self::Materials),
-            "3" | "tier1" | "tier-1" | "lab" => Some(Self::Tier1Lab),
-            "4" | "tier2" | "tier-2" | "postfx" => Some(Self::Tier2Lab),
-            "5" | "tier3" | "tier-3" | "studio" | "ibl" => Some(Self::Tier3Studio),
-            "6" | "tier4" | "tier-4" | "arena" | "physics" | "compute" => Some(Self::Tier4Arena),
+            "3" | "raycast" | "lighting" | "tier1" | "tier-1" | "lab" => Some(Self::Tier1Lab),
+            "4" | "postfx" | "animation" | "tier2" | "tier-2" => Some(Self::Tier2Lab),
+            "5" | "studio" | "ibl" | "tier3" | "tier-3" => Some(Self::Tier3Studio),
+            "6" | "physics" | "arena" | "compute" | "tier4" | "tier-4" => Some(Self::Tier4Arena),
             _ => None,
         }
     }
@@ -69,10 +71,10 @@ impl SceneKind {
         match self {
             Self::Sculpture => "Sculpture",
             Self::Materials => "Materials",
-            Self::Tier1Lab => "Tier 1",
-            Self::Tier2Lab => "Tier 2",
-            Self::Tier3Studio => "Tier 3",
-            Self::Tier4Arena => "Tier 4",
+            Self::Tier1Lab => "Raycast",
+            Self::Tier2Lab => "PostFX",
+            Self::Tier3Studio => "Studio",
+            Self::Tier4Arena => "Physics",
         }
     }
 
@@ -697,5 +699,37 @@ mod tests {
         assert_eq!(format_compact_u64(950), "950");
         assert_eq!(format_compact_u64(48_500), "48.5k");
         assert_eq!(format_compact_u64(1_500_000), "1.50M");
+    }
+
+    #[test]
+    fn scene_kind_labels_and_aliases_are_descriptive_and_backwards_compatible() {
+        assert_eq!(SceneKind::Sculpture.label(), "Sculpture");
+        assert_eq!(SceneKind::Materials.label(), "Materials");
+        assert_eq!(SceneKind::Tier1Lab.label(), "Raycast");
+        assert_eq!(SceneKind::Tier2Lab.label(), "PostFX");
+        assert_eq!(SceneKind::Tier3Studio.label(), "Studio");
+        assert_eq!(SceneKind::Tier4Arena.label(), "Physics");
+
+        for alias in ["1", "relic", "sculpture", "SCULPTURE"] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Sculpture));
+        }
+        for alias in ["2", "materials"] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Materials));
+        }
+        for alias in ["3", "raycast", "lighting", "lab", "tier1", "tier-1"] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Tier1Lab));
+        }
+        for alias in ["4", "postfx", "animation", "tier2", "tier-2"] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Tier2Lab));
+        }
+        for alias in ["5", "studio", "ibl", "tier3", "tier-3"] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Tier3Studio));
+        }
+        for alias in [
+            "6", "physics", "arena", "compute", "tier4", "tier-4", "PHYSICS",
+        ] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Tier4Arena));
+        }
+        assert_eq!(SceneKind::parse("unknown"), None);
     }
 }

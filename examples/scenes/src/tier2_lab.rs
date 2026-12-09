@@ -536,7 +536,7 @@ impl Tier2Lab {
             .named_nodes
             .iter()
             .find(|(id, _)| *id == hit.tag)
-            .map_or("Tier 2 Object", |(_, label)| *label);
+            .map_or("PostFX Object", |(_, label)| *label);
         Some(LabPickInfo {
             name,
             node: hit.tag,

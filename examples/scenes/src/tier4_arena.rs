@@ -1,9 +1,9 @@
-//! Unified Scene 6 (`Tier 4 Arena`) composition shared 1:1 across `examples/demo` and
+//! Unified Scene 6 (`Physics`) composition shared 1:1 across `examples/demo` and
 //! `examples/rune-embed`.
 //!
 //! Combines deterministic CPU rigid-body simulation ([`PhysicsWorld`]) with pure-CPU state
 //! controllers for opt-in zero-copy WebGPU compute (`1,048,576` curl-noise particles + `48×32`
-//! flagpole Hooke spring cloth):
+//! flagpole Position-Based Dynamics cloth):
 //! * **Concave `TriMesh` Amphitheater Basin**: 24-sided dished octagonal arena (`O(log N)` BVH
 //!   triangle contact manifolds) with flat central masonry floor (`y = -1.75`) and sloped concave
 //!   retaining bowl.
@@ -131,6 +131,7 @@ pub struct Tier4Arena {
     pub physics: PhysicsWorld,
     env_map: Arc<EnvironmentMap>,
     basin_mesh: Arc<MeshData>,
+    basin_node: NodeId,
     citadel_blocks: Vec<RigidBodyId>,
     pendulum_blocks: Vec<RigidBodyId>,
     gantry_anchor_pos: Vec3,
@@ -175,6 +176,7 @@ impl Tier4Arena {
             physics: PhysicsWorld::new(),
             env_map,
             basin_mesh,
+            basin_node: dummy_node,
             citadel_blocks: Vec::new(),
             pendulum_blocks: Vec::new(),
             gantry_anchor_pos: Vec3::new(2.55, 1.68, 0.58),
@@ -243,7 +245,7 @@ impl Tier4Arena {
         let mut physics = PhysicsWorld::new().with_solver_iterations(12, 5);
 
         // 1. Concave `TriMesh` octagonal amphitheater basin + sub-floor tunneling safety slab.
-        scene.add_mesh(
+        let basin_node = scene.add_mesh(
             Mesh::new(
                 relic_core::Geometry::Custom(Arc::clone(&self.basin_mesh)),
                 StandardMaterial::new([0.085, 0.105, 0.150], 0.24, 0.34).with_albedo_map(arena_tex),
@@ -523,6 +525,7 @@ impl Tier4Arena {
 
         self.scene = scene;
         self.physics = physics;
+        self.basin_node = basin_node;
         self.wrecking_ball_body = wrecking_ball_body;
         self.pendulum_joint = pendulum_joint;
         self.pendulum_cable_node = pendulum_cable_node;
@@ -531,13 +534,33 @@ impl Tier4Arena {
         self.cloth_collider_node = cloth_collider_node;
     }
 
-    /// Launches a high-velocity physical cannonball sphere along `ray`, recycling the oldest shot
-    /// once more than `20` cannonballs are active, and returns its [`RigidBodyId`].
+    /// Launches a gravity-compensated physical cannonball sphere along `ray`, recycling the oldest
+    /// shot once more than `20` cannonballs are active, and returns its [`RigidBodyId`].
     pub fn fire_cannon(&mut self, ray: Ray) -> RigidBodyId {
         let dir = ray.dir.normalize_or(Vec3::NEG_Z);
         let spawn_pos = ray.origin + dir * 1.45;
         let radius = 0.27_f32;
         let speed = 21.5_f32;
+
+        let center_d = (Vec3::ZERO - ray.origin).dot(dir).clamp(4.0, 20.0);
+        let hit_d = self
+            .scene
+            .pick(&Ray::new(ray.origin, dir))
+            .filter(|h| h.distance > 0.5)
+            .map(|h| {
+                if h.tag == self.basin_node {
+                    h.distance.min(center_d)
+                } else {
+                    h.distance
+                }
+            })
+            .unwrap_or(center_d)
+            .clamp(2.5, 24.0);
+        let target_pt = ray.origin + dir * hit_d;
+        let delta = target_pt - spawn_pos;
+        let flight_dist = delta.length().max(0.5);
+        let t_flight = flight_dist / speed;
+        let launch_vel = delta / t_flight - 0.5 * self.physics.gravity * t_flight;
 
         if self.cannonballs.len() >= MAX_ACTIVE_CANNONBALLS
             && let Some((old_body, old_node)) = self.cannonballs.pop_front()
@@ -562,7 +585,7 @@ impl Tier4Arena {
         let body_id = self.physics.add_body(
             RigidBody::dynamic(PhysicsShape::sphere(radius), 5.2)
                 .with_position(spawn_pos)
-                .with_velocity(dir * speed + Vec3::Y * 1.15)
+                .with_velocity(launch_vel)
                 .with_restitution(0.42)
                 .with_friction(0.52)
                 .with_can_sleep(false)
@@ -1099,5 +1122,23 @@ mod tests {
         a.reset();
         assert_eq!(a.shots_fired(), 0);
         assert_eq!(a.body_count(), initial_bodies);
+
+        // 4. Ballistic gravity compensation in `fire_cannon(ray)` delivers a long-range 13.8m
+        //    camera shot accurately onto the picked 3D target instead of dropping 1.4m below it.
+        let cam_eye = Vec3::new(3.39, 3.19, 13.14);
+        let aim_pt = Vec3::new(-0.85, ARENA_FLOOR_Y, -1.20);
+        let aim_ray = Ray::new(cam_eye, (aim_pt - cam_eye).normalize());
+        let picked_pt = a.scene.pick(&aim_ray).expect("picks basin floor").point;
+        let floor_shot = a.fire_cannon(aim_ray);
+        let mut closest_dist = f32::INFINITY;
+        for _ in 0..55 {
+            a.step(1.0 / 60.0);
+            let pos = a.physics.body(floor_shot).expect("floor shot").position;
+            closest_dist = closest_dist.min(pos.distance(picked_pt));
+        }
+        assert!(
+            closest_dist < 0.35,
+            "ballistic-compensated cannonball must strike picked target {picked_pt:?}, min_dist={closest_dist:.3}"
+        );
     }
 }

@@ -9,27 +9,27 @@
 //! * **Scene 2 (`[2] Materials`)** — Interactive 6-sphere Cook-Torrance GGX PBR Materials Studio
 //!   with live 60–120fps Rune sliders (**Metallic**, **Roughness**, **Rim**, **Emissive**), 8
 //!   albedo tint swatches, **`Reset Preset`**, and click-to-focus `SpringCamera` inspection.
-//! * **Scene 3 (`[3] Tier 1`)** — Unified dark-obsidian studio & GPU stress test shared 1:1
+//! * **Scene 3 (`[3] Raycast`)** — Unified dark-obsidian studio & GPU stress test shared 1:1
 //!   with `examples/demo`: **Raycast Inspector** (`face_index`, `uv`, `normal`, `point`, `distance`),
-//!   live **`Lights` (`0..=128`)** and **`Particles` (`0..=250_000`)** stress sliders, and 4 Tier 1
+//!   live **`Lights` (`0..=128`)** and **`Particles` (`0..=250_000`)** stress sliders, and 4
 //!   render toggles (**Shadows**, **Wireframe**, **Glass / Shader**, **Particles**).
-//! * **Scene 4 (`[4] Tier 2`)** — Unified HDR **PostFX & Animation Studio** shared 1:1 with
+//! * **Scene 4 (`[4] PostFX`)** — Unified HDR **PostFX & Animation Studio** shared 1:1 with
 //!   `examples/demo`: imported glTF/GLB 4-bone kinetic arm with live `Sweep` ↔ `Pulse`
 //!   [`AnimationMixer`] crossfading, Wavefront OBJ+MTL crystal, morph-target breathing sculpture,
 //!   3-tier [`Lod`] colonnade, camera-frustum culling ring, 12-bin SAH [`Bvh`] torus, and live
 //!   **ACES / AgX / Reinhard / None** tone mapping, **Exposure**, **HDR Bloom**, **SSAO**, and
 //!   **FXAA 3.11** controls.
-//! * **Scene 5 (`[5] Tier 3`)** — Unified **IBL & Physical PBR Studio**: live HDR `EnvironmentMap`
+//! * **Scene 5 (`[5] Studio`)** — Unified **IBL & Physical PBR Studio**: live HDR `EnvironmentMap`
 //!   switcher (`Sunset`, `Softbox .hdr` RGBE round-trip, `Nebula`), `Skybox Blur` slider,
 //!   clearcoat / refractive glass (`IOR 1.52`) / diamond (`IOR 2.42`) / velvet sheen / alpha-cutout
 //!   shadow lineup, 3-cascade CSM + 6-face `PointLight` shadows, BVH `DecalGeometry`, interactive
 //!   3D RGB `TransformControls` gizmo (`Translate` / `Rotate` / `Scale`, `World` / `Local`), gold
 //!   selection outlines, debug helpers, and 3D-projected **2D Rune HUD Anchor Badges** (dimming
 //!   when occluded!).
-//! * **Scene 6 (`[6] Tier 4`)** — Unified **Physics & 1M Compute Arena**: deterministic
+//! * **Scene 6 (`[6] Physics`)** — Unified **Physics & 1M Compute Arena**: deterministic
 //!   `PhysicsWorld` concave `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint`
-//!   wrecking-ball pendulum, `HingeJoint` swinging gate, click-to-fire physical cannonballs, plus
-//!   zero-copy **`1,048,576` (`1.05M`) WebGPU compute curl-noise particles** & **`48×32`
+//!   wrecking-ball pendulum, `HingeJoint` swinging gate, click-to-fire ballistic cannonballs, plus
+//!   zero-copy **`1,048,576` (`1.05M`) WebGPU compute curl-noise particles** & **`48×32` PBD
 //!   `GpuSpringCloth` flagpole banner** composited directly inside the HDR `EffectComposer` pass!
 //! * **Performance Overlay (`F3` / top-right pill / `--perf`)** — Toggleable obsidian-glass
 //!   telemetry card with smoothed FPS, avg/max `ms/frame`, a 60-frame color-graded frame-time bar
@@ -1597,7 +1597,7 @@ fn build_tier1_lab_card(s: &AppState) -> El {
             )
             .child(el().w_full().h(1.0).fill(subtle_border))
             .child(
-                text("Tier 1 Render Toggles")
+                text("Render Toggles")
                     .font(font_style(10.2, 580.0))
                     .color(fg_muted),
             )
@@ -2519,7 +2519,7 @@ fn build_tier4_arena_card(s: &AppState) -> El {
             .child(telemetry_row)
             .child(actions_row)
             .child(
-                text("Click anywhere in 3D to launch a cannonball at the towers.")
+                text("Click anywhere on cloth or towers to launch a cannonball.")
                     .font(font_style(9.2, 440.0))
                     .color(fg_muted),
             )
@@ -2548,7 +2548,7 @@ fn build_tier4_arena_card(s: &AppState) -> El {
                     .child(postfx_toggle_row(
                         "t4-toggle-cloth",
                         "48×32 GPU Spring Cloth",
-                        "12-neighbor Hooke banner + sphere [C]",
+                        "PBD fabric + PhysicsWorld CCD [C]",
                         t4.compute_cloth_enabled(),
                         |s: &mut AppState| {
                             let _ = s.tier4.toggle_compute_cloth();
@@ -2848,28 +2848,28 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         ))
         .child(scene_segment(
             "tab-tier1",
-            "Tier 1",
+            "Raycast",
             "3",
             s.scene == SceneKind::Tier1Lab,
             |s: &mut AppState| s.set_scene(SceneKind::Tier1Lab),
         ))
         .child(scene_segment(
             "tab-tier2",
-            "Tier 2",
+            "PostFX",
             "4",
             s.scene == SceneKind::Tier2Lab,
             |s: &mut AppState| s.set_scene(SceneKind::Tier2Lab),
         ))
         .child(scene_segment(
             "tab-tier3",
-            "Tier 3",
+            "Studio",
             "5",
             s.scene == SceneKind::Tier3Studio,
             |s: &mut AppState| s.set_scene(SceneKind::Tier3Studio),
         ))
         .child(scene_segment(
             "tab-tier4",
-            "Tier 4",
+            "Physics",
             "6",
             s.scene == SceneKind::Tier4Arena,
             |s: &mut AppState| s.set_scene(SceneKind::Tier4Arena),
@@ -3617,10 +3617,12 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
                 cli.snap = Some(PathBuf::from(path));
             }
             "--ui-snap" => cli.ui_snap = Some(it.next().ok_or("--ui-snap needs a PATH")?),
-            "--tier1" => cli.scene = Some(SceneKind::Tier1Lab),
-            "--tier2" => cli.scene = Some(SceneKind::Tier2Lab),
-            "--tier3" => cli.scene = Some(SceneKind::Tier3Studio),
-            "--tier4" => cli.scene = Some(SceneKind::Tier4Arena),
+            "--sculpture" | "--relic" => cli.scene = Some(SceneKind::Sculpture),
+            "--materials" => cli.scene = Some(SceneKind::Materials),
+            "--raycast" | "--tier1" => cli.scene = Some(SceneKind::Tier1Lab),
+            "--animation" | "--tier2" => cli.scene = Some(SceneKind::Tier2Lab),
+            "--studio" | "--tier3" => cli.scene = Some(SceneKind::Tier3Studio),
+            "--physics" | "--arena" | "--tier4" => cli.scene = Some(SceneKind::Tier4Arena),
             "--postfx" => cli.postfx = Some(true),
             "--no-postfx" => cli.postfx = Some(false),
             "--lights" => {
@@ -3878,7 +3880,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene 1|2|3|4|5|6] [--tier1] [--tier2] [--tier3] [--tier4] [--postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
             );
             std::process::exit(2);
         }
@@ -3908,10 +3910,10 @@ fn main() {
             let name = match scene {
                 SceneKind::Sculpture => "sculpture",
                 SceneKind::Materials => "materials",
-                SceneKind::Tier1Lab => "tier1",
-                SceneKind::Tier2Lab => "tier2",
-                SceneKind::Tier3Studio => "tier3",
-                SceneKind::Tier4Arena => "tier4",
+                SceneKind::Tier1Lab => "raycast",
+                SceneKind::Tier2Lab => "postfx",
+                SceneKind::Tier3Studio => "studio",
+                SceneKind::Tier4Arena => "physics",
             };
             rune_args.extend(["--scene".to_string(), name.to_string()]);
         }
@@ -3925,6 +3927,13 @@ fn main() {
             ("shattered", scene_shattered),
             ("materials", scene_materials),
             ("materials-custom", scene_materials_custom),
+            ("raycast", scene_tier1),
+            ("raycast-wireframe", scene_tier1_wireframe),
+            ("postfx", scene_tier2),
+            ("animation", scene_tier2),
+            ("studio", scene_tier3),
+            ("physics", scene_tier4),
+            ("arena", scene_tier4),
             ("tier1", scene_tier1),
             ("tier1-wireframe", scene_tier1_wireframe),
             ("tier2", scene_tier2),
@@ -4402,6 +4411,40 @@ mod tests {
         assert_eq!(ui.ui_snap.as_deref(), Some("ui.png"));
         assert_eq!((ui.snap, ui.scene), (None, Some(SceneKind::Materials)));
         assert!(ui.perf);
+        assert_eq!(
+            parse_cli(args(&["--sculpture"])).expect("sculpture").scene,
+            Some(SceneKind::Sculpture)
+        );
+        assert_eq!(
+            parse_cli(args(&["--materials"])).expect("materials").scene,
+            Some(SceneKind::Materials)
+        );
+        assert_eq!(
+            parse_cli(args(&["--raycast"])).expect("raycast").scene,
+            Some(SceneKind::Tier1Lab)
+        );
+        assert_eq!(
+            parse_cli(args(&["--animation"])).expect("animation").scene,
+            Some(SceneKind::Tier2Lab)
+        );
+        assert_eq!(
+            parse_cli(args(&["--scene", "postfx"]))
+                .expect("scene postfx")
+                .scene,
+            Some(SceneKind::Tier2Lab)
+        );
+        assert_eq!(
+            parse_cli(args(&["--studio"])).expect("studio").scene,
+            Some(SceneKind::Tier3Studio)
+        );
+        assert_eq!(
+            parse_cli(args(&["--physics"])).expect("physics").scene,
+            Some(SceneKind::Tier4Arena)
+        );
+        assert_eq!(
+            parse_cli(args(&["--arena"])).expect("arena").scene,
+            Some(SceneKind::Tier4Arena)
+        );
         assert_eq!(
             parse_cli(args(&["--tier3"])).expect("tier3").scene,
             Some(SceneKind::Tier3Studio)

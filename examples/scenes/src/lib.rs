@@ -9,18 +9,20 @@
 //!   and static `--pulse` hero blast.
 //! * [`materials`] — 6-sphere Cook-Torrance GGX PBR Materials Studio with click-to-focus camera
 //!   presets and live `metallic` / `roughness` / `rim` / `emissive` / albedo-tint authoring.
-//! * [`tier1_lab`] — Unified 1:1 Tier 1 Lab composition with exact triangle raycast inspector
-//!   ([`LabPickInfo`]) and live `#lights` (`0..=128`) & `#particles` (`0..=250_000`) stress engine.
-//! * [`tier2_lab`] — Unified 1:1 Tier 2 Lab composition with animated glTF/GLB skeletal rig,
+//! * [`tier1_lab`] — Unified 1:1 **Raycast** scene composition with exact triangle raycast
+//!   inspector ([`LabPickInfo`]) and live `#lights` (`0..=128`) & `#particles` (`0..=250_000`)
+//!   stress engine.
+//! * [`tier2_lab`] — Unified 1:1 **PostFX** scene composition with animated glTF/GLB skeletal rig,
 //!   Wavefront OBJ+MTL crystal, morph-target sculpture, HDR neon emitters, 3-tier LOD colonnade,
 //!   outer culling ring, and 6,144-triangle SAH BVH torus.
-//! * [`tier3_studio`] — Unified 1:1 Tier 3 Studio with HDR IBL skybox presets & Radiance `.hdr`
-//!   (`RGBE`) round-trip verification, `PhysicalMaterial` clearcoat/refraction/velvet/cutout/AO,
+//! * [`tier3_studio`] — Unified 1:1 **Studio** composition with HDR IBL skybox presets & Radiance
+//!   `.hdr` (`RGBE`) round-trip verification, `PhysicalMaterial` clearcoat/refraction/velvet/cutout/AO,
 //!   3-cascade CSM & 6-face omnidirectional `PointLight` shadows, BVH `DecalGeometry`, interactive
 //!   3D `TransformControls` gizmo, gold selection outlines, debug helpers, and 2D HUD anchors.
-//! * [`tier4_arena`] — Unified 1:1 Tier 4 Arena with deterministic `PhysicsWorld` concave `TriMesh`
-//!   amphitheater, 4-point SAT masonry towers, `DistanceJoint` wrecking-ball pendulum, `HingeJoint`
-//!   gate, click-to-fire physical cannon, and `1,048,576`-particle / `GpuSpringCloth` controls.
+//! * [`tier4_arena`] — Unified 1:1 **Physics** arena with deterministic `PhysicsWorld` concave
+//!   `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint` wrecking-ball pendulum,
+//!   `HingeJoint` gate, click-to-fire ballistic cannon, and `1,048,576`-particle / PBD
+//!   `GpuSpringCloth` controls.
 //! * [`perf`] — [`SceneKind`], [`CameraPreset`], 60-frame rolling [`FrameStats`],
 //!   [`RenderStatsSnapshot`], and [`PerfSnapshot`].
 

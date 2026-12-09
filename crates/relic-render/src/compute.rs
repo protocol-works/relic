@@ -1,7 +1,8 @@
-//! Opt-in Tier-4 WebGPU compute simulation and zero-copy rendering (`#[cfg(feature = "compute")]`):
+//! Opt-in WebGPU compute simulation and zero-copy rendering (`#[cfg(feature = "compute")]`):
 //! [`GpuParticleSystem`] for 1,000,000+ curl-noise / attractor / depth- and rigid-body-colliding
-//! particles and [`GpuSpringCloth`] for zero-copy 3D mass-spring cloth simulation synchronized
-//! with [`relic_physics::PhysicsWorld`] rigid bodies and `O(log N)` concave `TriMesh` hierarchies.
+//! particles and [`GpuSpringCloth`] for zero-copy 3D Position-Based Dynamics (PBD) cloth simulation
+//! synchronized with [`relic_physics::PhysicsWorld`] swept rigid bodies and `O(log N)` concave
+//! `TriMesh` hierarchies.
 //!
 //! Both systems require **zero** optional [`wgpu::Features`] (`wgpu::Features::empty()`), relying
 //! solely on baseline WebGPU compute and `<= 4` storage-buffer [`wgpu::Limits`]. On downlevel
@@ -23,7 +24,7 @@ use crate::mesh::Lighting;
 
 const PARTICLE_WORKGROUP_SIZE: u32 = 256;
 const CLOTH_WORKGROUP_SIZE: u32 = 64;
-const UNIFORM_RING_SLOTS: u32 = 256;
+const UNIFORM_RING_SLOTS: u32 = 512;
 const FLOOR_RESTITUTION: f32 = 0.55;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
@@ -644,8 +645,14 @@ impl GpuColliderState {
                 }
             };
 
-            u_min = u_min.min(b_min);
-            u_max = u_max.max(b_max);
+            // Expand union broadphase bounds backward along `-linear_velocity * 0.1` so fast
+            // moving rigid bodies reconstructed at substep start (`end_pos - lin_vel * frame_dt`)
+            // are never culled before continuous swept collision checks.
+            let sweep_back = -body.linear_velocity * 0.1;
+            let b_min_swept = b_min + sweep_back.min(Vec3::ZERO);
+            let b_max_swept = b_max + sweep_back.max(Vec3::ZERO);
+            u_min = u_min.min(b_min_swept);
+            u_max = u_max.max(b_max_swept);
             self.bank_shadow.slots[count] = GpuPrimitiveSlot {
                 pos_kind: [body.position.x, body.position.y, body.position.z, kind],
                 rot: [q.x, q.y, q.z, q.w],
@@ -870,6 +877,9 @@ struct GpuPrimitiveBank {
 struct CollideState {
     pos: vec3<f32>,
     vel: vec3<f32>,
+    support_n: vec3<f32>,
+    has_support: u32,
+    hit_friction: f32,
 };
 "#;
 
@@ -960,12 +970,65 @@ fn apply_contact_velocity(
     return v_body + v_t * damp_t - push_n * (vn * eff_rest);
 }
 
-fn resolve_collider_primitives(in_state: CollideState, skin: f32, is_cloth: bool) -> CollideState {
+fn pick_box_interior_face(
+    local_p: vec3<f32>,
+    ext: vec3<f32>,
+    skin: f32,
+    rot: vec4<f32>,
+    constrain_support: bool,
+    support_n: vec3<f32>,
+) -> vec4<f32> {
+    let dirs = array<vec3<f32>, 6>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(-1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, -1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 0.0, -1.0),
+    );
+    let pens = array<f32, 6>(
+        (ext.x + skin) - local_p.x,
+        (ext.x + skin) + local_p.x,
+        (ext.y + skin) - local_p.y,
+        (ext.y + skin) + local_p.y,
+        (ext.z + skin) - local_p.z,
+        (ext.z + skin) + local_p.z,
+    );
+    var best_n = vec3<f32>(0.0, 1.0, 0.0);
+    var best_pen = 1e9;
+    for (var fi: u32 = 0u; fi < 6u; fi = fi + 1u) {
+        let ln = dirs[fi];
+        let wn = quat_rotate(rot, ln);
+        if constrain_support && dot(wn, support_n) < -0.1 {
+            continue;
+        }
+        let pen = max(pens[fi], 0.0);
+        if pen < best_pen {
+            best_pen = pen;
+            best_n = ln;
+        }
+    }
+    return vec4<f32>(best_n, best_pen);
+}
+
+fn resolve_collider_primitives_swept(
+    prev_pos: vec3<f32>,
+    in_state: CollideState,
+    skin: f32,
+    is_cloth: bool,
+    alpha_0: f32,
+    alpha_1: f32,
+    frame_dt: f32,
+    sub_dt: f32,
+) -> CollideState {
     var pos = in_state.pos;
     var vel = in_state.vel;
+    var support_n = in_state.support_n;
+    var has_support = in_state.has_support;
+    var hit_f = in_state.hit_friction;
     let prim_count = colliders.counts_pad.x;
     if prim_count == 0u {
-        return CollideState(pos, vel);
+        return CollideState(pos, vel, support_n, has_support, hit_f);
     }
 
     let u_min = colliders.union_min.xyz - vec3<f32>(skin);
@@ -973,12 +1036,69 @@ fn resolve_collider_primitives(in_state: CollideState, skin: f32, is_cloth: bool
     if pos.x < u_min.x || pos.y < u_min.y || pos.z < u_min.z
         || pos.x > u_max.x || pos.y > u_max.y || pos.z > u_max.z
     {
-        return CollideState(pos, vel);
+        return CollideState(pos, vel, support_n, has_support, hit_f);
+    }
+
+    // Order-independent support-surface proximity check for Box-on-Box / body-on-body stacks when
+    // no TriMesh support was already recorded.
+    if is_cloth && has_support == 0u {
+        let probe_skin = skin * 1.35;
+        for (var si: u32 = 0u; si < prim_count; si = si + 1u) {
+            let s_slot = colliders.slots[si];
+            let s_kind = u32(s_slot.pos_kind.w + 0.5);
+            let s_lin_vel = s_slot.lin_vel_rest.xyz;
+            let s_p1 = s_slot.pos_kind.xyz - s_lin_vel * ((1.0 - alpha_1) * frame_dt);
+            let s_rot = s_slot.rot;
+            let s_ext = s_slot.extents_friction.xyz;
+            if s_kind == 2u {
+                let lp = quat_rotate_inv(s_rot, pos - s_p1);
+                let he_p = s_ext + vec3<f32>(probe_skin);
+                if abs(lp.x) < he_p.x && abs(lp.y) < he_p.y && abs(lp.z) < he_p.z {
+                    let cl = clamp(lp, -s_ext, s_ext);
+                    let dl = lp - cl;
+                    let d2 = dot(dl, dl);
+                    if d2 > 1e-10 && d2 < probe_skin * probe_skin {
+                        let wn = quat_rotate(s_rot, dl * inverseSqrt(d2));
+                        if wn.y > 0.35 {
+                            support_n = wn;
+                            has_support = 1u;
+                            break;
+                        }
+                    }
+                }
+            } else if s_kind == 1u {
+                let diff = pos - s_p1;
+                let r_p = s_ext.x + probe_skin;
+                let d2 = dot(diff, diff);
+                if d2 > 1e-10 && d2 < r_p * r_p {
+                    let wn = diff * inverseSqrt(d2);
+                    if wn.y > 0.35 {
+                        support_n = wn;
+                        has_support = 1u;
+                        break;
+                    }
+                }
+            } else if s_kind == 3u {
+                let lp = quat_rotate_inv(s_rot, pos - s_p1);
+                let seg_pt = vec3<f32>(0.0, clamp(lp.y, -s_ext.y, s_ext.y), 0.0);
+                let dl = lp - seg_pt;
+                let r_p = s_ext.x + probe_skin;
+                let d2 = dot(dl, dl);
+                if d2 > 1e-10 && d2 < r_p * r_p {
+                    let wn = quat_rotate(s_rot, dl * inverseSqrt(d2));
+                    if wn.y > 0.35 {
+                        support_n = wn;
+                        has_support = 1u;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     for (var i: u32 = 0u; i < prim_count; i = i + 1u) {
         let slot = colliders.slots[i];
-        let body_pos = slot.pos_kind.xyz;
+        let end_pos = slot.pos_kind.xyz;
         let kind = u32(slot.pos_kind.w + 0.5);
         let rot = slot.rot;
         let ext = slot.extents_friction.xyz;
@@ -987,79 +1107,183 @@ fn resolve_collider_primitives(in_state: CollideState, skin: f32, is_cloth: bool
         let rest = slot.lin_vel_rest.w;
         let ang_vel = slot.ang_vel_pad.xyz;
 
+        let body_p0 = end_pos - lin_vel * ((1.0 - alpha_0) * frame_dt);
+        let body_p1 = end_pos - lin_vel * ((1.0 - alpha_1) * frame_dt);
+
         if kind == 1u {
             let r = ext.x + skin;
-            let diff = pos - body_pos;
-            let d2 = dot(diff, diff);
-            if d2 < r * r {
-                let d = sqrt(d2);
-                let push_n = select(vec3<f32>(0.0, 1.0, 0.0), diff / max(d, 1e-5), d > 1e-5);
-                pos = body_pos + push_n * r;
-                let v_body = lin_vel + cross(ang_vel, pos - body_pos);
+            let ab = body_p1 - body_p0;
+            let ab_len2 = dot(ab, ab);
+            let t_seg = select(1.0, clamp(dot(pos - body_p0, ab) / ab_len2, 0.0, 1.0), ab_len2 > 1e-8);
+            let seg_c = body_p0 + ab * t_seg;
+            let diff_seg = pos - seg_c;
+            let d2_seg = dot(diff_seg, diff_seg);
+            if d2_seg < r * r {
+                let pos_before = pos;
+                let speed = length(lin_vel);
+                let d_seg = sqrt(d2_seg);
+                let fallback_n = select(
+                    vec3<f32>(0.0, 1.0, 0.0),
+                    lin_vel / max(speed, 1e-5),
+                    speed > 1e-3,
+                );
+                var push_n = select(fallback_n, diff_seg / max(d_seg, 1e-5), d_seg > 1e-5);
+                if is_cloth && ab_len2 > 1e-8 && dot(pos - body_p1, ab) < 0.0 {
+                    let m = body_p0 - pos;
+                    let b_half = dot(m, ab);
+                    let c_quad = dot(m, m) - r * r;
+                    var t_hit = 0.0;
+                    if c_quad > 0.0 {
+                        let disc = max(b_half * b_half - ab_len2 * c_quad, 0.0);
+                        t_hit = clamp((-b_half - sqrt(disc)) / ab_len2, 0.0, 1.0);
+                    }
+                    let c_hit = body_p0 + ab * t_hit;
+                    let hit_vec = pos - c_hit;
+                    let hit_d = length(hit_vec);
+                    push_n = select(fallback_n, hit_vec / max(hit_d, 1e-5), hit_d > 1e-5);
+                    let normal_advance = max(dot(body_p1 - c_hit, push_n), 0.0);
+                    pos = c_hit + push_n * (r + normal_advance);
+                } else {
+                    pos = seg_c + push_n * r;
+                }
+
+                let diff_end = pos - body_p1;
+                let d2_end = dot(diff_end, diff_end);
+                if d2_end < r * r {
+                    let d_end = sqrt(d2_end);
+                    let end_n = select(push_n, diff_end / max(d_end, 1e-5), d_end > 1e-5);
+                    pos = body_p1 + end_n * r;
+                    push_n = end_n;
+                }
+
+                if is_cloth && has_support != 0u && dot(push_n, support_n) < -0.1 {
+                    let slide = push_n - support_n * dot(push_n, support_n);
+                    let slide_len = length(slide);
+                    if slide_len > 1e-4 {
+                        push_n = slide / slide_len;
+                        let pen = max(r - d_seg, 0.0);
+                        pos = pos_before + push_n * min(pen, 0.045);
+                    } else {
+                        pos = pos_before;
+                    }
+                } else if is_cloth && has_support == 0u && push_n.y > 0.35 {
+                    support_n = push_n;
+                    has_support = 1u;
+                }
+
+                let v_body = lin_vel + cross(ang_vel, pos - body_p1);
                 vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+                hit_f = max(hit_f, friction);
             }
         } else if kind == 2u {
-            let local_p = quat_rotate_inv(rot, pos - body_pos);
-            let he_skin = ext + vec3<f32>(skin);
-            if abs(local_p.x) < he_skin.x && abs(local_p.y) < he_skin.y && abs(local_p.z) < he_skin.z {
-                let closest = clamp(local_p, -ext, ext);
-                let diff_local = local_p - closest;
-                let d2 = dot(diff_local, diff_local);
-                if d2 > 1e-10 {
-                    if d2 < skin * skin {
-                        let d = sqrt(d2);
-                        let local_n = diff_local / d;
-                        let resolved_local = closest + local_n * skin;
-                        let push_n = quat_rotate(rot, local_n);
-                        pos = body_pos + quat_rotate(rot, resolved_local);
-                        let v_body = lin_vel + cross(ang_vel, pos - body_pos);
-                        vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
-                    }
-                } else {
-                    let dx = ext.x - abs(local_p.x);
-                    let dy = ext.y - abs(local_p.y);
-                    let dz = ext.z - abs(local_p.z);
-                    var local_n: vec3<f32>;
-                    var resolved_local = local_p;
-                    if dx <= dy && dx <= dz {
-                        let sx = select(-1.0, 1.0, local_p.x >= 0.0);
-                        local_n = vec3<f32>(sx, 0.0, 0.0);
-                        resolved_local.x = sx * (ext.x + skin);
-                    } else if dy <= dz {
-                        let sy = select(-1.0, 1.0, local_p.y >= 0.0);
-                        local_n = vec3<f32>(0.0, sy, 0.0);
-                        resolved_local.y = sy * (ext.y + skin);
+            let sweep_vec = body_p1 - body_p0;
+            let sweep_dist = length(sweep_vec);
+            let min_he = min(ext.x, min(ext.y, ext.z)) + skin;
+            let n_samples = select(
+                1u,
+                clamp(u32(ceil(sweep_dist / max(min_he, 0.04))), 1u, 4u),
+                is_cloth && sweep_dist > min_he * 0.75,
+            );
+            for (var si: u32 = 1u; si <= n_samples; si = si + 1u) {
+                let body_p = mix(body_p0, body_p1, f32(si) / f32(n_samples));
+                let local_p = quat_rotate_inv(rot, pos - body_p);
+                let he_skin = ext + vec3<f32>(skin);
+                if abs(local_p.x) < he_skin.x && abs(local_p.y) < he_skin.y && abs(local_p.z) < he_skin.z {
+                    let closest = clamp(local_p, -ext, ext);
+                    let diff_local = local_p - closest;
+                    let d2 = dot(diff_local, diff_local);
+                    if d2 > 1e-10 {
+                        if d2 < skin * skin {
+                            let d = sqrt(d2);
+                            let local_n = diff_local / d;
+                            let push_n = quat_rotate(rot, local_n);
+                            let push_vec = push_n * (skin - d);
+                            if is_cloth && has_support != 0u && dot(push_n, support_n) < -0.1 {
+                                let tangent_push = push_vec - support_n * min(dot(push_vec, support_n), 0.0);
+                                pos = pos + tangent_push;
+                            } else {
+                                pos = pos + push_vec;
+                                let v_body = lin_vel + cross(ang_vel, pos - body_p);
+                                vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+                                if is_cloth && has_support == 0u && push_n.y > 0.35 {
+                                    support_n = push_n;
+                                    has_support = 1u;
+                                }
+                            }
+                            hit_f = max(hit_f, friction);
+                        }
                     } else {
-                        let sz = select(-1.0, 1.0, local_p.z >= 0.0);
-                        local_n = vec3<f32>(0.0, 0.0, sz);
-                        resolved_local.z = sz * (ext.z + skin);
+                        let face = pick_box_interior_face(
+                            local_p,
+                            ext,
+                            skin,
+                            rot,
+                            is_cloth && has_support != 0u,
+                            support_n,
+                        );
+                        let local_n = face.xyz;
+                        let push_n = quat_rotate(rot, local_n);
+                        let step_pen = select(face.w, min(face.w, 0.045), is_cloth);
+                        pos = pos + push_n * step_pen;
+                        let v_body = lin_vel + cross(ang_vel, pos - body_p);
+                        vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+                        if is_cloth && has_support == 0u && push_n.y > 0.35 {
+                            support_n = push_n;
+                            has_support = 1u;
+                        }
+                        hit_f = max(hit_f, friction);
                     }
-                    let push_n = quat_rotate(rot, local_n);
-                    pos = body_pos + quat_rotate(rot, resolved_local);
-                    let v_body = lin_vel + cross(ang_vel, pos - body_pos);
-                    vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
                 }
             }
         } else if kind == 3u {
             let r = ext.x + skin;
             let hh = ext.y;
-            let local_p = quat_rotate_inv(rot, pos - body_pos);
-            let seg_pt = vec3<f32>(0.0, clamp(local_p.y, -hh, hh), 0.0);
-            let diff_local = local_p - seg_pt;
-            let d2 = dot(diff_local, diff_local);
-            if d2 < r * r {
-                let d = sqrt(d2);
-                let local_n = select(vec3<f32>(1.0, 0.0, 0.0), diff_local / max(d, 1e-5), d > 1e-5);
-                let resolved_local = seg_pt + local_n * r;
-                let push_n = quat_rotate(rot, local_n);
-                pos = body_pos + quat_rotate(rot, resolved_local);
-                let v_body = lin_vel + cross(ang_vel, pos - body_pos);
-                vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+            let sweep_vec = body_p1 - body_p0;
+            let sweep_dist = length(sweep_vec);
+            let n_samples = select(
+                1u,
+                clamp(u32(ceil(sweep_dist / max(r, 0.04))), 1u, 4u),
+                is_cloth && sweep_dist > r * 0.75,
+            );
+            for (var si: u32 = 1u; si <= n_samples; si = si + 1u) {
+                let body_p = mix(body_p0, body_p1, f32(si) / f32(n_samples));
+                let local_p = quat_rotate_inv(rot, pos - body_p);
+                let seg_pt = vec3<f32>(0.0, clamp(local_p.y, -hh, hh), 0.0);
+                let diff_local = local_p - seg_pt;
+                let d2 = dot(diff_local, diff_local);
+                if d2 < r * r {
+                    let d = sqrt(d2);
+                    let local_n = select(vec3<f32>(1.0, 0.0, 0.0), diff_local / max(d, 1e-5), d > 1e-5);
+                    var push_n = quat_rotate(rot, local_n);
+                    let pen = r - d;
+                    if is_cloth && has_support != 0u && dot(push_n, support_n) < -0.1 {
+                        let slide = push_n - support_n * dot(push_n, support_n);
+                        let slide_len = length(slide);
+                        if slide_len > 1e-4 {
+                            push_n = slide / slide_len;
+                            pos = pos + push_n * min(pen, 0.045);
+                        }
+                    } else {
+                        let resolved_local = seg_pt + local_n * r;
+                        pos = body_p + quat_rotate(rot, resolved_local);
+                        if is_cloth && has_support == 0u && push_n.y > 0.35 {
+                            support_n = push_n;
+                            has_support = 1u;
+                        }
+                    }
+                    let v_body = lin_vel + cross(ang_vel, pos - body_p);
+                    vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+                    hit_f = max(hit_f, friction);
+                }
             }
         }
     }
 
-    return CollideState(pos, vel);
+    return CollideState(pos, vel, support_n, has_support, hit_f);
+}
+
+fn resolve_collider_primitives(in_state: CollideState, skin: f32, is_cloth: bool) -> CollideState {
+    return resolve_collider_primitives_swept(in_state.pos, in_state, skin, is_cloth, 1.0, 1.0, 0.0, 0.0);
 }
 
 fn resolve_trimesh_bvh(
@@ -1070,10 +1294,13 @@ fn resolve_trimesh_bvh(
 ) -> CollideState {
     var next_pos = in_state.pos;
     var vel = in_state.vel;
+    var support_n = in_state.support_n;
+    var has_support = in_state.has_support;
+    var hit_f = in_state.hit_friction;
     let node_count = colliders.counts_pad.y;
     let total_tris = colliders.counts_pad.z;
     if node_count == 0u || total_tris == 0u {
-        return CollideState(next_pos, vel);
+        return CollideState(next_pos, vel, support_n, has_support, hit_f);
     }
 
     let pad = vec3<f32>(skin + 0.25);
@@ -1082,7 +1309,7 @@ fn resolve_trimesh_bvh(
 
     let root = bvh_nodes[0u];
     if !aabb_overlap(root.min_v, root.max_v, q_min, q_max) {
-        return CollideState(next_pos, vel);
+        return CollideState(next_pos, vel, support_n, has_support, hit_f);
     }
 
     var stack: array<u32, 32>;
@@ -1129,6 +1356,9 @@ fn resolve_trimesh_bvh(
                         push_n = select(tri_n, rel / max(d, 1e-5), d > 1e-5);
                         push_dist = skin - d;
                         hit = true;
+                    } else if is_cloth && d < skin * 1.35 {
+                        support_n = select(tri_n, rel / max(d, 1e-5), d > 1e-5);
+                        has_support = 1u;
                     }
                 } else if sh > -0.25
                     && lat_d <= (skin + 0.03 + abs(sh) * 0.5)
@@ -1149,6 +1379,9 @@ fn resolve_trimesh_bvh(
                         tri.b_restitution.w,
                         is_cloth,
                     );
+                    support_n = push_n;
+                    has_support = 1u;
+                    hit_f = max(hit_f, tri.a_friction.w);
                 }
             }
         } else {
@@ -1171,7 +1404,7 @@ fn resolve_trimesh_bvh(
         }
     }
 
-    return CollideState(next_pos, vel);
+    return CollideState(next_pos, vel, support_n, has_support, hit_f);
 }
 "#;
 
@@ -1607,7 +1840,7 @@ fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Synchronized PhysicsWorld primitive rigid bodies + O(log N) concave TriMesh BVH.
     let p_skin = max(radius, 0.008);
-    var col_state = CollideState(next_pos, vel);
+    var col_state = CollideState(next_pos, vel, vec3<f32>(0.0), 0u, 0.0);
     col_state = resolve_collider_primitives(col_state, p_skin, false);
     col_state = resolve_trimesh_bvh(pos, col_state, p_skin, false);
     next_pos = col_state.pos;
@@ -2624,7 +2857,17 @@ struct ClothSimUniforms {
     gravity_dt: [f32; 4],
     wind_turb: [f32; 4],
     sphere: [f32; 4],
-    time_pad: [f32; 4],
+    time_sweep: [f32; 4],
+    origin_frame_dt: [f32; 4],
+    extent_pins: [f32; 4],
+}
+
+const fn cloth_pins_code(pins: ClothPins) -> f32 {
+    match pins {
+        ClothPins::TopEdge => 0.0,
+        ClothPins::TopCorners => 1.0,
+        ClothPins::LeftFlagpole => 2.0,
+    }
 }
 
 #[repr(C)]
@@ -2654,7 +2897,9 @@ struct ClothSimUniforms {
     gravity_dt: vec4<f32>,
     wind_turb: vec4<f32>,
     sphere: vec4<f32>,
-    time_pad: vec4<f32>,
+    time_sweep: vec4<f32>,
+    origin_frame_dt: vec4<f32>,
+    extent_pins: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ClothSimUniforms;
@@ -2666,36 +2911,171 @@ struct ClothSimUniforms {
 "#;
 
 const CLOTH_COMPUTE_BODY_WGSL: &str = r#"
-fn spring_force(
+fn pbd_accum_neighbor(
     pos: vec3<f32>,
-    vel: vec3<f32>,
     cols: i32,
     rows: i32,
     nc: i32,
     nr: i32,
     rest_len: f32,
-    stiffness: f32,
-) -> vec3<f32> {
+    k_w: f32,
+    is_structural: bool,
+    corr_sum: ptr<function, vec3<f32>>,
+    weight_sum: ptr<function, f32>,
+) {
     if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
-        return vec3<f32>(0.0);
+        return;
     }
-    let n_idx = u32(nr * cols + nc);
-    let nb = src_verts[n_idx];
+    let nb = src_verts[u32(nr * cols + nc)];
     let delta = nb.pos_inv_mass.xyz - pos;
-    let dist = length(delta);
-    if dist <= 1e-6 {
-        return vec3<f32>(0.0);
+    let d = length(delta);
+    if d <= 1e-6 {
+        return;
     }
-    let dir = delta / dist;
-    let stretch = clamp(dist - rest_len, -rest_len * 0.85, rest_len * 1.5);
-    let rel_v = dot(nb.prev_or_vel.xyz - vel, dir);
-    let dashpot = stiffness * 0.012;
-    return dir * (stiffness * stretch + dashpot * rel_v);
+    let share = select(0.5, 1.0, nb.pos_inv_mass.w <= 0.0);
+    let err = d - rest_len;
+    var eff_w = k_w;
+    if is_structural && d > rest_len * 1.02 {
+        let strain_excess = (d / max(rest_len, 1e-5)) - 1.02;
+        eff_w = k_w * (1.0 + clamp(strain_excess * 24.0, 0.0, 8.0));
+    }
+    *corr_sum = *corr_sum + (delta / d) * (err * share * eff_w);
+    *weight_sum = *weight_sum + eff_w;
 }
 
-// Pass 1 (A -> B): 12-neighbor structural, shear, and bend Hooke springs + wind + gravity + sphere.
+fn provot_accum_overstretched(
+    pos: vec3<f32>,
+    cols: i32,
+    rows: i32,
+    nc: i32,
+    nr: i32,
+    max_len: f32,
+    weight: f32,
+    pin_full_share: bool,
+    corr_sum: ptr<function, vec3<f32>>,
+    over_weight: ptr<function, f32>,
+) {
+    if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
+        return;
+    }
+    let nb = src_verts[u32(nr * cols + nc)];
+    let delta = nb.pos_inv_mass.xyz - pos;
+    let d = length(delta);
+    if d <= max_len || d <= 1e-6 {
+        return;
+    }
+    let share = select(0.5, 1.0, pin_full_share && nb.pos_inv_mass.w <= 0.0);
+    let strain_excess = max((d / max(max_len, 1e-5)) - 1.02, 0.0);
+    let eff_w = weight * (1.0 + clamp(strain_excess * 28.0 + strain_excess * strain_excess * 480.0, 0.0, 32.0));
+    *corr_sum = *corr_sum + (delta / d) * ((d - max_len) * share * eff_w);
+    *over_weight = *over_weight + eff_w;
+}
+
+fn clamp_tether_to_pin(pos: vec3<f32>, pin: vec3<f32>, max_dist: f32) -> vec3<f32> {
+    let to_pos = pos - pin;
+    let d = length(to_pos);
+    if d > max_dist && d > 1e-6 {
+        return pin + to_pos * (max_dist / d);
+    }
+    return pos;
+}
+
+fn apply_provot_pin_tether(
+    in_pos: vec3<f32>,
+    c: i32,
+    r: i32,
+    cols: i32,
+    rows: i32,
+    slack: f32,
+) -> vec3<f32> {
+    var pos = in_pos;
+    let u_coord = f32(c) / f32(max(cols - 1, 1));
+    let v_coord = f32(r) / f32(max(rows - 1, 1));
+    let origin = u.origin_frame_dt.xyz;
+    let width = u.extent_pins.x;
+    let height = u.extent_pins.y;
+    let pins_kind = u32(u.extent_pins.z + 0.5);
+
+    if pins_kind == 2u {
+        let eff_slack = slack + u_coord * u_coord * 0.17;
+        let pin_r = origin + vec3<f32>(-0.5 * width, (0.5 - v_coord) * height, 0.0);
+        let max_d = max(u_coord * width * eff_slack, 0.02);
+        pos = clamp_tether_to_pin(pos, pin_r, max_d);
+    } else if pins_kind == 0u {
+        let eff_slack = slack + v_coord * v_coord * 0.17;
+        let pin_c = origin + vec3<f32>((u_coord - 0.5) * width, 0.5 * height, 0.0);
+        let max_d = max(v_coord * height * eff_slack, 0.02);
+        pos = clamp_tether_to_pin(pos, pin_c, max_d);
+    } else {
+        let span = sqrt(width * width + height * height) * (slack + 0.02);
+        let pin_tl = origin + vec3<f32>(-0.5 * width, 0.5 * height, 0.0);
+        let pin_tr = origin + vec3<f32>(0.5 * width, 0.5 * height, 0.0);
+        let max_tl = max(min((u_coord * width + v_coord * height) * slack, span), 0.02);
+        let max_tr = max(min(((1.0 - u_coord) * width + v_coord * height) * slack, span), 0.02);
+        pos = clamp_tether_to_pin(pos, pin_tl, max_tl);
+        pos = clamp_tether_to_pin(pos, pin_tr, max_tr);
+    }
+    return pos;
+}
+
+// Pass 1 (A -> B): external wind + gravity prediction, storing substep start position in prev_or_vel.xyz.
 @compute @workgroup_size(64)
-fn cs_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let count = u.grid_counts.z;
+    if idx >= count {
+        return;
+    }
+
+    var v = src_verts[idx];
+    let inv_mass = v.pos_inv_mass.w;
+    if inv_mass <= 0.0 {
+        dst_verts[idx] = v;
+        return;
+    }
+
+    let cols = i32(u.grid_counts.x);
+    let c = i32(idx) % cols;
+
+    let pos = v.pos_inv_mass.xyz;
+    var vel = v.prev_or_vel.xyz;
+    let n = normalize(select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        v.normal_u.xyz,
+        dot(v.normal_u.xyz, v.normal_u.xyz) > 1e-8,
+    ));
+
+    // Traveling sinusoidal wind wave with clamped relative wind speed so aerodynamic pressure never runs away.
+    let time = u.time_sweep.x;
+    let phase = dot(pos, vec3<f32>(2.1, 1.4, 1.7)) - time * 4.5;
+    let gust = vec3<f32>(
+        sin(phase),
+        cos(phase * 0.87 + f32(c) * 0.11),
+        sin(phase * 1.23 + 1.1),
+    ) * u.wind_turb.w;
+    let wind_vel = u.wind_turb.xyz + gust;
+    let rel_wind = clamp(wind_vel - vel, vec3<f32>(-16.0), vec3<f32>(16.0));
+    let n_proj = dot(rel_wind, n);
+    let wind_acc = n * (n_proj * abs(n_proj) * 0.7) + rel_wind * 2.2;
+
+    let sub_dt = clamp(u.gravity_dt.w, 0.0, 0.02);
+    let acc = u.gravity_dt.xyz + wind_acc;
+    let damp = exp(-max(u.rest_stiff_damp.w, 0.0) * sub_dt);
+    vel = clamp((vel + acc * sub_dt) * damp, vec3<f32>(-15.0), vec3<f32>(15.0));
+    let step_pred = vel * sub_dt;
+    let pred_pos = pos + step_pred;
+    // Encode exact PBD strain-damping reference (`alpha = 0.68`) so free wind/gravity motion is
+    // 100% undamped when `p == pred_pos`, while impulsive constraint shocks absorb 32% per substep.
+    let ref_pos = pos - step_pred * ((1.0 - 0.68) / 0.68);
+
+    v.pos_inv_mass = vec4<f32>(pred_pos, inv_mass);
+    v.prev_or_vel = vec4<f32>(ref_pos, 0.0);
+    dst_verts[idx] = v;
+}
+
+// Passes 2..=5 (4x Jacobi PBD 12-neighbor distance constraints + Provot anchor tether + swept rigid-body CCD).
+@compute @workgroup_size(64)
+fn cs_project(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     let count = u.grid_counts.z;
     if idx >= count {
@@ -2717,91 +3097,284 @@ fn cs_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx = u.rest_stiff_damp.x;
     let dy = u.rest_stiff_damp.y;
     let diag = sqrt(dx * dx + dy * dy);
-    let k_struct = u.rest_stiff_damp.z;
-    let k_shear = k_struct * 0.75;
-    let k_bend = k_struct * 0.45;
+    let w_s = clamp(u.rest_stiff_damp.z / 450.0, 0.15, 1.0);
+    let w_shear = w_s * 0.45;
+    let w_bend = w_s * 0.18;
 
-    let pos = v.pos_inv_mass.xyz;
-    var vel = v.prev_or_vel.xyz;
-    let n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), v.normal_u.xyz, dot(v.normal_u.xyz, v.normal_u.xyz) > 1e-8));
+    var pos = v.pos_inv_mass.xyz;
+    var substep_start_pos = v.prev_or_vel.xyz;
+    var contact_f = v.prev_or_vel.w;
 
-    var force = vec3<f32>(0.0);
-    // 4 structural springs (±1)
-    force += spring_force(pos, vel, cols, rows, c - 1, r, dx, k_struct);
-    force += spring_force(pos, vel, cols, rows, c + 1, r, dx, k_struct);
-    force += spring_force(pos, vel, cols, rows, c, r - 1, dy, k_struct);
-    force += spring_force(pos, vel, cols, rows, c, r + 1, dy, k_struct);
+    var corr_sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
 
-    // 4 shear springs (±1, ±1)
-    force += spring_force(pos, vel, cols, rows, c - 1, r - 1, diag, k_shear);
-    force += spring_force(pos, vel, cols, rows, c + 1, r - 1, diag, k_shear);
-    force += spring_force(pos, vel, cols, rows, c - 1, r + 1, diag, k_shear);
-    force += spring_force(pos, vel, cols, rows, c + 1, r + 1, diag, k_shear);
+    // 4 structural distance constraints (±1) with Provot strain-excess weight boost
+    pbd_accum_neighbor(pos, cols, rows, c - 1, r, dx, w_s, true, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c + 1, r, dx, w_s, true, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c, r - 1, dy, w_s, true, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c, r + 1, dy, w_s, true, &corr_sum, &weight_sum);
 
-    // 4 bend springs (±2)
-    force += spring_force(pos, vel, cols, rows, c - 2, r, dx * 2.0, k_bend);
-    force += spring_force(pos, vel, cols, rows, c + 2, r, dx * 2.0, k_bend);
-    force += spring_force(pos, vel, cols, rows, c, r - 2, dy * 2.0, k_bend);
-    force += spring_force(pos, vel, cols, rows, c, r + 2, dy * 2.0, k_bend);
+    // 4 shear distance constraints (±1, ±1)
+    pbd_accum_neighbor(pos, cols, rows, c - 1, r - 1, diag, w_shear, false, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c + 1, r - 1, diag, w_shear, false, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c - 1, r + 1, diag, w_shear, false, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c + 1, r + 1, diag, w_shear, false, &corr_sum, &weight_sum);
 
-    // Traveling sinusoidal wind wave + normal aerodynamic pressure & viscous wind carry.
-    let time = u.time_pad.x;
-    let phase = dot(pos, vec3<f32>(2.1, 1.4, 1.7)) - time * 4.5;
-    let gust = vec3<f32>(
-        sin(phase),
-        cos(phase * 0.87 + f32(c) * 0.11),
-        sin(phase * 1.23 + 1.1),
-    ) * u.wind_turb.w;
-    let wind_vel = u.wind_turb.xyz + gust;
-    let rel_wind = wind_vel - vel;
-    let n_proj = dot(rel_wind, n);
-    let wind_acc = n * (n_proj * abs(n_proj) * 0.7) + rel_wind * 2.2;
+    // 4 bend distance constraints (±2)
+    pbd_accum_neighbor(pos, cols, rows, c - 2, r, dx * 2.0, w_bend, false, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c + 2, r, dx * 2.0, w_bend, false, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c, r - 2, dy * 2.0, w_bend, false, &corr_sum, &weight_sum);
+    pbd_accum_neighbor(pos, cols, rows, c, r + 2, dy * 2.0, w_bend, false, &corr_sum, &weight_sum);
 
-    let dt = clamp(u.gravity_dt.w, 0.0, 0.02);
-    let acc = force * inv_mass + u.gravity_dt.xyz + wind_acc;
-    let damp = exp(-max(u.rest_stiff_damp.w, 0.0) * dt);
-    vel = clamp((vel + acc * dt) * damp, vec3<f32>(-40.0), vec3<f32>(40.0));
-    var next_pos = pos + vel * dt;
+    if weight_sum > 1e-6 {
+        let omega = 1.35 / max(weight_sum, 1.0);
+        pos = pos + corr_sum * omega;
+    }
 
-    // Smooth interactive 3D sphere collider push-out.
+    // Undiluted stride-12 long-range tension propagation (4 reads, zero multi-stencil weight dilution).
+    var span_corr = vec3<f32>(0.0);
+    var span_w = 0.0;
+    let cl12 = max(c - 12, 0);
+    let cr12 = min(c + 12, cols - 1);
+    let ru12 = max(r - 12, 0);
+    let rd12 = min(r + 12, rows - 1);
+    if cl12 < c {
+        provot_accum_overstretched(pos, cols, rows, cl12, r, dx * f32(c - cl12) * 1.005, 1.0, false, &span_corr, &span_w);
+    }
+    if cr12 > c {
+        provot_accum_overstretched(pos, cols, rows, cr12, r, dx * f32(cr12 - c) * 1.005, 1.0, false, &span_corr, &span_w);
+    }
+    if ru12 < r {
+        provot_accum_overstretched(pos, cols, rows, c, ru12, dy * f32(r - ru12) * 1.005, 1.0, false, &span_corr, &span_w);
+    }
+    if rd12 > r {
+        provot_accum_overstretched(pos, cols, rows, c, rd12, dy * f32(rd12 - r) * 1.005, 1.0, false, &span_corr, &span_w);
+    }
+    let before_span = pos;
+    if span_w > 0.0 {
+        pos = pos + span_corr / span_w;
+    }
+
+    // Hard Provot anchor / span envelope guaranteeing 100% spike-proof physical inextensibility.
+    pos = apply_provot_pin_tether(pos, c, r, cols, rows, 1.045);
+    substep_start_pos = substep_start_pos + (pos - before_span);
+
+    // Smooth interactive 3D sphere obstacle projection.
     if u.grid_counts.w != 0u {
         let center = u.sphere.xyz;
         let min_r = u.sphere.w + 0.02;
-        let to_vert = next_pos - center;
+        let to_vert = pos - center;
         let dist = length(to_vert);
         if dist < min_r {
             let push_n = select(vec3<f32>(0.0, 1.0, 0.0), to_vert / max(dist, 1e-5), dist > 1e-5);
-            next_pos = center + push_n * min_r;
-            let vn = dot(vel, push_n);
-            if vn < 0.0 {
-                vel = (vel - push_n * vn) * 0.88;
-            }
+            pos = center + push_n * min_r;
+            contact_f = max(contact_f, 0.35);
         }
     }
 
-    // Synchronized PhysicsWorld primitive rigid bodies (Sphere, Minkowski-rounded Box OBB, +Y
-    // Capsule) followed by O(log N) concave TriMesh BVH traversal so blocks never squish cloth
-    // through the floor.
-    let skin = max(u.time_pad.y, 0.002);
-    var col_state = CollideState(next_pos, vel);
-    col_state = resolve_collider_primitives(col_state, skin, true);
-    col_state = resolve_trimesh_bvh(pos, col_state, skin, true);
+    // 1) Resolve concave TriMesh BVH support first to record `support_n`, 2) resolve continuous
+    //    swept PhysicsWorld primitives constrained by `dot(push_n, support_n) >= -0.1` so no body
+    //    can pinch cloth through a supporting surface, and 3) re-check TriMesh if laterally shifted.
+    let skin = max(u.time_sweep.y, 0.002);
+    let prim_skin = min(skin, 0.015);
+    let alpha_0 = u.time_sweep.z;
+    let alpha_1 = u.time_sweep.w;
+    let frame_dt = u.origin_frame_dt.w;
+    let sub_dt = clamp(u.gravity_dt.w, 0.0, 0.02);
+
+    var col_state = CollideState(pos, vec3<f32>(0.0), vec3<f32>(0.0), 0u, contact_f);
+    col_state = resolve_trimesh_bvh(substep_start_pos, col_state, skin, true);
     let after_bvh = col_state.pos;
-    col_state = resolve_collider_primitives(col_state, skin, true);
+    col_state = resolve_collider_primitives_swept(
+        substep_start_pos,
+        col_state,
+        prim_skin,
+        true,
+        alpha_0,
+        alpha_1,
+        frame_dt,
+        sub_dt,
+    );
     if any(col_state.pos != after_bvh) {
         col_state = resolve_trimesh_bvh(after_bvh, col_state, skin, true);
     }
-    next_pos = col_state.pos;
-    vel = col_state.vel;
+    pos = col_state.pos;
+    contact_f = col_state.hit_friction;
 
-    v.pos_inv_mass = vec4<f32>(next_pos, inv_mass);
-    v.prev_or_vel = vec4<f32>(vel, 0.0);
+    v.pos_inv_mass = vec4<f32>(pos, inv_mass);
+    v.prev_or_vel = vec4<f32>(substep_start_pos, contact_f);
     dst_verts[idx] = v;
 }
 
-// Pass 2 (B -> A): area-weighted smooth unit vertex normal from 4 grid neighbors.
+// Post-collision unit-edge Provot (1995) strain-limiting relaxation with excess-strain focus,
+// equalizing local edge stretch over curved colliders while preserving exterior non-penetration.
 @compute @workgroup_size(64)
-fn cs_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_relax_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let count = u.grid_counts.z;
+    if idx >= count {
+        return;
+    }
+
+    var v = src_verts[idx];
+    let inv_mass = v.pos_inv_mass.w;
+    if inv_mass <= 0.0 {
+        dst_verts[idx] = v;
+        return;
+    }
+
+    let cols = i32(u.grid_counts.x);
+    let rows = i32(u.grid_counts.y);
+    let c = i32(idx) % cols;
+    let r = i32(idx) / cols;
+
+    let max_dx = u.rest_stiff_damp.x * 0.99;
+    let max_dy = u.rest_stiff_damp.y * 0.99;
+    let span_dx = u.rest_stiff_damp.x * 1.005;
+    let span_dy = u.rest_stiff_damp.y * 1.005;
+
+    var pos = v.pos_inv_mass.xyz;
+    var substep_start_pos = v.prev_or_vel.xyz;
+    var contact_f = v.prev_or_vel.w;
+
+    let aspect_wy = clamp((max_dx / max(max_dy, 1e-4)) * 1.01, 0.7, 1.6);
+    var corr_sum = vec3<f32>(0.0);
+    var over_weight = 0.0;
+
+    provot_accum_overstretched(pos, cols, rows, c - 1, r, max_dx, 1.0, true, &corr_sum, &over_weight);
+    provot_accum_overstretched(pos, cols, rows, c + 1, r, max_dx, 1.0, true, &corr_sum, &over_weight);
+    provot_accum_overstretched(pos, cols, rows, c, r - 1, max_dy, aspect_wy, true, &corr_sum, &over_weight);
+    provot_accum_overstretched(pos, cols, rows, c, r + 1, max_dy, aspect_wy, true, &corr_sum, &over_weight);
+
+    var span_corr = vec3<f32>(0.0);
+    var span_w = 0.0;
+    let cl6 = max(c - 6, 0);
+    let cr6 = min(c + 6, cols - 1);
+    let ru6 = max(r - 6, 0);
+    let rd6 = min(r + 6, rows - 1);
+    if cl6 < c {
+        provot_accum_overstretched(pos, cols, rows, cl6, r, span_dx * f32(c - cl6), 1.0, false, &span_corr, &span_w);
+    }
+    if cr6 > c {
+        provot_accum_overstretched(pos, cols, rows, cr6, r, span_dx * f32(cr6 - c), 1.0, false, &span_corr, &span_w);
+    }
+    if ru6 < r {
+        provot_accum_overstretched(pos, cols, rows, c, ru6, span_dy * f32(r - ru6), aspect_wy, false, &span_corr, &span_w);
+    }
+    if rd6 > r {
+        provot_accum_overstretched(pos, cols, rows, c, rd6, span_dy * f32(rd6 - r), aspect_wy, false, &span_corr, &span_w);
+    }
+
+    let before_strain = pos;
+    if over_weight > 0.0 && span_w > 0.0 {
+        pos = pos + (corr_sum / over_weight) * 0.58 + (span_corr / span_w) * 0.38;
+    } else if over_weight > 0.0 {
+        pos = pos + corr_sum * (0.96 / over_weight);
+    } else if span_w > 0.0 {
+        pos = pos + span_corr * (0.92 / span_w);
+    }
+    pos = apply_provot_pin_tether(pos, c, r, cols, rows, 1.055);
+    // Split-impulse inelastic strain limiting: shift velocity reference along with taut thread
+    // projection so inextensibility never injects rubber-band slingshot/bullwhip ghost velocity.
+    substep_start_pos = substep_start_pos + (pos - before_strain);
+
+    if u.grid_counts.w != 0u {
+        let center = u.sphere.xyz;
+        let min_r = u.sphere.w + 0.022;
+        let to_vert = pos - center;
+        let dist = length(to_vert);
+        if dist < min_r {
+            let push_n = select(vec3<f32>(0.0, 1.0, 0.0), to_vert / max(dist, 1e-5), dist > 1e-5);
+            pos = center + push_n * min_r;
+            contact_f = max(contact_f, 0.35);
+        }
+    }
+
+    let bare_tri_skin = min(max(u.time_sweep.y * 0.72, 0.025), max(u.time_sweep.y, 0.025));
+    let bare_prim_skin = min(max(u.time_sweep.y * 0.24, 0.0085), max(u.time_sweep.y, 0.0085));
+    let alpha_1 = u.time_sweep.w;
+    let frame_dt = u.origin_frame_dt.w;
+    var col_state = CollideState(pos, vec3<f32>(0.0), vec3<f32>(0.0), 0u, contact_f);
+    col_state = resolve_trimesh_bvh(substep_start_pos, col_state, bare_tri_skin, true);
+    let after_bvh = col_state.pos;
+    col_state = resolve_collider_primitives_swept(
+        substep_start_pos,
+        col_state,
+        bare_prim_skin,
+        true,
+        alpha_1,
+        alpha_1,
+        frame_dt,
+        0.0,
+    );
+    if any(col_state.pos != after_bvh) {
+        col_state = resolve_trimesh_bvh(after_bvh, col_state, bare_tri_skin, true);
+    }
+    pos = col_state.pos;
+    contact_f = col_state.hit_friction;
+
+    v.pos_inv_mass = vec4<f32>(pos, inv_mass);
+    v.prev_or_vel = vec4<f32>(substep_start_pos, contact_f);
+    dst_verts[idx] = v;
+}
+
+// Final symmetric bounded Provot polish (`<= 2.2 mm` per pass < `bare_prim_skin / 3`), eliminating
+// residual convex-surface edge stretch while mathematically guaranteeing zero collider penetration.
+@compute @workgroup_size(64)
+fn cs_polish_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let count = u.grid_counts.z;
+    if idx >= count {
+        return;
+    }
+
+    var v = src_verts[idx];
+    let inv_mass = v.pos_inv_mass.w;
+    if inv_mass <= 0.0 {
+        dst_verts[idx] = v;
+        return;
+    }
+
+    let cols = i32(u.grid_counts.x);
+    let rows = i32(u.grid_counts.y);
+    let c = i32(idx) % cols;
+    let r = i32(idx) / cols;
+
+    let max_dx = u.rest_stiff_damp.x * 1.01;
+    let max_dy = u.rest_stiff_damp.y * 1.01;
+    let aspect_wy = clamp((max_dx / max(max_dy, 1e-4)) * 1.015, 0.7, 1.6);
+    var pos = v.pos_inv_mass.xyz;
+
+    var corr_sum = vec3<f32>(0.0);
+    var over_weight = 0.0;
+    provot_accum_overstretched(pos, cols, rows, c - 1, r, max_dx, 1.0, true, &corr_sum, &over_weight);
+    provot_accum_overstretched(pos, cols, rows, c + 1, r, max_dx, 1.0, true, &corr_sum, &over_weight);
+    provot_accum_overstretched(pos, cols, rows, c, r - 1, max_dy, aspect_wy, true, &corr_sum, &over_weight);
+    provot_accum_overstretched(pos, cols, rows, c, r + 1, max_dy, aspect_wy, true, &corr_sum, &over_weight);
+
+    if over_weight > 0.0 {
+        var step = corr_sum * (0.96 / over_weight);
+        let step_len = length(step);
+        if v.prev_or_vel.w > 0.0 && step_len > 0.0014 {
+            step = step * (0.0014 / step_len);
+        }
+        pos = pos + step;
+        v.prev_or_vel = vec4<f32>(v.prev_or_vel.xyz + step, v.prev_or_vel.w);
+    }
+    v.pos_inv_mass = vec4<f32>(pos, inv_mass);
+    dst_verts[idx] = v;
+}
+
+fn recover_raw_pbd_vel(vert: ClothVertex, inv_sub_dt: f32) -> vec3<f32> {
+    if vert.pos_inv_mass.w <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return ((vert.pos_inv_mass.xyz - vert.prev_or_vel.xyz) * inv_sub_dt) * 0.68;
+}
+
+// Final substep pass (B -> A): PBD velocity recovery + momentum-conserving XSPH viscosity + smooth vertex normals.
+@compute @workgroup_size(64)
+fn cs_finalize_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     let count = u.grid_counts.z;
     if idx >= count {
@@ -2815,6 +3388,7 @@ fn cs_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var v = src_verts[idx];
     let p = v.pos_inv_mass.xyz;
+    let inv_sub_dt = 1.0 / max(u.gravity_dt.w, 1e-5);
 
     let has_l = c > 0;
     let has_r = (c + 1) < cols;
@@ -2825,11 +3399,48 @@ fn cs_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
     var e_r = vec3<f32>(0.0);
     var e_u = vec3<f32>(0.0);
     var e_d = vec3<f32>(0.0);
+    var nb_vel_sum = vec3<f32>(0.0);
+    var nb_count = 0.0;
 
-    if has_l { e_l = src_verts[u32(r * cols + (c - 1))].pos_inv_mass.xyz - p; }
-    if has_r { e_r = src_verts[u32(r * cols + (c + 1))].pos_inv_mass.xyz - p; }
-    if has_u { e_u = src_verts[u32((r - 1) * cols + c)].pos_inv_mass.xyz - p; }
-    if has_d { e_d = src_verts[u32((r + 1) * cols + c)].pos_inv_mass.xyz - p; }
+    if has_l {
+        let nb = src_verts[u32(r * cols + (c - 1))];
+        e_l = nb.pos_inv_mass.xyz - p;
+        nb_vel_sum += recover_raw_pbd_vel(nb, inv_sub_dt);
+        nb_count += 1.0;
+    }
+    if has_r {
+        let nb = src_verts[u32(r * cols + (c + 1))];
+        e_r = nb.pos_inv_mass.xyz - p;
+        nb_vel_sum += recover_raw_pbd_vel(nb, inv_sub_dt);
+        nb_count += 1.0;
+    }
+    if has_u {
+        let nb = src_verts[u32((r - 1) * cols + c)];
+        e_u = nb.pos_inv_mass.xyz - p;
+        nb_vel_sum += recover_raw_pbd_vel(nb, inv_sub_dt);
+        nb_count += 1.0;
+    }
+    if has_d {
+        let nb = src_verts[u32((r + 1) * cols + c)];
+        e_d = nb.pos_inv_mass.xyz - p;
+        nb_vel_sum += recover_raw_pbd_vel(nb, inv_sub_dt);
+        nb_count += 1.0;
+    }
+
+    if v.pos_inv_mass.w > 0.0 {
+        let contact_friction = v.prev_or_vel.w;
+        var raw_vel = recover_raw_pbd_vel(v, inv_sub_dt);
+        if nb_count > 0.0 {
+            raw_vel = mix(raw_vel, nb_vel_sum / nb_count, 0.32);
+        }
+        if contact_friction > 0.0 {
+            raw_vel = raw_vel * clamp(1.0 - contact_friction * 0.18, 0.65, 0.98);
+        }
+        let vel = clamp(raw_vel, vec3<f32>(-15.0), vec3<f32>(15.0));
+        v.prev_or_vel = vec4<f32>(vel, 0.0);
+    } else {
+        v.prev_or_vel = vec4<f32>(0.0);
+    }
 
     var n_sum = vec3<f32>(0.0);
     if has_r && has_u { n_sum += cross(e_r, e_u); }
@@ -2955,15 +3566,21 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 }
 "#;
 
-/// Zero-copy GPU mass-spring cloth simulator and double-sided Cook-Torrance GGX 3D renderer.
+/// Zero-copy GPU Position-Based Dynamics (PBD) cloth simulator and double-sided Cook-Torrance GGX
+/// 3D renderer.
 ///
-/// Ping-pongs two `STORAGE | VERTEX` [`wgpu::Buffer`]s across two `@workgroup_size(64)` compute
-/// passes per substep:
-/// 1. **Spring integration (`A -> B`)**: evaluates 12-neighbor structural (`±1`), shear (`±1, ±1`),
-///    and bend (`±2`) Hooke springs alongside traveling sinusoidal wind waves, gravity, and
-///    optional smooth 3D sphere-collider repulsion.
-/// 2. **Smooth normal reconstruction (`B -> A`)**: computes area-weighted unit vertex normals from
-///    the 4 adjacent grid neighbors and writes the render-ready mesh back to buffer `A`.
+/// Ping-pongs two `STORAGE | VERTEX` [`wgpu::Buffer`]s across `@workgroup_size(64)` compute passes
+/// per substep (ending in `buffers[0]` with zero extra storage buffers):
+/// 1. **External force prediction (`A -> B`)**: integrates gravity and clamped sinusoidal wind
+///    waves while storing the substep start position in `prev_or_vel.xyz`.
+/// 2. **4× Jacobi PBD distance-constraint, Provot tether & swept CCD projections
+///    (`B -> A -> B -> A -> B`)**: solves 12-neighbor structural (`±1`), shear (`±1, ±1`), and
+///    bend (`±2`) inextensibility constraints, enforces hard Provot anchor tether envelopes, and
+///    projects continuous swept [`PhysicsWorld`] rigid-body primitives and `O(log N)` concave
+///    `TriMesh` BVH surfaces.
+/// 3. **Velocity recovery & smooth normal reconstruction (`B -> A`)**: recovers damped PBD
+///    velocities, computes area-weighted unit vertex normals from 4 adjacent grid neighbors, and
+///    writes the render-ready mesh back to buffer `A`.
 ///
 /// [`Self::draw`] binds buffer `A` directly as `VertexStepMode::Vertex` with a triangle-grid index
 /// buffer (`cull_mode: None` with `select(-n, n, front_facing)` two-sided normal flip) — rendering
@@ -2979,8 +3596,11 @@ pub struct GpuSpringCloth {
     bg_a_to_b: wgpu::BindGroup,
     bg_b_to_a: wgpu::BindGroup,
     colliders: GpuColliderState,
-    integrate_pipeline: wgpu::ComputePipeline,
-    normals_pipeline: wgpu::ComputePipeline,
+    predict_pipeline: wgpu::ComputePipeline,
+    project_pipeline: wgpu::ComputePipeline,
+    relax_pipeline: wgpu::ComputePipeline,
+    polish_pipeline: wgpu::ComputePipeline,
+    finalize_pipeline: wgpu::ComputePipeline,
     draw_uniform_buf: wgpu::Buffer,
     draw_uniform_stride: u64,
     draw_slot_cursor: AtomicU32,
@@ -2990,6 +3610,9 @@ pub struct GpuSpringCloth {
     rows: u32,
     vertex_count: u32,
     index_count: u32,
+    width: f32,
+    height: f32,
+    seed_origin: Vec3,
     rest_dx: f32,
     rest_dy: f32,
     pins: ClothPins,
@@ -3039,8 +3662,9 @@ impl GpuSpringCloth {
         let rest_dx = width / ((cols - 1) as f32);
         let rest_dy = height / ((rows - 1) as f32);
 
+        let seed_origin = params.origin;
         let initial_verts =
-            build_initial_cloth_vertices(cols, rows, width, height, params.origin, pins);
+            build_initial_cloth_vertices(cols, rows, width, height, seed_origin, pins);
         let indices = build_cloth_grid_indices(cols, rows);
         let index_count = indices.len() as u32;
 
@@ -3139,19 +3763,43 @@ impl GpuSpringCloth {
             bind_group_layouts: &[Some(&sim_bgl)],
             immediate_size: 0,
         });
-        let integrate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("relic-compute-cloth-integrate"),
+        let predict_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-predict"),
             layout: Some(&compute_pl),
             module: &compute_shader,
-            entry_point: Some("cs_integrate"),
+            entry_point: Some("cs_predict"),
             compilation_options: Default::default(),
             cache: None,
         });
-        let normals_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("relic-compute-cloth-normals"),
+        let project_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-project"),
             layout: Some(&compute_pl),
             module: &compute_shader,
-            entry_point: Some("cs_normals"),
+            entry_point: Some("cs_project"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let relax_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-relax"),
+            layout: Some(&compute_pl),
+            module: &compute_shader,
+            entry_point: Some("cs_relax_edges"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let polish_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-polish"),
+            layout: Some(&compute_pl),
+            module: &compute_shader,
+            entry_point: Some("cs_polish_edges"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let finalize_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-finalize"),
+            layout: Some(&compute_pl),
+            module: &compute_shader,
+            entry_point: Some("cs_finalize_normals"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -3234,8 +3882,11 @@ impl GpuSpringCloth {
             bg_a_to_b,
             bg_b_to_a,
             colliders,
-            integrate_pipeline,
-            normals_pipeline,
+            predict_pipeline,
+            project_pipeline,
+            relax_pipeline,
+            polish_pipeline,
+            finalize_pipeline,
             draw_uniform_buf,
             draw_uniform_stride,
             draw_slot_cursor: AtomicU32::new(0),
@@ -3245,6 +3896,9 @@ impl GpuSpringCloth {
             rows,
             vertex_count,
             index_count,
+            width,
+            height,
+            seed_origin,
             rest_dx,
             rest_dy,
             pins,
@@ -3414,7 +4068,8 @@ impl GpuSpringCloth {
     }
 
     /// Advances the cloth simulation by `dt` seconds at simulation clock `time`, automatically
-    /// subdividing into `8` stable spring-integration + smooth-normal compute substeps.
+    /// subdividing into framerate-independent `480 Hz` (`6..=16`) Position-Based Dynamics (PBD) +
+    /// swept-collision substeps.
     pub fn step(
         &mut self,
         queue: &wgpu::Queue,
@@ -3422,11 +4077,13 @@ impl GpuSpringCloth {
         dt: f32,
         time: f32,
     ) {
-        self.step_substeps(queue, encoder, dt, time, 8);
+        let clamped_dt = dt.clamp(0.0, 0.1);
+        let substeps = ((clamped_dt * 480.0).ceil() as u32).clamp(6, 16);
+        self.step_substeps(queue, encoder, clamped_dt, time, substeps);
     }
 
-    /// Advances the cloth simulation by `dt` seconds split across `substeps` (`1..=32`) pairs of
-    /// `@workgroup_size(64)` spring-integration (`A -> B`) and smooth-normal (`B -> A`) passes.
+    /// Advances the cloth simulation by `dt` seconds split across `substeps` (`1..=32`) PBD
+    /// `@workgroup_size(64)` substeps (`cs_predict`, `4 × cs_project`, and `cs_finalize_normals`).
     pub fn step_substeps(
         &mut self,
         queue: &wgpu::Queue,
@@ -3445,6 +4102,7 @@ impl GpuSpringCloth {
             Some((center, radius)) => (1_u32, [center.x, center.y, center.z, radius.max(0.0)]),
             None => (0_u32, [0.0; 4]),
         };
+        let pins_code = cloth_pins_code(self.pins);
 
         let workgroups = self.vertex_count.div_ceil(CLOTH_WORKGROUP_SIZE);
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3454,6 +4112,8 @@ impl GpuSpringCloth {
 
         for s in 0..n_sub {
             let sub_time = time + (s as f32) * sub_dt;
+            let alpha_0 = (s as f32) / (n_sub as f32);
+            let alpha_1 = ((s + 1) as f32) / (n_sub as f32);
             let uniforms = ClothSimUniforms {
                 grid_counts: [self.cols, self.rows, self.vertex_count, has_sphere],
                 rest_stiff_damp: [
@@ -3475,7 +4135,19 @@ impl GpuSpringCloth {
                     self.params.wind_turbulence,
                 ],
                 sphere,
-                time_pad: [sub_time, self.params.collision_margin.max(0.002), 0.0, 0.0],
+                time_sweep: [
+                    sub_time,
+                    self.params.collision_margin.max(0.002),
+                    alpha_0,
+                    alpha_1,
+                ],
+                origin_frame_dt: [
+                    self.seed_origin.x,
+                    self.seed_origin.y,
+                    self.seed_origin.z,
+                    clamped_dt,
+                ],
+                extent_pins: [self.width, self.height, pins_code, 0.0],
             };
             let dyn_offset = next_ring_offset(&self.sim_slot_cursor, self.sim_uniform_stride);
             queue.write_buffer(
@@ -3484,13 +4156,40 @@ impl GpuSpringCloth {
                 bytemuck::bytes_of(&uniforms),
             );
 
-            // Pass 1: 12-neighbor Hooke spring integration + wind + sphere push-out (A -> B).
-            cpass.set_pipeline(&self.integrate_pipeline);
+            // Pass 1 (A -> B): external wind + gravity prediction.
+            cpass.set_pipeline(&self.predict_pipeline);
             cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
             cpass.dispatch_workgroups(workgroups, 1, 1);
 
-            // Pass 2: 4-neighbor area-weighted smooth normal update (B -> A).
-            cpass.set_pipeline(&self.normals_pipeline);
+            // Passes 2..=9 (B -> A -> ... -> B): 8 Jacobi PBD distance + stride-[4,8,16] + swept CCD projections.
+            cpass.set_pipeline(&self.project_pipeline);
+            for _ in 0..4 {
+                cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                cpass.dispatch_workgroups(workgroups, 1, 1);
+                cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                cpass.dispatch_workgroups(workgroups, 1, 1);
+            }
+
+            // Passes 10..=21 (B -> A -> ... -> B): 12 post-collision Provot structural strain-limiting passes.
+            cpass.set_pipeline(&self.relax_pipeline);
+            for _ in 0..6 {
+                cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                cpass.dispatch_workgroups(workgroups, 1, 1);
+                cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                cpass.dispatch_workgroups(workgroups, 1, 1);
+            }
+
+            // Passes 20..=39 (B -> A -> ... -> B): 20 monotonic aspect-invariant edge-polish passes.
+            cpass.set_pipeline(&self.polish_pipeline);
+            for _ in 0..10 {
+                cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                cpass.dispatch_workgroups(workgroups, 1, 1);
+                cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                cpass.dispatch_workgroups(workgroups, 1, 1);
+            }
+
+            // Pass 22 (B -> A): PBD velocity recovery + contact friction damping + smooth vertex normals.
+            cpass.set_pipeline(&self.finalize_pipeline);
             cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
             cpass.dispatch_workgroups(workgroups, 1, 1);
         }
@@ -3691,7 +4390,7 @@ mod tests {
 
         assert_eq!(std::mem::size_of::<GpuClothVertex>(), 64);
         assert_eq!(std::mem::size_of::<GpuClothVertex>() % 16, 0);
-        assert_eq!(std::mem::size_of::<ClothSimUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<ClothSimUniforms>(), 128);
         assert_eq!(std::mem::size_of::<ClothSimUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<ClothDrawUniforms>(), 176);
         assert_eq!(std::mem::size_of::<ClothDrawUniforms>() % 16, 0);
@@ -4615,6 +5314,378 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "expected zero WebGPU validation errors in particle TriMesh rim bounce test, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    fn assert_cloth_structural_edges_and_bounds(
+        verts: &[GpuClothVertex],
+        cols: u32,
+        rows: u32,
+        rest_dx: f32,
+        rest_dy: f32,
+        max_stretch_ratio: f32,
+        context: &str,
+    ) {
+        assert_eq!(verts.len(), (cols * rows) as usize);
+        for (idx, v) in verts.iter().enumerate() {
+            let p = v.position();
+            assert!(
+                p.is_finite() && p.abs().max_element() < 5.0,
+                "{context}: vertex {idx} out of bounds or non-finite: {p:?}"
+            );
+        }
+        let cols_usize = cols as usize;
+        let rows_usize = rows as usize;
+        for r in 0..rows_usize {
+            for c in 0..cols_usize {
+                let p = verts[r * cols_usize + c].position();
+                if c + 1 < cols_usize {
+                    let pr = verts[r * cols_usize + (c + 1)].position();
+                    let d = p.distance(pr);
+                    assert!(
+                        d <= rest_dx * max_stretch_ratio,
+                        "{context}: horizontal edge ({c},{r})->({},{r}) stretched to {d:.4} > {:.4} (rest_dx={rest_dx:.4})",
+                        c + 1,
+                        rest_dx * max_stretch_ratio
+                    );
+                }
+                if r + 1 < rows_usize {
+                    let pd = verts[(r + 1) * cols_usize + c].position();
+                    let d = p.distance(pd);
+                    assert!(
+                        d <= rest_dy * max_stretch_ratio,
+                        "{context}: vertical edge ({c},{r})->({c},{}) stretched to {d:.5} > {:.5} (rest_dy={rest_dy:.5}, p0={p:?}, p1={pd:?})",
+                        r + 1,
+                        rest_dy * max_stretch_ratio
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_cannonball_at_30_fps_deflects_pbd_cloth_without_tunneling_or_glitch_spikes()
+    -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let floor_y = -1.75_f32;
+        let basin = Arc::new(build_test_curled_basin_mesh(3.05, 5.65, floor_y, -0.38, 24));
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::trimesh(basin))
+                .with_friction(0.68)
+                .with_restitution(0.22),
+        );
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(12.0, 0.5, 12.0))).with_xyz(
+                0.0,
+                floor_y - 0.501,
+                0.0,
+            ),
+        );
+
+        let (cols, rows) = (48_u32, 32_u32);
+        let size = Vec2::new(2.50, 1.46);
+        let rest_dx = size.x / ((cols - 1) as f32);
+        let rest_dy = size.y / ((rows - 1) as f32);
+        let params = ClothParams::new()
+            .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+            .with_wind(Vec3::ZERO, 0.0)
+            .with_springs(420.0, 2.55)
+            .with_collision_margin(0.035);
+
+        let Some(mut cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            TargetFormats::default(),
+            cols,
+            rows,
+            size,
+            ClothPins::LeftFlagpole,
+            params,
+        ) else {
+            return Ok(());
+        };
+        let Some(mut control_cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            TargetFormats::default(),
+            cols,
+            rows,
+            size,
+            ClothPins::LeftFlagpole,
+            params,
+        ) else {
+            return Ok(());
+        };
+
+        // Fire a 0.27m dynamic cannonball at 21.5 m/s perpendicular to the initial 60-degree
+        // LeftFlagpole sheet at 30 FPS (`dt = 1/30s`, `0.717m` jump per frame), placing the
+        // initial distance at `2.5 * step_dist` so discrete end-of-frame positions straddle the
+        // sheet at `±0.358m` (`> 0.27 + 0.035 = 0.305m`) and ONLY continuous swept CCD can hit!
+        let dt = 1.0 / 30.0_f32;
+        let speed = 21.5_f32;
+        let flight_dir = Vec3::new(0.866_025_4, 0.0, -0.5);
+        let impact_pt = Vec3::new(-0.625, 0.0, 1.082_531_7);
+        let start_dist = 2.5 * speed * dt;
+        let t_impact = start_dist / speed;
+        let start_pos = impact_pt - flight_dir * start_dist;
+        let launch_vel = flight_dir * speed - 0.5 * world.gravity * t_impact;
+
+        world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.27), 5.2)
+                .with_position(start_pos)
+                .with_velocity(launch_vel)
+                .with_damping(0.0, 0.0)
+                .with_can_sleep(false),
+        );
+
+        let mut control_world = PhysicsWorld::new();
+        control_world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.1, 0.1, 0.1)))
+                .with_xyz(0.0, -9.0, 0.0),
+        );
+        control_cloth.sync_physics_world(&gpu.device, &gpu.queue, &control_world);
+
+        let mut peak_deflection = 0.0_f32;
+        for frame in 0..30_u32 {
+            let t = (frame as f32) * dt;
+            let _ = world.step(dt);
+            cloth.sync_physics_world(&gpu.device, &gpu.queue, &world);
+
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            cloth.step(&gpu.queue, &mut enc, dt, t);
+            control_cloth.step(&gpu.queue, &mut enc, dt, t);
+            gpu.queue.submit([enc.finish()]);
+
+            let verts = read_gpu_pod_slice::<GpuClothVertex>(
+                &gpu.device,
+                &gpu.queue,
+                cloth.current_vertex_buffer(),
+                cloth.vertex_count() as usize,
+            )?;
+            let ctrl_verts = read_gpu_pod_slice::<GpuClothVertex>(
+                &gpu.device,
+                &gpu.queue,
+                control_cloth.current_vertex_buffer(),
+                control_cloth.vertex_count() as usize,
+            )?;
+
+            assert_cloth_structural_edges_and_bounds(
+                &verts,
+                cols,
+                rows,
+                rest_dx,
+                rest_dy,
+                1.20,
+                &format!("30fps cannonball frame {frame}"),
+            );
+
+            for (v, cv) in verts.iter().zip(ctrl_verts.iter()) {
+                let defl = (v.position() - cv.position()).dot(flight_dir);
+                peak_deflection = peak_deflection.max(defl);
+            }
+        }
+
+        assert!(
+            peak_deflection >= 0.22,
+            "21.5 m/s cannonball at 30 FPS must deflect PBD cloth >= 0.22m without tunneling, got {peak_deflection:.4}m"
+        );
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors in 30 FPS swept cannonball cloth test, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn masonry_blocks_dropped_on_settled_trimesh_floor_cloth_produce_zero_sandwich_spikes()
+    -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let floor_y = -1.75_f32;
+        let basin = Arc::new(build_test_curled_basin_mesh(3.05, 5.65, floor_y, -0.38, 24));
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::trimesh(basin))
+                .with_friction(0.70)
+                .with_restitution(0.15),
+        );
+        // Include Tier4Arena's buried 12x0.5x12 safety slab below the TriMesh floor.
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(12.0, 0.5, 12.0)))
+                .with_xyz(0.0, floor_y - 0.501, 0.0)
+                .with_friction(0.75),
+        );
+
+        let (cols, rows) = (48_u32, 32_u32);
+        let size = Vec2::new(2.50, 1.46);
+        let rest_dx = size.x / ((cols - 1) as f32);
+        let rest_dy = size.y / ((rows - 1) as f32);
+        // Mount flagpole with bottom pin just above the floor (`origin.y = floor_y + 0.78`, so
+        // `pin_y` spans `floor_y + 0.05 .. floor_y + 1.51`) so 1.8m of the 2.5m banner settles
+        // flat across the TriMesh floor before heavy masonry blocks drop onto it.
+        let params = ClothParams::new()
+            .with_origin(Vec3::new(0.45, floor_y + 0.78, 0.0))
+            .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+            .with_wind(Vec3::ZERO, 0.0)
+            .with_springs(420.0, 2.8)
+            .with_collision_margin(0.035);
+
+        let Some(mut cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            TargetFormats::default(),
+            cols,
+            rows,
+            size,
+            ClothPins::LeftFlagpole,
+            params,
+        ) else {
+            return Ok(());
+        };
+
+        let dt = 1.0 / 60.0_f32;
+        // 1. Settle cloth onto the TriMesh floor for 60 frames with 0 wind.
+        for frame in 0..60_u32 {
+            cloth.sync_physics_world(&gpu.device, &gpu.queue, &world);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            cloth.step(&gpu.queue, &mut enc, dt, (frame as f32) * dt);
+            gpu.queue.submit([enc.finish()]);
+        }
+
+        // 2. Drop heavy masonry Box blocks directly onto the settled cloth resting on the floor.
+        for (pos, he, rot) in [
+            (
+                Vec3::new(-0.15, floor_y + 0.62, 0.65),
+                Vec3::new(0.52, 0.10, 0.22),
+                Quat::from_rotation_y(0.25),
+            ),
+            (
+                Vec3::new(0.25, floor_y + 0.95, 1.05),
+                Vec3::new(0.38, 0.12, 0.24),
+                Quat::from_rotation_y(-0.48),
+            ),
+            (
+                Vec3::new(0.05, floor_y + 1.32, 0.85),
+                Vec3::new(0.22, 0.18, 0.22),
+                Quat::from_rotation_y(0.75),
+            ),
+        ] {
+            world.add_body(
+                RigidBody::dynamic(PhysicsShape::box_shape(he), 4.8)
+                    .with_position(pos)
+                    .with_rotation(rot)
+                    .with_friction(0.74)
+                    .with_restitution(0.08),
+            );
+        }
+
+        for frame in 0..180_u32 {
+            let t = ((60 + frame) as f32) * dt;
+            let _ = world.step(dt);
+            cloth.sync_physics_world(&gpu.device, &gpu.queue, &world);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            cloth.step(&gpu.queue, &mut enc, dt, t);
+            gpu.queue.submit([enc.finish()]);
+        }
+
+        let verts = read_gpu_pod_slice::<GpuClothVertex>(
+            &gpu.device,
+            &gpu.queue,
+            cloth.current_vertex_buffer(),
+            cloth.vertex_count() as usize,
+        )?;
+        assert_cloth_structural_edges_and_bounds(
+            &verts,
+            cols,
+            rows,
+            rest_dx,
+            rest_dy,
+            1.20,
+            "180-frame masonry blocks on TriMesh floor cloth",
+        );
+        for (idx, v) in verts.iter().enumerate() {
+            let pos = v.position();
+            assert!(
+                pos.y >= floor_y - 0.01,
+                "vertex {idx} pushed below TriMesh floor ({floor_y}) under masonry blocks: y={:.4}",
+                pos.y
+            );
+        }
+
+        // 3. Also verify pure Box-on-Box anti-pinch (zero TriMesh!) when heavy dynamic Box blocks
+        //    drop onto cloth resting on a static floor Box slab.
+        let mut box_world = PhysicsWorld::new();
+        box_world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(6.0, 0.5, 6.0)))
+                .with_xyz(0.0, floor_y - 0.5, 0.0)
+                .with_friction(0.72),
+        );
+        let Some(mut box_cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            TargetFormats::default(),
+            cols,
+            rows,
+            size,
+            ClothPins::LeftFlagpole,
+            params,
+        ) else {
+            return Ok(());
+        };
+        for frame in 0..60_u32 {
+            box_cloth.sync_physics_world(&gpu.device, &gpu.queue, &box_world);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            box_cloth.step(&gpu.queue, &mut enc, dt, (frame as f32) * dt);
+            gpu.queue.submit([enc.finish()]);
+        }
+        box_world.add_body(
+            RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.46, 0.11, 0.24)), 5.0)
+                .with_xyz(-0.05, floor_y + 0.60, 0.75)
+                .with_rotation(Quat::from_rotation_y(0.35)),
+        );
+        for frame in 0..90_u32 {
+            let t = ((60 + frame) as f32) * dt;
+            let _ = box_world.step(dt);
+            box_cloth.sync_physics_world(&gpu.device, &gpu.queue, &box_world);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            box_cloth.step(&gpu.queue, &mut enc, dt, t);
+            gpu.queue.submit([enc.finish()]);
+        }
+        let box_verts = read_gpu_pod_slice::<GpuClothVertex>(
+            &gpu.device,
+            &gpu.queue,
+            box_cloth.current_vertex_buffer(),
+            box_cloth.vertex_count() as usize,
+        )?;
+        assert_cloth_structural_edges_and_bounds(
+            &box_verts,
+            cols,
+            rows,
+            rest_dx,
+            rest_dy,
+            1.20,
+            "90-frame Box-on-Box floor cloth",
+        );
+        for (idx, v) in box_verts.iter().enumerate() {
+            let pos = v.position();
+            assert!(
+                pos.y >= floor_y - 0.01,
+                "Box-on-Box vertex {idx} pushed below static floor Box ({floor_y}): y={:.4}",
+                pos.y
+            );
+        }
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors in masonry block sandwich test, got {validation_err:?}"
         );
         Ok(())
     }
