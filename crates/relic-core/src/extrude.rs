@@ -1,6 +1,7 @@
 //! Extruded solids ([`ExtrudeGeometry`], [`extrude_mesh`], [`extrude_along_mesh`]): a
-//! [`Shape2D`] cross-section (holes included) swept along `+Z` with optional beveled rims, or
-//! along any space curve on parallel-transport frames (`THREE.ExtrudeGeometry` parity).
+//! [`Shape2D`] cross-section (holes included) swept along `+Z` with optional beveled rims
+//! ([`ExtrudeOptions`]), or along any space curve on parallel-transport frames
+//! ([`SweepOptions`]) — `THREE.ExtrudeGeometry` parity.
 //!
 //! Unlike Three.js — which flat-shades every extruded face — side walls here carry crease-aware
 //! normals: curved outline runs and rounded bevels shade smoothly while corners sharper than
@@ -37,6 +38,12 @@ pub const DEFAULT_CREASE_ANGLE: f32 = std::f32::consts::FRAC_PI_6;
 ///
 /// As in Three.js the bevel grows *outward* from the extrusion: caps keep the shape's outline at
 /// `z = -thickness` and `z = depth + thickness`, while the side walls sit `size` outside it.
+///
+/// Growing the solid outward narrows its holes and gaps by `size` from each side. Keep `size`
+/// (plus a positive `offset`) below half the width of the narrowest hole or gap, and a negative
+/// `offset` above minus half the width of the narrowest part of the outline; beyond that the
+/// offset outline folds over itself and those faces turn inside out. A bevel with a non-finite
+/// field is ignored.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bevel {
     /// How far the bevel extends along the extrusion axis beyond each end of the walls.
@@ -87,17 +94,17 @@ impl Default for Bevel {
     }
 }
 
-/// Parameters of an [`ExtrudeGeometry`].
+/// Parameters of a depth extrusion ([`ExtrudeGeometry::new`], [`extrude_mesh`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtrudeOptions {
-    /// Length of the straight side walls along `+Z` (ignored when extruding along a path).
+    /// Length of the straight side walls along `+Z`.
     pub depth: f32,
-    /// Subdivisions along the extrusion: wall rings for a depth extrusion, path samples for a
-    /// path extrusion.
+    /// Wall rings along the depth.
     pub steps: u32,
-    /// Chords each curved outline segment is flattened into.
+    /// Chords each curved outline segment is flattened into (at most
+    /// [`MAX_CURVE_SEGMENTS`](crate::MAX_CURVE_SEGMENTS)).
     pub curve_segments: u32,
-    /// Optional beveled rim (ignored when extruding along a path).
+    /// Optional beveled rim.
     pub bevel: Option<Bevel>,
     /// Largest outline corner angle, in radians, that is still shaded smoothly.
     pub crease_angle: f32,
@@ -124,7 +131,7 @@ impl ExtrudeOptions {
         self
     }
 
-    /// Sets the subdivisions along the extrusion.
+    /// Sets the number of wall rings along the depth.
     #[must_use]
     pub const fn with_steps(mut self, steps: u32) -> Self {
         self.steps = steps;
@@ -160,6 +167,77 @@ impl ExtrudeOptions {
     }
 }
 
+/// Parameters of a path extrusion ([`ExtrudeGeometry::along`], [`extrude_along_mesh`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepOptions {
+    /// Cross-sections along the path, sampled at equal arc-length intervals.
+    pub steps: u32,
+    /// Chords each curved outline segment is flattened into (at most
+    /// [`MAX_CURVE_SEGMENTS`](crate::MAX_CURVE_SEGMENTS)).
+    pub curve_segments: u32,
+    /// Largest outline corner angle, in radians, that is still shaded smoothly.
+    pub crease_angle: f32,
+    /// Joins the last cross-section to the first into a seamless loop (for paths that end where
+    /// they start) instead of capping both ends.
+    pub closed: bool,
+}
+
+impl Default for SweepOptions {
+    /// An open, capped sweep sampled at 64 cross-sections.
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl SweepOptions {
+    /// An open, capped sweep sampled at `steps` cross-sections.
+    pub const fn new(steps: u32) -> Self {
+        Self {
+            steps,
+            curve_segments: DEFAULT_CURVE_SEGMENTS,
+            crease_angle: DEFAULT_CREASE_ANGLE,
+            closed: false,
+        }
+    }
+
+    /// Sets the number of cross-sections along the path.
+    #[must_use]
+    pub const fn with_steps(mut self, steps: u32) -> Self {
+        self.steps = steps;
+        self
+    }
+
+    /// Sets the chords per curved outline segment.
+    #[must_use]
+    pub const fn with_curve_segments(mut self, curve_segments: u32) -> Self {
+        self.curve_segments = curve_segments;
+        self
+    }
+
+    /// Sets the largest outline corner angle, in radians, that is still shaded smoothly.
+    #[must_use]
+    pub const fn with_crease_angle(mut self, crease_angle: f32) -> Self {
+        self.crease_angle = crease_angle;
+        self
+    }
+
+    /// Joins the sweep into a seamless loop (`true`) or caps both ends (`false`).
+    #[must_use]
+    pub const fn with_closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+}
+
+/// Cosine of a crease angle, falling back to [`DEFAULT_CREASE_ANGLE`] for a non-finite one.
+pub(crate) fn crease_cos(crease_angle: f32) -> f32 {
+    if crease_angle.is_finite() {
+        crease_angle.clamp(0.0, std::f32::consts::PI).cos()
+    } else {
+        DEFAULT_CREASE_ANGLE.cos()
+    }
+}
+
 /// Three.js-style extruded solid builder.
 #[derive(Clone, Copy, Debug)]
 pub struct ExtrudeGeometry;
@@ -175,13 +253,8 @@ impl ExtrudeGeometry {
     }
 
     /// Sweeps `shape` along `path` (see [`extrude_along_mesh`]).
-    pub fn along(
-        shape: &Shape2D,
-        path: &dyn Curve<Vec3>,
-        closed: bool,
-        options: &ExtrudeOptions,
-    ) -> Geometry {
-        Geometry::custom(extrude_along_mesh(shape, path, closed, options))
+    pub fn along(shape: &Shape2D, path: &dyn Curve<Vec3>, options: &SweepOptions) -> Geometry {
+        Geometry::custom(extrude_along_mesh(shape, path, options))
     }
 }
 
@@ -248,6 +321,8 @@ fn depth_strips(depth: f32, steps: u32, bevel: Option<Bevel>) -> Vec<Vec<Layer>>
             .map(|s| Layer::planar(depth * s as f32 / steps as f32, inset, Vec2::X))
             .collect()
     };
+    let bevel =
+        bevel.filter(|b| b.thickness.is_finite() && b.size.is_finite() && b.offset.is_finite());
     let Some(bevel) = bevel.filter(|b| b.segments > 0) else {
         return vec![wall(bevel.map_or(0.0, |b| b.offset))];
     };
@@ -312,10 +387,20 @@ fn assign_profile_v(strips: &mut [Vec<Layer>]) {
     }
 }
 
-fn vertex_count(points: &ShapePoints, rings: &[Ring], strips: &[Vec<Layer>], caps: bool) -> usize {
+/// Vertices of a capped depth extrusion: every column on every layer plus both caps.
+fn vertex_count(points: &ShapePoints, rings: &[Ring], strips: &[Vec<Layer>]) -> usize {
     let columns: usize = rings.iter().map(|r| r.columns.columns.len()).sum();
     let rows: usize = strips.iter().map(Vec::len).sum();
-    columns * rows + if caps { points.point_count() * 2 } else { 0 }
+    columns * rows + points.point_count() * 2
+}
+
+/// Thins an outline whose mesh would have `vertex_count` vertices toward the `u16` budget,
+/// assuming vertices scale with outline points. Returns `false` if nothing could be removed.
+fn thin_outline(points: &mut ShapePoints, vertex_count: usize) -> bool {
+    let before = points.point_count();
+    let target = (before as u64 * MAX_MESH_VERTICES as u64 / vertex_count.max(1) as u64) as usize;
+    points.decimate_to(target.min(before.saturating_sub(1)));
+    points.point_count() < before
 }
 
 /// Emits one cap: the triangulated outline placed on `layer`, facing along `+z` (`front`) or
@@ -404,23 +489,37 @@ fn push_walls(
 /// `z = options.depth`, capped front and back, with an optional beveled rim extending both caps
 /// by the bevel thickness.
 ///
-/// The mesh is watertight with outward counter-clockwise faces. Caps map their bounding box to
-/// `0..=1` UVs; side walls run `u` around each outline's perimeter and `v` from the back rim to
-/// the front rim. Resolution is reduced as needed so the vertex count fits in `u16`.
+/// Faces wind counter-clockwise seen from outside. The mesh is watertight when the shape is
+/// well-formed: an outline that does not cross itself, with holes strictly inside it that touch
+/// neither the outline nor each other, and a bevel within the limits described on [`Bevel`].
+/// Other shapes still extrude, with open or doubled edges where the rings meet.
+///
+/// Caps map their bounding box to `0..=1` UVs; side walls run `u` around each outline's
+/// perimeter and `v` from the back rim to the front rim.
+///
+/// The vertex count has to fit `u16` indices, so an over-large request loses resolution in this
+/// order: wall steps, bevel segments, outline detail (every ring keeps every other point), and
+/// finally, once no ring can spare a point, the smallest holes. Only an empty shape yields an
+/// empty mesh.
 pub fn extrude_mesh(shape: &Shape2D, options: &ExtrudeOptions) -> MeshData {
     let mut points = shape.extract_points(options.curve_segments);
     if points.is_empty() {
         return MeshData::default();
     }
-    let depth = options.depth.abs().max(1e-5);
-    let crease_cos = options.crease_angle.clamp(0.0, std::f32::consts::PI).cos();
+    let depth = if options.depth.is_finite() {
+        options.depth.abs().max(1e-5)
+    } else {
+        1e-5
+    };
+    let crease_cos = crease_cos(options.crease_angle);
     let mut steps = options.steps.clamp(1, 1024);
     let mut bevel = options.bevel.map(|b| b.with_segments(b.segments.min(64)));
 
     let (rings, mut strips) = loop {
         let rings = build_rings(&points, crease_cos);
         let strips = depth_strips(depth, steps, bevel);
-        if vertex_count(&points, &rings, &strips, true) <= MAX_MESH_VERTICES {
+        let count = vertex_count(&points, &rings, &strips);
+        if count <= MAX_MESH_VERTICES {
             break (rings, strips);
         }
         // Trade resolution for the `u16` index budget: wall rings, then bevel rings, then outline.
@@ -428,18 +527,14 @@ pub fn extrude_mesh(shape: &Shape2D, options: &ExtrudeOptions) -> MeshData {
             steps /= 2;
         } else if let Some(b) = bevel.filter(|b| b.segments > 1) {
             bevel = Some(b.with_segments(b.segments / 2));
-        } else {
-            let before = points.point_count();
-            points.decimate_to(before / 2);
-            if points.point_count() == before {
-                return MeshData::default();
-            }
+        } else if !thin_outline(&mut points, count) {
+            return MeshData::default();
         }
     };
     assign_profile_v(&mut strips);
 
     let triangles = points.triangulate();
-    let mut vertices = Vec::with_capacity(vertex_count(&points, &rings, &strips, true));
+    let mut vertices = Vec::with_capacity(vertex_count(&points, &rings, &strips));
     let mut indices = Vec::new();
     if let (Some(back), Some(front)) = (
         strips.first().and_then(|s| s.first()),
@@ -453,22 +548,27 @@ pub fn extrude_mesh(shape: &Shape2D, options: &ExtrudeOptions) -> MeshData {
 }
 
 /// Sweeps `shape` along `path` on twist-free parallel-transport frames, sampling the path at
-/// `options.steps` equal arc-length intervals (`options.depth` and `options.bevel` are ignored).
+/// `options.steps` equal arc-length intervals.
 ///
 /// The shape's `X` axis follows each frame's normal and its `Y` axis the binormal. An open path
-/// is capped at both ends; with `closed = true` the last cross-section joins the first into a
-/// seamless loop. Either way the mesh is watertight with outward faces.
+/// is capped at both ends; with [`SweepOptions::closed`] the last cross-section joins the first
+/// into a seamless loop. Either way faces wind outward, and the mesh is watertight for a
+/// well-formed shape (see [`extrude_mesh`]) on a path gentle enough that neighboring
+/// cross-sections do not run into each other.
+///
+/// An over-large request loses resolution to fit `u16` indices: path steps first, then outline
+/// detail, then the smallest holes.
 pub fn extrude_along_mesh(
     shape: &Shape2D,
     path: &dyn Curve<Vec3>,
-    closed: bool,
-    options: &ExtrudeOptions,
+    options: &SweepOptions,
 ) -> MeshData {
+    let closed = options.closed;
     let mut points = shape.extract_points(options.curve_segments);
     if points.is_empty() {
         return MeshData::default();
     }
-    let crease_cos = options.crease_angle.clamp(0.0, std::f32::consts::PI).cos();
+    let crease_cos = crease_cos(options.crease_angle);
     let min_steps = if closed { 3 } else { 1 };
     let mut steps = options.steps.clamp(min_steps, 4096);
 
@@ -476,17 +576,14 @@ pub fn extrude_along_mesh(
         let rings = build_rings(&points, crease_cos);
         let columns: usize = rings.iter().map(|r| r.columns.columns.len()).sum();
         let caps = if closed { 0 } else { points.point_count() * 2 };
-        if columns * (steps as usize + 1) + caps <= MAX_MESH_VERTICES {
+        let count = columns * (steps as usize + 1) + caps;
+        if count <= MAX_MESH_VERTICES {
             break rings;
         }
         if steps > min_steps.max(8) {
             steps = (steps / 2).max(min_steps);
-        } else {
-            let before = points.point_count();
-            points.decimate_to(before / 2);
-            if points.point_count() == before {
-                return MeshData::default();
-            }
+        } else if !thin_outline(&mut points, count) {
+            return MeshData::default();
         }
     };
 

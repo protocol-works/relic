@@ -31,6 +31,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::Vec2;
 
+use crate::assets::MAX_SUBMESH_VERTICES;
 use crate::curve::{
     CatmullRomCurve2, CubicBezierCurve2, Curve, CurvePath, EllipseCurve, LineCurve2,
     QuadraticBezierCurve2, nearly_equal,
@@ -42,13 +43,19 @@ pub use triangulate::triangulate_polygon;
 /// Default number of chords each curved segment is flattened into (`THREE` `curveSegments`).
 pub const DEFAULT_CURVE_SEGMENTS: u32 = 12;
 
-/// Largest vertex count addressable by [`MeshData`]'s `u16` indices.
-pub(crate) const MAX_MESH_VERTICES: usize = u16::MAX as usize;
+/// Most chords a curved segment is flattened into; larger `curve_segments` requests are clamped.
+pub const MAX_CURVE_SEGMENTS: u32 = 1024;
+
+/// Most corners [`Shape2D::regular_polygon`] and [`Shape2D::star`] generate.
+const MAX_POLYGON_CORNERS: u32 = MAX_MESH_VERTICES as u32;
+
+/// Largest vertex count the shape builders emit into one [`MeshData`] with `u16` indices.
+pub(crate) const MAX_MESH_VERTICES: usize = MAX_SUBMESH_VERTICES;
 
 /// Assembles a [`MeshData`] from `u32`-indexed triangles, yielding an empty mesh if the vertex
 /// count does not fit `u16` indices (builders budget their resolution so this never triggers).
 pub(crate) fn finish_mesh(vertices: Vec<Vertex>, indices: &[u32]) -> MeshData {
-    if vertices.len() > MAX_MESH_VERTICES + 1 {
+    if vertices.len() > MAX_MESH_VERTICES {
         return MeshData::default();
     }
     let indices = indices.iter().map(|&i| i as u16).collect();
@@ -105,14 +112,20 @@ impl Path2D {
         .close()
     }
 
-    /// Moves the pen to `point` without drawing.
+    /// Places the pen at `point` to start the outline.
     ///
-    /// A path is one connected outline: moving the pen after drawing leaves a gap that is bridged
-    /// by a straight chord when the path is flattened.
+    /// A path is one connected outline, so the pen cannot be lifted once something is drawn:
+    /// from then on `move_to` draws a straight segment to `point`, exactly like
+    /// [`Self::line_to`]. Build one path per outline instead (holes go through
+    /// [`Shape2D::with_hole`]).
     #[must_use]
     pub fn move_to(mut self, point: Vec2) -> Self {
-        self.cursor = point;
-        self
+        if self.path.is_empty() {
+            self.cursor = point;
+            self
+        } else {
+            self.line_to(point)
+        }
     }
 
     /// Draws a straight segment from the pen to `point`.
@@ -233,9 +246,10 @@ impl Path2D {
         &self.path
     }
 
-    /// Flattens the outline into a polyline with `curve_segments` chords per curved segment.
+    /// Flattens the outline into a polyline with `curve_segments` chords per curved segment
+    /// (clamped to [`MAX_CURVE_SEGMENTS`]).
     pub fn flatten(&self, curve_segments: u32) -> Vec<Vec2> {
-        self.path.points(curve_segments)
+        self.path.points(curve_segments.min(MAX_CURVE_SEGMENTS))
     }
 }
 
@@ -348,9 +362,10 @@ impl Shape2D {
         )))
     }
 
-    /// A regular polygon with `sides` corners on a circle of `radius`, first corner on `+Y`.
+    /// A regular polygon with `sides` corners (clamped to `3..=65_535`) on a circle of `radius`,
+    /// first corner on `+Y`.
     pub fn regular_polygon(radius: f32, sides: u32) -> Self {
-        let sides = sides.max(3);
+        let sides = sides.clamp(3, MAX_POLYGON_CORNERS);
         let points: Vec<Vec2> = (0..sides)
             .map(|i| {
                 let angle = FRAC_PI_2 + i as f32 / sides as f32 * TAU;
@@ -360,10 +375,10 @@ impl Shape2D {
         Self::from_points(&points)
     }
 
-    /// A star with `points` tips on `outer_radius` and inner corners on `inner_radius`, first
-    /// tip on `+Y`.
+    /// A star with `points` tips (clamped to `3..=32_767`) on `outer_radius` and inner corners on
+    /// `inner_radius`, first tip on `+Y`.
     pub fn star(outer_radius: f32, inner_radius: f32, points: u32) -> Self {
-        let tips = points.max(3);
+        let tips = points.clamp(3, MAX_POLYGON_CORNERS / 2);
         let corners: Vec<Vec2> = (0..tips * 2)
             .map(|i| {
                 let angle = FRAC_PI_2 + i as f32 / (tips * 2) as f32 * TAU;
@@ -403,7 +418,7 @@ impl Shape2D {
     }
 
     /// Flattens the outline and holes into normalized polygon rings with `curve_segments` chords
-    /// per curved segment.
+    /// per curved segment (clamped to [`MAX_CURVE_SEGMENTS`]).
     pub fn extract_points(&self, curve_segments: u32) -> ShapePoints {
         ShapePoints::new(
             self.outline.flatten(curve_segments),
@@ -498,11 +513,18 @@ impl ShapePoints {
     }
 
     /// Triangulates the region into counter-clockwise triangles indexing [`Self::flattened`].
+    ///
+    /// See [`triangulate_polygon`] for the cost on large outlines and the handling of rings that
+    /// touch or cross.
     pub fn triangulate(&self) -> Vec<[u32; 3]> {
         triangulate_polygon(&self.contour, &self.holes)
     }
 
-    /// Halves the resolution of the densest rings until at most `max_points` remain.
+    /// Thins the rings until at most `max_points` points remain.
+    ///
+    /// Every ring of six or more points keeps every other point, as often as needed. Once no ring
+    /// can spare a point, the smallest holes are dropped. The contour itself always survives, so
+    /// only a `max_points` below its minimal form is missed.
     pub(crate) fn decimate_to(&mut self, max_points: usize) {
         while self.point_count() > max_points {
             let mut reduced = false;
@@ -519,6 +541,14 @@ impl ShapePoints {
             if !reduced {
                 break;
             }
+        }
+        if self.point_count() > max_points {
+            self.holes.sort_by(|a, b| {
+                ring_signed_area(b)
+                    .abs()
+                    .total_cmp(&ring_signed_area(a).abs())
+            });
+            while self.point_count() > max_points && self.holes.pop().is_some() {}
         }
     }
 }
@@ -568,7 +598,11 @@ pub(crate) fn unit_uv(point: Vec2, min: Vec2, max: Vec2) -> [f32; 2] {
 }
 
 /// Builds a flat, single-sided triangulated mesh of `shape` in the `XY` plane facing `+Z`, with
-/// UVs spanning the shape's bounding box (clamped so the vertex count fits in `u16`).
+/// UVs spanning the shape's bounding box.
+///
+/// An outline of more than 65,535 points is thinned to fit `u16` indices: every ring keeps every
+/// other point, and once no ring can spare one the smallest holes are dropped. Only an empty
+/// shape yields an empty mesh.
 pub fn shape_mesh(shape: &Shape2D, curve_segments: u32) -> MeshData {
     let mut points = shape.extract_points(curve_segments);
     points.decimate_to(MAX_MESH_VERTICES);
@@ -602,5 +636,7 @@ impl ShapeGeometry {
     }
 }
 
+#[cfg(test)]
+mod fallback_tests;
 #[cfg(test)]
 mod tests;

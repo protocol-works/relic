@@ -106,7 +106,8 @@ pub use environment::{
     parse_hdr, write_hdr,
 };
 pub use extrude::{
-    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, extrude_along_mesh, extrude_mesh,
+    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, SweepOptions, extrude_along_mesh,
+    extrude_mesh,
 };
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
@@ -134,14 +135,14 @@ pub use raycast::{
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use shape::{
-    DEFAULT_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry, ShapePoints, shape_mesh,
-    triangulate_polygon,
+    DEFAULT_CURVE_SEGMENTS, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry, ShapePoints,
+    shape_mesh, triangulate_polygon,
 };
 pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
     normalize_skin_weights,
 };
-pub use sweep::{LatheGeometry, TubeGeometry, lathe_mesh, tube_mesh};
+pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{
     CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,

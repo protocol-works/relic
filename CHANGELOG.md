@@ -17,10 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `spline_through`, `close`) and `Shape2D` outlines with holes (`rect`, `rounded_rect`, `circle`,
   `ellipse`, `regular_polygon`, `star`), triangulated by a boundary-conforming, spatially indexed
   ear-clipping `triangulate_polygon` (`ShapePoints`, `ShapeGeometry`, `shape_mesh`).
-- `ExtrudeGeometry` / `extrude_mesh` (depth extrusion with `Bevel` chamfers or rounded rims and
-  crease-angle smooth/hard normals) and `ExtrudeGeometry::along` / `extrude_along_mesh` (sweep along
-  any `Curve3`, open-capped or closed), `TubeGeometry` / `tube_mesh`, and `LatheGeometry` /
-  `lathe_mesh` — all watertight `MeshData` with `0..=1` UVs, outward winding, and `Bvh` picking.
+- `ExtrudeGeometry` / `extrude_mesh` (depth extrusion with `ExtrudeOptions`: `Bevel` chamfers or
+  rounded rims and crease-angle smooth/hard normals), `ExtrudeGeometry::along` /
+  `extrude_along_mesh` (`SweepOptions`: sweep along any `Curve3`, open-capped or closed),
+  `TubeGeometry` / `tube_mesh` (`TubeOptions`), and `LatheGeometry` / `lathe_mesh`
+  (`LatheOptions`) — `MeshData` with `0..=1` UVs, outward winding, and `Bvh` picking; closed solids
+  are watertight for well-formed shapes (holes inside the outline, touching nothing).
+- Builders fit `MeshData`'s `u16` index budget by lowering their own resolution (steps, bevel
+  segments, outline detail, then the smallest holes) instead of failing, clamp oversized segment
+  counts (`MAX_CURVE_SEGMENTS`), and bound the triangulator's worst-case fallback on
+  self-intersecting outlines with a linear work budget.
 - `examples/geometry` (`just geometry`): headless gallery of the new shapes rendered to PNG.
 
 ### Changed
