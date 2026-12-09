@@ -261,6 +261,10 @@
 #![warn(missing_docs)]
 
 pub use relic_core as core;
+/// PNG / JPEG decoding into [`core::Texture2D`] (the `relic-image` crate; requires the `image`
+/// cargo feature).
+#[cfg(feature = "image")]
+pub use relic_image as image;
 pub use relic_physics as physics;
 pub use relic_render as render;
 
@@ -305,6 +309,11 @@ pub mod prelude {
         raycast_aabb, raycast_aabb_distance, raycast_sphere, raycast_triangle, scene3d,
         shader_mesh3d, sphere_mesh, spot_light3d, sprite3d, torus_mesh, transform_aabb,
         unpack_vat_position_texture, vat_carrier_mesh, vat_mesh3d, write_hdr, write_obj,
+    };
+    #[cfg(feature = "image")]
+    pub use relic_image::{
+        DecodeLimits, ImageError, ImageFormat, Texture2DImageExt, decode_image, decode_jpeg,
+        decode_png, image_decoder,
     };
     pub use relic_physics::{
         BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,

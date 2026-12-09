@@ -29,6 +29,9 @@ step "clippy-compute" cargo clippy -p relic-render -p relic -p relic-example-dem
 step "test-compute" cargo test -p relic-render -p relic -p relic-example-demo --features compute
 step "doc-compute" env RUSTDOCFLAGS="-D warnings" cargo doc -p relic-render -p relic --features compute --no-deps
 
+step "clippy-image" cargo clippy -p relic --features image --all-targets -- -D warnings
+step "doc-image" env RUSTDOCFLAGS="-D warnings" cargo doc -p relic --features image --no-deps
+
 step "clippy-rune" cargo clippy --offline --manifest-path examples/rune-embed/Cargo.toml -p relic-rune -p relic-example-rune-embed --features relic-rune/compute --all-targets -- -D warnings
 step "test-rune" cargo test --offline --manifest-path examples/rune-embed/Cargo.toml -p relic-rune -p relic-example-rune-embed
 step "doc-rune" env RUSTDOCFLAGS="-D warnings" cargo doc --offline --manifest-path examples/rune-embed/Cargo.toml -p relic-rune -p relic-example-rune-embed --no-deps

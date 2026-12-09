@@ -21,6 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `write_mip_level`. `TextureFilter::Nearest` textures and directly constructed `GpuTexture2D`s keep
   a single level. New `texture_filtering` example renders the comparison.
 
+### Added — `relic-image` Crate (PNG & JPEG Texture Decoding)
+
+- New GPU-free `relic-image` crate decoding **PNG** (every color type and bit depth, palette,
+  `tRNS`, Adam7 interlacing) and **JPEG** (baseline and progressive; grayscale, YCbCr, CMYK / YCCK)
+  files into sRGB RGBA8 `Texture2D`s: `decode_png`, `decode_jpeg`, `decode_image` (format from
+  magic bytes), the `Texture2DImageExt` trait (`Texture2D::from_png_bytes` / `from_jpeg_bytes` /
+  `from_image_bytes`), and `image_decoder`, a drop-in `ImageDecoder` for
+  `GltfLoadOptions::with_image_decoder` so glTF / GLB files with PNG or JPEG textures load without
+  custom code. `#![forbid(unsafe_code)]`, built on `png` and `zune-jpeg` (SIMD features off);
+  malformed input returns `ImageError` and `DecodeLimits` caps the decoded size (`8192 × 8192`
+  pixels by default) before allocation. `relic-core` stays `glam`-only. Re-exported as
+  `relic::image` and in the prelude behind the opt-in `image` feature of `relic`. New
+  `image_textures` example in `relic-render`.
+
 ### Changed
 
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
