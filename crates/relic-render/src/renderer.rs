@@ -35,7 +35,8 @@ use relic_core::{
 };
 
 use crate::blit::{BlitPass, BlitSource};
-use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
+use crate::context::{CameraBinding, DEPTH_FORMAT, SceneUniforms, TargetFormats};
+use crate::ibl::{IblCache, SkyboxParams, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
     GpuBlendMode, GpuLight, InstanceData, InstancedMeshPass, MAX_LIGHTS, MeshPipelineKey,
@@ -46,7 +47,8 @@ use crate::post::{EffectComposer, PostProcessConfig};
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
 use crate::shadow::{
-    MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, directional_shadow_matrix, spot_shadow_matrix,
+    MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
+    point_light_shadow_matrices, spot_shadow_matrix,
 };
 use crate::skinned::{GpuSkinVertex, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
@@ -73,7 +75,7 @@ pub struct RenderStats {
     pub triangles: u64,
     /// Active dynamic lights uploaded to the shader (`0..=128`).
     pub active_lights: u32,
-    /// Active PCF shadow-atlas tiles rendered (`0..=4`).
+    /// Active PCF shadow-atlas tiles rendered (`0..=16`).
     pub shadow_tiles: u32,
     /// Visible GPU point-cloud particle instances submitted.
     pub particles: u32,
@@ -222,10 +224,15 @@ fn base_scale(geometry: &Geometry) -> Vec3 {
     }
 }
 
-/// Resolved GPU texture `content_id`s for the albedo, normal, roughness, and emissive slots.
-type MatTexKey = [Option<u64>; 4];
+/// Resolved GPU texture `content_id`s for the albedo, normal, roughness, emissive, and AO slots.
+type MatTexKey = [Option<u64>; 5];
 
-const NO_TEXTURES: MatTexKey = [None; 4];
+const NO_TEXTURES: MatTexKey = [None; 5];
+
+/// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
+type ShaderTexKey = [Option<u64>; 4];
+
+const NO_SHADER_TEXTURES: ShaderTexKey = [None; 4];
 
 fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
     let blend = match material.blend_mode {
@@ -360,6 +367,7 @@ struct MeshDraw {
 struct ShadowBatchDraw {
     key: GeoKey,
     range: Range<u32>,
+    cutout: Option<(MatTexKey, bool)>,
 }
 
 /// One line draw (`range` into the line vertex buffer).
@@ -379,6 +387,13 @@ struct PrimDraw {
     depth_write: bool,
 }
 
+/// One draw of the back-to-front sorted screen-space refractive transmission sub-phase.
+#[derive(Clone, Debug, PartialEq)]
+enum TransmissiveDraw {
+    Mesh(MeshDraw),
+    Skinned(Range<usize>),
+}
+
 /// One draw of the back-to-front sorted transparent phase.
 #[derive(Clone, Debug, PartialEq)]
 enum SortedDraw {
@@ -395,9 +410,11 @@ struct MeshItem {
     instance: InstanceData,
     pipeline: MeshPipelineKey,
     tex: MatTexKey,
+    cutout: Option<(MatTexKey, bool)>,
     cast_shadow: bool,
     frustum_culled: bool,
     world_aabb: Option<Aabb>,
+    outlined: bool,
 }
 
 /// Off-camera opaque PBR shadow caster skipped by camera culling but eligible for shadow slots.
@@ -405,6 +422,7 @@ struct MeshItem {
 struct OffscreenCaster {
     key: GeoKey,
     instance: InstanceData,
+    cutout: Option<(MatTexKey, bool)>,
     frustum_culled: bool,
     world_aabb: Option<Aabb>,
 }
@@ -420,6 +438,7 @@ struct SkinnedItem {
     cast_shadow: bool,
     frustum_culled: bool,
     world_aabb: Option<Aabb>,
+    outlined: bool,
 }
 
 /// Per-frame custom-shader mesh record.
@@ -429,7 +448,21 @@ struct ShaderItem {
     entry_index: usize,
     world: Mat4,
     pipeline: MeshPipelineKey,
-    tex: MatTexKey,
+    tex: ShaderTexKey,
+}
+
+#[derive(Clone, Debug)]
+enum TransmissiveKind {
+    Mesh(Box<MeshItem>),
+    Skinned(Box<SkinnedItem>),
+}
+
+/// A refractive transmissive draw awaiting back-to-front sorting in Pass 2.
+#[derive(Clone, Debug)]
+struct TransmissiveItem {
+    depth: f32,
+    order: usize,
+    kind: TransmissiveKind,
 }
 
 #[derive(Clone, Debug)]
@@ -451,7 +484,6 @@ struct SortedItem {
 /// A shadow slot assignment collected while building lights.
 #[derive(Clone, Copy, Debug)]
 struct ShadowAssignment {
-    light_index: usize,
     view_proj: Mat4,
     bias: f32,
 }
@@ -532,6 +564,11 @@ pub struct Renderer {
     shadow_count: usize,
     shadow_draws: [Vec<ShadowBatchDraw>; MAX_SHADOW_MAPS],
     skinned_shadow_draws: [Vec<Range<usize>>; MAX_SHADOW_MAPS],
+    ibl_cache: IblCache,
+    skybox: SkyboxPass,
+    skybox_active: bool,
+    transmission_grab: TransmissionGrabChain,
+    has_transmissive: bool,
     skinned_pass: SkinnedMeshPass,
     opaque_skinned_count: usize,
     shader_pass: ShaderPass,
@@ -541,7 +578,10 @@ pub struct Renderer {
     ribbons: RibbonPass,
     opaque_draws: Vec<MeshDraw>,
     opaque_shader_count: usize,
+    transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
+    outline_mesh_draws: Vec<(GeoKey, Range<u32>)>,
+    outline_skinned_draws: Vec<Range<usize>>,
     opaque_line_draws: Vec<LineDraw>,
     transparent_line_draws: Vec<LineDraw>,
     points_draws: Vec<PrimDraw>,
@@ -624,6 +664,11 @@ impl Renderer {
             shadow_count: 0,
             shadow_draws: std::array::from_fn(|_| Vec::new()),
             skinned_shadow_draws: std::array::from_fn(|_| Vec::new()),
+            ibl_cache: IblCache::new(device),
+            skybox: SkyboxPass::new(device, formats),
+            skybox_active: false,
+            transmission_grab: TransmissionGrabChain::new(device, 1, 1),
+            has_transmissive: false,
             skinned_pass: SkinnedMeshPass::new(device, formats),
             opaque_skinned_count: 0,
             shader_pass: ShaderPass::new(device, formats),
@@ -633,7 +678,10 @@ impl Renderer {
             ribbons,
             opaque_draws: Vec::new(),
             opaque_shader_count: 0,
+            transmissive_draws: Vec::new(),
             sorted_draws: Vec::new(),
+            outline_mesh_draws: Vec::new(),
+            outline_skinned_draws: Vec::new(),
             opaque_line_draws: Vec::new(),
             transparent_line_draws: Vec::new(),
             points_draws: Vec::new(),
@@ -667,6 +715,28 @@ impl Renderer {
     #[inline]
     pub fn stats(&self) -> RenderStats {
         self.stats
+    }
+
+    /// Accumulates telemetry from zero-copy external GPU draws (such as opt-in WebGPU compute
+    /// `GpuParticleSystem` and `GpuSpringCloth`) into the current frame's [`RenderStats`].
+    #[inline]
+    pub fn add_external_stats(&mut self, draw_calls: u32, triangles: u64, particles: u32) {
+        self.stats.draw_calls = self.stats.draw_calls.saturating_add(draw_calls);
+        self.stats.triangles = self.stats.triangles.saturating_add(triangles);
+        self.stats.particles = self.stats.particles.saturating_add(particles);
+    }
+
+    /// GPU Image-Based Lighting cache holding prefiltered specular & irradiance cubemaps and the
+    /// shared `128 × 128` split-sum BRDF + Charlie sheen LUT.
+    #[inline]
+    pub fn ibl_cache(&self) -> &IblCache {
+        &self.ibl_cache
+    }
+
+    /// Mutable access to the GPU [`IblCache`].
+    #[inline]
+    pub fn ibl_cache_mut(&mut self) -> &mut IblCache {
+        &mut self.ibl_cache
     }
 
     /// Sets the physical viewport size in pixels used for constant-pixel-size
@@ -710,6 +780,8 @@ impl Renderer {
         );
         rebuilt.hdr_output = prev_hdr;
         rebuilt.viewport = prev_viewport;
+        std::mem::swap(&mut rebuilt.ibl_cache, &mut self.ibl_cache);
+        std::mem::swap(&mut rebuilt.transmission_grab, &mut self.transmission_grab);
         *self = rebuilt;
     }
 
@@ -749,9 +821,26 @@ impl Renderer {
         let mut opaque_skinned: Vec<SkinnedItem> = Vec::new();
         let mut offscreen_skinned_casters: Vec<SkinnedItem> = Vec::new();
         let mut opaque_shaders: Vec<ShaderItem> = Vec::new();
+        let mut transmissive: Vec<TransmissiveItem> = Vec::new();
         let mut sorted: Vec<SortedItem> = Vec::new();
         let mut caster_bounds = Bounds::default();
         let mut plane_bounds = Bounds::default();
+
+        let has_outlines = !scene.outlined_nodes().is_empty();
+        let is_node_outlined = |mut node: NodeId| -> bool {
+            if !has_outlines {
+                return false;
+            }
+            loop {
+                if scene.is_outlined(node) {
+                    return true;
+                }
+                match scene.graph().node(node).and_then(|n| n.parent) {
+                    Some(parent) => node = parent,
+                    None => return false,
+                }
+            }
+        };
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
@@ -781,6 +870,7 @@ impl Renderer {
                 if entry.shader.is_none()
                     && !entry.material.wireframe
                     && !entry.material.is_transparent()
+                    && !entry.material.is_transmissive()
                     && entry.cast_shadow
                 {
                     if let Some(wb) = world_aabb {
@@ -798,6 +888,16 @@ impl Renderer {
                         world_scale * geom_scale,
                         world_rot,
                     );
+                    let cutout = entry.material.is_alpha_masked().then(|| {
+                        let tex = self.resolve_material_textures(
+                            device,
+                            queue,
+                            scene,
+                            &entry.material,
+                            frame,
+                        );
+                        (tex, entry.material.double_sided)
+                    });
                     if let Some((morph_gen, ref mesh_arc)) = morphed {
                         self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame);
                     } else {
@@ -806,6 +906,7 @@ impl Renderer {
                     offscreen_casters.push(OffscreenCaster {
                         key,
                         instance,
+                        cutout,
                         frustum_culled: entry.frustum_culled,
                         world_aabb,
                     });
@@ -822,7 +923,7 @@ impl Renderer {
                 } else {
                     self.ensure_shader_mesh(key, &entry.geometry, frame);
                 }
-                let mut tex = NO_TEXTURES;
+                let mut tex = NO_SHADER_TEXTURES;
                 for (slot, id) in tex.iter_mut().zip(shader.textures) {
                     *slot = self.textures.resolve(device, queue, scene, id, frame);
                 }
@@ -866,6 +967,9 @@ impl Renderer {
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
+            let cutout = material
+                .is_alpha_masked()
+                .then_some((tex, material.double_sided));
             if let Some((morph_gen, ref mesh_arc)) = morphed {
                 self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame);
             } else {
@@ -876,11 +980,19 @@ impl Renderer {
                 instance,
                 pipeline: mesh_pipeline_key(material),
                 tex,
+                cutout,
                 cast_shadow: entry.cast_shadow,
                 frustum_culled: entry.frustum_culled,
                 world_aabb,
+                outlined: is_node_outlined(entry.node),
             };
-            if material.is_transparent() {
+            if material.is_transmissive() {
+                transmissive.push(TransmissiveItem {
+                    depth: view_depth(center),
+                    order: transmissive.len(),
+                    kind: TransmissiveKind::Mesh(Box::new(item)),
+                });
+            } else if material.is_transparent() {
                 sorted.push(SortedItem {
                     depth: view_depth(center),
                     order: sorted.len(),
@@ -919,7 +1031,11 @@ impl Renderer {
 
             if !in_camera {
                 self.stats.culled_meshes += 1;
-                if !lod.material.wireframe && !lod.material.is_transparent() && lod.cast_shadow {
+                if !lod.material.wireframe
+                    && !lod.material.is_transparent()
+                    && !lod.material.is_transmissive()
+                    && lod.cast_shadow
+                {
                     if let Some(wb) = world_aabb {
                         if matches!(geometry, Geometry::Plane(_)) {
                             plane_bounds.add_aabb(wb);
@@ -935,10 +1051,21 @@ impl Renderer {
                         world_scale * geom_scale,
                         world_rot,
                     );
+                    let cutout = lod.material.is_alpha_masked().then(|| {
+                        let tex = self.resolve_material_textures(
+                            device,
+                            queue,
+                            scene,
+                            &lod.material,
+                            frame,
+                        );
+                        (tex, lod.material.double_sided)
+                    });
                     self.ensure_batch(device, key, geometry, frame);
                     offscreen_casters.push(OffscreenCaster {
                         key,
                         instance,
+                        cutout,
                         frustum_culled: lod.frustum_culled,
                         world_aabb,
                     });
@@ -963,6 +1090,9 @@ impl Renderer {
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
+            let cutout = material
+                .is_alpha_masked()
+                .then_some((tex, material.double_sided));
             self.ensure_batch(device, key, geometry, frame);
             let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
             let item = MeshItem {
@@ -970,11 +1100,19 @@ impl Renderer {
                 instance,
                 pipeline: mesh_pipeline_key(material),
                 tex,
+                cutout,
                 cast_shadow: lod.cast_shadow,
                 frustum_culled: lod.frustum_culled,
                 world_aabb,
+                outlined: is_node_outlined(lod.node),
             };
-            if material.is_transparent() {
+            if material.is_transmissive() {
+                transmissive.push(TransmissiveItem {
+                    depth: view_depth(center),
+                    order: transmissive.len(),
+                    kind: TransmissiveKind::Mesh(Box::new(item)),
+                });
+            } else if material.is_transparent() {
                 sorted.push(SortedItem {
                     depth: view_depth(center),
                     order: sorted.len(),
@@ -1007,6 +1145,7 @@ impl Renderer {
                 self.stats.culled_meshes += 1;
                 if !entry.material.wireframe
                     && !entry.material.is_transparent()
+                    && !entry.material.is_transmissive()
                     && entry.cast_shadow
                 {
                     if let Some(wb) = world_aabb {
@@ -1029,6 +1168,7 @@ impl Renderer {
                         cast_shadow: true,
                         frustum_culled: entry.frustum_culled,
                         world_aabb,
+                        outlined: false,
                     });
                 }
                 continue;
@@ -1061,8 +1201,19 @@ impl Renderer {
                 cast_shadow: entry.cast_shadow,
                 frustum_culled: entry.frustum_culled,
                 world_aabb,
+                outlined: is_node_outlined(entry.node),
             };
-            if entry.material.is_transparent() {
+            if entry.material.is_transmissive() {
+                let center = world_aabb.map_or_else(
+                    || world_of(entry.node).w_axis.truncate(),
+                    |b| (b.min + b.max) * 0.5,
+                );
+                transmissive.push(TransmissiveItem {
+                    depth: view_depth(center),
+                    order: transmissive.len(),
+                    kind: TransmissiveKind::Skinned(Box::new(item)),
+                });
+            } else if entry.material.is_transparent() {
                 let center = world_aabb.map_or_else(
                     || world_of(entry.node).w_axis.truncate(),
                     |b| (b.min + b.max) * 0.5,
@@ -1210,6 +1361,7 @@ impl Renderer {
         struct AssignedCaster {
             key: GeoKey,
             inst_idx: u32,
+            cutout: Option<(MatTexKey, bool)>,
             frustum_culled: bool,
             world_aabb: Option<Aabb>,
         }
@@ -1221,10 +1373,14 @@ impl Renderer {
             };
             let start = batch.instances.len() as u32;
             batch.instances.push(item.instance);
+            if item.outlined {
+                Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, item.key, start);
+            }
             if item.cast_shadow {
                 assigned_casters.push(AssignedCaster {
                     key: item.key,
                     inst_idx: start,
+                    cutout: item.cutout,
                     frustum_culled: item.frustum_culled,
                     world_aabb: item.world_aabb,
                 });
@@ -1238,12 +1394,68 @@ impl Renderer {
             Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
 
-        // 6. Back-to-front transparent phase (farthest first, stable index tie-break).
-        sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
+        // 6a. Back-to-front screen-space refractive transmission sub-phase (Pass 2, before translucent).
+        transmissive.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
         let mut shader_items = opaque_shaders;
         self.opaque_shader_count = shader_items.len();
         let mut skinned_items = opaque_skinned;
         self.opaque_skinned_count = skinned_items.len();
+        for (idx, item) in skinned_items.iter().enumerate() {
+            if item.outlined {
+                Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, idx);
+            }
+        }
+
+        for item in transmissive {
+            match item.kind {
+                TransmissiveKind::Mesh(mesh) => {
+                    let Some(batch) = self.batches.get_mut(&mesh.key) else {
+                        continue;
+                    };
+                    let start = batch.instances.len() as u32;
+                    batch.instances.push(mesh.instance);
+                    if mesh.outlined {
+                        Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, mesh.key, start);
+                    }
+                    let draw = MeshDraw {
+                        key: mesh.key,
+                        range: start..start + 1,
+                        pipeline: mesh.pipeline,
+                        tex: mesh.tex,
+                    };
+                    match self.transmissive_draws.last_mut() {
+                        Some(TransmissiveDraw::Mesh(last))
+                            if last.key == draw.key
+                                && last.pipeline == draw.pipeline
+                                && last.tex == draw.tex
+                                && last.range.end == start =>
+                        {
+                            last.range.end = start + 1;
+                        }
+                        _ => self.transmissive_draws.push(TransmissiveDraw::Mesh(draw)),
+                    }
+                }
+                TransmissiveKind::Skinned(skinned) => {
+                    let index = skinned_items.len();
+                    if skinned.outlined {
+                        Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, index);
+                    }
+                    skinned_items.push(*skinned);
+                    match self.transmissive_draws.last_mut() {
+                        Some(TransmissiveDraw::Skinned(last)) if last.end == index => {
+                            last.end = index + 1;
+                        }
+                        _ => self
+                            .transmissive_draws
+                            .push(TransmissiveDraw::Skinned(index..index + 1)),
+                    }
+                }
+            }
+        }
+        self.has_transmissive = !self.transmissive_draws.is_empty();
+
+        // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
+        sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
 
         for item in sorted {
             match item.kind {
@@ -1253,6 +1465,9 @@ impl Renderer {
                     };
                     let start = batch.instances.len() as u32;
                     batch.instances.push(mesh.instance);
+                    if mesh.outlined {
+                        Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, mesh.key, start);
+                    }
                     let draw = MeshDraw {
                         key: mesh.key,
                         range: start..start + 1,
@@ -1273,6 +1488,9 @@ impl Renderer {
                 }
                 SortedKind::Skinned(skinned) => {
                     let index = skinned_items.len();
+                    if skinned.outlined {
+                        Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, index);
+                    }
                     skinned_items.push(*skinned);
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Skinned(last)) if last.end == index => {
@@ -1319,7 +1537,7 @@ impl Renderer {
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
         let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-        let (lighting, shadow_frustums) = self.build_lighting(queue, scene, fit);
+        let (lighting, shadow_frustums) = self.build_lighting(queue, scene, camera, fit);
 
         if self.shadow_count > 0 {
             offscreen_casters.sort_by_cached_key(|c| order_of(&c.key, &self.batch_order));
@@ -1341,6 +1559,7 @@ impl Renderer {
                 assigned_casters.push(AssignedCaster {
                     key: off.key,
                     inst_idx,
+                    cutout: off.cutout,
                     frustum_culled: off.frustum_culled,
                     world_aabb: off.world_aabb,
                 });
@@ -1360,13 +1579,16 @@ impl Renderer {
                     }
                     match slot_list.last_mut() {
                         Some(last)
-                            if last.key == caster.key && last.range.end == caster.inst_idx =>
+                            if last.key == caster.key
+                                && last.cutout == caster.cutout
+                                && last.range.end == caster.inst_idx =>
                         {
                             last.range.end = caster.inst_idx + 1;
                         }
                         _ => slot_list.push(ShadowBatchDraw {
                             key: caster.key,
                             range: caster.inst_idx..caster.inst_idx + 1,
+                            cutout: caster.cutout,
                         }),
                     }
                 }
@@ -1414,7 +1636,43 @@ impl Renderer {
             }
         }
 
-        // 8. Uploads.
+        // 8. Uploads (IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
+        if self.has_transmissive {
+            let gw = (self.viewport[0].round() as u32).max(1);
+            let gh = (self.viewport[1].round() as u32).max(1);
+            self.transmission_grab.ensure_size(device, gw, gh);
+        }
+        let ibl_env = match scene.environment() {
+            Some(cfg) => {
+                let env = self.ibl_cache.get_or_bake(
+                    device,
+                    queue,
+                    cfg.map.content_id(),
+                    cfg.map.width(),
+                    cfg.map.height(),
+                    cfg.map.pixels(),
+                );
+                if cfg.render_skybox {
+                    self.skybox.ensure_formats(device, self.formats);
+                    self.skybox.prepare(
+                        device,
+                        queue,
+                        camera,
+                        env,
+                        SkyboxParams::new()
+                            .with_rotation_yaw(cfg.rotation_yaw)
+                            .with_background_blur(cfg.background_blur)
+                            .with_background_intensity(cfg.background_intensity)
+                            .with_hdr_output(self.hdr_output),
+                    );
+                    self.skybox_active = true;
+                }
+                Some(env)
+            }
+            None => None,
+        };
+        let grab_view = self.has_transmissive.then(|| self.transmission_grab.view());
+
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
         for key in &self.batch_order {
@@ -1434,13 +1692,15 @@ impl Renderer {
             } else {
                 &lighting
             };
-            batch.pass.upload_lit(
+            batch.pass.upload_lit_ibl(
                 device,
                 queue,
                 camera,
                 lighting_ref,
                 shadow_view,
                 shadow_sampler,
+                ibl_env,
+                grab_view,
                 &batch.instances,
             );
         }
@@ -1461,23 +1721,27 @@ impl Renderer {
                     call
                 })
                 .collect();
-            self.skinned_pass.prepare_lit(
+            self.skinned_pass.prepare_lit_ibl(
                 device,
                 queue,
                 camera,
                 &lighting,
                 shadow_view,
                 shadow_sampler,
+                ibl_env,
+                grab_view,
                 &skin_calls,
             );
         } else {
-            self.skinned_pass.prepare_lit(
+            self.skinned_pass.prepare_lit_ibl(
                 device,
                 queue,
                 camera,
                 &lighting,
                 shadow_view,
                 shadow_sampler,
+                ibl_env,
+                grab_view,
                 &[],
             );
         }
@@ -1635,6 +1899,32 @@ impl Renderer {
             }
         }
         draw_calls = draw_calls.saturating_add(self.opaque_line_draws.len() as u32);
+        if self.skybox_active {
+            draw_calls = draw_calls.saturating_add(1);
+            triangles = triangles.saturating_add(1);
+        }
+
+        // Back-to-front sorted refractive transmission draws.
+        for draw in &self.transmissive_draws {
+            match draw {
+                TransmissiveDraw::Mesh(d) => {
+                    let count = d.range.len() as u64;
+                    let tris = batch_tris(&d.key, &self.batches);
+                    if count > 0 && tris > 0 {
+                        draw_calls = draw_calls.saturating_add(1);
+                        triangles = triangles.saturating_add(tris * count);
+                    }
+                }
+                TransmissiveDraw::Skinned(range) => {
+                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                        if item.tri_count > 0 {
+                            draw_calls = draw_calls.saturating_add(1);
+                            triangles = triangles.saturating_add(item.tri_count);
+                        }
+                    }
+                }
+            }
+        }
 
         // Back-to-front sorted transparent draws.
         for draw in &self.sorted_draws {
@@ -1705,7 +1995,12 @@ impl Renderer {
         self.opaque_draws.clear();
         self.opaque_skinned_count = 0;
         self.opaque_shader_count = 0;
+        self.transmissive_draws.clear();
         self.sorted_draws.clear();
+        self.outline_mesh_draws.clear();
+        self.outline_skinned_draws.clear();
+        self.skybox_active = false;
+        self.has_transmissive = false;
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
         self.points_draws.clear();
@@ -1740,6 +2035,11 @@ impl Renderer {
             })
             .with_uv_transform(m.uv_scale, m.uv_offset)
             .with_receive_shadow(receive_shadow)
+            .with_clearcoat(m.clearcoat, m.clearcoat_roughness)
+            .with_transmission(m.transmission, m.ior, m.thickness)
+            .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
+            .with_ao_intensity(m.ao_intensity)
+            .with_alpha_cutoff(m.alpha_cutoff)
     }
 
     /// Evaluates or retrieves cached morph-deformed [`MeshData`] for `entry`, avoiding CPU
@@ -1992,6 +2292,7 @@ impl Renderer {
             material.normal_map,
             material.roughness_map,
             material.emissive_map,
+            material.ao_map,
         ];
         let mut tex = NO_TEXTURES;
         for (slot, id) in tex.iter_mut().zip(ids) {
@@ -2009,13 +2310,14 @@ impl Renderer {
                 .map(GpuTexture2D::sampler);
             let view = |i: usize| textures.get(tex[i]).map(GpuTexture2D::view);
             Cached::new(
-                defaults.create_material_bind_group(
+                defaults.create_physical_material_bind_group(
                     device,
                     sampler,
                     view(0),
                     view(1),
                     view(2),
                     view(3),
+                    view(4),
                 ),
                 frame,
             )
@@ -2155,13 +2457,33 @@ impl Renderer {
         }
     }
 
+    fn push_outline_mesh_draw(list: &mut Vec<(GeoKey, Range<u32>)>, key: GeoKey, inst_idx: u32) {
+        match list.last_mut() {
+            Some((last_key, last_range)) if *last_key == key && last_range.end == inst_idx => {
+                last_range.end = inst_idx + 1;
+            }
+            _ => list.push((key, inst_idx..inst_idx + 1)),
+        }
+    }
+
+    fn push_outline_skinned_draw(list: &mut Vec<Range<usize>>, idx: usize) {
+        match list.last_mut() {
+            Some(last) if last.end == idx => {
+                last.end = idx + 1;
+            }
+            _ => list.push(idx..idx + 1),
+        }
+    }
+
     /// Builds [`SceneLighting`] for `scene`, assigning shadow-atlas slots (and uploading their
     /// light matrices to both [`ShadowPass`] and [`SkinnedMeshPass`]) for up to
-    /// [`MAX_SHADOW_MAPS`] shadow-casting directional and spot lights.
+    /// [`MAX_SHADOW_MAPS`] shadow-casting directional (single or `1..=4` CSM cascades), spot, and
+    /// 6-face omnidirectional point lights.
     fn build_lighting(
         &mut self,
         queue: &wgpu::Queue,
         scene: &Scene,
+        camera: &Camera,
         fit: Option<(Vec3, f32)>,
     ) -> (SceneLighting, [Frustum; MAX_SHADOW_MAPS]) {
         let (fog_color, fog_near, fog_far) = match scene.fog {
@@ -2182,6 +2504,12 @@ impl Renderer {
             hdr_output: self.hdr_output,
             ..SceneLighting::default()
         };
+        if let Some(cfg) = scene.environment() {
+            lighting = lighting.with_ibl(
+                (cfg.intensity * scene.environment_intensity).max(0.0),
+                cfg.rotation_yaw,
+            );
+        }
         let mut assignments: Vec<ShadowAssignment> = Vec::new();
 
         // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
@@ -2195,26 +2523,46 @@ impl Renderer {
             if lighting.lights.len() >= MAX_LIGHTS {
                 break;
             }
+            let mut gpu_light =
+                GpuLight::directional(light.direction, light.color, light.intensity);
             if let Some((center, radius)) = fit
                 && Self::casts(light)
                 && assignments.len() < MAX_SHADOW_MAPS
             {
-                let radius = if light.shadow_extent > 0.0 {
-                    light.shadow_extent
+                let avail = MAX_SHADOW_MAPS - assignments.len();
+                let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
+                let k = requested_csm.min(avail);
+                let first_slot = assignments.len();
+                if light.csm_cascades > 1 && k > 1 {
+                    let (matrices, splits) = csm_directional_matrices(
+                        light.direction,
+                        camera,
+                        k,
+                        light.csm_max_distance,
+                        0.65,
+                    );
+                    lighting = lighting.with_csm_splits(splits);
+                    for vp in matrices {
+                        assignments.push(ShadowAssignment {
+                            view_proj: vp,
+                            bias: light.shadow_bias,
+                        });
+                    }
+                    gpu_light = gpu_light.with_csm_shadow_slots(first_slot, k);
                 } else {
-                    radius.max(MIN_SHADOW_RADIUS)
-                };
-                assignments.push(ShadowAssignment {
-                    light_index: lighting.lights.len(),
-                    view_proj: directional_shadow_matrix(light.direction, center, radius),
-                    bias: light.shadow_bias,
-                });
+                    let radius = if light.shadow_extent > 0.0 {
+                        light.shadow_extent
+                    } else {
+                        radius.max(MIN_SHADOW_RADIUS)
+                    };
+                    assignments.push(ShadowAssignment {
+                        view_proj: directional_shadow_matrix(light.direction, center, radius),
+                        bias: light.shadow_bias,
+                    });
+                    gpu_light = gpu_light.with_shadow_slot(first_slot);
+                }
             }
-            lighting.lights.push(GpuLight::directional(
-                light.direction,
-                light.color,
-                light.intensity,
-            ));
+            lighting.lights.push(gpu_light);
         }
         for light in scene.spot_lights() {
             if light.intensity <= 0.0 {
@@ -2223,9 +2571,18 @@ impl Renderer {
             if lighting.lights.len() >= MAX_LIGHTS {
                 break;
             }
+            let mut gpu_light = GpuLight::spot(
+                light.position,
+                light.direction,
+                light.color,
+                light.intensity,
+                light.range,
+                light.inner_angle,
+                light.outer_angle,
+            );
             if fit.is_some() && light.cast_shadow && assignments.len() < MAX_SHADOW_MAPS {
+                let slot = assignments.len();
                 assignments.push(ShadowAssignment {
-                    light_index: lighting.lights.len(),
                     view_proj: spot_shadow_matrix(
                         light.position,
                         light.direction,
@@ -2235,17 +2592,41 @@ impl Renderer {
                     ),
                     bias: light.shadow_bias,
                 });
+                gpu_light = gpu_light.with_shadow_slot(slot);
             }
-            lighting.lights.push(GpuLight::spot(
-                light.position,
-                light.direction,
-                light.color,
-                light.intensity,
-                light.range,
-                light.inner_angle,
-                light.outer_angle,
-            ));
+            lighting.lights.push(gpu_light);
         }
+
+        // Shadow-casting point lights first, followed by unshadowed point lights.
+        for want_shadow in [true, false] {
+            for light in scene.point_lights() {
+                if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
+                    continue;
+                }
+                if lighting.lights.len() >= MAX_LIGHTS {
+                    break;
+                }
+                let mut gpu_light =
+                    GpuLight::point(light.position, light.color, light.intensity, light.range);
+                if want_shadow && fit.is_some() && assignments.len() + 6 <= MAX_SHADOW_MAPS {
+                    let first_slot = assignments.len();
+                    let far = if light.range > 0.0 {
+                        light.range.max(1.0)
+                    } else {
+                        32.0
+                    };
+                    for vp in point_light_shadow_matrices(light.position, 0.12, far) {
+                        assignments.push(ShadowAssignment {
+                            view_proj: vp,
+                            bias: light.shadow_bias,
+                        });
+                    }
+                    gpu_light = gpu_light.with_point_shadow_slots(first_slot);
+                }
+                lighting.lights.push(gpu_light);
+            }
+        }
+
         if let Some(hemi) = scene.hemisphere_light
             && hemi.intensity > 0.0
             && lighting.lights.len() < MAX_LIGHTS
@@ -2257,27 +2638,10 @@ impl Renderer {
                 hemi.intensity,
             ));
         }
-        for light in scene.point_lights() {
-            if light.intensity <= 0.0 {
-                continue;
-            }
-            if lighting.lights.len() >= MAX_LIGHTS {
-                break;
-            }
-            lighting.lights.push(GpuLight::point(
-                light.position,
-                light.color,
-                light.intensity,
-                light.range,
-            ));
-        }
 
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
         let count = assignments.len();
         for (slot, a) in assignments.iter().enumerate() {
-            if let Some(light) = lighting.lights.get_mut(a.light_index) {
-                *light = light.with_shadow_slot(slot);
-            }
             lighting.shadows[slot] =
                 self.shadow_atlas
                     .slot_descriptor(slot, count, a.view_proj, a.bias);
@@ -2332,6 +2696,13 @@ impl Renderer {
     /// [`Self::draw`] yourself, call it on the frame encoder *before* beginning the render pass
     /// that calls [`Self::draw`].
     pub fn encode_shadows(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActiveShadowPipe {
+            None,
+            DepthOnly,
+            Cutout(bool),
+        }
+
         self.shadow_atlas.ensure_dummy_cleared(encoder);
         let count = self.shadow_count;
         if count == 0 {
@@ -2341,10 +2712,30 @@ impl Renderer {
         for slot in 0..count {
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
             if !self.shadow_draws[slot].is_empty() {
-                self.shadow_pass.bind_pipeline(&mut pass);
                 let slot_bg = self.shadow_pass.slot_bind_group(slot);
+                let mut active_pipe = ActiveShadowPipe::None;
                 for draw in &self.shadow_draws[slot] {
-                    if let Some(batch) = self.batches.get(&draw.key) {
+                    let Some(batch) = self.batches.get(&draw.key) else {
+                        continue;
+                    };
+                    if let Some((tex, double_sided)) = draw.cutout {
+                        if active_pipe != ActiveShadowPipe::Cutout(double_sided) {
+                            self.shadow_pass
+                                .bind_cutout_pipeline(&mut pass, double_sided);
+                            active_pipe = ActiveShadowPipe::Cutout(double_sided);
+                        }
+                        let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
+                        batch.pass.draw_shadow_cutout(
+                            &mut pass,
+                            slot_bg,
+                            mat_bg,
+                            draw.range.clone(),
+                        );
+                    } else {
+                        if active_pipe != ActiveShadowPipe::DepthOnly {
+                            self.shadow_pass.bind_pipeline(&mut pass);
+                            active_pipe = ActiveShadowPipe::DepthOnly;
+                        }
                         batch
                             .pass
                             .draw_shadow(&mut pass, slot_bg, draw.range.clone());
@@ -2375,10 +2766,7 @@ impl Renderer {
         }
     }
 
-    /// Records all prepared draws into `pass`: opaque meshes, opaque skinned meshes, opaque custom
-    /// shaders, and opaque lines, then the back-to-front sorted transparent phase, translucent
-    /// lines, point clouds, and ribbons (call [`Self::prepare`] and [`Self::encode_shadows`] first).
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    fn draw_opaque_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
         for draw in &self.opaque_draws {
             self.draw_mesh(pass, draw);
         }
@@ -2387,6 +2775,20 @@ impl Renderer {
         self.shader_pass
             .draw_range(pass, 0..self.opaque_shader_count);
         self.draw_lines(pass, &self.opaque_line_draws);
+        if self.skybox_active {
+            self.skybox.draw(pass);
+        }
+    }
+
+    fn draw_transmissive_and_transparent_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
+        for draw in &self.transmissive_draws {
+            match draw {
+                TransmissiveDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
+                TransmissiveDraw::Skinned(range) => {
+                    self.skinned_pass.draw_range(pass, range.clone());
+                }
+            }
+        }
 
         for draw in &self.sorted_draws {
             match draw {
@@ -2426,9 +2828,18 @@ impl Renderer {
         self.ribbons.draw(pass, &self.camera_binding);
     }
 
-    /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass directly onto an
-    /// existing `encoder` (clearing to `scene.background`) — ideal for zero-copy UI compositors
-    /// like Rune that share a single frame encoder.
+    /// Records all prepared draws into `pass`: opaque meshes, opaque skinned meshes, opaque custom
+    /// shaders, opaque lines, and optional HDR [`SkyboxPass`], then back-to-front transmissive and
+    /// transparent draws, translucent lines, point clouds, and ribbons (call [`Self::prepare`] and
+    /// [`Self::encode_shadows`] first).
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_opaque_phase(pass);
+        self.draw_transmissive_and_transparent_phase(pass);
+    }
+
+    /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass (automatically
+    /// splitting into a 2-pass [`TransmissionGrabChain`] refraction capture when transmissive
+    /// meshes are visible) directly onto an existing `encoder`.
     pub fn encode_into(
         &mut self,
         device: &wgpu::Device,
@@ -2437,6 +2848,31 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
         target: &OffscreenTarget,
+    ) {
+        self.encode_into_with_custom_draws(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            target,
+            |_, _| {},
+        );
+    }
+
+    /// Like [`Self::encode_into`], invoking `custom_draws(renderer, &mut pass)` inside the active
+    /// 3D scene [`wgpu::RenderPass`] right before MSAA resolve so external zero-copy draws (such as
+    /// opt-in WebGPU compute `GpuParticleSystem` and `GpuSpringCloth`) composite with full
+    /// `Depth32Float` testing and report telemetry via [`Self::add_external_stats`].
+    pub fn encode_into_with_custom_draws(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target: &OffscreenTarget,
+        custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
@@ -2448,8 +2884,23 @@ impl Renderer {
             b: f64::from(scene.background[2]),
             a: 1.0,
         };
-        let mut pass = target.begin(encoder, clear);
-        self.draw(&mut pass);
+        if self.has_transmissive {
+            {
+                let mut pass = target.begin_with_msaa_store(encoder, clear, true);
+                self.draw_opaque_phase(&mut pass);
+            }
+            self.transmission_grab
+                .capture_target(device, queue, encoder, target);
+            {
+                let mut pass = target.begin_load(encoder);
+                self.draw_transmissive_and_transparent_phase(&mut pass);
+                custom_draws(self, &mut pass);
+            }
+        } else {
+            let mut pass = target.begin(encoder, clear);
+            self.draw(&mut pass);
+            custom_draws(self, &mut pass);
+        }
     }
 
     /// Prepares `scene` and records a complete shadow + render pass into `target` (clearing to
@@ -2483,9 +2934,39 @@ impl Renderer {
         queue.submit([cmd]);
     }
 
-    /// Renders `scene` into `composer.hdr_target()` in linear HDR mode (`hdr_output = true`), then
-    /// executes `composer`'s SSAO, dual-filter HDR Bloom, Tone-Mapping, and FXAA passes into
-    /// `output_target` on `encoder`.
+    fn encode_outline_mask_if_needed(
+        &self,
+        composer: &EffectComposer,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+    ) -> bool {
+        if !composer.config().outline.enabled || scene.outlined_nodes().is_empty() {
+            return false;
+        }
+        if self.outline_mesh_draws.is_empty() && self.outline_skinned_draws.is_empty() {
+            return false;
+        }
+        let outline_pipe = composer.outline_pipeline();
+        outline_pipe.upload_camera(queue, camera);
+        let mut mask_pass = composer.begin_outline_mask(encoder);
+        for (key, range) in &self.outline_mesh_draws {
+            if let Some(batch) = self.batches.get(key) {
+                outline_pipe.draw_instanced(&mut mask_pass, &batch.pass, range.clone());
+            }
+        }
+        for range in &self.outline_skinned_draws {
+            self.skinned_pass
+                .draw_outline_mask_range(outline_pipe, &mut mask_pass, range.clone());
+        }
+        true
+    }
+
+    /// Renders `scene` into `composer.hdr_target()` in linear HDR mode (`hdr_output = true`),
+    /// stamps any visible [`Scene::outlined_nodes`] into `composer`'s silhouette mask, and
+    /// executes `composer`'s SSAO, dual-filter HDR Bloom, Tone-Mapping, FXAA, and selection
+    /// outline passes into `output_target` on `encoder`.
     pub fn encode_with_composer(
         &mut self,
         composer: &mut EffectComposer,
@@ -2496,12 +2977,53 @@ impl Renderer {
         camera: &Camera,
         output_target: &OffscreenTarget,
     ) {
+        self.encode_with_composer_and_custom_draws(
+            composer,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            output_target,
+            |_, _| {},
+        );
+    }
+
+    /// Like [`Self::encode_with_composer`], invoking `custom_draws(renderer, &mut hdr_pass)` inside
+    /// `composer.hdr_target()` before HDR post-processing (SSAO, Bloom, ToneMapping, FXAA, and
+    /// selection outlines).
+    pub fn encode_with_composer_and_custom_draws(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        output_target: &OffscreenTarget,
+        custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
+    ) {
         composer.ensure_size(device, output_target.width(), output_target.height());
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
-        self.encode_into(device, queue, encoder, scene, camera, composer.hdr_target());
+        self.encode_into_with_custom_draws(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            composer.hdr_target(),
+            custom_draws,
+        );
         self.hdr_output = prev_hdr;
+
+        let stamped = self.encode_outline_mask_if_needed(composer, queue, encoder, scene, camera);
+        let prev_outline = composer.config().outline.enabled;
+        if prev_outline && !stamped {
+            composer.config_mut().outline.enabled = false;
+        }
         composer.encode_post(device, queue, encoder, camera, output_target);
+        composer.config_mut().outline.enabled = prev_outline;
     }
 
     /// One-call HDR post-processed render: renders `scene` through `composer` (SSAO + HDR Bloom +
@@ -2604,6 +3126,24 @@ impl EmbeddedViewport {
         self.formats
     }
 
+    /// Active 3D scene pass [`TargetFormats`] (`Rgba16Float` HDR when [`Self::post_processing`] is
+    /// `Some`, or [`Self::formats`] when rendering directly into the LDR offscreen target).
+    ///
+    /// Pass this to custom zero-copy GPU pipelines (such as `GpuParticleSystem` and
+    /// `GpuSpringCloth`) drawn via [`Self::encode_frame_with_custom_draws`].
+    #[inline]
+    pub fn active_scene_formats(&self) -> TargetFormats {
+        if self.post_config.is_some() {
+            TargetFormats {
+                color: wgpu::TextureFormat::Rgba16Float,
+                depth: DEPTH_FORMAT,
+                samples: self.formats.samples.clamp(1, 4),
+            }
+        } else {
+            self.formats
+        }
+    }
+
     /// Exact [`RenderStats`] recorded during the most recently encoded frame.
     #[inline]
     pub fn stats(&self) -> RenderStats {
@@ -2683,7 +3223,33 @@ impl EmbeddedViewport {
         height: u32,
         destination_format: wgpu::TextureFormat,
     ) {
-        let (w, h) = (width.max(1), height.max(1));
+        self.encode_frame_with_custom_draws(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            (width, height),
+            destination_format,
+            |_, _| {},
+        );
+    }
+
+    /// Like [`Self::encode_frame`], invoking `custom_draws(renderer, &mut pass)` inside the active
+    /// 3D scene render pass (inside `EffectComposer::hdr_target()` when HDR post-processing is
+    /// active, so custom draws participate in HDR Bloom, ToneMapping, FXAA, and [`Self::stats`]).
+    pub fn encode_frame_with_custom_draws(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+    ) {
+        let (w, h) = (size.0.max(1), size.1.max(1));
         self.ensure_target(device, w, h);
         self.blit.prepare(device, destination_format);
         let Some((target, _)) = &self.surface else {
@@ -2702,11 +3268,26 @@ impl EmbeddedViewport {
                     .composer
                     .insert(EffectComposer::with_config(device, w, h, samples, cfg)),
             };
-            self.renderer
-                .encode_with_composer(composer, device, queue, encoder, scene, camera, target);
+            self.renderer.encode_with_composer_and_custom_draws(
+                composer,
+                device,
+                queue,
+                encoder,
+                scene,
+                camera,
+                target,
+                custom_draws,
+            );
         } else {
-            self.renderer
-                .encode_into(device, queue, encoder, scene, camera, target);
+            self.renderer.encode_into_with_custom_draws(
+                device,
+                queue,
+                encoder,
+                scene,
+                camera,
+                target,
+                custom_draws,
+            );
         }
     }
 

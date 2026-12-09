@@ -1760,3 +1760,586 @@ fn tier2_frustum_culling_preserves_offcamera_shadows_and_lod_switches_by_distanc
         stats_far.triangles,
     );
 }
+
+#[test]
+fn tier3_ibl_skybox_refraction_clearcoat_and_alpha_cutout_shadows_render_at_1x_and_4x_msaa() {
+    use relic_core::{
+        EnvironmentConfig, EnvironmentMap, PhysicalMaterial, TextureFilter, TextureWrap,
+    };
+
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (192_u32, 128_u32);
+
+    // 1. IBL `EnvironmentMap::sunset_sky` + skybox (`blur = 0.0` vs `0.8`) + `PhysicalMaterial::clearcoat_paint`.
+    let sun_dir = Vec3::new(0.0, 0.04, -1.0).normalize();
+    let sunset = EnvironmentMap::sunset_sky(64, 32, sun_dir);
+    let formats_4x = TargetFormats::default();
+    let target_4x = OffscreenTarget::new(&gpu.device, w, h, formats_4x);
+    let mut renderer = Renderer::new(&gpu.device, formats_4x);
+
+    let sky_cam = PerspectiveCamera::new(0.85, target_4x.aspect(), 0.1, 80.0)
+        .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 0.0))
+        .into_camera();
+
+    let mut sharp_sky_scene = Scene::new()
+        .with_background(0x000000)
+        .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0))
+        .with_ambient_light(AmbientLight::new(0x000000, 0.0))
+        .with_environment(EnvironmentConfig::new(sunset.clone()).with_background_blur(0.0));
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        &sharp_sky_scene,
+        &sky_cam,
+        &target_4x,
+    );
+    assert_eq!(
+        renderer.ibl_cache().len(),
+        1,
+        "sunset_sky IBL cubemaps must be cached in O(1) by content_id"
+    );
+    let sharp_sky = Frame {
+        w,
+        h,
+        rgba: target_4x
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("sharp_sky"),
+    };
+
+    sharp_sky_scene.set_environment(Some(
+        EnvironmentConfig::new(sunset.clone()).with_background_blur(0.8),
+    ));
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        &sharp_sky_scene,
+        &sky_cam,
+        &target_4x,
+    );
+    assert_eq!(
+        renderer.ibl_cache().len(),
+        1,
+        "reusing same EnvironmentMap must hit O(1) IblCache without rebaking"
+    );
+    let blurred_sky = Frame {
+        w,
+        h,
+        rgba: target_4x
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("blurred_sky"),
+    };
+
+    // Center-top looks toward the blazing HDR solar disc; bottom looks toward dark nadir bounce.
+    let solar_sharp = luma(sharp_sky.at(&sky_cam, sun_dir * 10.0, 1));
+    let nadir_sharp = luma(sharp_sky.rgb(i64::from(w / 2), i64::from(h - 8)));
+    assert!(
+        solar_sharp > 210.0 && solar_sharp > nadir_sharp + 70.0,
+        "sharp sunset skybox must render bright solar disc above horizon (solar={solar_sharp:.1}, nadir={nadir_sharp:.1})"
+    );
+    let sharp_contrast =
+        (solar_sharp - luma(sharp_sky.rgb(i64::from(w / 2), i64::from(h - 22)))).abs();
+    let blurred_contrast = (luma(blurred_sky.at(&sky_cam, sun_dir * 10.0, 1))
+        - luma(blurred_sky.rgb(i64::from(w / 2), i64::from(h - 22))))
+    .abs();
+    assert!(
+        blurred_contrast < sharp_contrast,
+        "skybox blur=0.8 must soften solar-to-ground gradient (sharp={sharp_contrast:.1}, blurred={blurred_contrast:.1})"
+    );
+
+    // Pure IBL reflection + `PhysicalMaterial::clearcoat_paint` (zero analytic lights!).
+    let mut cc_scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0x000000, 0.0))
+        .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0))
+        .with_environment(EnvironmentMap::studio_softbox(64, 32));
+    cc_scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.85, 48),
+            StandardMaterial::dielectric_hex(0x162447, 0.65),
+        )
+        .with_xyz(-1.15, 0.0, 0.0),
+    );
+    cc_scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.85, 48),
+            PhysicalMaterial::clearcoat_paint(0x162447, 0.65, 0.04),
+        )
+        .with_xyz(1.15, 0.0, 0.0),
+    );
+    let cc_cam = PerspectiveCamera::new(0.65, target_4x.aspect(), 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 0.4, 4.4), Vec3::ZERO)
+        .into_camera();
+    renderer.render(&gpu.device, &gpu.queue, &cc_scene, &cc_cam, &target_4x);
+    let cc_frame = Frame {
+        w,
+        h,
+        rgba: target_4x
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("clearcoat_ibl"),
+    };
+    let matte_peak = cc_frame
+        .window(cc_frame.screen(&cc_cam, Vec3::new(-1.15, 0.35, 0.75)), 8)
+        .into_iter()
+        .map(luma)
+        .fold(0.0_f32, f32::max);
+    let coat_peak = cc_frame
+        .window(cc_frame.screen(&cc_cam, Vec3::new(1.15, 0.35, 0.75)), 8)
+        .into_iter()
+        .map(luma)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        coat_peak > matte_peak + 15.0,
+        "clearcoat_paint must add a glossy IBL specular lobe over rough base paint (coat={coat_peak:.1}, matte={matte_peak:.1})"
+    );
+
+    // 2. 2-pass screen-space refractive transmission (`PhysicalMaterial::refractive_glass`) at 1× and 4× MSAA.
+    for samples in [1_u32, 4_u32] {
+        let formats = TargetFormats {
+            samples,
+            ..TargetFormats::default()
+        };
+        let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+        let mut refr_renderer = Renderer::new(&gpu.device, formats);
+        let refr_cam = PerspectiveCamera::new(0.60, target.aspect(), 0.1, 60.0)
+            .look_at(Vec3::new(0.0, 0.0, 3.4), Vec3::ZERO)
+            .into_camera();
+
+        let build_refr_scene = |ior: f32| {
+            let mut s = Scene::new()
+                .with_background(0x050608)
+                .with_ambient_light(AmbientLight::new(0xffffff, 0.05))
+                .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 0.8, 0.6), 0.35));
+            // Left backdrop (`x < 0`): vivid unlit crimson (`emissive = 2.0`); right (`x > 0`): vivid electric cyan.
+            s.add_mesh(
+                Mesh::new(
+                    BoxGeometry::new(3.0, 3.0, 0.2),
+                    StandardMaterial::emissive_hex(0xff1428, 1.8),
+                )
+                .with_xyz(-1.5, 0.0, -2.0),
+            );
+            s.add_mesh(
+                Mesh::new(
+                    BoxGeometry::new(3.0, 3.0, 0.2),
+                    StandardMaterial::emissive_hex(0x00e5ff, 1.8),
+                )
+                .with_xyz(1.5, 0.0, -2.0),
+            );
+            s.add_mesh(Mesh::new(
+                SphereGeometry::new(0.85, 48),
+                PhysicalMaterial::refractive_glass(0xffffff, ior, 0.04)
+                    .with_thickness(2.8)
+                    .with_clearcoat(0.0, 0.08)
+                    .with_rim(0.0),
+            ));
+            s
+        };
+
+        // At (+0.34, 0.0, 0.78) on the right side of the glass sphere:
+        // - `ior = 1.0` passes straight through to the right-hand cyan wall (`B >> R`).
+        // - `ior = 2.0` bends inward across `x = 0` to sample the left-hand crimson wall (`R >> B`).
+        let no_bend = build_refr_scene(1.0);
+        refr_renderer.render(&gpu.device, &gpu.queue, &no_bend, &refr_cam, &target);
+        let frame_ior1 = Frame {
+            w,
+            h,
+            rgba: target
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("ior1 readback"),
+        };
+
+        let bent = build_refr_scene(2.0);
+        refr_renderer.render(&gpu.device, &gpu.queue, &bent, &refr_cam, &target);
+        let frame_ior2 = Frame {
+            w,
+            h,
+            rgba: target
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("ior2 readback"),
+        };
+
+        let probe = Vec3::new(0.34, 0.0, 0.78);
+        let px_ior1 = frame_ior1.at(&refr_cam, probe, 1);
+        let px_ior2 = frame_ior2.at(&refr_cam, probe, 1);
+        assert!(
+            px_ior1[2] > px_ior1[0] + 60.0,
+            "{samples}x MSAA ior=1.0 must transmit right-hand cyan wall, got {px_ior1:?}"
+        );
+        assert!(
+            px_ior2[0] > px_ior2[2] + 60.0,
+            "{samples}x MSAA ior=2.0 convex glass sphere must refract across x=0 into crimson wall, got {px_ior2:?}"
+        );
+    }
+
+    // 3. `alpha_cutoff` cutout surface & `draw_shadow_cutout` shadow casting!
+    let mut cutout_scene = Scene::new()
+        .with_background(0x05060a)
+        .with_environment_intensity(0.0)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.08))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(0.0, 1.0, 0.12), 1.8)
+                .with_cast_shadow(true)
+                .with_shadow_extent(5.0),
+        );
+    // White receiver floor at `y = 0`.
+    cutout_scene.add_mesh(Mesh::new(
+        PlaneGeometry::new(8.0, 8.0),
+        StandardMaterial::dielectric_hex(0xe5e7eb, 0.85),
+    ));
+    // 2×1 RGBA8 mask: left texel (`x < 0`) opaque gold (`alpha = 255`), right texel (`x > 0`) hole (`alpha = 0`).
+    let mask_tex = cutout_scene.add_texture(
+        Texture2D::from_rgba8(2, 1, vec![230, 180, 60, 255, 230, 180, 60, 0])
+            .with_filter(TextureFilter::Nearest)
+            .with_wrap(TextureWrap::ClampToEdge),
+    );
+    cutout_scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(3.2, 2.4),
+            StandardMaterial::gold()
+                .with_albedo_map(mask_tex)
+                .with_alpha_cutoff(0.5)
+                .with_double_sided(true),
+        )
+        .with_xyz(0.0, 1.8, 0.0),
+    );
+    let cutout_cam = PerspectiveCamera::new(0.65, target_4x.aspect(), 0.1, 50.0)
+        .look_at(Vec3::new(0.0, 1.1, 4.6), Vec3::new(0.0, 0.2, 0.0))
+        .into_camera();
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        &cutout_scene,
+        &cutout_cam,
+        &target_4x,
+    );
+    let cutout_frame = Frame {
+        w,
+        h,
+        rgba: target_4x
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("cutout_shadow"),
+    };
+    let floor_under_solid = luma(cutout_frame.at(&cutout_cam, Vec3::new(-0.85, 0.0, -0.22), 2));
+    let floor_under_hole = luma(cutout_frame.at(&cutout_cam, Vec3::new(0.85, 0.0, -0.22), 2));
+    assert!(
+        floor_under_hole > floor_under_solid + 35.0,
+        "alpha_cutoff hole must transmit sunlight onto floor via draw_shadow_cutout (hole={floor_under_hole:.1}, solid={floor_under_solid:.1})"
+    );
+}
+
+#[test]
+fn tier3_csm_directional_point_omnidirectional_shadows_and_selection_outlines_render() {
+    use relic_render::{EffectComposer, OutlineConfig, PostProcessConfig};
+
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (192_u32, 128_u32);
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+
+    // 1. 3-cascade CSM directional light (3 tiles) + omnidirectional shadow-casting PointLight (6 tiles = 9 tiles total).
+    let build_shadow_scene = |cast: bool| {
+        let mut s = Scene::new()
+            .with_background(0x05060a)
+            .with_environment_intensity(0.05)
+            .with_ambient_light(AmbientLight::new(0xffffff, 0.04))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(0.75, 0.95, 0.25), 0.95)
+                    .with_csm(3, 36.0)
+                    .with_cast_shadow(cast),
+            );
+        s.add_point_light(
+            PointLight::new(Vec3::new(0.0, 1.35, 0.0), 0xffedd5, 6.5, 16.0).with_cast_shadow(cast),
+        );
+        s.add_mesh(Mesh::new(
+            PlaneGeometry::new(24.0, 24.0),
+            StandardMaterial::dielectric_hex(0xd1d5db, 0.90),
+        ));
+        // Two occluder blocks flanking the central point light along -X and +X (opposite cube faces!).
+        s.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(0.55, 1.5, 1.2),
+                StandardMaterial::obsidian(),
+            )
+            .with_xyz(-1.25, 0.75, 0.0),
+        );
+        s.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(0.55, 1.5, 1.2),
+                StandardMaterial::obsidian(),
+            )
+            .with_xyz(1.25, 0.75, 0.0),
+        );
+        // Mid-distance pillar casting a CSM cascade shadow along -Z (`sun_dir` has `+Y, +Z`).
+        s.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(0.65, 2.2, 1.2),
+                StandardMaterial::obsidian(),
+            )
+            .with_xyz(0.0, 1.1, -3.2),
+        );
+        s
+    };
+
+    let cam = PerspectiveCamera::new(0.65, target.aspect(), 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 4.6, 5.4), Vec3::new(0.0, 0.0, -1.2))
+        .into_camera();
+
+    let shadowed_scene = build_shadow_scene(true);
+    renderer.render(&gpu.device, &gpu.queue, &shadowed_scene, &cam, &target);
+    assert_eq!(
+        renderer.stats().shadow_tiles,
+        9,
+        "3 CSM cascades + 6 omnidirectional point-light faces must occupy 9 shadow atlas tiles"
+    );
+    let shadowed = Frame {
+        w,
+        h,
+        rgba: target.read_rgba(&gpu.device, &gpu.queue).expect("shadowed"),
+    };
+
+    let unshadowed_scene = build_shadow_scene(false);
+    renderer.render(&gpu.device, &gpu.queue, &unshadowed_scene, &cam, &target);
+    assert_eq!(renderer.stats().shadow_tiles, 0);
+    let unshadowed = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("unshadowed"),
+    };
+
+    // Check umbras cast outward in BOTH -X and +X from the omnidirectional point light AND -Z from CSM!
+    for umbra_pt in [
+        Vec3::new(-2.15, 0.0, 0.0),
+        Vec3::new(2.15, 0.0, 0.0),
+        Vec3::new(-1.15, 0.0, -3.50),
+    ] {
+        let l_shad = luma(shadowed.at(&cam, umbra_pt, 1));
+        let l_unshad = luma(unshadowed.at(&cam, umbra_pt, 1));
+        assert!(
+            l_shad + 15.0 < l_unshad,
+            "umbra at {umbra_pt:?} must darken under CSM + 6-face point shadow (shadowed={l_shad:.1}, unshadowed={l_unshad:.1})"
+        );
+    }
+
+    // 2. Selection outline (`scene.set_outlined_nodes` + `OutlineConfig::gold(3.0)` via `render_with_composer`).
+    let out_target = OffscreenTarget::new(
+        &gpu.device,
+        w,
+        h,
+        TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        },
+    );
+    let post_cfg = PostProcessConfig::new()
+        .without_bloom()
+        .without_ssao()
+        .without_fxaa()
+        .with_outline(OutlineConfig::gold(3.0));
+    let mut composer = EffectComposer::with_config(&gpu.device, w, h, 4, post_cfg);
+
+    let mut outline_scene = Scene::new()
+        .with_background(0x030407)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.15))
+        .with_directional_light(DirectionalLight::new(Vec3::new(-0.3, 0.8, 0.6), 0.7));
+    let orb = outline_scene.add_mesh(Mesh::new(
+        SphereGeometry::new(0.8, 36),
+        StandardMaterial::obsidian(),
+    ));
+    let outline_cam = PerspectiveCamera::new(0.60, out_target.aspect(), 0.1, 40.0)
+        .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
+        .into_camera();
+
+    // Unselected baseline.
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &outline_scene,
+        &outline_cam,
+        &out_target,
+    );
+    let frame_none = Frame {
+        w,
+        h,
+        rgba: out_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("outline_none"),
+    };
+
+    // Select `orb` -> gold outline ring appears around silhouette.
+    outline_scene.set_outlined_nodes([orb]);
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &outline_scene,
+        &outline_cam,
+        &out_target,
+    );
+    let frame_selected = Frame {
+        w,
+        h,
+        rgba: out_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("outline_selected"),
+    };
+
+    // Deselect `orb` -> outline ring disappears cleanly (zero stale mask!).
+    outline_scene.clear_outlined_nodes();
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &outline_scene,
+        &outline_cam,
+        &out_target,
+    );
+    let frame_cleared = Frame {
+        w,
+        h,
+        rgba: out_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("outline_cleared"),
+    };
+
+    // Scan outward along +X from center (`y = h / 2`) across the sphere's right silhouette edge.
+    let cy = i64::from(h / 2);
+    let peak_gold_r = |f: &Frame| -> f32 {
+        (i64::from(w / 2) + 18..i64::from(w) - 4)
+            .map(|x| {
+                let rgb = f.rgb(x, cy);
+                // Gold excess (`R - B`) isolates the warm gold outline ring from neutral dark background.
+                rgb[0] - rgb[2]
+            })
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(
+        peak_gold_r(&frame_none) < 15.0,
+        "unselected mesh must have no gold silhouette ring"
+    );
+    assert!(
+        peak_gold_r(&frame_selected) > 110.0,
+        "selected mesh must render bright gold OutlineConfig::gold(3.0) silhouette ring, got {:.1}",
+        peak_gold_r(&frame_selected)
+    );
+    assert!(
+        peak_gold_r(&frame_cleared) < 15.0,
+        "clearing outlined_nodes must remove gold silhouette ring immediately"
+    );
+}
+
+#[test]
+fn tier34_decal_projection_and_rigid_body_physics_sync_render() {
+    use relic_core::glam::Mat4;
+    use relic_core::{DecalGeometry, DecalProjector, sphere_mesh};
+    use relic_physics::{PhysicsShape, PhysicsWorld, RigidBody};
+
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (192_u32, 128_u32);
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+
+    let mut scene = Scene::new()
+        .with_background(0x040508)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.18))
+        .with_directional_light(DirectionalLight::new(Vec3::new(-0.2, 0.7, 0.8), 1.1));
+
+    // 1. Dark obsidian target sphere at `(-1.1, 0.9, 0.0)` + BVH-projected gold `DecalGeometry` on its `+Z` face.
+    let target_mesh = sphere_mesh(0.9, 28, 40);
+    let sphere_pos = Vec3::new(-1.1, 0.9, 0.0);
+    scene.add_mesh(
+        Mesh::new(
+            relic_core::Geometry::custom(target_mesh.clone()),
+            StandardMaterial::obsidian(),
+        )
+        .with_position(sphere_pos),
+    );
+    let projector = DecalProjector::new(
+        sphere_pos + Vec3::Z * 0.9,
+        Vec3::Z,
+        Vec3::Y,
+        Vec3::new(0.85, 0.85, 0.75),
+    );
+    let decal_geom =
+        DecalGeometry::project(&target_mesh, Mat4::from_translation(sphere_pos), &projector);
+    scene.add_mesh(Mesh::new(
+        decal_geom,
+        StandardMaterial::emissive_hex(0xffcb52, 1.8),
+    ));
+
+    // 2. Dynamic rigid-body sphere synced via `PhysicsWorld::sync_to_scene`.
+    let dyn_node = scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.45, 32),
+            StandardMaterial::emissive_hex(0x22d3ee, 1.9),
+        )
+        .with_xyz(1.25, 2.2, 0.0),
+    );
+    let mut physics = PhysicsWorld::new();
+    physics.add_body(
+        RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(8.0, 0.5, 8.0)))
+            .with_xyz(0.0, -0.5, 0.0),
+    );
+    let dyn_body = physics.add_body(
+        RigidBody::dynamic(PhysicsShape::sphere(0.45), 1.2)
+            .with_xyz(1.25, 2.2, 0.0)
+            .with_restitution(0.15)
+            .with_scene_node(dyn_node),
+    );
+
+    let cam = PerspectiveCamera::new(0.65, target.aspect(), 0.1, 50.0)
+        .look_at(Vec3::new(0.0, 1.2, 5.2), Vec3::new(0.0, 1.0, 0.0))
+        .into_camera();
+
+    // Frame A: before stepping physics (`dyn_node` is high at `y = 2.2`).
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let frame_before = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("before_physics"),
+    };
+
+    // Verify projected gold decal lights up the front center of the dark obsidian sphere.
+    let decal_center = frame_before.at(&cam, sphere_pos + Vec3::Z * 0.905, 1);
+    let sphere_rim = frame_before.at(&cam, sphere_pos + Vec3::new(-0.72, 0.0, 0.54), 1);
+    assert!(
+        decal_center[0] > 180.0 && decal_center[0] > sphere_rim[0] + 100.0,
+        "BVH-projected DecalGeometry must render bright gold on obsidian sphere (decal={decal_center:?}, rim={sphere_rim:?})"
+    );
+    assert!(
+        frame_before.at(&cam, Vec3::new(1.25, 2.2, 0.45), 1)[2] > 180.0
+            && frame_before.at(&cam, Vec3::new(1.25, 0.45, 0.45), 1)[2] < 35.0,
+        "dynamic sphere must start at y=2.2 before stepping PhysicsWorld"
+    );
+
+    // Step deterministic rigid-body physics for 2.0 simulated seconds and sync transforms into `scene`.
+    for _ in 0..120 {
+        physics.step(1.0 / 60.0);
+    }
+    physics.sync_to_scene(&mut scene);
+    let settled_y = physics.body(dyn_body).expect("dyn_body").position.y;
+    assert!(
+        (settled_y - 0.45).abs() < 0.06,
+        "dynamic sphere should settle on y=0 floor at ~0.45, got {settled_y}"
+    );
+
+    // Frame B: after `physics.sync_to_scene(&mut scene)`.
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let frame_after = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("after_physics"),
+    };
+    assert!(
+        frame_after.at(&cam, Vec3::new(1.25, 0.45, 0.45), 1)[2] > 180.0
+            && frame_after.at(&cam, Vec3::new(1.25, 2.2, 0.45), 1)[2] < 35.0,
+        "synced dynamic sphere must render resting on floor at y=0.45 after PhysicsWorld step"
+    );
+}

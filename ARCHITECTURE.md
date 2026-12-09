@@ -19,9 +19,9 @@ flowchart LR
 
 | Crate | Owns | Must not |
 |-------|------|----------|
-| `relic-core` | `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`, Möller–Trumbore `TriangleHit`, 12-bin SAH `Bvh`), `Frustum` & `bounding_sphere_of_aabb`, `MorphTarget`, `Skeleton` & `normalize_skin_weights`, `AnimationClip` / `KeyframeTrack` / `AnimationMixer`, Wavefront `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders (`GlbBuilder`), procedural `Geometry` (`Box`, `Sphere`, `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule`, `MeshData`), `Texture2D`, `StandardMaterial`, `ShaderMaterial`, `BlendMode`, `AmbientLight`, `HemisphereLight`, `DirectionalLight`, `PointLight`, `SpotLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
-| `relic-physics` | `SpringValue`, `SpringVec3`, `SpringCamera` | read clocks or global RNG — `dt` is always an argument |
-| `relic-render` | High-level `Renderer` & `RenderStats`, zero-copy `EmbeddedViewport`, HDR `EffectComposer` (`PostProcessConfig`, `ToneMapping`, `BloomConfig`, `SsaoConfig`), low-level `InstancedMeshPass`, `SkinnedMeshPass`, `ShadowAtlas` / `ShadowPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `GpuTexture2D` / `DefaultTextures`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
+| `relic-core` | `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`, Möller–Trumbore `TriangleHit`, 12-bin SAH `Bvh`), `Frustum` & `bounding_sphere_of_aabb`, `MorphTarget`, `Skeleton` & `normalize_skin_weights`, `AnimationClip` / `KeyframeTrack` / `AnimationMixer`, Wavefront `.obj`/`.mtl`, glTF 2.0 / `.glb` (`GlbBuilder`), & Radiance `.hdr` (`RGBE`) loaders, HDR `EnvironmentMap` & `EnvironmentConfig`, `TransformControls` 3D gizmos, `BoxHelper` / `SkeletonHelper` / `LightHelper` / `BvhHelper`, BVH `DecalGeometry`, `AnchorProjection` 3D→2D pins, procedural `Geometry`, `Texture2D`, `StandardMaterial` / `PhysicalMaterial`, `ShaderMaterial`, `BlendMode`, `AmbientLight`, `HemisphereLight`, `DirectionalLight` (with CSM), `PointLight` (with 6-face shadows), `SpotLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
+| `relic-physics` | Deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape::{Sphere, Box, Capsule, TriMesh}`, sweep-and-prune, SAT/BVH `ContactManifold`s, PGS friction/Baumgarte solver, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries, `sync_to_scene`), `SpringValue`, `SpringVec3`, `SpringCamera` | depend on a GPU crate, read clocks, or use global RNG — `dt` is always an argument |
+| `relic-render` | High-level `Renderer` & `RenderStats`, zero-copy `EmbeddedViewport`, GPU `IblCache` / `SkyboxPass`, 5-mip `TransmissionGrabChain` screen-space refraction, HDR `EffectComposer` (`PostProcessConfig`, `ToneMapping`, `BloomConfig`, `SsaoConfig`, `OutlineConfig`), 16-tile `4096²` `ShadowAtlas` / `ShadowPass` (CSM + spot + 6-face point shadows + cutout), `InstancedMeshPass`, `SkinnedMeshPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `GpuTexture2D` / `DefaultTextures`, `OffscreenTarget`, `BlitPass`, `GpuContext`, plus opt-in `#[cfg(feature = "compute")]` zero-copy `GpuParticleSystem` (1M+) & `GpuSpringCloth` | request optional `wgpu::Features`, use storage buffers in the default build, use push constants, or call backend-specific APIs |
 | `relic` | re-exports + `prelude` | contain logic |
 
 ## Coordinate conventions
@@ -49,28 +49,33 @@ frame populates `RenderStats` (`draw_calls`, `instances`, `culled_meshes`, `acti
 `triangles`, `active_lights`, `shadow_tiles`, `particles`, `sprites`, `lines`, `cached_batches`,
 `cached_textures`) and records:
 
-1. **Shadow pass** (`ShadowAtlas` + `ShadowPass` + `SkinnedMeshPass`) — up to 4 shadow-casting
-   directional/spot lights each get a tile of one 2048² `Depth32Float` atlas (full atlas for one
-   caster, 2×2 quadrants for 2–4). Directional frusta auto-fit the bounding sphere of opaque casters
-   (planes excluded, radius ≥ 2.5) unless `shadow_extent > 0`; spot lights use a perspective frustum
-   over their cone. Shadow casters are culled against each slot's `Frustum::from_view_proj(light_vp)`
-   rather than the camera frustum, so off-camera objects continue casting shadows into view.
-2. **Opaque phase** into the `OffscreenTarget` (`Rgba8UnormSrgb` for direct LDR or `Rgba16Float`
-   when driving `EffectComposer`, + `Depth32Float`, 4× MSAA by default): PBR batches grouped by
-   `(geometry, MeshPipelineKey, material textures)`, opaque `SkinnedMesh` draws, opaque
-   `ShaderMaterial` meshes (`ShaderPass`), then opaque `LineSegments` and wireframes (`LinePass`).
-3. **Transparent phase** — translucent PBR meshes, translucent `SkinnedMesh` draws, translucent
-   custom-shader meshes, and sprites (`SpritePass`) sorted back-to-front by
-   `(center - eye) · forward` (stable index tie-break); adjacent draws sharing pass, batch,
-   pipeline, and bind group coalesce into one call without reordering. Then translucent/additive
-   lines, `PointsPass` particles, and `RibbonPass` curves.
-4. **Optional HDR post-processing** (`EffectComposer` via `Renderer::render_with_composer` or
-   `EmbeddedViewport::set_post_processing(Some(cfg))`) — renders the scene with linear HDR output
-   (`hdr_output = true`, disabling in-shader filmic compression) into `composer.hdr_target()`,
-   reconstructs view-space positions/normals from `Depth32Float` for 16-sample hemisphere **SSAO** +
-   depth-aware bilateral blur, extracts soft-knee highlights across a 5-mip Jimenez 13-tap
-   downsample / 9-tap tent upsample **Bloom** pyramid, applies **Exposure** + **ToneMapping**
-   (`ToneMapping::Aces`, `AgX`, `Reinhard`, or `None`) + sRGB OETF, and finishes with **FXAA 3.11**.
+1. **Shadow pass** (`ShadowAtlas` + `ShadowPass` + `SkinnedMeshPass`) — up to 16 shadow-map tiles
+   (`MAX_SHADOW_MAPS = 16`) inside one `4096²` `Depth32Float` atlas (`1×1`, `2×2`, `3×3`, or `4×4`
+   subdivision): `1..=4`-cascade practical-split Cascaded Shadow Maps (`csm_directional_matrices`,
+   with smooth cross-cascade blending), spot-light perspective cones, and 6-face omnidirectional
+   `PointLight` cubemap shadows (`point_light_shadow_matrices`). Alpha-masked casters
+   (`material.alpha_cutoff > 0.0`) sample their albedo texture inside `ShadowPass`'s cutout
+   pipeline so perforated lattices and decals cast exact cutout shadows.
+2. **Opaque & skybox phase** into the `OffscreenTarget` (`Rgba8UnormSrgb` for direct LDR or
+   `Rgba16Float` when driving `EffectComposer`, + `Depth32Float`, 4× MSAA by default): PBR and
+   alpha-cutout batches grouped by `(geometry, MeshPipelineKey, 5-slot material textures)`, opaque
+   `SkinnedMesh` draws, opaque `ShaderMaterial` meshes (`ShaderPass`), opaque `LineSegments`, and
+   `SkyboxPass` (sampling the `IblCache` prefiltered HDR environment cubemap with configurable yaw,
+   intensity, and mip blur).
+3. **Screen-space refractive transmission & transparent phase** — when visible transmissive meshes
+   (`material.transmission > 0.0`) exist, Pass 1 preserves MSAA attachments and resolves opaque +
+   skybox color into `TransmissionGrabChain`'s 5-mip `Rgba16Float` pyramid; Pass 2 reloads MSAA
+   color + depth (`LoadOp::Load`), draws back-to-front sorted refractive meshes (Snell's law +
+   roughness-driven mip LOD + Beer-like tinting), and then draws back-to-front sorted translucent
+   PBR/skinned/shader/sprite draws, translucent lines, `PointsPass` particles, `RibbonPass` curves,
+   and optional zero-copy custom GPU draws (`GpuSpringCloth` & `GpuParticleSystem`).
+4. **Optional HDR post-processing & selection outlines** (`EffectComposer` via
+   `Renderer::render_with_composer` or `EmbeddedViewport::set_post_processing(Some(cfg))`) — renders
+   in linear HDR (`hdr_output = true`), stamps any `Scene::outlined_nodes` (instanced and skinned)
+   into `composer`'s `R8Unorm` silhouette mask, reconstructs view-space depth for 16-sample
+   hemisphere **SSAO** + bilateral blur, extracts highlights across a 5-mip Jimenez **Bloom**
+   pyramid, applies **Exposure** + **ToneMapping** (`Aces`, `AgX`, `Reinhard`, or `None`) + sRGB
+   OETF, runs **FXAA 3.11**, and composites anti-aliased **Selection Outlines** (`OutlineConfig`).
 
 Lighting supports up to 128 lights per frame (`MAX_LIGHTS = 128`): the primary and extra directional
 lights and spot lights first (so shadow casters are never truncated), then the hemisphere light and
@@ -98,12 +103,21 @@ To present into a window or UI framework (such as `winit` or Rune's `Compositor<
 `EmbeddedViewport` (`encode_frame` + `blit`, which owns `Renderer` + auto-resizing
 `OffscreenTarget` + `BlitPass`) or bind `target.resolve_view()` directly to a `BlitPass`.
 
-## Physics model
+## Physics & opt-in WebGPU compute model
 
-`SpringValue` and `SpringVec3` integrate damped Hooke's-law springs semi-implicitly with fixed
-`≤ 1/240 s` sub-steps, supporting both critically damped motion (`SpringValue::critical`, zero
-overshoot) and underdamped elastic bounce (`SpringValue::underdamped`). Identical `dt` sequences
-produce identical results on every platform.
+`PhysicsWorld` integrates rigid bodies (`Dynamic`, `Kinematic`, `Static`) deterministically with
+fixed `≤ 1/240 s` sub-steps: `+X` sweep-and-prune broadphase, exact `Sphere` / 4-point SAT `Box` /
+`Capsule` / `O(log N)` BVH concave `TriMesh` contact manifolds, warm-started Projected Gauss–Seidel
+velocity & Baumgarte position solvers, `DistanceJoint` & `HingeJoint` constraints, island sleeping,
+spatial queries (`raycast`, `sweep_sphere`, `move_character`, `sample_vehicle_wheel`), and
+`sync_to_scene`. `SpringValue` and `SpringVec3` integrate 1D/3D damped springs with the same fixed
+sub-step determinism.
+
+When compiled with `--features compute` (opt-in on `relic-render` / `relic`, still requiring zero
+optional `wgpu::Features`), `GpuParticleSystem` steps **1,000,000+** 3D curl-noise / depth-colliding
+particles in `@workgroup_size(256)` compute and draws them zero-copy from the same
+`STORAGE | VERTEX` buffer, while `GpuSpringCloth` simulates 12-neighbor Hooke cloth sheets and
+reconstructs smooth normals on the GPU with zero CPU readback.
 
 ## Testing strategy
 

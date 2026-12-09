@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Tier 4 (Rigid-Body Physics & Opt-In WebGPU Compute)
+
+- `relic-physics`: deterministic fixed-substep (`<= 1/240 s`) `PhysicsWorld` rigid-body and
+  collision engine (`BodyType::{Dynamic, Kinematic, Static}`, `RigidBody`, `RigidBodyId`,
+  `ColliderMaterial`, `PhysicsShape::{Sphere, Box, Capsule, TriMesh}`) with `+X` sweep-and-prune
+  broadphase, exact analytic `Sphere` / 4-point SAT `Box` / `Capsule` / `O(log N)` BVH concave
+  `TriMesh` contact manifolds (`ContactManifold`, `ContactPoint`, `collide_shapes`,
+  `collide_bodies`), warm-started sequential-impulse (PGS) Coulomb friction & nonlinear Baumgarte
+  position projection, `DistanceJoint` (`rod`, `rope`, `spring`) & revolute `HingeJoint` (`limits`,
+  `motor`), island sleeping & wake propagation, `raycast`, continuous `sweep_sphere`,
+  collide-and-slide `move_character`, raycast `sample_vehicle_wheel` suspension, and
+  `PhysicsWorld::sync_to_scene`.
+- `relic-render` (opt-in `compute` Cargo feature, still `wgpu::Features::empty()`):
+  `GpuContext::headless_compute` & `supports_compute`; zero-copy `GpuParticleSystem`
+  (`GpuParticleParams`, `GpuSimParticle`) simulating and hardware-instancing **1,000,000+**
+  3D divergence-free curl-noise / attractor / floor- & `1×`/`4×` MSAA depth-colliding particles from
+  a single `STORAGE | VERTEX` buffer; zero-copy `GpuSpringCloth` (`ClothParams`, `ClothPins`)
+  ping-ponging 12-neighbor Hooke mass-spring cloth integration, sphere-collider repulsion, and smooth
+  area-weighted normal reconstruction directly into a double-sided Cook-Torrance GGX draw; plus
+  `Renderer::{add_external_stats, encode_into_with_custom_draws,
+  encode_with_composer_and_custom_draws}` and `EmbeddedViewport::{active_scene_formats,
+  encode_frame_with_custom_draws}`.
+- Examples: unified **Scene 6 `[6] Tier 4 Arena`** (`Tier4Arena` in `relic-example-scenes`) across
+  `demo` (`6`, `--tier4`, `--features compute`) and `rune-embed` (`[6] Tier 4` tab, **Physics & 1M
+  Compute Arena** HUD card with click-to-fire physical cannonballs, concave `TriMesh` basin, 4-point
+  SAT masonry towers, `DistanceJoint` wrecking ball, `HingeJoint` gate, and live `1.05M` compute
+  particle & wind sliders).
+
+### Added — Tier 3 (IBL, Physical PBR, CSM & Point Shadows, Gizmos, Decals & Outlines)
+
+- `relic-core`: equirectangular linear HDR `EnvironmentMap` (`studio_softbox`, `sunset_sky`,
+  `nebula_studio`, `cubemap_face_direction`), Radiance `.hdr` (`32-bit_rle_rgbe`) `parse_hdr` /
+  `write_hdr` / `load_hdr_from_path`, and `EnvironmentConfig` (`Scene::with_environment`,
+  `set_environment`, `environment`); extended `PhysicalMaterial` / `MeshPhysicalMaterial` lobes on
+  `StandardMaterial` (`clearcoat`, `clearcoat_roughness`, `transmission`, `ior`, `thickness`,
+  `sheen`, `sheen_roughness`, `sheen_color`, `ao_map`, `ao_intensity`, `alpha_cutoff`, plus
+  `clearcoat_paint`, `refractive_glass`, `diamond`, and `velvet` presets); `DirectionalLight::with_csm`
+  (`1..=4` cascades) & `PointLight::with_cast_shadow` (6-face omnidirectional shadows); interactive
+  3D `TransformControls` gizmo (`GizmoMode::{Translate, Rotate, Scale}`, `GizmoSpace::{World,
+  Local}`, `GizmoAxis`, exact raycast handle picking, parent-aware drag math, `build_lines`, and
+  `sync_to_scene`); `BoxHelper`, `SkeletonHelper`, `LightHelper`, and `BvhHelper` debug wireframes;
+  6-plane Sutherland–Hodgman BVH `DecalGeometry` (`DecalProjector`, `decal_mesh`);
+  `Scene::set_outlined_nodes` selection tracking; and 3D-to-2D `AnchorProjection`
+  (`Scene::project_anchor`, `Scene::project_node_anchor`) with line-of-sight occlusion detection.
+- `relic-render`: GPU `IblCache` & `IblEnvironment` (`128×128` 2-channel split-sum GGX + Charlie
+  sheen BRDF LUT, `256²` 6-mip GGX prefiltered specular cubemap, `32²` cosine irradiance cubemap)
+  and fullscreen `SkyboxPass` (`background_blur`, `background_intensity`, `rotation_yaw`); 2-pass
+  screen-space refractive transmission (`TransmissionGrabChain` 5-mip `Rgba16Float` grab pyramid +
+  `OffscreenTarget::{begin_with_msaa_store, begin_load}` supporting `1×` and `4×` MSAA Snell
+  refraction), clearcoat & Charlie velvet sheen lobes, 5-texture `ao_map` material bind groups, and
+  `alpha_cutoff` opaque & shadow-map cutout (`ShadowPass::bind_cutout_pipeline`); 16-tile `4096²`
+  `ShadowAtlas` supporting 1..=4 cascade practical-split CSM (`csm_directional_matrices`, smooth
+  cross-cascade blend) and 6-face omnidirectional `PointLight` cubemap shadows
+  (`point_light_shadow_matrices`); and `EffectComposer` `OutlineConfig` (`OutlineConfig::gold`,
+  instanced & skinned silhouette mask stamping + occluded halo composite).
+- `relic::prelude` re-exports all Tier-3 and Tier-4 types (including `#[cfg(feature = "compute")]`
+  compute types when `relic/compute` is enabled).
+- Examples: unified **Scene 5 `[5] Tier 3 Studio`** (`Tier3Studio` in `relic-example-scenes`) across
+  `demo` (`5`, `--tier3`) and `rune-embed` (`[5] Tier 3` tab, **IBL & Physical PBR Studio** card,
+  interactive 3D `TransformControls` gizmo dragging, gold selection outlines, and 3D-projected 2D
+  Rune HUD anchor pins with occlusion dimming).
+
 ### Added — Tier 2 (Scale, Animation, PostFX & Asset Loaders)
 
 - `relic-core`: 12-bin Surface Area Heuristic `Bvh` (`MeshData::bvh`, `has_cached_bvh`,

@@ -8,6 +8,8 @@ use crate::materials::MATERIALS_BG_HEX;
 use crate::sculpture::RELIC_BG_HEX;
 use crate::tier1_lab::TIER1_BG_HEX;
 use crate::tier2_lab::TIER2_BG_HEX;
+use crate::tier3_studio::TIER3_BG_HEX;
+use crate::tier4_arena::TIER4_BG_HEX;
 
 /// Number of frame-time samples retained in [`FrameStats`]'s rolling sparkline ring buffer.
 pub const FRAME_HISTORY_LEN: usize = 60;
@@ -42,16 +44,22 @@ pub enum SceneKind {
     Tier1Lab,
     /// Scene 4: Unified Tier 2 Lab with animated glTF/GLB rig, OBJ crystal, morph orb, LODs, culling, and HDR PostFX.
     Tier2Lab,
+    /// Scene 5: Unified Tier 3 Studio with HDR IBL skybox, physical clearcoat/refraction/sheen/cutout, CSM & point shadows, 3D gizmos, decals, outlines, and 2D HUD anchors.
+    Tier3Studio,
+    /// Scene 6: Unified Tier 4 Arena with deterministic `PhysicsWorld` rigid bodies & joints plus opt-in 1,048,576 zero-copy WebGPU compute particles & spring cloth.
+    Tier4Arena,
 }
 
 impl SceneKind {
-    /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`tier1`, `4`/`tier2`/`postfx`).
+    /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`tier1`, `4`/`tier2`, `5`/`tier3`/`studio`, `6`/`tier4`/`arena`/`physics`).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "relic" | "sculpture" => Some(Self::Sculpture),
             "2" | "materials" => Some(Self::Materials),
             "3" | "tier1" | "tier-1" | "lab" => Some(Self::Tier1Lab),
             "4" | "tier2" | "tier-2" | "postfx" => Some(Self::Tier2Lab),
+            "5" | "tier3" | "tier-3" | "studio" | "ibl" => Some(Self::Tier3Studio),
+            "6" | "tier4" | "tier-4" | "arena" | "physics" | "compute" => Some(Self::Tier4Arena),
             _ => None,
         }
     }
@@ -61,8 +69,10 @@ impl SceneKind {
         match self {
             Self::Sculpture => "Sculpture",
             Self::Materials => "Materials",
-            Self::Tier1Lab => "Tier 1 Lab",
-            Self::Tier2Lab => "Tier 2 Lab",
+            Self::Tier1Lab => "Tier 1",
+            Self::Tier2Lab => "Tier 2",
+            Self::Tier3Studio => "Tier 3",
+            Self::Tier4Arena => "Tier 4",
         }
     }
 
@@ -73,6 +83,8 @@ impl SceneKind {
             Self::Materials => MATERIALS_BG_HEX,
             Self::Tier1Lab => TIER1_BG_HEX,
             Self::Tier2Lab => TIER2_BG_HEX,
+            Self::Tier3Studio => TIER3_BG_HEX,
+            Self::Tier4Arena => TIER4_BG_HEX,
         }
     }
 
@@ -126,6 +138,26 @@ impl SceneKind {
                 yaw: 0.16,
                 pitch: 0.24,
                 distance: 13.2,
+                fov_y: 0.55,
+            },
+            // Unified left-framed camera for `Tier3Studio`: centers the PhysicalMaterial lineup,
+            // patterned refraction backdrop, 3D TransformControls gizmo, and cutout lattice cleanly
+            // inside the left-center viewport clear of Rune's right-hand studio HUD card.
+            Self::Tier3Studio => CameraPreset {
+                focus: Vec3::new(1.18, 1.24, -0.22),
+                yaw: 0.12,
+                pitch: 0.19,
+                distance: 12.2,
+                fov_y: 0.54,
+            },
+            // Unified left-framed camera for `Tier4Arena`: frames the concave TriMesh basin
+            // (`y = -1.75`), stacked gold & obsidian towers, wrecking-ball pendulum, swinging gate,
+            // flagpole spring-cloth banner, and 1.05M curl-noise particle vortex clear of HUD cards.
+            Self::Tier4Arena => CameraPreset {
+                focus: Vec3::new(1.52, -0.22, -0.10),
+                yaw: 0.14,
+                pitch: 0.25,
+                distance: 13.8,
                 fov_y: 0.55,
             },
         }
@@ -566,9 +598,36 @@ impl FrameStats {
     }
 }
 
-/// Formats a particle count compactly for window titles and HUD pills (`1200`, `10.0k`, `250.0k`).
+/// Estimates active shadow-atlas tile count for `scene` (accounting for CSM cascades, spot lights,
+/// and 6-face omnidirectional point lights up to `16` tiles).
+pub fn estimate_scene_shadow_tiles(scene: &Scene) -> usize {
+    let mut used = 0_usize;
+    let directionals =
+        std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
+    for light in directionals {
+        if light.cast_shadow && light.intensity > 0.0 && used < 16 {
+            let k = (light.csm_cascades as usize).clamp(1, 4).min(16 - used);
+            used += k;
+        }
+    }
+    for spot in scene.spot_lights() {
+        if spot.cast_shadow && spot.intensity > 0.0 && used < 16 {
+            used += 1;
+        }
+    }
+    for pt in scene.point_lights() {
+        if pt.cast_shadow && pt.intensity > 0.0 && used + 6 <= 16 {
+            used += 6;
+        }
+    }
+    used
+}
+
+/// Formats a particle count compactly for window titles and HUD pills (`1200`, `10.0k`, `250.0k`, `1.05M`).
 pub fn format_particle_count(count: usize) -> String {
-    if count >= 10_000 {
+    if count >= 1_000_000 {
+        format!("{:.2}M", count as f64 / 1_000_000.0)
+    } else if count >= 10_000 {
         format!("{:.1}k", count as f32 / 1_000.0)
     } else {
         count.to_string()
@@ -630,6 +689,7 @@ mod tests {
         assert_eq!(format_particle_count(1_200), "1200");
         assert_eq!(format_particle_count(10_000), "10.0k");
         assert_eq!(format_particle_count(250_000), "250.0k");
+        assert_eq!(format_particle_count(1_048_576), "1.05M");
         assert_eq!(format_compact_u64(950), "950");
         assert_eq!(format_compact_u64(48_500), "48.5k");
         assert_eq!(format_compact_u64(1_500_000), "1.50M");

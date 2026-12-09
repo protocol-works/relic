@@ -1,8 +1,8 @@
 //! # relic-example-scenes
 //!
 //! Shared GPU- and UI-free 3D showcase scenes, exact raycast inspector state, deterministic
-//! `dt` simulation stepping, and `0..=128` light / `0..=250_000` GPU particle stress-test
-//! controllers reused across `examples/hero`, `examples/demo`, and `examples/rune-embed`.
+//! `dt` simulation stepping, 3D gizmo/anchor controllers, rigid-body physics arenas, and GPU
+//! stress-test controllers reused across `examples/hero`, `examples/demo`, and `examples/rune-embed`.
 //!
 //! * [`sculpture`] — Poster-accurate 492-ingot 3D beveled liquid-gold **`RELIC`** sculpture with
 //!   hover glint, 24-cube click-to-shatter blast, elastic neighbor shockwaves, `4.6s` auto-rebuild,
@@ -14,6 +14,13 @@
 //! * [`tier2_lab`] — Unified 1:1 Tier 2 Lab composition with animated glTF/GLB skeletal rig,
 //!   Wavefront OBJ+MTL crystal, morph-target sculpture, HDR neon emitters, 3-tier LOD colonnade,
 //!   outer culling ring, and 6,144-triangle SAH BVH torus.
+//! * [`tier3_studio`] — Unified 1:1 Tier 3 Studio with HDR IBL skybox presets & Radiance `.hdr`
+//!   (`RGBE`) round-trip verification, `PhysicalMaterial` clearcoat/refraction/velvet/cutout/AO,
+//!   3-cascade CSM & 6-face omnidirectional `PointLight` shadows, BVH `DecalGeometry`, interactive
+//!   3D `TransformControls` gizmo, gold selection outlines, debug helpers, and 2D HUD anchors.
+//! * [`tier4_arena`] — Unified 1:1 Tier 4 Arena with deterministic `PhysicsWorld` concave `TriMesh`
+//!   amphitheater, 4-point SAT masonry towers, `DistanceJoint` wrecking-ball pendulum, `HingeJoint`
+//!   gate, click-to-fire physical cannon, and `1,048,576`-particle / `GpuSpringCloth` controls.
 //! * [`perf`] — [`SceneKind`], [`CameraPreset`], 60-frame rolling [`FrameStats`],
 //!   [`RenderStatsSnapshot`], and [`PerfSnapshot`].
 
@@ -25,6 +32,8 @@ pub mod perf;
 pub mod sculpture;
 pub mod tier1_lab;
 pub mod tier2_lab;
+pub mod tier3_studio;
+pub mod tier4_arena;
 
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
@@ -32,7 +41,8 @@ pub use materials::{
 };
 pub use perf::{
     CameraPreset, FRAME_HISTORY_LEN, FrameStats, PerfSnapshot, RenderStatsSnapshot, SceneKind,
-    format_compact_u64, format_particle_count, geometry_triangle_count,
+    estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
+    geometry_triangle_count,
 };
 pub use sculpture::{
     AUTO_REBUILD_AFTER, DEPTH_LAYERS, GoldTile, LETTER_GAP_COLS, POSTER_GLYPHS,
@@ -47,4 +57,13 @@ pub use tier1_lab::{
 pub use tier2_lab::{
     DEFAULT_TIER2_EXPOSURE, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, TIER2_BG_HEX, TIER2_CLIP_NAMES,
     Tier2Lab,
+};
+pub use tier3_studio::{
+    DEFAULT_SKYBOX_BLUR, TIER3_BG_HEX, Tier3AnchorPin, Tier3EnvPreset, Tier3HeroItem, Tier3Studio,
+};
+pub use tier4_arena::{
+    ARENA_FLOOR_Y, COMPUTE_PARTICLE_LADDER, DEFAULT_COMPUTE_PARTICLES, MAX_COMPUTE_PARTICLES,
+    TIER4_BG_HEX, TIER4_CLOTH_COLLIDER_CENTER, TIER4_CLOTH_COLLIDER_RADIUS, TIER4_CLOTH_GRID,
+    TIER4_CLOTH_SIZE, Tier4Arena, compute_particles_from_slider_frac,
+    slider_frac_from_compute_particles, step_compute_particle_count,
 };

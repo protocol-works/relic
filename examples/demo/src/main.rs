@@ -13,6 +13,16 @@
 //!   4-bone kinetic arm with `[C]`/`[R]` live crossfade, Wavefront OBJ+MTL crystal, morph-target
 //!   orb, 3-tier `Lod` pillars, frustum culling, `[B]` Bloom, `[O]` SSAO, `[T]` ToneMapping cycle
 //!   `ACES → AgX → Reinhard → None`, `[F]` FXAA, `[[/]]` exposure, `[V]` PostFX toggle).
+//! * **Scene 5 (`5`, `--tier3`)** — Unified **Tier 3 Studio** (HDR IBL skybox presets via `[I]`/`[R]`,
+//!   `[[/]]` skybox blur, `PhysicalMaterial` clearcoat / refractive glass / diamond / velvet /
+//!   alpha-cutout shadows, 3-cascade CSM + 6-face `PointLight` shadows, BVH `DecalGeometry`,
+//!   interactive 3D `TransformControls` gizmo `[W/E/S]`/`[M]` + `[L]` space + gold selection
+//!   outline + `[H]` debug helpers).
+//! * **Scene 6 (`6`, `--tier4`)** — Unified **Tier 4 Arena** (deterministic `PhysicsWorld` concave
+//!   `TriMesh` basin, 4-point SAT masonry towers, `DistanceJoint` wrecking-ball pendulum,
+//!   `HingeJoint` gate, `Click`/`[Space]` physical cannonball launcher, `[R]` reset, plus opt-in
+//!   `--features compute` `1,048,576` zero-copy WebGPU compute curl-noise particles `[G]`/`[-/=]`
+//!   and `48×32` wind-blown `GpuSpringCloth` banner `[C]`/`[[/]]`).
 //! * **Telemetry (`F3`, `--perf`)** — throttled ~4 Hz live window title (`FPS · ms · draws · tris ·
 //!   lights · particles`) and toggleable `F3` console performance readout with live `Renderer::stats()`.
 
@@ -24,11 +34,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use relic::prelude::*;
+#[cfg(feature = "compute")]
 use relic_example_scenes::{
-    DEFAULT_TIER2_EXPOSURE, FrameStats, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE,
-    MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture, RenderStatsSnapshot, SHATTER_BITE,
-    SceneKind, Tier1Lab, Tier2Lab, format_compact_u64, format_particle_count, step_light_count,
-    step_particle_count,
+    ARENA_FLOOR_Y, TIER4_CLOTH_COLLIDER_CENTER, TIER4_CLOTH_COLLIDER_RADIUS, TIER4_CLOTH_GRID,
+    TIER4_CLOTH_SIZE,
+};
+use relic_example_scenes::{
+    DEFAULT_TIER2_EXPOSURE, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
+    MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture, RenderStatsSnapshot,
+    SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
+    estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
+    step_compute_particle_count, step_light_count, step_particle_count,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -38,7 +54,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
-const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast · [R] rebuild/pulse/crossfade · [C] crossfade clip · [X] shatter all · [W] wireframe · [B] bloom · [O] SSAO · [T] tonemap · [F] FXAA · [V] PostFX · [[/]] lights/exposure · [-/=] particles · [F3] perf · Drag: orbit · Right/Shift-drag: pan · Scroll: zoom · [Space] turntable · [1/2/3/4] scene · [0] reset · [Esc] quit";
+const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Scene 5) · [1..6] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Scene 6) · [Space] turntable / cannon (Scene 6) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
 
 const ORBIT_SENSITIVITY: f32 = 0.0072;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -59,19 +75,46 @@ struct Args {
     no_shadows: bool,
     lights: Option<usize>,
     particles: Option<usize>,
+    compute_particles: Option<u32>,
     postfx: Option<bool>,
     perf: bool,
 }
 
-fn default_tier2_postfx() -> PostProcessConfig {
-    PostProcessConfig::new()
-        .with_exposure(DEFAULT_TIER2_EXPOSURE)
-        .with_bloom(
-            BloomConfig::default()
-                .with_threshold(0.82)
-                .with_intensity(0.46),
-        )
-        .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
+fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
+    match scene {
+        SceneKind::Tier3Studio => PostProcessConfig::new()
+            .with_exposure(1.02)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.92)
+                    .with_intensity(0.32),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
+            .with_outline(OutlineConfig::gold(2.5)),
+        SceneKind::Tier4Arena => PostProcessConfig::new()
+            .with_exposure(1.04)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.76)
+                    .with_intensity(0.42),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12)),
+        _ => PostProcessConfig::new()
+            .with_exposure(DEFAULT_TIER2_EXPOSURE)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.82)
+                    .with_intensity(0.46),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30)),
+    }
+}
+
+const fn scene_uses_postfx_by_default(scene: SceneKind) -> bool {
+    matches!(
+        scene,
+        SceneKind::Tier2Lab | SceneKind::Tier3Studio | SceneKind::Tier4Arena
+    )
 }
 
 const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
@@ -89,6 +132,14 @@ const fn tone_mapping_label(tm: ToneMapping) -> &'static str {
         ToneMapping::AgX => "AgX",
         ToneMapping::Reinhard => "Reinhard",
         ToneMapping::None => "None",
+    }
+}
+
+const fn next_gizmo_mode(mode: GizmoMode) -> GizmoMode {
+    match mode {
+        GizmoMode::Translate => GizmoMode::Rotate,
+        GizmoMode::Rotate => GizmoMode::Scale,
+        GizmoMode::Scale => GizmoMode::Translate,
     }
 }
 
@@ -137,6 +188,7 @@ where
         no_shadows: false,
         lights: None,
         particles: None,
+        compute_particles: None,
         postfx: None,
         perf: false,
     };
@@ -154,11 +206,15 @@ where
             "--scene" => {
                 let s = next_val()?;
                 args.scene = SceneKind::parse(&s).ok_or_else(|| {
-                    format!("unknown --scene {s} (expected relic|materials|tier1|tier2)")
+                    format!(
+                        "unknown --scene {s} (expected relic|materials|tier1|tier2|tier3|tier4)"
+                    )
                 })?;
             }
             "--tier1" => args.scene = SceneKind::Tier1Lab,
             "--tier2" => args.scene = SceneKind::Tier2Lab,
+            "--tier3" => args.scene = SceneKind::Tier3Studio,
+            "--tier4" => args.scene = SceneKind::Tier4Arena,
             "--postfx" => args.postfx = Some(true),
             "--no-postfx" => args.postfx = Some(false),
             "--wireframe" => args.wireframe = true,
@@ -176,10 +232,18 @@ where
                     MAX_LAB_PARTICLES,
                 )?);
             }
+            "--compute-particles" => {
+                let n = parse_usize_clean(
+                    &next_val()?,
+                    "--compute-particles",
+                    MAX_COMPUTE_PARTICLES as usize,
+                )?;
+                args.compute_particles = Some(n as u32);
+            }
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene relic|materials|tier1|tier2] [--tier1] [--tier2] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene relic|materials|tier1|tier2|tier3|tier4] [--tier1] [--tier2] [--tier3] [--tier4] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -187,6 +251,172 @@ where
         }
     }
     Ok(args)
+}
+
+/// Opt-in zero-copy WebGPU compute controller (`1,048,576` curl-noise particles + `48×32`
+/// flagpole `GpuSpringCloth`) active in Scene 6 (`Tier4Arena`).
+#[cfg(feature = "compute")]
+struct Tier4ComputeGpu {
+    formats: Option<TargetFormats>,
+    particles: Option<GpuParticleSystem>,
+    cloth: Option<GpuSpringCloth>,
+    sim_clock: f32,
+}
+
+#[cfg(feature = "compute")]
+impl Default for Tier4ComputeGpu {
+    fn default() -> Self {
+        Self {
+            formats: None,
+            particles: None,
+            cloth: None,
+            sim_clock: 0.0,
+        }
+    }
+}
+
+#[cfg(feature = "compute")]
+impl Tier4ComputeGpu {
+    fn reset_simulation(&mut self) {
+        self.formats = None;
+        self.particles = None;
+        self.cloth = None;
+        self.sim_clock = 0.0;
+    }
+
+    fn prepare_and_step(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        formats: TargetFormats,
+        arena: &Tier4Arena,
+        dt: f32,
+    ) {
+        let needs_init = self.formats != Some(formats);
+        if needs_init {
+            self.formats = Some(formats);
+            let particle_params = GpuParticleParams::new()
+                .with_emitter(Vec3::new(0.55, 0.95, -1.55), 5.20)
+                .with_attractor(Vec3::new(0.85, 0.65, -0.85), 4.20)
+                .with_curl(5.20, 0.50)
+                .with_drag(0.74)
+                .with_gravity(Vec3::new(0.0, -0.22, 0.0))
+                .with_point_size(0.0042)
+                .with_floor_y(Some(ARENA_FLOOR_Y + 0.02))
+                .with_additive(true);
+            self.particles =
+                GpuParticleSystem::try_new(device, formats, MAX_COMPUTE_PARTICLES, particle_params);
+
+            let cloth_params = ClothParams::new()
+                .with_wind(arena.cloth_wind_vector(), 1.45)
+                .with_springs(420.0, 2.55)
+                .with_sphere_collider(Some((
+                    TIER4_CLOTH_COLLIDER_CENTER,
+                    TIER4_CLOTH_COLLIDER_RADIUS,
+                )))
+                .with_material([0.86, 0.14, 0.22], 0.14, 0.35);
+            self.cloth = GpuSpringCloth::try_new(
+                device,
+                formats,
+                TIER4_CLOTH_GRID.0,
+                TIER4_CLOTH_GRID.1,
+                TIER4_CLOTH_SIZE,
+                ClothPins::LeftFlagpole,
+                cloth_params,
+            );
+
+            // Warm up 64 particle steps + 22 cloth steps (each within its own 256-slot uniform
+            // ring) so curl-noise filaments are braided and the banner is billowing at t=0.
+            self.sync_controls(arena);
+            for i in 0..64_u32 {
+                let p_dt = 1.0 / 45.0;
+                let t = (i as f32) * p_dt;
+                if let Some(ps) = &mut self.particles
+                    && ps.active_count() > 0
+                {
+                    ps.step(queue, encoder, p_dt, t, None);
+                }
+                self.sim_clock = t + p_dt;
+            }
+            if arena.compute_cloth_enabled()
+                && let Some(cl) = &mut self.cloth
+            {
+                for i in 0..22_u32 {
+                    let c_dt = 1.0 / 60.0;
+                    cl.step_substeps(queue, encoder, c_dt, (i as f32) * c_dt, 6);
+                }
+            }
+            return;
+        }
+
+        self.sync_controls(arena);
+        if dt > 0.0 {
+            let step_dt = dt.clamp(0.0, 0.05);
+            self.sim_clock += step_dt;
+            if let Some(ps) = &mut self.particles
+                && ps.active_count() > 0
+            {
+                ps.step(queue, encoder, step_dt, self.sim_clock, None);
+            }
+            if arena.compute_cloth_enabled()
+                && let Some(cl) = &mut self.cloth
+            {
+                cl.step(queue, encoder, step_dt, self.sim_clock);
+            }
+        }
+    }
+
+    fn sync_controls(&mut self, arena: &Tier4Arena) {
+        if let Some(ps) = &mut self.particles {
+            ps.set_active_count(arena.effective_compute_particles());
+        }
+        if let Some(cl) = &mut self.cloth {
+            cl.params_mut().wind = arena.cloth_wind_vector();
+        }
+    }
+
+    fn draw_into(
+        &self,
+        queue: &wgpu::Queue,
+        renderer: &mut Renderer,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+        arena: &Tier4Arena,
+    ) {
+        let mut ext_draws = 0_u32;
+        let mut ext_tris = 0_u64;
+        let mut ext_particles = 0_u32;
+
+        if arena.compute_cloth_enabled()
+            && let Some(cloth) = &self.cloth
+        {
+            let cloth_lighting = Lighting {
+                sun_dir: arena.scene.directional_light.direction,
+                sun_color: arena.scene.directional_light.color,
+                ambient: 0.24,
+                diffuse: 1.15,
+                specular: 0.70,
+                rim_light: 0.35,
+                ..Lighting::default()
+            };
+            cloth.draw_with_lighting(queue, pass, camera, &cloth_lighting);
+            ext_draws += 1;
+            ext_tris += u64::from(cloth.index_count() / 3);
+        }
+
+        if let Some(ps) = &self.particles {
+            let count = ps.active_count();
+            if count > 0 {
+                ps.draw(queue, pass, camera);
+                ext_draws += 1;
+                ext_tris += u64::from(count) * 2;
+                ext_particles += count;
+            }
+        }
+
+        renderer.add_external_stats(ext_draws, ext_tris, ext_particles);
+    }
 }
 
 /// Pure CPU simulation + interaction state (unit-tested without a window or GPU).
@@ -201,6 +431,9 @@ struct DemoWorld {
     gallery: MaterialsStudio,
     lab: Tier1Lab,
     tier2: Tier2Lab,
+    tier3: Tier3Studio,
+    tier4: Tier4Arena,
+    tier4_needs_gpu_reset: bool,
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
     frame_stats: FrameStats,
@@ -224,15 +457,21 @@ impl DemoWorld {
             gallery: MaterialsStudio::new(),
             lab: Tier1Lab::new(),
             tier2: Tier2Lab::new(),
-            postfx_enabled: scene == SceneKind::Tier2Lab,
-            postfx_config: default_tier2_postfx(),
+            tier3: Tier3Studio::new(),
+            tier4: Tier4Arena::new(),
+            tier4_needs_gpu_reset: false,
+            postfx_enabled: scene_uses_postfx_by_default(scene),
+            postfx_config: default_postfx_for_scene(scene),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
+        let cam = world.rig.camera(1408.0 / 768.0);
         world.relic.step(0.0, None, world.time);
         world.gallery.step(0.0, None, false, world.time);
         world.lab.step(0.0, world.time);
         world.tier2.step(0.0, world.time);
+        world.tier3.step(0.0, world.time, &cam);
+        world.tier4.step(0.0);
         world.refresh_cpu_render_stats();
         world
     }
@@ -244,6 +483,9 @@ impl DemoWorld {
         if let Some(particles) = args.particles {
             self.lab.set_particle_count(particles);
         }
+        if let Some(cp) = args.compute_particles {
+            self.tier4.set_compute_particle_count(cp);
+        }
         if args.wireframe {
             self.lab.set_wireframe(true);
         }
@@ -253,6 +495,11 @@ impl DemoWorld {
             for spot in self.tier2.scene.spot_lights_mut() {
                 spot.cast_shadow = false;
             }
+            self.tier3.scene.directional_light.cast_shadow = false;
+            for pt in self.tier3.scene.point_lights_mut() {
+                pt.cast_shadow = false;
+            }
+            self.tier4.scene.directional_light.cast_shadow = false;
         }
         if let Some(idx) = args.focus {
             self.set_scene(SceneKind::Materials);
@@ -261,13 +508,29 @@ impl DemoWorld {
         if let Some(postfx) = args.postfx {
             self.postfx_enabled = postfx;
         }
+        let cam = self.rig.camera(1408.0 / 768.0);
         self.lab.step(0.0, self.time);
         self.tier2.step(0.0, self.time);
+        self.tier3.step(0.0, self.time, &cam);
+        self.tier4.step(0.0);
         self.refresh_cpu_render_stats();
     }
 
     fn active_postfx(&self) -> Option<PostProcessConfig> {
-        self.postfx_enabled.then_some(self.postfx_config)
+        if !self.postfx_enabled {
+            return None;
+        }
+        let mut cfg = self.postfx_config;
+        if self.scene == SceneKind::Tier3Studio {
+            cfg.outline = if self.tier3.outline_enabled() {
+                OutlineConfig::gold(2.5)
+            } else {
+                OutlineConfig::disabled()
+            };
+        } else {
+            cfg.outline = OutlineConfig::disabled();
+        }
+        Some(cfg)
     }
 
     fn active_scene(&self) -> &Scene {
@@ -276,44 +539,57 @@ impl DemoWorld {
             SceneKind::Materials => &self.gallery.scene,
             SceneKind::Tier1Lab => &self.lab.scene,
             SceneKind::Tier2Lab => &self.tier2.scene,
+            SceneKind::Tier3Studio => &self.tier3.scene,
+            SceneKind::Tier4Arena => &self.tier4.scene,
+        }
+    }
+
+    fn sync_tier3_for_aspect(&mut self, aspect: f32) {
+        if self.scene == SceneKind::Tier3Studio {
+            let cam = self.rig.camera(aspect);
+            self.tier3.sync_overlays(&cam);
         }
     }
 
     fn refresh_cpu_render_stats(&mut self) {
         let cam = self.rig.camera(1408.0 / 768.0);
         let active = self.active_scene();
-        let shadow_tiles = usize::from(
-            active.directional_light.cast_shadow && active.directional_light.intensity > 0.0,
-        ) + active
-            .spot_lights()
-            .iter()
-            .filter(|s| s.cast_shadow && s.intensity > 0.0)
-            .count();
+        let shadow_tiles = estimate_scene_shadow_tiles(active);
         let batches = usize::from(self.render_stats.cached_batches.max(3) as u16);
         let textures = active.textures().len();
-        self.render_stats = RenderStatsSnapshot::from_scene_with_camera(
+        let mut snap = RenderStatsSnapshot::from_scene_with_camera(
             active,
             Some(&cam),
             shadow_tiles,
             batches,
             textures,
         );
+        if self.scene == SceneKind::Tier4Arena {
+            let cp = self.tier4.effective_compute_particles();
+            snap.particles = snap.particles.saturating_add(cp);
+            snap.triangles = snap.triangles.saturating_add(u64::from(cp) * 2);
+        }
+        self.render_stats = snap;
     }
 
     fn set_scene(&mut self, scene: SceneKind) {
         if self.scene == scene {
             return;
         }
+        self.tier3.end_gizmo_drag();
         self.scene = scene;
-        self.postfx_enabled = scene == SceneKind::Tier2Lab;
+        self.postfx_enabled = scene_uses_postfx_by_default(scene);
+        self.postfx_config = default_postfx_for_scene(scene);
         self.hovered_node = None;
         self.hovered_swatch = None;
         self.gallery.focused = None;
         self.lab.clear_hover();
         self.tier2.clear_hover();
+        self.tier3.clear_hover();
         let home = scene.home_camera();
         self.rig.fov_y = home.fov_y;
         self.reset_camera();
+        self.sync_tier3_for_aspect(1408.0 / 768.0);
         self.refresh_cpu_render_stats();
     }
 
@@ -352,6 +628,16 @@ impl DemoWorld {
             SceneKind::Tier2Lab => {
                 let (_, clip_name) = self.tier2.crossfade_next_clip();
                 println!("crossfaded GLB kinetic arm -> clip '{clip_name}'");
+            }
+            SceneKind::Tier3Studio => {
+                let preset = self.tier3.cycle_env_preset();
+                println!("tier3: HDR Environment = '{}'", preset.full_name());
+            }
+            SceneKind::Tier4Arena => {
+                self.tier4.reset();
+                self.tier4_needs_gpu_reset = true;
+                self.refresh_cpu_render_stats();
+                println!("tier4: Arena reset");
             }
         }
     }
@@ -426,6 +712,9 @@ impl DemoWorld {
     }
 
     fn orbit_drag(&mut self, dx: f32, dy: f32) {
+        if self.scene == SceneKind::Tier3Studio && self.tier3.is_dragging_gizmo() {
+            return;
+        }
         self.rig
             .orbit_by(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
     }
@@ -438,11 +727,43 @@ impl DemoWorld {
         self.rig.zoom_by(factor);
     }
 
+    /// Tests whether a left-button press at `(x, y)` initiates a 3D [`TransformControls`] gizmo
+    /// handle drag in Scene 5 (`Tier3Studio`). When `true`, camera orbit is suppressed.
+    fn begin_pointer_down(&mut self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        if self.scene != SceneKind::Tier3Studio || width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        let cam = self.rig.camera(width / height);
+        let ray = cam.screen_ray(x, y, width, height);
+        self.tier3.begin_gizmo_drag(&ray, &cam)
+    }
+
+    /// Updates an active Scene 5 [`TransformControls`] handle drag at `(x, y)`.
+    fn update_gizmo_pointer_drag(&mut self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        if self.scene != SceneKind::Tier3Studio
+            || !self.tier3.is_dragging_gizmo()
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return false;
+        }
+        let cam = self.rig.camera(width / height);
+        let ray = cam.screen_ray(x, y, width, height);
+        self.tier3.update_gizmo_drag(&ray, &cam)
+    }
+
+    /// Finishes any active Scene 5 [`TransformControls`] handle drag.
+    fn end_pointer_up(&mut self) -> bool {
+        self.tier3.end_gizmo_drag()
+    }
+
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
         if width <= 0.0 || height <= 0.0 {
             self.hovered_node = None;
             self.hovered_swatch = None;
             self.lab.clear_hover();
+            self.tier2.clear_hover();
+            self.tier3.clear_hover();
             return;
         }
         let cam = self.rig.camera(width / height);
@@ -468,6 +789,16 @@ impl DemoWorld {
             SceneKind::Tier2Lab => {
                 let ray = cam.screen_ray(x, y, width, height);
                 self.hovered_node = self.tier2.update_hover(&ray).map(|h| h.node);
+                self.hovered_swatch = None;
+            }
+            SceneKind::Tier3Studio => {
+                let ray = cam.screen_ray(x, y, width, height);
+                self.hovered_node = self.tier3.update_hover(&ray, &cam);
+                self.hovered_swatch = None;
+            }
+            SceneKind::Tier4Arena => {
+                let ray = cam.screen_ray(x, y, width, height);
+                self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
         }
@@ -549,6 +880,26 @@ impl DemoWorld {
                 );
                 1
             }
+            SceneKind::Tier3Studio => {
+                let ray = cam.screen_ray(x, y, width, height);
+                match self.tier3.select_at_ray(&ray, &cam) {
+                    Some(idx) => {
+                        let hero = &self.tier3.heroes()[idx];
+                        println!(
+                            "selected '{}' ({}) — {}",
+                            hero.name, hero.badge, hero.summary
+                        );
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            SceneKind::Tier4Arena => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let _ = self.tier4.fire_cannon(ray);
+                self.refresh_cpu_render_stats();
+                1
+            }
         }
     }
 
@@ -556,60 +907,97 @@ impl DemoWorld {
         self.frame_stats.record_frame(raw_dt);
         let dt = raw_dt.clamp(0.0, 0.05);
         self.time += dt;
-        if self.auto_orbit && !pointer_dragging {
+        if self.auto_orbit && !pointer_dragging && !self.tier3.is_dragging_gizmo() {
             self.rig.yaw.target += dt * 0.24;
         }
         self.rig.step(dt);
+        let cam = self.rig.camera(1408.0 / 768.0);
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, false, self.time);
         self.lab.step(dt, self.time);
         self.tier2.step(dt, self.time);
+        self.tier3.step(dt, self.time, &cam);
+        if self.scene == SceneKind::Tier4Arena {
+            self.tier4.step(dt);
+        }
     }
 
     fn format_window_title(&self) -> String {
         let fps = self.frame_stats.smoothed_fps();
         let ms = self.frame_stats.frame_ms();
         let rs = self.render_stats;
-        if self.scene == SceneKind::Tier2Lab {
-            let fx = if self.postfx_enabled {
+        match self.scene {
+            SceneKind::Tier2Lab => {
+                let fx = if self.postfx_enabled {
+                    format!(
+                        "{} EV {:.2}",
+                        tone_mapping_label(self.postfx_config.tone_mapping),
+                        self.postfx_config.exposure
+                    )
+                } else {
+                    String::from("PostFX Off")
+                };
                 format!(
-                    "{} EV {:.2}",
-                    tone_mapping_label(self.postfx_config.tone_mapping),
-                    self.postfx_config.exposure
+                    "Relic — {} · {:.0} FPS · {:.2} ms · {} draws · {} tris · {} culled · {} LODs · {}",
+                    self.scene.label(),
+                    fps,
+                    ms,
+                    rs.draw_calls,
+                    format_compact_u64(rs.triangles),
+                    rs.culled_meshes,
+                    rs.active_lods,
+                    fx,
                 )
-            } else {
-                String::from("PostFX Off")
-            };
-            return format!(
-                "Relic — {} · {:.0} FPS · {:.2} ms · {} draws · {} tris · {} culled · {} LODs · {}",
+            }
+            SceneKind::Tier3Studio => {
+                let hero_label = self
+                    .tier3
+                    .selected_hero()
+                    .map_or("None", |i| self.tier3.heroes()[i].name);
+                format!(
+                    "Relic — {} · {:.0} FPS · {:.2} ms · {} · blur {:.2} · {:?} ({:?}) · {} · {} shadows",
+                    self.scene.label(),
+                    fps,
+                    ms,
+                    self.tier3.env_preset().label(),
+                    self.tier3.skybox_blur(),
+                    self.tier3.gizmo_mode(),
+                    self.tier3.gizmo_space(),
+                    hero_label,
+                    rs.shadow_tiles,
+                )
+            }
+            SceneKind::Tier4Arena => format!(
+                "Relic — {} · {:.0} FPS · {:.2} ms · {} bodies · {} contacts · {} tris · {} particles",
                 self.scene.label(),
                 fps,
                 ms,
-                rs.draw_calls,
+                self.tier4.body_count(),
+                self.tier4.active_contact_count(),
                 format_compact_u64(rs.triangles),
-                rs.culled_meshes,
-                rs.active_lods,
-                fx,
-            );
+                format_particle_count(rs.particles as usize),
+            ),
+            _ => {
+                let lights = match self.scene {
+                    SceneKind::Tier1Lab => self.lab.light_count() as u32,
+                    _ => rs.active_lights,
+                };
+                let particles = match self.scene {
+                    SceneKind::Tier1Lab => self.lab.particle_count(),
+                    _ => rs.particles as usize,
+                };
+                format!(
+                    "Relic — {} · {:.0} FPS · {:.2} ms · {} draws · {} tris · {} lights · {} particles",
+                    self.scene.label(),
+                    fps,
+                    ms,
+                    rs.draw_calls,
+                    format_compact_u64(rs.triangles),
+                    lights,
+                    format_particle_count(particles),
+                )
+            }
         }
-        let lights = match self.scene {
-            SceneKind::Tier1Lab => self.lab.light_count() as u32,
-            _ => rs.active_lights,
-        };
-        let particles = match self.scene {
-            SceneKind::Tier1Lab => self.lab.particle_count(),
-            _ => rs.particles as usize,
-        };
-        format!(
-            "Relic — {} · {:.0} FPS · {:.2} ms · {} draws · {} tris · {} lights · {} particles",
-            self.scene.label(),
-            fps,
-            ms,
-            rs.draw_calls,
-            format_compact_u64(rs.triangles),
-            lights,
-            format_particle_count(particles),
-        )
     }
 
     fn format_perf_line(&self) -> String {
@@ -649,7 +1037,11 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Bo
 }
 
 fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "compute")]
+    let gpu = GpuContext::headless_compute()?;
+    #[cfg(not(feature = "compute"))]
     let gpu = GpuContext::headless()?;
+
     let target = OffscreenTarget::new(
         &gpu.device,
         args.width,
@@ -689,11 +1081,25 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
         for _ in 0..14 {
             world.step(1.0 / 60.0, false);
         }
+    } else if world.scene == SceneKind::Tier4Arena {
+        for _ in 0..38 {
+            world.step(1.0 / 60.0, false);
+        }
     } else {
         world.step(0.0, false);
     }
 
+    world.sync_tier3_for_aspect(target.aspect());
     let camera = world.rig.camera(target.aspect());
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-demo-snap-encoder"),
+        });
+
+    #[cfg(feature = "compute")]
+    let mut compute_gpu = Tier4ComputeGpu::default();
+
     if let Some(cfg) = world.active_postfx() {
         let mut composer = EffectComposer::with_config(
             &gpu.device,
@@ -702,36 +1108,75 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
             target.formats().samples,
             cfg,
         );
-        renderer.render_with_composer(
+        #[cfg(feature = "compute")]
+        if world.scene == SceneKind::Tier4Arena {
+            compute_gpu.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                composer.hdr_target().formats(),
+                &world.tier4,
+                1.0 / 60.0,
+            );
+        }
+        renderer.encode_with_composer_and_custom_draws(
             &mut composer,
             &gpu.device,
             &gpu.queue,
+            &mut encoder,
             world.active_scene(),
             &camera,
             &target,
+            |_r, _pass| {
+                #[cfg(feature = "compute")]
+                if world.scene == SceneKind::Tier4Arena {
+                    compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
+                }
+            },
         );
     } else {
-        renderer.render(
+        #[cfg(feature = "compute")]
+        if world.scene == SceneKind::Tier4Arena {
+            compute_gpu.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                target.formats(),
+                &world.tier4,
+                1.0 / 60.0,
+            );
+        }
+        renderer.encode_into_with_custom_draws(
             &gpu.device,
             &gpu.queue,
+            &mut encoder,
             world.active_scene(),
             &camera,
             &target,
+            |_r, _pass| {
+                #[cfg(feature = "compute")]
+                if world.scene == SceneKind::Tier4Arena {
+                    compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
+                }
+            },
         );
     }
+
+    gpu.queue.submit([encoder.finish()]);
     world.render_stats = snapshot_from_gpu_stats(renderer.stats());
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     write_png(out, target.width(), target.height(), &rgba)?;
     println!(
-        "wrote {} ({}x{}, scene={:?}, postfx={}, draws={}, culled={}, lods={})",
+        "wrote {} ({}x{}, scene={:?}, postfx={}, draws={}, tris={}, shadows={}, particles={})",
         out.display(),
         target.width(),
         target.height(),
         world.scene,
         world.postfx_enabled,
         world.render_stats.draw_calls,
-        world.render_stats.culled_meshes,
-        world.render_stats.active_lods,
+        world.render_stats.triangles,
+        world.render_stats.shadow_tiles,
+        world.render_stats.particles,
     );
     Ok(())
 }
@@ -745,6 +1190,8 @@ struct WindowGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     viewport: EmbeddedViewport,
+    #[cfg(feature = "compute")]
+    compute: Tier4ComputeGpu,
     window: Arc<Window>,
 }
 
@@ -759,10 +1206,15 @@ impl WindowGpu {
         }))
         .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
 
+        #[cfg(feature = "compute")]
+        let required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        #[cfg(not(feature = "compute"))]
+        let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("relic-demo-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits,
             ..Default::default()
         }))
         .map_err(|e| RenderError::RequestDevice(e.to_string()))?;
@@ -807,6 +1259,8 @@ impl WindowGpu {
             device,
             queue,
             viewport,
+            #[cfg(feature = "compute")]
+            compute: Tier4ComputeGpu::default(),
             window,
         })
     }
@@ -830,7 +1284,10 @@ impl WindowGpu {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    fn draw_frame(&mut self, world: &mut DemoWorld) {
+    fn draw_frame(&mut self, world: &mut DemoWorld, dt: f32) {
+        #[cfg(not(feature = "compute"))]
+        let _ = dt;
+
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -844,22 +1301,54 @@ impl WindowGpu {
         };
 
         let (px_w, px_h) = (self.surface_config.width, self.surface_config.height);
-        let camera = world.rig.camera(px_w as f32 / px_h.max(1) as f32);
+        let aspect = px_w as f32 / px_h.max(1) as f32;
+        world.sync_tier3_for_aspect(aspect);
+        let camera = world.rig.camera(aspect);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("relic-demo-frame-encoder"),
             });
         self.viewport.set_post_processing(world.active_postfx());
-        self.viewport.encode_frame(
+
+        if world.tier4_needs_gpu_reset {
+            world.tier4_needs_gpu_reset = false;
+            #[cfg(feature = "compute")]
+            self.compute.reset_simulation();
+        }
+
+        #[cfg(feature = "compute")]
+        if world.scene == SceneKind::Tier4Arena {
+            let scene_formats = self.viewport.active_scene_formats();
+            self.compute.prepare_and_step(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                scene_formats,
+                &world.tier4,
+                dt,
+            );
+        }
+
+        #[cfg(feature = "compute")]
+        let compute_ref = &self.compute;
+        let queue_ref = &self.queue;
+        let _ = queue_ref;
+
+        self.viewport.encode_frame_with_custom_draws(
             &self.device,
             &self.queue,
             &mut encoder,
             world.active_scene(),
             &camera,
-            px_w,
-            px_h,
+            (px_w, px_h),
             self.surface_config.format,
+            |_r, _pass| {
+                #[cfg(feature = "compute")]
+                if world.scene == SceneKind::Tier4Arena {
+                    compute_ref.draw_into(queue_ref, _r, _pass, &camera, &world.tier4);
+                }
+            },
         );
         world.render_stats = snapshot_from_gpu_stats(self.viewport.stats());
 
@@ -919,6 +1408,7 @@ struct DemoApp {
     right_down: bool,
     left_press_pos: Option<Vec2>,
     left_dragged: bool,
+    gizmo_dragging: bool,
     modifiers: ModifiersState,
     occluded: bool,
 }
@@ -941,13 +1431,14 @@ impl DemoApp {
             right_down: false,
             left_press_pos: None,
             left_dragged: false,
+            gizmo_dragging: false,
             modifiers: ModifiersState::empty(),
             occluded: false,
         }
     }
 
     fn is_dragging(&self) -> bool {
-        (self.left_down && self.left_dragged) || self.right_down
+        (self.left_down && self.left_dragged) || self.right_down || self.gizmo_dragging
     }
 
     fn refresh_window_title_now(&mut self) {
@@ -1036,7 +1527,10 @@ impl ApplicationHandler for DemoApp {
                         g.surface_config.height as f32,
                     )
                 });
-                if let Some(prev) = self.cursor_pos {
+                if self.gizmo_dragging {
+                    self.left_dragged = true;
+                    let _ = self.world.update_gizmo_pointer_drag(next.x, next.y, vw, vh);
+                } else if let Some(prev) = self.cursor_pos {
                     let delta = next - prev;
                     if self.right_down || (self.left_down && self.modifiers.shift_key()) {
                         self.left_dragged = true;
@@ -1063,9 +1557,25 @@ impl ApplicationHandler for DemoApp {
                     self.left_down = true;
                     self.left_press_pos = self.cursor_pos;
                     self.left_dragged = false;
+                    self.gizmo_dragging = false;
+                    if !self.modifiers.shift_key()
+                        && let Some(pos) = self.cursor_pos
+                    {
+                        let (vw, vh) = self.gpu.as_ref().map_or((1408.0, 768.0), |g| {
+                            (
+                                g.surface_config.width as f32,
+                                g.surface_config.height as f32,
+                            )
+                        });
+                        if self.world.begin_pointer_down(pos.x, pos.y, vw, vh) {
+                            self.gizmo_dragging = true;
+                        }
+                    }
                 }
                 (MouseButton::Left, ElementState::Released) => {
-                    if self.left_down
+                    if self.gizmo_dragging {
+                        let _ = self.world.end_pointer_up();
+                    } else if self.left_down
                         && !self.left_dragged
                         && !self.modifiers.shift_key()
                         && let (Some(pos), Some(gpu)) = (self.cursor_pos, &self.gpu)
@@ -1077,6 +1587,7 @@ impl ApplicationHandler for DemoApp {
                     self.left_down = false;
                     self.left_press_pos = None;
                     self.left_dragged = false;
+                    self.gizmo_dragging = false;
                 }
                 (MouseButton::Right, ElementState::Pressed) => {
                     self.right_down = true;
@@ -1099,9 +1610,26 @@ impl ApplicationHandler for DemoApp {
                 let fine = self.modifiers.shift_key();
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
-                    PhysicalKey::Code(KeyCode::KeyR) => self.world.trigger_rebuild_or_wave(),
+                    PhysicalKey::Code(KeyCode::KeyR) => {
+                        self.world.trigger_rebuild_or_wave();
+                        self.refresh_window_title_now();
+                    }
                     PhysicalKey::Code(KeyCode::KeyX) => self.world.trigger_shatter_all(),
-                    PhysicalKey::Code(KeyCode::Space) => self.world.toggle_turntable(),
+                    PhysicalKey::Code(KeyCode::Space) => {
+                        if self.world.scene == SceneKind::Tier4Arena {
+                            let eye = self.world.rig.eye();
+                            let _ = self.world.tier4.fire_cannon_at_citadel(eye);
+                            self.world.refresh_cpu_render_stats();
+                            println!(
+                                "tier4: Fired cannonball #{} ({} active bodies)",
+                                self.world.tier4.shots_fired(),
+                                self.world.tier4.body_count()
+                            );
+                            self.refresh_window_title_now();
+                        } else {
+                            self.world.toggle_turntable();
+                        }
+                    }
                     PhysicalKey::Code(KeyCode::Digit1) => {
                         self.world.set_scene(SceneKind::Sculpture);
                         self.refresh_window_title_now();
@@ -1116,6 +1644,14 @@ impl ApplicationHandler for DemoApp {
                     }
                     PhysicalKey::Code(KeyCode::Digit4) => {
                         self.world.set_scene(SceneKind::Tier2Lab);
+                        self.refresh_window_title_now();
+                    }
+                    PhysicalKey::Code(KeyCode::Digit5) => {
+                        self.world.set_scene(SceneKind::Tier3Studio);
+                        self.refresh_window_title_now();
+                    }
+                    PhysicalKey::Code(KeyCode::Digit6) => {
+                        self.world.set_scene(SceneKind::Tier4Arena);
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::KeyB) => {
@@ -1144,46 +1680,177 @@ impl ApplicationHandler for DemoApp {
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::KeyC) => {
-                        let clip = self.world.crossfade_tier2_clip();
-                        println!("tier2: crossfaded GLB arm -> '{clip}'");
+                        if self.world.scene == SceneKind::Tier4Arena {
+                            let on = self.world.tier4.toggle_compute_cloth();
+                            println!(
+                                "tier4: Zero-copy GpuSpringCloth = {}",
+                                if on { "ON" } else { "OFF" }
+                            );
+                        } else {
+                            let clip = self.world.crossfade_tier2_clip();
+                            println!("tier2: crossfaded GLB arm -> '{clip}'");
+                        }
+                        self.refresh_window_title_now();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyG) => {
+                        if self.world.scene == SceneKind::Tier4Arena {
+                            let on = self.world.tier4.toggle_compute_particles();
+                            self.world.refresh_cpu_render_stats();
+                            println!(
+                                "tier4: 1.05M WebGPU Compute Particles = {}",
+                                if on { "ON" } else { "OFF" }
+                            );
+                            self.refresh_window_title_now();
+                        }
                     }
                     PhysicalKey::Code(KeyCode::KeyW) => {
-                        self.world.toggle_wireframe();
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            self.world.tier3.set_gizmo_mode(GizmoMode::Translate);
+                            println!("tier3: GizmoMode = Translate");
+                        } else {
+                            self.world.toggle_wireframe();
+                        }
                         self.refresh_window_title_now();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyE) => {
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            self.world.tier3.set_gizmo_mode(GizmoMode::Rotate);
+                            println!("tier3: GizmoMode = Rotate");
+                            self.refresh_window_title_now();
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyS) => {
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            self.world.tier3.set_gizmo_mode(GizmoMode::Scale);
+                            println!("tier3: GizmoMode = Scale");
+                            self.refresh_window_title_now();
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyM) => {
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            let next = next_gizmo_mode(self.world.tier3.gizmo_mode());
+                            self.world.tier3.set_gizmo_mode(next);
+                            println!("tier3: GizmoMode = {next:?}");
+                            self.refresh_window_title_now();
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyL) => {
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            let space = self.world.tier3.toggle_gizmo_space();
+                            println!("tier3: GizmoSpace = {space:?}");
+                            self.refresh_window_title_now();
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyH) => {
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            let next = !self.world.tier3.show_helpers();
+                            self.world.tier3.set_show_helpers(next);
+                            println!(
+                                "tier3: Debug Helpers (Box / Light / BVH) = {}",
+                                if next { "ON" } else { "OFF" }
+                            );
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyI) => {
+                        if self.world.scene == SceneKind::Tier3Studio {
+                            let preset = self.world.tier3.cycle_env_preset();
+                            println!("tier3: HDR Environment = '{}'", preset.full_name());
+                            self.refresh_window_title_now();
+                        }
                     }
                     PhysicalKey::Code(KeyCode::Digit0) => self.world.reset_camera(),
                     PhysicalKey::Code(KeyCode::BracketLeft) => {
-                        if self.world.scene == SceneKind::Tier2Lab {
-                            let ev = self.world.step_exposure(false, fine);
-                            println!("postfx: Exposure = {ev:.2} EV");
-                        } else {
-                            self.world.set_scene(SceneKind::Tier1Lab);
-                            self.world.step_lights(false, fine);
-                            self.print_stress_status();
+                        match self.world.scene {
+                            SceneKind::Tier2Lab => {
+                                let ev = self.world.step_exposure(false, fine);
+                                println!("postfx: Exposure = {ev:.2} EV");
+                            }
+                            SceneKind::Tier3Studio => {
+                                let step = if fine { 0.03 } else { 0.10 };
+                                let next = (self.world.tier3.skybox_blur() - step).clamp(0.0, 1.0);
+                                self.world.tier3.set_skybox_blur(next);
+                                println!("tier3: Skybox Blur = {next:.2}");
+                            }
+                            SceneKind::Tier4Arena => {
+                                let step = if fine { 0.05 } else { 0.20 };
+                                let next =
+                                    (self.world.tier4.wind_strength() - step).clamp(0.0, 2.5);
+                                self.world.tier4.set_wind_strength(next);
+                                println!("tier4: Cloth Wind = {next:.2}x");
+                            }
+                            _ => {
+                                self.world.set_scene(SceneKind::Tier1Lab);
+                                self.world.step_lights(false, fine);
+                                self.print_stress_status();
+                            }
                         }
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::BracketRight) => {
-                        if self.world.scene == SceneKind::Tier2Lab {
-                            let ev = self.world.step_exposure(true, fine);
-                            println!("postfx: Exposure = {ev:.2} EV");
-                        } else {
-                            self.world.set_scene(SceneKind::Tier1Lab);
-                            self.world.step_lights(true, fine);
-                            self.print_stress_status();
+                        match self.world.scene {
+                            SceneKind::Tier2Lab => {
+                                let ev = self.world.step_exposure(true, fine);
+                                println!("postfx: Exposure = {ev:.2} EV");
+                            }
+                            SceneKind::Tier3Studio => {
+                                let step = if fine { 0.03 } else { 0.10 };
+                                let next = (self.world.tier3.skybox_blur() + step).clamp(0.0, 1.0);
+                                self.world.tier3.set_skybox_blur(next);
+                                println!("tier3: Skybox Blur = {next:.2}");
+                            }
+                            SceneKind::Tier4Arena => {
+                                let step = if fine { 0.05 } else { 0.20 };
+                                let next =
+                                    (self.world.tier4.wind_strength() + step).clamp(0.0, 2.5);
+                                self.world.tier4.set_wind_strength(next);
+                                println!("tier4: Cloth Wind = {next:.2}x");
+                            }
+                            _ => {
+                                self.world.set_scene(SceneKind::Tier1Lab);
+                                self.world.step_lights(true, fine);
+                                self.print_stress_status();
+                            }
                         }
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::Minus) => {
-                        self.world.set_scene(SceneKind::Tier1Lab);
-                        self.world.step_particles(false, fine);
-                        self.print_stress_status();
+                        if self.world.scene == SceneKind::Tier4Arena {
+                            let next = step_compute_particle_count(
+                                self.world.tier4.compute_particle_count(),
+                                false,
+                                fine,
+                            );
+                            self.world.tier4.set_compute_particle_count(next);
+                            self.world.refresh_cpu_render_stats();
+                            println!(
+                                "tier4: Compute Particles = {}",
+                                format_particle_count(next as usize)
+                            );
+                        } else {
+                            self.world.set_scene(SceneKind::Tier1Lab);
+                            self.world.step_particles(false, fine);
+                            self.print_stress_status();
+                        }
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::Equal) => {
-                        self.world.set_scene(SceneKind::Tier1Lab);
-                        self.world.step_particles(true, fine);
-                        self.print_stress_status();
+                        if self.world.scene == SceneKind::Tier4Arena {
+                            let next = step_compute_particle_count(
+                                self.world.tier4.compute_particle_count(),
+                                true,
+                                fine,
+                            );
+                            self.world.tier4.set_compute_particle_count(next);
+                            self.world.refresh_cpu_render_stats();
+                            println!(
+                                "tier4: Compute Particles = {}",
+                                format_particle_count(next as usize)
+                            );
+                        } else {
+                            self.world.set_scene(SceneKind::Tier1Lab);
+                            self.world.step_particles(true, fine);
+                            self.print_stress_status();
+                        }
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::F3) => {
@@ -1205,7 +1872,7 @@ impl ApplicationHandler for DemoApp {
                 let dragging = self.is_dragging();
                 self.world.step(dt, dragging);
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.draw_frame(&mut self.world);
+                    gpu.draw_frame(&mut self.world, dt);
                     self.title_accum += dt;
                     if self.title_accum >= TITLE_UPDATE_INTERVAL_SECS {
                         self.title_accum = 0.0;
@@ -1246,7 +1913,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relic_example_scenes::{DEFAULT_LAB_LIGHTS, DEFAULT_LAB_PARTICLES, LAB_TORUS_RADIUS};
+    use relic_example_scenes::{
+        DEFAULT_COMPUTE_PARTICLES, DEFAULT_LAB_LIGHTS, DEFAULT_LAB_PARTICLES, LAB_TORUS_RADIUS,
+    };
 
     #[test]
     fn click_shatters_gold_tiles_and_rebuild_reassembles_relic_sculpture() {
@@ -1368,7 +2037,6 @@ mod tests {
                 .all(|m| !m.material.wireframe)
         );
 
-        // Exact triangle picking: the torus ring is hit with a face index, its open hole is not.
         let (w, h) = (1408.0, 768.0);
         let cam = world.rig.camera(w / h);
         let torus = world.lab.torus_node();
@@ -1451,5 +2119,51 @@ mod tests {
 
         let perf_line = world.format_perf_line();
         assert!(perf_line.contains("culled=") && perf_line.contains("lods="));
+    }
+
+    #[test]
+    fn tier3_gizmo_drag_suppresses_orbit_and_tier4_clicks_launch_cannonballs() {
+        // 1. Scene 5 (`--tier3`): gold outline active + gizmo drag moves hero without orbiting camera!
+        let args = parse_args_from(["--tier3"]).expect("valid tier3 CLI");
+        assert_eq!(args.scene, SceneKind::Tier3Studio);
+        let mut world = DemoWorld::new(args.scene, false);
+        world.apply_cli(&args);
+        assert!(world.active_postfx().expect("postfx on").outline.enabled);
+        assert_eq!(world.render_stats.shadow_tiles, 9); // 3 CSM cascades + 6 point faces
+
+        let (w, h) = (1408.0, 768.0);
+        let cam = world.rig.camera(w / h);
+        let hero0_node = world.tier3.heroes()[0].node;
+        let hero0_start = world.tier3.scene.world_position(hero0_node);
+        let handle_len = world.tier3.gizmo.gizmo_scale(hero0_start, &cam);
+        let [gx, gy] = cam
+            .project_to_screen(hero0_start + Vec3::X * (0.65 * handle_len), w, h)
+            .expect("+X gizmo shaft projects");
+        let [gx2, gy2] = cam
+            .project_to_screen(hero0_start + Vec3::X * (1.15 * handle_len), w, h)
+            .expect("+X drag destination projects");
+
+        let yaw_before = world.rig.yaw.target;
+        assert!(world.begin_pointer_down(gx, gy, w, h));
+        world.orbit_drag(80.0, 20.0);
+        assert!(
+            (world.rig.yaw.target - yaw_before).abs() < 1e-6,
+            "camera orbit must be suppressed while dragging a TransformControls handle"
+        );
+        assert!(world.update_gizmo_pointer_drag(gx2, gy2, w, h));
+        assert!(world.end_pointer_up());
+        assert!(world.tier3.scene.world_position(hero0_node).x > hero0_start.x + 0.25);
+
+        // 2. Scene 6 (`--tier4`): click launches physical cannonballs & title reports 1.05M particles!
+        let args4 = parse_args_from(["--tier4"]).expect("valid tier4 CLI");
+        assert_eq!(args4.scene, SceneKind::Tier4Arena);
+        world.set_scene(SceneKind::Tier4Arena);
+        assert_eq!(world.render_stats.particles, DEFAULT_COMPUTE_PARTICLES);
+        assert!(world.format_window_title().contains("1.05M particles"));
+
+        let bodies_before = world.tier4.body_count();
+        assert_eq!(world.click_at(704.0, 384.0, w, h), 1);
+        assert_eq!(world.tier4.shots_fired(), 1);
+        assert_eq!(world.tier4.body_count(), bodies_before + 1);
     }
 }

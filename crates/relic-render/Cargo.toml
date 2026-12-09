@@ -32,5 +32,8 @@ wgpu = { workspace = true, features = ["dx12"] }
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
+[dev-dependencies]
+relic-physics.workspace = true
+
 [lints]
 workspace = true

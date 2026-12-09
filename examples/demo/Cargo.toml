@@ -11,6 +11,10 @@ publish = false
 name = "demo"
 path = "src/main.rs"
 
+[features]
+default = []
+compute = ["relic/compute"]
+
 [dependencies]
 png.workspace = true
 pollster.workspace = true

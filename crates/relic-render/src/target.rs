@@ -145,9 +145,27 @@ impl OffscreenTarget {
         encoder: &'e mut wgpu::CommandEncoder,
         clear: wgpu::Color,
     ) -> wgpu::RenderPass<'e> {
+        self.begin_with_msaa_store(encoder, clear, false)
+    }
+
+    /// Begins a render pass that clears color to `clear` and depth to `1.0`, resolving MSAA on
+    /// completion and retaining the multisampled color buffer when `preserve_msaa == true` so a
+    /// subsequent [`Self::begin_load`] continuation pass can render over the preserved `1×` or
+    /// `4×` MSAA color and depth samples (for example after [`crate::TransmissionGrabChain::capture_target`]).
+    pub fn begin_with_msaa_store<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        clear: wgpu::Color,
+        preserve_msaa: bool,
+    ) -> wgpu::RenderPass<'e> {
         let (view, resolve_target) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&self.resolve_view)),
             None => (&self.resolve_view, None),
+        };
+        let store = if self.msaa_view.is_some() && !preserve_msaa {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
         };
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-offscreen-pass"),
@@ -157,17 +175,48 @@ impl OffscreenTarget {
                 resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear),
-                    store: if self.msaa_view.is_some() {
-                        wgpu::StoreOp::Discard
-                    } else {
-                        wgpu::StoreOp::Store
-                    },
+                    store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
+    /// Begins a continuation render pass loading existing color (both `1×` and `4×` MSAA) and
+    /// depth (`LoadOp::Load`), resolving MSAA into [`Self::resolve_view`] on completion.
+    ///
+    /// Pair with [`Self::begin_with_msaa_store`]`(..., true)` on the preceding pass when
+    /// [`Self::samples`]`() > 1`.
+    pub fn begin_load<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        let (view, resolve_target) = match &self.msaa_view {
+            Some(msaa) => (msaa, Some(&self.resolve_view)),
+            None => (&self.resolve_view, None),
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-offscreen-load-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

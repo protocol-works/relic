@@ -8,6 +8,7 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::cull::transform_aabb;
+use crate::environment::EnvironmentConfig;
 use crate::geometry::{Geometry, MeshData};
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
@@ -1007,6 +1008,8 @@ pub struct Scene {
     pub directional_light: DirectionalLight,
     /// Optional distance fog.
     pub fog: Option<Fog>,
+    /// Optional HDR equirectangular environment map for Image-Based Lighting (IBL) and skybox rendering.
+    pub environment: Option<EnvironmentConfig>,
     /// Studio specular / environment reflection multiplier (`1.0` = default).
     pub environment_intensity: f32,
     /// Edge bevel highlight on box geometries (`0.0` disables; default `0.14`).
@@ -1043,6 +1046,7 @@ impl Scene {
             hemisphere_light: None,
             directional_light: DirectionalLight::default(),
             fog: None,
+            environment: None,
             environment_intensity: 1.0,
             box_bevel: 0.14,
             time: 0.0,
@@ -1082,6 +1086,25 @@ impl Scene {
     pub fn with_fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
         self
+    }
+
+    /// Configures an HDR equirectangular [`EnvironmentConfig`] (or [`crate::EnvironmentMap`]) for
+    /// Image-Based Lighting (IBL) and skybox rendering.
+    #[must_use]
+    pub fn with_environment(mut self, env: impl Into<EnvironmentConfig>) -> Self {
+        self.environment = Some(env.into());
+        self
+    }
+
+    /// Sets or clears (`None`) the scene's HDR [`EnvironmentConfig`].
+    pub fn set_environment(&mut self, env: Option<EnvironmentConfig>) {
+        self.environment = env;
+    }
+
+    /// Active HDR [`EnvironmentConfig`], if configured.
+    #[inline]
+    pub fn environment(&self) -> Option<&EnvironmentConfig> {
+        self.environment.as_ref()
     }
 
     /// Sets studio environment specular / reflection intensity (`1.0` = default).
@@ -2839,5 +2862,34 @@ mod tests {
 
         scene.clear_outlined_nodes();
         assert!(scene.outlined_nodes().is_empty());
+    }
+
+    #[test]
+    fn scene_environment_accepts_map_or_config_and_clears() {
+        use crate::environment::EnvironmentMap;
+
+        let map = EnvironmentMap::studio_softbox(16, 8);
+        let id = map.content_id();
+        let mut scene = Scene::new().with_environment(map);
+        assert_eq!(
+            scene.environment().map(|cfg| cfg.map.content_id()),
+            Some(id)
+        );
+        assert_eq!(
+            scene.environment().map(|cfg| cfg.background_blur),
+            Some(0.0)
+        );
+
+        let blurred = EnvironmentConfig::new(EnvironmentMap::nebula_studio(16, 8))
+            .with_background_blur(0.65)
+            .with_intensity(1.25);
+        scene.set_environment(Some(blurred));
+        assert_eq!(
+            scene.environment().map(|cfg| cfg.background_blur),
+            Some(0.65)
+        );
+
+        scene.set_environment(None);
+        assert!(scene.environment().is_none());
     }
 }

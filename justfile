@@ -2,9 +2,9 @@
 
 default: demo
 
-# Launch the interactive 60-120fps 3D demo window
+# Launch the interactive 60-120fps 3D demo window (with opt-in WebGPU compute enabled)
 demo *ARGS:
-    cargo run -p relic-example-demo --release -- {{ARGS}}
+    cargo run -p relic-example-demo --features compute --release -- {{ARGS}}
 
 # Render the headless 6-material studio showcase PNG
 hello *ARGS:

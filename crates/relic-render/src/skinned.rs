@@ -228,6 +228,15 @@ impl SkinnedDrawUniforms {
                 0.0
             })
             .with_uv_transform(material.uv_scale, material.uv_offset)
+            .with_clearcoat(material.clearcoat, material.clearcoat_roughness)
+            .with_transmission(material.transmission, material.ior, material.thickness)
+            .with_sheen(
+                material.sheen,
+                material.sheen_roughness,
+                material.sheen_color,
+            )
+            .with_ao_intensity(material.ao_intensity)
+            .with_alpha_cutoff(material.alpha_cutoff)
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).

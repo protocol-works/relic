@@ -9,20 +9,31 @@
 //! * **Scene 2 (`[2] Materials`)** — Interactive 6-sphere Cook-Torrance GGX PBR Materials Studio
 //!   with live 60–120fps Rune sliders (**Metallic**, **Roughness**, **Rim**, **Emissive**), 8
 //!   albedo tint swatches, **`Reset Preset`**, and click-to-focus `SpringCamera` inspection.
-//! * **Scene 3 (`[3] Tier 1 Lab`)** — Unified dark-obsidian studio & GPU stress test shared 1:1
+//! * **Scene 3 (`[3] Tier 1`)** — Unified dark-obsidian studio & GPU stress test shared 1:1
 //!   with `examples/demo`: **Raycast Inspector** (`face_index`, `uv`, `normal`, `point`, `distance`),
 //!   live **`Lights` (`0..=128`)** and **`Particles` (`0..=250_000`)** stress sliders, and 4 Tier 1
 //!   render toggles (**Shadows**, **Wireframe**, **Glass / Shader**, **Particles**).
-//! * **Scene 4 (`[4] Tier 2 Lab`)** — Unified HDR **PostFX & Animation Studio** shared 1:1 with
+//! * **Scene 4 (`[4] Tier 2`)** — Unified HDR **PostFX & Animation Studio** shared 1:1 with
 //!   `examples/demo`: imported glTF/GLB 4-bone kinetic arm with live `Sweep` ↔ `Pulse`
 //!   [`AnimationMixer`] crossfading, Wavefront OBJ+MTL crystal, morph-target breathing sculpture,
 //!   3-tier [`Lod`] colonnade, camera-frustum culling ring, 12-bin SAH [`Bvh`] torus, and live
 //!   **ACES / AgX / Reinhard / None** tone mapping, **Exposure**, **HDR Bloom**, **SSAO**, and
 //!   **FXAA 3.11** controls.
+//! * **Scene 5 (`[5] Tier 3`)** — Unified **IBL & Physical PBR Studio**: live HDR `EnvironmentMap`
+//!   switcher (`Sunset`, `Softbox .hdr` RGBE round-trip, `Nebula`), `Skybox Blur` slider,
+//!   clearcoat / refractive glass (`IOR 1.52`) / diamond (`IOR 2.42`) / velvet sheen / alpha-cutout
+//!   shadow lineup, 3-cascade CSM + 6-face `PointLight` shadows, BVH `DecalGeometry`, interactive
+//!   3D RGB `TransformControls` gizmo (`Translate` / `Rotate` / `Scale`, `World` / `Local`), gold
+//!   selection outlines, debug helpers, and 3D-projected **2D Rune HUD Anchor Badges** (dimming
+//!   when occluded!).
+//! * **Scene 6 (`[6] Tier 4`)** — Unified **Physics & 1M Compute Arena**: deterministic
+//!   `PhysicsWorld` concave `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint`
+//!   wrecking-ball pendulum, `HingeJoint` swinging gate, click-to-fire physical cannonballs, plus
+//!   zero-copy **`1,048,576` (`1.05M`) WebGPU compute curl-noise particles** & **`48×32`
+//!   `GpuSpringCloth` flagpole banner** composited directly inside the HDR `EffectComposer` pass!
 //! * **Performance Overlay (`F3` / top-right pill / `--perf`)** — Toggleable obsidian-glass
 //!   telemetry card with smoothed FPS, avg/max `ms/frame`, a 60-frame color-graded frame-time bar
-//!   sparkline, and 1:1 GPU `EmbeddedViewport::stats()` counters (including `Culled Meshes` and
-//!   `Active LODs`).
+//!   sparkline, and 1:1 GPU `EmbeddedViewport::stats()` counters.
 
 #![forbid(unsafe_code)]
 
@@ -32,11 +43,15 @@ use std::sync::OnceLock;
 
 use relic::prelude::*;
 use relic_example_scenes::{
-    ALBEDO_TINTS, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats, LabPickInfo, LabToggle,
-    MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio,
-    PbrParam, RelicSculpture, RenderStatsSnapshot, SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab,
-    format_compact_u64, format_particle_count, particles_from_slider_frac,
-    slider_frac_from_particles, step_light_count, step_particle_count,
+    ALBEDO_TINTS, ARENA_FLOOR_Y, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats,
+    LabPickInfo, LabToggle, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
+    MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, PbrParam, RelicSculpture,
+    RenderStatsSnapshot, SHATTER_BITE, SceneKind, TIER4_CLOTH_COLLIDER_CENTER,
+    TIER4_CLOTH_COLLIDER_RADIUS, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE, Tier1Lab, Tier2Lab,
+    Tier3EnvPreset, Tier3Studio, Tier4Arena, compute_particles_from_slider_frac,
+    estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
+    particles_from_slider_frac, slider_frac_from_compute_particles, slider_frac_from_particles,
+    step_compute_particle_count, step_light_count, step_particle_count,
 };
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::theme::srgb_decode;
@@ -68,15 +83,41 @@ struct StartupConfig {
 
 static START_CONFIG: OnceLock<StartupConfig> = OnceLock::new();
 
-fn default_tier2_postfx() -> PostProcessConfig {
-    PostProcessConfig::new()
-        .with_exposure(DEFAULT_TIER2_EXPOSURE)
-        .with_bloom(
-            BloomConfig::default()
-                .with_threshold(0.82)
-                .with_intensity(0.46),
-        )
-        .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
+fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
+    match scene {
+        SceneKind::Tier3Studio => PostProcessConfig::new()
+            .with_exposure(1.02)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.92)
+                    .with_intensity(0.32),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
+            .with_outline(OutlineConfig::gold(2.5)),
+        SceneKind::Tier4Arena => PostProcessConfig::new()
+            .with_exposure(1.04)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.76)
+                    .with_intensity(0.42),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12)),
+        _ => PostProcessConfig::new()
+            .with_exposure(DEFAULT_TIER2_EXPOSURE)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.82)
+                    .with_intensity(0.46),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30)),
+    }
+}
+
+const fn scene_uses_postfx_by_default(scene: SceneKind) -> bool {
+    matches!(
+        scene,
+        SceneKind::Tier2Lab | SceneKind::Tier3Studio | SceneKind::Tier4Arena
+    )
 }
 
 const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
@@ -97,6 +138,14 @@ const fn tone_mapping_label(tm: ToneMapping) -> &'static str {
     }
 }
 
+const fn next_gizmo_mode(mode: GizmoMode) -> GizmoMode {
+    match mode {
+        GizmoMode::Translate => GizmoMode::Rotate,
+        GizmoMode::Rotate => GizmoMode::Scale,
+        GizmoMode::Scale => GizmoMode::Translate,
+    }
+}
+
 fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
     RenderStatsSnapshot {
         draw_calls: s.draw_calls,
@@ -114,6 +163,158 @@ fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
     }
 }
 
+/// Zero-copy WebGPU compute simulator & drawer (`1,048,576` curl-noise particles + `48×32`
+/// flagpole `GpuSpringCloth`) driven inside `RelicCompositor` for Scene 6 (`Tier4Arena`).
+#[derive(Default)]
+struct Tier4ComputeGpu {
+    formats: Option<TargetFormats>,
+    particles: Option<GpuParticleSystem>,
+    cloth: Option<GpuSpringCloth>,
+    sim_clock: f32,
+}
+
+impl Tier4ComputeGpu {
+    fn reset(&mut self) {
+        self.formats = None;
+        self.particles = None;
+        self.cloth = None;
+        self.sim_clock = 0.0;
+    }
+
+    fn prepare_and_step(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        formats: TargetFormats,
+        arena: &Tier4Arena,
+        dt: f32,
+    ) {
+        if self.formats != Some(formats) {
+            self.formats = Some(formats);
+            let particle_params = GpuParticleParams::new()
+                .with_emitter(Vec3::new(0.55, 0.95, -1.55), 5.20)
+                .with_attractor(Vec3::new(0.85, 0.65, -0.85), 4.20)
+                .with_curl(5.20, 0.50)
+                .with_drag(0.74)
+                .with_gravity(Vec3::new(0.0, -0.22, 0.0))
+                .with_point_size(0.0042)
+                .with_floor_y(Some(ARENA_FLOOR_Y + 0.02))
+                .with_additive(true);
+            self.particles =
+                GpuParticleSystem::try_new(device, formats, MAX_COMPUTE_PARTICLES, particle_params);
+
+            let cloth_params = ClothParams::new()
+                .with_wind(arena.cloth_wind_vector(), 1.45)
+                .with_springs(420.0, 2.55)
+                .with_sphere_collider(Some((
+                    TIER4_CLOTH_COLLIDER_CENTER,
+                    TIER4_CLOTH_COLLIDER_RADIUS,
+                )))
+                .with_material([0.86, 0.14, 0.22], 0.14, 0.35);
+            self.cloth = GpuSpringCloth::try_new(
+                device,
+                formats,
+                TIER4_CLOTH_GRID.0,
+                TIER4_CLOTH_GRID.1,
+                TIER4_CLOTH_SIZE,
+                ClothPins::LeftFlagpole,
+                cloth_params,
+            );
+
+            self.sync_controls(arena);
+            // Warm up 64 particle steps + 22 cloth steps (each within its own 256-slot uniform
+            // ring) so 1.05M curl-noise filaments are braided and the banner billows on frame 1!
+            for i in 0..64_u32 {
+                let p_dt = 1.0 / 45.0;
+                let t = (i as f32) * p_dt;
+                if let Some(ps) = &mut self.particles
+                    && ps.active_count() > 0
+                {
+                    ps.step(queue, encoder, p_dt, t, None);
+                }
+                self.sim_clock = t + p_dt;
+            }
+            if arena.compute_cloth_enabled()
+                && let Some(cl) = &mut self.cloth
+            {
+                for i in 0..22_u32 {
+                    let c_dt = 1.0 / 60.0;
+                    cl.step_substeps(queue, encoder, c_dt, (i as f32) * c_dt, 6);
+                }
+            }
+            return;
+        }
+
+        self.sync_controls(arena);
+        if dt > 0.0 {
+            let step_dt = dt.clamp(0.0, 0.05);
+            self.sim_clock += step_dt;
+            if let Some(ps) = &mut self.particles
+                && ps.active_count() > 0
+            {
+                ps.step(queue, encoder, step_dt, self.sim_clock, None);
+            }
+            if arena.compute_cloth_enabled()
+                && let Some(cl) = &mut self.cloth
+            {
+                cl.step(queue, encoder, step_dt, self.sim_clock);
+            }
+        }
+    }
+
+    fn sync_controls(&mut self, arena: &Tier4Arena) {
+        if let Some(ps) = &mut self.particles {
+            ps.set_active_count(arena.effective_compute_particles());
+        }
+        if let Some(cl) = &mut self.cloth {
+            cl.params_mut().wind = arena.cloth_wind_vector();
+        }
+    }
+
+    fn draw_into(
+        &self,
+        queue: &wgpu::Queue,
+        renderer: &mut Renderer,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+        arena: &Tier4Arena,
+    ) {
+        let mut ext_draws = 0_u32;
+        let mut ext_tris = 0_u64;
+        let mut ext_particles = 0_u32;
+
+        if arena.compute_cloth_enabled()
+            && let Some(cloth) = &self.cloth
+        {
+            let cloth_lighting = Lighting {
+                sun_dir: arena.scene.directional_light.direction,
+                sun_color: arena.scene.directional_light.color,
+                ambient: 0.24,
+                diffuse: 1.15,
+                specular: 0.70,
+                rim_light: 0.35,
+                ..Lighting::default()
+            };
+            cloth.draw_with_lighting(queue, pass, camera, &cloth_lighting);
+            ext_draws += 1;
+            ext_tris += u64::from(cloth.index_count() / 3);
+        }
+
+        if let Some(ps) = &self.particles {
+            let count = ps.active_count();
+            if count > 0 {
+                ps.draw(queue, pass, camera);
+                ext_draws += 1;
+                ext_tris += u64::from(count) * 2;
+                ext_particles += count;
+            }
+        }
+
+        renderer.add_external_stats(ext_draws, ext_tris, ext_particles);
+    }
+}
+
 pub struct AppState {
     scene: SceneKind,
     rig: SpringCamera,
@@ -123,6 +324,8 @@ pub struct AppState {
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
     last_drag: [f32; 2],
+    gizmo_dragging: bool,
+    viewport_size: [f32; 2],
     time: f32,
     hovered_node: Option<NodeId>,
     hovered_swatch: Option<usize>,
@@ -130,6 +333,9 @@ pub struct AppState {
     gallery: MaterialsStudio,
     lab: Tier1Lab,
     tier2: Tier2Lab,
+    tier3: Tier3Studio,
+    tier4: Tier4Arena,
+    tier4_needs_gpu_reset: bool,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
 }
@@ -148,8 +354,10 @@ impl Default for AppState {
             pan_mode: false,
             show_perf_overlay: false,
             postfx_enabled: false,
-            postfx_config: default_tier2_postfx(),
+            postfx_config: default_postfx_for_scene(scene),
             last_drag: [0.0, 0.0],
+            gizmo_dragging: false,
+            viewport_size: [1408.0, 768.0],
             time: 1.2,
             hovered_node: None,
             hovered_swatch: None,
@@ -157,13 +365,19 @@ impl Default for AppState {
             gallery: MaterialsStudio::new(),
             lab: Tier1Lab::new(),
             tier2: Tier2Lab::new(),
+            tier3: Tier3Studio::new(),
+            tier4: Tier4Arena::new(),
+            tier4_needs_gpu_reset: false,
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
+        let cam = s.rig.camera(1408.0 / 768.0);
         s.relic.step(0.0, None, s.time);
         s.gallery.step(0.0, None, true, s.time);
         s.lab.step(0.0, s.time);
         s.tier2.step(0.0, s.time);
+        s.tier3.step(0.0, s.time, &cam);
+        s.tier4.step(0.0);
         s.refresh_cpu_render_stats();
         s
     }
@@ -189,13 +403,33 @@ impl AppState {
         if let Some(postfx) = cfg.postfx {
             self.postfx_enabled = postfx;
         }
+        let cam = self.rig.camera(self.aspect());
         self.lab.step(0.0, self.time);
         self.tier2.step(0.0, self.time);
+        self.tier3.step(0.0, self.time, &cam);
+        self.tier4.step(0.0);
         self.refresh_cpu_render_stats();
     }
 
+    fn aspect(&self) -> f32 {
+        self.viewport_size[0].max(1.0) / self.viewport_size[1].max(1.0)
+    }
+
     fn active_postfx(&self) -> Option<PostProcessConfig> {
-        self.postfx_enabled.then_some(self.postfx_config)
+        if !self.postfx_enabled {
+            return None;
+        }
+        let mut cfg = self.postfx_config;
+        if self.scene == SceneKind::Tier3Studio {
+            cfg.outline = if self.tier3.outline_enabled() {
+                OutlineConfig::gold(2.5)
+            } else {
+                OutlineConfig::disabled()
+            };
+        } else {
+            cfg.outline = OutlineConfig::disabled();
+        }
+        Some(cfg)
     }
 
     fn active_scene(&self) -> &Scene {
@@ -204,44 +438,61 @@ impl AppState {
             SceneKind::Materials => &self.gallery.scene,
             SceneKind::Tier1Lab => &self.lab.scene,
             SceneKind::Tier2Lab => &self.tier2.scene,
+            SceneKind::Tier3Studio => &self.tier3.scene,
+            SceneKind::Tier4Arena => &self.tier4.scene,
         }
     }
 
     fn refresh_cpu_render_stats(&mut self) {
-        let cam = self.rig.camera(1408.0 / 768.0);
+        let cam = self.rig.camera(self.aspect());
         let active = self.active_scene();
-        let shadow_tiles = usize::from(
-            active.directional_light.cast_shadow && active.directional_light.intensity > 0.0,
-        ) + active
-            .spot_lights()
-            .iter()
-            .filter(|s| s.cast_shadow && s.intensity > 0.0)
-            .count();
+        let shadow_tiles = estimate_scene_shadow_tiles(active);
         let batches = self.render_stats.cached_batches.max(3) as usize;
         let textures = active.textures().len();
-        self.render_stats = RenderStatsSnapshot::from_scene_with_camera(
+        let mut snap = RenderStatsSnapshot::from_scene_with_camera(
             active,
             Some(&cam),
             shadow_tiles,
             batches,
             textures,
         );
+        if self.scene == SceneKind::Tier4Arena {
+            let cp = self.tier4.effective_compute_particles();
+            snap.particles = snap.particles.saturating_add(cp);
+            snap.triangles = snap.triangles.saturating_add(u64::from(cp) * 2);
+            if self.tier4.compute_cloth_enabled() {
+                let cloth_tris = u64::from((TIER4_CLOTH_GRID.0 - 1) * (TIER4_CLOTH_GRID.1 - 1) * 2);
+                snap.triangles = snap.triangles.saturating_add(cloth_tris);
+            }
+        }
+        self.render_stats = snap;
     }
 
     fn set_scene(&mut self, scene: SceneKind) {
         if self.scene == scene {
             return;
         }
+        self.gizmo_dragging = false;
+        self.tier3.end_gizmo_drag();
         self.scene = scene;
-        self.postfx_enabled = scene == SceneKind::Tier2Lab;
+        self.postfx_enabled = scene_uses_postfx_by_default(scene);
+        self.postfx_config = default_postfx_for_scene(scene);
         self.hovered_node = None;
         self.hovered_swatch = None;
         self.gallery.focused = None;
         self.lab.clear_hover();
         self.tier2.clear_hover();
+        self.tier3.clear_hover();
         let home = scene.home_camera_with_hud(true);
         self.rig.fov_y = home.fov_y;
         self.reset_camera();
+        if scene == SceneKind::Tier3Studio {
+            // Sync overlays immediately after snapping/flying toward home so gizmo scale matches!
+            let cam = SpringCamera::new(home.focus, home.yaw, home.pitch, home.distance)
+                .with_fov_y(home.fov_y)
+                .camera(self.aspect());
+            self.tier3.sync_overlays(&cam);
+        }
         self.refresh_cpu_render_stats();
     }
 
@@ -277,7 +528,32 @@ impl AppState {
             SceneKind::Tier2Lab => {
                 let _ = self.tier2.crossfade_next_clip();
             }
+            SceneKind::Tier3Studio => {
+                let _ = self.tier3.cycle_env_preset();
+                self.refresh_cpu_render_stats();
+            }
+            SceneKind::Tier4Arena => {
+                self.reset_tier4_arena();
+            }
         }
+    }
+
+    fn select_tier3_hero(&mut self, idx: usize) {
+        self.tier3.select_hero(Some(idx));
+        let cam = self.rig.camera(self.aspect());
+        self.tier3.sync_overlays(&cam);
+    }
+
+    fn fire_tier4_cannon(&mut self) {
+        let eye = self.rig.eye();
+        let _ = self.tier4.fire_cannon_at_citadel(eye);
+        self.refresh_cpu_render_stats();
+    }
+
+    fn reset_tier4_arena(&mut self) {
+        self.tier4.reset();
+        self.tier4_needs_gpu_reset = true;
+        self.refresh_cpu_render_stats();
     }
 
     fn set_tone_mapping(&mut self, tm: ToneMapping) {
@@ -360,6 +636,9 @@ impl AppState {
     }
 
     fn orbit_drag(&mut self, dx: f32, dy: f32) {
+        if self.gizmo_dragging || self.tier3.is_dragging_gizmo() {
+            return;
+        }
         self.rig
             .orbit_by(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
     }
@@ -377,6 +656,7 @@ impl AppState {
         self.hovered_swatch = None;
         self.lab.clear_hover();
         self.tier2.clear_hover();
+        self.tier3.clear_hover();
     }
 
     fn update_hover(&mut self, x: f32, y: f32, width: f32, height: f32) {
@@ -384,6 +664,7 @@ impl AppState {
             self.clear_hover();
             return;
         }
+        self.viewport_size = [width, height];
         let cam = self.rig.camera(width / height);
         match self.scene {
             SceneKind::Sculpture => {
@@ -411,6 +692,16 @@ impl AppState {
                 self.hovered_node = hit.map(|h| h.node);
                 self.hovered_swatch = None;
             }
+            SceneKind::Tier3Studio => {
+                let ray = cam.screen_ray(x, y, width, height);
+                self.hovered_node = self.tier3.update_hover(&ray, &cam);
+                self.hovered_swatch = None;
+            }
+            SceneKind::Tier4Arena => {
+                let ray = cam.screen_ray(x, y, width, height);
+                self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
+                self.hovered_swatch = None;
+            }
         }
     }
 
@@ -418,6 +709,7 @@ impl AppState {
         if width <= 0.0 || height <= 0.0 {
             return 0;
         }
+        self.viewport_size = [width, height];
         let cam = self.rig.camera(width / height);
         match self.scene {
             SceneKind::Sculpture => {
@@ -453,6 +745,17 @@ impl AppState {
                 self.hovered_node = hit.map(|h| h.node);
                 usize::from(hit.is_some())
             }
+            SceneKind::Tier3Studio => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let picked = self.tier3.select_at_ray(&ray, &cam);
+                usize::from(picked.is_some())
+            }
+            SceneKind::Tier4Arena => {
+                let ray = cam.screen_ray(x, y, width, height);
+                let _ = self.tier4.fire_cannon(ray);
+                self.refresh_cpu_render_stats();
+                1
+            }
         }
     }
 
@@ -460,41 +763,62 @@ impl AppState {
         self.frame_stats.record_frame(raw_dt);
         let dt = raw_dt.clamp(0.0, 0.1);
         self.time += dt;
-        if self.auto_orbit {
+        if self.auto_orbit && !self.gizmo_dragging {
             self.rig.orbit_by(dt * 0.36, 0.0);
         }
         self.rig.step(dt);
+        let cam = self.rig.camera(self.aspect());
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, true, self.time);
         self.lab.step(dt, self.time);
         self.tier2.step(dt, self.time);
+        self.tier3.step(dt, self.time, &cam);
+        if self.scene == SceneKind::Tier4Arena {
+            self.tier4.step(dt);
+        }
     }
 
     fn status_pill_label(&self) -> String {
         let fps = self.frame_stats.smoothed_fps();
         let ms = self.frame_stats.frame_ms();
-        if self.scene == SceneKind::Tier2Lab {
-            let tm = if self.postfx_enabled {
-                tone_mapping_label(self.postfx_config.tone_mapping)
-            } else {
-                "LDR"
-            };
-            return format!(
-                "{fps:.0} FPS · {ms:.2} ms · {tm} · {} culled · {} LODs",
-                self.render_stats.culled_meshes, self.render_stats.active_lods,
-            );
-        }
-        let (lights, particles) = match self.scene {
-            SceneKind::Tier1Lab => (self.lab.light_count() as u32, self.lab.particle_count()),
-            _ => (
-                self.render_stats.active_lights,
-                self.render_stats.particles as usize,
+        match self.scene {
+            SceneKind::Tier2Lab => {
+                let tm = if self.postfx_enabled {
+                    tone_mapping_label(self.postfx_config.tone_mapping)
+                } else {
+                    "LDR"
+                };
+                format!(
+                    "{fps:.0} FPS · {ms:.2} ms · {tm} · {} culled · {} LODs",
+                    self.render_stats.culled_meshes, self.render_stats.active_lods,
+                )
+            }
+            SceneKind::Tier3Studio => format!(
+                "{fps:.0} FPS · {ms:.2} ms · {} · {} shadows",
+                self.tier3.env_preset().label(),
+                self.render_stats.shadow_tiles,
             ),
-        };
-        format!(
-            "{fps:.0} FPS · {ms:.2} ms · {lights} lights · {} particles",
-            format_particle_count(particles),
-        )
+            SceneKind::Tier4Arena => format!(
+                "{fps:.0} FPS · {ms:.2} ms · {} bodies · {} pts",
+                self.tier4.body_count(),
+                format_particle_count(self.render_stats.particles as usize),
+            ),
+            _ => {
+                let (lights, particles) = match self.scene {
+                    SceneKind::Tier1Lab => {
+                        (self.lab.light_count() as u32, self.lab.particle_count())
+                    }
+                    _ => (
+                        self.render_stats.active_lights,
+                        self.render_stats.particles as usize,
+                    ),
+                };
+                format!(
+                    "{fps:.0} FPS · {ms:.2} ms · {lights} lights · {} particles",
+                    format_particle_count(particles),
+                )
+            }
+        }
     }
 
     fn is_moving(&self) -> bool {
@@ -503,9 +827,14 @@ impl AppState {
             || !self.rig.pitch.is_settled(1e-4)
             || !self.rig.distance.is_settled(1e-4)
             || !self.rig.focus.is_settled(1e-4)
-            || self.scene == SceneKind::Materials
-            || self.scene == SceneKind::Tier1Lab
-            || self.scene == SceneKind::Tier2Lab
+            || matches!(
+                self.scene,
+                SceneKind::Materials
+                    | SceneKind::Tier1Lab
+                    | SceneKind::Tier2Lab
+                    | SceneKind::Tier3Studio
+                    | SceneKind::Tier4Arena
+            )
             || self.relic.is_animating()
     }
 }
@@ -545,7 +874,7 @@ fn keycap_pill(shortcut: &str, active: bool) -> El {
         ui_color(0x9ca5b5, 0.92)
     };
     row()
-        .px(5.5)
+        .px(5.0)
         .py(1.5)
         .radius(4.0)
         .fill(fill)
@@ -557,7 +886,7 @@ fn keycap_pill(shortcut: &str, active: bool) -> El {
                 ui_color(0xffffff, 0.11)
             },
         )
-        .child(text(shortcut).font(font_style(10.0, 600.0)).color(ink))
+        .child(text(shortcut).font(font_style(9.8, 600.0)).color(ink))
 }
 
 fn dock_action(
@@ -630,9 +959,9 @@ fn scene_segment(
         .key(key)
         .role("button")
         .label(format!("{label} ({shortcut})"))
-        .px(12.0)
-        .py(5.0)
-        .gap(6.0)
+        .px(9.5)
+        .py(4.8)
+        .gap(5.0)
         .center_y()
         .radius(999.0)
         .fill(fill)
@@ -644,7 +973,7 @@ fn scene_segment(
         })
         .cursor(Cursor::Pointer)
         .on_press(on_click)
-        .child(text(label).font(font_style(12.0, 580.0)).color(ink))
+        .child(text(label).font(font_style(11.5, 580.0)).color(ink))
         .child(keycap_pill(shortcut, active))
 }
 
@@ -1363,11 +1692,16 @@ fn postfx_toggle_row(
         )
 }
 
-fn tone_map_pill(key: &str, label: &str, active: bool, target: ToneMapping) -> El {
+fn seg_pill(
+    key: &str,
+    label: &str,
+    active: bool,
+    on_click: impl Fn(&mut AppState) + 'static,
+) -> El {
     row()
         .key(key)
         .role("button")
-        .label(format!("Tone Mapping: {label}"))
+        .label(label)
         .grow(1.0)
         .w(0.0)
         .py(4.5)
@@ -1388,16 +1722,22 @@ fn tone_map_pill(key: &str, label: &str, active: bool, target: ToneMapping) -> E
         )
         .hover_fill(ui_color(0xffffff, 0.09))
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.set_tone_mapping(target))
+        .on_press(on_click)
         .child(
             text(label)
-                .font(font_style(10.5, if active { 640.0 } else { 510.0 }))
+                .font(font_style(10.3, if active { 640.0 } else { 510.0 }))
                 .color(if active {
                     ui_color(0xffe8a3, 1.0)
                 } else {
                     ui_color(0xd8dee9, 0.92)
                 }),
         )
+}
+
+fn tone_map_pill(key: &str, label: &str, active: bool, target: ToneMapping) -> El {
+    seg_pill(key, label, active, move |s: &mut AppState| {
+        s.set_tone_mapping(target);
+    })
 }
 
 /// Floating obsidian-glass PostFX & Animation Studio + Raycast Inspector card (Scene 4).
@@ -1639,6 +1979,569 @@ fn build_tier2_lab_card(s: &AppState) -> El {
     )
 }
 
+/// Floating obsidian-glass IBL, PhysicalMaterial, 3D TransformControls & Selection Outline card (Scene 5).
+fn build_tier3_studio_card(s: &AppState) -> El {
+    const T3_TRACK_W: f32 = 264.0;
+
+    let t3 = &s.tier3;
+    let subtle_border = ui_color(0xffffff, 0.10);
+    let fg = ui_color(0xf5f7fa, 1.0);
+    let fg_muted = ui_color(0x98a1b2, 0.92);
+
+    let preset = t3.env_preset();
+    let env_row = row()
+        .w_full()
+        .gap(5.0)
+        .child(seg_pill(
+            "t3-env-sunset",
+            "Sunset",
+            preset == Tier3EnvPreset::SunsetSky,
+            |s: &mut AppState| s.tier3.set_env_preset(Tier3EnvPreset::SunsetSky),
+        ))
+        .child(seg_pill(
+            "t3-env-softbox",
+            "Softbox .hdr",
+            preset == Tier3EnvPreset::StudioSoftbox,
+            |s: &mut AppState| s.tier3.set_env_preset(Tier3EnvPreset::StudioSoftbox),
+        ))
+        .child(seg_pill(
+            "t3-env-nebula",
+            "Nebula",
+            preset == Tier3EnvPreset::NebulaStudio,
+            |s: &mut AppState| s.tier3.set_env_preset(Tier3EnvPreset::NebulaStudio),
+        ));
+
+    let blur = t3.skybox_blur();
+    let blur_slider = slider_widget(
+        "slider-skybox-blur",
+        "Skybox Blur",
+        format!("{blur:.2}"),
+        blur,
+        T3_TRACK_W,
+        |s: &mut AppState, frac| s.tier3.set_skybox_blur(frac),
+    );
+
+    let gmode = t3.gizmo_mode();
+    let gspace = t3.gizmo_space();
+    let space_label = match gspace {
+        GizmoSpace::World => "World",
+        GizmoSpace::Local => "Local",
+    };
+    let gizmo_row = row()
+        .w_full()
+        .gap(4.5)
+        .child(seg_pill(
+            "t3-gizmo-translate",
+            "Move",
+            gmode == GizmoMode::Translate,
+            |s: &mut AppState| {
+                s.tier3.set_gizmo_mode(GizmoMode::Translate);
+                let cam = s.rig.camera(s.aspect());
+                s.tier3.sync_overlays(&cam);
+            },
+        ))
+        .child(seg_pill(
+            "t3-gizmo-rotate",
+            "Rotate",
+            gmode == GizmoMode::Rotate,
+            |s: &mut AppState| {
+                s.tier3.set_gizmo_mode(GizmoMode::Rotate);
+                let cam = s.rig.camera(s.aspect());
+                s.tier3.sync_overlays(&cam);
+            },
+        ))
+        .child(seg_pill(
+            "t3-gizmo-scale",
+            "Scale",
+            gmode == GizmoMode::Scale,
+            |s: &mut AppState| {
+                s.tier3.set_gizmo_mode(GizmoMode::Scale);
+                let cam = s.rig.camera(s.aspect());
+                s.tier3.sync_overlays(&cam);
+            },
+        ))
+        .child(seg_pill(
+            "t3-gizmo-space",
+            space_label,
+            gspace == GizmoSpace::Local,
+            |s: &mut AppState| {
+                let _ = s.tier3.toggle_gizmo_space();
+                let cam = s.rig.camera(s.aspect());
+                s.tier3.sync_overlays(&cam);
+            },
+        ));
+
+    let hero_summary = match t3.selected_hero() {
+        Some(idx) => {
+            let h = &t3.heroes()[idx];
+            col()
+                .w_full()
+                .gap(1.5)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(h.name)
+                                .key("t3-selected-name")
+                                .font(font_style(11.2, 660.0))
+                                .color(ui_color(0xffe69c, 1.0))
+                                .grow(1.0),
+                        )
+                        .child(
+                            row()
+                                .px(6.5)
+                                .py(1.5)
+                                .radius(999.0)
+                                .fill(ui_color(0xffcb52, 0.14))
+                                .border(1.0, ui_color(0xffcb52, 0.42))
+                                .child(
+                                    text(h.badge)
+                                        .font(font_style(9.2, 620.0))
+                                        .color(ui_color(0xffe8a3, 1.0)),
+                                ),
+                        ),
+                )
+                .child(text(h.summary).font(font_style(9.1, 440.0)).color(fg_muted))
+        }
+        None => col().w_full().child(
+            text("Click any 3D hero sculpture or 2D anchor badge to select & attach gizmo.")
+                .key("t3-selected-name")
+                .font(font_style(9.5, 450.0))
+                .color(fg_muted),
+        ),
+    };
+
+    let hdr_ok = t3.hdr_roundtrip_verified();
+
+    occlude_3d(
+        col()
+            .key("tier3-studio-card")
+            .w(T3_TRACK_W + 28.0)
+            .px(14.0)
+            .py(9.5)
+            .gap(5.5)
+            .radius(15.0)
+            .fill(ui_color(0x090b10, 0.86))
+            .border(1.0, ui_color(0xffe8af, 0.20))
+            .box_shadow(glass_shadow())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text("IBL & Physical PBR Studio")
+                            .font(font_style(11.5, 680.0))
+                            .color(fg)
+                            .grow(1.0),
+                    )
+                    .child(
+                        row()
+                            .key("t3-hdr-badge")
+                            .px(7.0)
+                            .py(2.0)
+                            .radius(999.0)
+                            .fill(ui_color(if hdr_ok { 0x34d399 } else { 0xfb7185 }, 0.16))
+                            .border(
+                                1.0,
+                                ui_color(if hdr_ok { 0x34d399 } else { 0xfb7185 }, 0.50),
+                            )
+                            .child(
+                                text(if hdr_ok { ".hdr RGBE ✓" } else { ".hdr ERR" })
+                                    .font(font_style(9.2, 640.0))
+                                    .color(ui_color(0x6ee7b7, 1.0)),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.5)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .child(
+                                text("HDR Environment & CSM/Point Shadows")
+                                    .font(font_style(9.8, 550.0))
+                                    .color(fg_muted)
+                                    .grow(1.0),
+                            )
+                            .child(keycap_pill("I", false)),
+                    )
+                    .child(env_row),
+            )
+            .child(blur_slider)
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.5)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .child(
+                                text("3D TransformControls Gizmo")
+                                    .font(font_style(9.8, 550.0))
+                                    .color(fg_muted)
+                                    .grow(1.0),
+                            )
+                            .child(keycap_pill("M / L", false)),
+                    )
+                    .child(gizmo_row),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.2)
+                    .child(postfx_toggle_row(
+                        "t3-toggle-outline",
+                        "Gold Selection Outline",
+                        "2.5px silhouette mask + occluded halo",
+                        s.postfx_enabled && t3.outline_enabled(),
+                        |s: &mut AppState| {
+                            s.postfx_enabled = true;
+                            let next = !s.tier3.outline_enabled();
+                            s.tier3.set_outline_enabled(next);
+                        },
+                    ))
+                    .child(postfx_toggle_row(
+                        "t3-toggle-anchors",
+                        "2D Viewport Anchor Pins",
+                        "project_node_anchor + occlusion dim",
+                        t3.show_anchors(),
+                        |s: &mut AppState| {
+                            let next = !s.tier3.show_anchors();
+                            s.tier3.set_show_anchors(next);
+                        },
+                    ))
+                    .child(postfx_toggle_row(
+                        "t3-toggle-helpers",
+                        "Debug Wireframe Helpers",
+                        "BoxHelper + LightHelper + BvhHelper [H]",
+                        t3.show_helpers(),
+                        |s: &mut AppState| {
+                            let next = !s.tier3.show_helpers();
+                            s.tier3.set_show_helpers(next);
+                            let cam = s.rig.camera(s.aspect());
+                            s.tier3.sync_overlays(&cam);
+                        },
+                    )),
+            )
+            .child(el().w_full().h(1.0).fill(subtle_border))
+            .child(hero_summary),
+    )
+}
+
+fn build_tier3_anchor_overlay(s: &AppState) -> El {
+    let [vw, vh] = s.viewport_size;
+    let cam = s.rig.camera(s.aspect());
+    let pins = s.tier3.project_anchors(&cam, vw, vh);
+
+    // Keep pins clear of the top bar (`y < 58`), bottom dock (`y > vh - 64`), and right-hand
+    // floating card (`x > vw - 332`).
+    let right_limit = (vw - 332.0).max(240.0);
+    let bottom_limit = (vh - 64.0).max(120.0);
+
+    let mut children = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let [sx, sy] = pin.screen;
+        if sx < 16.0 || sx > right_limit || sy < 58.0 || sy > bottom_limit {
+            continue;
+        }
+        let key_str = match pin.hero_index {
+            Some(idx) => format!("anchor-pin-{idx}"),
+            None => String::from("anchor-pin-backstage"),
+        };
+
+        let fill_alpha = if pin.occluded {
+            0.38
+        } else if pin.selected {
+            0.88
+        } else {
+            0.76
+        };
+        let border_col = if pin.occluded {
+            ui_color(0xffffff, 0.12)
+        } else if pin.selected {
+            ui_color(0xffcb52, 0.72)
+        } else {
+            ui_color(0xffe8af, 0.24)
+        };
+        let dot_col = if pin.occluded {
+            ui_color(0x64748b, 0.55)
+        } else if pin.selected {
+            ui_color(0xffcb52, 1.0)
+        } else {
+            ui_color(0x38bdf8, 0.95)
+        };
+        let title_col = if pin.occluded {
+            ui_color(0x94a3b8, 0.52)
+        } else if pin.selected {
+            ui_color(0xffe8a3, 1.0)
+        } else {
+            ui_color(0xf1f5f9, 0.94)
+        };
+        let badge_col = if pin.occluded {
+            ui_color(0x94a3b8, 0.45)
+        } else {
+            ui_color(0xffcb52, 0.90)
+        };
+
+        let left = (sx - 62.0).clamp(14.0, (right_limit - 128.0).max(14.0));
+        let top = (sy - 12.0).clamp(58.0, (bottom_limit - 24.0).max(58.0));
+
+        let mut pill = row()
+            .key(key_str)
+            .absolute(left, top)
+            .px(8.0)
+            .py(3.5)
+            .gap(5.5)
+            .center_y()
+            .radius(999.0)
+            .fill(ui_color(0x080a10, fill_alpha))
+            .border(1.0, border_col)
+            .child(el().size(5.5, 5.5).radius(2.75).fill(dot_col))
+            .child(
+                text(pin.label)
+                    .font(font_style(10.0, if pin.selected { 650.0 } else { 540.0 }))
+                    .color(title_col),
+            )
+            .child(
+                text(pin.badge)
+                    .font(font_style(8.8, 600.0))
+                    .color(badge_col),
+            );
+
+        if let Some(hero_idx) = pin.hero_index {
+            pill = occlude_3d(
+                pill.role("button")
+                    .label(format!("Select {} ({})", pin.label, pin.badge))
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(ui_color(0x141926, 0.92))
+                    .on_press(move |s: &mut AppState| s.select_tier3_hero(hero_idx)),
+            );
+        }
+
+        children.push(pill);
+    }
+
+    el().key("tier3-anchor-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .children(children)
+}
+
+fn stat_chip(key: &str, label: &str, value: String) -> El {
+    col()
+        .grow(1.0)
+        .w(0.0)
+        .px(6.0)
+        .py(4.5)
+        .gap(1.0)
+        .center()
+        .radius(8.0)
+        .fill(ui_color(0xffffff, 0.04))
+        .border(1.0, ui_color(0xffffff, 0.08))
+        .child(
+            text(value)
+                .key(key)
+                .font(font_style(11.5, 680.0))
+                .color(ui_color(0xffe69c, 1.0)),
+        )
+        .child(
+            text(label)
+                .font(font_style(8.8, 480.0))
+                .color(ui_color(0x98a1b2, 0.90)),
+        )
+}
+
+/// Floating obsidian-glass Rigid-Body Physics & 1.05M Zero-Copy Compute Arena card (Scene 6).
+fn build_tier4_arena_card(s: &AppState) -> El {
+    const T4_TRACK_W: f32 = 264.0;
+
+    let t4 = &s.tier4;
+    let subtle_border = ui_color(0xffffff, 0.10);
+    let fg = ui_color(0xf5f7fa, 1.0);
+    let fg_muted = ui_color(0x98a1b2, 0.92);
+
+    let p_count = t4.compute_particle_count();
+    let p_frac = slider_frac_from_compute_particles(p_count);
+    let compute_particles_slider = slider_widget(
+        "slider-compute-particles",
+        "Compute Particles",
+        format_particle_count(p_count as usize),
+        p_frac,
+        T4_TRACK_W,
+        |s: &mut AppState, frac| {
+            let count = compute_particles_from_slider_frac(frac);
+            s.tier4.set_compute_particle_count(count);
+            if count > 0 && !s.tier4.compute_particles_enabled() {
+                s.tier4.set_compute_particles_enabled(true);
+            }
+            s.refresh_cpu_render_stats();
+        },
+    );
+
+    let wind = t4.wind_strength();
+    let wind_frac = (wind / 2.5).clamp(0.0, 1.0);
+    let wind_slider = slider_widget(
+        "slider-cloth-wind",
+        "Cloth Wind Speed",
+        format!("{wind:.2}x"),
+        wind_frac,
+        T4_TRACK_W,
+        |s: &mut AppState, frac| {
+            s.tier4.set_wind_strength(frac * 2.5);
+        },
+    );
+
+    let telemetry_row = row()
+        .w_full()
+        .gap(5.0)
+        .child(stat_chip(
+            "t4-bodies",
+            "Bodies",
+            t4.body_count().to_string(),
+        ))
+        .child(stat_chip(
+            "t4-contacts",
+            "Contacts",
+            t4.active_contact_count().to_string(),
+        ))
+        .child(stat_chip(
+            "t4-joints",
+            "Joints",
+            t4.joint_count().to_string(),
+        ))
+        .child(stat_chip("t4-shots", "Shots", t4.shots_fired().to_string()));
+
+    let actions_row = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .key("btn-fire-cannon")
+                .role("button")
+                .label("Fire Cannon (Space)")
+                .grow(1.0)
+                .w(0.0)
+                .px(8.0)
+                .py(5.5)
+                .gap(5.5)
+                .center()
+                .radius(8.0)
+                .fill(ui_color(0xffcb52, 0.20))
+                .border(1.0, ui_color(0xffcb52, 0.58))
+                .hover_fill(ui_color(0xffcb52, 0.28))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut AppState| s.fire_tier4_cannon())
+                .child(
+                    text("Fire Cannon")
+                        .font(font_style(10.5, 640.0))
+                        .color(ui_color(0xffe8a3, 1.0)),
+                )
+                .child(keycap_pill("Space", true)),
+        )
+        .child(
+            row()
+                .key("btn-reset-arena")
+                .role("button")
+                .label("Reset Arena (R)")
+                .px(10.0)
+                .py(5.5)
+                .gap(5.0)
+                .center()
+                .radius(8.0)
+                .fill(ui_color(0xffffff, 0.05))
+                .border(1.0, subtle_border)
+                .hover_fill(ui_color(0xffffff, 0.10))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut AppState| s.reset_tier4_arena())
+                .child(text("Reset").font(font_style(10.5, 580.0)).color(fg))
+                .child(keycap_pill("R", false)),
+        );
+
+    occlude_3d(
+        col()
+            .key("tier4-arena-card")
+            .w(T4_TRACK_W + 28.0)
+            .px(14.0)
+            .py(9.5)
+            .gap(5.5)
+            .radius(15.0)
+            .fill(ui_color(0x090b10, 0.86))
+            .border(1.0, ui_color(0xffe8af, 0.20))
+            .box_shadow(glass_shadow())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text("Physics & 1M Compute Arena")
+                            .font(font_style(11.5, 680.0))
+                            .color(fg)
+                            .grow(1.0),
+                    )
+                    .child(
+                        row()
+                            .px(7.0)
+                            .py(2.0)
+                            .radius(999.0)
+                            .fill(ui_color(0x38bdf8, 0.16))
+                            .border(1.0, ui_color(0x38bdf8, 0.48))
+                            .child(
+                                text("Zero-Copy")
+                                    .font(font_style(9.2, 640.0))
+                                    .color(ui_color(0x7dd3fc, 1.0)),
+                            ),
+                    ),
+            )
+            .child(telemetry_row)
+            .child(actions_row)
+            .child(
+                text("Click anywhere in 3D to launch a cannonball at the towers.")
+                    .font(font_style(9.2, 440.0))
+                    .color(fg_muted),
+            )
+            .child(el().w_full().h(1.0).fill(subtle_border))
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(compute_particles_slider)
+                    .child(wind_slider),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.2)
+                    .child(postfx_toggle_row(
+                        "t4-toggle-particles",
+                        "1.05M Curl-Noise Particles",
+                        "Zero-copy STORAGE|VERTEX compute [G]",
+                        t4.compute_particles_enabled(),
+                        |s: &mut AppState| {
+                            let _ = s.tier4.toggle_compute_particles();
+                            s.refresh_cpu_render_stats();
+                        },
+                    ))
+                    .child(postfx_toggle_row(
+                        "t4-toggle-cloth",
+                        "48×32 GPU Spring Cloth",
+                        "12-neighbor Hooke banner + sphere [C]",
+                        t4.compute_cloth_enabled(),
+                        |s: &mut AppState| {
+                            let _ = s.tier4.toggle_compute_cloth();
+                            s.refresh_cpu_render_stats();
+                        },
+                    )),
+            ),
+    )
+}
+
 fn perf_stat_row(key: &str, label: &str, value: String) -> El {
     row()
         .w_full()
@@ -1828,20 +2731,40 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             |s: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
                 Phase::Down => {
                     s.last_drag = [0.0, 0.0];
+                    s.gizmo_dragging = false;
+                    if d.w > 1.0 && d.h > 1.0 {
+                        s.viewport_size = [d.w, d.h];
+                        if s.scene == SceneKind::Tier3Studio && !s.pan_mode {
+                            let cam = s.rig.camera(d.w / d.h);
+                            let ray = cam.screen_ray(d.x, d.y, d.w, d.h);
+                            if s.tier3.begin_gizmo_drag(&ray, &cam) {
+                                s.gizmo_dragging = true;
+                            }
+                        }
+                    }
                 }
                 Phase::Move => {
                     let frame_dx = d.dx - s.last_drag[0];
                     let frame_dy = d.dy - s.last_drag[1];
                     s.last_drag = [d.dx, d.dy];
 
-                    if s.pan_mode {
+                    if s.gizmo_dragging {
+                        if d.w > 1.0 && d.h > 1.0 {
+                            let cam = s.rig.camera(d.w / d.h);
+                            let ray = cam.screen_ray(d.x, d.y, d.w, d.h);
+                            let _ = s.tier3.update_gizmo_drag(&ray, &cam);
+                        }
+                    } else if s.pan_mode {
                         s.pan_drag(frame_dx, frame_dy, d.w, d.h);
                     } else {
                         s.orbit_drag(frame_dx, frame_dy);
                     }
                 }
                 Phase::Up => {
-                    if d.dx.hypot(d.dy) < CLICK_DRAG_THRESHOLD_PX && d.w > 1.0 && d.h > 1.0 {
+                    if s.gizmo_dragging {
+                        let _ = s.tier3.end_gizmo_drag();
+                        s.gizmo_dragging = false;
+                    } else if d.dx.hypot(d.dy) < CLICK_DRAG_THRESHOLD_PX && d.w > 1.0 && d.h > 1.0 {
                         s.click_at(d.x, d.y, d.w, d.h);
                     }
                 }
@@ -1857,9 +2780,9 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     let brand_pill = row()
         .key("brand-pill")
-        .px(13.0)
-        .py(7.0)
-        .gap(8.5)
+        .px(12.0)
+        .py(6.8)
+        .gap(8.0)
         .center_y()
         .radius(999.0)
         .fill(glass_bg)
@@ -1878,15 +2801,15 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(el().w(1.0).h(11.0).fill(subtle_border))
         .child(
             text("Zero-Copy 4× MSAA")
-                .font(font_style(11.0, 450.0))
+                .font(font_style(10.8, 450.0))
                 .color(fg_muted),
         );
 
     let switcher_pill = row()
         .key("scene-switcher")
         .px(4.0)
-        .py(4.0)
-        .gap(3.0)
+        .py(3.8)
+        .gap(2.5)
         .center_y()
         .radius(999.0)
         .fill(glass_bg)
@@ -1908,17 +2831,31 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         ))
         .child(scene_segment(
             "tab-tier1",
-            "Tier 1 Lab",
+            "Tier 1",
             "3",
             s.scene == SceneKind::Tier1Lab,
             |s: &mut AppState| s.set_scene(SceneKind::Tier1Lab),
         ))
         .child(scene_segment(
             "tab-tier2",
-            "Tier 2 Lab",
+            "Tier 2",
             "4",
             s.scene == SceneKind::Tier2Lab,
             |s: &mut AppState| s.set_scene(SceneKind::Tier2Lab),
+        ))
+        .child(scene_segment(
+            "tab-tier3",
+            "Tier 3",
+            "5",
+            s.scene == SceneKind::Tier3Studio,
+            |s: &mut AppState| s.set_scene(SceneKind::Tier3Studio),
+        ))
+        .child(scene_segment(
+            "tab-tier4",
+            "Tier 4",
+            "6",
+            s.scene == SceneKind::Tier4Arena,
+            |s: &mut AppState| s.set_scene(SceneKind::Tier4Arena),
         ));
 
     let status_dot_color = if s.show_perf_overlay {
@@ -1933,9 +2870,9 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .key("perf-status-pill")
         .role("button")
         .label(format!("{status_label} (F3 performance overlay)"))
-        .px(12.5)
-        .py(7.0)
-        .gap(7.5)
+        .px(11.5)
+        .py(6.8)
+        .gap(7.0)
         .center_y()
         .radius(999.0)
         .fill(if s.show_perf_overlay {
@@ -1961,7 +2898,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(
             text(status_label)
                 .key("perf-status-text")
-                .font(font_style(11.0, 580.0))
+                .font(font_style(10.8, 580.0))
                 .color(if s.show_perf_overlay {
                     ui_color(0xffe69c, 1.0)
                 } else {
@@ -1985,6 +2922,8 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         SceneKind::Materials => Some(build_materials_studio_card(s)),
         SceneKind::Tier1Lab => Some(build_tier1_lab_card(s)),
         SceneKind::Tier2Lab => Some(build_tier2_lab_card(s)),
+        SceneKind::Tier3Studio => Some(build_tier3_studio_card(s)),
+        SceneKind::Tier4Arena => Some(build_tier4_arena_card(s)),
         SceneKind::Sculpture => None,
     };
     let middle_area = match (s.show_perf_overlay, scene_card) {
@@ -2021,45 +2960,78 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .border(1.0, glass_border)
         .box_shadow(glass_shadow());
 
-    if s.scene == SceneKind::Sculpture {
-        dock = dock
-            .child(dock_action(
-                "btn-shatter",
-                "Shatter",
-                "X",
-                false,
-                |s: &mut AppState| s.trigger_shatter_all(),
-            ))
-            .child(dock_action(
-                "btn-rebuild",
-                "Rebuild",
-                "R",
-                shattered,
-                |s: &mut AppState| s.trigger_rebuild_or_wave(),
-            ))
-            .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-    } else if s.scene == SceneKind::Tier2Lab {
-        dock = dock
-            .child(dock_action(
-                "btn-rebuild",
-                "Crossfade",
-                "C",
-                false,
-                |s: &mut AppState| s.crossfade_tier2(),
-            ))
-            .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-    } else {
-        dock = dock
-            .child(dock_action(
-                "btn-rebuild",
-                "Pulse Wave",
-                "R",
-                false,
-                |s: &mut AppState| s.trigger_rebuild_or_wave(),
-            ))
-            .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+    match s.scene {
+        SceneKind::Sculpture => {
+            dock = dock
+                .child(dock_action(
+                    "btn-shatter",
+                    "Shatter",
+                    "X",
+                    false,
+                    |s: &mut AppState| s.trigger_shatter_all(),
+                ))
+                .child(dock_action(
+                    "btn-rebuild",
+                    "Rebuild",
+                    "R",
+                    shattered,
+                    |s: &mut AppState| s.trigger_rebuild_or_wave(),
+                ))
+                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+        }
+        SceneKind::Tier2Lab => {
+            dock = dock
+                .child(dock_action(
+                    "btn-rebuild",
+                    "Crossfade",
+                    "C",
+                    false,
+                    |s: &mut AppState| s.crossfade_tier2(),
+                ))
+                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+        }
+        SceneKind::Tier3Studio => {
+            dock = dock
+                .child(dock_action(
+                    "btn-rebuild",
+                    "Cycle HDR",
+                    "I",
+                    false,
+                    |s: &mut AppState| {
+                        let _ = s.tier3.cycle_env_preset();
+                    },
+                ))
+                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+        }
+        SceneKind::Tier4Arena => {
+            dock = dock
+                .child(dock_action(
+                    "btn-rebuild",
+                    "Cannon",
+                    "Space",
+                    false,
+                    |s: &mut AppState| s.fire_tier4_cannon(),
+                ))
+                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+        }
+        SceneKind::Materials | SceneKind::Tier1Lab => {
+            dock = dock
+                .child(dock_action(
+                    "btn-rebuild",
+                    "Pulse Wave",
+                    "R",
+                    false,
+                    |s: &mut AppState| s.trigger_rebuild_or_wave(),
+                ))
+                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+        }
     }
 
+    let turntable_shortcut = if s.scene == SceneKind::Tier4Arena {
+        "U"
+    } else {
+        "Space"
+    };
     dock = dock
         .child(dock_action(
             "btn-postfx",
@@ -2071,7 +3043,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(dock_action(
             "btn-turntable",
             "Turntable",
-            "Space",
+            turntable_shortcut,
             s.auto_orbit,
             |s: &mut AppState| s.auto_orbit = !s.auto_orbit,
         ))
@@ -2090,6 +3062,12 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             |s: &mut AppState| s.reset_camera(),
         ));
 
+    let anchor_layer = if s.scene == SceneKind::Tier3Studio {
+        build_tier3_anchor_overlay(s)
+    } else {
+        el()
+    };
+
     let hud_layer = col()
         .absolute(0.0, 0.0)
         .w_full()
@@ -2105,6 +3083,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(bg)
         .child(viewport)
+        .child(anchor_layer)
         .child(hud_layer)
 }
 
@@ -2131,6 +3110,14 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.set_scene(SceneKind::Tier2Lab);
             true
         }
+        Key::Text(k) if k == "5" => {
+            s.set_scene(SceneKind::Tier3Studio);
+            true
+        }
+        Key::Text(k) if k == "6" => {
+            s.set_scene(SceneKind::Tier4Arena);
+            true
+        }
         Key::Text(k) if k.eq_ignore_ascii_case("b") => {
             s.toggle_bloom();
             true
@@ -2152,7 +3139,41 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("c") => {
-            s.crossfade_tier2();
+            if s.scene == SceneKind::Tier4Arena {
+                let _ = s.tier4.toggle_compute_cloth();
+                s.refresh_cpu_render_stats();
+            } else {
+                s.crossfade_tier2();
+            }
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("g") && s.scene == SceneKind::Tier4Arena => {
+            let _ = s.tier4.toggle_compute_particles();
+            s.refresh_cpu_render_stats();
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("m") && s.scene == SceneKind::Tier3Studio => {
+            let next = next_gizmo_mode(s.tier3.gizmo_mode());
+            s.tier3.set_gizmo_mode(next);
+            let cam = s.rig.camera(s.aspect());
+            s.tier3.sync_overlays(&cam);
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("l") && s.scene == SceneKind::Tier3Studio => {
+            let _ = s.tier3.toggle_gizmo_space();
+            let cam = s.rig.camera(s.aspect());
+            s.tier3.sync_overlays(&cam);
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("h") && s.scene == SceneKind::Tier3Studio => {
+            let next = !s.tier3.show_helpers();
+            s.tier3.set_show_helpers(next);
+            let cam = s.rig.camera(s.aspect());
+            s.tier3.sync_overlays(&cam);
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("i") && s.scene == SceneKind::Tier3Studio => {
+            let _ = s.tier3.cycle_env_preset();
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("x") => {
@@ -2167,44 +3188,109 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.pan_mode = !s.pan_mode;
             true
         }
-        Key::Text(k) if k.eq_ignore_ascii_case("w") && s.scene == SceneKind::Tier1Lab => {
-            s.toggle_lab(LabToggle::Wireframe);
+        Key::Text(k) if k.eq_ignore_ascii_case("u") => {
+            s.auto_orbit = !s.auto_orbit;
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("w") => {
+            if s.scene == SceneKind::Tier3Studio {
+                s.tier3.set_gizmo_mode(GizmoMode::Translate);
+                let cam = s.rig.camera(s.aspect());
+                s.tier3.sync_overlays(&cam);
+                true
+            } else if s.scene == SceneKind::Tier1Lab {
+                s.toggle_lab(LabToggle::Wireframe);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("e") && s.scene == SceneKind::Tier3Studio => {
+            s.tier3.set_gizmo_mode(GizmoMode::Rotate);
+            let cam = s.rig.camera(s.aspect());
+            s.tier3.sync_overlays(&cam);
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("s") && s.scene == SceneKind::Tier3Studio => {
+            s.tier3.set_gizmo_mode(GizmoMode::Scale);
+            let cam = s.rig.camera(s.aspect());
+            s.tier3.sync_overlays(&cam);
             true
         }
         Key::Text(k) if k == "[" || k == "{" => {
-            if s.scene == SceneKind::Tier2Lab {
-                s.step_exposure(false, fine);
-            } else {
-                s.set_scene(SceneKind::Tier1Lab);
-                let next = step_light_count(s.lab.light_count(), false, fine);
-                s.set_lab_lights(next);
+            match s.scene {
+                SceneKind::Tier2Lab => s.step_exposure(false, fine),
+                SceneKind::Tier3Studio => {
+                    let step = if fine { 0.03 } else { 0.10 };
+                    s.tier3
+                        .set_skybox_blur((s.tier3.skybox_blur() - step).clamp(0.0, 1.0));
+                }
+                SceneKind::Tier4Arena => {
+                    let step = if fine { 0.05 } else { 0.20 };
+                    s.tier4
+                        .set_wind_strength((s.tier4.wind_strength() - step).clamp(0.0, 2.5));
+                }
+                _ => {
+                    s.set_scene(SceneKind::Tier1Lab);
+                    let next = step_light_count(s.lab.light_count(), false, fine);
+                    s.set_lab_lights(next);
+                }
             }
             true
         }
         Key::Text(k) if k == "]" || k == "}" => {
-            if s.scene == SceneKind::Tier2Lab {
-                s.step_exposure(true, fine);
-            } else {
-                s.set_scene(SceneKind::Tier1Lab);
-                let next = step_light_count(s.lab.light_count(), true, fine);
-                s.set_lab_lights(next);
+            match s.scene {
+                SceneKind::Tier2Lab => s.step_exposure(true, fine),
+                SceneKind::Tier3Studio => {
+                    let step = if fine { 0.03 } else { 0.10 };
+                    s.tier3
+                        .set_skybox_blur((s.tier3.skybox_blur() + step).clamp(0.0, 1.0));
+                }
+                SceneKind::Tier4Arena => {
+                    let step = if fine { 0.05 } else { 0.20 };
+                    s.tier4
+                        .set_wind_strength((s.tier4.wind_strength() + step).clamp(0.0, 2.5));
+                }
+                _ => {
+                    s.set_scene(SceneKind::Tier1Lab);
+                    let next = step_light_count(s.lab.light_count(), true, fine);
+                    s.set_lab_lights(next);
+                }
             }
             true
         }
         Key::Text(k) if k == "-" || k == "_" => {
-            s.set_scene(SceneKind::Tier1Lab);
-            let next = step_particle_count(s.lab.particle_count(), false, fine);
-            s.set_lab_particles(next);
+            if s.scene == SceneKind::Tier4Arena {
+                let next =
+                    step_compute_particle_count(s.tier4.compute_particle_count(), false, fine);
+                s.tier4.set_compute_particle_count(next);
+                s.refresh_cpu_render_stats();
+            } else {
+                s.set_scene(SceneKind::Tier1Lab);
+                let next = step_particle_count(s.lab.particle_count(), false, fine);
+                s.set_lab_particles(next);
+            }
             true
         }
         Key::Text(k) if k == "=" || k == "+" => {
-            s.set_scene(SceneKind::Tier1Lab);
-            let next = step_particle_count(s.lab.particle_count(), true, fine);
-            s.set_lab_particles(next);
+            if s.scene == SceneKind::Tier4Arena {
+                let next =
+                    step_compute_particle_count(s.tier4.compute_particle_count(), true, fine);
+                s.tier4.set_compute_particle_count(next);
+                s.refresh_cpu_render_stats();
+            } else {
+                s.set_scene(SceneKind::Tier1Lab);
+                let next = step_particle_count(s.lab.particle_count(), true, fine);
+                s.set_lab_particles(next);
+            }
             true
         }
         Key::Text(k) if k == " " => {
-            s.auto_orbit = !s.auto_orbit;
+            if s.scene == SceneKind::Tier4Arena {
+                s.fire_tier4_cannon();
+            } else {
+                s.auto_orbit = !s.auto_orbit;
+            }
             true
         }
         Key::Text(k) if k == "0" => {
@@ -2219,6 +3305,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 struct RelicCompositor {
     device_key: Option<DeviceKey>,
     viewport: Option<EmbeddedViewport>,
+    compute: Tier4ComputeGpu,
     active: bool,
 }
 
@@ -2231,10 +3318,24 @@ impl Compositor<AppState> for RelicCompositor {
         if self.device_key != Some(f.device_key()) {
             self.device_key = Some(f.device_key());
             self.viewport = Some(EmbeddedViewport::new(f.device));
+            self.compute.reset();
         }
 
-        f.rt.state.step(f.dt as f32);
+        if let Some((rect, _)) = f.rt.presented(VIEWPORT_KEY)
+            && rect[2] > 1.0
+            && rect[3] > 1.0
+        {
+            f.rt.state.viewport_size = [rect[2], rect[3]];
+        }
+
+        let dt = f.dt as f32;
+        f.rt.state.step(dt);
         self.active = f.rt.state.is_moving();
+
+        if f.rt.state.tier4_needs_gpu_reset {
+            f.rt.state.tier4_needs_gpu_reset = false;
+            self.compute.reset();
+        }
 
         let scale = f.rt.env.scale.max(1.0);
         let slot_px = f.rt.presented(VIEWPORT_KEY).map(|(rect, _)| {
@@ -2249,17 +3350,44 @@ impl Compositor<AppState> for RelicCompositor {
         };
 
         if let Some((px_w, px_h)) = slot_px {
-            let camera = f.rt.state.rig.camera(px_w as f32 / px_h.max(1) as f32);
+            let aspect = px_w as f32 / px_h.max(1) as f32;
+            let camera = f.rt.state.rig.camera(aspect);
+            if f.rt.state.scene == SceneKind::Tier3Studio {
+                f.rt.state.tier3.sync_overlays(&camera);
+            }
             viewport.set_post_processing(f.rt.state.active_postfx());
-            viewport.encode_frame(
+
+            let is_tier4 = f.rt.state.scene == SceneKind::Tier4Arena;
+            if is_tier4 {
+                let scene_formats = viewport.active_scene_formats();
+                self.compute.prepare_and_step(
+                    f.device,
+                    f.queue,
+                    f.encoder,
+                    scene_formats,
+                    &f.rt.state.tier4,
+                    dt,
+                );
+            }
+
+            let compute_ref = &self.compute;
+            let queue_ref = f.queue;
+            let tier4_ref = &f.rt.state.tier4;
+            let active_scene = f.rt.state.active_scene();
+
+            viewport.encode_frame_with_custom_draws(
                 f.device,
                 f.queue,
                 f.encoder,
-                f.rt.state.active_scene(),
+                active_scene,
                 &camera,
-                px_w,
-                px_h,
+                (px_w, px_h),
                 f.format,
+                |renderer, pass| {
+                    if is_tier4 {
+                        compute_ref.draw_into(queue_ref, renderer, pass, &camera, tier4_ref);
+                    }
+                },
             );
             f.rt.state.render_stats = snapshot_from_gpu_stats(viewport.stats());
         }
@@ -2286,6 +3414,7 @@ impl Compositor<AppState> for RelicCompositor {
     fn release_gpu(&mut self) {
         self.device_key = None;
         self.viewport = None;
+        self.compute.reset();
     }
 
     fn animating(&self) -> bool {
@@ -2378,6 +3507,40 @@ fn scene_tier2(s: &mut AppState) {
     s.refresh_cpu_render_stats();
 }
 
+fn scene_tier3(s: &mut AppState) {
+    s.set_scene(SceneKind::Tier3Studio);
+    let home = SceneKind::Tier3Studio.home_camera_with_hud(true);
+    s.rig
+        .snap_to(home.focus, home.yaw, home.pitch, home.distance);
+    if s.frame_stats.frames() <= 2 {
+        for _ in 0..60 {
+            s.frame_stats.record_frame(1.0 / 120.0);
+        }
+    }
+    s.step(1.0 / 120.0);
+    let cam = s.rig.camera(s.aspect());
+    s.tier3.sync_overlays(&cam);
+    s.refresh_cpu_render_stats();
+}
+
+fn scene_tier4(s: &mut AppState) {
+    s.set_scene(SceneKind::Tier4Arena);
+    let home = SceneKind::Tier4Arena.home_camera_with_hud(true);
+    s.rig
+        .snap_to(home.focus, home.yaw, home.pitch, home.distance);
+    // Only advance the rigid-body warmup once on initial snapshot entry so Rune's multi-pass
+    // UI snapshot harness observes a crisp, dynamic mid-impact pose.
+    if s.frame_stats.frames() <= 2 {
+        for _ in 0..36 {
+            s.tier4.step(1.0 / 60.0);
+        }
+        for _ in 0..60 {
+            s.frame_stats.record_frame(1.0 / 120.0);
+        }
+    }
+    s.refresh_cpu_render_stats();
+}
+
 fn initial_state() -> AppState {
     let mut s = AppState::default();
     if let Some(&cfg) = START_CONFIG.get() {
@@ -2439,6 +3602,8 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
             "--ui-snap" => cli.ui_snap = Some(it.next().ok_or("--ui-snap needs a PATH")?),
             "--tier1" => cli.scene = Some(SceneKind::Tier1Lab),
             "--tier2" => cli.scene = Some(SceneKind::Tier2Lab),
+            "--tier3" => cli.scene = Some(SceneKind::Tier3Studio),
+            "--tier4" => cli.scene = Some(SceneKind::Tier4Arena),
             "--postfx" => cli.postfx = Some(true),
             "--no-postfx" => cli.postfx = Some(false),
             "--lights" => {
@@ -2560,21 +3725,34 @@ fn run_headless_snap(
     cfg: StartupConfig,
     size: (u32, u32),
 ) -> Result<(), Box<dyn Error>> {
-    let gpu = GpuContext::headless()?;
+    let gpu = GpuContext::headless_compute()?;
     let target = OffscreenTarget::new(&gpu.device, size.0, size.1, TargetFormats::default());
     let mut renderer = Renderer::new(&gpu.device, target.formats());
+    let mut compute = Tier4ComputeGpu::default();
 
     let scene = cfg.scene.unwrap_or(SceneKind::Sculpture);
-    let mut state = AppState::default();
+    let mut state = AppState {
+        viewport_size: [size.0 as f32, size.1 as f32],
+        ..AppState::default()
+    };
     state.apply_startup(StartupConfig {
         scene: Some(scene),
         ..cfg
     });
-    for _ in 0..24 {
+    for _ in 0..32 {
         state.step(1.0 / 60.0);
     }
 
     let camera = state.rig.camera(target.aspect());
+    if state.scene == SceneKind::Tier3Studio {
+        state.tier3.sync_overlays(&camera);
+    }
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-rune-headless-snap"),
+        });
+
     if let Some(postfx_cfg) = state.active_postfx() {
         let mut composer = EffectComposer::with_config(
             &gpu.device,
@@ -2583,23 +3761,56 @@ fn run_headless_snap(
             target.formats().samples,
             postfx_cfg,
         );
-        renderer.render_with_composer(
+        if state.scene == SceneKind::Tier4Arena {
+            compute.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                composer.hdr_target().formats(),
+                &state.tier4,
+                1.0 / 60.0,
+            );
+        }
+        renderer.encode_with_composer_and_custom_draws(
             &mut composer,
             &gpu.device,
             &gpu.queue,
+            &mut encoder,
             state.active_scene(),
             &camera,
             &target,
+            |r, pass| {
+                if state.scene == SceneKind::Tier4Arena {
+                    compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
+                }
+            },
         );
     } else {
-        renderer.render(
+        if state.scene == SceneKind::Tier4Arena {
+            compute.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                target.formats(),
+                &state.tier4,
+                1.0 / 60.0,
+            );
+        }
+        renderer.encode_into_with_custom_draws(
             &gpu.device,
             &gpu.queue,
+            &mut encoder,
             state.active_scene(),
             &camera,
             &target,
+            |r, pass| {
+                if state.scene == SceneKind::Tier4Arena {
+                    compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
+                }
+            },
         );
     }
+    gpu.queue.submit([encoder.finish()]);
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     let png = encode_png(target.width(), target.height(), &rgba)?;
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -2607,12 +3818,12 @@ fn run_headless_snap(
     }
     std::fs::write(out, png)?;
     println!(
-        "wrote {} ({}x{}, scene={scene:?}, lights={}, particles={})",
+        "wrote {} ({}x{}, scene={scene:?}, draws={}, particles={})",
         out.display(),
         target.width(),
         target.height(),
-        state.lab.light_count(),
-        state.lab.particle_count(),
+        renderer.stats().draw_calls,
+        renderer.stats().particles,
     );
     Ok(())
 }
@@ -2622,7 +3833,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene 1|2|3|4] [--tier1] [--tier2] [--postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene 1|2|3|4|5|6] [--tier1] [--tier2] [--tier3] [--tier4] [--postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
             );
             std::process::exit(2);
         }
@@ -2654,6 +3865,8 @@ fn main() {
                 SceneKind::Materials => "materials",
                 SceneKind::Tier1Lab => "tier1",
                 SceneKind::Tier2Lab => "tier2",
+                SceneKind::Tier3Studio => "tier3",
+                SceneKind::Tier4Arena => "tier4",
             };
             rune_args.extend(["--scene".to_string(), name.to_string()]);
         }
@@ -2670,6 +3883,8 @@ fn main() {
             ("tier1", scene_tier1),
             ("tier1-wireframe", scene_tier1_wireframe),
             ("tier2", scene_tier2),
+            ("tier3", scene_tier3),
+            ("tier4", scene_tier4),
         ],
         ..AppSpec::new(
             "Relic × Rune — Zero-Copy 3D Studio",
@@ -2688,7 +3903,8 @@ fn main() {
 mod tests {
     use super::*;
     use relic_example_scenes::{
-        DEFAULT_LAB_LIGHTS, DEFAULT_LAB_PARTICLES, LAB_TORUS_RADIUS, LAB_TORUS_TUBE,
+        DEFAULT_COMPUTE_PARTICLES, DEFAULT_LAB_LIGHTS, DEFAULT_LAB_PARTICLES, LAB_TORUS_RADIUS,
+        LAB_TORUS_TUBE,
     };
     use rune::{Env, Runtime};
 
@@ -2910,7 +4126,6 @@ mod tests {
         let [rx, ry, rw, rh] = rect;
         let cam = rt.state.rig.camera(rw / rh);
 
-        // 1. Exact geometry: an axial ray straight through the open torus hole misses the torus.
         let hole = rt.state.lab.torus_hole_center();
         let axial = Ray {
             origin: hole + Vec3::Z * 6.0,
@@ -2922,7 +4137,6 @@ mod tests {
             "axial ray through the torus hole must miss the torus"
         );
 
-        // 2. Click through the hole in the viewport: the inspector reports floor/stage/miss, never Torus.
         let [hx, hy] = cam
             .project_to_screen(hole, rw, rh)
             .expect("torus hole projects into the viewport");
@@ -2933,7 +4147,6 @@ mod tests {
             assert_ne!(through.name, "Torus");
         }
 
-        // 3. Click the torus ring: exact triangle hit with face index, UV in [0,1], unit normal.
         let ring = rt.state.lab.torus_ring_point();
         let [tx, ty] = cam
             .project_to_screen(ring, rw, rh)
@@ -2980,7 +4193,6 @@ mod tests {
         assert!(rt.find("inspector-face").is_some());
         assert_eq!(rt.state.hovered_node, Some(torus));
 
-        // 4. Toggles — each one mutates the live `Scene` immediately.
         let sun_shadow = |rt: &Runtime<AppState>| rt.state.lab.scene.directional_light.cast_shadow;
         assert!(sun_shadow(&rt));
         click(&mut rt, "lab-toggle-shadows");
@@ -3145,6 +4357,14 @@ mod tests {
         assert_eq!(ui.ui_snap.as_deref(), Some("ui.png"));
         assert_eq!((ui.snap, ui.scene), (None, Some(SceneKind::Materials)));
         assert!(ui.perf);
+        assert_eq!(
+            parse_cli(args(&["--tier3"])).expect("tier3").scene,
+            Some(SceneKind::Tier3Studio)
+        );
+        assert_eq!(
+            parse_cli(args(&["--tier4"])).expect("tier4").scene,
+            Some(SceneKind::Tier4Arena)
+        );
         assert!(parse_cli(args(&["--size", "0x0"])).is_err());
     }
 
@@ -3169,7 +4389,6 @@ mod tests {
         click(&mut rt, "tab-tier1");
         assert_eq!(rt.state.scene, SceneKind::Tier1Lab);
 
-        // 1. Drag `slider-lights` to 0.0 -> 0 lights, then to 1.0 -> 128 lights!
         let (lrect, _) = rt
             .presented("slider-lights")
             .expect("slider-lights presented");
@@ -3190,7 +4409,6 @@ mod tests {
         assert_eq!(rt.state.lab.light_count(), MAX_LAB_LIGHTS);
         assert_eq!(rt.state.lab.scene.point_lights().len(), MAX_LAB_LIGHTS - 3);
 
-        // 2. Drag `slider-particles` to 0.0 -> 0 particles, mid -> fine range, 1.0 -> 250,000!
         let (prect, _) = rt
             .presented("slider-particles")
             .expect("slider-particles presented");
@@ -3211,7 +4429,6 @@ mod tests {
         assert_eq!(rt.state.lab.particle_count(), MAX_LAB_PARTICLES);
         assert_eq!(rt.state.lab.total_scene_particles(), MAX_LAB_PARTICLES);
 
-        // 3. Step 60 deterministic 120Hz frames and verify status pill readout!
         for _ in 0..60 {
             rt.state.step(1.0 / 120.0);
         }
@@ -3243,7 +4460,6 @@ mod tests {
         assert!(!rt.state.show_perf_overlay);
         assert!(rt.find("perf-overlay-card").is_none());
 
-        // 1. Click `"perf-status-pill"` -> opens `"perf-overlay-card"` with 60 sparkline bars.
         click(&mut rt, "perf-status-pill");
         assert!(rt.state.show_perf_overlay);
         assert!(rt.find("perf-overlay-card").is_some());
@@ -3254,7 +4470,6 @@ mod tests {
         assert!(rt.find("perf-triangles").is_some());
         assert!(rt.find("perf-caches").is_some());
 
-        // 2. Verify dragging on `"perf-overlay-card"` is occluded from orbiting the 3D camera!
         let (crect, _) = rt
             .presented("perf-overlay-card")
             .expect("perf-overlay-card presented");
@@ -3272,7 +4487,6 @@ mod tests {
             "perf-overlay-card must occlude 3D camera orbit drags"
         );
 
-        // 3. Press `F3` (`Key::Function(3)`) -> closes `"perf-overlay-card"`, pressing again reopens.
         rt.key(KeyEvent {
             key: Key::Function(3),
             mods: rune::Mods::default(),
@@ -3289,15 +4503,31 @@ mod tests {
         assert!(rt.state.show_perf_overlay);
         assert!(rt.find("perf-overlay-card").is_some());
 
-        // 4. Verify stacked F3 overlay + scene HUD card + bottom dock fit completely inside
-        //    1408x768 without clipping across all 4 scenes.
+        // Verify stacked F3 overlay + scene HUD card + top bar + bottom dock fit completely inside
+        // 1408x768 without clipping or overlapping across ALL 6 scenes!
         for (tab_key, card_key) in [
             ("tab-sculpture", None),
             ("tab-materials", Some("materials-floating-card")),
             ("tab-tier1", Some("lab-inspector-card")),
             ("tab-tier2", Some("tier2-studio-card")),
+            ("tab-tier3", Some("tier3-studio-card")),
+            ("tab-tier4", Some("tier4-arena-card")),
         ] {
             click(&mut rt, tab_key);
+            let (sw_rect, _) = rt
+                .presented("scene-switcher")
+                .expect("scene-switcher presented");
+            let (brand_rect, _) = rt.presented("brand-pill").expect("brand-pill presented");
+            let (status_rect, _) = rt
+                .presented("perf-status-pill")
+                .expect("perf-status-pill presented");
+            assert!(
+                brand_rect[0] + brand_rect[2] <= sw_rect[0]
+                    && sw_rect[0] + sw_rect[2] <= status_rect[0]
+                    && status_rect[0] + status_rect[2] <= 1408.0,
+                "{tab_key}: top bar pills overlapped or overflowed 1408px: brand={brand_rect:?}, switcher={sw_rect:?}, status={status_rect:?}"
+            );
+
             let (dock_rect, _) = rt
                 .presented("bottom-glass-dock")
                 .expect("bottom-glass-dock presented");
@@ -3348,7 +4578,6 @@ mod tests {
         assert!(rt.state.render_stats.culled_meshes > 0);
         assert!(rt.state.render_stats.active_lods > 0);
 
-        // 1. Toggle Bloom, SSAO, and FXAA via UI switches.
         click(&mut rt, "t2-toggle-bloom");
         assert!(!rt.state.postfx_config.bloom.enabled);
         click(&mut rt, "t2-toggle-bloom");
@@ -3364,7 +4593,6 @@ mod tests {
         click(&mut rt, "t2-toggle-fxaa");
         assert!(rt.state.postfx_config.fxaa);
 
-        // 2. Switch ToneMapping pills ACES -> AgX -> Reinhard -> None -> ACES.
         click(&mut rt, "tm-agx");
         assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::AgX);
         click(&mut rt, "tm-reinhard");
@@ -3374,7 +4602,6 @@ mod tests {
         click(&mut rt, "tm-aces");
         assert_eq!(rt.state.postfx_config.tone_mapping, ToneMapping::Aces);
 
-        // 3. Drag `"slider-exposure"` across `0.25..=2.50`.
         let (erect, _) = rt
             .presented("slider-exposure")
             .expect("slider-exposure presented");
@@ -3393,7 +4620,6 @@ mod tests {
             rt.state.postfx_config.exposure
         );
 
-        // 4. Click `"btn-crossfade"` and verify `AnimationMixer` state mutates live (`Sweep` -> `Pulse`).
         assert_eq!(rt.state.tier2.active_clip_name(), "Sweep");
         assert_eq!(rt.state.tier2.crossfade_count(), 0);
         let prev_action = rt.state.tier2.active_arm_action();
@@ -3418,9 +4644,184 @@ mod tests {
             "crossfade action weight must ramp up during step, got {pulse_weight}"
         );
 
-        // 5. Open F3 perf overlay in Scene 4 and verify `"perf-culled"` & `"perf-lods"` rows exist.
         click(&mut rt, "perf-status-pill");
         assert!(rt.find("perf-culled").is_some());
         assert!(rt.find("perf-lods").is_some());
+    }
+
+    #[test]
+    fn tier3_studio_gizmo_drag_selection_outlines_env_switcher_and_2d_anchor_pins_work() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        click(&mut rt, "tab-tier3");
+        assert_eq!(rt.state.scene, SceneKind::Tier3Studio);
+        // Settle SpringCamera to Tier 3 home preset.
+        for _ in 0..35 {
+            rt.state.step(0.05);
+        }
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("tier3-studio-card").is_some());
+        assert!(rt.state.tier3.hdr_roundtrip_verified());
+        assert!(rt.state.active_postfx().expect("postfx").outline.enabled);
+        assert_eq!(rt.state.render_stats.shadow_tiles, 9);
+
+        // 1. Floating 2D HUD anchor badges are projected onto the viewport (including the occluded
+        //    backstage beacon), and clicking `"anchor-pin-1"` selects Hero 1 (`Refractive Glass`)!
+        assert!(rt.find("anchor-pin-0").is_some());
+        assert!(rt.find("anchor-pin-1").is_some());
+        assert!(rt.find("anchor-pin-backstage").is_some());
+        click(&mut rt, "anchor-pin-1");
+        assert_eq!(rt.state.tier3.selected_hero(), Some(1));
+        assert_eq!(
+            rt.state.tier3.scene.outlined_nodes(),
+            &[rt.state.tier3.heroes()[1].node]
+        );
+
+        // 2. Dragging Hero 1's +X 3D TransformControls gizmo handle translates the Refractive Glass
+        //    sphere AND suppresses camera orbit!
+        let (vrect, _) = rt.presented(VIEWPORT_KEY).expect("viewport presented");
+        let [rx, ry, rw, rh] = vrect;
+        let cam = rt.state.rig.camera(rw / rh);
+        let glass_node = rt.state.tier3.heroes()[1].node;
+        let start_pos = rt.state.tier3.scene.world_position(glass_node);
+        let handle_len = rt.state.tier3.gizmo.gizmo_scale(start_pos, &cam);
+        let [gx, gy] = cam
+            .project_to_screen(start_pos + Vec3::X * (0.65 * handle_len), rw, rh)
+            .expect("+X gizmo handle projects");
+        let [gx2, gy2] = cam
+            .project_to_screen(start_pos + Vec3::X * (1.20 * handle_len), rw, rh)
+            .expect("+X drag target projects");
+
+        let yaw_before = rt.state.rig.yaw.target;
+        rt.pointer_down(rx + gx, ry + gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx + gx2, ry + gy2);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(rx + gx2, ry + gy2);
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            (rt.state.rig.yaw.target - yaw_before).abs() < 1e-5,
+            "gizmo handle drag must suppress camera orbit"
+        );
+        let end_pos = rt.state.tier3.scene.world_position(glass_node);
+        assert!(
+            end_pos.x > start_pos.x + 0.30,
+            "gizmo drag translated hero +X from {} to {}",
+            start_pos.x,
+            end_pos.x
+        );
+
+        // 3. Switch HDR environment pills, drag Skybox Blur slider, switch gizmo mode/space, and toggle helpers.
+        click(&mut rt, "t3-env-softbox");
+        assert_eq!(rt.state.tier3.env_preset(), Tier3EnvPreset::StudioSoftbox);
+        let (brect, _) = rt
+            .presented("slider-skybox-blur")
+            .expect("blur slider presented");
+        let bx = brect[0] + brect[2] * 0.70;
+        let by = brect[1] + brect[3] * 0.5;
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.tier3.skybox_blur() - 0.70).abs() < 0.03);
+
+        click(&mut rt, "t3-gizmo-rotate");
+        assert_eq!(rt.state.tier3.gizmo_mode(), GizmoMode::Rotate);
+        click(&mut rt, "t3-gizmo-space");
+        assert_eq!(rt.state.tier3.gizmo_space(), GizmoSpace::Local);
+        click(&mut rt, "t3-toggle-helpers");
+        assert!(rt.state.tier3.show_helpers());
+    }
+
+    #[test]
+    fn tier4_arena_cannonballs_smash_towers_and_1m_compute_controls_mutate_live() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        click(&mut rt, "tab-tier4");
+        assert_eq!(rt.state.scene, SceneKind::Tier4Arena);
+        for _ in 0..30 {
+            rt.state.rig.step(0.05);
+        }
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("tier4-arena-card").is_some());
+        assert_eq!(rt.state.render_stats.particles, DEFAULT_COMPUTE_PARTICLES);
+        assert!(rt.state.status_pill_label().contains("1.05M pts"));
+
+        // 1. Click `"btn-fire-cannon"` and click in 3D viewport to launch cannonballs that displace
+        //    the 5-tier Citadel masonry tower!
+        let citadel_top = *rt.state.tier4.citadel_blocks().last().expect("citadel top");
+        let top_before = rt
+            .state
+            .tier4
+            .physics
+            .body(citadel_top)
+            .expect("body")
+            .position;
+        click(&mut rt, "btn-fire-cannon");
+        assert_eq!(rt.state.tier4.shots_fired(), 1);
+
+        // Also click directly in the 3D viewport left-center area (`x = 520, y = 380`).
+        rt.pointer_down(520.0, 380.0);
+        rt.pointer_up(520.0, 380.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tier4.shots_fired(), 2);
+
+        for _ in 0..45 {
+            rt.state.step(1.0 / 60.0);
+        }
+        rt.frame(1.0 / 60.0);
+        let top_after = rt
+            .state
+            .tier4
+            .physics
+            .body(citadel_top)
+            .expect("body")
+            .position;
+        assert!(
+            top_after.distance(top_before) > 0.20,
+            "cannonball must topple Citadel blocks (before={top_before:?}, after={top_after:?})"
+        );
+
+        // 2. Drag `"slider-compute-particles"` and `"slider-cloth-wind"`, toggle compute switches,
+        //    and click `"btn-reset-arena"`.
+        let (cprect, _) = rt
+            .presented("slider-compute-particles")
+            .expect("compute particle slider");
+        let cpy = cprect[1] + cprect[3] * 0.5;
+        rt.pointer_down(cprect[0] + cprect[2] * 0.5, cpy);
+        rt.pointer_up(cprect[0] + cprect[2] * 0.5, cpy);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.tier4.compute_particle_count() > 100_000
+                && rt.state.tier4.compute_particle_count() < 400_000
+        );
+
+        click(&mut rt, "t4-toggle-particles");
+        assert!(!rt.state.tier4.compute_particles_enabled());
+        assert_eq!(rt.state.render_stats.particles, 0);
+        click(&mut rt, "t4-toggle-particles");
+        assert!(rt.state.tier4.compute_particles_enabled());
+
+        click(&mut rt, "t4-toggle-cloth");
+        assert!(!rt.state.tier4.compute_cloth_enabled());
+        click(&mut rt, "t4-toggle-cloth");
+        assert!(rt.state.tier4.compute_cloth_enabled());
+
+        click(&mut rt, "btn-reset-arena");
+        assert_eq!(rt.state.tier4.shots_fired(), 0);
     }
 }

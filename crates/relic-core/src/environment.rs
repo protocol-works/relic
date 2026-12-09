@@ -862,6 +862,20 @@ impl EnvironmentConfig {
     }
 }
 
+impl From<EnvironmentMap> for EnvironmentConfig {
+    #[inline]
+    fn from(map: EnvironmentMap) -> Self {
+        Self::new(map)
+    }
+}
+
+impl From<Arc<EnvironmentMap>> for EnvironmentConfig {
+    #[inline]
+    fn from(map: Arc<EnvironmentMap>) -> Self {
+        Self::from_arc(map)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
