@@ -40,7 +40,7 @@ relic-physics = { path = "crates/relic-physics", version = "0.1.0-dev" }
 relic-render = { path = "crates/relic-render", version = "0.1.0-dev" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
-glam = "0.29"
+glam = "0.34"
 png = "0.18"
 pollster = "1"
 wgpu = { version = "~30.0.1", default-features = false }
