@@ -418,6 +418,13 @@ impl Geometry {
         Self::Custom(Arc::new(mesh))
     }
 
+    /// Wraps an already reference-counted [`MeshData`] (such as one memoized via [`crate::Cx3d::mesh_with`])
+    /// without cloning vertices or indices.
+    #[inline]
+    pub fn from_shared(mesh: Arc<MeshData>) -> Self {
+        Self::Custom(mesh)
+    }
+
     /// Analytic `O(1)` local-space bounding box for parametric shapes, or [`MeshData::local_aabb`]
     /// for [`Self::Custom`].
     pub fn local_aabb(&self) -> Option<Aabb> {
@@ -507,6 +514,20 @@ impl Geometry {
             } => capsule_mesh(*radius, *length, *cap_segments, *radial_segments),
             Self::Custom(data) => (**data).clone(),
         }
+    }
+}
+
+impl From<MeshData> for Geometry {
+    #[inline]
+    fn from(mesh: MeshData) -> Self {
+        Self::custom(mesh)
+    }
+}
+
+impl From<Arc<MeshData>> for Geometry {
+    #[inline]
+    fn from(mesh: Arc<MeshData>) -> Self {
+        Self::Custom(mesh)
     }
 }
 

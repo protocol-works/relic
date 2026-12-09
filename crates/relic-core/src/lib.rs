@@ -15,6 +15,7 @@
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
 //! * [`TransformControls`] / [`DecalGeometry`] / [`BoxHelper`] / [`SkeletonHelper`] / [`LightHelper`] / [`BvhHelper`] / [`AnchorProjection`] — interactive 3D gizmos, BVH-projected surface decals, debug helpers, and depth-tested 3D-to-2D UI anchors.
+//! * [`SceneReconciler`] / [`SceneView`] / [`Node3d`] / [`Cx3d`] / [`Key3d`] — Rune-style declarative 3D view tree, keyed memoization, and pointer event dispatch.
 //! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
@@ -65,6 +66,7 @@ pub mod raycast;
 pub mod scene;
 pub mod skin;
 pub mod texture;
+pub mod view;
 pub mod world;
 
 pub use animation::{
@@ -115,6 +117,10 @@ pub use skin::{
     normalize_skin_weights,
 };
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
+pub use view::{
+    CameraView, Cx3d, HitEvent, Key3d, Node3d, SceneReconciler, SceneView, group3d, lines3d, lod3d,
+    mesh3d, point_light3d, points3d, scene3d, shader_mesh3d, spot_light3d, sprite3d,
+};
 pub use world::{
     AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points,
     PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry,

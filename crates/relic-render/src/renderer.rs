@@ -3321,6 +3321,289 @@ impl EmbeddedViewport {
     }
 }
 
+#[derive(Debug)]
+struct ViewportSlotEntry {
+    viewport: EmbeddedViewport,
+    last_used_frame: u64,
+    rendered_in_current_frame: bool,
+}
+
+/// Multi-slot [`EmbeddedViewport`] manager for UI compositors (such as Rune) hosting multiple 3D
+/// viewports (`slot: u32`) inside a single window (e.g. main 3D editor + material preview card +
+/// minimap).
+///
+/// [`ViewportPool`] can be constructed before a [`wgpu::Device`] exists: per-slot GPU targets,
+/// renderers, and HDR [`EffectComposer`]s are created lazily on first [`Self::encode_slot`] or
+/// [`Self::viewport_mut`] call, inherit a default-on [`PostProcessConfig`] (overridable per slot),
+/// evict idle slots automatically via [`Self::begin_frame`] + [`Self::evict_unused`], aggregate
+/// [`RenderStats`] across active slots, and drop cleanly on [`Self::release_gpu`].
+#[derive(Debug)]
+pub struct ViewportPool {
+    formats: TargetFormats,
+    default_post_config: Option<PostProcessConfig>,
+    slot_post_overrides: HashMap<u32, Option<PostProcessConfig>>,
+    slots: HashMap<u32, ViewportSlotEntry>,
+    frame: u64,
+}
+
+impl Default for ViewportPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewportPool {
+    /// Creates an empty viewport pool using [`TargetFormats::default`] and default-enabled HDR
+    /// post-processing (`Some(PostProcessConfig::default())`).
+    pub fn new() -> Self {
+        Self::with_formats(TargetFormats::default())
+    }
+
+    /// Creates an empty viewport pool with explicit offscreen [`TargetFormats`] and default-enabled
+    /// HDR post-processing (`Some(PostProcessConfig::default())`).
+    pub fn with_formats(formats: TargetFormats) -> Self {
+        Self {
+            formats,
+            default_post_config: Some(PostProcessConfig::default()),
+            slot_post_overrides: HashMap::new(),
+            slots: HashMap::new(),
+            frame: 0,
+        }
+    }
+
+    /// Offscreen [`TargetFormats`] used for newly created viewport slots.
+    #[inline]
+    pub fn formats(&self) -> TargetFormats {
+        self.formats
+    }
+
+    /// Default [`PostProcessConfig`] inherited by slots without a per-slot override.
+    #[inline]
+    pub fn default_post_processing(&self) -> Option<&PostProcessConfig> {
+        self.default_post_config.as_ref()
+    }
+
+    /// Sets or disables (`None`) the default HDR [`PostProcessConfig`] inherited by all slots that
+    /// do not have an explicit [`Self::set_slot_post_processing`] override.
+    pub fn set_default_post_processing(&mut self, config: Option<PostProcessConfig>) {
+        self.default_post_config = config;
+        for (&slot_id, entry) in &mut self.slots {
+            if !self.slot_post_overrides.contains_key(&slot_id) {
+                entry.viewport.set_post_processing(config);
+            }
+        }
+    }
+
+    /// Overrides HDR post-processing for `slot` (`Some(cfg)` to enable/customize, or `None` to
+    /// disable post-processing on `slot` even when [`Self::default_post_processing`] is `Some`).
+    pub fn set_slot_post_processing(&mut self, slot: u32, config: Option<PostProcessConfig>) {
+        self.slot_post_overrides.insert(slot, config);
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.viewport.set_post_processing(config);
+        }
+    }
+
+    /// Removes any per-slot post-processing override on `slot`, reverting it to
+    /// [`Self::default_post_processing`].
+    pub fn clear_slot_post_processing_override(&mut self, slot: u32) {
+        self.slot_post_overrides.remove(&slot);
+        let fallback = self.default_post_config;
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.viewport.set_post_processing(fallback);
+        }
+    }
+
+    /// Effective [`PostProcessConfig`] currently configured for `slot`.
+    #[inline]
+    pub fn slot_post_processing(&self, slot: u32) -> Option<PostProcessConfig> {
+        self.slot_post_overrides
+            .get(&slot)
+            .copied()
+            .unwrap_or(self.default_post_config)
+    }
+
+    /// Number of GPU-allocated viewport slots currently held in the pool.
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns `true` if `slot` currently holds an allocated [`EmbeddedViewport`].
+    #[inline]
+    pub fn has_slot(&self, slot: u32) -> bool {
+        self.slots.contains_key(&slot)
+    }
+
+    /// Read-only access to `slot`'s [`EmbeddedViewport`], if already allocated on the GPU.
+    #[inline]
+    pub fn viewport(&self, slot: u32) -> Option<&EmbeddedViewport> {
+        self.slots.get(&slot).map(|entry| &entry.viewport)
+    }
+
+    /// Returns mutable access to `slot`'s [`EmbeddedViewport`], creating it lazily on `device`
+    /// with its effective [`PostProcessConfig`] if it does not exist yet.
+    pub fn viewport_mut(&mut self, device: &wgpu::Device, slot: u32) -> &mut EmbeddedViewport {
+        let formats = self.formats;
+        let effective_post = self.slot_post_processing(slot);
+        let frame = self.frame;
+        let entry = self.slots.entry(slot).or_insert_with(|| {
+            let mut viewport = EmbeddedViewport::with_formats(device, formats);
+            viewport.set_post_processing(effective_post);
+            ViewportSlotEntry {
+                viewport,
+                last_used_frame: frame,
+                rendered_in_current_frame: false,
+            }
+        });
+        &mut entry.viewport
+    }
+
+    /// Advances the pool's frame counter and resets per-frame active markers before encoding slots
+    /// for a new compositor frame.
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        for entry in self.slots.values_mut() {
+            entry.rendered_in_current_frame = false;
+        }
+    }
+
+    /// Evicts every GPU viewport slot that has not been encoded within the last `max_idle_frames`
+    /// frames (`frame - last_used_frame > max_idle_frames`).
+    pub fn evict_unused(&mut self, max_idle_frames: u64) {
+        let current_frame = self.frame;
+        self.slots.retain(|_, entry| {
+            current_frame.saturating_sub(entry.last_used_frame) <= max_idle_frames
+        });
+    }
+
+    /// Lazily allocates/resizes `slot` to `pixel_size` and encodes `scene` from `camera` (including
+    /// shadows and configured HDR post-processing) onto `encoder`.
+    pub fn encode_slot(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+    ) {
+        self.encode_slot_with_custom_draws(
+            slot,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            pixel_size,
+            destination_format,
+            |_, _| {},
+        );
+    }
+
+    /// Like [`Self::encode_slot`], invoking `custom_draws(renderer, &mut pass)` inside `slot`'s
+    /// active 3D scene render pass before MSAA resolve / HDR post-processing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slot + explicit wgpu device/queue/encoder/scene/camera/size/format + custom draw closure"
+    )]
+    pub fn encode_slot_with_custom_draws(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+    ) {
+        let frame = self.frame;
+        let _ = self.viewport_mut(device, slot);
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.last_used_frame = frame;
+            entry.rendered_in_current_frame = true;
+            entry.viewport.encode_frame_with_custom_draws(
+                device,
+                queue,
+                encoder,
+                scene,
+                camera,
+                pixel_size,
+                destination_format,
+                custom_draws,
+            );
+        }
+    }
+
+    /// Composites `slot`'s most recently encoded 3D texture into `rect = [x, y, w, h]` (physical
+    /// pixels, top-left origin) of `pass` (`surface_size = [width, height]` physical pixels).
+    ///
+    /// Returns `false` if `slot` has not been encoded yet (or was evicted / released).
+    pub fn blit_slot(
+        &self,
+        slot: u32,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        rect: [f32; 4],
+        surface_size: [f32; 2],
+        destination_format: wgpu::TextureFormat,
+        encode_srgb: bool,
+    ) -> bool {
+        let Some(entry) = self.slots.get(&slot) else {
+            return false;
+        };
+        entry.viewport.blit(
+            queue,
+            pass,
+            rect,
+            surface_size,
+            destination_format,
+            encode_srgb,
+        )
+    }
+
+    /// Latest [`RenderStats`] recorded for `slot`, or `None` if `slot` is not currently allocated.
+    #[inline]
+    pub fn slot_stats(&self, slot: u32) -> Option<RenderStats> {
+        self.slots.get(&slot).map(|entry| entry.viewport.stats())
+    }
+
+    /// Sums [`RenderStats`] (`draw_calls`, `instances`, `triangles`, `particles`, etc.) across all
+    /// active slots encoded during the current frame.
+    pub fn total_stats(&self) -> RenderStats {
+        let mut total = RenderStats::default();
+        for entry in self.slots.values() {
+            if !entry.rendered_in_current_frame {
+                continue;
+            }
+            let s = entry.viewport.stats();
+            total.draw_calls = total.draw_calls.saturating_add(s.draw_calls);
+            total.instances = total.instances.saturating_add(s.instances);
+            total.culled_meshes = total.culled_meshes.saturating_add(s.culled_meshes);
+            total.active_lods = total.active_lods.saturating_add(s.active_lods);
+            total.triangles = total.triangles.saturating_add(s.triangles);
+            total.active_lights = total.active_lights.saturating_add(s.active_lights);
+            total.shadow_tiles = total.shadow_tiles.saturating_add(s.shadow_tiles);
+            total.particles = total.particles.saturating_add(s.particles);
+            total.sprites = total.sprites.saturating_add(s.sprites);
+            total.lines = total.lines.saturating_add(s.lines);
+            total.cached_batches = total.cached_batches.saturating_add(s.cached_batches);
+            total.cached_textures = total.cached_textures.saturating_add(s.cached_textures);
+        }
+        total
+    }
+
+    /// Releases all GPU-allocated per-slot [`EmbeddedViewport`]s (for example when a host UI
+    /// compositor's `wgpu::Device` / `DeviceKey` changes), preserving configured target formats and
+    /// post-processing defaults/overrides for future frames.
+    pub fn release_gpu(&mut self) {
+        self.slots.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3388,5 +3671,41 @@ mod tests {
         };
         assert!((center - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
         assert!((radius - 3.0_f32.sqrt()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn viewport_pool_pre_device_postfx_defaults_and_slot_overrides_work() {
+        let mut pool = ViewportPool::new();
+        assert_eq!(pool.slot_count(), 0);
+        assert_eq!(
+            pool.default_post_processing(),
+            Some(&PostProcessConfig::default())
+        );
+        assert_eq!(
+            pool.slot_post_processing(1),
+            Some(PostProcessConfig::default())
+        );
+        assert_eq!(pool.slot_stats(1), None);
+        assert_eq!(pool.total_stats(), RenderStats::default());
+
+        // Disable post-processing on minimap slot 2 while customizing hero slot 1.
+        let custom = PostProcessConfig::new()
+            .with_exposure(1.35)
+            .with_fxaa(false);
+        pool.set_slot_post_processing(1, Some(custom));
+        pool.set_slot_post_processing(2, None);
+        assert_eq!(pool.slot_post_processing(1), Some(custom));
+        assert_eq!(pool.slot_post_processing(2), None);
+
+        // Clearing slot 2's override restores inheritance from default_post_processing.
+        pool.clear_slot_post_processing_override(2);
+        assert_eq!(
+            pool.slot_post_processing(2),
+            Some(PostProcessConfig::default())
+        );
+
+        pool.set_default_post_processing(None);
+        assert_eq!(pool.slot_post_processing(2), None);
+        assert_eq!(pool.slot_post_processing(1), Some(custom));
     }
 }

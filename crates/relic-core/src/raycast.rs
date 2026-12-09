@@ -8,6 +8,7 @@ use glam::{IVec3, Mat4, Vec2, Vec3};
 
 use crate::camera::Ray;
 use crate::geometry::MeshData;
+use crate::scene::NodeId;
 
 /// An axis-aligned bounding box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -517,7 +518,7 @@ impl<T> Collider<T> {
 
 /// A raycast result from a [`Raycaster`] or [`crate::Scene::pick`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RayHit<T> {
+pub struct RayHit<T = NodeId> {
     /// Tag of the collider that won.
     pub tag: T,
     /// Distance along the ray.

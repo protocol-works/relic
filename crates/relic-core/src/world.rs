@@ -998,6 +998,7 @@ pub struct Scene {
     point_lights: Vec<PointLight>,
     spot_lights: Vec<SpotLight>,
     outlined_nodes: Vec<NodeId>,
+    removed_morph_epoch: u64,
     /// **Linear** RGB background clear color.
     pub background: [f32; 3],
     /// Ambient fill light.
@@ -1041,6 +1042,7 @@ impl Scene {
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
             outlined_nodes: Vec::new(),
+            removed_morph_epoch: 0,
             background: srgb_to_linear(hex_rgb(0x07080b)),
             ambient_light: AmbientLight::default(),
             hemisphere_light: None,
@@ -1262,6 +1264,13 @@ impl Scene {
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
         }
+        let morph_generation = if !mesh.morph_targets.is_empty() && self.removed_morph_epoch > 0 {
+            let epoch = self.removed_morph_epoch;
+            self.removed_morph_epoch = self.removed_morph_epoch.wrapping_add(1).max(1);
+            epoch
+        } else {
+            0
+        };
         self.meshes.push(MeshEntry {
             node,
             geometry: mesh.geometry,
@@ -1269,12 +1278,80 @@ impl Scene {
             shader: mesh.shader,
             morph_targets: mesh.morph_targets,
             morph_weights: mesh.morph_weights,
-            morph_generation: 0,
+            morph_generation,
             pickable: mesh.pickable,
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
         });
+    }
+
+    pub(crate) fn update_mesh_on_node(&mut self, node: NodeId, mut mesh: Mesh) -> bool {
+        let Some(entry) = self.meshes.iter_mut().find(|m| m.node == node) else {
+            return false;
+        };
+        if !mesh.morph_targets.is_empty() {
+            mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
+        }
+        let targets_same = Arc::ptr_eq(&entry.morph_targets, &mesh.morph_targets)
+            || entry.morph_targets == mesh.morph_targets;
+        let geom_same = entry.geometry == mesh.geometry;
+        entry.geometry = mesh.geometry;
+        entry.material = mesh.material;
+        entry.shader = mesh.shader;
+        entry.pickable = mesh.pickable;
+        entry.cast_shadow = mesh.cast_shadow;
+        entry.receive_shadow = mesh.receive_shadow;
+        entry.frustum_culled = mesh.frustum_culled;
+        if !targets_same {
+            entry.morph_targets = mesh.morph_targets;
+            entry.morph_generation = entry.morph_generation.wrapping_add(1);
+        } else if !geom_same && !entry.morph_targets.is_empty() {
+            entry.morph_generation = entry.morph_generation.wrapping_add(1);
+        }
+        apply_morph_weights_update(
+            entry.morph_targets.len(),
+            &mut entry.morph_weights,
+            &mesh.morph_weights,
+            &mut entry.morph_generation,
+        );
+        true
+    }
+
+    /// Removes `id` from the scene graph along with any attached [`MeshEntry`],
+    /// [`SkinnedMeshEntry`], [`LodEntry`], [`SpriteEntry`], [`LineEntry`], [`PointsEntry`], and
+    /// selection outline entry.
+    ///
+    /// Direct children of `id` remain in the scene detached as root nodes. Returns `false` if `id`
+    /// is unknown or was already removed.
+    pub fn remove_node(&mut self, id: NodeId) -> bool {
+        if !self.graph.remove(id) {
+            return false;
+        }
+        let mut max_removed_morph = None;
+        self.meshes.retain(|m| {
+            if m.node == id {
+                if !m.morph_targets.is_empty() {
+                    max_removed_morph = Some(
+                        max_removed_morph
+                            .map_or(m.morph_generation, |cur: u64| cur.max(m.morph_generation)),
+                    );
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(epoch) = max_removed_morph {
+            self.removed_morph_epoch = self.removed_morph_epoch.max(epoch).wrapping_add(1).max(1);
+        }
+        self.skinned_meshes.retain(|s| s.node != id);
+        self.lods.retain(|l| l.node != id);
+        self.sprites.retain(|s| s.node != id);
+        self.lines.retain(|l| l.node != id);
+        self.points.retain(|p| p.node != id);
+        let _ = self.remove_outlined_node(id);
+        true
     }
 
     /// Adds a root [`SkinnedMesh`] and returns its [`NodeId`].

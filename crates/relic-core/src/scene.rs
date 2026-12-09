@@ -1,6 +1,8 @@
 //! Hierarchical scene graph: [`Transform`], [`SceneNode`], and an arena-backed [`SceneGraph`]
 //! composing parent → child world matrices (the same model as Three.js `Object3D` / `Group`).
 
+use std::collections::BTreeSet;
+
 use glam::{Mat4, Quat, Vec3};
 
 /// Local translation / rotation / scale plus a visibility flag.
@@ -118,12 +120,15 @@ pub struct SceneNode {
 
 /// Arena-allocated parent → child scene graph.
 ///
-/// Parents are always created before children, so the arena order is a valid
-/// topological order and world matrices can be computed in a single forward sweep
-/// ([`SceneGraph::world_matrices`]).
+/// Parents are always created before children (`parent.index() < child.index()`), so the arena
+/// order is a valid topological order and world matrices can be computed in a single forward sweep
+/// ([`SceneGraph::world_matrices`]). Removed node slots ([`SceneGraph::remove`]) are recycled for
+/// future nodes whose parent precedes the freed index.
 #[derive(Clone, Debug, Default)]
 pub struct SceneGraph {
-    nodes: Vec<SceneNode>,
+    slots: Vec<Option<SceneNode>>,
+    free_slots: BTreeSet<usize>,
+    live_count: usize,
 }
 
 impl SceneGraph {
@@ -132,19 +137,21 @@ impl SceneGraph {
         Self::default()
     }
 
-    /// Number of nodes.
+    /// Number of live nodes currently in the graph.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.live_count
     }
 
-    /// Whether the graph has no nodes.
+    /// Whether the graph has no live nodes.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.live_count == 0
     }
 
     /// Removes every node, invalidating all [`NodeId`]s.
     pub fn clear(&mut self) {
-        self.nodes.clear();
+        self.slots.clear();
+        self.free_slots.clear();
+        self.live_count = 0;
     }
 
     /// Adds a root node.
@@ -163,33 +170,105 @@ impl SceneGraph {
         name: impl Into<String>,
         transform: Transform,
     ) -> NodeId {
-        let parent = (parent.0 < self.nodes.len()).then_some(parent);
+        let parent = self.node(parent).is_some().then_some(parent);
         self.push(name.into(), parent, transform)
     }
 
     fn push(&mut self, name: String, parent: Option<NodeId>, transform: Transform) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(SceneNode {
+        let min_index = parent.map_or(0, |p| p.0 + 1);
+        let node = SceneNode {
             name,
             parent,
             transform,
-        });
+        };
+        self.live_count += 1;
+        if let Some(reuse_idx) = self.free_slots.range(min_index..).next().copied() {
+            self.free_slots.remove(&reuse_idx);
+            if let Some(slot) = self.slots.get_mut(reuse_idx) {
+                *slot = Some(node);
+                return NodeId(reuse_idx);
+            }
+        }
+        let id = NodeId(self.slots.len());
+        self.slots.push(Some(node));
         id
+    }
+
+    /// Removes `id` from the graph, detaching any direct children so they become roots, and
+    /// reclaims its arena slot for future nodes whose parent precedes `id`.
+    ///
+    /// Returns `false` if `id` is unknown or was already removed.
+    pub fn remove(&mut self, id: NodeId) -> bool {
+        let Some(slot) = self.slots.get_mut(id.0) else {
+            return false;
+        };
+        if slot.take().is_none() {
+            return false;
+        }
+        self.live_count = self.live_count.saturating_sub(1);
+        for child_slot in self.slots.iter_mut().skip(id.0 + 1) {
+            if let Some(child) = child_slot
+                && child.parent == Some(id)
+            {
+                child.parent = None;
+            }
+        }
+        self.free_slots.insert(id.0);
+        while self.slots.last().is_some_and(Option::is_none) {
+            let popped_idx = self.slots.len() - 1;
+            self.slots.pop();
+            self.free_slots.remove(&popped_idx);
+        }
+        true
+    }
+
+    /// Updates `id`'s debug name in place; returns `false` if `id` is unknown.
+    pub fn set_name(&mut self, id: NodeId, name: impl AsRef<str>) -> bool {
+        let Some(Some(node)) = self.slots.get_mut(id.0) else {
+            return false;
+        };
+        let new_name = name.as_ref();
+        if node.name != new_name {
+            node.name.clear();
+            node.name.push_str(new_name);
+        }
+        true
+    }
+
+    /// Reparents `id` to `parent` in place when doing so preserves the arena's topological order
+    /// (`parent` is `None`, or `parent` is live and `parent.index() < id.index()`).
+    ///
+    /// Returns `false` without mutating the graph if `id` is unknown, `parent` is unknown, or
+    /// `parent.index() >= id.index()`.
+    pub fn set_parent(&mut self, id: NodeId, parent: Option<NodeId>) -> bool {
+        if let Some(p) = parent
+            && (p.0 >= id.0 || self.node(p).is_none())
+        {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.0) else {
+            return false;
+        };
+        node.parent = parent;
+        true
     }
 
     /// Looks up a node.
     pub fn node(&self, id: NodeId) -> Option<&SceneNode> {
-        self.nodes.get(id.0)
+        self.slots.get(id.0).and_then(Option::as_ref)
     }
 
     /// Looks up a node's transform mutably.
     pub fn transform_mut(&mut self, id: NodeId) -> Option<&mut Transform> {
-        self.nodes.get_mut(id.0).map(|n| &mut n.transform)
+        self.slots
+            .get_mut(id.0)
+            .and_then(Option::as_mut)
+            .map(|n| &mut n.transform)
     }
 
     /// Sets `id`'s local visibility flag; returns `false` if `id` is unknown.
     pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
-        if let Some(node) = self.nodes.get_mut(id.0) {
+        if let Some(Some(node)) = self.slots.get_mut(id.0) {
             node.transform.visible = visible;
             true
         } else {
@@ -197,9 +276,12 @@ impl SceneGraph {
         }
     }
 
-    /// Iterates `(id, node)` pairs in creation (topological) order.
+    /// Iterates live `(id, node)` pairs in ascending arena (topological) order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &SceneNode)> + '_ {
-        self.nodes.iter().enumerate().map(|(i, n)| (NodeId(i), n))
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|n| (NodeId(i), n)))
     }
 
     /// Direct children of `id`.
@@ -213,7 +295,7 @@ impl SceneGraph {
     pub fn world_visible(&self, id: NodeId) -> bool {
         let mut cur = Some(id);
         while let Some(nid) = cur {
-            let Some(node) = self.nodes.get(nid.0) else {
+            let Some(node) = self.node(nid) else {
                 return false;
             };
             if !node.transform.visible {
@@ -227,7 +309,7 @@ impl SceneGraph {
     /// Composed `root * … * parent * local` world matrix for `id`
     /// (identity for an unknown id).
     pub fn world_matrix(&self, id: NodeId) -> Mat4 {
-        let Some(node) = self.nodes.get(id.0) else {
+        let Some(node) = self.node(id) else {
             return Mat4::IDENTITY;
         };
         let local = node.transform.local_matrix();
@@ -243,14 +325,20 @@ impl SceneGraph {
         self.world_matrix(id).transform_point3(Vec3::ZERO)
     }
 
-    /// World matrices for every node, indexed by [`NodeId::index`], in one O(n) sweep.
+    /// World matrices for every arena slot, indexed by [`NodeId::index`], in one O(n) sweep
+    /// ([`Mat4::IDENTITY`] for vacant slots).
     pub fn world_matrices(&self) -> Vec<Mat4> {
-        let mut out: Vec<Mat4> = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
-            let local = node.transform.local_matrix();
-            let world = match node.parent.and_then(|p| out.get(p.0)) {
-                Some(parent) => *parent * local,
-                None => local,
+        let mut out: Vec<Mat4> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let world = match slot {
+                Some(node) => {
+                    let local = node.transform.local_matrix();
+                    match node.parent.and_then(|p| out.get(p.0)) {
+                        Some(parent) => *parent * local,
+                        None => local,
+                    }
+                }
+                None => Mat4::IDENTITY,
             };
             out.push(world);
         }
@@ -304,5 +392,37 @@ mod tests {
         assert!(!g.world_visible(child));
         assert!(g.set_visible(root, true));
         assert!(g.world_visible(child));
+    }
+
+    #[test]
+    fn remove_reclaims_slots_while_preserving_topological_parent_order() {
+        let mut g = SceneGraph::new();
+        let n0 = g.add_root("n0", Transform::from_xyz(1.0, 0.0, 0.0));
+        let n1 = g.add_child(n0, "n1", Transform::from_xyz(0.0, 2.0, 0.0));
+        let n2 = g.add_root("n2", Transform::from_xyz(0.0, 0.0, 3.0));
+        assert_eq!(g.len(), 3);
+
+        // Removing n0 detaches n1 to root and frees slot 0.
+        assert!(g.remove(n0));
+        assert!(!g.remove(n0));
+        assert_eq!(g.len(), 2);
+        assert_eq!(g.node(n1).and_then(|n| n.parent), None);
+        assert!(!g.world_visible(n0));
+
+        // A new child of n2 (index 2) cannot reuse slot 0 because 0 < 2 would violate parent < child!
+        let n3 = g.add_child(n2, "n3", Transform::from_xyz(4.0, 0.0, 0.0));
+        assert!(n3.index() > n2.index());
+        assert!(g.world_position(n3).distance(Vec3::new(4.0, 0.0, 3.0)) < 1e-5);
+
+        // A new root node CAN reuse freed slot 0.
+        let reused_root = g.add_root("reused_root", Transform::IDENTITY);
+        assert_eq!(reused_root.index(), 0);
+        assert!(g.set_parent(n3, Some(reused_root)));
+        assert!(!g.set_parent(reused_root, Some(n3)));
+        assert!(g.set_name(reused_root, "renamed_root"));
+        assert_eq!(
+            g.node(reused_root).map(|n| n.name.as_str()),
+            Some("renamed_root")
+        );
     }
 }

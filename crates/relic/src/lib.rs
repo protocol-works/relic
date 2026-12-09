@@ -13,9 +13,9 @@
 //!
 //! | Module | Crate | GPU? |
 //! |--------|-------|------|
-//! | [`core`] | `relic-core` — `Scene`, `Mesh`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
+//! | [`core`] | `relic-core` — `Scene`, declarative `SceneView` / `SceneReconciler` (`scene3d`, `group3d`, `mesh3d`), `Mesh`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
+//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -37,6 +37,49 @@
 //!     scene.pick_screen(&camera, 640.0, 360.0, 1280.0, 720.0).map(|h| h.tag),
 //!     Some(orb),
 //! );
+//! ```
+//!
+//! Or build reactive 3D scenes declaratively as pure functions of state with [`scene3d`](core::scene3d)
+//! and [`SceneReconciler`](core::SceneReconciler) — with keyed node identity, memoized procedural
+//! textures/meshes, hierarchical lights, hover/click handlers, and 3D-to-2D UI anchors:
+//!
+//! ```
+//! use relic::prelude::*;
+//!
+//! #[derive(Default)]
+//! struct StudioState {
+//!     selected: bool,
+//! }
+//!
+//! fn view(s: &StudioState, cx: &mut Cx3d<'_>) -> SceneView<StudioState> {
+//!     let checker = cx.texture_with("floor", || Texture2D::checkerboard(64, 8, 0x2a2f3a, 0x14171d));
+//!     let mat = if s.selected || cx.is_hovered("orb") {
+//!         StandardMaterial::amber_core()
+//!     } else {
+//!         StandardMaterial::gold().with_albedo_map(checker)
+//!     };
+//!     scene3d()
+//!         .background(0x07080b)
+//!         .perspective_look_at(Vec3::new(0.0, 1.4, 4.5), Vec3::new(0.0, 0.6, 0.0), 0.65)
+//!         .child(
+//!             group3d("pedestal")
+//!                 .child(mesh3d("plinth", BoxGeometry::new(1.4, 0.3, 1.4), StandardMaterial::obsidian()))
+//!                 .child(
+//!                     mesh3d("orb", SphereGeometry::new(0.6, 32), mat)
+//!                         .xyz(0.0, 0.75, 0.0)
+//!                         .outlined(s.selected)
+//!                         .on_click(|st: &mut StudioState, _ev| st.selected = !st.selected),
+//!                 ),
+//!         )
+//! }
+//!
+//! let mut state = StudioState::default();
+//! let mut reconciler = SceneReconciler::new();
+//! reconciler.set_viewport_size(1280.0, 720.0);
+//! reconciler.reconcile_with(&state, view);
+//! let pin = reconciler.project_anchor("orb", Vec3::ZERO).expect("orb projects");
+//! assert_eq!(reconciler.click(&mut state, pin.screen[0], pin.screen[1]), Some(Key3d::from("orb")));
+//! assert!(state.selected);
 //! ```
 //!
 //! Tier-1 scenes combine textures, shadow-casting lights, translucent glass, custom WGSL shaders,
@@ -231,32 +274,34 @@ pub mod prelude {
     pub use relic_core::{
         Aabb, AabbHit, ActionId, AmbientLight, AnchorProjection, AnimationAction, AnimationClip,
         AnimationMixer, AssetError, BlendMode, BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats,
-        BvhTraverseStats, Camera, CapsuleGeometry, ClipId, Collider, ColliderShape, ConeGeometry,
-        CubicKeyframes, CubicMorphValues, CylinderGeometry, DEFAULT_DECAL_NORMAL_OFFSET,
-        DecalGeometry, DecalProjector, DirectionalLight, EnvironmentConfig, EnvironmentMap, Fog,
-        Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ,
-        GIZMO_COLOR_Y, GIZMO_COLOR_Z, Geometry, GizmoAxis, GizmoMode, GizmoSpace, GlbBuilder,
-        GltfAnimatedInstance, GltfAsset, GltfLoadOptions, GltfSceneInstance, Group,
-        HemisphereLight, ImageDecoder, ImportedAlphaMode, ImportedAnimation,
-        ImportedAnimationChannel, ImportedChannelProperty, ImportedImage, ImportedInterpolation,
-        ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode, ImportedPrimitive,
-        ImportedScene, ImportedSkin, ImportedTexture, Interpolation, KeyframeTrack, LightHelper,
-        LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel, LoopMode,
-        MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, Material, Mesh, MeshData, MeshEntry,
-        MeshPhysicalMaterial, MorphTarget, NodeId, ObjAsset, ObjObject, ObjSubmesh,
-        OrthographicCamera, PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PointLight, Points,
-        PointsEntry, PointsMaterial, Projection, Ray, RayHit, Raycaster, RibbonCurve, Scene,
-        SceneGraph, SceneNode, ShaderMaterial, Skeleton, SkeletonHelper, SkinnedMesh,
-        SkinnedMeshEntry, SphereGeometry, SpotLight, Sprite, SpriteEntry, StandardMaterial,
-        Texture2D, TextureFilter, TextureId, TextureWrap, TorusGeometry, TrackTarget, TrackValues,
-        Transform, TransformControls, TriangleHit, Vertex, bounding_sphere_of_aabb, box_mesh,
-        capsule_mesh, cone_mesh, cubemap_face_direction, cylinder_mesh, decal_mesh,
-        evaluate_morph_vertices, load_glb_from_path, load_glb_from_path_with_options,
-        load_gltf_from_path, load_gltf_from_path_with_options, load_hdr_from_path,
-        load_obj_from_path, normalize_skin_weights, parse_glb, parse_glb_with_options, parse_gltf,
-        parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl, parse_obj,
-        parse_obj_with_mtl, plane_mesh, raycast_aabb, raycast_aabb_distance, raycast_sphere,
-        raycast_triangle, sphere_mesh, torus_mesh, transform_aabb, write_hdr, write_obj,
+        BvhTraverseStats, Camera, CameraView, CapsuleGeometry, ClipId, Collider, ColliderShape,
+        ConeGeometry, CubicKeyframes, CubicMorphValues, Cx3d, CylinderGeometry,
+        DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, DirectionalLight,
+        EnvironmentConfig, EnvironmentMap, Fog, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT,
+        GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, Geometry, GizmoAxis,
+        GizmoMode, GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions,
+        GltfSceneInstance, Group, HemisphereLight, HitEvent, ImageDecoder, ImportedAlphaMode,
+        ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
+        ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
+        ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, Interpolation, Key3d,
+        KeyframeTrack, LightHelper, LineEntry, LineSegments, LineVertexData, Lod, LodEntry,
+        LodLevel, LoopMode, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, Material, Mesh, MeshData,
+        MeshEntry, MeshPhysicalMaterial, MorphTarget, Node3d, NodeId, ObjAsset, ObjObject,
+        ObjSubmesh, OrthographicCamera, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
+        PointLight, Points, PointsEntry, PointsMaterial, Projection, Ray, RayHit, Raycaster,
+        RibbonCurve, Scene, SceneGraph, SceneNode, SceneReconciler, SceneView, ShaderMaterial,
+        Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry, SphereGeometry, SpotLight, Sprite,
+        SpriteEntry, StandardMaterial, Texture2D, TextureFilter, TextureId, TextureWrap,
+        TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls, TriangleHit, Vertex,
+        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cone_mesh, cubemap_face_direction,
+        cylinder_mesh, decal_mesh, evaluate_morph_vertices, group3d, lines3d, load_glb_from_path,
+        load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
+        load_hdr_from_path, load_obj_from_path, lod3d, mesh3d, normalize_skin_weights, parse_glb,
+        parse_glb_with_options, parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver,
+        parse_hdr, parse_mtl, parse_obj, parse_obj_with_mtl, plane_mesh, point_light3d, points3d,
+        raycast_aabb, raycast_aabb_distance, raycast_sphere, raycast_triangle, scene3d,
+        shader_mesh3d, sphere_mesh, spot_light3d, sprite3d, torus_mesh, transform_aabb, write_hdr,
+        write_obj,
     };
     pub use relic_physics::{
         BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,
@@ -282,7 +327,7 @@ pub mod prelude {
         ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass, ShadowTile, SkinnedDrawCall,
         SkinnedDrawUniforms, SkinnedMeshPass, SkyboxParams, SkyboxPass, SpriteInstance, SpritePass,
         SpriteUniforms, SsaoConfig, TRANSMISSION_GRAB_MIPS, TargetFormats, ToneMapping,
-        TransmissionGrabChain, csm_directional_matrices, directional_shadow_matrix,
+        TransmissionGrabChain, ViewportPool, csm_directional_matrices, directional_shadow_matrix,
         point_light_shadow_matrices, push_polyline_ribbon, push_ribbon, push_transformed_segments,
         spot_shadow_matrix,
     };

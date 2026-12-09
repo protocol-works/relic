@@ -9,6 +9,7 @@
 //! |------|---------|
 //! | [`Renderer`] | High-level Three.js-style [`relic_core::Scene`] renderer (`renderer.render(...)`) |
 //! | [`EmbeddedViewport`] | Turnkey zero-copy 3D viewport (`encode_frame` + `blit`) for UI compositors & windows |
+//! | [`ViewportPool`] | Multi-slot [`EmbeddedViewport`] pool with per-slot post-FX overrides, stats aggregation & idle eviction |
 //! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX + clearcoat/transmission/sheen instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
 //! | [`SkinnedMeshPass`] | 4-bone linear-blend GPU skeletal skinning + shadow pass ([`GpuSkinVertex`], [`SkinnedDrawUniforms`]) |
 //! | [`IblCache`] | GPU-convolved split-sum BRDF LUT, 6-mip specular & irradiance cubemaps ([`IblEnvironment`], [`SkyboxPass`], [`TransmissionGrabChain`]) |
@@ -95,7 +96,7 @@ pub use post::{
     BloomConfig, EffectComposer, MAX_BLOOM_MIPS, OUTLINE_MASK_FORMAT, OutlineConfig,
     OutlineMaskPipeline, PostProcessConfig, SsaoConfig, ToneMapping,
 };
-pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer};
+pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
 pub use shadow::{

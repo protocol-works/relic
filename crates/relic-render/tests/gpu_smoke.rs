@@ -2343,3 +2343,188 @@ fn tier34_decal_projection_and_rigid_body_physics_sync_render() {
         "synced dynamic sphere must render resting on floor at y=0.45 after PhysicsWorld step"
     );
 }
+
+#[test]
+fn viewport_pool_renders_and_blits_two_declarative_slots_side_by_side() {
+    use relic_core::{SceneReconciler, mesh3d, scene3d};
+    use relic_render::{PostProcessConfig, RenderStats, ViewportPool};
+
+    let Some(gpu) = gpu() else { return };
+
+    // Construct ViewportPool BEFORE touching any GPU device methods, testing both default HDR
+    // post-processing (slot 1) and a per-slot override (slot 2).
+    let mut pool = ViewportPool::new();
+    pool.set_slot_post_processing(2, Some(PostProcessConfig::default().with_fxaa(false)));
+
+    let (slot_w, slot_h) = (96_u32, 96_u32);
+    let (surf_w, surf_h) = (slot_w * 2, slot_h);
+
+    let mut left_rec = SceneReconciler::<()>::new();
+    left_rec.set_viewport_size(slot_w as f32, slot_h as f32);
+    let (left_scene, left_cam) = left_rec.reconcile(
+        scene3d()
+            .background(0x000000)
+            .perspective_look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 0.75)
+            .child(mesh3d(
+                "crimson-orb",
+                SphereGeometry::new(0.95, 32),
+                StandardMaterial::emissive_hex(0xff2020, 2.0),
+            )),
+    );
+
+    let mut right_rec = SceneReconciler::<()>::new();
+    right_rec.set_viewport_size(slot_w as f32, slot_h as f32);
+    let (right_scene, right_cam) = right_rec.reconcile(
+        scene3d()
+            .background(0x000000)
+            .perspective_look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 0.75)
+            .child(mesh3d(
+                "cobalt-cube",
+                BoxGeometry::cube(1.5),
+                StandardMaterial::emissive_hex(0x0828ff, 1.4),
+            ))
+            .child(
+                mesh3d(
+                    "cyan-pedestal",
+                    BoxGeometry::new(1.8, 0.25, 1.8),
+                    StandardMaterial::obsidian(),
+                )
+                .xyz(0.0, -1.0, 0.0),
+            ),
+    );
+
+    let dst = OffscreenTarget::new(
+        &gpu.device,
+        surf_w,
+        surf_h,
+        TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        },
+    );
+    let dst_format = dst.formats().color;
+
+    pool.begin_frame();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    pool.encode_slot(
+        1,
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        left_scene,
+        &left_cam,
+        (slot_w, slot_h),
+        dst_format,
+    );
+    pool.encode_slot(
+        2,
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        right_scene,
+        &right_cam,
+        (slot_w, slot_h),
+        dst_format,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("viewport-pool-side-by-side-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst.resolve_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        assert!(pool.blit_slot(
+            1,
+            &gpu.queue,
+            &mut pass,
+            [0.0, 0.0, slot_w as f32, slot_h as f32],
+            [surf_w as f32, surf_h as f32],
+            dst_format,
+            false,
+        ));
+        assert!(pool.blit_slot(
+            2,
+            &gpu.queue,
+            &mut pass,
+            [slot_w as f32, 0.0, slot_w as f32, slot_h as f32],
+            [surf_w as f32, surf_h as f32],
+            dst_format,
+            false,
+        ));
+        assert!(!pool.blit_slot(
+            99,
+            &gpu.queue,
+            &mut pass,
+            [0.0, 0.0, 10.0, 10.0],
+            [surf_w as f32, surf_h as f32],
+            dst_format,
+            false,
+        ));
+    }
+    gpu.queue.submit([encoder.finish()]);
+
+    let rgba = dst
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("side-by-side readback");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * surf_w + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // Left viewport center (48, 48) is dominant crimson; right viewport center (144, 48) is dominant cyan/blue.
+    let left_center = px(slot_w / 2, slot_h / 2);
+    let right_center = px(slot_w + slot_w / 2, slot_h / 2);
+    assert!(
+        left_center[0] > 150 && left_center[0] > left_center[2].saturating_add(80),
+        "left slot should render crimson orb, got {left_center:?}"
+    );
+    assert!(
+        right_center[2] > 150 && right_center[2] > right_center[0].saturating_add(80),
+        "right slot should render cyan cube, got {right_center:?}"
+    );
+
+    // Verify per-slot stats and aggregated total_stats.
+    let s1 = pool.slot_stats(1).expect("slot 1 stats");
+    let s2 = pool.slot_stats(2).expect("slot 2 stats");
+    let total = pool.total_stats();
+    assert_eq!(s1.instances, 1);
+    assert_eq!(s2.instances, 2);
+    assert_eq!(total.instances, s1.instances + s2.instances);
+    assert_eq!(total.draw_calls, s1.draw_calls + s2.draw_calls);
+    assert_eq!(total.triangles, s1.triangles + s2.triangles);
+
+    // Advance one frame without encoding slot 2, then evict idle slots (max_idle_frames = 0).
+    pool.begin_frame();
+    let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+    pool.encode_slot(
+        1,
+        &gpu.device,
+        &gpu.queue,
+        &mut enc2,
+        left_scene,
+        &left_cam,
+        (slot_w, slot_h),
+        dst_format,
+    );
+    gpu.queue.submit([enc2.finish()]);
+    assert_eq!(pool.total_stats().instances, 1);
+    pool.evict_unused(0);
+    assert_eq!(pool.slot_count(), 1);
+    assert!(pool.has_slot(1) && !pool.has_slot(2));
+
+    // release_gpu drops all GPU viewports cleanly.
+    pool.release_gpu();
+    assert_eq!(pool.slot_count(), 0);
+    assert_eq!(pool.slot_stats(1), None);
+    assert_eq!(pool.total_stats(), RenderStats::default());
+}
