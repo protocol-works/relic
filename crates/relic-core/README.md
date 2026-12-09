@@ -1,13 +1,16 @@
 # relic-core
 
 The GPU-free core of [Relic](https://github.com/protocol-works/relic): a Three.js-style
-`Scene` / `Group` / `Mesh` hierarchy built on an arena `SceneGraph`, `PerspectiveCamera` and
-`OrthographicCamera` with 3D ↔ 2D projection and one-line `Scene::pick_screen` raycasting,
-`StandardMaterial` PBR presets (`gold`, `chrome`, `copper`, `obsidian`, `ceramic`, `amber_core`,
-`metal_hex`, `dielectric_hex`, `emissive_hex`), `AmbientLight` / `DirectionalLight` / `Fog`,
-procedural 3D geometry builders (`BoxGeometry`, `SphereGeometry`, `PlaneGeometry`,
-`Geometry::custom`), `RibbonCurve` splines, and sRGB/math utilities. Depends only on `glam` with
-`#![forbid(unsafe_code)]`.
+`Scene` / `Group` / `Mesh` / `SkinnedMesh` / `Lod` / `Sprite` / `LineSegments` / `Points` hierarchy
+built on `SceneGraph`, `PerspectiveCamera` & `OrthographicCamera` with `Frustum` culling, 12-bin
+SAH `Bvh` picking (`Scene::pick_screen`), and depth-tested 3D-to-2D `AnchorProjection` pins,
+`StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`,
+`ao_map`, `alpha_cutoff`), custom WGSL `ShaderMaterial`, HDR `EnvironmentMap` & Radiance `.hdr`
+(`RGBE`) `parse_hdr` / `write_hdr`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `AnimationMixer` /
+`MorphTarget` / 64-joint `Skeleton`, `TransformControls` 3D gizmos, `BoxHelper` / `SkeletonHelper` /
+`LightHelper` / `BvhHelper`, BVH `DecalGeometry`, CSM `DirectionalLight` & shadow-casting
+`PointLight` / `SpotLight`, procedural `Geometry` & `Texture2D`, and sRGB/math utilities. Depends
+only on `glam` with `#![forbid(unsafe_code)]`.
 
 See the [crate docs](https://docs.rs/relic-core) and [ARCHITECTURE.md](../../ARCHITECTURE.md).
 Licensed under MIT OR Apache-2.0.

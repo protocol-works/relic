@@ -34,11 +34,11 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --tier1 --snap out/r
 
 # Headless full-window Rune snapshots (HUD + composited 3D) via Rune's tooling (`--ui-snap` maps to Rune's `--snap`):
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --ui-snap out/rune-embed-sculpture-ui.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene shattered --ui-snap out/rune-embed-shattered.png
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials --ui-snap out/rune-embed-materials.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials-custom --ui-snap out/rune-embed-materials-custom.png
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier1 --ui-snap out/rune-embed-tier1-ui.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier1-wireframe --ui-snap out/rune-embed-tier1-wireframe.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier2 --perf --ui-snap out/rune-embed-tier2-perf.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier3 --perf --ui-snap out/rune-embed-tier3-perf.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene tier4 --perf --ui-snap out/rune-embed-tier4-perf.png
 
 # Format check, lint, & headless 3D raycast + PBR slider + Tier 1 Lab inspector tests:
 cargo fmt --manifest-path examples/rune-embed/Cargo.toml --check
@@ -53,7 +53,11 @@ cargo test --manifest-path examples/rune-embed/Cargo.toml
 - **`R` / `Rebuild [R]`** — magnetically spiral all scattered gold ingots back into their exact home slots from left to right with an elastic `SpringValue` snap (or send a gleaming spring wave when already intact)
 - **`2` / `Materials [2]`** — Interactive 6-sphere Cook-Torrance GGX PBR Material Studio with live 60–120fps sliders (**Metallic** `0..1`, **Roughness** `0.04..1`, **Rim Fresnel** `0..1`, **Emissive Glow** `0..2`), 8 **Albedo Tint** swatches (**Gold**, **Chrome**, **Copper**, **Obsidian**, **Ceramic**, **Amber**, **Emerald**, **Cobalt**), **`Reset Preset`**, and click-to-focus `SpringCamera` fly-to
 - **`3` / `Tier 1 Lab [3]`** — Obsidian studio showcasing every Tier 1 Relic feature: `Texture2D` albedo / normal / roughness-mapped `TorusGeometry`, `CylinderGeometry`, `ConeGeometry`, and `CapsuleGeometry` sculptures on a textured stage with PCF shadows (shadow-casting `DirectionalLight` + magenta `SpotLight`), three orbiting `PointLight`s, a `HemisphereLight`, `StandardMaterial::glass` shells, an animated `ShaderMaterial::from_fragment` plasma hologram driven by custom uniforms, a `LineSegments` grid + wireframe overlays, additive `Texture2D::radial_glow` `Sprite` beacons, and an orbiting additive `Points` field. The floating glass **Raycast Inspector** shows the exact `Scene::pick` hit under the pointer (mesh name, `face_index`, `UV (u, v)`, world `normal`, point, distance) — click through the torus hole and the ray misses the torus. **Shadows**, **Wireframe**, **Glass / Shader**, and **Particles** switches toggle the features live; **`R`** sends a plasma pulse
-- **Drag** — smooth 1:1 linear damped orbit (`SpringCamera::orbit_by`); **`P` / `Orbit / Pan [P]`** — toggle pan mode (`SpringCamera::pan_pixels`)
+- **`4` / `Tier 2 [4]`** — HDR **PostFX & Animation Studio**: imported glTF/GLB 4-bone kinetic arm with live `Sweep` ↔ `Pulse` `AnimationMixer` crossfading, Wavefront `.obj`+`.mtl` crystal, morph-target sculpture, 3-tier `Lod` colonnade, `Frustum` culling ring, SAH `Bvh` torus, and live **ACES / AgX / Reinhard / None** tone mapping, **Exposure**, **Bloom**, **SSAO**, and **FXAA 3.11** controls
+- **`5` / `Tier 3 [5]`** — **IBL & Physical PBR Studio**: live HDR `EnvironmentMap` switcher (`Sunset`, `Softbox .hdr` RGBE round-trip, `Nebula`), **Skybox Blur** slider, clearcoat / refractive glass (`IOR 1.52`) / diamond (`IOR 2.42`) / velvet sheen / alpha-cutout shadow lineup, 3-cascade CSM + 6-face `PointLight` shadows, BVH `DecalGeometry`, interactive 3D RGB `TransformControls` gizmo (`Move` / `Rotate` / `Scale`, `World` / `Local`, suppressing orbit while dragging handles), gold selection outlines, debug helpers, and 3D-projected **2D Viewport Anchor Pins** (dimming when occluded)
+- **`6` / `Tier 4 [6]`** — **Physics & 1M Compute Arena**: deterministic `PhysicsWorld` concave `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint` wrecking-ball pendulum, `HingeJoint` gate, click-to-fire physical cannonballs (`Space` / `Fire Cannon`, `R` reset), plus zero-copy **`1.05M` WebGPU compute curl-noise particles** & **`48×32` `GpuSpringCloth` banner** composited inside the HDR `EffectComposer` pass
+- **`F3` / top-right telemetry pill (`--perf`)** — toggleable 60-frame sparkline + live `EmbeddedViewport::stats()` performance overlay
+- **Drag** — smooth 1:1 linear damped orbit (`SpringCamera::orbit_by`); **`P` / `Orbit [P]`** — toggle pan mode (`SpringCamera::pan_pixels`)
 - **Scroll wheel** — smooth zoom (`SpringCamera::zoom_by`)
 - **`Space` / `Turntable [Space]`** — toggle continuous turntable orbit
 - **`0` / `Reset [0]`** — return `SpringCamera` to home framing (`SpringCamera::fly_to`)

@@ -2085,6 +2085,8 @@ impl Scene {
         for lod in &self.lods {
             if !lod.pickable
                 || lod.material.is_transparent()
+                || lod.material.is_transmissive()
+                || lod.material.wireframe
                 || !lod.material.depth_write
                 || !self.graph.world_visible(lod.node)
                 || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, lod.node, ig))
@@ -2109,6 +2111,8 @@ impl Scene {
         for skinned in &self.skinned_meshes {
             if !skinned.pickable
                 || skinned.material.is_transparent()
+                || skinned.material.is_transmissive()
+                || skinned.material.wireframe
                 || !skinned.material.depth_write
                 || !self.graph.world_visible(skinned.node)
                 || ignore_node
@@ -2358,7 +2362,12 @@ fn pierces_local_aabb_within(
 fn is_mesh_entry_opaque(entry: &MeshEntry) -> bool {
     match &entry.shader {
         Some(shader) => !shader.is_transparent() && shader.depth_write,
-        None => !entry.material.is_transparent() && entry.material.depth_write,
+        None => {
+            !entry.material.is_transparent()
+                && !entry.material.is_transmissive()
+                && !entry.material.wireframe
+                && entry.material.depth_write
+        }
     }
 }
 
@@ -2782,7 +2791,7 @@ mod tests {
         assert!((proj.distance - 8.0).abs() < 1e-4);
         assert!((0.0..=1.0).contains(&proj.ndc_depth));
 
-        // 2. Translucent glass pane placed in front does NOT occlude the anchor.
+        // 2. Translucent and transmissive refractive glass panes placed in front do NOT occlude the anchor.
         let glass_pane = scene.add_mesh(
             Mesh::new(
                 BoxGeometry::new(3.0, 3.0, 0.2),
@@ -2790,14 +2799,21 @@ mod tests {
             )
             .with_xyz(0.0, 0.0, 3.0),
         );
+        let refractive_pane = scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(3.0, 3.0, 0.2),
+                crate::material::PhysicalMaterial::refractive_glass(0xe0f2fe, 1.52, 0.04),
+            )
+            .with_xyz(0.0, 0.0, 2.5),
+        );
         let through_glass = scene
             .project_node_anchor(&cam, target_orb, Vec3::ZERO, 1280.0, 720.0)
             .expect("anchor behind glass");
         assert!(
             !through_glass.occluded,
-            "translucent glass must not mark UI anchor occluded"
+            "translucent and refractive glass must not mark UI anchor occluded"
         );
-        let _ = glass_pane;
+        let _ = (glass_pane, refractive_pane);
 
         // 3. Opaque wall placed between camera and orb flips occluded == true.
         let wall = scene.add_mesh(

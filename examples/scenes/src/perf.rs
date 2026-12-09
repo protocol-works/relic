@@ -261,7 +261,7 @@ impl RenderStatsSnapshot {
             instances = instances.saturating_add(1);
             let tris = geometry_triangle_count(&entry.geometry);
             triangles = triangles.saturating_add(tris);
-            if entry.material.is_transparent() {
+            if entry.material.is_transparent() || entry.material.is_transmissive() {
                 transparent_meshes = transparent_meshes.saturating_add(1);
             } else {
                 opaque_meshes = opaque_meshes.saturating_add(1);
@@ -293,7 +293,7 @@ impl RenderStatsSnapshot {
             instances = instances.saturating_add(1);
             let tris = geometry_triangle_count(geometry);
             triangles = triangles.saturating_add(tris);
-            if lod.material.is_transparent() {
+            if lod.material.is_transparent() || lod.material.is_transmissive() {
                 transparent_meshes = transparent_meshes.saturating_add(1);
             } else {
                 opaque_meshes = opaque_meshes.saturating_add(1);
@@ -320,7 +320,11 @@ impl RenderStatsSnapshot {
             skinned_draws = skinned_draws.saturating_add(1);
             let tris = (entry.base_mesh.indices.len() / 3) as u64;
             triangles = triangles.saturating_add(tris);
-            if !entry.material.is_transparent() && entry.cast_shadow && shadow_tiles_u32 > 0 {
+            if !entry.material.is_transparent()
+                && !entry.material.is_transmissive()
+                && entry.cast_shadow
+                && shadow_tiles_u32 > 0
+            {
                 triangles = triangles.saturating_add(tris * u64::from(shadow_tiles_u32));
                 skinned_draws = skinned_draws.saturating_add(shadow_tiles_u32);
             }

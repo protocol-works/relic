@@ -72,32 +72,40 @@ frame populates `RenderStats` (`draw_calls`, `instances`, `culled_meshes`, `acti
 4. **Optional HDR post-processing & selection outlines** (`EffectComposer` via
    `Renderer::render_with_composer` or `EmbeddedViewport::set_post_processing(Some(cfg))`) — renders
    in linear HDR (`hdr_output = true`), stamps any `Scene::outlined_nodes` (instanced and skinned)
-   into `composer`'s `R8Unorm` silhouette mask, reconstructs view-space depth for 16-sample
-   hemisphere **SSAO** + bilateral blur, extracts highlights across a 5-mip Jimenez **Bloom**
-   pyramid, applies **Exposure** + **ToneMapping** (`Aces`, `AgX`, `Reinhard`, or `None`) + sRGB
-   OETF, runs **FXAA 3.11**, and composites anti-aliased **Selection Outlines** (`OutlineConfig`).
+   into `composer`'s `Rgba8Unorm` silhouette mask (`OUTLINE_MASK_FORMAT`), reconstructs view-space
+   depth for 16-sample hemisphere **SSAO** + bilateral blur, extracts highlights across a 5-mip
+   Jimenez **Bloom** pyramid, applies **Exposure** + **ToneMapping** (`Aces`, `AgX`, `Reinhard`, or
+   `None`) + sRGB OETF, runs **FXAA 3.11**, and composites anti-aliased **Selection Outlines**
+   (`OutlineConfig`).
 
 Lighting supports up to 128 lights per frame (`MAX_LIGHTS = 128`): the primary and extra directional
 lights and spot lights first (so shadow casters are never truncated), then the hemisphere light and
 point lights.
 
-### Cook-Torrance GGX material shading
+### Cook-Torrance GGX & PhysicalMaterial shading
 
-Each `InstanceData` carries its own 80-byte transform + `StandardMaterial` (`color`, `metallic`,
-`roughness`, `emissive`, `rim`). The fragment shader evaluates:
+Each `InstanceData` carries its own 144-byte (`9 × 16 B`) transform + `StandardMaterial` /
+`PhysicalMaterial` parameters (`color`, `metallic`, `roughness`, `emissive`, `rim`, `clearcoat`,
+`clearcoat_roughness`, `transmission`, `ior`, `thickness`, `sheen`, `sheen_roughness`, `ao_intensity`,
+`alpha_cutoff`). The fragment shader evaluates:
 
-- **Direct lighting:** Cook-Torrance GGX (`D_GGX` + Smith Schlick-GGX + Schlick Fresnel, with
-  `F0 = mix(0.045, albedo, metallic)`) across a warm directional key light and a cool counter-fill
-  rim light.
-- **Analytic studio IBL:** hemisphere diffuse irradiance + roughness-filtered softbox reflection
-  along `reflect(-V, N)` so polished metals (`Liquid Gold`, `Brushed Chrome`, `Burnished Copper`)
-  and glazed dielectrics (`Satin Ceramic`) read cleanly without external cubemap assets.
-- **Material maps:** sRGB albedo / emissive and linear roughness (green channel) maps, plus
-  tangent-space normal maps using screen-space derivative (cotangent-frame) tangents, so every
-  geometry supports normal mapping without stored tangents.
-- **Shadows:** 3×3 9-tap hardware PCF (`textureSampleCompareLevel`) with normal-offset and
-  slope-scaled receiver bias; receivers outside a light's frustum are lit.
-- **Filmic highlight rolloff** followed by linear distance fog.
+- **Direct & physical lobe lighting:** Cook-Torrance GGX (`D_GGX` + Smith Schlick-GGX + IOR-derived
+  Schlick Fresnel `F0`), energy-conserving secondary `IOR 1.5` GGX clearcoat lacquer, and
+  Charlie/Neubelt retro-reflective cloth sheen across up to 128 dynamic directional, spot, point,
+  and hemisphere lights.
+- **Split-sum GPU cubemap & fallback studio IBL:** samples `IblCache`'s `128×128` split-sum GGX +
+  Charlie sheen BRDF LUT, `128²` 6-mip prefiltered specular cubemap, and `32²` diffuse irradiance
+  cubemap when `Scene::environment` is configured, falling back automatically to an analytic
+  hemisphere + softbox reflection model when no HDR environment map is set.
+- **Screen-space refractive transmission:** 3D Snell refraction (`refract(-V, N, 1 / ior)` ×
+  `thickness`) sampling `TransmissionGrabChain`'s 5-mip roughness-blurred `Rgba16Float` grab pyramid.
+- **Material maps & alpha cutout:** sRGB albedo / emissive and linear roughness (green) + ambient
+  occlusion (red) maps, cotangent-frame tangent-space normal maps (sampled unconditionally in uniform
+  control flow), and `alpha_cutoff` fragment discard in both camera and shadow cutout passes.
+- **Shadows:** 3×3 9-tap hardware PCF (`textureSampleCompareLevel`) across 1..=4 cascade CSM
+  directional slots, perspective spot cones, and 6-face omnidirectional `PointLight` cubemap slots.
+- **HDR / LDR output:** emits raw linear HDR radiance when driving `EffectComposer`, or built-in
+  filmic highlight rolloff for direct LDR rendering, followed by linear distance fog.
 
 To present into a window or UI framework (such as `winit` or Rune's `Compositor<S>`), use
 `EmbeddedViewport` (`encode_frame` + `blit`, which owns `Renderer` + auto-resizing
@@ -123,15 +131,19 @@ reconstructs smooth normals on the GPU with zero CPU readback.
 
 - CPU logic (`Scene` hierarchy, `Scene::pick`, 12-bin SAH `Bvh` equivalence with brute-force
   triangle picking, `Frustum` culling, `Lod` selection, `AnimationMixer` keyframes & crossfades,
-  64-joint `SkinnedMesh` & `MorphTarget` deformation, `.obj`/`.mtl` and glTF 2.0 / `.glb` parsing &
-  animated instantiation, geometry winding, color/math, spring convergence) is unit tested in
-  `relic-core` and `relic-physics` and runs everywhere without a GPU.
+  64-joint `SkinnedMesh` & `MorphTarget` deformation, `.obj`/`.mtl`, glTF 2.0 / `.glb`, and Radiance
+  `.hdr` (`RGBE`) parsing/round-trips, `TransformControls` gizmo math, BVH `DecalGeometry`,
+  `project_anchor` occlusion, `PhysicsWorld` bit-exact determinism / 5-box SAT stacking / joints /
+  queries, geometry winding, color/math, spring convergence) is unit tested in `relic-core` and
+  `relic-physics` and runs everywhere without a GPU.
 - GPU tests in `relic-render` create a `GpuContext::headless()` and **return early when no adapter
   exists**, so headless CI runners stay green while machines with GPUs exercise 1×/4× MSAA
-  rendering, `BlitPass` compositing, and pixel readback. `tests/gpu_smoke.rs` drives complete
-  `Scene` + `Renderer` frames and asserts on pixels: PCF shadow darkening under multiple lights,
-  imported `.glb` skeletal animation + morph targets casting live PCF shadows, `EffectComposer` &
-  `EmbeddedViewport` HDR Bloom / SSAO / ACES-vs-AgX ToneMapping / FXAA, camera frustum culling
-  preserving off-camera shadow casters, 3-tier `Lod` switching, view-dependent back-to-front alpha
-  ordering, custom WGSL shaders, texture maps, sprites, lines, wireframes, points, and the Tier-1
-  primitives.
+  rendering, `BlitPass` compositing, opt-in `--features compute` 1M+ zero-copy particles & spring
+  cloth, and pixel readback. `tests/gpu_smoke.rs` drives complete `Scene` + `Renderer` frames and
+  asserts on pixels: split-sum IBL & blurred skyboxes, 1×/4× MSAA refractive glass & clearcoat,
+  alpha-cutout shadows, 3-cascade CSM + 6-face omnidirectional `PointLight` shadows, gold selection
+  outlines, BVH decals + `PhysicsWorld::sync_to_scene`, imported `.glb` skeletal animation + morph
+  targets casting live PCF shadows, `EffectComposer` & `EmbeddedViewport` HDR Bloom / SSAO /
+  ACES-vs-AgX ToneMapping / FXAA, camera frustum culling preserving off-camera shadow casters,
+  3-tier `Lod` switching, back-to-front alpha ordering, custom WGSL shaders, texture maps, sprites,
+  lines, wireframes, points, and Tier-1 primitives.

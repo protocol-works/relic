@@ -178,12 +178,56 @@ renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &c
 let stats = renderer.stats(); // draw_calls, triangles, culled_meshes, active_lods, active_lights, ...
 ```
 
+### Tier 3 & Tier 4: HDR IBL, PhysicalMaterial refraction, 3D gizmos, PhysicsWorld & 1M compute
+
+```rust
+use relic::prelude::*;
+
+let hdr = EnvironmentMap::sunset_sky(64, 32, Vec3::new(0.4, 0.3, 0.85));
+let mut scene = Scene::new()
+    .with_environment(EnvironmentConfig::new(hdr).with_background_blur(0.15))
+    .with_directional_light(
+        DirectionalLight::new(Vec3::new(-0.4, 0.85, 0.35), 1.4).with_csm(3, 45.0),
+    );
+scene.add_point_light(
+    PointLight::new(Vec3::new(2.0, 2.5, 1.5), 0xffc46b, 4.0, 12.0).with_cast_shadow(true),
+);
+
+let glass_orb = scene.add_mesh(
+    Mesh::new(
+        SphereGeometry::new(0.75, 48),
+        PhysicalMaterial::refractive_glass(0xe0f2fe, 1.52, 0.05),
+    )
+    .with_xyz(0.0, 2.0, 0.0),
+);
+scene.set_outlined_nodes([glass_orb]);
+
+let camera = PerspectiveCamera::new(0.6, 16.0 / 9.0, 0.1, 80.0)
+    .look_at(Vec3::new(0.0, 2.2, 6.0), Vec3::new(0.0, 1.2, 0.0));
+let mut gizmo = TransformControls::new().with_target(glass_orb).with_mode(GizmoMode::Translate);
+let _gizmo_group = gizmo.sync_to_scene(&mut scene, &camera);
+let _anchor = scene.project_node_anchor(&camera, glass_orb, Vec3::Y * 0.9, 1280.0, 720.0);
+
+let mut physics = PhysicsWorld::new();
+physics.add_body(
+    RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(8.0, 0.5, 8.0))).with_xyz(0.0, -0.5, 0.0),
+);
+physics.add_body(
+    RigidBody::dynamic(PhysicsShape::sphere(0.75), 1.5)
+        .with_xyz(0.0, 2.0, 0.0)
+        .with_scene_node(glass_orb),
+);
+physics.step(1.0 / 60.0);
+physics.sync_to_scene(&mut scene);
+// With `relic = { ..., features = ["compute"] }`: GpuParticleSystem (1M+) & GpuSpringCloth!
+```
+
 ## Examples
 
 Launch the interactive 60–120fps 3D demo window (`just demo`, or via Cargo):
 
 ```bash
-cargo run -p relic-example-demo --release
+cargo run -p relic-example-demo --features compute --release
 ```
 
 Drag to orbit, right/Shift-drag to pan, scroll to zoom, **hover or click any gold `RELIC` ingot**
@@ -192,12 +236,15 @@ shatters all 492 ingots, `[R]` magnetically spiral-rebuilds them left-to-right),
 for the **6-Material PBR Showcase** and click any sphere (**Liquid Gold**, **Brushed Titanium**,
 **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly
 `SpringCamera` into a close-up inspection view. Press `[3]` for the **Tier 1 Lab** (up to 128
-dynamic lights & 250k GPU particles) or `[4]` for the **Tier 2 Lab**: an imported 4-bone `.glb`
-articulated kinetic arm flexing via `AnimationMixer` (`[C]` crossfades clips) and casting live PCF
-shadows across a 90° stepped SSAO plinth, an imported Wavefront `.obj`+`.mtl` crystal, a
-morph-target breathing orb, HDR emissive neon rings under Jimenez Bloom + ACES / AgX tone mapping +
-FXAA, 3-tier `Lod` colonnade pillars, and SAH `Bvh` high-poly picking (`[F3]` toggles live
-`RenderStats`).
+dynamic lights & 250k GPU particles), `[4]` for the **Tier 2 Lab** (animated `.glb` 4-bone kinetic
+arm, `.obj`+`.mtl` crystal, morph targets, 3-tier `Lod` pillars, SAH `Bvh` picking, and HDR
+SSAO + Bloom + ACES/AgX PostFX), `[5]` for the **Tier 3 Studio** (HDR `.hdr` RGBE IBL skybox,
+clearcoat / screen-space Snell refraction / velvet sheen / alpha-cutout shadows, 3-cascade CSM +
+6-face `PointLight` shadows, BVH `DecalGeometry`, gold selection outlines, and interactive 3D
+`TransformControls` gizmo dragging), or `[6]` for the **Tier 4 Arena** (deterministic
+`PhysicsWorld` concave `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint`
+pendulum, `HingeJoint` gate, click-to-fire cannonballs, and **1.05M** zero-copy WebGPU compute
+curl-noise particles + `48×32` `GpuSpringCloth` banner; `[F3]` toggles live `RenderStats`).
 
 | Example | What it shows | Run |
 |---------|---------------|-----|

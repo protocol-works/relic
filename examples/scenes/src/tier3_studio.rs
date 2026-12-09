@@ -261,7 +261,7 @@ impl Tier3Studio {
             node: hero0_node,
             name: "Clearcoat Knot",
             badge: "Clearcoat 1.0",
-            summary: "Metallic crimson flake (rough 0.36) + IOR 1.5 gloss coat (rough 0.04)",
+            summary: "Crimson flake (0.36) + IOR 1.5 gloss coat (0.04)",
             anchor_offset: Vec3::new(0.0, 0.90, 0.0),
             home_transform: hero0_tf,
         });
@@ -280,7 +280,7 @@ impl Tier3Studio {
             node: hero1_node,
             name: "Refractive Glass",
             badge: "IOR 1.52",
-            summary: "Screen-space Snell refraction (transmission 0.96, thickness 1.35)",
+            summary: "Screen-space Snell refraction (trans 0.96, d=1.35)",
             anchor_offset: Vec3::new(0.0, 0.94, 0.0),
             home_transform: hero1_tf,
         });
@@ -301,7 +301,7 @@ impl Tier3Studio {
             node: hero2_node,
             name: "Diamond Prism",
             badge: "IOR 2.42",
-            summary: "High-dispersion diamond prism (transmission 0.98, clearcoat 1.0)",
+            summary: "Faceted diamond prism (trans 0.98, clearcoat 1.0)",
             anchor_offset: Vec3::new(0.0, 0.88, 0.0),
             home_transform: hero2_tf,
         });
@@ -321,7 +321,7 @@ impl Tier3Studio {
             node: hero3_node,
             name: "Velvet Capsule",
             badge: "Sheen 1.0",
-            summary: "Charlie cloth sheen lobe (base 0x4c1d95, orchid grazing sheen)",
+            summary: "Charlie cloth sheen lobe (0x4c1d95 + orchid rim)",
             anchor_offset: Vec3::new(0.0, 0.94, 0.0),
             home_transform: hero3_tf,
         });
@@ -363,7 +363,7 @@ impl Tier3Studio {
             node: hero4_group,
             name: "Projected Decal",
             badge: "BVH Decal",
-            summary: "Sutherland-Hodgman 6-plane BVH DecalGeometry + alpha cutout 0.35",
+            summary: "6-plane BVH DecalGeometry + alpha_cutoff 0.35",
             anchor_offset: Vec3::new(0.0, 0.76, 0.0),
             home_transform: hero4_tf,
         });
@@ -399,7 +399,7 @@ impl Tier3Studio {
             node: hero5_group,
             name: "Cutout Lattice",
             badge: "Cutoff 0.50",
-            summary: "Opaque alpha_cutoff=0.50 filigree screen + cutout PCF shadow pass",
+            summary: "Alpha-cutout (0.50) filigree + cutout PCF shadow",
             anchor_offset: Vec3::new(0.0, 1.12, 0.0),
             home_transform: hero5_tf,
         });

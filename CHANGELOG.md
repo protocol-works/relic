@@ -51,8 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   6-plane Sutherland–Hodgman BVH `DecalGeometry` (`DecalProjector`, `decal_mesh`);
   `Scene::set_outlined_nodes` selection tracking; and 3D-to-2D `AnchorProjection`
   (`Scene::project_anchor`, `Scene::project_node_anchor`) with line-of-sight occlusion detection.
-- `relic-render`: GPU `IblCache` & `IblEnvironment` (`128×128` 2-channel split-sum GGX + Charlie
-  sheen BRDF LUT, `256²` 6-mip GGX prefiltered specular cubemap, `32²` cosine irradiance cubemap)
+- `relic-render`: GPU `IblCache` & `IblEnvironment` (`128×128` split-sum GGX + Charlie sheen BRDF
+  LUT, `128²` 6-mip GGX prefiltered specular cubemap, `32²` cosine irradiance cubemap)
   and fullscreen `SkyboxPass` (`background_blur`, `background_intensity`, `rotation_yaw`); 2-pass
   screen-space refractive transmission (`TransmissionGrabChain` 5-mip `Rgba16Float` grab pyramid +
   `OffscreenTarget::{begin_with_msaa_store, begin_load}` supporting `1×` and `4×` MSAA Snell

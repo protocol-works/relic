@@ -458,10 +458,14 @@ impl AppState {
         );
         if self.scene == SceneKind::Tier4Arena {
             let cp = self.tier4.effective_compute_particles();
-            snap.particles = snap.particles.saturating_add(cp);
-            snap.triangles = snap.triangles.saturating_add(u64::from(cp) * 2);
+            if cp > 0 {
+                snap.draw_calls = snap.draw_calls.saturating_add(1);
+                snap.particles = snap.particles.saturating_add(cp);
+                snap.triangles = snap.triangles.saturating_add(u64::from(cp) * 2);
+            }
             if self.tier4.compute_cloth_enabled() {
                 let cloth_tris = u64::from((TIER4_CLOTH_GRID.0 - 1) * (TIER4_CLOTH_GRID.1 - 1) * 2);
+                snap.draw_calls = snap.draw_calls.saturating_add(1);
                 snap.triangles = snap.triangles.saturating_add(cloth_tris);
             }
         }
@@ -2103,7 +2107,12 @@ fn build_tier3_studio_card(s: &AppState) -> El {
                                 ),
                         ),
                 )
-                .child(text(h.summary).font(font_style(9.1, 440.0)).color(fg_muted))
+                .child(
+                    text(h.summary)
+                        .key("t3-selected-summary")
+                        .font(font_style(9.1, 440.0))
+                        .color(fg_muted),
+                )
         }
         None => col().w_full().child(
             text("Click any 3D hero sculpture or 2D anchor badge to select & attach gizmo.")
@@ -4677,6 +4686,26 @@ mod tests {
         assert!(rt.find("anchor-pin-0").is_some());
         assert!(rt.find("anchor-pin-1").is_some());
         assert!(rt.find("anchor-pin-backstage").is_some());
+
+        // Every hero summary line must stay cleanly inside `"tier3-studio-card"` horizontal padding.
+        for idx in 0..rt.state.tier3.heroes().len() {
+            rt.state.select_tier3_hero(idx);
+            rt.frame(1.0 / 60.0);
+            let (card_rect, _) = rt
+                .presented("tier3-studio-card")
+                .expect("tier3-studio-card presented");
+            let (sum_rect, _) = rt
+                .presented("t3-selected-summary")
+                .expect("t3-selected-summary presented");
+            assert!(
+                sum_rect[0] >= card_rect[0] + 10.0
+                    && sum_rect[0] + sum_rect[2] <= card_rect[0] + card_rect[2] - 10.0,
+                "hero {idx} summary overflowed tier3-studio-card: summary={sum_rect:?}, card={card_rect:?}"
+            );
+        }
+        rt.state.select_tier3_hero(0);
+        rt.frame(1.0 / 60.0);
+
         click(&mut rt, "anchor-pin-1");
         assert_eq!(rt.state.tier3.selected_hero(), Some(1));
         assert_eq!(
