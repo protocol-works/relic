@@ -485,3 +485,135 @@ fn miters_offset_both_adjacent_edges_and_clamp_spikes() {
     assert!((miters[1].length() - 2.0_f32.sqrt()).abs() < 1e-4);
     assert!(miters[1].x > 0.0);
 }
+
+#[test]
+fn loose_contours_group_by_even_odd_nesting_regardless_of_winding() {
+    let ring = |radius: f32, clockwise: bool| {
+        let mut points: Vec<Vec2> = (0..24)
+            .map(|i| Vec2::from_angle(i as f32 / 24.0 * TAU) * radius)
+            .collect();
+        if clockwise {
+            points.reverse();
+        }
+        Path2D::from_points(&points).close()
+    };
+    // A bullseye given innermost-first with mixed winding, plus a separate island and debris.
+    let contours = [
+        ring(1.0, true),
+        ring(4.0, true),
+        ring(2.0, true),
+        ring(3.0, false),
+        Path2D::rect(Vec2::new(10.0, 0.0), Vec2::splat(2.0)),
+        Path2D::from_points(&[Vec2::ZERO, Vec2::X]),
+        Path2D::new(),
+    ];
+    let shapes = Shape2D::from_contours(contours.clone(), FillRule::EvenOdd);
+    assert_eq!(shapes.len(), 3);
+    // Largest outline first: the outer band (4 minus 3), the inner band (2 minus 1), the island.
+    let areas: Vec<f32> = shapes
+        .iter()
+        .map(|shape| shape.extract_points(1).area())
+        .collect();
+    let disc = |r: f32| 12.0 * (TAU / 24.0).sin() * r * r;
+    assert!(
+        (areas[0] - (disc(4.0) - disc(3.0))).abs() < 1e-3,
+        "{areas:?}"
+    );
+    assert!(
+        (areas[1] - (disc(2.0) - disc(1.0))).abs() < 1e-3,
+        "{areas:?}"
+    );
+    assert!((areas[2] - 4.0).abs() < 1e-4, "{areas:?}");
+    assert_eq!(
+        shapes.iter().map(|s| s.holes().len()).collect::<Vec<_>>(),
+        [1, 1, 0]
+    );
+    assert!(Shape2D::from_contours(Vec::new(), FillRule::EvenOdd).is_empty());
+
+    // By winding instead, only the lone counter-clockwise ring is a hole — of the smallest
+    // clockwise ring around it — and the nested clockwise rings are overlapping solids.
+    let wound = Shape2D::from_contours(contours, FillRule::NonZero);
+    assert_eq!(
+        wound.iter().map(|s| s.holes().len()).collect::<Vec<_>>(),
+        [1, 0, 0, 0]
+    );
+    assert!((wound[0].extract_points(1).area() - (disc(4.0) - disc(3.0))).abs() < 1e-3);
+}
+
+#[test]
+fn sibling_holes_and_touching_contours_stay_with_the_right_parent() {
+    // Two windows side by side in one frame, sharing nothing but the frame.
+    let shapes = Shape2D::from_contours(
+        [
+            Path2D::rect(Vec2::ZERO, Vec2::new(10.0, 4.0)),
+            Path2D::rect(Vec2::new(-2.5, 0.0), Vec2::splat(2.0)),
+            Path2D::rect(Vec2::new(2.5, 0.0), Vec2::splat(2.0)),
+        ],
+        FillRule::EvenOdd,
+    );
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].holes().len(), 2);
+    assert!((shapes[0].extract_points(1).area() - 32.0).abs() < 1e-4);
+
+    // Squares meeting at a corner are neighbors, not parent and child.
+    let touching = Shape2D::from_contours(
+        [
+            Path2D::rect(Vec2::splat(1.0), Vec2::splat(2.0)),
+            Path2D::rect(Vec2::splat(-0.5), Vec2::splat(1.0)),
+        ],
+        FillRule::EvenOdd,
+    );
+    assert_eq!(touching.len(), 2);
+    assert!(touching.iter().all(|shape| shape.holes().is_empty()));
+}
+
+#[test]
+fn winding_rule_keeps_overlapping_strokes_solid() {
+    // A slashed zero: a clockwise ring with a counter-clockwise counter, plus a clockwise bar
+    // crossing the counter from rim to rim. Even-odd nesting would punch the bar out.
+    let clockwise = |center: Vec2, size: Vec2| {
+        let half = size * 0.5;
+        Path2D::from_points(&[
+            center + Vec2::new(-half.x, -half.y),
+            center + Vec2::new(-half.x, half.y),
+            center + Vec2::new(half.x, half.y),
+            center + Vec2::new(half.x, -half.y),
+        ])
+        .close()
+    };
+    let contours = [
+        clockwise(Vec2::ZERO, Vec2::new(4.0, 6.0)),
+        Path2D::rect(Vec2::ZERO, Vec2::new(2.0, 4.0)),
+        clockwise(Vec2::ZERO, Vec2::new(3.0, 0.5)),
+    ];
+    let shapes = Shape2D::from_contours(contours.clone(), FillRule::NonZero);
+    assert_eq!(
+        shapes.iter().map(|s| s.holes().len()).collect::<Vec<_>>(),
+        [1, 0]
+    );
+    assert!((shapes[0].extract_points(1).area() - 16.0).abs() < 1e-4);
+    assert!((shapes[1].extract_points(1).area() - 1.5).abs() < 1e-4);
+
+    // The solid direction follows the largest contour, so mirrored art groups identically.
+    let mirrored = contours.map(|path| {
+        let mut points = path.flatten(1);
+        points.reverse();
+        Path2D::from_points(&points).close()
+    });
+    let shapes = Shape2D::from_contours(mirrored, FillRule::NonZero);
+    assert_eq!(
+        shapes.iter().map(|s| s.holes().len()).collect::<Vec<_>>(),
+        [1, 0]
+    );
+
+    // A reverse-wound contour outside every solid is still filled.
+    let stray = Shape2D::from_contours(
+        [
+            clockwise(Vec2::ZERO, Vec2::splat(2.0)),
+            Path2D::rect(Vec2::new(5.0, 0.0), Vec2::splat(1.0)),
+        ],
+        FillRule::NonZero,
+    );
+    assert_eq!(stray.len(), 2);
+    assert!(stray.iter().all(|shape| shape.holes().is_empty()));
+}

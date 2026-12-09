@@ -11,6 +11,7 @@
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
 //! * [`Curve`] / [`CurvePath`] / [`CurveFrames`] / [`Path2D`] / [`Shape2D`] / [`ShapeGeometry`] / [`ExtrudeGeometry`] / [`TubeGeometry`] / [`LatheGeometry`] — Bézier, Catmull-Rom & elliptical curves with arc-length sampling and parallel-transport frames, hole-aware triangulated 2D shapes, and beveled extrusions, tubes & lathes.
+//! * [`Font`] / [`TextLayout`] / [`TextGeometry`] / [`SdfFontAtlas`] / [`SdfTextGeometry`] — dependency-free TrueType outline parsing, kerned multi-line layout, beveled extruded 3D lettering, and signed-distance-field label quads.
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/sheen, HDR IBL & custom shader appearance.
 //! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
@@ -59,6 +60,7 @@ pub mod curve;
 pub mod decal;
 pub mod environment;
 pub mod extrude;
+pub mod font;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
@@ -73,6 +75,7 @@ pub mod scene;
 pub mod shape;
 pub mod skin;
 pub mod sweep;
+pub mod text;
 pub mod texture;
 pub mod view;
 pub mod world;
@@ -108,6 +111,7 @@ pub use environment::{
 pub use extrude::{
     Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, extrude_along_mesh, extrude_mesh,
 };
+pub use font::{Font, FontError, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
@@ -134,7 +138,7 @@ pub use raycast::{
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use shape::{
-    DEFAULT_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry, ShapePoints, shape_mesh,
+    DEFAULT_CURVE_SEGMENTS, FillRule, Path2D, Shape2D, ShapeGeometry, ShapePoints, shape_mesh,
     triangulate_polygon,
 };
 pub use skin::{
@@ -142,6 +146,11 @@ pub use skin::{
     normalize_skin_weights,
 };
 pub use sweep::{LatheGeometry, TubeGeometry, lathe_mesh, tube_mesh};
+pub use text::{
+    DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
+    SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextOptions, sdf_text_mesh,
+    text_mesh,
+};
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{
     CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,

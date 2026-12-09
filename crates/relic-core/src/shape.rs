@@ -25,6 +25,7 @@
 //! ```
 
 pub(crate) mod columns;
+mod nesting;
 mod triangulate;
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -37,6 +38,7 @@ use crate::curve::{
 };
 use crate::geometry::{Geometry, MeshData, Vertex};
 
+pub use nesting::FillRule;
 pub use triangulate::triangulate_polygon;
 
 /// Default number of chords each curved segment is flattened into (`THREE` `curveSegments`).
@@ -303,6 +305,31 @@ impl Shape2D {
     /// A solid polygon through `points`.
     pub fn from_points(points: &[Vec2]) -> Self {
         Self::new(Path2D::from_points(points))
+    }
+
+    /// Groups loose closed contours — glyph outlines, imported vector art — into filled shapes
+    /// with holes, as decided by `rule`. Degenerate contours are dropped and shapes are
+    /// returned largest outline first.
+    ///
+    /// ```
+    /// use relic_core::{FillRule, Path2D, Shape2D};
+    /// use glam::Vec2;
+    ///
+    /// // A ring with a dot floating in its middle: two solids, one hole.
+    /// let shapes = Shape2D::from_contours(
+    ///     [
+    ///         Path2D::circle(Vec2::ZERO, 0.2),
+    ///         Path2D::circle(Vec2::ZERO, 1.0),
+    ///         Path2D::circle(Vec2::ZERO, 0.6),
+    ///     ],
+    ///     FillRule::EvenOdd,
+    /// );
+    /// assert_eq!(shapes.len(), 2);
+    /// assert_eq!(shapes[0].holes().len(), 1);
+    /// assert!(shapes[1].holes().is_empty());
+    /// ```
+    pub fn from_contours(contours: impl IntoIterator<Item = Path2D>, rule: FillRule) -> Vec<Self> {
+        nesting::group_contours(contours, rule)
     }
 
     /// An axis-aligned `width × height` rectangle centered on the origin.

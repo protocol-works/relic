@@ -3,8 +3,13 @@
 //! [`TubeGeometry`] trefoil knot, a Bézier heart with a rounded bevel, and a rail profile swept
 //! along a [`CatmullRomCurve3`].
 //!
+//! Pass any TrueType font with `--font` to add 3D typography: a beveled [`TextGeometry`] title
+//! extruded from the font's vector outlines, and a crisp signed-distance-field
+//! ([`SdfFontAtlas`]) caption in front of every exhibit.
+//!
 //! ```text
 //! cargo run -p relic-example-geometry --release -- --out out/geometry.png
+//! cargo run -p relic-example-geometry --release -- --font path/to/Font.ttf --text RELIC
 //! ```
 
 #![forbid(unsafe_code)]
@@ -22,6 +27,8 @@ struct Args {
     width: u32,
     height: u32,
     yaw: f32,
+    font: Option<PathBuf>,
+    text: String,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
@@ -30,6 +37,8 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         width: 1280,
         height: 720,
         yaw: 0.0,
+        font: None,
+        text: String::from("RELIC"),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -43,8 +52,12 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
                 args.height = h.parse::<u32>()?.max(1);
             }
             "--yaw" => args.yaw = value()?.parse::<f32>()?,
+            "--font" => args.font = Some(PathBuf::from(value()?)),
+            "--text" => args.text = value()?,
             "-h" | "--help" => {
-                println!("geometry [--out PATH] [--size WxH] [--yaw RADIANS]");
+                println!(
+                    "geometry [--out PATH] [--size WxH] [--yaw RADIANS] [--font TTF] [--text TITLE]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}").into()),
@@ -160,7 +173,40 @@ fn goblet_profile() -> Vec<Vec2> {
     profile
 }
 
-fn build_gallery() -> (Scene, Vec<(&'static str, usize)>) {
+/// Adds an extruded title above the gallery and an SDF caption in front of each exhibit.
+fn add_typography(scene: &mut Scene, font: &Font, title: &str, captions: &[(&'static str, f32)]) {
+    // Vector outlines → beveled solid lettering, one merged mesh.
+    let options = TextOptions::default()
+        .with_size(1.1)
+        .with_depth(0.3)
+        .with_curve_segments(8)
+        .with_bevel(Bevel::new(0.035, 0.03).with_segments(3))
+        .with_align(TextAlign::Center);
+    let lettering = StandardMaterial::metal_hex(0xf4c75c, 0.32);
+    scene.add(
+        Mesh::new(TextGeometry::new(title, font, &options), lettering)
+            .with_name("Title")
+            .with_xyz(0.0, 2.45, -1.7),
+    );
+
+    // One distance-field atlas serves every caption at any size.
+    let atlas = SdfFontAtlas::ascii(font, &SdfAtlasConfig::default());
+    let texture = scene.add_texture(atlas.texture().clone());
+    let ink = SdfFontAtlas::material(texture, 0xe9edf5).with_roughness(0.9);
+    let caption = TextOptions::default()
+        .with_size(0.17)
+        .with_align(TextAlign::Center);
+    for &(label, x) in captions {
+        scene.add(
+            Mesh::new(SdfTextGeometry::new(label, font, &atlas, &caption), ink)
+                // Pulled slightly toward the center so the outermost captions stay in frame.
+                .with_xyz(x * 0.94, 0.06, 1.86)
+                .with_rotation(Quat::from_rotation_x(-0.75)),
+        );
+    }
+}
+
+fn build_gallery(typography: Option<(&Font, &str)>) -> (Scene, Vec<(&'static str, usize)>) {
     let mut scene = Scene::new()
         .with_background(BG)
         .with_ambient_light(AmbientLight::new(0xffffff, 0.3))
@@ -185,6 +231,7 @@ fn build_gallery() -> (Scene, Vec<(&'static str, usize)>) {
 
     let upright = Quat::IDENTITY;
     let mut exhibits: Vec<(&'static str, usize)> = Vec::new();
+    let mut captions: Vec<(&'static str, f32)> = Vec::new();
     let mut place = |scene: &mut Scene,
                      name: &'static str,
                      geometry: Geometry,
@@ -193,6 +240,7 @@ fn build_gallery() -> (Scene, Vec<(&'static str, usize)>) {
                      rotation: Quat| {
         let triangles = geometry.to_mesh_data().triangle_count();
         exhibits.push((name, triangles));
+        captions.push((name, position.x));
         scene.add(
             Mesh::new(geometry, material)
                 .with_name(name)
@@ -310,6 +358,9 @@ fn build_gallery() -> (Scene, Vec<(&'static str, usize)>) {
         .with_rotation(Quat::from_rotation_x(-FRAC_PI_2)),
     );
 
+    if let Some((font, title)) = typography {
+        add_typography(&mut scene, font, title, &captions);
+    }
     (scene, exhibits)
 }
 
@@ -323,7 +374,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         TargetFormats::default(),
     );
     let mut renderer = Renderer::new(&gpu.device, target.formats());
-    let (scene, exhibits) = build_gallery();
+    let font = args.font.as_deref().map(load_font_from_path).transpose()?;
+    let (scene, exhibits) = build_gallery(font.as_ref().map(|font| (font, args.text.as_str())));
 
     let mut rig = SpringCamera::new(Vec3::new(0.0, 0.8, 0.0), 0.0, 0.26, 11.2).with_fov_y(0.56);
     rig.yaw.snap(args.yaw);

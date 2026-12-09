@@ -10,7 +10,7 @@ demo *ARGS:
 hello *ARGS:
     cargo run -p relic-example-hello --release -- {{ARGS}}
 
-# Render the headless procedural curve/shape/sweep geometry gallery PNG
+# Render the headless procedural curve/shape/sweep geometry gallery PNG (`--font Font.ttf` adds 3D text)
 geometry *ARGS:
     cargo run -p relic-example-geometry --release -- {{ARGS}}
 
