@@ -450,6 +450,7 @@ struct GpuColliderState {
     primitive_count: u32,
     bank_shadow: Box<GpuPrimitiveBank>,
     trimesh_fingerprint: Option<Vec<TriMeshBodyStamp>>,
+    stamps_scratch: Vec<TriMeshBodyStamp>,
     bvh_upload_generations: u64,
 }
 
@@ -471,6 +472,7 @@ impl GpuColliderState {
             primitive_count: 0,
             bank_shadow,
             trimesh_fingerprint: None,
+            stamps_scratch: Vec::new(),
             bvh_upload_generations: 0,
         }
     }
@@ -604,13 +606,14 @@ impl GpuColliderState {
             let q = safe_unit_quat(body.rotation);
             let friction = body.friction.max(0.0);
             let rest = body.restitution.clamp(0.0, 1.0);
-            let (kind, ext, b_min, b_max) = match body.shape {
+            let (kind, ext, bound_r, b_min, b_max) = match body.shape {
                 GpuColliderShape::Sphere { radius } => {
                     let r = radius.abs().max(1e-5);
                     let rv = Vec3::splat(r);
                     (
                         GPU_PRIMITIVE_SPHERE,
                         [r, 0.0, 0.0, friction],
+                        r,
                         body.position - rv,
                         body.position + rv,
                     )
@@ -622,6 +625,7 @@ impl GpuColliderState {
                     (
                         GPU_PRIMITIVE_BOX,
                         [he.x, he.y, he.z, friction],
+                        he.length(),
                         body.position - wh,
                         body.position + wh,
                     )
@@ -639,6 +643,7 @@ impl GpuColliderState {
                     (
                         GPU_PRIMITIVE_CAPSULE,
                         [r, hh, 0.0, friction],
+                        r + hh,
                         p0.min(p1) - rv,
                         p0.max(p1) + rv,
                     )
@@ -667,7 +672,7 @@ impl GpuColliderState {
                     body.angular_velocity.x,
                     body.angular_velocity.y,
                     body.angular_velocity.z,
-                    0.0,
+                    bound_r,
                 ],
             };
             count += 1;
@@ -752,10 +757,10 @@ impl GpuColliderState {
         queue: &wgpu::Queue,
         world: &PhysicsWorld,
     ) -> bool {
-        let mut stamps = Vec::new();
+        self.stamps_scratch.clear();
         for (_id, body) in world.bodies() {
             if let PhysicsShape::TriMesh { mesh, scale } = &body.shape {
-                stamps.push(TriMeshBodyStamp {
+                self.stamps_scratch.push(TriMeshBodyStamp {
                     mesh_ptr: Arc::as_ptr(mesh) as usize,
                     vertex_count: mesh.vertices.len(),
                     index_count: mesh.indices.len(),
@@ -778,9 +783,10 @@ impl GpuColliderState {
         }
 
         let mut reallocated_bvh = false;
-        if self.trimesh_fingerprint.as_deref() != Some(stamps.as_slice()) {
-            if stamps.is_empty() && self.bvh_node_count == 0 && self.bvh_tri_count == 0 {
-                self.trimesh_fingerprint = Some(stamps);
+        if self.trimesh_fingerprint.as_deref() != Some(self.stamps_scratch.as_slice()) {
+            if self.stamps_scratch.is_empty() && self.bvh_node_count == 0 && self.bvh_tri_count == 0
+            {
+                self.trimesh_fingerprint = Some(Vec::new());
             } else {
                 let mut world_tris = Vec::new();
                 let mut tri_materials = Vec::new();
@@ -828,8 +834,9 @@ impl GpuColliderState {
                         tri_materials.push((friction, restitution));
                     }
                 }
+                let new_fingerprint = self.stamps_scratch.clone();
                 self.upload_world_bvh(device, world_tris, &tri_materials);
-                self.trimesh_fingerprint = Some(stamps);
+                self.trimesh_fingerprint = Some(new_fingerprint);
                 reallocated_bvh = true;
             }
         }
@@ -1043,15 +1050,21 @@ fn resolve_collider_primitives_swept(
     // no TriMesh support was already recorded.
     if is_cloth && has_support == 0u {
         let probe_skin = skin * 1.35;
+        let t_back_1 = (1.0 - alpha_1) * frame_dt;
         for (var si: u32 = 0u; si < prim_count; si = si + 1u) {
-            let s_slot = colliders.slots[si];
-            let s_kind = u32(s_slot.pos_kind.w + 0.5);
-            let s_lin_vel = s_slot.lin_vel_rest.xyz;
-            let s_p1 = s_slot.pos_kind.xyz - s_lin_vel * ((1.0 - alpha_1) * frame_dt);
-            let s_rot = s_slot.rot;
-            let s_ext = s_slot.extents_friction.xyz;
+            let s_pos_kind = colliders.slots[si].pos_kind;
+            let s_lin_vel = colliders.slots[si].lin_vel_rest.xyz;
+            let s_p1 = s_pos_kind.xyz - s_lin_vel * t_back_1;
+            let s_bound_r = colliders.slots[si].ang_vel_pad.w + probe_skin;
+            let s_delta = pos - s_p1;
+            if dot(s_delta, s_delta) >= s_bound_r * s_bound_r {
+                continue;
+            }
+            let s_kind = u32(s_pos_kind.w + 0.5);
+            let s_rot = colliders.slots[si].rot;
+            let s_ext = colliders.slots[si].extents_friction.xyz;
             if s_kind == 2u {
-                let lp = quat_rotate_inv(s_rot, pos - s_p1);
+                let lp = quat_rotate_inv(s_rot, s_delta);
                 let he_p = s_ext + vec3<f32>(probe_skin);
                 if abs(lp.x) < he_p.x && abs(lp.y) < he_p.y && abs(lp.z) < he_p.z {
                     let cl = clamp(lp, -s_ext, s_ext);
@@ -1067,11 +1080,10 @@ fn resolve_collider_primitives_swept(
                     }
                 }
             } else if s_kind == 1u {
-                let diff = pos - s_p1;
                 let r_p = s_ext.x + probe_skin;
-                let d2 = dot(diff, diff);
+                let d2 = dot(s_delta, s_delta);
                 if d2 > 1e-10 && d2 < r_p * r_p {
-                    let wn = diff * inverseSqrt(d2);
+                    let wn = s_delta * inverseSqrt(d2);
                     if wn.y > 0.35 {
                         support_n = wn;
                         has_support = 1u;
@@ -1079,7 +1091,7 @@ fn resolve_collider_primitives_swept(
                     }
                 }
             } else if s_kind == 3u {
-                let lp = quat_rotate_inv(s_rot, pos - s_p1);
+                let lp = quat_rotate_inv(s_rot, s_delta);
                 let seg_pt = vec3<f32>(0.0, clamp(lp.y, -s_ext.y, s_ext.y), 0.0);
                 let dl = lp - seg_pt;
                 let r_p = s_ext.x + probe_skin;
@@ -1096,19 +1108,33 @@ fn resolve_collider_primitives_swept(
         }
     }
 
+    let t_back_0 = (1.0 - alpha_0) * frame_dt;
+    let t_back_1 = (1.0 - alpha_1) * frame_dt;
     for (var i: u32 = 0u; i < prim_count; i = i + 1u) {
-        let slot = colliders.slots[i];
-        let end_pos = slot.pos_kind.xyz;
-        let kind = u32(slot.pos_kind.w + 0.5);
-        let rot = slot.rot;
-        let ext = slot.extents_friction.xyz;
-        let friction = slot.extents_friction.w;
-        let lin_vel = slot.lin_vel_rest.xyz;
-        let rest = slot.lin_vel_rest.w;
-        let ang_vel = slot.ang_vel_pad.xyz;
+        let pos_kind = colliders.slots[i].pos_kind;
+        let lin_vel_rest = colliders.slots[i].lin_vel_rest;
+        let ang_vel_bound = colliders.slots[i].ang_vel_pad;
+        let end_pos = pos_kind.xyz;
+        let lin_vel = lin_vel_rest.xyz;
 
-        let body_p0 = end_pos - lin_vel * ((1.0 - alpha_0) * frame_dt);
-        let body_p1 = end_pos - lin_vel * ((1.0 - alpha_1) * frame_dt);
+        let body_p0 = end_pos - lin_vel * t_back_0;
+        let body_p1 = end_pos - lin_vel * t_back_1;
+        let bound_r = ang_vel_bound.w + skin;
+        let seg_min = min(body_p0, body_p1) - vec3<f32>(bound_r);
+        let seg_max = max(body_p0, body_p1) + vec3<f32>(bound_r);
+        if pos.x < seg_min.x || pos.y < seg_min.y || pos.z < seg_min.z
+            || pos.x > seg_max.x || pos.y > seg_max.y || pos.z > seg_max.z
+        {
+            continue;
+        }
+
+        let kind = u32(pos_kind.w + 0.5);
+        let rot = colliders.slots[i].rot;
+        let ext_fric = colliders.slots[i].extents_friction;
+        let ext = ext_fric.xyz;
+        let friction = ext_fric.w;
+        let rest = lin_vel_rest.w;
+        let ang_vel = ang_vel_bound.xyz;
 
         if kind == 1u {
             let r = ext.x + skin;
@@ -3318,51 +3344,197 @@ fn cs_relax_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_verts[idx] = v;
 }
 
-// Final symmetric bounded Provot polish (`<= 2.2 mm` per pass < `bare_prim_skin / 3`), eliminating
-// residual convex-surface edge stretch while mathematically guaranteeing zero collider penetration.
-@compute @workgroup_size(64)
-fn cs_polish_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let count = u.grid_counts.z;
-    if idx >= count {
+var<workgroup> polish_tile_a: array<vec4<f32>, 324>;
+var<workgroup> polish_tile_b: array<vec4<f32>, 324>;
+
+fn provot_tile_accum(
+    pos: vec3<f32>,
+    nb: vec4<f32>,
+    max_len: f32,
+    weight: f32,
+    corr_sum: ptr<function, vec3<f32>>,
+    over_weight: ptr<function, f32>,
+) {
+    if nb.w < -0.5 {
         return;
     }
-
-    var v = src_verts[idx];
-    let inv_mass = v.pos_inv_mass.w;
-    if inv_mass <= 0.0 {
-        dst_verts[idx] = v;
+    let delta = nb.xyz - pos;
+    let d = length(delta);
+    if d <= max_len || d <= 1e-6 {
         return;
     }
+    let share = select(0.5, 1.0, nb.w == 0.0);
+    let strain_excess = max((d / max(max_len, 1e-5)) - 1.02, 0.0);
+    let eff_w = weight * (1.0 + clamp(strain_excess * 28.0 + strain_excess * strain_excess * 480.0, 0.0, 32.0));
+    *corr_sum = *corr_sum + (delta / d) * ((d - max_len) * share * eff_w);
+    *over_weight = *over_weight + eff_w;
+}
 
+fn polish_tile_eval(
+    self_v: vec4<f32>,
+    nb_l: vec4<f32>,
+    nb_r: vec4<f32>,
+    nb_u: vec4<f32>,
+    nb_d: vec4<f32>,
+    max_dx: f32,
+    max_dy: f32,
+    aspect_wy: f32,
+) -> vec4<f32> {
+    if self_v.w <= 0.0 {
+        return self_v;
+    }
+    let pos = self_v.xyz;
+    var corr_sum = vec3<f32>(0.0);
+    var over_weight = 0.0;
+    provot_tile_accum(pos, nb_l, max_dx, 1.0, &corr_sum, &over_weight);
+    provot_tile_accum(pos, nb_r, max_dx, 1.0, &corr_sum, &over_weight);
+    provot_tile_accum(pos, nb_u, max_dy, aspect_wy, &corr_sum, &over_weight);
+    provot_tile_accum(pos, nb_d, max_dy, aspect_wy, &corr_sum, &over_weight);
+    if over_weight > 0.0 {
+        var step = corr_sum * (0.96 / over_weight);
+        let step_len = length(step);
+        if self_v.w > 1.5 && step_len > 0.0014 {
+            step = step * (0.0014 / step_len);
+        }
+        return vec4<f32>(pos + step, self_v.w);
+    }
+    return self_v;
+}
+
+// Shared-memory 5-iteration fused Provot polish (`8x8` output tile with `5`-vertex halo = `18x18`
+// workgroup tile in 10.1 KiB SRAM), collapsing 20 global storage-buffer dispatches into 4 exact passes.
+@compute @workgroup_size(8, 8, 1)
+fn cs_polish_edges(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let cols = i32(u.grid_counts.x);
     let rows = i32(u.grid_counts.y);
-    let c = i32(idx) % cols;
-    let r = i32(idx) / cols;
+    let base_c = i32(wg_id.x) * 8;
+    let base_r = i32(wg_id.y) * 8;
+    let flat_tid = lid.y * 8u + lid.x;
 
     let max_dx = u.rest_stiff_damp.x * 1.01;
     let max_dy = u.rest_stiff_damp.y * 1.01;
     let aspect_wy = clamp((max_dx / max(max_dy, 1e-4)) * 1.015, 0.7, 1.6);
-    var pos = v.pos_inv_mass.xyz;
 
-    var corr_sum = vec3<f32>(0.0);
-    var over_weight = 0.0;
-    provot_accum_overstretched(pos, cols, rows, c - 1, r, max_dx, 1.0, true, &corr_sum, &over_weight);
-    provot_accum_overstretched(pos, cols, rows, c + 1, r, max_dx, 1.0, true, &corr_sum, &over_weight);
-    provot_accum_overstretched(pos, cols, rows, c, r - 1, max_dy, aspect_wy, true, &corr_sum, &over_weight);
-    provot_accum_overstretched(pos, cols, rows, c, r + 1, max_dy, aspect_wy, true, &corr_sum, &over_weight);
-
-    if over_weight > 0.0 {
-        var step = corr_sum * (0.96 / over_weight);
-        let step_len = length(step);
-        if v.prev_or_vel.w > 0.0 && step_len > 0.0014 {
-            step = step * (0.0014 / step_len);
+    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+        let lx = i32(slot % 18u);
+        let ly = i32(slot / 18u);
+        let gc = base_c - 5 + lx;
+        let gr = base_r - 5 + ly;
+        if gc >= 0 && gc < cols && gr >= 0 && gr < rows {
+            let sv = src_verts[u32(gr * cols + gc)];
+            let code = select(
+                select(1.0, 2.0, sv.prev_or_vel.w > 0.0),
+                0.0,
+                sv.pos_inv_mass.w <= 0.0,
+            );
+            polish_tile_a[slot] = vec4<f32>(sv.pos_inv_mass.xyz, code);
+        } else {
+            polish_tile_a[slot] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         }
-        pos = pos + step;
-        v.prev_or_vel = vec4<f32>(v.prev_or_vel.xyz + step, v.prev_or_vel.w);
     }
-    v.pos_inv_mass = vec4<f32>(pos, inv_mass);
-    dst_verts[idx] = v;
+    workgroupBarrier();
+
+    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+        let lx = i32(slot % 18u);
+        let ly = i32(slot / 18u);
+        if lx >= 1 && lx < 17 && ly >= 1 && ly < 17 {
+            polish_tile_b[slot] = polish_tile_eval(
+                polish_tile_a[slot],
+                polish_tile_a[slot - 1u],
+                polish_tile_a[slot + 1u],
+                polish_tile_a[slot - 18u],
+                polish_tile_a[slot + 18u],
+                max_dx,
+                max_dy,
+                aspect_wy,
+            );
+        }
+    }
+    workgroupBarrier();
+
+    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+        let lx = i32(slot % 18u);
+        let ly = i32(slot / 18u);
+        if lx >= 2 && lx < 16 && ly >= 2 && ly < 16 {
+            polish_tile_a[slot] = polish_tile_eval(
+                polish_tile_b[slot],
+                polish_tile_b[slot - 1u],
+                polish_tile_b[slot + 1u],
+                polish_tile_b[slot - 18u],
+                polish_tile_b[slot + 18u],
+                max_dx,
+                max_dy,
+                aspect_wy,
+            );
+        }
+    }
+    workgroupBarrier();
+
+    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+        let lx = i32(slot % 18u);
+        let ly = i32(slot / 18u);
+        if lx >= 3 && lx < 15 && ly >= 3 && ly < 15 {
+            polish_tile_b[slot] = polish_tile_eval(
+                polish_tile_a[slot],
+                polish_tile_a[slot - 1u],
+                polish_tile_a[slot + 1u],
+                polish_tile_a[slot - 18u],
+                polish_tile_a[slot + 18u],
+                max_dx,
+                max_dy,
+                aspect_wy,
+            );
+        }
+    }
+    workgroupBarrier();
+
+    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+        let lx = i32(slot % 18u);
+        let ly = i32(slot / 18u);
+        if lx >= 4 && lx < 14 && ly >= 4 && ly < 14 {
+            polish_tile_a[slot] = polish_tile_eval(
+                polish_tile_b[slot],
+                polish_tile_b[slot - 1u],
+                polish_tile_b[slot + 1u],
+                polish_tile_b[slot - 18u],
+                polish_tile_b[slot + 18u],
+                max_dx,
+                max_dy,
+                aspect_wy,
+            );
+        }
+    }
+    workgroupBarrier();
+
+    let out_c = base_c + i32(lid.x);
+    let out_r = base_r + i32(lid.y);
+    if out_c < cols && out_r < rows {
+        let out_slot = (lid.y + 5u) * 18u + (lid.x + 5u);
+        let final_v = polish_tile_eval(
+            polish_tile_a[out_slot],
+            polish_tile_a[out_slot - 1u],
+            polish_tile_a[out_slot + 1u],
+            polish_tile_a[out_slot - 18u],
+            polish_tile_a[out_slot + 18u],
+            max_dx,
+            max_dy,
+            aspect_wy,
+        );
+        let g_idx = u32(out_r * cols + out_c);
+        var out_vert = src_verts[g_idx];
+        if out_vert.pos_inv_mass.w > 0.0 {
+            let total_delta = final_v.xyz - out_vert.pos_inv_mass.xyz;
+            out_vert.pos_inv_mass = vec4<f32>(final_v.xyz, out_vert.pos_inv_mass.w);
+            out_vert.prev_or_vel = vec4<f32>(
+                out_vert.prev_or_vel.xyz + total_delta,
+                out_vert.prev_or_vel.w,
+            );
+        }
+        dst_verts[g_idx] = out_vert;
+    }
 }
 
 fn recover_raw_pbd_vel(vert: ClothVertex, inv_sub_dt: f32) -> vec3<f32> {
@@ -3638,7 +3810,9 @@ impl GpuSpringCloth {
             return None;
         }
         let limits = device.limits();
-        if limits.max_compute_invocations_per_workgroup < CLOTH_WORKGROUP_SIZE {
+        if limits.max_compute_invocations_per_workgroup < CLOTH_WORKGROUP_SIZE
+            || limits.max_compute_workgroup_storage_size < 10_368
+        {
             return None;
         }
 
@@ -4105,6 +4279,8 @@ impl GpuSpringCloth {
         let pins_code = cloth_pins_code(self.pins);
 
         let workgroups = self.vertex_count.div_ceil(CLOTH_WORKGROUP_SIZE);
+        let polish_wg_x = self.cols.div_ceil(8);
+        let polish_wg_y = self.rows.div_ceil(8);
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("relic-compute-cloth-step"),
             timestamp_writes: None,
@@ -4156,36 +4332,42 @@ impl GpuSpringCloth {
                 bytemuck::bytes_of(&uniforms),
             );
 
+            let project_pairs = 4;
+            let relax_pairs = 6;
+            // Each tiled `polish_pipeline` dispatch executes 5 Provot iterations in workgroup
+            // SRAM, so 2 pairs (4 dispatches) = 20 exact Provot polish iterations (5x fewer dispatches).
+            let polish_pairs = 2;
+
             // Pass 1 (A -> B): external wind + gravity prediction.
             cpass.set_pipeline(&self.predict_pipeline);
             cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
             cpass.dispatch_workgroups(workgroups, 1, 1);
 
-            // Passes 2..=9 (B -> A -> ... -> B): 8 Jacobi PBD distance + stride-[4,8,16] + swept CCD projections.
+            // Jacobi PBD distance + stride-12 + swept CCD projections (B -> A -> ... -> B).
             cpass.set_pipeline(&self.project_pipeline);
-            for _ in 0..4 {
+            for _ in 0..project_pairs {
                 cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
                 cpass.dispatch_workgroups(workgroups, 1, 1);
                 cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
                 cpass.dispatch_workgroups(workgroups, 1, 1);
             }
 
-            // Passes 10..=21 (B -> A -> ... -> B): 12 post-collision Provot structural strain-limiting passes.
+            // Post-collision Provot structural strain-limiting passes (B -> A -> ... -> B).
             cpass.set_pipeline(&self.relax_pipeline);
-            for _ in 0..6 {
+            for _ in 0..relax_pairs {
                 cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
                 cpass.dispatch_workgroups(workgroups, 1, 1);
                 cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
                 cpass.dispatch_workgroups(workgroups, 1, 1);
             }
 
-            // Passes 20..=39 (B -> A -> ... -> B): 20 monotonic aspect-invariant edge-polish passes.
+            // Fused 4-iteration shared-memory Provot polish passes (B -> A -> ... -> B).
             cpass.set_pipeline(&self.polish_pipeline);
-            for _ in 0..10 {
+            for _ in 0..polish_pairs {
                 cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
-                cpass.dispatch_workgroups(workgroups, 1, 1);
+                cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
                 cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
-                cpass.dispatch_workgroups(workgroups, 1, 1);
+                cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
             }
 
             // Pass 22 (B -> A): PBD velocity recovery + contact friction damping + smooth vertex normals.

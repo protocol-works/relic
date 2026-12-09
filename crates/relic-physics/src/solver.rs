@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use glam::{Mat3, Vec3};
 
 use crate::body::{BodyType, RigidBody, RigidBodyId};
-use crate::collide::{ContactManifold, ContactPoint, any_perpendicular_unit};
+use crate::collide::{ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, any_perpendicular_unit};
 use crate::joints::integrate_quat_delta;
 
 /// Penetration allowance (`5 mm`) below which position projection leaves resting contacts untouched.
@@ -43,6 +43,15 @@ pub(crate) struct WarmContactEntry {
 /// Deterministic ordered map of cached contact impulses keyed by `(body_a, body_b)`.
 pub(crate) type WarmStartCache = BTreeMap<(RigidBodyId, RigidBodyId), Vec<WarmContactEntry>>;
 
+/// Per-body flat velocity & precomputed world inverse-inertia state for the PGS velocity solver.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SolverVelBody {
+    pub(crate) lin_vel: Vec3,
+    pub(crate) ang_vel: Vec3,
+    pub(crate) inv_mass: f32,
+    pub(crate) inv_inertia: Mat3,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PreparedContactPoint {
     source: ContactPoint,
@@ -57,15 +66,45 @@ struct PreparedContactPoint {
     tangent_impulse_2: f32,
 }
 
-#[derive(Clone, Debug)]
+impl Default for PreparedContactPoint {
+    fn default() -> Self {
+        Self {
+            source: ContactPoint {
+                world_a: Vec3::ZERO,
+                world_b: Vec3::ZERO,
+                local_a: Vec3::ZERO,
+                local_b: Vec3::ZERO,
+                penetration: 0.0,
+            },
+            r_a: Vec3::ZERO,
+            r_b: Vec3::ZERO,
+            eff_mass_n: 0.0,
+            eff_mass_t1: 0.0,
+            eff_mass_t2: 0.0,
+            velocity_bias: 0.0,
+            normal_impulse: 0.0,
+            tangent_impulse_1: 0.0,
+            tangent_impulse_2: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PreparedManifold {
     pub(crate) body_a: RigidBodyId,
     pub(crate) body_b: RigidBodyId,
+    idx_a: usize,
+    idx_b: usize,
+    inv_ma: f32,
+    inv_mb: f32,
+    inv_ia: Mat3,
+    inv_ib: Mat3,
     pub(crate) normal: Vec3,
     pub(crate) tangent1: Vec3,
     pub(crate) tangent2: Vec3,
     pub(crate) friction: f32,
-    points: Vec<PreparedContactPoint>,
+    points: [PreparedContactPoint; MAX_MANIFOLD_POINTS],
+    point_count: usize,
 }
 
 #[inline]
@@ -108,25 +147,33 @@ pub(crate) trait BodyArenaAccess {
 }
 
 /// Pre-computes effective normal and tangent masses, restitution velocity biases, and warm-starts
-/// persistent contact impulses across all `manifolds`.
-pub(crate) fn pre_step_contacts(
+/// persistent contact impulses across all `manifolds` into `prepared` with zero heap allocations.
+pub(crate) fn pre_step_contacts_into(
     manifolds: &[ContactManifold],
     warm_cache: &WarmStartCache,
-    arena: &mut impl BodyArenaAccess,
-) -> Vec<PreparedManifold> {
-    let mut prepared = Vec::with_capacity(manifolds.len());
+    arena: &impl BodyArenaAccess,
+    vel_bodies: &mut [SolverVelBody],
+    prepared: &mut Vec<PreparedManifold>,
+) {
+    prepared.clear();
+    prepared.reserve(manifolds.len());
 
     for m in manifolds {
-        let Some((ba, bb)) = arena.get_pair_mut(m.body_a, m.body_b) else {
+        let ia = m.body_a.index();
+        let ib = m.body_b.index();
+        if ia == ib || ia >= vel_bodies.len() || ib >= vel_bodies.len() {
+            continue;
+        }
+        let (Some(ba), Some(bb)) = (arena.get_body(m.body_a), arena.get_body(m.body_b)) else {
             continue;
         };
-        let inv_ma = ba.solver_inv_mass();
-        let inv_mb = bb.solver_inv_mass();
+        let inv_ma = vel_bodies[ia].inv_mass;
+        let inv_mb = vel_bodies[ib].inv_mass;
         if inv_ma + inv_mb <= 0.0 {
             continue;
         }
-        let inv_ia = ba.solver_world_inv_inertia();
-        let inv_ib = bb.solver_world_inv_inertia();
+        let inv_ia = vel_bodies[ia].inv_inertia;
+        let inv_ib = vel_bodies[ib].inv_inertia;
 
         let restitution = combine_restitution(ba.restitution, bb.restitution);
         let friction = combine_friction(ba.friction, bb.friction);
@@ -135,9 +182,15 @@ pub(crate) fn pre_step_contacts(
         let tangent2 = normal.cross(tangent1).normalize_or(Vec3::Z);
 
         let cached_list = warm_cache.get(&(m.body_a, m.body_b));
-        let mut pts = Vec::with_capacity(m.points.len());
+        let mut pts = [PreparedContactPoint::default(); MAX_MANIFOLD_POINTS];
+        let mut point_count = 0_usize;
 
-        for pt in &m.points {
+        let mut lva = vel_bodies[ia].lin_vel;
+        let mut ava = vel_bodies[ia].ang_vel;
+        let mut lvb = vel_bodies[ib].lin_vel;
+        let mut avb = vel_bodies[ib].ang_vel;
+
+        for pt in m.points.iter().take(MAX_MANIFOLD_POINTS) {
             let contact_world = 0.5 * (pt.world_a + pt.world_b);
             let r_a = contact_world - ba.position;
             let r_b = contact_world - bb.position;
@@ -146,8 +199,7 @@ pub(crate) fn pre_step_contacts(
             let eff_mass_t1 = eff_mass_along(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent1);
             let eff_mass_t2 = eff_mass_along(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent2);
 
-            let v_rel = (bb.linear_velocity + bb.angular_velocity.cross(r_b))
-                - (ba.linear_velocity + ba.angular_velocity.cross(r_a));
+            let v_rel = (lvb + avb.cross(r_b)) - (lva + ava.cross(r_a));
             let vn = v_rel.dot(normal);
             let velocity_bias = if vn < RESTITUTION_VELOCITY_THRESHOLD {
                 -restitution * vn
@@ -182,13 +234,13 @@ pub(crate) fn pre_step_contacts(
                 let warm_p = normal * normal_impulse
                     + tangent1 * tangent_impulse_1
                     + tangent2 * tangent_impulse_2;
-                ba.linear_velocity -= warm_p * inv_ma;
-                ba.angular_velocity -= inv_ia * r_a.cross(warm_p);
-                bb.linear_velocity += warm_p * inv_mb;
-                bb.angular_velocity += inv_ib * r_b.cross(warm_p);
+                lva -= warm_p * inv_ma;
+                ava -= inv_ia * r_a.cross(warm_p);
+                lvb += warm_p * inv_mb;
+                avb += inv_ib * r_b.cross(warm_p);
             }
 
-            pts.push(PreparedContactPoint {
+            pts[point_count] = PreparedContactPoint {
                 source: *pt,
                 r_a,
                 r_b,
@@ -199,42 +251,55 @@ pub(crate) fn pre_step_contacts(
                 normal_impulse,
                 tangent_impulse_1,
                 tangent_impulse_2,
-            });
+            };
+            point_count += 1;
         }
+
+        vel_bodies[ia].lin_vel = lva;
+        vel_bodies[ia].ang_vel = ava;
+        vel_bodies[ib].lin_vel = lvb;
+        vel_bodies[ib].ang_vel = avb;
 
         prepared.push(PreparedManifold {
             body_a: m.body_a,
             body_b: m.body_b,
+            idx_a: ia,
+            idx_b: ib,
+            inv_ma,
+            inv_mb,
+            inv_ia,
+            inv_ib,
             normal,
             tangent1,
             tangent2,
             friction,
             points: pts,
+            point_count,
         });
     }
-
-    prepared
 }
 
-/// Executes one symmetric Projected Gauss–Seidel velocity iteration across all `prepared` manifolds.
+/// Executes one symmetric Projected Gauss–Seidel velocity iteration across all `prepared` manifolds
+/// using precomputed world inverse-inertia tensors and flat contiguous body velocities.
 pub(crate) fn solve_contacts_velocity_iteration(
     prepared: &mut [PreparedManifold],
-    arena: &mut impl BodyArenaAccess,
+    vel_bodies: &mut [SolverVelBody],
     reverse_points: bool,
 ) {
     for m in prepared.iter_mut() {
-        let Some((ba, bb)) = arena.get_pair_mut(m.body_a, m.body_b) else {
-            continue;
-        };
-        let inv_ma = ba.solver_inv_mass();
-        let inv_mb = bb.solver_inv_mass();
-        if inv_ma + inv_mb <= 0.0 {
-            continue;
-        }
-        let inv_ia = ba.solver_world_inv_inertia();
-        let inv_ib = bb.solver_world_inv_inertia();
+        let ia = m.idx_a;
+        let ib = m.idx_b;
+        let inv_ma = m.inv_ma;
+        let inv_mb = m.inv_mb;
+        let inv_ia = m.inv_ia;
+        let inv_ib = m.inv_ib;
 
-        let len = m.points.len();
+        let mut lva = vel_bodies[ia].lin_vel;
+        let mut ava = vel_bodies[ia].ang_vel;
+        let mut lvb = vel_bodies[ib].lin_vel;
+        let mut avb = vel_bodies[ib].ang_vel;
+
+        let len = m.point_count;
         for raw_idx in 0..len {
             let idx = if reverse_points {
                 len - 1 - raw_idx
@@ -244,8 +309,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
             let pt = &mut m.points[idx];
 
             // 1. Non-negative normal impulse (`lambda_n >= 0`).
-            let v_rel_n = (bb.linear_velocity + bb.angular_velocity.cross(pt.r_b))
-                - (ba.linear_velocity + ba.angular_velocity.cross(pt.r_a));
+            let v_rel_n = (lvb + avb.cross(pt.r_b)) - (lva + ava.cross(pt.r_a));
             let vn = v_rel_n.dot(m.normal);
             let delta_n = (pt.velocity_bias - vn) * pt.eff_mass_n;
             let next_n = (pt.normal_impulse + delta_n).max(0.0);
@@ -254,15 +318,14 @@ pub(crate) fn solve_contacts_velocity_iteration(
 
             if applied_n.abs() > 0.0 {
                 let pn = m.normal * applied_n;
-                ba.linear_velocity -= pn * inv_ma;
-                ba.angular_velocity -= inv_ia * pt.r_a.cross(pn);
-                bb.linear_velocity += pn * inv_mb;
-                bb.angular_velocity += inv_ib * pt.r_b.cross(pn);
+                lva -= pn * inv_ma;
+                ava -= inv_ia * pt.r_a.cross(pn);
+                lvb += pn * inv_mb;
+                avb += inv_ib * pt.r_b.cross(pn);
             }
 
             // 2. Isotropic 2D Coulomb friction cone (`|(lambda_t1, lambda_t2)| <= mu * lambda_n`).
-            let v_rel_t = (bb.linear_velocity + bb.angular_velocity.cross(pt.r_b))
-                - (ba.linear_velocity + ba.angular_velocity.cross(pt.r_a));
+            let v_rel_t = (lvb + avb.cross(pt.r_b)) - (lva + ava.cross(pt.r_a));
             let vt1 = v_rel_t.dot(m.tangent1);
             let vt2 = v_rel_t.dot(m.tangent2);
 
@@ -282,21 +345,41 @@ pub(crate) fn solve_contacts_velocity_iteration(
 
             if app_t1.abs() > 0.0 || app_t2.abs() > 0.0 {
                 let pt_imp = m.tangent1 * app_t1 + m.tangent2 * app_t2;
-                ba.linear_velocity -= pt_imp * inv_ma;
-                ba.angular_velocity -= inv_ia * pt.r_a.cross(pt_imp);
-                bb.linear_velocity += pt_imp * inv_mb;
-                bb.angular_velocity += inv_ib * pt.r_b.cross(pt_imp);
+                lva -= pt_imp * inv_ma;
+                ava -= inv_ia * pt.r_a.cross(pt_imp);
+                lvb += pt_imp * inv_mb;
+                avb += inv_ib * pt.r_b.cross(pt_imp);
             }
         }
+
+        vel_bodies[ia].lin_vel = lva;
+        vel_bodies[ia].ang_vel = ava;
+        vel_bodies[ib].lin_vel = lvb;
+        vel_bodies[ib].ang_vel = avb;
     }
 }
 
-/// Writes solved contact impulses back into `warm_cache` for the next substep.
-pub(crate) fn store_warm_cache(prepared: &[PreparedManifold], warm_cache: &mut WarmStartCache) {
-    warm_cache.clear();
+/// Updates `warm_cache` in place from solved `prepared` impulses while preserving sleeping pairs
+/// and reusing existing `Vec` capacities without steady-state heap allocations.
+pub(crate) fn refresh_warm_cache(
+    prepared: &[PreparedManifold],
+    warm_cache: &mut WarmStartCache,
+    arena: &impl BodyArenaAccess,
+) {
+    for (&(a, b), entries) in warm_cache.iter_mut() {
+        let a_asleep_or_static = arena
+            .get_body(a)
+            .is_some_and(|ba| ba.sleeping || ba.body_type != BodyType::Dynamic);
+        let b_asleep_or_static = arena
+            .get_body(b)
+            .is_some_and(|bb| bb.sleeping || bb.body_type != BodyType::Dynamic);
+        if !(a_asleep_or_static && b_asleep_or_static) {
+            entries.clear();
+        }
+    }
     for m in prepared {
         let entry = warm_cache.entry((m.body_a, m.body_b)).or_default();
-        for pt in &m.points {
+        for pt in &m.points[..m.point_count] {
             if entry.len() < 16 {
                 entry.push(WarmContactEntry {
                     local_a: pt.source.local_a,
@@ -309,6 +392,7 @@ pub(crate) fn store_warm_cache(prepared: &[PreparedManifold], warm_cache: &mut W
             }
         }
     }
+    warm_cache.retain(|_, entries| !entries.is_empty());
 }
 
 /// Executes one nonlinear position-projection iteration (`slop = 0.005`, `beta = 0.22`) without
@@ -322,13 +406,13 @@ pub(crate) fn solve_contacts_position_iteration(
         let Some((ba, bb)) = arena.get_pair_mut(m.body_a, m.body_b) else {
             continue;
         };
-        let inv_ma = ba.solver_inv_mass();
-        let inv_mb = bb.solver_inv_mass();
+        let inv_ma = m.inv_ma;
+        let inv_mb = m.inv_mb;
         if inv_ma + inv_mb <= 0.0 {
             continue;
         }
 
-        let len = m.points.len();
+        let len = m.point_count;
         for raw_idx in 0..len {
             let idx = if reverse_points {
                 len - 1 - raw_idx
@@ -420,21 +504,27 @@ pub(crate) fn propagate_wake_across_links(
     }
 }
 
-/// Deterministic Union-Find connected-island sleep evaluation across all dynamic bodies.
-pub(crate) fn update_island_sleeping(
+/// Deterministic Union-Find connected-island sleep evaluation reusing scratch buffers.
+pub(crate) fn update_island_sleeping_with_scratch(
     slot_count: usize,
     contact_pairs: &[(RigidBodyId, RigidBodyId)],
     joint_pairs: &[(RigidBodyId, RigidBodyId)],
     h: f32,
     arena: &mut impl BodyArenaAccess,
+    parent: &mut Vec<usize>,
+    is_awake_dynamic: &mut Vec<bool>,
+    island_can_sleep: &mut Vec<bool>,
 ) {
     if slot_count == 0 {
         return;
     }
 
-    let mut parent: Vec<usize> = (0..slot_count).collect();
-    let mut is_awake_dynamic = vec![false; slot_count];
-    let mut island_can_sleep = vec![true; slot_count];
+    parent.clear();
+    parent.extend(0..slot_count);
+    is_awake_dynamic.clear();
+    is_awake_dynamic.resize(slot_count, false);
+    island_can_sleep.clear();
+    island_can_sleep.resize(slot_count, true);
 
     for i in 0..slot_count {
         if let Some(b) = arena.get_body_mut(RigidBodyId(i as u32))
@@ -460,8 +550,8 @@ pub(crate) fn update_island_sleeping(
         let ia = a.index();
         let ib = b.index();
         if ia < slot_count && ib < slot_count && is_awake_dynamic[ia] && is_awake_dynamic[ib] {
-            let ra = uf_find(&mut parent, ia);
-            let rb = uf_find(&mut parent, ib);
+            let ra = uf_find(parent, ia);
+            let rb = uf_find(parent, ib);
             if ra != rb {
                 let root = ra.min(rb);
                 let child = ra.max(rb);
@@ -473,7 +563,7 @@ pub(crate) fn update_island_sleeping(
 
     for i in 0..slot_count {
         if is_awake_dynamic[i] {
-            let root = uf_find(&mut parent, i);
+            let root = uf_find(parent, i);
             if !island_can_sleep[i] {
                 island_can_sleep[root] = false;
             }
@@ -482,7 +572,7 @@ pub(crate) fn update_island_sleeping(
 
     for (i, &awake) in is_awake_dynamic.iter().enumerate() {
         if awake {
-            let root = uf_find(&mut parent, i);
+            let root = uf_find(parent, i);
             if island_can_sleep[root]
                 && let Some(b) = arena.get_body_mut(RigidBodyId(i as u32))
             {

@@ -27,7 +27,7 @@ pub const MAX_BLOOM_MIPS: usize = 5;
 pub const OUTLINE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const AO_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const AO_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const FXAA_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 /// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
@@ -612,29 +612,41 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let thickness = clamp(u.params.z, 0.5, 8.0);
-    let search_r = i32(ceil(thickness + 1.0));
-    var min_dist = 1e6;
+    let max_edge = thickness + 0.6;
+    let max_dist2 = max_edge * max_edge;
+    let search_r = i32(max_edge);
+    var min_dist2 = max_dist2;
     var nearest_px = px;
 
     for (var dy: i32 = -search_r; dy <= search_r; dy = dy + 1) {
+        let dy2 = dy * dy;
+        if f32(dy2) >= min_dist2 {
+            continue;
+        }
         for (var dx: i32 = -search_r; dx <= search_r; dx = dx + 1) {
+            let d2_i = dx * dx + dy2;
+            if d2_i == 0 {
+                continue;
+            }
+            let d2 = f32(d2_i);
+            if d2 >= min_dist2 {
+                continue;
+            }
             let tap_px = clamp_px(px + vec2<i32>(dx, dy));
             let tap_mask = textureLoad(outline_mask_tex, tap_px, 0).r;
             if tap_mask >= 0.5 {
-                let d = sqrt(f32(dx * dx + dy * dy));
-                if d < min_dist {
-                    min_dist = d;
-                    nearest_px = tap_px;
-                }
+                min_dist2 = d2;
+                nearest_px = tap_px;
             }
         }
     }
 
-    if min_dist > thickness + 0.75 {
+    if min_dist2 >= max_dist2 {
         discard;
     }
 
-    let ring_aa = 1.0 - smoothstep(max(thickness - 0.5, 0.0), thickness + 0.6, min_dist);
+    let min_dist = sqrt(min_dist2);
+    let ring_aa = 1.0 - smoothstep(max(thickness - 0.5, 0.0), max_edge, min_dist);
     if ring_aa <= 1e-3 {
         discard;
     }
@@ -1057,12 +1069,20 @@ fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return v.xyz / max(v.w, 1e-6);
 }
 
+fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
+    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
+    return vz / max(vw, 1e-6);
+}
+
 @fragment
 fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
-    let px = clamp_px(vec2<i32>(in.position.xy));
+    let ao_px = vec2<i32>(in.position.xy);
+    let px = clamp_px(vec2<i32>(in.uv * u.viewport.xy));
     let d_c = load_depth(px);
     if d_c >= 0.99999 {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
     let p_c = reconstruct_view_pos(px_to_uv(px), d_c);
@@ -1091,12 +1111,12 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let raw_n = cross(dp_dx, dp_dy);
     let n_len2 = dot(raw_n, raw_n);
     if n_len2 <= 1e-12 {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
     let n = raw_n * inverseSqrt(n_len2);
 
     // Deterministic per-pixel Interleaved Gradient Noise (IGN) tangent-plane rotation.
-    let ign = fract(52.9829189 * fract(0.06711056 * f32(px.x) + 0.00583715 * f32(px.y)));
+    let ign = fract(52.9829189 * fract(0.06711056 * f32(ao_px.x) + 0.00583715 * f32(ao_px.y)));
     let angle = ign * 6.2831853;
     let ca = cos(angle);
     let sa = sin(angle);
@@ -1123,10 +1143,10 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
                 let s_px = clamp_px(vec2<i32>(s_uv * u.viewport.xy));
                 let s_depth = load_depth(s_px);
                 if s_depth < 0.99999 {
-                    let actual_pos = reconstruct_view_pos(px_to_uv(s_px), s_depth);
-                    let dist = abs(p_c.z - actual_pos.z);
+                    let actual_z = reconstruct_view_z_uv(px_to_uv(s_px), s_depth);
+                    let dist = abs(p_c.z - actual_z);
                     let range_check = smoothstep(0.0, 1.0, radius / max(dist, 1e-4));
-                    if actual_pos.z >= sample_pos.z + bias {
+                    if actual_z >= sample_pos.z + bias {
                         occlusion += range_check;
                     }
                 }
@@ -1135,7 +1155,7 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let ao = clamp(1.0 - (occlusion / 16.0) * intensity, 0.0, 1.0);
-    return vec4<f32>(ao, ao, ao, 1.0);
+    return vec4<f32>(ao, 0.0, 0.0, 1.0);
 }
 "#;
 
@@ -1150,6 +1170,8 @@ struct SsaoUniforms {
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
 @group(0) @binding(2) var ao_raw_tex: texture_2d<f32>;
 
+const SPATIAL_1D: array<f32, 3> = array<f32, 3>(1.0, 0.67032, 0.20190);
+
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
     return clamp(px, vec2<i32>(0), max_px);
@@ -1158,33 +1180,42 @@ fn clamp_px(px: vec2<i32>) -> vec2<i32> {
 fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let v = u.inv_proj * ndc;
-    return v.z / max(v.w, 1e-6);
+    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
+    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
+    return vz / max(vw, 1e-6);
 }
 
 @fragment
 fn fs_ssao_blur(in: FsOut) -> @location(0) vec4<f32> {
-    let px = clamp_px(vec2<i32>(in.position.xy));
-    let d_c = load_depth(px);
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_raw_tex)), vec2<i32>(1));
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    let max_ao_px = ao_dims - vec2<i32>(1);
+    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_px);
+
+    let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+    let c_depth_px = clamp_px(vec2<i32>(c_uv * u.viewport.xy));
+    let d_c = load_depth(c_depth_px);
     if d_c >= 0.99999 {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let z_c = reconstruct_view_z(px, d_c);
-    let depth_sigma = max(u.params.x * 0.15, 0.025);
+    let z_c = reconstruct_view_z(c_depth_px, d_c);
+    let inv_depth_sigma = 1.0 / max(u.params.x * 0.15, 0.025);
 
     var sum_ao = 0.0;
     var sum_w = 0.0;
     for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
+        let wy = SPATIAL_1D[abs(dy)];
         for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-            let tap_px = clamp_px(px + vec2<i32>(dx, dy));
-            let tap_d = load_depth(tap_px);
+            let tap_ao_px = clamp(ao_px + vec2<i32>(dx, dy), vec2<i32>(0), max_ao_px);
+            let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+            let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
+            let tap_d = load_depth(tap_depth_px);
             if tap_d < 0.99999 {
-                let tap_ao = textureLoad(ao_raw_tex, tap_px, 0).r;
-                let tap_z = reconstruct_view_z(tap_px, tap_d);
-                let dist2 = f32(dx * dx + dy * dy);
-                let w_spatial = exp(-dist2 * 0.28);
-                let w_depth = exp(-abs(tap_z - z_c) / depth_sigma);
+                let tap_ao = textureLoad(ao_raw_tex, tap_ao_px, 0).r;
+                let tap_z = reconstruct_view_z(tap_depth_px, tap_d);
+                let w_spatial = SPATIAL_1D[abs(dx)] * wy;
+                let w_depth = exp(-abs(tap_z - z_c) * inv_depth_sigma);
                 let w = w_spatial * w_depth;
                 sum_ao += tap_ao * w;
                 sum_w += w;
@@ -1193,7 +1224,7 @@ fn fs_ssao_blur(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let blurred = select(1.0, sum_ao / sum_w, sum_w > 1e-5);
-    return vec4<f32>(blurred, blurred, blurred, 1.0);
+    return vec4<f32>(blurred, 0.0, 0.0, 1.0);
 }
 "#;
 
@@ -2133,11 +2164,12 @@ impl EffectComposer {
         outline_uniform_buf: &wgpu::Buffer,
     ) -> PostAttachments {
         let (w, h) = (hdr_target.width(), hdr_target.height());
+        let (ao_w, ao_h) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
 
         let (ao_raw_tex, ao_raw_view) =
-            create_2d_attachment(device, "relic-ssao-raw", w, h, AO_COLOR_FORMAT);
+            create_2d_attachment(device, "relic-ssao-raw", ao_w, ao_h, AO_COLOR_FORMAT);
         let (ao_blur_tex, ao_blur_view) =
-            create_2d_attachment(device, "relic-ssao-blur", w, h, AO_COLOR_FORMAT);
+            create_2d_attachment(device, "relic-ssao-blur", ao_w, ao_h, AO_COLOR_FORMAT);
 
         let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-ssao-bg"),

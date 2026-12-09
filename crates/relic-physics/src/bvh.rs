@@ -102,9 +102,12 @@ fn aabbs_overlap(a: &Aabb, b: &Aabb) -> bool {
 
 #[derive(Clone, Copy)]
 struct RaySlabPrecomp {
+    origin_v: Vec3,
+    inv_dir_v: Vec3,
     origin: [f32; 3],
     inv_dir: [f32; 3],
     parallel: [bool; 3],
+    has_parallel: bool,
 }
 
 impl RaySlabPrecomp {
@@ -114,22 +117,41 @@ impl RaySlabPrecomp {
         let dir = ray.dir.to_array();
         let mut inv_dir = [0.0_f32; 3];
         let mut parallel = [false; 3];
+        let mut has_parallel = false;
         for axis in 0..3 {
             if dir[axis].abs() < 1e-12 {
                 parallel[axis] = true;
+                has_parallel = true;
             } else {
                 inv_dir[axis] = 1.0 / dir[axis];
             }
         }
         Self {
+            origin_v: ray.origin,
+            inv_dir_v: Vec3::from_array(inv_dir),
             origin,
             inv_dir,
             parallel,
+            has_parallel,
         }
     }
 
     #[inline]
     fn intersect_padded(&self, aabb: &Aabb, max_t: f32, pad: Vec3) -> Option<f32> {
+        if !self.has_parallel {
+            let t0 = (aabb.min - pad - self.origin_v) * self.inv_dir_v;
+            let t1 = (aabb.max + pad - self.origin_v) * self.inv_dir_v;
+            let near = t0.min(t1);
+            let far = t0.max(t1);
+            let t_enter = near.max_element();
+            let t_exit = far.min_element();
+            return if t_enter <= t_exit && t_exit >= 0.0 && t_enter <= max_t {
+                Some(t_enter.max(0.0))
+            } else {
+                None
+            };
+        }
+
         let pad_arr = pad.to_array();
         let mut t_enter = f32::NEG_INFINITY;
         let mut t_exit = f32::INFINITY;

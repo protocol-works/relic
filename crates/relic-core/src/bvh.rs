@@ -51,8 +51,19 @@ struct BvhNode {
 #[derive(Clone, Copy)]
 struct TriBuildInfo {
     face_index: u32,
+    a: Vec3,
+    e1: Vec3,
+    e2: Vec3,
     aabb: Aabb,
     centroid: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeafTri {
+    a: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    face_index: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -117,9 +128,12 @@ pub fn raycast_aabb_distance(ray: &Ray, aabb: &Aabb, max_t: f32) -> Option<f32> 
 
 #[derive(Clone, Copy)]
 struct RaySlabPrecomp {
+    origin_v: Vec3,
+    inv_dir_v: Vec3,
     origin: [f32; 3],
     inv_dir: [f32; 3],
     parallel: [bool; 3],
+    has_parallel: bool,
 }
 
 impl RaySlabPrecomp {
@@ -129,23 +143,43 @@ impl RaySlabPrecomp {
         let dir = ray.dir.to_array();
         let mut inv_dir = [0.0_f32; 3];
         let mut parallel = [false; 3];
+        let mut has_parallel = false;
         for axis in 0..3 {
             if dir[axis].abs() < 1e-12 {
                 parallel[axis] = true;
+                has_parallel = true;
             } else {
                 inv_dir[axis] = 1.0 / dir[axis];
             }
         }
         Self {
+            origin_v: ray.origin,
+            inv_dir_v: Vec3::from_array(inv_dir),
             origin,
             inv_dir,
             parallel,
+            has_parallel,
         }
     }
 
     /// Returns raw unclamped `t_enter` when `t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t`.
     #[inline]
     fn intersect_raw(&self, aabb: &Aabb, max_t: f32, pad: f32) -> Option<f32> {
+        if !self.has_parallel {
+            let pad_v = Vec3::splat(pad);
+            let t0 = (aabb.min - pad_v - self.origin_v) * self.inv_dir_v;
+            let t1 = (aabb.max + pad_v - self.origin_v) * self.inv_dir_v;
+            let near = t0.min(t1);
+            let far = t0.max(t1);
+            let t_enter = near.max_element();
+            let t_exit = far.min_element();
+            return if t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t {
+                Some(t_enter)
+            } else {
+                None
+            };
+        }
+
         let mut t_enter = f32::NEG_INFINITY;
         let mut t_exit = f32::INFINITY;
         for axis in 0..3 {
@@ -180,12 +214,64 @@ impl RaySlabPrecomp {
     }
 }
 
+#[inline]
+fn raycast_precomp_edges(
+    origin: Vec3,
+    dir: Vec3,
+    a: Vec3,
+    edge1: Vec3,
+    edge2: Vec3,
+    cull_backfaces: bool,
+) -> Option<(f32, f32, f32)> {
+    const DET_EPS: f32 = 1e-8;
+    const BARY_EPS: f32 = 1e-6;
+
+    let pvec = dir.cross(edge2);
+    let det = edge1.dot(pvec);
+    if cull_backfaces {
+        if det <= DET_EPS {
+            return None;
+        }
+    } else if det.abs() <= DET_EPS {
+        return None;
+    }
+
+    let inv_det = 1.0 / det;
+    let tvec = origin - a;
+    let raw_u = tvec.dot(pvec) * inv_det;
+    if !(-BARY_EPS..=1.0 + BARY_EPS).contains(&raw_u) {
+        return None;
+    }
+
+    let qvec = tvec.cross(edge1);
+    let raw_v = dir.dot(qvec) * inv_det;
+    if raw_v < -BARY_EPS || raw_u + raw_v > 1.0 + BARY_EPS {
+        return None;
+    }
+
+    let t = edge2.dot(qvec) * inv_det;
+    if t < 0.0 {
+        return None;
+    }
+
+    let mut u = raw_u.clamp(0.0, 1.0);
+    let mut v = raw_v.clamp(0.0, 1.0);
+    let sum = u + v;
+    if sum > 1.0 {
+        let inv_sum = 1.0 / sum;
+        u *= inv_sum;
+        v *= inv_sum;
+    }
+    Some((t, u, v))
+}
+
 /// Flat contiguous Bounding Volume Hierarchy built with 12-bin Surface Area Heuristic (SAH)
 /// partitioning for allocation-free front-to-back triangle raycasting.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bvh {
     nodes: Vec<BvhNode>,
     tri_order: Vec<u32>,
+    leaf_tris: Vec<LeafTri>,
     source_triangle_count: usize,
     source_vertex_count: usize,
     vertex_stamp: [[u32; 3]; 3],
@@ -229,6 +315,7 @@ impl Bvh {
             return Self {
                 nodes: Vec::new(),
                 tri_order: Vec::new(),
+                leaf_tris: Vec::new(),
                 source_triangle_count,
                 source_vertex_count,
                 vertex_stamp,
@@ -257,6 +344,9 @@ impl Bvh {
             let hi = a.max(b).max(c);
             build_tris.push(TriBuildInfo {
                 face_index: face_idx as u32,
+                a,
+                e1: b - a,
+                e2: c - a,
                 aabb: Aabb { min: lo, max: hi },
                 centroid: (a + b + c) * (1.0 / 3.0),
             });
@@ -266,6 +356,7 @@ impl Bvh {
             return Self {
                 nodes: Vec::new(),
                 tri_order: Vec::new(),
+                leaf_tris: Vec::new(),
                 source_triangle_count,
                 source_vertex_count,
                 vertex_stamp,
@@ -276,8 +367,9 @@ impl Bvh {
         }
 
         let mut bvh = Self {
-            nodes: Vec::with_capacity(build_tris.len()),
+            nodes: Vec::with_capacity(build_tris.len() * 2),
             tri_order: Vec::with_capacity(build_tris.len()),
+            leaf_tris: Vec::with_capacity(build_tris.len()),
             source_triangle_count,
             source_vertex_count,
             vertex_stamp,
@@ -450,62 +542,105 @@ impl Bvh {
         let mut sp = 1_usize;
 
         let cull_backfaces = !double_sided;
+        let use_cached_leaf_tris = self.matches_source(vertices, indices);
+        let ray_origin = ray.origin;
+        let ray_dir = ray.dir;
         let mut best_t = f32::INFINITY;
-        let mut best_hit: Option<(f32, f32, usize, Vertex, Vertex, Vertex)> = None;
+        let mut best_hit: Option<(f32, f32, usize)> = None;
 
         while sp > 0 {
             sp -= 1;
-            let (node_idx, node_t_enter) = stack[sp];
-            if node_t_enter >= best_t {
-                continue;
-            }
-            let Some(node) = self.nodes.get(node_idx as usize) else {
-                continue;
-            };
-
-            if node.tri_count > 0 {
-                let first = node.right_or_first as usize;
-                let end = first.saturating_add(node.tri_count as usize);
-                let Some(leaf_tris) = self.tri_order.get(first..end) else {
-                    continue;
-                };
-                for &face_u32 in leaf_tris {
-                    let face_index = face_u32 as usize;
-                    let base = face_index.saturating_mul(3);
-                    let Some(tri) = indices.get(base..base + 3) else {
-                        continue;
-                    };
-                    let (Some(&va), Some(&vb), Some(&vc)) = (
-                        vertices.get(tri[0] as usize),
-                        vertices.get(tri[1] as usize),
-                        vertices.get(tri[2] as usize),
-                    ) else {
-                        continue;
-                    };
-                    stats.triangles_tested += 1;
-                    let a = Vec3::from(va.pos);
-                    let b = Vec3::from(vb.pos);
-                    let c = Vec3::from(vc.pos);
-                    let hit = if flip_winding && cull_backfaces {
-                        raycast_triangle(ray, a, c, b, true).map(|(t, u_ac, v_ab)| (t, v_ab, u_ac))
-                    } else {
-                        raycast_triangle(ray, a, b, c, cull_backfaces)
-                    };
-                    let Some((t, u, v)) = hit else {
-                        continue;
-                    };
-                    let wins = match best_hit {
-                        None => true,
-                        Some((_, _, best_face, ..)) => {
-                            t < best_t || (t <= best_t && face_index < best_face)
-                        }
-                    };
-                    if wins {
-                        best_t = t;
-                        best_hit = Some((u, v, face_index, va, vb, vc));
-                    }
+            let (mut node_idx, mut node_t_enter) = stack[sp];
+            loop {
+                if node_t_enter >= best_t {
+                    break;
                 }
-            } else {
+                let Some(node) = self.nodes.get(node_idx as usize) else {
+                    break;
+                };
+
+                if node.tri_count > 0 {
+                    let first = node.right_or_first as usize;
+                    let end = first.saturating_add(node.tri_count as usize);
+                    if use_cached_leaf_tris {
+                        let Some(leaf) = self.leaf_tris.get(first..end) else {
+                            break;
+                        };
+                        for lt in leaf {
+                            stats.triangles_tested += 1;
+                            let hit = if flip_winding && cull_backfaces {
+                                raycast_precomp_edges(ray_origin, ray_dir, lt.a, lt.e2, lt.e1, true)
+                                    .map(|(t, u_ac, v_ab)| (t, v_ab, u_ac))
+                            } else {
+                                raycast_precomp_edges(
+                                    ray_origin,
+                                    ray_dir,
+                                    lt.a,
+                                    lt.e1,
+                                    lt.e2,
+                                    cull_backfaces,
+                                )
+                            };
+                            let Some((t, u, v)) = hit else {
+                                continue;
+                            };
+                            let face_index = lt.face_index as usize;
+                            let wins = match best_hit {
+                                None => true,
+                                Some((_, _, best_face)) => {
+                                    t < best_t || (t <= best_t && face_index < best_face)
+                                }
+                            };
+                            if wins {
+                                best_t = t;
+                                best_hit = Some((u, v, face_index));
+                            }
+                        }
+                    } else {
+                        let Some(leaf_tris) = self.tri_order.get(first..end) else {
+                            break;
+                        };
+                        for &face_u32 in leaf_tris {
+                            let face_index = face_u32 as usize;
+                            let base = face_index.saturating_mul(3);
+                            let Some(tri) = indices.get(base..base + 3) else {
+                                continue;
+                            };
+                            let (Some(va), Some(vb), Some(vc)) = (
+                                vertices.get(tri[0] as usize),
+                                vertices.get(tri[1] as usize),
+                                vertices.get(tri[2] as usize),
+                            ) else {
+                                continue;
+                            };
+                            stats.triangles_tested += 1;
+                            let a = Vec3::from(va.pos);
+                            let b = Vec3::from(vb.pos);
+                            let c = Vec3::from(vc.pos);
+                            let hit = if flip_winding && cull_backfaces {
+                                raycast_triangle(ray, a, c, b, true)
+                                    .map(|(t, u_ac, v_ab)| (t, v_ab, u_ac))
+                            } else {
+                                raycast_triangle(ray, a, b, c, cull_backfaces)
+                            };
+                            let Some((t, u, v)) = hit else {
+                                continue;
+                            };
+                            let wins = match best_hit {
+                                None => true,
+                                Some((_, _, best_face)) => {
+                                    t < best_t || (t <= best_t && face_index < best_face)
+                                }
+                            };
+                            if wins {
+                                best_t = t;
+                                best_hit = Some((u, v, face_index));
+                            }
+                        }
+                    }
+                    break;
+                }
+
                 let left_idx = node_idx + 1;
                 let right_idx = node.right_or_first;
                 let left_t = self.nodes.get(left_idx as usize).and_then(|left| {
@@ -527,29 +662,34 @@ impl Bvh {
                             stack[sp] = (far_idx, far_t);
                             sp += 1;
                         }
-                        if sp < stack.len() {
-                            stack[sp] = (near_idx, near_t);
-                            sp += 1;
-                        }
+                        node_idx = near_idx;
+                        node_t_enter = near_t;
                     }
                     (Some(lt), None) => {
-                        if sp < stack.len() {
-                            stack[sp] = (left_idx, lt);
-                            sp += 1;
-                        }
+                        node_idx = left_idx;
+                        node_t_enter = lt;
                     }
                     (None, Some(rt)) => {
-                        if sp < stack.len() {
-                            stack[sp] = (right_idx, rt);
-                            sp += 1;
-                        }
+                        node_idx = right_idx;
+                        node_t_enter = rt;
                     }
-                    (None, None) => {}
+                    (None, None) => break,
                 }
             }
         }
 
-        let Some((u, v, face_index, va, vb, vc)) = best_hit else {
+        let Some((u, v, face_index)) = best_hit else {
+            return (None, stats);
+        };
+        let base = face_index.saturating_mul(3);
+        let Some(tri) = indices.get(base..base + 3) else {
+            return (None, stats);
+        };
+        let (Some(va), Some(vb), Some(vc)) = (
+            vertices.get(tri[0] as usize),
+            vertices.get(tri[1] as usize),
+            vertices.get(tri[2] as usize),
+        ) else {
             return (None, stats);
         };
         let distance = best_t;
@@ -628,6 +768,12 @@ impl Bvh {
         let first = self.tri_order.len() as u32;
         for t in tris {
             self.tri_order.push(t.face_index);
+            self.leaf_tris.push(LeafTri {
+                a: t.a,
+                e1: t.e1,
+                e2: t.e2,
+                face_index: t.face_index,
+            });
         }
         if let Some(slot) = self.nodes.get_mut(node_idx as usize) {
             slot.aabb = aabb;
