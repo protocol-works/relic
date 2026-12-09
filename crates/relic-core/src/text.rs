@@ -33,9 +33,9 @@ use std::sync::Arc;
 use glam::Vec2;
 
 use crate::extrude::{Bevel, ExtrudeOptions, extrude_mesh};
-use crate::font::Font;
+use crate::font::{Font, GlyphId};
 use crate::geometry::{Geometry, MeshData, Vertex};
-use crate::shape::{MAX_MESH_VERTICES, finish_mesh, shape_mesh};
+use crate::shape::{MAX_MESH_VERTICES, Shape2D, finish_mesh, shape_mesh};
 
 pub use sdf::{SdfAtlasConfig, SdfFontAtlas, SdfGlyph, SdfTextGeometry, sdf_text_mesh};
 
@@ -45,6 +45,11 @@ pub const DEFAULT_TEXT_CURVE_SEGMENTS: u32 = 6;
 
 /// Width of a tab, in space advances.
 const TAB_SPACES: f32 = 4.0;
+
+/// Most points one glyph outline is flattened into before meshing. Glyphs with more than a
+/// sixth of this many outline points (rare, densely drawn ones) get fewer chords per curve, so
+/// the cost of triangulating a glyph is bounded whatever the font declares.
+const MAX_GLYPH_CURVE_POINTS: usize = 1 << 14;
 
 /// Horizontal placement of each line relative to the text origin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -171,8 +176,8 @@ impl TextOptions {
 pub struct LayoutGlyph {
     /// The source character.
     pub ch: char,
-    /// Its glyph id in the font (`0` when the font does not map `ch`).
-    pub glyph: u16,
+    /// Its glyph in the font ([`GlyphId::NOTDEF`] when the font does not map `ch`).
+    pub glyph: GlyphId,
     /// Glyph origin on its baseline, in world units relative to the text origin.
     pub origin: Vec2,
     /// Zero-based line index.
@@ -194,8 +199,11 @@ impl TextLayout {
     /// Lays out `text` with `font` metrics.
     pub fn new(text: &str, font: &Font, options: &TextOptions) -> Self {
         let size = options.em();
-        let line_advance = font.line_height() * size * options.line_height;
-        let spacing = options.letter_spacing * size;
+        // Non-finite spacing would poison every position after the first glyph.
+        let finite_or =
+            |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+        let line_advance = font.line_height() * size * finite_or(options.line_height, 1.0);
+        let spacing = finite_or(options.letter_spacing, 0.0) * size;
 
         let mut glyphs = Vec::with_capacity(text.len());
         let mut line_count = 0_u32;
@@ -207,7 +215,7 @@ impl TextLayout {
             let baseline = -(line as f32) * line_advance;
             let mut pen = 0.0_f32;
             let mut width = 0.0_f32;
-            let mut previous: Option<u16> = None;
+            let mut previous: Option<GlyphId> = None;
             for ch in content.chars() {
                 if ch == '\t' {
                     pen += font.advance(font.glyph_id(' ')) * size * TAB_SPACES + spacing;
@@ -303,25 +311,38 @@ pub struct TextGlyph {
     pub geometry: Geometry,
 }
 
+/// A text mesh together with how much of the text it could not hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextMesh {
+    /// The lettering.
+    pub mesh: MeshData,
+    /// Visible letters left out of [`Self::mesh`]: they did not fit its `u16` index budget,
+    /// the font could not supply their glyph (see [`Font::try_outline`]), or, for SDF text,
+    /// they are not in the atlas. `0` means the whole text is there.
+    pub omitted: usize,
+}
+
 /// Three.js-style extruded text builder.
 #[derive(Clone, Copy, Debug)]
 pub struct TextGeometry;
 
 impl TextGeometry {
-    /// Extruded lettering for `text` merged into a single geometry (see [`text_mesh`]).
+    /// Extruded lettering for `text` merged into a single geometry (see [`text_mesh`], which
+    /// also reports how many letters had to be left out).
     #[expect(
         clippy::new_ret_no_self,
         reason = "Three.js-style geometry constructor returning the unified Geometry enum"
     )]
     pub fn new(text: &str, font: &Font, options: &TextOptions) -> Geometry {
-        Geometry::custom(text_mesh(text, font, options))
+        Geometry::custom(text_mesh(text, font, options).mesh)
     }
 
     /// One geometry per visible letter, each modeled around its own glyph origin so letters can
-    /// be transformed independently. Whitespace is skipped and repeated letters share a mesh.
+    /// be transformed independently. Whitespace is skipped, as are letters whose glyph the font
+    /// cannot supply, and repeated letters share a mesh.
     pub fn glyphs(text: &str, font: &Font, options: &TextOptions) -> Vec<TextGlyph> {
         let layout = TextLayout::new(text, font, options);
-        let mut cache: BTreeMap<u16, Option<Arc<MeshData>>> = BTreeMap::new();
+        let mut cache: BTreeMap<GlyphId, Option<Arc<MeshData>>> = BTreeMap::new();
         layout
             .glyphs()
             .iter()
@@ -329,8 +350,8 @@ impl TextGeometry {
                 let mesh = cache
                     .entry(placed.glyph)
                     .or_insert_with(|| {
-                        let (vertices, indices) =
-                            glyph_mesh(font, placed.glyph, options.em(), &options.extrude);
+                        let shapes = GlyphShapes::new(font, placed.glyph, options.em());
+                        let (vertices, indices) = glyph_mesh(&shapes, &options.extrude);
                         (!indices.is_empty() && vertices.len() <= MAX_MESH_VERTICES)
                             .then(|| Arc::new(finish_mesh(vertices, &indices)))
                     })
@@ -352,22 +373,32 @@ impl TextGeometry {
 /// font does not map render as its "missing glyph" box.
 ///
 /// [`MeshData`] indexes vertices with `u16`, so long or highly detailed strings are fitted to
-/// that budget: bevel, wall, and curve resolution are reduced first, and if the text still does
-/// not fit, trailing letters are dropped. Use [`TextGeometry::glyphs`] or one mesh per line for
-/// text beyond a few hundred letters.
-pub fn text_mesh(text: &str, font: &Font, options: &TextOptions) -> MeshData {
+/// that budget: bevel, wall, and curve resolution are reduced first, and letters that still do
+/// not fit are left out and counted in [`TextMesh::omitted`]. Use [`TextGeometry::glyphs`] or
+/// one mesh per line for text beyond a few hundred letters.
+pub fn text_mesh(text: &str, font: &Font, options: &TextOptions) -> TextMesh {
     let layout = TextLayout::new(text, font, options);
     let size = options.em();
+    // Decode and group every distinct glyph once; only the extrusion detail changes below.
+    let mut shapes: BTreeMap<GlyphId, GlyphShapes> = BTreeMap::new();
+    for placed in layout.glyphs() {
+        shapes
+            .entry(placed.glyph)
+            .or_insert_with(|| GlyphShapes::new(font, placed.glyph, size));
+    }
+
     let mut extrude = options.extrude;
     let meshes = loop {
-        let mut meshes: BTreeMap<u16, GlyphMesh> = BTreeMap::new();
-        let mut total = 0_usize;
-        for placed in layout.glyphs() {
-            let (vertices, _) = meshes
-                .entry(placed.glyph)
-                .or_insert_with(|| glyph_mesh(font, placed.glyph, size, &extrude));
-            total += vertices.len();
-        }
+        let meshes: BTreeMap<GlyphId, GlyphMesh> = shapes
+            .iter()
+            .map(|(&glyph, shapes)| (glyph, glyph_mesh(shapes, &extrude)))
+            .collect();
+        let total: usize = layout
+            .glyphs()
+            .iter()
+            .filter_map(|placed| meshes.get(&placed.glyph))
+            .map(|(vertices, _)| vertices.len())
+            .sum();
         if total <= MAX_MESH_VERTICES || !reduce_detail(&mut extrude) {
             break meshes;
         }
@@ -375,12 +406,22 @@ pub fn text_mesh(text: &str, font: &Font, options: &TextOptions) -> MeshData {
 
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
+    let mut omitted = 0_usize;
     for placed in layout.glyphs() {
         let Some((glyph_vertices, glyph_indices)) = meshes.get(&placed.glyph) else {
             continue;
         };
+        if glyph_vertices.is_empty() {
+            let rejected = shapes
+                .get(&placed.glyph)
+                .is_some_and(|glyph| glyph.rejected);
+            omitted += usize::from(rejected);
+            continue;
+        }
         if vertices.len() + glyph_vertices.len() > MAX_MESH_VERTICES {
-            break;
+            // Skip only this letter: a smaller one later in the text may still fit.
+            omitted += 1;
+            continue;
         }
         let base = vertices.len() as u32;
         vertices.extend(glyph_vertices.iter().map(|v| {
@@ -391,22 +432,49 @@ pub fn text_mesh(text: &str, font: &Font, options: &TextOptions) -> MeshData {
         }));
         indices.extend(glyph_indices.iter().map(|&i| base + i));
     }
-    finish_mesh(vertices, &indices)
+    TextMesh {
+        mesh: finish_mesh(vertices, &indices),
+        omitted,
+    }
 }
 
 /// Vertices and `u32` triangle indices of one glyph modeled around its origin.
 type GlyphMesh = (Vec<Vertex>, Vec<u32>);
 
-/// Extrudes (or, at zero depth, flat-fills) every solid region of `glyph` at em height `size`.
-fn glyph_mesh(font: &Font, glyph: u16, size: f32, extrude: &ExtrudeOptions) -> GlyphMesh {
+/// The solid regions of one glyph, scaled to the text size.
+struct GlyphShapes {
+    shapes: Vec<Shape2D>,
+    /// Outline points the glyph was decoded from; each can become one curve.
+    points: usize,
+    /// Whether the font could not supply the glyph (as opposed to the glyph being blank).
+    rejected: bool,
+}
+
+impl GlyphShapes {
+    fn new(font: &Font, glyph: GlyphId, size: f32) -> Self {
+        let outline = font.try_outline(glyph);
+        let rejected = outline.is_err();
+        let outline = outline.unwrap_or_default();
+        Self {
+            shapes: outline.shapes(size),
+            points: outline.contours().iter().map(Vec::len).sum(),
+            rejected,
+        }
+    }
+}
+
+/// Extrudes (or, at zero depth, flat-fills) every solid region of one glyph.
+fn glyph_mesh(glyph: &GlyphShapes, extrude: &ExtrudeOptions) -> GlyphMesh {
     let flat = extrude.depth == 0.0 && extrude.bevel.is_none();
+    let chords = (MAX_GLYPH_CURVE_POINTS / glyph.points.max(1)).max(1) as u32;
+    let extrude = extrude.with_curve_segments(extrude.curve_segments.min(chords));
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
-    for shape in font.outline(glyph).shapes(size) {
+    for shape in &glyph.shapes {
         let part = if flat {
-            shape_mesh(&shape, extrude.curve_segments)
+            shape_mesh(shape, extrude.curve_segments)
         } else {
-            extrude_mesh(&shape, extrude)
+            extrude_mesh(shape, &extrude)
         };
         let base = vertices.len() as u32;
         vertices.extend_from_slice(&part.vertices);

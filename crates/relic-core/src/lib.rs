@@ -112,7 +112,7 @@ pub use extrude::{
     Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, SweepOptions, extrude_along_mesh,
     extrude_mesh,
 };
-pub use font::{Font, FontError, GlyphOutline, GlyphPoint, load_font_from_path};
+pub use font::{Font, FontError, GlyphId, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
@@ -149,8 +149,8 @@ pub use skin::{
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
-    SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextOptions, sdf_text_mesh,
-    text_mesh,
+    SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,
+    sdf_text_mesh, text_mesh,
 };
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{

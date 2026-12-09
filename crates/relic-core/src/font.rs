@@ -4,11 +4,21 @@
 //!
 //! The parser reads `.ttf` files (and the first face of a `.ttc` collection) with quadratic
 //! `glyf` outlines — simple and composite glyphs, Unicode `cmap` formats 0, 4, 6 and 12,
-//! horizontal metrics, and legacy `kern` pair kerning. Every read is bounds-checked, so
-//! truncated or hostile input returns a [`FontError`] rather than panicking. OpenType fonts with
-//! PostScript (`CFF`) outlines and compressed `WOFF` containers are reported as
+//! horizontal metrics, and legacy `kern` pair kerning. OpenType fonts with PostScript (`CFF`)
+//! outlines and compressed `WOFF` containers are reported as
 //! [`FontError::UnsupportedOutlines`]. Hinting, variable-font axes, and `GSUB` / `GPOS` shaping
-//! are out of scope: glyphs map one-to-one from `char`s.
+//! are out of scope: glyphs map one-to-one from `char`s. A composite component placed by point
+//! matching sits at its parent's origin, and the "scaled component offset" flag is ignored.
+//!
+//! # Untrusted fonts
+//!
+//! Every read is bounds-checked and every table loop is budgeted, so truncated or hostile bytes
+//! return a [`FontError`] (or decode to an empty glyph) rather than panicking or spinning. One
+//! glyph is limited to 8 192 points, 1 024 contours, and 512 components, twice to four times
+//! what the largest glyphs of common typefaces need; a glyph beyond that is rejected
+//! ([`Font::try_outline`]) and draws nothing. Meshing a glyph near those limits whose contours
+//! cross themselves still costs up to a few hundred milliseconds, so build text from fonts you
+//! do not control off the frame loop.
 //!
 //! All metrics and outline coordinates are normalized to the em square (`1.0` = one em), with
 //! `+Y` up and the baseline at `y = 0`.
@@ -36,8 +46,28 @@ use glam::Vec2;
 use crate::shape::{FillRule, Path2D, Shape2D};
 use reader::{Reader, offset};
 
-/// Largest glyph count the `u16` glyph id space can address.
-const MAX_GLYPHS: usize = u16::MAX as usize;
+/// Index of a glyph within one [`Font`] (see [`Font::glyph_id`]).
+///
+/// Ids are private to their font: the same id names an unrelated glyph in any other font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GlyphId(pub u16);
+
+impl GlyphId {
+    /// The font's "missing glyph" box, which every unmapped character falls back to.
+    pub const NOTDEF: Self = Self(0);
+
+    /// The id as a table index.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl From<u16> for GlyphId {
+    fn from(id: u16) -> Self {
+        Self(id)
+    }
+}
 
 /// Errors raised while loading or parsing a font.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,20 +209,27 @@ fn contour_path(contour: &[GlyphPoint], scale: f32) -> Option<Path2D> {
 
 /// A parsed TrueType font face.
 ///
-/// Cloning is cheap: the font bytes are shared.
+/// Cloning is cheap: the font bytes and parsed tables are shared. Two fonts are equal when they
+/// were parsed from the same bytes.
 #[derive(Clone)]
 pub struct Font {
     data: Arc<[u8]>,
     glyf: usize,
     /// `glyph_count + 1` byte offsets into `glyf`.
-    loca: Vec<u32>,
+    loca: Arc<[u32]>,
     units_per_em: u16,
     ascent: f32,
     descent: f32,
     line_gap: f32,
-    advances: Vec<u16>,
-    cmap: Vec<(u32, u16)>,
-    kerning: Vec<(u32, i16)>,
+    advances: Arc<[u16]>,
+    cmap: Arc<[(u32, u16)]>,
+    kerning: Arc<[(u32, i16)]>,
+}
+
+impl PartialEq for Font {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data) || self.data == other.data
+    }
 }
 
 impl fmt::Debug for Font {
@@ -282,7 +319,7 @@ impl Font {
             });
         };
         let loca_table = require(b"loca", "loca")?;
-        let entries = (usize::from(glyph_count) + 1).min(MAX_GLYPHS + 1);
+        let entries = usize::from(glyph_count) + 1;
         let mut loca = Vec::with_capacity(entries);
         for i in 0..entries {
             loca.push(if long_loca {
@@ -293,23 +330,25 @@ impl Font {
         }
 
         let cmap = tables::parse_cmap(r, require(b"cmap", "cmap")?, glyph_count)?;
-        let kerning = match find(b"kern")? {
-            // Kerning is optional polish: a damaged table degrades to "no kerning".
-            Some(kern) => tables::parse_kerning(r, kern).unwrap_or_default(),
-            None => Vec::new(),
-        };
+        // Kerning is optional polish: a missing, misplaced, or damaged table degrades to
+        // "no kerning" instead of rejecting the font.
+        let kerning = find(b"kern")
+            .ok()
+            .flatten()
+            .and_then(|kern| tables::parse_kerning(r, kern).ok())
+            .unwrap_or_default();
 
         Ok(Self {
             data,
             glyf,
-            loca,
+            loca: loca.into(),
             units_per_em,
             ascent,
             descent,
             line_gap,
-            advances,
-            cmap,
-            kerning,
+            advances: advances.into(),
+            cmap: cmap.into(),
+            kerning: kerning.into(),
         })
     }
 
@@ -349,16 +388,17 @@ impl Font {
         self.ascent - self.descent + self.line_gap
     }
 
-    /// The glyph id for `ch`, or `0` (the font's "missing glyph" box) when it is not mapped.
-    pub fn glyph_id(&self, ch: char) -> u16 {
+    /// The glyph for `ch`, or [`GlyphId::NOTDEF`] (the font's "missing glyph" box) when it is
+    /// not mapped.
+    pub fn glyph_id(&self, ch: char) -> GlyphId {
         self.cmap
             .binary_search_by_key(&u32::from(ch), |&(code, _)| code)
-            .map_or(0, |i| self.cmap[i].1)
+            .map_or(GlyphId::NOTDEF, |i| GlyphId(self.cmap[i].1))
     }
 
     /// Whether the font maps `ch` to a glyph of its own.
     pub fn has_glyph(&self, ch: char) -> bool {
-        self.glyph_id(ch) != 0
+        self.glyph_id(ch) != GlyphId::NOTDEF
     }
 
     /// Every character the font maps, in ascending code-point order.
@@ -369,16 +409,16 @@ impl Font {
     }
 
     /// Horizontal advance of `glyph` in em units (`0.0` for an out-of-range id).
-    pub fn advance(&self, glyph: u16) -> f32 {
-        self.advances.get(usize::from(glyph)).map_or(0.0, |&units| {
+    pub fn advance(&self, glyph: GlyphId) -> f32 {
+        self.advances.get(glyph.index()).map_or(0.0, |&units| {
             f32::from(units) / f32::from(self.units_per_em)
         })
     }
 
     /// Kerning adjustment to add between `left` and `right`, in em units (usually negative;
     /// `0.0` when the font has no legacy `kern` pair for them).
-    pub fn kerning(&self, left: u16, right: u16) -> f32 {
-        let key = (u32::from(left) << 16) | u32::from(right);
+    pub fn kerning(&self, left: GlyphId, right: GlyphId) -> f32 {
+        let key = (u32::from(left.0) << 16) | u32::from(right.0);
         self.kerning
             .binary_search_by_key(&key, |&(pair, _)| pair)
             .map_or(0.0, |i| {
@@ -388,16 +428,22 @@ impl Font {
 
     /// The outline of `glyph` in em units.
     ///
-    /// Empty for whitespace, out-of-range ids, and glyph records that fail validation — one
-    /// damaged glyph never prevents the rest of a string from rendering.
-    pub fn outline(&self, glyph: u16) -> GlyphOutline {
+    /// Empty for whitespace, out-of-range ids, and glyphs the font cannot supply — one damaged
+    /// glyph never prevents the rest of a string from rendering. Use [`Self::try_outline`] to
+    /// tell a blank glyph from a rejected one.
+    pub fn outline(&self, glyph: GlyphId) -> GlyphOutline {
+        self.try_outline(glyph).unwrap_or_default()
+    }
+
+    /// The outline of `glyph` in em units, or why the font cannot supply it: its record fails
+    /// validation or exceeds the per-glyph limits (see the module docs). Whitespace and
+    /// out-of-range ids are `Ok` and empty.
+    pub fn try_outline(&self, glyph: GlyphId) -> Result<GlyphOutline, FontError> {
         let mut contours = Vec::new();
         let mut budget = glyf::Budget::default();
         let transform = glyf::Transform::scale(1.0 / f32::from(self.units_per_em));
-        match glyf::append_glyph(self, glyph, transform, 0, &mut budget, &mut contours) {
-            Ok(()) => GlyphOutline::new(contours),
-            Err(_) => GlyphOutline::default(),
-        }
+        glyf::append_glyph(self, glyph.0, transform, 0, &mut budget, &mut contours)?;
+        Ok(GlyphOutline::new(contours))
     }
 
     /// Byte range of `glyph` inside the font data (`None` when empty or out of range).

@@ -125,7 +125,8 @@ pub(super) fn parse_cmap(
         _ => return Err(FontError::MissingTable("cmap (Unicode subtable)")),
     }
 
-    map.sort_unstable_by_key(|&(code, _)| code);
+    // Stable, so a code point mapped twice keeps its first mapping in table order.
+    map.sort_by_key(|&(code, _)| code);
     map.dedup_by_key(|&mut (code, _)| code);
     Ok(map)
 }
@@ -153,7 +154,8 @@ pub(super) fn parse_advances(
 }
 
 /// Parses every horizontal format-0 subtable of a version-0 `kern` table into
-/// `(left << 16 | right, adjustment)` pairs sorted by key. Unsupported subtables are skipped.
+/// `(left << 16 | right, adjustment)` pairs sorted by key, summing the adjustments of a pair
+/// that several subtables list. Unsupported subtables are skipped.
 pub(super) fn parse_kerning(r: Reader<'_>, table: usize) -> Result<Vec<(u32, i16)>, FontError> {
     let mut pairs = Vec::new();
     if r.u16(table)? != 0 {
@@ -184,7 +186,14 @@ pub(super) fn parse_kerning(r: Reader<'_>, table: usize) -> Result<Vec<(u32, i16
             break;
         }
     }
-    pairs.sort_unstable_by_key(|&(key, _)| key);
-    pairs.dedup_by_key(|&mut (key, _)| key);
+    // A pair listed by several subtables kerns by the sum of their adjustments.
+    pairs.sort_by_key(|&(key, _)| key);
+    pairs.dedup_by(|next, kept| {
+        let same = next.0 == kept.0;
+        if same {
+            kept.1 = kept.1.saturating_add(next.1);
+        }
+        same
+    });
     Ok(pairs)
 }

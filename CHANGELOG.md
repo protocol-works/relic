@@ -34,17 +34,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `relic-core` (still `glam`-only, zero new dependencies): bounds-checked TrueType parser `Font`
   (`Font::from_bytes`, `load_font_from_path`; `.ttf` and the first face of a `.ttc`) covering
   simple and composite `glyf` outlines, Unicode `cmap` formats 0 / 4 / 6 / 12, `hmtx` advances, and
-  legacy `kern` pairs. Truncated or corrupt data returns a `FontError`; `CFF` and `WOFF` fonts are
-  reported as `FontError::UnsupportedOutlines`.
+  legacy `kern` pairs, with glyphs addressed by a `GlyphId` newtype. Truncated or corrupt data
+  returns a `FontError`; `CFF` and `WOFF` fonts are reported as `FontError::UnsupportedOutlines`.
+  Parsing and decoding are budgeted for untrusted fonts: one glyph holds at most 8 192 points,
+  1 024 contours, and 512 components; `Font::try_outline` reports a glyph the font cannot supply,
+  and `Font::outline` draws it as nothing.
 - `GlyphOutline` → `Path2D` / `Shape2D` conversion, and `Shape2D::from_contours` with `FillRule`
   (`EvenOdd` nesting or winding-directed `NonZero`) for grouping loose contours — glyphs or
   imported vector art — into solids with holes.
 - `TextLayout` (kerning, letter spacing, line height, `TextAlign`, multi-line), `TextGeometry` /
   `text_mesh` (beveled `ExtrudeGeometry` lettering merged into one `u16`-budgeted mesh, or flat at
   zero depth) and `TextGeometry::glyphs` (one shared mesh per letter for per-letter animation).
-- `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D`), `SdfTextGeometry`
-  / `sdf_text_mesh` label quads, and `SdfFontAtlas::material` (alpha-tested at the outline, so
-  labels stay crisp at any magnification and cast glyph-shaped shadows).
+  `text_mesh` returns a `TextMesh` whose `omitted` counts the letters that did not fit.
+- `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D` that keeps its
+  `Font`), `SdfTextGeometry` / `sdf_text_mesh` label quads laid out from the atlas alone, and
+  `SdfFontAtlas::material` (alpha-tested at the outline, so labels stay crisp at any magnification
+  and cast glyph-shaped shadows). Only glyphs that found room in the atlas are rasterized, so a
+  bake is bounded by the atlas size whatever character set is requested. `SdfFontAtlas::omitted`
+  and `TextMesh::omitted` report glyphs and letters that were left out.
 - `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
 
 ### Changed

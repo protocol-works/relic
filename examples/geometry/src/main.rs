@@ -198,7 +198,7 @@ fn add_typography(scene: &mut Scene, font: &Font, title: &str, captions: &[(&'st
         .with_align(TextAlign::Center);
     for &(label, x) in captions {
         scene.add(
-            Mesh::new(SdfTextGeometry::new(label, font, &atlas, &caption), ink)
+            Mesh::new(SdfTextGeometry::new(label, &atlas, &caption), ink)
                 // Pulled slightly toward the center so the outermost captions stay in frame.
                 .with_xyz(x * 0.94, 0.06, 1.86)
                 .with_rotation(Quat::from_rotation_x(-0.75)),

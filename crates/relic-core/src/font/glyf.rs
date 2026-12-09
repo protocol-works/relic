@@ -9,18 +9,31 @@ use super::{Font, FontError, GlyphPoint};
 /// Deepest composite nesting followed before a glyph is rejected.
 const MAX_COMPONENT_DEPTH: u32 = 8;
 
-/// Work limits for one top-level glyph, so hostile composite graphs cannot explode.
+/// Most components one top-level glyph may reference, across all nesting levels.
+pub(super) const MAX_GLYPH_COMPONENTS: u32 = 512;
+
+/// Most outline points one top-level glyph may decode to. The largest glyphs of common typefaces
+/// have about 4 000; the limit keeps the cost of meshing a hostile glyph bounded.
+pub(super) const MAX_GLYPH_POINTS: u32 = 1 << 13;
+
+/// Most contours one top-level glyph may decode to (common typefaces stay below 250). Grouping
+/// contours into shapes is quadratic in their number.
+pub(super) const MAX_GLYPH_CONTOURS: u32 = 1 << 10;
+
+/// Work limits for one top-level glyph, so hostile outlines and composite graphs cannot explode.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Budget {
     components: u32,
     points: u32,
+    contours: u32,
 }
 
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            components: 512,
-            points: 1 << 17,
+            components: MAX_GLYPH_COMPONENTS,
+            points: MAX_GLYPH_POINTS,
+            contours: MAX_GLYPH_CONTOURS,
         }
     }
 }
@@ -101,6 +114,10 @@ fn append_simple(
     if contour_count == 0 {
         return Ok(());
     }
+    budget.contours = budget
+        .contours
+        .checked_sub(contour_count as u32)
+        .ok_or(FontError::Malformed("glyph has too many contours"))?;
     let mut ends = Vec::with_capacity(contour_count);
     for i in 0..contour_count {
         ends.push(usize::from(r.u16(body + i * 2)?));
