@@ -14,6 +14,7 @@ const VK_RGB8_UNORM: u32 = 23;
 const VK_RGBA8_UNORM: u32 = 37;
 const VK_RGBA8_SRGB: u32 = 43;
 const VK_BC1_RGB_SRGB: u32 = 132;
+const VK_BC1_RGBA_SRGB: u32 = 134;
 const VK_BC3_SRGB: u32 = 138;
 const VK_BC4_UNORM: u32 = 139;
 const VK_BC5_UNORM: u32 = 141;
@@ -546,6 +547,78 @@ fn astc_blocks_decode_for_every_footprint_and_clip_at_the_image_edge() {
             .0
             .iter()
             .all(|p| *p == [255, 0, 255, 255])
+    );
+}
+
+#[test]
+fn block_compressed_files_keep_their_blocks_for_gpu_upload() {
+    use relic_core::CompressedFormat;
+
+    // Every level's original blocks ride along with the decoded pixels.
+    let tex = decode_ktx2(&bc3_file()).expect("bc3");
+    let compressed = tex.compressed().expect("BC3 blocks are kept");
+    assert_eq!(compressed.format(), CompressedFormat::Bc3);
+    assert_eq!(compressed.level_count(), tex.mip_level_count());
+    assert_eq!(compressed.byte_len(), BC3_BLOCKS.len());
+    assert_eq!(compressed.level(0), Some(&BC3_BLOCKS[..384]));
+    assert!(tex.clone().without_compressed().compressed().is_none());
+
+    // Supercompressed files keep the inflated blocks.
+    let zlib: Vec<Level> = bc3_levels()
+        .iter()
+        .map(|level| Level {
+            stored: miniz_oxide::deflate::compress_to_vec_zlib(&level.stored, 6),
+            uncompressed_len: level.uncompressed_len,
+        })
+        .collect();
+    let file = ktx2_file(VK_BC3_SRGB, BC3_SIZE, 5, SCHEME_ZLIB, &zlib);
+    assert_eq!(
+        decode_ktx2(&file).expect("zlib").compressed(),
+        tex.compressed()
+    );
+
+    let kept = |vk_format: u32, size: (u32, u32), data: &[u8]| {
+        let file = ktx2_file(vk_format, size, 1, SCHEME_NONE, &[Level::raw(data)]);
+        let tex = decode_ktx2(&file).expect("decodes");
+        (
+            tex.compressed().map(|c| c.format()),
+            tex.rgba()[..4].to_vec(),
+        )
+    };
+    let bc7: &[u8] = include_bytes!("fixtures/bc7-16x16.blocks");
+    assert_eq!(
+        kept(VK_BC7_SRGB, (16, 16), bc7).0,
+        Some(CompressedFormat::Bc7)
+    );
+    let bc5: &[u8] = include_bytes!("fixtures/bc5-16x8.blocks");
+    assert_eq!(
+        kept(VK_BC5_UNORM, (16, 8), bc5).0,
+        Some(CompressedFormat::Bc5)
+    );
+    let astc = astc_solid_block([1, 2, 3, 255]);
+    assert_eq!(
+        kept(VK_ASTC_4X4_UNORM + 12, (8, 6), &astc).0,
+        CompressedFormat::astc(8, 6)
+    );
+    // Uncompressed payloads have nothing to keep.
+    assert_eq!(kept(VK_RGBA8_UNORM, (1, 1), &[1, 2, 3, 4]).0, None);
+
+    // BC1's three-color mode has a fourth index that GPUs sample as transparent black. An opaque
+    // `BC1_RGB` file using it is decoded to opaque black here, so its blocks are not kept.
+    let three_color = [0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(
+        kept(VK_BC1_RGB_SRGB, (4, 4), &three_color),
+        (None, vec![0, 0, 0, 255])
+    );
+    assert_eq!(
+        kept(VK_BC1_RGBA_SRGB, (4, 4), &three_color),
+        (Some(CompressedFormat::Bc1), vec![0, 0, 0, 0])
+    );
+    // Four-color blocks decode the same everywhere and are kept.
+    let four_color = [0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(
+        kept(VK_BC1_RGB_SRGB, (4, 4), &four_color),
+        (Some(CompressedFormat::Bc1), vec![255, 255, 255, 255])
     );
 }
 

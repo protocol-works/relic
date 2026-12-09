@@ -1,13 +1,20 @@
-//! 2D RGBA8 GPU textures ([`GpuTexture2D`]), sampler modes, mip chains ([`MipGenerator`]), and the
+//! 2D GPU textures ([`GpuTexture2D`]: RGBA8 or block-compressed), sampler modes, mip chains
+//! ([`MipGenerator`]), and the
 //! shared `@group(1)` PBR material bind-group layout with `1×1` fallback maps
 //! ([`DefaultTextures`], [`MaterialBindGroup`]).
 
 use std::ops::Deref;
 
-use relic_core::{MAX_ANISOTROPY, TextureFilter, TextureWrap, full_mip_level_count, mip_extent};
+use relic_core::{
+    CompressedFormat, MAX_ANISOTROPY, TextureFilter, TextureWrap, full_mip_level_count, mip_extent,
+};
 
+mod compressed;
 mod mipgen;
 
+pub use compressed::{
+    TEXTURE_COMPRESSION_FEATURES, supported_texture_compression, supports_compressed_format,
+};
 pub use mipgen::MipGenerator;
 
 /// Texture coordinate wrapping mode along the `U` and `V` axes.
@@ -198,6 +205,8 @@ pub struct GpuTexture2D {
     mip_level_count: u32,
     anisotropy: u8,
     format: wgpu::TextureFormat,
+    /// The block format when the texture holds compressed levels instead of RGBA8 texels.
+    compressed: Option<CompressedFormat>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -240,28 +249,7 @@ impl GpuTexture2D {
             label: desc.label,
             ..Default::default()
         });
-        let addr = desc.wrap.to_wgpu();
-        let flt = desc.filter.to_wgpu();
-        // Anisotropic filtering is only valid when every filter is linear; `wgpu` further limits
-        // the ratio to what the adapter supports (down to `1` when it has no support at all).
-        let (mipmap_filter, anisotropy) = match desc.filter {
-            GpuFilterMode::Linear => (
-                wgpu::MipmapFilterMode::Linear,
-                desc.anisotropy.clamp(1, MAX_ANISOTROPY),
-            ),
-            GpuFilterMode::Nearest => (wgpu::MipmapFilterMode::Nearest, 1),
-        };
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: desc.label,
-            address_mode_u: addr,
-            address_mode_v: addr,
-            address_mode_w: addr,
-            mag_filter: flt,
-            min_filter: flt,
-            mipmap_filter,
-            anisotropy_clamp: u16::from(anisotropy),
-            ..Default::default()
-        });
+        let (sampler, anisotropy) = create_sampler(device, &desc);
         Self {
             width,
             height,
@@ -271,6 +259,7 @@ impl GpuTexture2D {
             mip_level_count,
             anisotropy,
             format,
+            compressed: None,
             texture,
             view,
             sampler,
@@ -337,10 +326,14 @@ impl GpuTexture2D {
     /// Replaces the RGBA8 texels of mip `level` when the level exists and `rgba` holds exactly
     /// its `width * height * 4` bytes (see [`Self::mip_size`]).
     ///
-    /// Returns `true` if the upload occurred.
+    /// Returns `true` if the upload occurred. Block-compressed textures
+    /// ([`Self::compressed_format`]) cannot take RGBA8 texels and always return `false`.
     pub fn write_mip_level(&self, queue: &wgpu::Queue, level: u32, rgba: &[u8]) -> bool {
         let (width, height) = self.mip_size(level);
-        if level >= self.mip_level_count || rgba.len() != (width as usize) * (height as usize) * 4 {
+        if self.compressed.is_some()
+            || level >= self.mip_level_count
+            || rgba.len() != (width as usize) * (height as usize) * 4
+        {
             return false;
         }
         self.write_level(queue, level, (width, height), rgba);
@@ -433,6 +426,13 @@ impl GpuTexture2D {
         self.format
     }
 
+    /// The block format when the texture was created by [`Self::from_compressed`], or `None`
+    /// for RGBA8 textures.
+    #[inline]
+    pub fn compressed_format(&self) -> Option<CompressedFormat> {
+        self.compressed
+    }
+
     /// Underlying [`wgpu::Texture`].
     #[inline]
     pub fn texture(&self) -> &wgpu::Texture {
@@ -451,6 +451,33 @@ impl GpuTexture2D {
     pub fn sampler(&self) -> &wgpu::Sampler {
         &self.sampler
     }
+}
+
+/// Creates the sampler for `desc`, returning it with the anisotropy ratio actually requested.
+fn create_sampler(device: &wgpu::Device, desc: &GpuTextureDesc<'_>) -> (wgpu::Sampler, u8) {
+    let addr = desc.wrap.to_wgpu();
+    let flt = desc.filter.to_wgpu();
+    // Anisotropic filtering is only valid when every filter is linear; `wgpu` further limits
+    // the ratio to what the adapter supports (down to `1` when it has no support at all).
+    let (mipmap_filter, anisotropy) = match desc.filter {
+        GpuFilterMode::Linear => (
+            wgpu::MipmapFilterMode::Linear,
+            desc.anisotropy.clamp(1, MAX_ANISOTROPY),
+        ),
+        GpuFilterMode::Nearest => (wgpu::MipmapFilterMode::Nearest, 1),
+    };
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: desc.label,
+        address_mode_u: addr,
+        address_mode_v: addr,
+        address_mode_w: addr,
+        mag_filter: flt,
+        min_filter: flt,
+        mipmap_filter,
+        anisotropy_clamp: u16::from(anisotropy),
+        ..Default::default()
+    });
+    (sampler, anisotropy)
 }
 
 /// Bound `@group(1)` PBR material texture set (filtering sampler + albedo, normal, roughness,

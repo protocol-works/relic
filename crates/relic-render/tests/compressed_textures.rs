@@ -1,0 +1,347 @@
+//! Block-compressed texture upload: compressed levels reach the GPU undecoded when the device
+//! opts in to the matching feature, and every other case falls back to RGBA8 pixels that look the
+//! same. Skips cleanly without a GPU, and per format family when the adapter lacks it.
+
+use glam::Vec3;
+use relic_core::{
+    AmbientLight, CompressedFormat, Mesh, PerspectiveCamera, PlaneGeometry, Scene,
+    StandardMaterial, Texture2D, TextureFilter,
+};
+use relic_image::decode_ktx2;
+use relic_render::{
+    BlitPass, GpuContext, GpuTexture2D, MipGenerator, OffscreenTarget, Renderer,
+    TEXTURE_COMPRESSION_FEATURES, TargetFormats, supported_texture_compression,
+    supports_compressed_format,
+};
+
+/// A `320 × 180` sRGB BC3 file with nine zstd-compressed mip levels.
+const POSTER_KTX2: &[u8] =
+    include_bytes!("../../relic-image/tests/fixtures/poster-bc3-mips-zstd.ktx2");
+/// BC3 levels of a `22 × 14` image (not a multiple of the block size) and their decoded pixels.
+const ODD_BC3_BLOCKS: &[u8] =
+    include_bytes!("../../relic-image/tests/fixtures/bc3-22x14-mips.blocks");
+const ODD_BC3_RGBA: &[u8] = include_bytes!("../../relic-image/tests/fixtures/bc3-22x14-mips.rgba");
+/// Four ASTC `4 × 4` blocks forming an `8 × 8` image, and their decoded pixels.
+const ASTC_BLOCKS: &[u8] = include_bytes!("../../relic-image/tests/fixtures/astc4x4-8x8.blocks");
+const ASTC_RGBA: &[u8] = include_bytes!("../../relic-image/tests/fixtures/astc4x4-8x8.rgba");
+
+fn plain_gpu() -> Option<GpuContext> {
+    match GpuContext::headless() {
+        Ok(gpu) => Some(gpu),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+fn compression_gpu() -> Option<GpuContext> {
+    match GpuContext::headless_with_texture_compression() {
+        Ok(gpu) => Some(gpu),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+fn poster() -> Texture2D {
+    decode_ktx2(POSTER_KTX2).expect("poster fixture")
+}
+
+/// Reads back one mip level by drawing it 1:1 into an RGBA8 target with the texture's color space.
+fn read_level(gpu: &GpuContext, texture: &GpuTexture2D, level: u32) -> Vec<u8> {
+    let (w, h) = texture.mip_size(level);
+    let formats = TargetFormats {
+        color: if texture.srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let view = texture.texture().create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let mut blit = BlitPass::new(&gpu.device);
+    blit.prepare(&gpu.device, formats.color);
+    let source = blit.bind(&gpu.device, &view);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("compressed-test-readback"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target.resolve_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        assert!(blit.draw(
+            &gpu.queue,
+            &mut pass,
+            &source,
+            [0.0, 0.0, w as f32, h as f32],
+            [w as f32, h as f32],
+            formats.color,
+            false,
+        ));
+    }
+    gpu.queue.submit([encoder.finish()]);
+    target.read_rgba(&gpu.device, &gpu.queue).expect("readback")
+}
+
+/// Largest difference over the color channels (the readback blends by alpha, so alpha is skipped).
+fn max_rgb_difference(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len(), "pixel buffers differ in size");
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn compression_features_are_opt_in_and_limited_to_what_the_adapter_offers() {
+    let Some(plain) = plain_gpu() else { return };
+    assert!(
+        !plain
+            .device
+            .features()
+            .intersects(TEXTURE_COMPRESSION_FEATURES),
+        "the default context requests no optional features"
+    );
+    assert!(!supports_compressed_format(
+        &plain.device,
+        CompressedFormat::Bc7
+    ));
+
+    let Some(gpu) = compression_gpu() else { return };
+    let offered = supported_texture_compression(&gpu.adapter);
+    assert_eq!(
+        gpu.device.features() & TEXTURE_COMPRESSION_FEATURES,
+        offered
+    );
+    assert_eq!(
+        supports_compressed_format(&gpu.device, CompressedFormat::Bc7),
+        offered.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    );
+    let astc = CompressedFormat::astc(4, 4).expect("footprint");
+    assert_eq!(
+        supports_compressed_format(&gpu.device, astc),
+        offered.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+    );
+}
+
+#[test]
+fn bc_blocks_upload_undecoded_and_sample_like_the_software_decode() {
+    let Some(gpu) = compression_gpu() else { return };
+    if !supports_compressed_format(&gpu.device, CompressedFormat::Bc3) {
+        eprintln!("skipping: adapter has no BC texture compression");
+        return;
+    }
+    let texture = poster();
+    assert_eq!(
+        texture.compressed().map(|c| (c.format(), c.level_count())),
+        Some((CompressedFormat::Bc3, 9))
+    );
+
+    let mips = MipGenerator::new();
+    let uploaded = mips.upload(&gpu.device, &gpu.queue, "poster", &texture);
+    assert_eq!(uploaded.compressed_format(), Some(CompressedFormat::Bc3));
+    assert_eq!(uploaded.format(), wgpu::TextureFormat::Bc3RgbaUnormSrgb);
+    assert_eq!(uploaded.mip_level_count(), 9);
+    // The GPU's decoder and the software decoder agree on every level, including the ones
+    // smaller than a block.
+    for level in [0, 1, 4, 7, 8] {
+        let gpu_pixels = read_level(&gpu, &uploaded, level);
+        let cpu_pixels = texture.mip_level(level).expect("stored level");
+        let worst = max_rgb_difference(&gpu_pixels, cpu_pixels);
+        assert!(
+            worst <= 3,
+            "level {level}: GPU and software decode differ by {worst}"
+        );
+    }
+
+    // RGBA8 writes and mip generation do not apply to compressed textures and must not raise
+    // GPU validation errors.
+    assert!(!uploaded.write_mip_level(&gpu.queue, 0, texture.rgba()));
+    assert!(!uploaded.update_rgba8(&gpu.queue, texture.rgba()));
+    mips.generate(&gpu.device, &gpu.queue, &uploaded);
+    gpu.queue.submit([]);
+
+    // Nearest-filtered textures keep a single level on either path.
+    let nearest = texture.clone().with_filter(TextureFilter::Nearest);
+    let uploaded = mips.upload(&gpu.device, &gpu.queue, "poster-nearest", &nearest);
+    assert_eq!(uploaded.compressed_format(), Some(CompressedFormat::Bc3));
+    assert_eq!(uploaded.mip_level_count(), 1);
+}
+
+#[test]
+fn textures_fall_back_to_rgba8_whenever_blocks_cannot_be_used() {
+    let texture = poster();
+    let mips = MipGenerator::new();
+
+    // A device without the feature: same levels, decoded pixels.
+    if let Some(plain) = plain_gpu() {
+        let uploaded = mips.upload(&plain.device, &plain.queue, "poster", &texture);
+        assert_eq!(uploaded.compressed_format(), None);
+        assert_eq!(uploaded.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(uploaded.mip_level_count(), 9);
+        let level = read_level(&plain, &uploaded, 2);
+        assert_eq!(
+            max_rgb_difference(&level, texture.mip_level(2).expect("level")),
+            0
+        );
+    }
+
+    let Some(gpu) = compression_gpu() else { return };
+    let mips = MipGenerator::new();
+
+    // WebGPU requires compressed texture sizes to be a multiple of the block size.
+    let odd_len = |level: u32| {
+        let (w, h) = relic_core::mip_extent(22, 14, level);
+        (
+            CompressedFormat::Bc3.level_byte_len(w, h),
+            (w * h * 4) as usize,
+        )
+    };
+    let (mut blocks, mut pixels) = (Vec::new(), Vec::new());
+    let (mut block_rest, mut pixel_rest) = (ODD_BC3_BLOCKS, ODD_BC3_RGBA);
+    for level in 0..5 {
+        let (block_len, pixel_len) = odd_len(level);
+        blocks.push(block_rest[..block_len].to_vec());
+        pixels.push(pixel_rest[..pixel_len].to_vec());
+        (block_rest, pixel_rest) = (&block_rest[block_len..], &pixel_rest[pixel_len..]);
+    }
+    let odd = Texture2D::from_rgba8(22, 14, pixels[0].clone())
+        .with_mip_levels(pixels[1..].to_vec())
+        .try_with_compressed(CompressedFormat::Bc3, blocks)
+        .expect("odd-sized chain");
+    let uploaded = mips.upload(&gpu.device, &gpu.queue, "odd", &odd);
+    assert_eq!(uploaded.compressed_format(), None);
+    assert_eq!(uploaded.mip_level_count(), 5);
+
+    // A file that asks for generated mipmaps has one compressed level; the RGBA8 path keeps the
+    // full generated chain instead of dropping to that single level.
+    let base_only = Texture2D::from_rgba8(320, 180, texture.rgba().to_vec())
+        .try_with_compressed(
+            CompressedFormat::Bc3,
+            [texture
+                .compressed()
+                .and_then(|c| c.level(0))
+                .expect("level 0")
+                .to_vec()],
+        )
+        .expect("single level");
+    assert!(base_only.generate_mipmaps());
+    let uploaded = mips.upload(&gpu.device, &gpu.queue, "base-only", &base_only);
+    assert_eq!(uploaded.compressed_format(), None);
+    assert_eq!(uploaded.mip_level_count(), 9);
+    // With generation turned off the single compressed level is all either path would hold.
+    let single = base_only.with_generate_mipmaps(false);
+    let uploaded = mips.upload(&gpu.device, &gpu.queue, "single", &single);
+    assert_eq!(uploaded.mip_level_count(), 1);
+    assert_eq!(
+        uploaded.compressed_format().is_some(),
+        supports_compressed_format(&gpu.device, CompressedFormat::Bc3)
+    );
+
+    // Dropping the blocks always selects RGBA8.
+    let uploaded = mips.upload(
+        &gpu.device,
+        &gpu.queue,
+        "dropped",
+        &texture.without_compressed(),
+    );
+    assert_eq!(uploaded.compressed_format(), None);
+}
+
+#[test]
+fn astc_blocks_upload_undecoded_and_sample_like_the_software_decode() {
+    let Some(gpu) = compression_gpu() else { return };
+    let astc = CompressedFormat::astc(4, 4).expect("footprint");
+    if !supports_compressed_format(&gpu.device, astc) {
+        eprintln!("skipping: adapter has no ASTC texture compression");
+        return;
+    }
+    let texture = Texture2D::from_linear_rgba8(8, 8, ASTC_RGBA.to_vec())
+        .with_generate_mipmaps(false)
+        .try_with_compressed(astc, [ASTC_BLOCKS.to_vec()])
+        .expect("astc level");
+    let uploaded = MipGenerator::new().upload(&gpu.device, &gpu.queue, "astc", &texture);
+    assert_eq!(uploaded.compressed_format(), Some(astc));
+    assert!(matches!(
+        uploaded.format(),
+        wgpu::TextureFormat::Astc { .. }
+    ));
+    let worst = max_rgb_difference(&read_level(&gpu, &uploaded, 0), ASTC_RGBA);
+    assert!(
+        worst <= 2,
+        "GPU ASTC decode differs from the expected pixels by {worst}"
+    );
+}
+
+fn render_poster_panel(gpu: &GpuContext) -> Vec<u8> {
+    let (width, height) = (320, 180);
+    let mut scene = Scene::new()
+        .with_background(0x101010)
+        .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let id = scene.add_texture(poster().with_anisotropy(4));
+    scene.add(
+        Mesh::new(
+            PlaneGeometry::new(16.0, 9.0),
+            StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 1.0).with_map(id),
+        )
+        .with_position(Vec3::new(0.0, -1.0, -4.0)),
+    );
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, width, height, formats);
+    let camera = PerspectiveCamera::new(0.9, width as f32 / height as f32, 0.1, 100.0)
+        .look_at(Vec3::new(0.0, 1.5, 6.0), Vec3::new(0.0, -1.0, -4.0))
+        .into_camera();
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+    target.read_rgba(&gpu.device, &gpu.queue).expect("readback")
+}
+
+#[test]
+fn a_scene_renders_the_same_with_compressed_and_decoded_textures() {
+    let (Some(plain), Some(compressed)) = (plain_gpu(), compression_gpu()) else {
+        return;
+    };
+    let decoded_frame = render_poster_panel(&plain);
+    let compressed_frame = render_poster_panel(&compressed);
+    assert_eq!(decoded_frame.len(), compressed_frame.len());
+    let total: u64 = decoded_frame
+        .iter()
+        .zip(&compressed_frame)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    let mean = total as f64 / decoded_frame.len() as f64;
+    assert!(
+        mean < 0.5,
+        "frames differ by {mean:.3} per channel on average"
+    );
+    // The floor panel is actually textured, not a flat fallback color.
+    let lumas: Vec<u32> = compressed_frame
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]))
+        .collect();
+    assert!(lumas.iter().max() > lumas.iter().min().map(|m| m + 200).as_ref());
+}

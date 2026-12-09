@@ -122,8 +122,8 @@ pub use skin::{
     normalize_skin_weights,
 };
 pub use texture::{
-    MAX_ANISOTROPY, Texture2D, TextureFilter, TextureId, TextureWrap, full_mip_level_count,
-    mip_extent,
+    CompressedFamily, CompressedFormat, CompressedTexture, MAX_ANISOTROPY, Texture2D,
+    TextureFilter, TextureId, TextureWrap, full_mip_level_count, mip_extent,
 };
 pub use view::{
     CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,

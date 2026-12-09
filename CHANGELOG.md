@@ -21,6 +21,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `write_mip_level`. `TextureFilter::Nearest` textures and directly constructed `GpuTexture2D`s keep
   a single level. New `texture_filtering` example renders the comparison.
 
+### Added — Compressed Texture Upload (BC / ASTC)
+
+- **Block-compressed textures stay compressed on the GPU when the device opts in.**
+  `Texture2D::try_with_compressed` attaches `CompressedTexture` levels (`CompressedFormat`: BC1,
+  BC3, BC4, BC5, BC7, ASTC LDR) next to the RGBA8 pixels, and `decode_ktx2` now keeps a KTX2
+  file's original blocks that way. `GpuContext::headless_with_texture_compression()` (or
+  `supported_texture_compression(&adapter)` for applications that create their own device)
+  requests whichever of `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC` the adapter offers;
+  the renderer then uploads the blocks undecoded through `GpuTexture2D::from_compressed`, using a
+  quarter of the GPU memory of RGBA8 for BC3 / BC7 and an eighth for BC1. Nothing is required:
+  existing constructors still request `wgpu::Features::empty()`, and a device without the feature,
+  an image size that is not a multiple of the block size, or a compressed chain with fewer mip
+  levels than the RGBA8 path would produce all fall back to the RGBA8 pixels, which look the
+  same. `Texture2D::without_compressed` drops the blocks to save CPU memory.
+
 ### Added — KTX2 Texture Containers (`relic-image` `ktx2` Feature)
 
 - Opt-in `ktx2` feature on `relic-image` (and on the `relic` facade): `decode_ktx2` /

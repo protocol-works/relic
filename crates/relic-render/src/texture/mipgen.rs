@@ -152,7 +152,8 @@ impl MipGenerator {
         first_level: u32,
     ) {
         let first_level = first_level.max(1);
-        if first_level >= texture.mip_level_count() {
+        // Compressed textures are not render targets; their levels come from the source file.
+        if first_level >= texture.mip_level_count() || texture.compressed_format().is_some() {
             return;
         }
         let pipeline = self.pipeline(device, texture.format());
@@ -223,6 +224,11 @@ impl MipGenerator {
     /// [`Texture2D::with_mip_levels`]); when it stores none and
     /// [`Texture2D::generate_mipmaps`] is set, the full chain is generated on the GPU.
     /// [`TextureFilter::Nearest`] textures and `1 × 1` textures keep a single level.
+    ///
+    /// A texture carrying block-compressed levels ([`Texture2D::compressed`]) is uploaded
+    /// compressed when the device supports the format, the image size is a multiple of the block
+    /// size, and the compressed chain has at least as many levels as the RGBA8 path would
+    /// produce. Otherwise its RGBA8 pixels are uploaded, so the result looks the same either way.
     pub fn upload(
         &self,
         device: &wgpu::Device,
@@ -247,6 +253,12 @@ impl MipGenerator {
             .with_filter(texture.filter().into())
             .with_mip_level_count(mip_level_count)
             .with_anisotropy(texture.anisotropy());
+        if let Some(compressed) = texture.compressed()
+            && compressed.level_count() >= mip_level_count
+            && let Some(gpu) = GpuTexture2D::from_compressed(device, queue, desc, compressed)
+        {
+            return gpu;
+        }
         let gpu = GpuTexture2D::new(device, queue, desc, texture.rgba());
         if stored > 1 {
             for level in 1..gpu.mip_level_count() {

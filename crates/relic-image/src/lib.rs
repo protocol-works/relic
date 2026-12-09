@@ -31,8 +31,10 @@
 //!
 //! `decode_ktx2` reads 2D KTX2 files holding `R8G8B8(A8)`, BC1, BC3, BC4, BC5, BC7, or ASTC LDR
 //! (every 2D block footprint) data, with optional Zstandard or zlib level supercompression. Blocks
-//! are decoded to RGBA8 in software, so the result works on every GPU. The file's mip levels become
-//! the texture's precomputed mip chain, and its `VkFormat` decides whether the texture is sRGB.
+//! are decoded to RGBA8 in software, so the result works on every GPU, and the original blocks
+//! are kept alongside so a GPU that supports the format can use them directly. The file's mip
+//! levels become the texture's precomputed mip chain, and its `VkFormat` decides whether the
+//! texture is sRGB.
 //! Cube maps, arrays, 3D textures, HDR formats, and Basis Universal payloads return
 //! [`ImageError::Unsupported`].
 //!
@@ -265,6 +267,12 @@ pub fn decode_jpeg_with_limits(
 ///
 /// BC4 decodes to `(r, 0, 0, 255)` and BC5 to `(r, g, 0, 255)`, matching what a GPU returns when
 /// sampling those formats.
+///
+/// Block-compressed files also keep their original blocks ([`Texture2D::compressed`]), so a
+/// renderer whose device supports the format uploads them without decoding and every other
+/// renderer uses the RGBA8 pixels. Call [`Texture2D::without_compressed`] to drop the blocks when
+/// only the pixels are needed. Opaque `BC1_RGB` files that use BC1's three-color mode keep no
+/// blocks, because GPUs would sample those texels as transparent.
 #[cfg(feature = "ktx2")]
 pub fn decode_ktx2(bytes: &[u8]) -> Result<Texture2D, ImageError> {
     decode_ktx2_with_limits(bytes, DecodeLimits::default())
