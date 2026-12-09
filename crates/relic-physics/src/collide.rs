@@ -132,6 +132,7 @@ pub(crate) struct ShapeQueryRef<'a> {
     pub(crate) pos: Vec3,
     pub(crate) rot: Quat,
     pub(crate) bvh: Option<&'a TriMeshBvh>,
+    pub(crate) world_aabb: Option<Aabb>,
 }
 
 /// Computes contact manifold(s) between two [`PhysicsShape`]s at world poses `(pos_a, rot_a)` and
@@ -154,6 +155,7 @@ pub fn collide_shapes(
             pos: pos_a,
             rot: rot_a,
             bvh: None,
+            world_aabb: None,
         },
         ShapeQueryRef {
             id: id_b,
@@ -161,6 +163,7 @@ pub fn collide_shapes(
             pos: pos_b,
             rot: rot_b,
             bvh: None,
+            world_aabb: None,
         },
         &mut out,
     );
@@ -172,6 +175,17 @@ pub(crate) fn collide_shapes_into(
     a: ShapeQueryRef<'_>,
     b: ShapeQueryRef<'_>,
     out: &mut Vec<ContactManifold>,
+) {
+    let mut tri_scratch = Vec::new();
+    collide_shapes_into_with_scratch(a, b, out, &mut tri_scratch);
+}
+
+/// Computes narrowphase contact manifold(s) reusing `tri_scratch` to avoid per-pair heap allocations.
+pub(crate) fn collide_shapes_into_with_scratch(
+    a: ShapeQueryRef<'_>,
+    b: ShapeQueryRef<'_>,
+    out: &mut Vec<ContactManifold>,
+    tri_scratch: &mut Vec<RawTriContact>,
 ) {
     let id_a = a.id;
     let shape_a = a.shape;
@@ -354,6 +368,7 @@ pub(crate) fn collide_shapes_into(
                     shape: convex,
                     pos: pos_a,
                     rot: qa,
+                    world_aabb: a.world_aabb,
                 },
                 TriMeshPose {
                     id: id_b,
@@ -364,6 +379,7 @@ pub(crate) fn collide_shapes_into(
                 },
                 false,
                 out,
+                tri_scratch,
             );
         }
         (PhysicsShape::TriMesh { mesh, scale }, convex)
@@ -383,6 +399,7 @@ pub(crate) fn collide_shapes_into(
                     shape: convex,
                     pos: pos_b,
                     rot: qb,
+                    world_aabb: b.world_aabb,
                 },
                 TriMeshPose {
                     id: id_a,
@@ -393,6 +410,7 @@ pub(crate) fn collide_shapes_into(
                 },
                 true,
                 out,
+                tri_scratch,
             );
         }
         (PhysicsShape::TriMesh { .. }, PhysicsShape::TriMesh { .. }) => {}
@@ -1341,7 +1359,15 @@ fn build_face_clipped_contacts(
         }
     }
 
-    let mut raw_contacts = Vec::with_capacity(poly_len);
+    let zero_pt = ContactPoint {
+        world_a: Vec3::ZERO,
+        world_b: Vec3::ZERO,
+        local_a: Vec3::ZERO,
+        local_b: Vec3::ZERO,
+        penetration: 0.0,
+    };
+    let mut raw_contacts = [zero_pt; 16];
+    let mut raw_len = 0_usize;
     for &p_inc in &poly[..poly_len] {
         // Depth of incident vertex below the reference face plane along `-ref_outward_n`.
         let pen = (ref_center - p_inc).dot(ref_outward_n);
@@ -1371,16 +1397,21 @@ fn build_face_clipped_contacts(
                     clamped_pen,
                 )
             };
-            if raw_contacts
-                .iter()
-                .all(|c: &ContactPoint| c.world_a.distance_squared(pt.world_a) > 1e-6)
+            if raw_len < raw_contacts.len()
+                && raw_contacts[..raw_len]
+                    .iter()
+                    .all(|c: &ContactPoint| c.world_a.distance_squared(pt.world_a) > 1e-6)
             {
-                raw_contacts.push(pt);
+                raw_contacts[raw_len] = pt;
+                raw_len += 1;
             }
         }
     }
 
-    reduce_manifold_points(raw_contacts, ref_outward_n)
+    if raw_len == 0 {
+        return Vec::new();
+    }
+    reduce_manifold_slice(&mut raw_contacts[..raw_len], ref_outward_n)
 }
 
 /// Clips `poly[..len]` in place against half-space `(p - origin) · plane_n <= limit`.
@@ -1429,48 +1460,52 @@ fn clip_polygon_against_plane(
     out_len
 }
 
-/// Deterministic 4-point support reduction preserving the deepest point and maximizing quad area.
-pub(crate) fn reduce_manifold_points(
-    mut pts: Vec<ContactPoint>,
-    normal: Vec3,
-) -> Vec<ContactPoint> {
-    if pts.len() <= MAX_MANIFOLD_POINTS {
-        return pts;
+/// Deterministic 4-point support reduction over a mutable stack/heap slice.
+fn reduce_manifold_slice(pts: &mut [ContactPoint], normal: Vec3) -> Vec<ContactPoint> {
+    let mut len = pts.len();
+    if len <= MAX_MANIFOLD_POINTS {
+        return pts.to_vec();
     }
 
     // 1. Deepest penetration point.
     let mut idx0 = 0_usize;
-    for i in 1..pts.len() {
+    for i in 1..len {
         if pts[i].penetration > pts[idx0].penetration {
             idx0 = i;
         }
     }
-    let p0 = pts.swap_remove(idx0);
+    let p0 = pts[idx0];
+    pts[idx0] = pts[len - 1];
+    len -= 1;
 
     // 2. Point farthest from `p0`.
     let mut idx1 = 0_usize;
     let mut best_d2 = -1.0_f32;
-    for (i, p) in pts.iter().enumerate() {
+    for (i, p) in pts[..len].iter().enumerate() {
         let d2 = (p.world_a - p0.world_a).length_squared();
         if d2 > best_d2 {
             best_d2 = d2;
             idx1 = i;
         }
     }
-    let p1 = pts.swap_remove(idx1);
+    let p1 = pts[idx1];
+    pts[idx1] = pts[len - 1];
+    len -= 1;
 
     // 3. Point maximizing triangle area with `(p0, p1)`.
     let e01 = p1.world_a - p0.world_a;
     let mut idx2 = 0_usize;
     let mut best_area = -1.0_f32;
-    for (i, p) in pts.iter().enumerate() {
+    for (i, p) in pts[..len].iter().enumerate() {
         let area = e01.cross(p.world_a - p0.world_a).dot(normal).abs();
         if area > best_area {
             best_area = area;
             idx2 = i;
         }
     }
-    let p2 = pts.swap_remove(idx2);
+    let p2 = pts[idx2];
+    pts[idx2] = pts[len - 1];
+    len -= 1;
 
     // 4. Point maximizing exterior quad area across edges of triangle `(p0, p1, p2)`.
     let tri = [p0.world_a, p1.world_a, p2.world_a];
@@ -1479,12 +1514,11 @@ pub(crate) fn reduce_manifold_points(
 
     let mut idx3 = 0_usize;
     let mut best_ext = f32::NEG_INFINITY;
-    for (i, p) in pts.iter().enumerate() {
+    for (i, p) in pts[..len].iter().enumerate() {
         let mut max_edge_area = f32::NEG_INFINITY;
         for e in 0..3 {
             let a = tri[e];
             let b = tri[(e + 1) % 3];
-            // Outward signed area outside edge `a -> b`.
             let signed = -(b - a).cross(p.world_a - a).dot(normal) * sign;
             if signed > max_edge_area {
                 max_edge_area = signed;
@@ -1495,9 +1529,20 @@ pub(crate) fn reduce_manifold_points(
             idx3 = i;
         }
     }
-    let p3 = pts.swap_remove(idx3);
+    let p3 = pts[idx3];
 
     vec![p0, p1, p2, p3]
+}
+
+/// Deterministic 4-point support reduction preserving the deepest point and maximizing quad area.
+pub(crate) fn reduce_manifold_points(
+    mut pts: Vec<ContactPoint>,
+    normal: Vec3,
+) -> Vec<ContactPoint> {
+    if pts.len() <= MAX_MANIFOLD_POINTS {
+        return pts;
+    }
+    reduce_manifold_slice(&mut pts, normal)
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,8 +1609,8 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * v + ac * w
 }
 
-#[derive(Clone, Copy)]
-struct RawTriContact {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawTriContact {
     /// Normal pointing Convex -> TriMesh.
     normal: Vec3,
     world_convex: Vec3,
@@ -1579,6 +1624,7 @@ struct ConvexPose<'a> {
     shape: &'a PhysicsShape,
     pos: Vec3,
     rot: Quat,
+    world_aabb: Option<Aabb>,
 }
 
 #[derive(Clone, Copy)]
@@ -1595,6 +1641,7 @@ fn collide_convex_trimesh(
     trimesh: TriMeshPose<'_>,
     mesh_is_a: bool,
     out: &mut Vec<ContactManifold>,
+    raw_contacts: &mut Vec<RawTriContact>,
 ) {
     let convex_id = convex.id;
     let convex_shape = convex.shape;
@@ -1625,32 +1672,45 @@ fn collide_convex_trimesh(
             1e-6_f32.copysign(mesh_scale.z)
         },
     );
-    let mesh_world = Mat4::from_scale_rotation_translation(safe_scale, mesh_rot, mesh_pos);
-    let inv_mesh_world = mesh_world.inverse();
-
-    let convex_world_aabb = convex_shape.world_aabb(convex_pos, convex_rot);
-    let query_local_aabb = transform_aabb(convex_world_aabb, inv_mesh_world);
+    let convex_world_aabb = convex
+        .world_aabb
+        .unwrap_or_else(|| convex_shape.world_aabb(convex_pos, convex_rot));
+    let identity_rot_unit_scale = mesh_rot == Quat::IDENTITY && safe_scale == Vec3::ONE;
+    let query_local_aabb = if identity_rot_unit_scale {
+        Aabb {
+            min: convex_world_aabb.min - mesh_pos,
+            max: convex_world_aabb.max - mesh_pos,
+        }
+    } else {
+        let mesh_world = Mat4::from_scale_rotation_translation(safe_scale, mesh_rot, mesh_pos);
+        transform_aabb(convex_world_aabb, mesh_world.inverse())
+    };
     let flip_winding = safe_scale.x * safe_scale.y * safe_scale.z < 0.0;
 
-    let mut raw_contacts: Vec<RawTriContact> = Vec::new();
+    raw_contacts.clear();
 
     bvh.query_aabb(&query_local_aabb, |tri| {
-        let wa = mesh_pos + mesh_rot * (tri.a * safe_scale);
-        let (wb, wc) = if flip_winding {
-            (
-                mesh_pos + mesh_rot * (tri.c * safe_scale),
-                mesh_pos + mesh_rot * (tri.b * safe_scale),
-            )
+        let (wa, wb, wc) = if identity_rot_unit_scale {
+            (mesh_pos + tri.a, mesh_pos + tri.b, mesh_pos + tri.c)
         } else {
-            (
-                mesh_pos + mesh_rot * (tri.b * safe_scale),
-                mesh_pos + mesh_rot * (tri.c * safe_scale),
-            )
+            let wa = mesh_pos + mesh_rot * (tri.a * safe_scale);
+            let (wb, wc) = if flip_winding {
+                (
+                    mesh_pos + mesh_rot * (tri.c * safe_scale),
+                    mesh_pos + mesh_rot * (tri.b * safe_scale),
+                )
+            } else {
+                (
+                    mesh_pos + mesh_rot * (tri.b * safe_scale),
+                    mesh_pos + mesh_rot * (tri.c * safe_scale),
+                )
+            };
+            (wa, wb, wc)
         };
 
         match convex_shape {
             PhysicsShape::Sphere { radius } => {
-                collide_sphere_triangle(convex_pos, radius.abs(), wa, wb, wc, &mut raw_contacts);
+                collide_sphere_triangle(convex_pos, radius.abs(), wa, wb, wc, raw_contacts);
             }
             PhysicsShape::Capsule {
                 radius,
@@ -1664,7 +1724,7 @@ fn collide_convex_trimesh(
                     wa,
                     wb,
                     wc,
-                    &mut raw_contacts,
+                    raw_contacts,
                 );
             }
             PhysicsShape::Box { half_extents } => {
@@ -1675,7 +1735,7 @@ fn collide_convex_trimesh(
                     wa,
                     wb,
                     wc,
-                    &mut raw_contacts,
+                    raw_contacts,
                 );
             }
             PhysicsShape::TriMesh { .. } => {}
@@ -1689,12 +1749,14 @@ fn collide_convex_trimesh(
     // Cluster contacts by similar normal (`dot > 0.94`) so flat/gently curved triangle seams merge
     // without double-impulse bumps while concave bowl walls emit independent constraining normals!
     const MAX_NORMAL_CLUSTERS: usize = 6;
-    let mut clusters: Vec<(Vec3, Vec<ContactPoint>)> = Vec::new();
+    let mut clusters: [Option<(Vec3, Vec<ContactPoint>)>; MAX_NORMAL_CLUSTERS] =
+        [None, None, None, None, None, None];
+    let mut cluster_count = 0_usize;
 
     // Process deeper contacts first so cluster representative normals anchor to primary hits.
     raw_contacts.sort_by(|a, b| b.penetration.total_cmp(&a.penetration));
 
-    for rc in raw_contacts {
+    for &rc in raw_contacts.iter() {
         let pt = make_contact_point(
             convex_pos,
             convex_rot,
@@ -1706,32 +1768,35 @@ fn collide_convex_trimesh(
         );
 
         let mut matched_cluster = None;
-        for (ci, (cn, _)) in clusters.iter().enumerate() {
-            if cn.dot(rc.normal) > 0.94 {
+        for (ci, slot) in clusters[..cluster_count].iter().enumerate() {
+            if let Some((cn, _)) = slot
+                && cn.dot(rc.normal) > 0.94
+            {
                 matched_cluster = Some(ci);
                 break;
             }
         }
 
         if let Some(ci) = matched_cluster {
-            let pts = &mut clusters[ci].1;
-            // Deduplicate shared triangle-edge / vertex hits within `1 cm`.
-            if let Some(existing) = pts
-                .iter_mut()
-                .find(|p| p.world_b.distance_squared(pt.world_b) < 1e-4)
-            {
-                if pt.penetration > existing.penetration {
-                    *existing = pt;
+            if let Some((_, pts)) = &mut clusters[ci] {
+                if let Some(existing) = pts
+                    .iter_mut()
+                    .find(|p| p.world_b.distance_squared(pt.world_b) < 1e-4)
+                {
+                    if pt.penetration > existing.penetration {
+                        *existing = pt;
+                    }
+                } else {
+                    pts.push(pt);
                 }
-            } else {
-                pts.push(pt);
             }
-        } else if clusters.len() < MAX_NORMAL_CLUSTERS {
-            clusters.push((rc.normal, vec![pt]));
+        } else if cluster_count < MAX_NORMAL_CLUSTERS {
+            clusters[cluster_count] = Some((rc.normal, vec![pt]));
+            cluster_count += 1;
         }
     }
 
-    for (cluster_normal, cluster_pts) in clusters {
+    for (cluster_normal, cluster_pts) in clusters.into_iter().flatten() {
         let reduced = reduce_manifold_points(cluster_pts, cluster_normal);
         let manifold = ContactManifold {
             body_a: convex_id,

@@ -1,0 +1,807 @@
+//! Self-contained repeatable `--release` CPU + GPU engine benchmark suite (`bench_engine`).
+//!
+//! Measures median, mean, and p90 `ms/frame`, `us/step`, and `ns/ray` across synthetic,
+//! general-purpose Relic engine workloads (zero demo-scene dependencies) at Retina resolution
+//! (`2560×1440`, `4×` MSAA, HDR [`EffectComposer`] ON), synchronizing every GPU frame with
+//! `device.poll(wgpu::PollType::wait_indefinitely())`:
+//!
+//! 1. **EffectComposer HDR PostFX (`2560×1440` 4× MSAA -> LDR)**: isolated SSAO + cross-bilateral
+//!    blur + 5-mip Jimenez Bloom + ACES tone mapping + FXAA 3.11 + silhouette outline overlay.
+//! 2. **128-Light PBR Grid + CSM/Point Shadows + PostFX (`2560×1440` 4× MSAA)**: `196` instanced
+//!    PBR & physical materials under `128` dynamic lights (`3`-cascade CSM directional + `6`-face
+//!    omnidirectional point shadow + `126` local-range point/spot lights) + HDR PostFX.
+//! 3. **250,000 `PointsPass` Particle Cloud + PostFX (`2560×1440` 4× MSAA)**: `250,000` instanced
+//!    anti-aliased 3D soft-disc particles rendered into `4×` MSAA HDR + PostFX.
+//! 4. **WebGPU Compute (`1,048,576` `GpuParticleSystem` + `48×32` PBD `GpuSpringCloth`)**: both
+//!    isolated 6-substep `GpuSpringCloth::step` dispatch cost and full compute + HDR PostFX frame.
+//! 5. **CPU `PhysicsWorld` (`200` bodies: box stacks, spheres, capsules, joints, concave `TriMesh`,
+//!    `300` steps = `1,200` substeps)**: pure CPU broadphase + narrow-phase + PGS solver `us/step`.
+//! 6. **CPU SAH `Bvh` Raycasting (`10,000` rays vs `10,240`-triangle mesh `Bvh`)**: pure CPU
+//!    `ns/ray`.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::f32::consts::TAU;
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[cfg(feature = "compute")]
+use glam::Vec2;
+use glam::{Quat, Vec3};
+use relic_core::{
+    AmbientLight, BoxGeometry, Camera, CylinderGeometry, DirectionalLight, EnvironmentConfig,
+    EnvironmentMap, Mesh, MeshData, NodeId, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
+    PointLight, Ray, Scene, SphereGeometry, SpotLight, StandardMaterial, TorusGeometry, Vertex,
+};
+use relic_physics::{DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody};
+use relic_render::{
+    BloomConfig, EffectComposer, GpuContext, OffscreenTarget, OutlineConfig, PointInstance,
+    PointsPass, PostProcessConfig, Renderer, SsaoConfig, TargetFormats,
+};
+#[cfg(feature = "compute")]
+use relic_render::{
+    ClothParams, ClothPins, GpuParticleParams, GpuParticleSystem, GpuSpringCloth, Lighting,
+};
+
+const RETINA_WIDTH: u32 = 2560;
+const RETINA_HEIGHT: u32 = 1440;
+const GPU_WARMUP_FRAMES: usize = 12;
+const GPU_SAMPLE_FRAMES: usize = 40;
+const PHYSICS_STEPS_PER_TRIAL: usize = 300;
+const PHYSICS_TRIALS: usize = 7;
+const BVH_RAY_COUNT: usize = 10_000;
+const BVH_WARMUP_PASSES: usize = 3;
+const BVH_SAMPLE_PASSES: usize = 25;
+
+#[derive(Clone, Copy, Debug)]
+struct Stats {
+    median: f64,
+    mean: f64,
+    p90: f64,
+    min: f64,
+}
+
+impl Stats {
+    fn from_samples(raw: &[f64]) -> Self {
+        if raw.is_empty() {
+            return Self {
+                median: 0.0,
+                mean: 0.0,
+                p90: 0.0,
+                min: 0.0,
+            };
+        }
+        let mut sorted = raw.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let n = sorted.len();
+        let median = if n.is_multiple_of(2) {
+            0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+        } else {
+            sorted[n / 2]
+        };
+        let sum: f64 = sorted.iter().sum();
+        let mean = sum / (n as f64);
+        let p90_idx = ((n - 1) * 90) / 100;
+        Self {
+            median,
+            mean,
+            p90: sorted[p90_idx],
+            min: sorted[0],
+        }
+    }
+}
+
+fn build_synthetic_128_light_pbr_scene() -> (Scene, Camera, NodeId) {
+    let env = Arc::new(EnvironmentMap::sunset_sky(
+        96,
+        48,
+        Vec3::new(-0.45, 0.38, -0.80).normalize(),
+    ));
+    let mut scene = Scene::new()
+        .with_background(0x06080f)
+        .with_ambient_light(AmbientLight::new(0xb8c8ff, 0.06))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.55, 0.78, 0.30), 2.1)
+                .with_color_hex(0xfff1dc)
+                .with_csm(3, 44.0),
+        )
+        .with_environment(
+            EnvironmentConfig::from_arc(env)
+                .with_intensity(1.0)
+                .with_skybox(true),
+        );
+
+    // Floor + architectural stepped blocks for realistic multi-depth SSAO and shadow receiving.
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(42.0, 42.0),
+            StandardMaterial::dielectric_hex(0x1b2130, 0.78),
+        )
+        .with_xyz(0.0, 0.0, 0.0)
+        .with_cast_shadow(false),
+    );
+
+    // 14 x 14 = 196 synthetic PBR & physical-material objects across [-13..+13]^2.
+    let mut selected_node = None;
+    for gz in 0..14_i32 {
+        for gx in 0..14_i32 {
+            let idx = (gz * 14 + gx) as u32;
+            let x = (gx as f32 - 6.5) * 1.85;
+            let z = (gz as f32 - 6.5) * 1.85;
+            let mat = match idx % 16 {
+                0 => PhysicalMaterial::clearcoat_paint(0xd93829, 0.28, 0.06),
+                5 => PhysicalMaterial::velvet(0x4f359b, 0xb89cff, 0.42),
+                11 => PhysicalMaterial::refractive_glass(0xd8f3ff, 1.52, 0.04),
+                _ if idx.is_multiple_of(3) => {
+                    StandardMaterial::metal_hex(0xd8a24a, 0.14 + 0.04 * ((idx % 5) as f32))
+                }
+                _ => StandardMaterial::dielectric_hex(0x8ea0b8, 0.32 + 0.06 * ((idx % 6) as f32)),
+            };
+            let geom = match idx % 4 {
+                0 => SphereGeometry::new(0.52, 24),
+                1 => BoxGeometry::new(0.84, 1.15, 0.84),
+                2 => CylinderGeometry::uniform(0.44, 1.24, 24),
+                _ => TorusGeometry::new(0.46, 0.16, 18, 36),
+            };
+            let node = scene.add_mesh(Mesh::new(geom, mat).with_xyz(x, 0.62, z));
+            if gx == 7 && gz == 7 {
+                selected_node = Some(node);
+            }
+        }
+    }
+    let outlined = selected_node.unwrap_or_else(|| {
+        scene.add_mesh(Mesh::new(
+            SphereGeometry::new(0.6, 20),
+            StandardMaterial::gold(),
+        ))
+    });
+    scene.set_outlined_nodes([outlined]);
+
+    // 1 shadow-casting omnidirectional point light (6 tiles) + 1 spot light + 125 local-range
+    // point lights => 128 total active lights (1 directional + 1 spot + 126 point).
+    scene.add_point_light(
+        PointLight::new(Vec3::new(0.5, 3.2, 1.2), 0xffb347, 5.5, 14.0).with_cast_shadow(true),
+    );
+    scene.add_spot_light(SpotLight::look_at(
+        Vec3::new(6.0, 7.5, 6.0),
+        Vec3::ZERO,
+        0x56e4ff,
+        18.0,
+        22.0,
+        0.48,
+    ));
+    for k in 0..125_u32 {
+        let ring = (k % 5) as f32;
+        let angle = (k as f32 / 125.0) * TAU * 5.0 + ring * 0.7;
+        let radius = 2.6 + ring * 2.55;
+        let pos = Vec3::new(
+            angle.cos() * radius,
+            1.15 + 0.35 * (ring * 1.3).sin(),
+            angle.sin() * radius,
+        );
+        let color = match k % 4 {
+            0 => 0x38bdf8,
+            1 => 0xffb347,
+            2 => 0x5ef2a8,
+            _ => 0xf472b6,
+        };
+        // Local cutoff range 4.8..6.2 so each fragment only lies inside a realistic subset of lights!
+        let range = 4.8 + ((k % 3) as f32) * 0.7;
+        scene.add_point_light(PointLight::new(pos, color, 1.15, range));
+    }
+
+    let aspect = RETINA_WIDTH as f32 / RETINA_HEIGHT as f32;
+    let camera = PerspectiveCamera::new(0.82, aspect, 0.2, 120.0)
+        .look_at(Vec3::new(0.0, 8.8, 15.5), Vec3::new(0.0, 0.5, 0.0))
+        .into_camera();
+    (scene, camera, outlined)
+}
+
+fn bench_postfx_and_128_light_pbr(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+) -> Result<(Stats, Stats), Box<dyn Error>> {
+    let (scene, camera, _outlined) = build_synthetic_128_light_pbr_scene();
+    let mut renderer = Renderer::new(&gpu.device, target.formats());
+    let postfx = PostProcessConfig::new()
+        .with_exposure(1.04)
+        .with_bloom(
+            BloomConfig::default()
+                .with_threshold(0.88)
+                .with_intensity(0.35),
+        )
+        .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
+        .with_outline(OutlineConfig::gold(2.5))
+        .with_fxaa(true);
+    let mut composer = EffectComposer::with_config(
+        &gpu.device,
+        target.width(),
+        target.height(),
+        target.formats().samples,
+        postfx,
+    );
+
+    // Warm up full scene + PostFX (populates HDR depth, HDR color, and outline mask).
+    for _ in 0..GPU_WARMUP_FRAMES {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-pbr-warmup"),
+            });
+        renderer.encode_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &scene,
+            &camera,
+            target,
+        );
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    }
+
+    // 1. Isolated EffectComposer::encode_post over the populated 2560x1440 4x MSAA HDR + depth buffer.
+    let mut post_only_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for _ in 0..GPU_SAMPLE_FRAMES {
+        let t0 = Instant::now();
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-postfx-only"),
+            });
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &camera, target);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        post_only_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    // 2. Full 128-Light PBR Grid + 9 Shadow Tiles + IBL + Refraction + HDR PostFX frame.
+    let mut full_pbr_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for _ in 0..GPU_SAMPLE_FRAMES {
+        let t0 = Instant::now();
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-pbr-128-lights"),
+            });
+        renderer.encode_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &scene,
+            &camera,
+            target,
+        );
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        full_pbr_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    Ok((
+        Stats::from_samples(&post_only_ms),
+        Stats::from_samples(&full_pbr_ms),
+    ))
+}
+
+fn bench_250k_points_pass(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+) -> Result<Stats, Box<dyn Error>> {
+    const PARTICLE_COUNT: usize = 250_000;
+    let mut composer = EffectComposer::with_config(
+        &gpu.device,
+        target.width(),
+        target.height(),
+        target.formats().samples,
+        PostProcessConfig::new(),
+    );
+    let mut points = PointsPass::new(&gpu.device, composer.hdr_formats(), PARTICLE_COUNT);
+
+    let mut instances = Vec::with_capacity(PARTICLE_COUNT);
+    for i in 0..PARTICLE_COUNT {
+        let fi = i as f32;
+        let arm = (i % 4) as f32;
+        let u = (fi + 0.5) / (PARTICLE_COUNT as f32);
+        let r = 1.4 + 9.5 * u.sqrt();
+        let angle = (arm * 0.25) * TAU + r * 0.85 + (fi * 0.618_034).fract() * 0.55;
+        let y = (((i * 73) % 101) as f32 / 100.0 - 0.5) * 2.4 * (1.15 - 0.6 * u);
+        let pos = Vec3::new(angle.cos() * r, y, angle.sin() * r);
+        let col = match i % 3 {
+            0 => [0.22, 0.82, 1.00, 0.35],
+            1 => [1.00, 0.68, 0.18, 0.35],
+            _ => [0.92, 0.28, 0.82, 0.35],
+        };
+        instances.push(PointInstance::world(pos, 0.032, col));
+    }
+
+    let aspect = target.aspect();
+    let camera = PerspectiveCamera::new(0.80, aspect, 0.2, 80.0)
+        .look_at(Vec3::new(0.0, 5.2, 13.5), Vec3::ZERO);
+    let vp = [target.width() as f32, target.height() as f32];
+    points.upload(&gpu.queue, &camera, vp, None, &instances);
+
+    for _ in 0..GPU_WARMUP_FRAMES {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-points-warmup"),
+            });
+        {
+            let mut pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+            points.draw_range(&mut pass, 0..(PARTICLE_COUNT as u32), None, true, false);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &camera, target);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    }
+
+    let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for _ in 0..GPU_SAMPLE_FRAMES {
+        let t0 = Instant::now();
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-points-250k"),
+            });
+        {
+            let mut pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+            points.draw_range(&mut pass, 0..(PARTICLE_COUNT as u32), None, true, false);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &camera, target);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    Ok(Stats::from_samples(&samples_ms))
+}
+
+fn build_synthetic_concave_bowl(
+    inner_r: f32,
+    outer_r: f32,
+    floor_y: f32,
+    segments: u32,
+) -> MeshData {
+    let segs = segments.max(8);
+    let mut vertices = Vec::with_capacity((segs as usize) * 3 + 1);
+    let mut indices = Vec::with_capacity((segs as usize) * 9);
+    vertices.push(Vertex::new(
+        [0.0, floor_y, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.5, 0.5],
+    ));
+    for i in 0..segs {
+        let a = (i as f32 / segs as f32) * TAU;
+        let (s, c) = a.sin_cos();
+        vertices.push(Vertex::new(
+            [c * inner_r, floor_y, s * inner_r],
+            [0.0, 1.0, 0.0],
+            [0.5 + 0.25 * c, 0.5 + 0.25 * s],
+        ));
+        vertices.push(Vertex::new(
+            [c * outer_r, floor_y + 1.35, s * outer_r],
+            [-c * 0.45, 0.89, -s * 0.45],
+            [0.5 + 0.5 * c, 0.5 + 0.5 * s],
+        ));
+    }
+    for i in 0..segs {
+        let next = (i + 1) % segs;
+        let in0 = (1 + i * 2) as u16;
+        let out0 = in0 + 1;
+        let in1 = (1 + next * 2) as u16;
+        let out1 = in1 + 1;
+        // Counter-clockwise +Y upward normals (`cross(in1 - center, in0 - center)` points +Y).
+        indices.extend_from_slice(&[0, in1, in0]);
+        indices.extend_from_slice(&[in0, in1, out1, in0, out1, out0]);
+    }
+    MeshData::new(vertices, indices)
+}
+
+#[cfg(feature = "compute")]
+fn bench_compute_particles_and_cloth(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+) -> Result<(Stats, Stats), Box<dyn Error>> {
+    const COMPUTE_PARTICLES: u32 = 1_048_576;
+    let mut composer = EffectComposer::with_config(
+        &gpu.device,
+        target.width(),
+        target.height(),
+        target.formats().samples,
+        PostProcessConfig::new(),
+    );
+    let hdr_formats = composer.hdr_formats();
+
+    let mut phys = PhysicsWorld::new();
+    let bowl = Arc::new(build_synthetic_concave_bowl(3.2, 6.0, -1.75, 24));
+    phys.add_body(RigidBody::fixed(PhysicsShape::trimesh(bowl)));
+    phys.add_body(
+        RigidBody::fixed(PhysicsShape::sphere(0.38)).with_position(Vec3::new(-0.25, -0.15, 0.35)),
+    );
+    for k in 0..12_u32 {
+        let x = -2.2 + (k as f32) * 0.4;
+        phys.add_body(
+            RigidBody::dynamic(PhysicsShape::box_shape(Vec3::splat(0.24)), 2.0)
+                .with_position(Vec3::new(x, -1.1, -0.6)),
+        );
+    }
+    let _ = phys.step(1.0 / 60.0);
+
+    let p_params = GpuParticleParams::new()
+        .with_emitter(Vec3::new(0.4, 0.9, -1.2), 5.0)
+        .with_attractor(Vec3::new(0.7, 0.6, -0.7), 4.0)
+        .with_curl(5.0, 0.48)
+        .with_point_size(0.0042)
+        .with_floor_y(Some(-1.73))
+        .with_additive(true);
+    let mut particles =
+        GpuParticleSystem::try_new(&gpu.device, hdr_formats, COMPUTE_PARTICLES, p_params)
+            .ok_or("GpuParticleSystem::try_new returned None")?;
+
+    let c_params = ClothParams::new()
+        .with_wind(Vec3::new(6.5, 0.6, -1.5), 1.4)
+        .with_springs(420.0, 2.55);
+    let mut cloth = GpuSpringCloth::try_new(
+        &gpu.device,
+        hdr_formats,
+        48,
+        32,
+        Vec2::new(2.5, 1.46),
+        ClothPins::LeftFlagpole,
+        c_params,
+    )
+    .ok_or("GpuSpringCloth::try_new returned None")?;
+
+    particles.sync_physics_world(&gpu.device, &gpu.queue, &phys);
+    cloth.sync_physics_world(&gpu.device, &gpu.queue, &phys);
+
+    let dt = 1.0_f32 / 60.0;
+    let mut clock = 0.0_f32;
+    let camera = PerspectiveCamera::new(0.80, target.aspect(), 0.2, 80.0)
+        .look_at(Vec3::new(0.4, 1.6, 7.2), Vec3::new(0.0, -0.3, 0.0));
+    let lighting = Lighting::default();
+
+    for _ in 0..GPU_WARMUP_FRAMES {
+        clock += dt;
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-compute-warmup"),
+            });
+        particles.step(&gpu.queue, &mut enc, dt, clock, None);
+        cloth.step(&gpu.queue, &mut enc, dt, clock);
+        {
+            let mut pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+            cloth.draw_with_lighting(&gpu.queue, &mut pass, &camera, &lighting);
+            particles.draw(&gpu.queue, &mut pass, &camera);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &camera, target);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    }
+
+    let mut cloth_only_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for _ in 0..GPU_SAMPLE_FRAMES {
+        clock += dt;
+        let t0 = Instant::now();
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-cloth-only"),
+            });
+        cloth.step(&gpu.queue, &mut enc, dt, clock);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        cloth_only_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    let mut full_compute_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for _ in 0..GPU_SAMPLE_FRAMES {
+        clock += dt;
+        let t0 = Instant::now();
+        particles.sync_physics_world(&gpu.device, &gpu.queue, &phys);
+        cloth.sync_physics_world(&gpu.device, &gpu.queue, &phys);
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-compute-full"),
+            });
+        particles.step(&gpu.queue, &mut enc, dt, clock, None);
+        cloth.step(&gpu.queue, &mut enc, dt, clock);
+        {
+            let mut pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+            cloth.draw_with_lighting(&gpu.queue, &mut pass, &camera, &lighting);
+            particles.draw(&gpu.queue, &mut pass, &camera);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &camera, target);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        full_compute_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    Ok((
+        Stats::from_samples(&cloth_only_ms),
+        Stats::from_samples(&full_compute_ms),
+    ))
+}
+
+fn build_synthetic_200_body_physics_world(
+    bowl: &Arc<MeshData>,
+) -> (PhysicsWorld, relic_physics::RigidBodyId) {
+    let mut world = PhysicsWorld::new().with_solver_iterations(10, 4);
+
+    // 1. Static concave TriMesh bowl + safety floor + 4 perimeter static walls (`6` static bodies).
+    world.add_body(RigidBody::fixed(PhysicsShape::trimesh(Arc::clone(bowl))));
+    world.add_body(
+        RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(14.0, 0.5, 14.0)))
+            .with_position(Vec3::new(0.0, -2.25, 0.0)),
+    );
+    for (wx, wz, hx, hz) in [
+        (7.5, 0.0, 0.4, 7.5),
+        (-7.5, 0.0, 0.4, 7.5),
+        (0.0, 7.5, 7.5, 0.4),
+        (0.0, -7.5, 7.5, 0.4),
+    ] {
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(hx, 2.5, hz)))
+                .with_position(Vec3::new(wx, 0.0, wz)),
+        );
+    }
+
+    // 2. 16 stacked 6-tier box columns (`96` dynamic boxes with persistent 4-point SAT contacts).
+    for col in 0..16_u32 {
+        let ring = (col / 8) as f32;
+        let a = ((col % 8) as f32 / 8.0) * TAU + ring * 0.39;
+        let r = 1.35 + ring * 1.15;
+        let bx = a.cos() * r;
+        let bz = a.sin() * r;
+        for tier in 0..6_u32 {
+            let y = -1.52 + (tier as f32) * 0.46;
+            let rot = Quat::from_rotation_y((tier as f32) * 0.25 + a);
+            world.add_body(
+                RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.26, 0.22, 0.26)), 1.8)
+                    .with_position(Vec3::new(bx, y, bz))
+                    .with_rotation(rot)
+                    .with_friction(0.62)
+                    .with_restitution(0.12),
+            );
+        }
+    }
+
+    // 3. 56 dynamic spheres + 38 dynamic capsules raining and colliding (`94` dynamic bodies).
+    for i in 0..56_u32 {
+        let a = (i as f32) * 2.399_963_1;
+        let r = 0.4 + 2.4 * ((i as f32) / 56.0).sqrt();
+        let y = 0.4 + ((i % 7) as f32) * 0.42;
+        let vel = Vec3::new(-a.cos() * 3.2, -1.5, -a.sin() * 3.2);
+        world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.21), 1.4)
+                .with_position(Vec3::new(a.cos() * r, y, a.sin() * r))
+                .with_velocity(vel)
+                .with_restitution(0.45)
+                .with_friction(0.48),
+        );
+    }
+    for i in 0..38_u32 {
+        let a = (i as f32) * 1.91;
+        let r = 0.7 + 2.3 * ((i as f32) / 38.0);
+        let y = 1.2 + ((i % 5) as f32) * 0.48;
+        world.add_body(
+            RigidBody::dynamic(PhysicsShape::capsule(0.16, 0.22), 1.6)
+                .with_position(Vec3::new(a.cos() * r, y, a.sin() * r))
+                .with_rotation(Quat::from_rotation_x(0.5 * (i as f32)))
+                .with_restitution(0.32)
+                .with_friction(0.52),
+        );
+    }
+
+    // 4. Jointed pendulum + motorized hinge (`4` bodies -> `6 + 96 + 94 + 4 = 200` bodies total!).
+    let anchor = world.add_body(
+        RigidBody::fixed(PhysicsShape::sphere(0.12)).with_position(Vec3::new(0.0, 2.8, 0.0)),
+    );
+    let bob = world.add_body(
+        RigidBody::dynamic(PhysicsShape::sphere(0.36), 8.5)
+            .with_position(Vec3::new(1.85, 2.1, 0.2))
+            .with_can_sleep(false),
+    );
+    world.add_distance_joint(DistanceJoint::rod(anchor, Vec3::ZERO, bob, Vec3::ZERO, 2.0));
+
+    let post = world.add_body(
+        RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.12, 0.8, 0.12)))
+            .with_position(Vec3::new(-1.8, -0.95, 0.0)),
+    );
+    let paddle = world.add_body(
+        RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.65, 0.35, 0.10)), 3.0)
+            .with_position(Vec3::new(-1.03, -0.95, 0.0))
+            .with_can_sleep(false),
+    );
+    world.add_hinge_joint(
+        HingeJoint::new(
+            post,
+            Vec3::new(0.12, 0.0, 0.0),
+            Vec3::Y,
+            paddle,
+            Vec3::new(-0.65, 0.0, 0.0),
+            Vec3::Y,
+        )
+        .with_motor(2.2, 8.0),
+    );
+
+    (world, bob)
+}
+
+fn bench_cpu_physics_world() -> (Stats, usize, u64) {
+    let dt = 1.0_f32 / 60.0;
+    let bowl = Arc::new(build_synthetic_concave_bowl(3.4, 6.8, -1.75, 32));
+
+    // Warmup run.
+    let (mut warm_world, _) = build_synthetic_200_body_physics_world(&bowl);
+    let body_count = warm_world.body_count();
+    for _ in 0..PHYSICS_STEPS_PER_TRIAL {
+        black_box(warm_world.step(black_box(dt)));
+    }
+
+    let mut trial_us_per_step = Vec::with_capacity(PHYSICS_TRIALS);
+    let mut checksum = 0_u64;
+
+    for trial in 0..PHYSICS_TRIALS {
+        let (mut world, bob) = build_synthetic_200_body_physics_world(&bowl);
+        let t0 = Instant::now();
+        for _ in 0..PHYSICS_STEPS_PER_TRIAL {
+            black_box(world.step(black_box(dt)));
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        trial_us_per_step.push(elapsed_us / (PHYSICS_STEPS_PER_TRIAL as f64));
+
+        if trial == 0
+            && let Some(b) = world.body(bob)
+        {
+            checksum = u64::from(b.position.x.to_bits())
+                ^ (u64::from(b.position.y.to_bits()) << 16)
+                ^ (u64::from(b.position.z.to_bits()) << 32);
+        }
+    }
+
+    (
+        Stats::from_samples(&trial_us_per_step),
+        body_count,
+        checksum,
+    )
+}
+
+fn bench_cpu_sah_bvh_raycast() -> (Stats, usize, usize) {
+    // 64 radial x 80 tubular = 5,120 quads = 10,240 triangles (general procedural MeshData).
+    let mesh = TorusGeometry::new(1.05, 0.36, 64, 80).to_mesh_data();
+    let bvh = mesh.bvh();
+    let tri_count = bvh.triangle_count();
+
+    let mut rays = Vec::with_capacity(BVH_RAY_COUNT);
+    for i in 0..BVH_RAY_COUNT {
+        let fi = i as f32;
+        let theta = fi * 2.399_963_1;
+        let z = 1.0 - 2.0 * ((fi + 0.5) / (BVH_RAY_COUNT as f32));
+        let r_xy = (1.0 - z * z).max(0.0).sqrt();
+        let origin = Vec3::new(theta.cos() * r_xy, z * r_xy, theta.sin()) * 3.1;
+
+        let target_angle = (fi * 0.618_034).fract() * TAU;
+        let target_r = 0.20 + 1.45 * ((i * 73) % 97) as f32 / 96.0;
+        let target_z = (((i * 37) % 53) as f32 / 52.0 - 0.5) * 0.85;
+        let target = Vec3::new(
+            target_angle.cos() * target_r,
+            target_angle.sin() * target_r,
+            target_z,
+        );
+        let dir = (target - origin).normalize_or(Vec3::NEG_Z);
+        rays.push(Ray::new(origin, dir));
+    }
+
+    let mut hit_count = 0_usize;
+    for _ in 0..BVH_WARMUP_PASSES {
+        let mut hits = 0_usize;
+        for ray in &rays {
+            if bvh
+                .raycast(&mesh.vertices, &mesh.indices, black_box(ray), false)
+                .is_some()
+            {
+                hits += 1;
+            }
+        }
+        hit_count = black_box(hits);
+    }
+
+    let mut ns_per_ray = Vec::with_capacity(BVH_SAMPLE_PASSES);
+    for _ in 0..BVH_SAMPLE_PASSES {
+        let mut dist_acc = 0.0_f32;
+        let t0 = Instant::now();
+        for ray in &rays {
+            if let Some(hit) = bvh.raycast(&mesh.vertices, &mesh.indices, black_box(ray), false) {
+                dist_acc += hit.distance;
+            }
+        }
+        let elapsed_ns = t0.elapsed().as_secs_f64() * 1_000_000_000.0;
+        black_box(dist_acc);
+        ns_per_ray.push(elapsed_ns / (BVH_RAY_COUNT as f64));
+    }
+
+    (Stats::from_samples(&ns_per_ray), tri_count, hit_count)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!(
+        "=== Relic Engine Benchmark Suite ({}x{}, 4x MSAA, HDR EffectComposer ON) ===",
+        RETINA_WIDTH, RETINA_HEIGHT
+    );
+
+    #[cfg(feature = "compute")]
+    let gpu_res = GpuContext::headless_compute();
+    #[cfg(not(feature = "compute"))]
+    let gpu_res = GpuContext::headless();
+
+    match gpu_res {
+        Ok(gpu) => {
+            let info = gpu.adapter.get_info();
+            println!(
+                "Adapter: {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            );
+            let target = OffscreenTarget::new(
+                &gpu.device,
+                RETINA_WIDTH,
+                RETINA_HEIGHT,
+                TargetFormats::default(),
+            );
+
+            let (post_ms, pbr_ms) = bench_postfx_and_128_light_pbr(&gpu, &target)?;
+            println!(
+                "1. EffectComposer HDR PostFX (SSAO+Bloom+FXAA+Out) : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame | min {:8.3} ms",
+                post_ms.median, post_ms.mean, post_ms.p90, post_ms.min
+            );
+            println!(
+                "2. 128-Light PBR Grid (196 meshes, 9 shadows)+Post : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                pbr_ms.median, pbr_ms.mean, pbr_ms.p90
+            );
+
+            let points_ms = bench_250k_points_pass(&gpu, &target)?;
+            println!(
+                "3. 250k PointsPass Particle Cloud + HDR PostFX     : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                points_ms.median, points_ms.mean, points_ms.p90
+            );
+
+            #[cfg(feature = "compute")]
+            {
+                let (cloth_ms, comp_ms) = bench_compute_particles_and_cloth(&gpu, &target)?;
+                println!(
+                    "4. Compute (1.05M particles + 48x32 cloth) + Post  : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                    comp_ms.median, comp_ms.mean, comp_ms.p90
+                );
+                println!(
+                    "   └─ Isolated GpuSpringCloth PBD (6 substeps)     : median {:8.3} ms/step  | mean {:8.3} ms/step  | p90 {:8.3} ms/step",
+                    cloth_ms.median, cloth_ms.mean, cloth_ms.p90
+                );
+            }
+            #[cfg(not(feature = "compute"))]
+            println!(
+                "4. Compute (1.05M particles + 48x32 cloth)         : skipped (enable --features compute)"
+            );
+        }
+        Err(err) => println!("GPU benchmarks skipped: {err}"),
+    }
+
+    let (phys_us, body_count, phys_checksum) = bench_cpu_physics_world();
+    println!(
+        "5. CPU PhysicsWorld ({} bodies, 300 steps=1200 sub): median {:8.2} us/step | mean {:8.2} us/step | p90 {:8.2} us/step (checksum={:#018x})",
+        body_count, phys_us.median, phys_us.mean, phys_us.p90, phys_checksum
+    );
+
+    let (bvh_ns, tri_count, bvh_hits) = bench_cpu_sah_bvh_raycast();
+    println!(
+        "6. CPU SAH BVH Raycast (10k rays vs {}-tri mesh): median {:8.2} ns/ray  | mean {:8.2} ns/ray  | p90 {:8.2} ns/ray  (hits={}/{})",
+        tri_count, bvh_ns.median, bvh_ns.mean, bvh_ns.p90, bvh_hits, BVH_RAY_COUNT
+    );
+
+    Ok(())
+}

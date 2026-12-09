@@ -115,20 +115,16 @@ impl Frustum {
             .all(|plane| plane.signed_distance(center) >= -r)
     }
 
-    /// Conservative `O(1)` world-space [`Aabb`]–frustum test using the positive corner (`p-vertex`)
-    /// against each of the 6 inward frustum planes.
+    /// Conservative `O(1)` world-space [`Aabb`]–frustum test using the branchless center/half-extent
+    /// projection against each of the 6 inward frustum planes.
     #[inline]
     pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
-        let lo = aabb.min.min(aabb.max);
-        let hi = aabb.min.max(aabb.max);
+        let center = (aabb.min + aabb.max) * 0.5;
+        let half = (aabb.max - aabb.min).abs() * 0.5;
         for plane in &self.planes {
             let n = plane.normal;
-            let p_vertex = Vec3::new(
-                if n.x >= 0.0 { hi.x } else { lo.x },
-                if n.y >= 0.0 { hi.y } else { lo.y },
-                if n.z >= 0.0 { hi.z } else { lo.z },
-            );
-            if plane.signed_distance(p_vertex) < 0.0 {
+            let r = half.dot(n.abs());
+            if n.dot(center) + plane.d < -r {
                 return false;
             }
         }

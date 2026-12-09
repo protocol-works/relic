@@ -212,15 +212,16 @@ fn apply_fog(rgb: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_disc(in: VertOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(point_tex, point_sampler, in.uv);
     let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
     let r2 = dot(p, p);
-    let base = tex * in.color;
-    let alpha = base.a * (1.0 - smoothstep(0.55, 1.0, sqrt(r2)));
+    if r2 >= 1.0 {
+        discard;
+    }
+    let alpha = in.color.a * (1.0 - smoothstep(0.3025, 1.0, r2));
     if alpha < 0.004 {
         discard;
     }
-    return vec4<f32>(apply_fog(base.rgb, in.world_pos), alpha);
+    return vec4<f32>(apply_fog(in.color.rgb, in.world_pos), alpha);
 }
 
 @fragment
