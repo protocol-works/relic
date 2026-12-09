@@ -13,15 +13,16 @@ use relic::prelude::*;
 
 If you are embedding 3D viewports inside a **[Rune](https://github.com/anomalyco/rune)** desktop UI,
 depend on [`relic-rune`](../relic-rune/README.md) (`use relic_rune::prelude::*;`,
-`App::with_relic()`, and `.with_scene3d(key, |s, cx| ...)`) instead of wiring a custom Rune
-`Compositor` by hand.
+`App::with_relic()`, and `.with_scene3d(key, |v: Scene3d<S>| ...)`) instead of wiring a custom
+Rune `Compositor` by hand.
 
-## Declarative `SceneView` + `SceneReconciler` (no GPU required for logic)
+## Zero-Allocation Retained Keyed `Scene` + `SceneHost` (no GPU required for logic)
 
-Author reactive 3D scenes as pure functions `fn(&S, &mut Cx3d<'_>) -> SceneView<S>` with keyed
-`El3d` / `Node3d` builders (`scene3d`, `group3d`, `mesh3d`, `lod3d`, `lines3d`, `points3d`,
-`sprite3d`, `point_light3d`, `spot_light3d`), `.orbit(target, distance)`,
-`.environment_preset(...)`, `cx.time()`, `cx.anchor(node_key, offset)`, and `O(1)` memoized assets:
+Populate static 3D geometry once in `host.init_with(|cx| ...)` and mutate only `O(k)` changing
+nodes in place via `host.sync_with(&state, |s, cx| ...)` and the stack-only `NodeMut<'_>` cursor
+(`cx.upsert_mesh`, `cx.upsert_group`, `cx.upsert_vat_mesh`, `cx.node(key)`, `cx.prune_scope`),
+with `O(1)` memoized textures/meshes/environments, key-delegated `HitEvent` callbacks, and 3D→2D
+`AnchorProjection` pins:
 
 ```rust
 use relic::prelude::*;
@@ -31,63 +32,75 @@ struct ViewerState {
     selected: usize,
 }
 
-fn scene_view(s: &ViewerState, cx: &mut Cx3d<'_>) -> SceneView<ViewerState> {
-    let t = cx.time();
-    let checker = cx.texture_with("floor-tex", || {
-        Texture2D::checkerboard(128, 8, 0x2a2f3a, 0x14171d)
-    });
-    let custom_pedestal = cx.mesh_with("pedestal-mesh", || {
-        CylinderGeometry::new(2.2, 2.4, 0.25, 48).to_mesh_data()
-    });
-
-    scene3d()
-        .environment_preset(EnvPreset::StudioSoftbox)
-        .orbit(Vec3::new(0.0, 0.2, 0.0), 5.0)
-        .directional_light(
-            DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.40), 1.3).with_cast_shadow(true),
-        )
-        .child(
-            mesh3d(
-                "pedestal",
-                Geometry::from_shared(custom_pedestal),
-                StandardMaterial::obsidian().with_albedo_map(checker),
-            )
-            .xyz(0.0, -0.75, 0.0),
-        )
-        .children((0..3).map(|i| {
-            let x = (i as f32 - 1.0) * 1.6;
-            mesh3d(("orb", i), SphereGeometry::new(0.55, 48), StandardMaterial::gold())
-                .xyz(x, (t + i as f32).sin() * 0.12, 0.0)
-                .outlined(s.selected == i)
-                .on_click(move |st: &mut ViewerState, _| st.selected = i)
-        }))
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = ViewerState::default();
-    let mut reconciler = SceneReconciler::new();
-    reconciler.set_viewport_size(1280.0, 720.0);
-    reconciler.reconcile_with(&state, scene_view);
+    let mut host = SceneHost::<ViewerState>::new();
+    host.set_viewport_size(1280.0, 720.0);
+    host.on_click(|st, hit| {
+        if let Some(i) = hit.indexed_usize("orb") {
+            st.selected = i;
+        }
+    });
+
+    // Populate static scene geometry, lights, and memoized assets ONCE.
+    host.init_with(|cx| {
+        let checker = cx.texture_with("floor-tex", || {
+            Texture2D::checkerboard(128, 8, 0x2a2f3a, 0x14171d)
+        });
+        let custom_pedestal = cx.mesh_with("pedestal-mesh", || {
+            CylinderGeometry::new(2.2, 2.4, 0.25, 48).to_mesh_data()
+        });
+
+        cx.set_environment_preset(EnvPreset::StudioSoftbox)
+            .set_directional_light(
+                DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.40), 1.3).with_cast_shadow(true),
+            );
+        cx.orbit(Vec3::new(0.0, 0.2, 0.0), 5.0);
+        cx.upsert_mesh(
+            "pedestal",
+            Geometry::from_shared(custom_pedestal),
+            StandardMaterial::obsidian().with_albedo_map(checker),
+        )
+        .set_xyz(0.0, -0.75, 0.0);
+
+        for i in 0..3 {
+            let x = (i as f32 - 1.0) * 1.6;
+            cx.upsert_mesh(("orb", i), SphereGeometry::new(0.55, 48), StandardMaterial::gold())
+                .set_xyz(x, 0.0, 0.0);
+        }
+    });
+
+    // Mutate only the 3 moving orbs in place (0 heap allocations per frame).
+    host.sync_with(&state, |s, cx| {
+        let t = cx.time();
+        for i in 0..3 {
+            let x = (i as f32 - 1.0) * 1.6;
+            if let Some(mut orb) = cx.node(("orb", i)) {
+                orb.set_xyz(x, (t + i as f32).sin() * 0.12, 0.0)
+                    .set_outlined(s.selected == i);
+            }
+        }
+    });
 
     // Project a 3D node anchor into 2D logical [x, y] coordinates and test CPU raycast picking:
-    let pin = reconciler
+    let pin = host
         .project_anchor(("orb", 2), Vec3::ZERO)
         .expect("orb:2 projects into viewport");
-    reconciler.click(&mut state, pin.screen[0], pin.screen[1]);
+    host.click(&mut state, pin.screen[0], pin.screen[1]);
     assert_eq!(state.selected, 2);
 
     // Render headlessly to an offscreen 4x MSAA + HDR PostFX target when a GPU adapter is present:
     if let Ok(gpu) = GpuContext::headless() {
-        let target = OffscreenTarget::new(&gpu.device, 1280, 720, TargetFormats::default());
-        let mut renderer = Renderer::new(&gpu.device, target.formats());
+        let target = OffscreenTarget::new_color_only(&gpu.device, 1280, 720, DEFAULT_COLOR_FORMAT);
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
         let mut composer =
             EffectComposer::with_config(&gpu.device, 1280, 720, 4, PostProcessConfig::default());
-        let camera = reconciler.camera();
+        let camera = host.camera();
         renderer.render_with_composer(
             &mut composer,
             &gpu.device,
             &gpu.queue,
-            reconciler.scene(),
+            host.scene(),
             &camera,
             &target,
         );
@@ -98,25 +111,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 For multi-viewport editors or custom window loops (`winit`, custom engines), `ViewportPool` and
-`EmbeddedViewport` manage per-slot `OffscreenTarget`s, `EffectComposer`s, and zero-copy `BlitPass`
-draws on your frame `wgpu::CommandEncoder`. For Rune desktop apps, [`relic-rune`](../relic-rune/README.md)
-drives all of this automatically via `App::with_relic()`, `.with_scene3d(key, build)` /
-`canvas3d(key, build)`, `scene_anchor` + `anchor_pin`, and `occlude_orbit`.
+`EmbeddedViewport` manage per-slot `OffscreenTarget`s (automatically using a lightweight `1×`
+color-only LDR surface when HDR `EffectComposer` is active to avoid redundant outer `4×` MSAA +
+depth allocations), `EffectComposer`s, and zero-copy `BlitPass` draws on your frame
+`wgpu::CommandEncoder`. For Rune desktop apps, [`relic-rune`](../relic-rune/README.md) drives all
+of this automatically via `App::with_relic()`, `.with_scene3d(key, |v| ...)` / `canvas3d(key)`,
+`scene_anchor` + `anchor_pin`, and `occlude_orbit`.
 
 ## Three.js / R3F + Rune → Relic cheat sheet
 
 | Three.js / R3F | Standalone `relic::prelude::*` | With Rune (`relic_rune::prelude::*`) |
 | --- | --- | --- |
-| `THREE.Scene` / `<Canvas>` | `Scene::new()` or `scene3d()` + `SceneReconciler` | `.with_scene3d("main", \|s, cx\| scene3d()...)` / `canvas3d(...)` |
-| `OrbitControls` | `SpringCamera` or `scene3d().orbit(target, dist)` | `.orbit(target, dist)` (auto pointer drag/wheel + `fly_to`) |
-| `<Environment preset="..." />` | `EnvironmentMap::studio_softbox` / `EnvPreset` | `scene3d().environment_preset(EnvPreset::StudioSoftbox)` |
-| `THREE.Group` / `<group>` | `scene.add_group(...)` / `group3d(key)` | `group3d(key).xyz(x, y, z)` |
-| `THREE.Mesh` / `<mesh>` | `Mesh::new(geom, mat)` / `mesh3d(key, geom, mat)` | `mesh3d(key, geom, mat).on_click(...)` |
+| `THREE.Scene` / `<Canvas>` | `Scene::new()` or `SceneHost::new()` | `.with_scene3d("main", \|v\| v.init(...).sync(...))` / `canvas3d("main")` |
+| `OrbitControls` | `SpringCamera` or `cx.orbit(target, dist)` | `v.orbit(target, dist)` (auto pointer drag/wheel + `fly_to`) |
+| `<Environment preset="..." />` | `scene.set_environment_preset(EnvPreset::StudioSoftbox)` | `cx.set_environment_preset(EnvPreset::StudioSoftbox)` in `.init` |
+| `THREE.Group` / `<group>` | `scene.upsert_group(key, transform)` | `cx.upsert_group(key, transform)` |
+| `THREE.Mesh` / `<mesh>` | `scene.upsert_mesh(key, geom, mat)` | `cx.upsert_mesh(key, geom, mat)` + `cx.node(key)` |
 | `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` | `StandardMaterial::gold()` / `from_hex(...)` |
 | `MeshPhysicalMaterial` | `PhysicalMaterial::refractive_glass(...)` / `clearcoat_paint(...)` | Same (`PhysicalMaterial::*`) |
-| `Raycaster` | `scene.pick(&ray)` / `scene.pick_screen(...)` | `.on_click` / `.on_hover_enter` / `cx.is_hovered(key)` |
-| `clock.getElapsedTime()` | `reconciler.advance_time(dt)` + `cx.time()` | `cx.time()` (auto-drives Rune display link) |
-| 3D → 2D `<Html>` anchor | `cx.anchor(key, offset)` / `scene.project_node_anchor(...)` | `anchor_pin(scene_anchor("main", key, offset), [dx, dy], ...)` |
+| `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` | `v.on_click(\|s, hit\| ...)` / `v.on_hover_change(...)` / `cx.is_hovered(key)` |
+| `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` | `cx.time()` (auto-drives Rune display link) |
+| 3D → 2D `<Html>` anchor | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` | `anchor_pin(scene_anchor("main", key, offset), [dx, dy], ...)` |
 | `EffectComposer` (Bloom/SSAO) | `EffectComposer` + `PostProcessConfig::default()` | Enabled by default (`App::with_relic()`) |
 
 ## Coordinate & color invariants
@@ -135,14 +150,15 @@ drives all of this automatically via `App::with_relic()`, `.with_scene3d(key, bu
 
 ## 3 pitfalls to avoid
 
-1. **Memoize custom `MeshData` and `Texture2D` via `cx.mesh_with` / `cx.texture_with`:**
-   Do not rebuild custom `MeshData`, `.glb`/`.obj` assets, or `Texture2D` buffers from scratch on
-   every `SceneView` pass. `cx.mesh_with(key, || ...)` keeps a stable `Arc<MeshData>` pointer so
-   `Renderer`'s GPU vertex-buffer cache never re-uploads, and `cx.texture_with(key, || ...)` caches
-   the `TextureId` in `O(1)`.
-2. **Use stable keys (`Key3d::Indexed("tag", i)` or `("tag", i)`) in loops:**
-   Give dynamic children stable keys such as `("node", i)` (or `("node", entity_id)`) so transforms,
-   selection outlines, and hover state survive list edits without spurious hover-leave/enter churn.
+1. **Populate static geometry in `.init` and memoize custom `MeshData` / `Texture2D` via `cx.mesh_with` / `cx.texture_with`:**
+   Do not rebuild static meshes, `.glb`/`.obj` assets, or `Texture2D` buffers from scratch in
+   `.sync`. `cx.mesh_with(key, || ...)` keeps a stable `Arc<MeshData>` pointer so `Renderer`'s GPU
+   vertex-buffer cache never re-uploads, and `cx.texture_with(key, || ...)` caches the `TextureId`
+   in `O(1)`.
+2. **Use stable keys (`Key3d::Indexed("tag", i)` or `("tag", i)`) and `cx.prune_scope` for dynamic lists:**
+   Give dynamic children stable keys such as `("node", item.id)` inside `cx.prune_scope("items", |cx| ...)`
+   so removed items are pruned automatically while retained nodes keep stable `NodeId`s, outlines,
+   and hover state with zero tree allocations.
 3. **Match Rune's `[patch.crates-io]` block at one `(git URL, rev)` in Rune workspaces:**
    Standalone `relic` needs zero `[patch.crates-io]` entries (`wgpu ~30.0.1` + `glam 0.34` from
    crates.io, `wgpu::Features::empty()`). When combining `relic` + `relic-rune` with `rune`, copy
@@ -151,7 +167,7 @@ drives all of this automatically via `App::with_relic()`, `.with_scene3d(key, bu
 
 ## Closed-loop headless verification
 
-- **Zero-GPU unit tests:** `SceneReconciler`, `Scene::pick_screen`, `TransformControls`, and
+- **Zero-GPU unit tests:** `SceneHost`, `Scene::pick_screen`, `TransformControls`, and
   `PhysicsWorld` run entirely on the CPU (`cargo test -p relic-core -p relic-physics`). In
   `relic-rune` apps, pair Rune's `App::headless_runtime(size, env)` with `RelicCompositor` via
   `App::headless_relic_runtime(size, env)` + `comp.step_headless(&mut rt, dt)`.

@@ -81,8 +81,16 @@ impl EmbeddedViewport {
     /// ACES/AgX/Reinhard Tone Mapping, Exposure, and FXAA) on this viewport.
     pub fn set_post_processing(&mut self, config: Option<PostProcessConfig>) {
         self.post_config = config;
-        if let (Some(cfg), Some(comp)) = (config, &mut self.composer) {
-            comp.set_config(cfg);
+        match config {
+            Some(cfg) => {
+                if let Some(comp) = &mut self.composer {
+                    comp.set_config(cfg);
+                }
+            }
+            None => {
+                // Release unused HDR MSAA/SSAO/Bloom targets immediately when PostFX is disabled.
+                self.composer = None;
+            }
         }
     }
 
@@ -108,8 +116,10 @@ impl EmbeddedViewport {
         self.surface.as_ref().map(|(t, _)| t)
     }
 
-    /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`), reallocating and
-    /// rebinding its [`BlitSource`] only when dimensions change.
+    /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`) in the optimal mode
+    /// for [`Self::post_processing`] — a lightweight `1×` color-only surface when HDR
+    /// post-processing is active (avoiding redundant outer `4×` MSAA color + depth buffers) or a
+    /// full MSAA + depth [`OffscreenTarget`] when rendering directly without post-processing.
     pub fn ensure_target(
         &mut self,
         device: &wgpu::Device,
@@ -117,14 +127,24 @@ impl EmbeddedViewport {
         height: u32,
     ) -> &OffscreenTarget {
         let (w, h) = (width.max(1), height.max(1));
+        let color_only = self.post_config.is_some();
         match &mut self.surface {
             Some((target, source)) => {
-                if target.ensure_size(device, w, h) {
+                let reallocated = if color_only {
+                    target.ensure_color_only(device, w, h, self.formats.color)
+                } else {
+                    target.ensure_full(device, w, h, self.formats)
+                };
+                if reallocated {
                     *source = self.blit.bind(device, target.resolve_view());
                 }
             }
             None => {
-                let target = OffscreenTarget::new(device, w, h, self.formats);
+                let target = if color_only {
+                    OffscreenTarget::new_color_only(device, w, h, self.formats.color)
+                } else {
+                    OffscreenTarget::new(device, w, h, self.formats)
+                };
                 let source = self.blit.bind(device, target.resolve_view());
                 self.surface = Some((target, source));
             }
@@ -527,5 +547,95 @@ impl ViewportPool {
     /// post-processing defaults/overrides for future frames.
     pub fn release_gpu(&mut self) {
         self.slots.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relic_core::glam::Vec3;
+    use relic_core::{PerspectiveCamera, Scene, SphereGeometry, StandardMaterial};
+
+    use super::*;
+    use crate::GpuContext;
+
+    #[test]
+    fn embedded_viewport_skips_redundant_msaa_and_depth_when_postfx_is_active() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (w, h) = (128_u32, 96_u32);
+        let mut scene = Scene::new().with_background(0x000000);
+        scene.upsert_mesh(
+            "orb",
+            SphereGeometry::new(0.8, 24),
+            StandardMaterial::emissive_hex(0xffcb52, 2.0),
+        );
+        let cam = PerspectiveCamera::new(0.7, w as f32 / h as f32, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO)
+            .into_camera();
+
+        // 1. With PostFX enabled, outer target is 1x color-only (no 4x MSAA color or 4x depth!).
+        let mut vp = EmbeddedViewport::new(&gpu.device);
+        vp.set_post_processing(Some(PostProcessConfig::default()));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        vp.encode_frame(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &scene,
+            &cam,
+            w,
+            h,
+            vp.formats().color,
+        );
+        gpu.queue.submit([enc.finish()]);
+
+        let post_target = vp.target().expect("allocated postfx output target");
+        assert!(
+            !post_target.has_msaa(),
+            "PostFX outer target must not allocate 4x MSAA"
+        );
+        assert!(
+            !post_target.has_depth(),
+            "PostFX outer target must not allocate 4x depth"
+        );
+        assert_eq!(post_target.samples(), 1);
+        assert!(post_target.depth_view().is_none());
+        let color_only_bytes = post_target.estimated_gpu_bytes();
+        assert_eq!(color_only_bytes, u64::from(w) * u64::from(h) * 4);
+        let rgba = post_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback color-only target");
+        let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+        assert!(rgba[center_idx] > 100, "center orb pixel should be bright");
+
+        // 2. Disabling PostFX lazily upgrades outer target to full 4x MSAA + 4x depth.
+        vp.set_post_processing(None);
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        vp.encode_frame(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc2,
+            &scene,
+            &cam,
+            w,
+            h,
+            vp.formats().color,
+        );
+        gpu.queue.submit([enc2.finish()]);
+
+        let direct_target = vp.target().expect("allocated direct target");
+        assert!(direct_target.has_msaa());
+        assert!(direct_target.has_depth());
+        assert_eq!(direct_target.samples(), 4);
+        let full_bytes = direct_target.estimated_gpu_bytes();
+        assert_eq!(full_bytes, color_only_bytes * 9);
+
+        // 3. Re-enabling PostFX downgrades outer target back to lightweight 1x color-only.
+        vp.set_post_processing(Some(PostProcessConfig::default()));
+        let shrunk = vp.ensure_target(&gpu.device, w, h);
+        assert!(!shrunk.has_msaa());
+        assert!(!shrunk.has_depth());
+        assert_eq!(shrunk.estimated_gpu_bytes(), color_only_bytes);
     }
 }

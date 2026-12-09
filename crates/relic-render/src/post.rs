@@ -2165,7 +2165,7 @@ impl EffectComposer {
     ) -> PostAttachments {
         let (w, h) = (hdr_target.width(), hdr_target.height());
         let (ao_w, ao_h) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
-
+        let hdr_depth = hdr_target.depth_view().unwrap_or_else(|| unreachable!());
         let (ao_raw_tex, ao_raw_view) =
             create_2d_attachment(device, "relic-ssao-raw", ao_w, ao_h, AO_COLOR_FORMAT);
         let (ao_blur_tex, ao_blur_view) =
@@ -2181,7 +2181,7 @@ impl EffectComposer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_target.depth_view()),
+                    resource: wgpu::BindingResource::TextureView(hdr_depth),
                 },
             ],
         });
@@ -2195,7 +2195,7 @@ impl EffectComposer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_target.depth_view()),
+                    resource: wgpu::BindingResource::TextureView(hdr_depth),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -2335,7 +2335,7 @@ impl EffectComposer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_target.depth_view()),
+                    resource: wgpu::BindingResource::TextureView(hdr_depth),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,

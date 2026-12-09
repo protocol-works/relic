@@ -59,6 +59,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Zero-Allocation Retained Keyed `Scene` Architecture (`relic-core`, `relic`, `relic-rune`):**
+  replaced the virtual-DOM `SceneView` / `Node3d` / `El3d` / `SceneReconciler` tree builders with
+  native bidirectional `Key3d ↔ NodeId` indexing and `O(1)` dense attachment lookups directly on
+  `Scene`, a zero-allocation stack cursor `NodeMut<'a>`, keyed `upsert_*` / `upsert_*_in` mutators,
+  epoch-based `Cx3d::prune_scope` dynamic lists, and the retained `SceneHost<S>` controller.
+  In `relic-rune`, `.with_scene3d("main", |v: Scene3d<S>| ...)` and `canvas3d::<S>("main")`
+  separate one-time `.init(|cx| ...)` setup from `O(k)` `.sync(|s, cx| ...)` delta updates and
+  slot-level key-delegated `.on_click` / `.on_background_click` / `.on_hover` / `.on_hover_change`
+  handlers — skipping `.sync` on pure `.orbit(...)` camera drag/inertia frames, skipping
+  `PointerMove` raycasts when no hover observer is active, gating `needs_ui_sync` strictly on
+  actual hover/callback changes, and lending `Scene` (including its native `Key3d` table) to
+  `scene_anchor` with zero `HashMap` cloning.
+- **`relic-render` (`EmbeddedViewport` & `OffscreenTarget` `~118 MB` VRAM Reduction):** added
+  lightweight `1×` color-only `OffscreenTarget::new_color_only` / `ensure_color_only` /
+  `ensure_full` modes (optional depth attachment, `has_msaa`, `has_depth`, `estimated_gpu_bytes`)
+  so `EmbeddedViewport` no longer allocates unused outer `4×` MSAA color + `4×` MSAA depth buffers
+  when HDR `EffectComposer` post-processing is active (saving `8/9` = `~118 MB` per `2560×1440`
+  Retina viewport, lazily upgrading when PostFX is disabled and dropping unused HDR `EffectComposer`
+  targets immediately).
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
 
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails

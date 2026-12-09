@@ -1,8 +1,7 @@
 # <path> <ceiling>: non-test line ceilings for files above 1500. Ceilings only go down.
 # Refresh with scripts/file-size.sh --update-exceptions.
 crates/relic-core/src/assets.rs 5372
-crates/relic-core/src/view.rs 1903
-crates/relic-core/src/world.rs 1937
+crates/relic-core/src/world.rs 1735
 crates/relic-physics/src/collide.rs 2102
 crates/relic-render/src/ibl.rs 1768
 crates/relic-render/src/mesh.rs 1518

@@ -127,6 +127,7 @@ pub struct SceneNode {
 #[derive(Clone, Debug, Default)]
 pub struct SceneGraph {
     slots: Vec<Option<SceneNode>>,
+    child_counts: Vec<u32>,
     free_slots: BTreeSet<usize>,
     live_count: usize,
 }
@@ -150,6 +151,7 @@ impl SceneGraph {
     /// Removes every node, invalidating all [`NodeId`]s.
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.child_counts.clear();
         self.free_slots.clear();
         self.live_count = 0;
     }
@@ -181,17 +183,59 @@ impl SceneGraph {
             parent,
             transform,
         };
+        if let Some(p) = parent
+            && let Some(cnt) = self.child_counts.get_mut(p.0)
+        {
+            *cnt = cnt.saturating_add(1);
+        }
         self.live_count += 1;
         if let Some(reuse_idx) = self.free_slots.range(min_index..).next().copied() {
             self.free_slots.remove(&reuse_idx);
             if let Some(slot) = self.slots.get_mut(reuse_idx) {
                 *slot = Some(node);
+                if let Some(cnt) = self.child_counts.get_mut(reuse_idx) {
+                    *cnt = 0;
+                }
                 return NodeId(reuse_idx);
             }
         }
         let id = NodeId(self.slots.len());
         self.slots.push(Some(node));
+        self.child_counts.push(0);
         id
+    }
+
+    /// Returns `true` if `id` is live and currently has at least one direct child.
+    #[inline]
+    pub fn has_children(&self, id: NodeId) -> bool {
+        self.child_counts.get(id.0).copied().unwrap_or(0) > 0
+    }
+
+    /// Collects `id` and all of its descendants in ascending topological order (`id` first).
+    /// Returns an empty `Vec` if `id` is not live.
+    pub fn subtree_nodes(&self, id: NodeId) -> Vec<NodeId> {
+        if self.node(id).is_none() {
+            return Vec::new();
+        }
+        if !self.has_children(id) {
+            return vec![id];
+        }
+        let mut out = vec![id];
+        let base = id.0;
+        let span = self.slots.len() - base;
+        let mut in_subtree = vec![false; span];
+        in_subtree[0] = true;
+        for idx in (base + 1)..self.slots.len() {
+            if let Some(node) = &self.slots[idx]
+                && let Some(parent) = node.parent
+                && parent.0 >= base
+                && in_subtree[parent.0 - base]
+            {
+                in_subtree[idx - base] = true;
+                out.push(NodeId(idx));
+            }
+        }
+        out
     }
 
     /// Removes `id` from the graph, detaching any direct children so they become roots, and
@@ -202,21 +246,33 @@ impl SceneGraph {
         let Some(slot) = self.slots.get_mut(id.0) else {
             return false;
         };
-        if slot.take().is_none() {
+        let Some(removed) = slot.take() else {
             return false;
+        };
+        if let Some(p) = removed.parent
+            && let Some(cnt) = self.child_counts.get_mut(p.0)
+        {
+            *cnt = cnt.saturating_sub(1);
         }
         self.live_count = self.live_count.saturating_sub(1);
-        for child_slot in self.slots.iter_mut().skip(id.0 + 1) {
-            if let Some(child) = child_slot
-                && child.parent == Some(id)
-            {
-                child.parent = None;
+        let had_children = self.child_counts.get(id.0).copied().unwrap_or(0) > 0;
+        if let Some(cnt) = self.child_counts.get_mut(id.0) {
+            *cnt = 0;
+        }
+        if had_children {
+            for child_slot in self.slots.iter_mut().skip(id.0 + 1) {
+                if let Some(child) = child_slot
+                    && child.parent == Some(id)
+                {
+                    child.parent = None;
+                }
             }
         }
         self.free_slots.insert(id.0);
         while self.slots.last().is_some_and(Option::is_none) {
             let popped_idx = self.slots.len() - 1;
             self.slots.pop();
+            self.child_counts.pop();
             self.free_slots.remove(&popped_idx);
         }
         true
@@ -249,7 +305,21 @@ impl SceneGraph {
         let Some(Some(node)) = self.slots.get_mut(id.0) else {
             return false;
         };
+        let old_parent = node.parent;
+        if old_parent == parent {
+            return true;
+        }
         node.parent = parent;
+        if let Some(old_p) = old_parent
+            && let Some(cnt) = self.child_counts.get_mut(old_p.0)
+        {
+            *cnt = cnt.saturating_sub(1);
+        }
+        if let Some(new_p) = parent
+            && let Some(cnt) = self.child_counts.get_mut(new_p.0)
+        {
+            *cnt = cnt.saturating_add(1);
+        }
         true
     }
 

@@ -7,8 +7,8 @@ license = "MIT OR Apache-2.0"
 authors = ["Protocol Works"]
 repository = "https://github.com/protocol-works/relic"
 homepage = "https://github.com/protocol-works/relic"
-description = "Zero-copy Relic 3D viewport and declarative SceneView integration for Rune desktop UIs"
-keywords = ["3d", "wgpu", "rune", "ui", "declarative"]
+description = "Zero-copy Relic 3D viewport and retained keyed Scene integration for Rune desktop UIs"
+keywords = ["3d", "wgpu", "rune", "ui", "retained"]
 categories = ["graphics", "gui", "rendering"]
 
 [features]

@@ -2440,7 +2440,7 @@ mod tests {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: target.depth_view(),
+                        view: target.depth_view().unwrap_or_else(|| unreachable!()),
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,

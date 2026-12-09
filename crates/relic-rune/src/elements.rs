@@ -1,19 +1,19 @@
-//! Modifier trait ([`RelicElExt`]), declarative [`Canvas3d`] builder ([`canvas3d`]), retained
-//! [`ViewportSlot`] controls ([`viewport_slot`]), and 2D-over-3D HUD helpers ([`occlude_orbit`],
-//! [`anchor_pin`], [`rune_srgb_color`]).
+//! Modifier trait ([`RelicElExt`]), retained 3D slot configurator ([`Scene3d`]), standalone
+//! [`Canvas3d`] builder ([`canvas3d`]), low-level [`ViewportSlot`] controls ([`viewport_slot`]),
+//! and 2D-over-3D HUD helpers ([`occlude_orbit`], [`anchor_pin`], [`rune_srgb_color`]).
 
 use std::fmt;
+use std::rc::Rc;
 
 use relic::prelude::{
-    AnchorProjection, Cx3d, Key3d, OrbitSpec, PostProcessConfig, SceneView, Vec3,
+    AnchorProjection, Cx3d, HitEvent, Key3d, OrbitSpec, PostProcessConfig, Ray, Vec3,
 };
 use rune::theme::srgb_decode;
 use rune::{Color, Cursor, Drag, El, Phase, PointerButton, Tx, WheelHandler, el};
 
 use crate::mailbox::{
-    SlotInput, broadcast_occluder_hover_clear, intern_slot_key, push_slot_input,
-    register_slot_builder, set_last_registered_slot_postfx, set_slot_canvas_orbit,
-    set_slot_postfx_override,
+    SceneSlotSpec, SlotInput, broadcast_occluder_hover_clear, intern_slot_key, push_slot_input,
+    register_slot_scene, set_last_registered_slot_postfx,
 };
 
 /// Maximum pointer travel in logical points between `Phase::Down` and `Phase::Up` treated as a 3D
@@ -220,42 +220,170 @@ fn step_gesture(
     }
 }
 
-fn attach_declarative_scene3d<S: 'static>(
-    base: El,
-    key: Key3d,
-    build: impl Fn(&S, &mut Cx3d<'_>) -> SceneView<S> + 'static,
-) -> (u32, El) {
+/// Fluent retained 3D scene slot builder passed to [`RelicElExt::with_scene3d`].
+///
+/// Configure one-time setup via [`.init(|cx| ...)`](Self::init), `O(k)` state synchronization via
+/// [`.sync(|state, cx| ...)`](Self::sync), damped camera controls via
+/// [`.orbit(target, distance)`](Self::orbit), HDR post-processing via
+/// [`.post_processing(...)`](Self::post_processing), and key-delegated interaction handlers via
+/// [`.on_click(...)`](Self::on_click), [`.on_background_click(...)`](Self::on_background_click),
+/// [`.on_hover(...)`](Self::on_hover), and [`.on_hover_change(...)`](Self::on_hover_change).
+pub struct Scene3d<S: 'static = ()> {
+    pub(crate) spec: SceneSlotSpec<S>,
+}
+
+impl<S: 'static> fmt::Debug for Scene3d<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scene3d")
+            .field("orbit", &self.spec.orbit)
+            .field("has_init", &self.spec.init.is_some())
+            .field("has_sync", &self.spec.sync.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: 'static> Default for Scene3d<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: 'static> Scene3d<S> {
+    /// Creates an empty retained 3D scene configurator.
+    pub fn new() -> Self {
+        Self {
+            spec: SceneSlotSpec::default(),
+        }
+    }
+
+    /// Configures a damped interactive [`relic::prelude::SpringCamera`] orbit around `target` at
+    /// `distance` world units (preserving any previously configured angles or FOV).
+    #[must_use]
+    pub fn orbit(mut self, target: Vec3, distance: f32) -> Self {
+        let mut spec = OrbitSpec::new(target, distance);
+        if let Some(prev) = self.spec.orbit {
+            spec = spec
+                .with_angles(prev.yaw, prev.pitch)
+                .with_fov_y(prev.fov_y);
+        }
+        self.spec.orbit = Some(spec);
+        self
+    }
+
+    /// Customizes the initial `(yaw, pitch)` orbit angles in radians.
+    #[must_use]
+    pub fn orbit_angles(mut self, yaw: f32, pitch: f32) -> Self {
+        let spec = self.spec.orbit.unwrap_or_default().with_angles(yaw, pitch);
+        self.spec.orbit = Some(spec);
+        self
+    }
+
+    /// Configures a damped interactive orbit camera from an explicit [`OrbitSpec`].
+    #[must_use]
+    pub fn orbit_with(mut self, spec: OrbitSpec) -> Self {
+        self.spec.orbit = Some(spec);
+        self
+    }
+
+    /// Overrides HDR [`PostProcessConfig`] for this 3D slot (`None` disables HDR post-processing
+    /// on this slot).
+    #[must_use]
+    pub fn post_processing(mut self, config: Option<PostProcessConfig>) -> Self {
+        self.spec.postfx_override = Some(config);
+        self
+    }
+
+    /// Registers a one-time initialization callback run **once** when this 3D slot mounts.
+    ///
+    /// Populate static geometry, lights, environment presets, and keyed hierarchies here so
+    /// subsequent frames incur zero work for static nodes.
+    #[must_use]
+    pub fn init(mut self, f: impl Fn(&mut Cx3d<'_>) + 'static) -> Self {
+        self.spec.init = Some(Box::new(f));
+        self
+    }
+
+    /// Registers an `O(k)` synchronization callback mutating only changing keyed nodes in place.
+    ///
+    /// Skipped completely on pure `.orbit(...)` camera drag and inertia frames when no Rune UI
+    /// rebuild / state mutation occurred and the scene does not read `cx.time()`.
+    #[must_use]
+    pub fn sync(mut self, f: impl Fn(&S, &mut Cx3d<'_>) + 'static) -> Self {
+        self.spec.sync = Some(Box::new(f));
+        self
+    }
+
+    /// Registers a slot-level key-delegated click handler invoked when a 3D click hits a visible,
+    /// pickable node.
+    #[must_use]
+    pub fn on_click(mut self, f: impl Fn(&mut S, HitEvent) + 'static) -> Self {
+        self.spec.on_click = Some(Rc::new(f));
+        self
+    }
+
+    /// Registers a handler invoked when a 3D click ray misses all visible, pickable objects.
+    #[must_use]
+    pub fn on_background_click(mut self, f: impl Fn(&mut S, Ray) + 'static) -> Self {
+        self.spec.on_background_click = Some(Rc::new(f));
+        self
+    }
+
+    /// Registers a continuous slot-level hover handler invoked on pointer motion while hovering a
+    /// visible, pickable 3D object.
+    #[must_use]
+    pub fn on_hover(mut self, f: impl Fn(&mut S, HitEvent) + 'static) -> Self {
+        self.spec.on_hover = Some(Rc::new(f));
+        self
+    }
+
+    /// Registers a slot-level hover transition handler invoked only when the hovered 3D node
+    /// changes (`Some(hit)` on enter/switch, `None` when leaving all pickable geometry).
+    #[must_use]
+    pub fn on_hover_change(mut self, f: impl Fn(&mut S, Option<HitEvent>) + 'static) -> Self {
+        self.spec.on_hover_change = Some(Rc::new(f));
+        self
+    }
+}
+
+fn attach_retained_scene3d<S: 'static>(base: El, key: Key3d, scene: Scene3d<S>) -> (u32, El) {
     let slot = intern_slot_key(key.clone());
-    let has_hover = register_slot_builder(slot, key, Box::new(build));
+    let (has_hover, hover_observer_active) = register_slot_scene(slot, key, scene.spec);
     let cursor = if has_hover {
         Cursor::Pointer
     } else {
         Cursor::Grab
     };
 
-    let configured = base
-        .effect(slot)
-        .cursor(cursor)
-        .on_pointer_move_any(move |p, _tx| {
-            if p.w > 1.0 && p.h > 1.0 {
-                push_slot_input(
-                    slot,
-                    SlotInput::PointerMove {
-                        x: p.x,
-                        y: p.y,
-                        w: p.w,
-                        h: p.h,
-                    },
-                );
-            }
-        })
-        .on_hover_change_any(move |inside, _tx| {
-            if !inside {
-                push_slot_input(slot, SlotInput::PointerLeave);
-            }
-        })
+    let mut configured = base.effect(slot).cursor(cursor);
+
+    if hover_observer_active {
+        configured = configured
+            .on_pointer_move_any(move |p, tx| {
+                tx.live_only();
+                if p.w > 1.0 && p.h > 1.0 {
+                    push_slot_input(
+                        slot,
+                        SlotInput::PointerMove {
+                            x: p.x,
+                            y: p.y,
+                            w: p.w,
+                            h: p.h,
+                        },
+                    );
+                }
+            })
+            .on_hover_change_any(move |inside, tx| {
+                tx.live_only();
+                if !inside {
+                    push_slot_input(slot, SlotInput::PointerLeave);
+                }
+            });
+    }
+
+    configured = configured
         .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
         .on_drag_any(move |d: &mut Drag, tx: &mut Tx| {
+            tx.live_only();
             let mut state = GestureState::load(d);
             let is_pan = matches!(
                 tx.button(),
@@ -309,7 +437,8 @@ fn attach_declarative_scene3d<S: 'static>(
                 Some(GestureEffect::GizmoMove { .. } | GestureEffect::GizmoEnd) | None => {}
             }
         })
-        .on_wheel_handler(WheelHandler::any(move |ev, _tx| {
+        .on_wheel_handler(WheelHandler::any(move |ev, tx| {
+            tx.live_only();
             let factor = (-ev.dy * DEFAULT_ZOOM_WHEEL_SENSITIVITY).exp();
             push_slot_input(slot, SlotInput::Zoom { factor });
             true
@@ -318,19 +447,18 @@ fn attach_declarative_scene3d<S: 'static>(
     (slot, configured)
 }
 
-/// Extension trait allowing any [`rune::El`] to host a declarative 3D [`SceneView`] with automatic
-/// slot discovery, HDR post-processing, damped orbit/pan/zoom controls, and 3D hit-testing.
+/// Extension trait allowing any [`rune::El`] to host a zero-allocation retained keyed 3D
+/// [`Scene3d`] with automatic slot discovery, HDR post-processing, damped orbit/pan/zoom controls,
+/// and key-delegated 3D hit-testing.
 pub trait RelicElExt {
-    /// Turns this Rune element into a declarative 3D viewport identified by `key`, reconciled each
-    /// frame from `build(&S, &mut Cx3d) -> SceneView<S>`.
-    ///
-    /// Multiple `.with_scene3d(...)` elements can be mounted simultaneously inside split panes,
-    /// grids, or floating cards with zero manual effect-slot numbering.
+    /// Turns this Rune element into a retained keyed 3D viewport identified by `key`, configured
+    /// via `.init(...)`, `.sync(...)`, `.orbit(...)`, `.post_processing(...)`, and key-delegated
+    /// interaction handlers on [`Scene3d<S>`].
     #[must_use]
     fn with_scene3d<S: 'static>(
         self,
         key: impl Into<Key3d>,
-        build: impl Fn(&S, &mut Cx3d<'_>) -> SceneView<S> + 'static,
+        configure: impl FnOnce(Scene3d<S>) -> Scene3d<S>,
     ) -> El;
 
     /// Attaches an interactive damped [`relic::prelude::SpringCamera`] orbit framing `target` at
@@ -339,7 +467,7 @@ pub trait RelicElExt {
     #[must_use]
     fn orbit(self, target: Vec3, distance: f32) -> El;
 
-    /// Overrides HDR [`PostProcessConfig`] for the declarative 3D scene attached to this element
+    /// Overrides HDR [`PostProcessConfig`] for the retained 3D scene attached to this element
     /// (`None` disables HDR post-processing on this slot).
     #[must_use]
     fn post_processing(self, config: Option<PostProcessConfig>) -> El;
@@ -349,10 +477,11 @@ impl RelicElExt for El {
     fn with_scene3d<S: 'static>(
         self,
         key: impl Into<Key3d>,
-        build: impl Fn(&S, &mut Cx3d<'_>) -> SceneView<S> + 'static,
+        configure: impl FnOnce(Scene3d<S>) -> Scene3d<S>,
     ) -> El {
-        let (_, configured) = attach_declarative_scene3d(self, key.into(), build);
-        configured
+        let configured_scene = configure(Scene3d::new());
+        let (_, el) = attach_retained_scene3d(self, key.into(), configured_scene);
+        el
     }
 
     fn orbit(self, target: Vec3, distance: f32) -> El {
@@ -366,80 +495,107 @@ impl RelicElExt for El {
     }
 }
 
-/// Ergonomic builder for a full-bleed (or custom-sized) declarative 3D Rune viewport created by
-/// [`canvas3d`].
+/// Ergonomic standalone builder for a full-bleed (or custom-sized) retained 3D Rune viewport
+/// created by [`canvas3d`].
 ///
-/// Converts directly into [`rune::El`] via [`Self::into_el`] or [`From<Canvas3d>`].
-pub struct Canvas3d {
-    slot: u32,
-    orbit: Option<OrbitSpec>,
+/// Chain `.orbit(...)`, `.init(...)`, `.sync(...)`, `.on_click(...)`, `.child(...)`, and convert
+/// into [`rune::El`] via [`Self::into_el`] or [`From<Canvas3d<S>>`].
+pub struct Canvas3d<S: 'static = ()> {
+    key: Key3d,
+    scene: Scene3d<S>,
     el: El,
 }
 
-impl fmt::Debug for Canvas3d {
+impl<S: 'static> fmt::Debug for Canvas3d<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Canvas3d")
-            .field("slot", &self.slot)
-            .field("orbit", &self.orbit)
+            .field("key", &self.key)
+            .field("scene", &self.scene)
             .finish_non_exhaustive()
     }
 }
 
-/// Creates a declarative 3D viewport element (`.w_full().h_full()` by default) keyed by `key` and
-/// driven by `build(&S, &mut Cx3d) -> SceneView<S>`.
-pub fn canvas3d<S: 'static>(
-    key: impl Into<Key3d>,
-    build: impl Fn(&S, &mut Cx3d<'_>) -> SceneView<S> + 'static,
-) -> Canvas3d {
+/// Creates a retained 3D viewport element (`.w_full().h_full()` by default) keyed by `key`.
+pub fn canvas3d<S: 'static>(key: impl Into<Key3d>) -> Canvas3d<S> {
     let key3d = key.into();
     let default_el_key = format!("relic-canvas3d-{key3d:?}");
-    let base = el().key(default_el_key).w_full().h_full();
-    let (slot, configured) = attach_declarative_scene3d(base, key3d, build);
     Canvas3d {
-        slot,
-        orbit: None,
-        el: configured,
+        key: key3d,
+        scene: Scene3d::new(),
+        el: el().key(default_el_key).w_full().h_full(),
     }
 }
 
-impl Canvas3d {
+impl<S: 'static> Canvas3d<S> {
     /// Configures a damped interactive [`relic::prelude::SpringCamera`] orbit around `target` at
     /// `distance` world units.
     #[must_use]
     pub fn orbit(mut self, target: Vec3, distance: f32) -> Self {
-        let mut spec = OrbitSpec::new(target, distance);
-        if let Some(prev) = self.orbit {
-            spec = spec
-                .with_angles(prev.yaw, prev.pitch)
-                .with_fov_y(prev.fov_y);
-        }
-        self.orbit = Some(spec);
-        set_slot_canvas_orbit(self.slot, spec);
+        self.scene = self.scene.orbit(target, distance);
         self
     }
 
     /// Customizes the initial `(yaw, pitch)` orbit angles in radians.
     #[must_use]
     pub fn orbit_angles(mut self, yaw: f32, pitch: f32) -> Self {
-        let spec = self.orbit.unwrap_or_default().with_angles(yaw, pitch);
-        self.orbit = Some(spec);
-        set_slot_canvas_orbit(self.slot, spec);
+        self.scene = self.scene.orbit_angles(yaw, pitch);
         self
     }
 
     /// Configures a damped interactive orbit camera from an explicit [`OrbitSpec`].
     #[must_use]
     pub fn orbit_with(mut self, spec: OrbitSpec) -> Self {
-        self.orbit = Some(spec);
-        set_slot_canvas_orbit(self.slot, spec);
+        self.scene = self.scene.orbit_with(spec);
         self
     }
 
     /// Overrides HDR [`PostProcessConfig`] for this 3D canvas (`None` disables post-processing on
     /// this slot).
     #[must_use]
-    pub fn post_processing(self, config: Option<PostProcessConfig>) -> Self {
-        set_slot_postfx_override(self.slot, config);
+    pub fn post_processing(mut self, config: Option<PostProcessConfig>) -> Self {
+        self.scene = self.scene.post_processing(config);
+        self
+    }
+
+    /// Registers a one-time initialization callback run **once** when this canvas mounts.
+    #[must_use]
+    pub fn init(mut self, f: impl Fn(&mut Cx3d<'_>) + 'static) -> Self {
+        self.scene = self.scene.init(f);
+        self
+    }
+
+    /// Registers an `O(k)` state-synchronization callback mutating changing keyed nodes in place.
+    #[must_use]
+    pub fn sync(mut self, f: impl Fn(&S, &mut Cx3d<'_>) + 'static) -> Self {
+        self.scene = self.scene.sync(f);
+        self
+    }
+
+    /// Registers a slot-level key-delegated click handler.
+    #[must_use]
+    pub fn on_click(mut self, f: impl Fn(&mut S, HitEvent) + 'static) -> Self {
+        self.scene = self.scene.on_click(f);
+        self
+    }
+
+    /// Registers a background-click handler fired when a click ray misses all 3D geometry.
+    #[must_use]
+    pub fn on_background_click(mut self, f: impl Fn(&mut S, Ray) + 'static) -> Self {
+        self.scene = self.scene.on_background_click(f);
+        self
+    }
+
+    /// Registers a continuous slot-level hover handler.
+    #[must_use]
+    pub fn on_hover(mut self, f: impl Fn(&mut S, HitEvent) + 'static) -> Self {
+        self.scene = self.scene.on_hover(f);
+        self
+    }
+
+    /// Registers a slot-level hover-change handler (`Some(hit)` on enter/switch, `None` on leave).
+    #[must_use]
+    pub fn on_hover_change(mut self, f: impl Fn(&mut S, Option<HitEvent>) + 'static) -> Self {
+        self.scene = self.scene.on_hover_change(f);
         self
     }
 
@@ -521,18 +677,19 @@ impl Canvas3d {
         self
     }
 
-    /// Finalizes into a [`rune::El`].
+    /// Finalizes and registers the retained 3D slot, returning a [`rune::El`].
     #[inline]
     #[must_use]
     pub fn into_el(self) -> El {
-        self.el
+        let (_, configured) = attach_retained_scene3d(self.el, self.key, self.scene);
+        configured
     }
 }
 
-impl From<Canvas3d> for El {
+impl<S: 'static> From<Canvas3d<S>> for El {
     #[inline]
-    fn from(canvas: Canvas3d) -> Self {
-        canvas.el
+    fn from(canvas: Canvas3d<S>) -> Self {
+        canvas.into_el()
     }
 }
 
@@ -843,9 +1000,15 @@ impl<S: 'static> From<ViewportSlot<S>> for El {
 #[must_use]
 pub fn occlude_orbit(panel: El) -> El {
     panel
-        .on_pointer_move_any(|_p, _tx| broadcast_occluder_hover_clear())
-        .on_drag_any(|_d, _tx| {})
-        .on_wheel_handler(WheelHandler::any(|_ev, _tx| true))
+        .on_pointer_move_any(|_p, tx| {
+            tx.live_only();
+            broadcast_occluder_hover_clear();
+        })
+        .on_drag_any(|_d, tx| tx.live_only())
+        .on_wheel_handler(WheelHandler::any(|_ev, tx| {
+            tx.live_only();
+            true
+        }))
 }
 
 /// Like [`occlude_orbit`], additionally running `on_occlude(state)` when the pointer moves onto
