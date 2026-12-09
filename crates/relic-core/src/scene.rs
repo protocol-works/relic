@@ -2,6 +2,7 @@
 //! composing parent → child world matrices (the same model as Three.js `Object3D` / `Group`).
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use glam::{Mat4, Quat, Vec3};
 
@@ -95,15 +96,36 @@ impl Transform {
     }
 }
 
-/// Handle to a node inside a [`SceneGraph`]. Handles are only valid for the graph that
-/// created them and are invalidated by [`SceneGraph::clear`].
+/// Generational handle to a node inside a [`SceneGraph`].
+///
+/// Handles are only valid for the graph that created them and carry a `u32` generation counter
+/// that invalidates stale handles immediately upon [`SceneGraph::remove`] or [`SceneGraph::clear`]
+/// even after the underlying arena slot index is recycled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId(usize);
+pub struct NodeId {
+    index: u32,
+    generation: u32,
+}
 
 impl NodeId {
+    #[inline]
+    fn new(index: usize, generation: u32) -> Self {
+        Self {
+            index: index as u32,
+            generation,
+        }
+    }
+
     /// Arena index of the node.
+    #[inline]
     pub fn index(self) -> usize {
-        self.0
+        self.index as usize
+    }
+
+    /// Generational stamp preventing ABA aliasing when a removed slot index is recycled.
+    #[inline]
+    pub fn generation(self) -> u32 {
+        self.generation
     }
 }
 
@@ -122,14 +144,19 @@ pub struct SceneNode {
 ///
 /// Parents are always created before children (`parent.index() < child.index()`), so the arena
 /// order is a valid topological order and world matrices can be computed in a single forward sweep
-/// ([`SceneGraph::world_matrices`]). Removed node slots ([`SceneGraph::remove`]) are recycled for
-/// future nodes whose parent precedes the freed index.
+/// ([`SceneGraph::world_matrices_slice`], lazily cached and automatically invalidated on transform
+/// or hierarchy mutations). Removed node slots ([`SceneGraph::remove`]) increment their slot
+/// generation counter before being recycled for future nodes whose parent precedes the freed index.
 #[derive(Clone, Debug, Default)]
 pub struct SceneGraph {
     slots: Vec<Option<SceneNode>>,
+    generations: Vec<u32>,
     child_counts: Vec<u32>,
     free_slots: BTreeSet<usize>,
     live_count: usize,
+    base_generation: u32,
+    max_generation: u32,
+    cached_worlds: OnceLock<Vec<Mat4>>,
 }
 
 impl SceneGraph {
@@ -148,12 +175,29 @@ impl SceneGraph {
         self.live_count == 0
     }
 
-    /// Removes every node, invalidating all [`NodeId`]s.
+    /// Returns `true` if `id` refers to a currently live node whose generation matches its slot.
+    #[inline]
+    pub fn is_live(&self, id: NodeId) -> bool {
+        let idx = id.index();
+        self.slots.get(idx).is_some_and(Option::is_some)
+            && self.generations.get(idx).copied() == Some(id.generation)
+    }
+
+    #[inline]
+    fn invalidate_worlds(&mut self) {
+        let _ = self.cached_worlds.take();
+    }
+
+    /// Removes every node, invalidating all [`NodeId`]s (including future reuse of slot `0`).
     pub fn clear(&mut self) {
         self.slots.clear();
         self.child_counts.clear();
         self.free_slots.clear();
         self.live_count = 0;
+        self.base_generation = self.max_generation.wrapping_add(1);
+        self.max_generation = self.base_generation;
+        self.generations.clear();
+        self.invalidate_worlds();
     }
 
     /// Adds a root node.
@@ -165,30 +209,31 @@ impl SceneGraph {
     ///
     /// # Panics
     ///
-    /// Never; an unknown `parent` is treated as a root so the arena order invariant holds.
+    /// Never; an unknown or stale `parent` is treated as a root so the arena order invariant holds.
     pub fn add_child(
         &mut self,
         parent: NodeId,
         name: impl Into<String>,
         transform: Transform,
     ) -> NodeId {
-        let parent = self.node(parent).is_some().then_some(parent);
+        let parent = self.is_live(parent).then_some(parent);
         self.push(name.into(), parent, transform)
     }
 
     fn push(&mut self, name: String, parent: Option<NodeId>, transform: Transform) -> NodeId {
-        let min_index = parent.map_or(0, |p| p.0 + 1);
+        let min_index = parent.map_or(0, |p| p.index() + 1);
         let node = SceneNode {
             name,
             parent,
             transform,
         };
         if let Some(p) = parent
-            && let Some(cnt) = self.child_counts.get_mut(p.0)
+            && let Some(cnt) = self.child_counts.get_mut(p.index())
         {
             *cnt = cnt.saturating_add(1);
         }
         self.live_count += 1;
+        self.invalidate_worlds();
         if let Some(reuse_idx) = self.free_slots.range(min_index..).next().copied() {
             self.free_slots.remove(&reuse_idx);
             if let Some(slot) = self.slots.get_mut(reuse_idx) {
@@ -196,71 +241,95 @@ impl SceneGraph {
                 if let Some(cnt) = self.child_counts.get_mut(reuse_idx) {
                     *cnt = 0;
                 }
-                return NodeId(reuse_idx);
+                let generation = self
+                    .generations
+                    .get(reuse_idx)
+                    .copied()
+                    .unwrap_or(self.base_generation);
+                return NodeId::new(reuse_idx, generation);
             }
         }
-        let id = NodeId(self.slots.len());
+        let idx = self.slots.len();
         self.slots.push(Some(node));
         self.child_counts.push(0);
-        id
+        let generation = if idx < self.generations.len() {
+            self.generations[idx]
+        } else {
+            self.generations.resize(idx + 1, self.base_generation);
+            self.base_generation
+        };
+        NodeId::new(idx, generation)
     }
 
     /// Returns `true` if `id` is live and currently has at least one direct child.
     #[inline]
     pub fn has_children(&self, id: NodeId) -> bool {
-        self.child_counts.get(id.0).copied().unwrap_or(0) > 0
+        self.is_live(id) && self.child_counts.get(id.index()).copied().unwrap_or(0) > 0
     }
 
     /// Collects `id` and all of its descendants in ascending topological order (`id` first).
     /// Returns an empty `Vec` if `id` is not live.
     pub fn subtree_nodes(&self, id: NodeId) -> Vec<NodeId> {
-        if self.node(id).is_none() {
+        if !self.is_live(id) {
             return Vec::new();
         }
         if !self.has_children(id) {
             return vec![id];
         }
         let mut out = vec![id];
-        let base = id.0;
+        let base = id.index();
         let span = self.slots.len() - base;
         let mut in_subtree = vec![false; span];
         in_subtree[0] = true;
         for idx in (base + 1)..self.slots.len() {
             if let Some(node) = &self.slots[idx]
                 && let Some(parent) = node.parent
-                && parent.0 >= base
-                && in_subtree[parent.0 - base]
+                && parent.index() >= base
+                && in_subtree[parent.index() - base]
             {
                 in_subtree[idx - base] = true;
-                out.push(NodeId(idx));
+                let generation = self
+                    .generations
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(self.base_generation);
+                out.push(NodeId::new(idx, generation));
             }
         }
         out
     }
 
-    /// Removes `id` from the graph, detaching any direct children so they become roots, and
-    /// reclaims its arena slot for future nodes whose parent precedes `id`.
+    /// Removes `id` from the graph, detaching any direct children so they become roots, bumps its
+    /// slot generation counter, and reclaims its arena slot for future nodes whose parent precedes
+    /// `id`.
     ///
-    /// Returns `false` if `id` is unknown or was already removed.
+    /// Returns `false` if `id` is unknown, stale, or was already removed.
     pub fn remove(&mut self, id: NodeId) -> bool {
-        let Some(slot) = self.slots.get_mut(id.0) else {
+        if !self.is_live(id) {
+            return false;
+        }
+        let idx = id.index();
+        let Some(removed) = self.slots.get_mut(idx).and_then(Option::take) else {
             return false;
         };
-        let Some(removed) = slot.take() else {
-            return false;
-        };
+        if let Some(gen_slot) = self.generations.get_mut(idx) {
+            *gen_slot = gen_slot.wrapping_add(1);
+            if *gen_slot > self.max_generation {
+                self.max_generation = *gen_slot;
+            }
+        }
         if let Some(p) = removed.parent
-            && let Some(cnt) = self.child_counts.get_mut(p.0)
+            && let Some(cnt) = self.child_counts.get_mut(p.index())
         {
             *cnt = cnt.saturating_sub(1);
         }
         self.live_count = self.live_count.saturating_sub(1);
-        let had_children = self.child_counts.get(id.0).copied().unwrap_or(0) > 0;
-        if let Some(cnt) = self.child_counts.get_mut(id.0) {
+        let had_children = self.child_counts.get(idx).copied().unwrap_or(0) > 0;
+        if let Some(cnt) = self.child_counts.get_mut(idx) {
             *cnt = 0;
         }
         if had_children {
-            for child_slot in self.slots.iter_mut().skip(id.0 + 1) {
+            for child_slot in self.slots.iter_mut().skip(idx + 1) {
                 if let Some(child) = child_slot
                     && child.parent == Some(id)
                 {
@@ -268,19 +337,23 @@ impl SceneGraph {
                 }
             }
         }
-        self.free_slots.insert(id.0);
+        self.free_slots.insert(idx);
         while self.slots.last().is_some_and(Option::is_none) {
             let popped_idx = self.slots.len() - 1;
             self.slots.pop();
             self.child_counts.pop();
             self.free_slots.remove(&popped_idx);
         }
+        self.invalidate_worlds();
         true
     }
 
-    /// Updates `id`'s debug name in place; returns `false` if `id` is unknown.
+    /// Updates `id`'s debug name in place; returns `false` if `id` is unknown or stale.
     pub fn set_name(&mut self, id: NodeId, name: impl AsRef<str>) -> bool {
-        let Some(Some(node)) = self.slots.get_mut(id.0) else {
+        if !self.is_live(id) {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
             return false;
         };
         let new_name = name.as_ref();
@@ -294,15 +367,18 @@ impl SceneGraph {
     /// Reparents `id` to `parent` in place when doing so preserves the arena's topological order
     /// (`parent` is `None`, or `parent` is live and `parent.index() < id.index()`).
     ///
-    /// Returns `false` without mutating the graph if `id` is unknown, `parent` is unknown, or
-    /// `parent.index() >= id.index()`.
+    /// Returns `false` without mutating the graph if `id` is unknown/stale, `parent` is
+    /// unknown/stale, or `parent.index() >= id.index()`.
     pub fn set_parent(&mut self, id: NodeId, parent: Option<NodeId>) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
         if let Some(p) = parent
-            && (p.0 >= id.0 || self.node(p).is_none())
+            && (p.index() >= id.index() || !self.is_live(p))
         {
             return false;
         }
-        let Some(Some(node)) = self.slots.get_mut(id.0) else {
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
             return false;
         };
         let old_parent = node.parent;
@@ -311,34 +387,46 @@ impl SceneGraph {
         }
         node.parent = parent;
         if let Some(old_p) = old_parent
-            && let Some(cnt) = self.child_counts.get_mut(old_p.0)
+            && let Some(cnt) = self.child_counts.get_mut(old_p.index())
         {
             *cnt = cnt.saturating_sub(1);
         }
         if let Some(new_p) = parent
-            && let Some(cnt) = self.child_counts.get_mut(new_p.0)
+            && let Some(cnt) = self.child_counts.get_mut(new_p.index())
         {
             *cnt = cnt.saturating_add(1);
         }
+        self.invalidate_worlds();
         true
     }
 
-    /// Looks up a node.
+    /// Looks up a node (`None` if unknown or stale).
+    #[inline]
     pub fn node(&self, id: NodeId) -> Option<&SceneNode> {
-        self.slots.get(id.0).and_then(Option::as_ref)
+        if !self.is_live(id) {
+            return None;
+        }
+        self.slots.get(id.index()).and_then(Option::as_ref)
     }
 
-    /// Looks up a node's transform mutably.
+    /// Looks up a node's transform mutably (`None` if unknown or stale).
     pub fn transform_mut(&mut self, id: NodeId) -> Option<&mut Transform> {
+        if !self.is_live(id) {
+            return None;
+        }
+        self.invalidate_worlds();
         self.slots
-            .get_mut(id.0)
+            .get_mut(id.index())
             .and_then(Option::as_mut)
             .map(|n| &mut n.transform)
     }
 
-    /// Sets `id`'s local visibility flag; returns `false` if `id` is unknown.
+    /// Sets `id`'s local visibility flag; returns `false` if `id` is unknown or stale.
     pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
-        if let Some(Some(node)) = self.slots.get_mut(id.0) {
+        if !self.is_live(id) {
+            return false;
+        }
+        if let Some(Some(node)) = self.slots.get_mut(id.index()) {
             node.transform.visible = visible;
             true
         } else {
@@ -348,10 +436,16 @@ impl SceneGraph {
 
     /// Iterates live `(id, node)` pairs in ascending arena (topological) order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &SceneNode)> + '_ {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| slot.as_ref().map(|n| (NodeId(i), n)))
+        self.slots.iter().enumerate().filter_map(|(i, slot)| {
+            slot.as_ref().map(|n| {
+                let generation = self
+                    .generations
+                    .get(i)
+                    .copied()
+                    .unwrap_or(self.base_generation);
+                (NodeId::new(i, generation), n)
+            })
+        })
     }
 
     /// Direct children of `id`.
@@ -361,7 +455,7 @@ impl SceneGraph {
             .map(|(cid, _)| cid)
     }
 
-    /// `false` if this node or any ancestor is hidden (or the id is unknown).
+    /// `false` if this node or any ancestor is hidden (or the id is unknown/stale).
     pub fn world_visible(&self, id: NodeId) -> bool {
         let mut cur = Some(id);
         while let Some(nid) = cur {
@@ -377,33 +471,52 @@ impl SceneGraph {
     }
 
     /// Composed `root * … * parent * local` world matrix for `id`
-    /// (identity for an unknown id).
+    /// (identity for an unknown or stale id).
     pub fn world_matrix(&self, id: NodeId) -> Mat4 {
-        let Some(node) = self.node(id) else {
+        if !self.is_live(id) {
+            return Mat4::IDENTITY;
+        }
+        if let Some(cached) = self.cached_worlds.get() {
+            return cached.get(id.index()).copied().unwrap_or(Mat4::IDENTITY);
+        }
+        let Some(node) = self.slots.get(id.index()).and_then(Option::as_ref) else {
             return Mat4::IDENTITY;
         };
         let local = node.transform.local_matrix();
         match node.parent {
             // Parents always have smaller indices, so this recursion terminates.
-            Some(p) if p.0 < id.0 => self.world_matrix(p) * local,
+            Some(p) if p.index() < id.index() => self.world_matrix(p) * local,
             _ => local,
         }
     }
 
-    /// Composed world-space origin of `id` ([`Vec3::ZERO`] for an unknown id).
+    /// Composed world-space origin of `id` ([`Vec3::ZERO`] for an unknown or stale id).
     pub fn world_position(&self, id: NodeId) -> Vec3 {
         self.world_matrix(id).transform_point3(Vec3::ZERO)
     }
 
-    /// World matrices for every arena slot, indexed by [`NodeId::index`], in one O(n) sweep
-    /// ([`Mat4::IDENTITY`] for vacant slots).
-    pub fn world_matrices(&self) -> Vec<Mat4> {
+    /// Cached world matrices for every arena slot, indexed by [`NodeId::index`], computed lazily
+    /// in one `O(n)` forward sweep and reused across subsequent queries (`O(1)`, zero allocations)
+    /// until the next transform or hierarchy mutation ([`Mat4::IDENTITY`] for vacant slots).
+    pub fn world_matrices_slice(&self) -> &[Mat4] {
+        self.cached_worlds
+            .get_or_init(|| self.compute_world_matrices())
+            .as_slice()
+    }
+
+    /// Returns whether the cached world-matrix table is currently populated and up to date.
+    #[inline]
+    pub fn has_cached_world_matrices(&self) -> bool {
+        self.cached_worlds.get().is_some()
+    }
+
+    fn compute_world_matrices(&self) -> Vec<Mat4> {
         let mut out: Vec<Mat4> = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             let world = match slot {
                 Some(node) => {
                     let local = node.transform.local_matrix();
-                    match node.parent.and_then(|p| out.get(p.0)) {
+                    match node.parent.and_then(|p| out.get(p.index())) {
                         Some(parent) => *parent * local,
                         None => local,
                     }
@@ -413,6 +526,13 @@ impl SceneGraph {
             out.push(world);
         }
         out
+    }
+
+    /// World matrices for every arena slot, indexed by [`NodeId::index`], in one O(n) sweep
+    /// ([`Mat4::IDENTITY`] for vacant slots). Prefer [`Self::world_matrices_slice`] in hot paths
+    /// to borrow the dirty-tracked cache without copying.
+    pub fn world_matrices(&self) -> Vec<Mat4> {
+        self.world_matrices_slice().to_vec()
     }
 
     /// Transforms a local box (`position`, `rotation`, `scale`) by `parent`'s world matrix,
@@ -494,5 +614,57 @@ mod tests {
             g.node(reused_root).map(|n| n.name.as_str()),
             Some("renamed_root")
         );
+        // Generational ABA guard: stale handle n0 shares index 0 with reused_root,
+        // yet must never alias or mutate reused_root!
+        assert_ne!(reused_root, n0);
+        assert!(reused_root.generation() > n0.generation());
+        assert!(g.node(n0).is_none());
+        assert!(g.transform_mut(n0).is_none());
+        assert!(!g.set_visible(n0, false));
+        assert!(!g.set_name(n0, "corrupt"));
+        assert!(!g.remove(n0));
+        assert!(g.node(reused_root).is_some());
+    }
+
+    #[test]
+    fn generational_ids_survive_trailing_pop_and_clear_and_world_cache_tracks_dirty() {
+        let mut g = SceneGraph::new();
+        let a = g.add_root("a", Transform::from_xyz(1.0, 2.0, 3.0));
+        let b = g.add_child(a, "b", Transform::from_xyz(0.0, 5.0, 0.0));
+        assert!(!g.has_cached_world_matrices());
+
+        let ptr1 = g.world_matrices_slice().as_ptr();
+        assert!(g.has_cached_world_matrices());
+        // Repeated read hits the exact cached slice with zero reallocation.
+        let ptr2 = g.world_matrices_slice().as_ptr();
+        assert_eq!(ptr1, ptr2);
+        assert!(g.world_position(b).distance(Vec3::new(1.0, 7.0, 3.0)) < 1e-5);
+
+        // set_visible / set_name do not invalidate cached world matrices.
+        assert!(g.set_visible(a, false));
+        assert!(g.set_name(a, "a_renamed"));
+        assert!(g.has_cached_world_matrices());
+
+        // transform_mut invalidates the cache.
+        g.transform_mut(a).expect("a").position = Vec3::new(10.0, 0.0, 0.0);
+        assert!(!g.has_cached_world_matrices());
+        assert!(g.world_position(b).distance(Vec3::new(10.0, 5.0, 0.0)) < 1e-5);
+
+        // Removing trailing slot `b` and re-adding at the same index bumps generation.
+        let b_idx = b.index();
+        assert!(g.remove(b));
+        let b2 = g.add_child(a, "b2", Transform::IDENTITY);
+        assert_eq!(b2.index(), b_idx);
+        assert_ne!(b2, b);
+        assert!(g.node(b).is_none());
+        assert!(g.node(b2).is_some());
+
+        // Clearing invalidates all old handles even when new nodes start at index 0.
+        g.clear();
+        let a2 = g.add_root("a2", Transform::IDENTITY);
+        assert_eq!(a2.index(), a.index());
+        assert_ne!(a2, a);
+        assert!(g.node(a).is_none());
+        assert!(g.node(a2).is_some());
     }
 }

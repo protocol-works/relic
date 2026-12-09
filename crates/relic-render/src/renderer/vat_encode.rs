@@ -6,7 +6,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use glam::Mat4;
-use relic_core::{Aabb, Frustum, GeometryVideo, NodeId, Scene, VatSource, transform_aabb};
+use relic_core::{
+    Aabb, Frustum, GeometryVideo, GeometryVideoDecodeScratch, NodeId, Scene, VatSource,
+    transform_aabb,
+};
 
 use super::{
     Bounds, EVICT_AFTER_FRAMES, MatTexKey, Renderer, SortedItem, SortedKind, TransmissiveItem,
@@ -42,6 +45,8 @@ struct CachedVideoVatTexture {
 #[derive(Debug, Default)]
 pub(super) struct DecodedVideoVatCache {
     entries: Vec<CachedVideoVatTexture>,
+    decode_scratch: GeometryVideoDecodeScratch,
+    rgba_scratch: Vec<u8>,
 }
 
 impl DecodedVideoVatCache {
@@ -66,9 +71,12 @@ impl DecodedVideoVatCache {
             return hit_idx;
         }
 
-        let cpu_tex = video.decode_vat_texture(time, frequency_cutoff);
-        let w = cpu_tex.width();
-        let h = cpu_tex.height();
+        let (w, h) = video.decode_vat_rgba8_into(
+            time,
+            frequency_cutoff,
+            &mut self.decode_scratch,
+            &mut self.rgba_scratch,
+        );
 
         let reuse_idx = self
             .entries
@@ -82,7 +90,7 @@ impl DecodedVideoVatCache {
 
         if let Some(idx) = reuse_idx {
             let slot = &mut self.entries[idx];
-            slot.gpu_tex.update_rgba8(queue, cpu_tex.rgba());
+            slot.gpu_tex.update_rgba8(queue, &self.rgba_scratch);
             slot.key = key;
             slot._keep_alive = Arc::clone(video);
             slot.last_used_frame = frame;
@@ -93,7 +101,7 @@ impl DecodedVideoVatCache {
             .with_label("relic-video-vat-texture")
             .with_wrap(GpuWrapMode::ClampToEdge)
             .with_filter(GpuFilterMode::Nearest);
-        let gpu_tex = GpuTexture2D::new(device, queue, desc, cpu_tex.rgba());
+        let gpu_tex = GpuTexture2D::new(device, queue, desc, &self.rgba_scratch);
         let idx = self.entries.len();
         self.entries.push(CachedVideoVatTexture {
             key,
@@ -374,7 +382,7 @@ impl Renderer {
                         continue;
                     };
                     let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
-                    self.vat_pass.ensure_carrier(device, carrier);
+                    self.vat_pass.ensure_carrier_stamped(device, carrier, frame);
                     if let Some(wb) = world_aabb {
                         caster_bounds.add_aabb(wb);
                     }
@@ -418,7 +426,7 @@ impl Renderer {
                 continue;
             };
             let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
-            self.vat_pass.ensure_carrier(device, carrier);
+            self.vat_pass.ensure_carrier_stamped(device, carrier, frame);
 
             self.stats.instances += 1;
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();

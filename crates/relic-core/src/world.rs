@@ -16,9 +16,12 @@ use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
     SpotLight, StandardMaterial,
 };
-use crate::raycast::{Aabb, Collider, ColliderShape, RayHit, Raycaster, raycast_aabb};
+use crate::raycast::{Aabb, Collider, ColliderShape, RayHit, Raycaster};
 use crate::scene::{NodeId, SceneGraph, Transform};
-use crate::skin::{MorphTarget, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices};
+use crate::skin::{
+    MorphTarget, SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas, evaluate_morph_vertices,
+    morph_padding,
+};
 use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
 
@@ -211,9 +214,21 @@ pub struct MeshEntry {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this mesh.
     pub frustum_culled: bool,
+    pub(crate) morph_max_deltas: Arc<[Vec3]>,
 }
 
 impl MeshEntry {
+    /// Conservative local-space [`Aabb`] padded by active morph-target displacements in
+    /// `O(targets)` without running per-vertex morph evaluation.
+    pub(crate) fn coarse_local_aabb(&self) -> Option<Aabb> {
+        let mut aabb = self.geometry.local_aabb()?;
+        let pad = morph_padding(&self.morph_max_deltas, &self.morph_weights);
+        if pad != Vec3::ZERO {
+            aabb = Aabb::new(aabb.min - pad, aabb.max + pad);
+        }
+        Some(aabb)
+    }
+
     /// Effective double-sided flag (`shader.double_sided` when a shader is present, else `material.double_sided`).
     #[inline]
     pub fn is_double_sided(&self) -> bool {
@@ -266,6 +281,7 @@ use query::{
     apply_morph_weights_update, exact_geometry_world_aabb, exact_mesh_world_aabb,
     is_mesh_entry_opaque, is_node_or_descendant, pierces_local_aabb_closer,
     pierces_local_aabb_within, push_geometry_collider, raycast_geometry_entry,
+    raycast_morphed_mesh_entry,
 };
 pub use vat::{VatMesh, VatMeshEntry, VatSource};
 
@@ -584,6 +600,7 @@ impl Scene {
         } else {
             0
         };
+        let morph_max_deltas = compute_morph_max_deltas(&mesh.morph_targets);
         let idx = self.meshes.len();
         self.meshes.push(MeshEntry {
             node,
@@ -597,6 +614,7 @@ impl Scene {
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
+            morph_max_deltas,
         });
         self.set_node_attachment(node, Some(NodeAttachment::Mesh(idx)));
     }
@@ -639,26 +657,10 @@ impl Scene {
         node
     }
 
-    pub(crate) fn attach_skinned_mesh_on_node(&mut self, node: NodeId, mut mesh: SkinnedMesh) {
-        if !mesh.morph_targets.is_empty() {
-            mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
-        }
+    pub(crate) fn attach_skinned_mesh_on_node(&mut self, node: NodeId, mesh: SkinnedMesh) {
         let idx = self.skinned_meshes.len();
-        self.skinned_meshes.push(SkinnedMeshEntry {
-            node,
-            base_mesh: mesh.base_mesh,
-            joints: mesh.joints,
-            weights: mesh.weights,
-            morph_targets: mesh.morph_targets,
-            morph_weights: mesh.morph_weights,
-            morph_generation: 0,
-            skeleton: mesh.skeleton,
-            material: mesh.material,
-            cast_shadow: mesh.cast_shadow,
-            receive_shadow: mesh.receive_shadow,
-            pickable: mesh.pickable,
-            frustum_culled: mesh.frustum_culled,
-        });
+        self.skinned_meshes
+            .push(SkinnedMeshEntry::from_skinned(node, mesh));
         self.set_node_attachment(node, Some(NodeAttachment::SkinnedMesh(idx)));
     }
 
@@ -1090,7 +1092,7 @@ impl Scene {
     /// analytic shapes when unmorphed; morphed meshes, `SkinnedMesh`es, `Custom`, `Cylinder`,
     /// `Cone`, `Torus`, and `Capsule` use exact Möller–Trumbore [`Collider::mesh`]).
     pub fn raycaster(&self) -> Raycaster<NodeId> {
-        let worlds = self.graph.world_matrices();
+        let worlds = self.graph.world_matrices_slice();
         let mut caster = Raycaster::new();
         for entry in &self.meshes {
             if !entry.pickable || !self.graph.world_visible(entry.node) {
@@ -1143,7 +1145,7 @@ impl Scene {
             if !skinned.pickable || !self.graph.world_visible(skinned.node) {
                 continue;
             }
-            let deformed = skinned.deformed_world_mesh(&worlds);
+            let deformed = skinned.deformed_world_mesh(worlds);
             if !deformed.is_empty() {
                 caster.push(Collider::mesh(
                     skinned.node,
@@ -1203,7 +1205,7 @@ impl Scene {
         if ray.dir.length_squared() < 1e-12 {
             return None;
         }
-        let worlds = self.graph.world_matrices();
+        let worlds = self.graph.world_matrices_slice();
         let mut best: Option<RayHit<NodeId>> = None;
 
         for entry in &self.meshes {
@@ -1215,16 +1217,14 @@ impl Scene {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             let double_sided = entry.is_double_sided();
-            let candidate = if let Some(morphed) = entry.morphed_mesh_data() {
-                let Some(local_aabb) = morphed.local_aabb() else {
-                    continue;
-                };
-                if !pierces_local_aabb_closer(ray, &local_aabb, world, best.as_ref()) {
-                    continue;
-                }
-                morphed
-                    .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
-                    .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+            let candidate = if entry.has_active_morphs() {
+                raycast_morphed_mesh_entry(
+                    entry,
+                    world,
+                    double_sided,
+                    ray,
+                    best.map_or(f32::INFINITY, |bh| bh.distance),
+                )
             } else {
                 raycast_geometry_entry(&entry.geometry, world, double_sided, ray, best.as_ref())
             };
@@ -1278,26 +1278,22 @@ impl Scene {
             if !skinned.pickable || !self.graph.world_visible(skinned.node) {
                 continue;
             }
-            let deformed = skinned.deformed_world_mesh(&worlds);
-            let Some(world_aabb) = deformed.local_aabb() else {
-                continue;
-            };
-            let Some(aabb_hit) = raycast_aabb(ray, &world_aabb) else {
-                continue;
-            };
-            if best.is_some_and(|bh| aabb_hit.t >= bh.distance) {
-                continue;
-            }
-            if let Some(hit) = deformed.raycast_sided(ray, skinned.material.double_sided)
-                && best.is_none_or(|bh| hit.distance < bh.distance)
+            let max_dist = best.map_or(f32::INFINITY, |bh| bh.distance);
+            if let Some((distance, normal, uv, face_index)) = skinned.raycast_deformed_world(
+                worlds,
+                ray,
+                skinned.material.double_sided,
+                max_dist,
+                true,
+            ) && best.is_none_or(|bh| distance < bh.distance)
             {
                 best = Some(RayHit {
                     tag: skinned.node,
-                    distance: hit.distance,
-                    point: hit.point,
-                    normal: hit.normal,
-                    uv: hit.uv,
-                    face_index: Some(hit.face_index),
+                    distance,
+                    point: ray.at(distance),
+                    normal,
+                    uv,
+                    face_index: Some(face_index),
                 });
             }
         }
@@ -1426,8 +1422,8 @@ impl Scene {
     /// Returns `None` if `node` is unknown or has no attached or descendant geometry.
     pub fn node_world_aabb(&self, node: NodeId) -> Option<Aabb> {
         self.graph.node(node)?;
-        let worlds = self.graph.world_matrices();
-        if let Some(aabb) = self.direct_node_world_aabb(node, &worlds) {
+        let worlds = self.graph.world_matrices_slice();
+        if let Some(aabb) = self.direct_node_world_aabb(node, worlds) {
             return Some(aabb);
         }
 
@@ -1435,7 +1431,7 @@ impl Scene {
         for (cand_id, _) in self.graph.iter() {
             if cand_id != node
                 && is_node_or_descendant(&self.graph, cand_id, node)
-                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, &worlds)
+                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, worlds)
             {
                 union = Some(match union {
                     None => child_aabb,
@@ -1584,7 +1580,7 @@ impl Scene {
             return false;
         }
 
-        let worlds = self.graph.world_matrices();
+        let worlds = self.graph.world_matrices_slice();
 
         for entry in &self.meshes {
             if !entry.pickable
@@ -1599,16 +1595,9 @@ impl Scene {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             let double_sided = entry.is_double_sided();
-            let hit_dist = if let Some(morphed) = entry.morphed_mesh_data() {
-                let Some(local_aabb) = morphed.local_aabb() else {
-                    continue;
-                };
-                if !pierces_local_aabb_within(&ray, &local_aabb, world, cutoff) {
-                    continue;
-                }
-                morphed
-                    .raycast_world_with_aabb(&ray, &local_aabb, world, double_sided)
-                    .map(|h| h.distance)
+            let hit_dist = if entry.has_active_morphs() {
+                raycast_morphed_mesh_entry(entry, world, double_sided, &ray, cutoff)
+                    .map(|(d, ..)| d)
             } else {
                 raycast_geometry_entry(&entry.geometry, world, double_sided, &ray, None)
                     .map(|(d, ..)| d)
@@ -1656,19 +1645,9 @@ impl Scene {
             {
                 continue;
             }
-            let deformed = skinned.deformed_world_mesh(&worlds);
-            let Some(world_aabb) = deformed.local_aabb() else {
-                continue;
-            };
-            let Some(aabb_hit) = raycast_aabb(&ray, &world_aabb) else {
-                continue;
-            };
-            if aabb_hit.t >= cutoff {
-                continue;
-            }
-            if deformed
-                .raycast_sided(&ray, skinned.material.double_sided)
-                .is_some_and(|h| h.distance >= 0.0 && h.distance < cutoff)
+            if skinned
+                .raycast_deformed_world(worlds, &ray, skinned.material.double_sided, cutoff, false)
+                .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
             {
                 return true;
             }

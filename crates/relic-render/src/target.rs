@@ -270,13 +270,13 @@ impl OffscreenTarget {
     }
 
     /// Begins a render pass that clears color to `clear` (in the target's encoding) and
-    /// depth to `1.0`, resolving MSAA on completion.
+    /// depth to `1.0`, resolving MSAA on completion and preserving depth for subsequent passes.
     pub fn begin<'e>(
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
         clear: wgpu::Color,
     ) -> wgpu::RenderPass<'e> {
-        self.begin_with_msaa_store(encoder, clear, false)
+        self.begin_with_msaa_and_depth_store(encoder, clear, false, true)
     }
 
     /// Begins a render pass that clears color to `clear` and depth to `1.0`, resolving MSAA on
@@ -289,14 +289,36 @@ impl OffscreenTarget {
         clear: wgpu::Color,
         preserve_msaa: bool,
     ) -> wgpu::RenderPass<'e> {
+        self.begin_with_msaa_and_depth_store(encoder, clear, preserve_msaa, true)
+    }
+
+    /// Begins a render pass that clears color to `clear` and depth to `1.0`, resolving MSAA on
+    /// completion with explicit tile-memory [`wgpu::StoreOp`] control for both transient MSAA
+    /// color (`preserve_msaa`) and depth (`store_depth`).
+    ///
+    /// Passing `preserve_msaa = false, store_depth = false` lets TBDR GPUs (such as Apple Silicon)
+    /// discard both transient `4×` MSAA color and `4×` MSAA depth on-chip without writing them to
+    /// DRAM.
+    pub fn begin_with_msaa_and_depth_store<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        clear: wgpu::Color,
+        preserve_msaa: bool,
+        store_depth: bool,
+    ) -> wgpu::RenderPass<'e> {
         let (view, resolve_target) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&self.resolve_view)),
             None => (&self.resolve_view, None),
         };
-        let store = if self.msaa_view.is_some() && !preserve_msaa {
+        let color_store = if self.msaa_view.is_some() && !preserve_msaa {
             wgpu::StoreOp::Discard
         } else {
             wgpu::StoreOp::Store
+        };
+        let depth_store = if store_depth {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
         };
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-offscreen-pass"),
@@ -306,7 +328,7 @@ impl OffscreenTarget {
                 resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear),
-                    store,
+                    store: color_store,
                 },
             })],
             depth_stencil_attachment: self.depth.as_ref().map(|(_, view)| {
@@ -314,7 +336,7 @@ impl OffscreenTarget {
                     view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: depth_store,
                     }),
                     stencil_ops: None,
                 }
@@ -326,14 +348,36 @@ impl OffscreenTarget {
     }
 
     /// Begins a continuation render pass loading existing color (both `1×` and `4×` MSAA) and
-    /// depth (`LoadOp::Load`), resolving MSAA into [`Self::resolve_view`] on completion.
+    /// depth (`LoadOp::Load`), resolving MSAA into [`Self::resolve_view`] and discarding the
+    /// transient multisampled color attachment on completion while preserving depth.
     ///
     /// Pair with [`Self::begin_with_msaa_store`]`(..., true)` on the preceding pass when
     /// [`Self::samples`]`() > 1`.
     pub fn begin_load<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        self.begin_load_with_depth_store(encoder, true)
+    }
+
+    /// Begins a continuation render pass loading existing color and depth (`LoadOp::Load`),
+    /// resolving MSAA into [`Self::resolve_view`], discarding transient multisampled color
+    /// whenever `samples > 1`, and storing or discarding depth according to `store_depth`.
+    pub fn begin_load_with_depth_store<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        store_depth: bool,
+    ) -> wgpu::RenderPass<'e> {
         let (view, resolve_target) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&self.resolve_view)),
             None => (&self.resolve_view, None),
+        };
+        let color_store = if self.msaa_view.is_some() {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
+        let depth_store = if store_depth {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
         };
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-offscreen-load-pass"),
@@ -343,7 +387,7 @@ impl OffscreenTarget {
                 resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+                    store: color_store,
                 },
             })],
             depth_stencil_attachment: self.depth.as_ref().map(|(_, view)| {
@@ -351,7 +395,7 @@ impl OffscreenTarget {
                     view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
+                        store: depth_store,
                     }),
                     stencil_ops: None,
                 }

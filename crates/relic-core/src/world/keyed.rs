@@ -38,6 +38,9 @@ pub(crate) enum NodeAttachment {
 impl Scene {
     #[inline]
     pub(crate) fn node_attachment(&self, id: NodeId) -> Option<NodeAttachment> {
+        if !self.graph.is_live(id) {
+            return None;
+        }
         self.node_attachments.get(id.index()).copied().flatten()
     }
 
@@ -131,10 +134,11 @@ impl Scene {
     }
 
     pub(crate) fn remove_single_node_inner(&mut self, id: NodeId) -> bool {
-        if !self.graph.remove(id) {
+        if !self.graph.is_live(id) {
             return false;
         }
         self.detach_node_attachment(id);
+        let _ = self.graph.remove(id);
         let _ = self.remove_outlined_node(id);
         if let Some(key) = self.node_to_key.remove(&id)
             && self.key_to_node.get(&key) == Some(&id)

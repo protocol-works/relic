@@ -65,6 +65,27 @@ pub(super) fn push_geometry_collider(
     }
 }
 
+pub(super) fn raycast_morphed_mesh_entry(
+    entry: &MeshEntry,
+    world: Mat4,
+    double_sided: bool,
+    ray: &Ray,
+    max_world_dist: f32,
+) -> Option<(f32, Vec3, Vec2, Option<usize>)> {
+    let coarse_aabb = entry.coarse_local_aabb()?;
+    if !pierces_local_aabb_within(ray, &coarse_aabb, world, max_world_dist) {
+        return None;
+    }
+    let morphed = entry.morphed_mesh_data()?;
+    let local_aabb = morphed.local_aabb()?;
+    if !pierces_local_aabb_within(ray, &local_aabb, world, max_world_dist) {
+        return None;
+    }
+    morphed
+        .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
+        .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+}
+
 pub(super) fn raycast_geometry_entry(
     geometry: &Geometry,
     world: Mat4,

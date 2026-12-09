@@ -59,6 +59,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Engine Memory, Bandwidth & CPU Performance Pass (`relic-core`, `relic-render`):**
+  - *TBDR MSAA + Depth Discard (`OffscreenTarget`, `Renderer`):* `begin_load` now discards
+    transient `4×` MSAA color on resolve, and `begin_with_msaa_and_depth_store` /
+    `begin_load_with_depth_store` allow `Renderer` to discard `4×` MSAA depth on Apple Silicon TBDR
+    whenever SSAO and selection outlines are inactive (and in direct `EmbeddedViewport` rendering).
+  - *Lazy PostFX & `R8Unorm` Outline Mask (`EffectComposer`):* switched `OUTLINE_MASK_FORMAT` from
+    `Rgba8Unorm` to `R8Unorm` (`4×` smaller), made SSAO, Bloom, FXAA, and Outline attachments +
+    SSAO/Outline pipelines strictly lazy (freed immediately when disabled or un-stamped).
+  - *Lazy/Evictable GPU Targets & Pipelines (`ShadowAtlas`, `TransmissionGrabChain`, `SkinnedMeshPass`,
+    `VatMeshPass`, `IblCache`, `ShaderPass`, `EmbeddedViewport`):* deferred `64 MiB` `ShadowAtlas`
+    and `TransmissionGrabChain` allocation until first shadow/transmissive draw with LRU eviction
+    and `Renderer::release_transient_targets()`, initialized PostFX-enabled `EmbeddedViewport`
+    directly in HDR `Rgba16Float` format (zero Frame-1 pipeline discard/recompile), made
+    `SkinnedMeshPass` and `VatMeshPass` shader/pipeline permutations lazy via `OnceLock`, cached
+    bind groups in `SkyboxPass`, `TransmissionGrabChain`, and `ShaderPass` (zero `String` lookups),
+    and hooked LRU frame-stamp eviction across `IblCache`, `ShaderPass`, and `VatMeshPass`.
+  - *Zero-Alloc CPU Hot Paths & Generational `NodeId` (`relic-core`, `relic-render`):* added
+    generational `u32` counters on `NodeId` (preventing ABA aliasing on slot reuse/`clear`),
+    dirty-tracked cached `SceneGraph::world_matrices_slice()`, `O(bones)` precomputed joint-local
+    AABBs + morph padding for `SkinnedMeshEntry::world_aabb` & AABB-gated positions-only skinned
+    and morphed raycasts, reusable `GeometryVideoDecodeScratch` (`decode_vat_rgba8_into`) inside
+    `Renderer`, reusable blend/morph scratch in `AnimationMixer`, and visual-state dirty gating in
+    `TransformControls::sync_to_scene`.
 - **Zero-Allocation Retained Keyed `Scene` Architecture (`relic-core`, `relic`, `relic-rune`):**
   replaced the virtual-DOM `SceneView` / `Node3d` / `El3d` / `SceneReconciler` tree builders with
   native bidirectional `Key3d ↔ NodeId` indexing and `O(1)` dense attachment lookups directly on

@@ -38,11 +38,33 @@ impl EmbeddedViewport {
 
     /// Creates an embedded 3D viewport with explicit offscreen [`TargetFormats`].
     pub fn with_formats(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_formats_and_post(device, formats, None)
+    }
+
+    /// Creates an embedded 3D viewport with explicit offscreen [`TargetFormats`] and initial
+    /// [`PostProcessConfig`].
+    ///
+    /// When `post_config.is_some()`, the internal [`Renderer`] is initialized directly with HDR
+    /// `Rgba16Float` scene formats so Frame 1 renders with zero pipeline discard/recompilation.
+    pub fn with_formats_and_post(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        post_config: Option<PostProcessConfig>,
+    ) -> Self {
+        let initial_scene_formats = if post_config.is_some() {
+            TargetFormats {
+                color: wgpu::TextureFormat::Rgba16Float,
+                depth: DEPTH_FORMAT,
+                samples: formats.samples.clamp(1, 4),
+            }
+        } else {
+            formats
+        };
         Self {
             formats,
-            renderer: Renderer::new(device, formats),
+            renderer: Renderer::new(device, initial_scene_formats),
             blit: BlitPass::new(device),
-            post_config: None,
+            post_config,
             composer: None,
             surface: None,
         }
@@ -104,6 +126,12 @@ impl EmbeddedViewport {
     #[inline]
     pub fn post_processing_mut(&mut self) -> Option<&mut PostProcessConfig> {
         self.post_config.as_mut()
+    }
+
+    /// Read-only access to the underlying [`Renderer`].
+    #[inline]
+    pub fn renderer(&self) -> &Renderer {
+        &self.renderer
     }
 
     /// Mutable access to the underlying [`Renderer`].
@@ -225,13 +253,14 @@ impl EmbeddedViewport {
                 custom_draws,
             );
         } else {
-            self.renderer.encode_into_with_custom_draws(
+            self.renderer.encode_into_with_custom_draws_inner(
                 device,
                 queue,
                 encoder,
                 scene,
                 camera,
                 target,
+                |_| false,
                 custom_draws,
             );
         }
@@ -393,8 +422,7 @@ impl ViewportPool {
         let effective_post = self.slot_post_processing(slot);
         let frame = self.frame;
         let entry = self.slots.entry(slot).or_insert_with(|| {
-            let mut viewport = EmbeddedViewport::with_formats(device, formats);
-            viewport.set_post_processing(effective_post);
+            let viewport = EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             ViewportSlotEntry {
                 viewport,
                 last_used_frame: frame,
@@ -637,5 +665,92 @@ mod tests {
         assert!(!shrunk.has_msaa());
         assert!(!shrunk.has_depth());
         assert_eq!(shrunk.estimated_gpu_bytes(), color_only_bytes);
+    }
+
+    #[test]
+    fn lazy_targets_pipelines_and_hdr_initial_viewport_avoid_unnecessary_gpu_work() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (w, h) = (96_u32, 64_u32);
+        let cam = PerspectiveCamera::new(0.7, w as f32 / h as f32, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
+            .into_camera();
+
+        // ViewportPool creates PostFX-enabled viewports directly in HDR Rgba16Float format
+        // so Frame 1 incurs zero Renderer pipeline discard/recompilation.
+        let mut pool = ViewportPool::new();
+        {
+            let vp = pool.viewport_mut(&gpu.device, 1);
+            assert_eq!(
+                vp.renderer().formats().color,
+                wgpu::TextureFormat::Rgba16Float
+            );
+            assert!(!vp.renderer().has_shadow_atlas());
+            assert!(!vp.renderer().has_transmission_grab());
+            assert_eq!(vp.renderer().compiled_skinned_pipeline_count(), 0);
+            assert_eq!(vp.renderer().compiled_vat_pipeline_count(), 0);
+        }
+
+        // Plain opaque scene without shadows/transmission/skinning/VAT leaves lazy targets &
+        // specialized pipelines completely unallocated.
+        let mut plain_scene = Scene::new().with_background(0x10141c);
+        plain_scene.upsert_mesh(
+            "cube",
+            relic_core::BoxGeometry::cube(1.0),
+            StandardMaterial::from_hex(0x4488ff),
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            1,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &plain_scene,
+            &cam,
+            (w, h),
+            pool.formats().color,
+        );
+        gpu.queue.submit([enc.finish()]);
+        {
+            let r = pool.viewport(1).expect("slot 1").renderer();
+            assert!(!r.has_shadow_atlas());
+            assert!(!r.has_transmission_grab());
+            assert_eq!(r.compiled_skinned_pipeline_count(), 0);
+            assert_eq!(r.compiled_vat_pipeline_count(), 0);
+        }
+
+        // Adding a shadow-casting directional light + transmissive orb lazily allocates both,
+        // and release_transient_targets() frees them immediately.
+        let mut sun = relic_core::DirectionalLight::new(Vec3::new(-1.0, -1.0, -1.0), 2.0);
+        sun.cast_shadow = true;
+        plain_scene.add_directional_light(sun);
+        plain_scene.upsert_mesh(
+            "lens",
+            SphereGeometry::new(0.4, 16),
+            StandardMaterial::from_hex(0xffffff).with_transmission(0.95, 1.5),
+        );
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            1,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc2,
+            &plain_scene,
+            &cam,
+            (w, h),
+            pool.formats().color,
+        );
+        gpu.queue.submit([enc2.finish()]);
+        {
+            let vp = pool.viewport_mut(&gpu.device, 1);
+            assert!(vp.renderer().has_shadow_atlas());
+            assert!(vp.renderer().has_transmission_grab());
+            vp.renderer_mut().release_transient_targets();
+            assert!(!vp.renderer().has_shadow_atlas());
+            assert!(!vp.renderer().has_transmission_grab());
+        }
     }
 }

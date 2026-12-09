@@ -119,8 +119,9 @@ pub use geometry::{
     cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
 pub use geometry_video::{
-    GeometryVideo, GeometryVideoConfig, GeometryVideoError, dct2_orthonormal, idct2_orthonormal,
-    pack_vat_position_texture, unpack_vat_position_texture, vat_carrier_mesh,
+    GeometryVideo, GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError,
+    dct2_orthonormal, idct2_orthonormal, pack_vat_position_texture, unpack_vat_position_texture,
+    vat_carrier_mesh,
 };
 pub use gizmo::{
     GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GizmoAxis,

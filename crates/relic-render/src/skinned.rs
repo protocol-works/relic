@@ -7,8 +7,11 @@
 //! pooled at `@group(2)`) stay strictly within the `16 KiB` portable uniform-buffer limit with zero
 //! storage buffers.
 
+mod shaders;
+
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
@@ -475,818 +478,6 @@ pub(crate) const SKIN_VERTEX_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_at
     4 => Unorm16x4
 ];
 
-const SKINNED_WGSL: &str = r#"
-const PI: f32 = 3.14159265359;
-const TAU: f32 = 6.28318530718;
-
-struct GpuLight {
-    pos_kind: vec4<f32>,
-    dir_range: vec4<f32>,
-    color_intensity: vec4<f32>,
-    spot_shadow: vec4<f32>,
-};
-
-struct ShadowSlot {
-    light_view_proj: mat4x4<f32>,
-    atlas_rect_bias: vec4<f32>,
-};
-
-struct Uniforms {
-    view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    fog_color: vec4<f32>,
-    env_params: vec4<f32>,
-    ambient: vec4<f32>,
-    counts: vec4<f32>,
-    ibl_params: vec4<f32>,
-    csm_splits: vec4<f32>,
-    camera_forward: vec4<f32>,
-    lights: array<GpuLight, 128>,
-    shadows: array<ShadowSlot, 16>,
-};
-
-struct SkinnedDrawUniforms {
-    joints: array<mat4x4<f32>, 64>,
-    color_metallic: vec4<f32>,
-    material_params: vec4<f32>,
-    emissive_fog_shadow: vec4<f32>,
-    uv_transform: vec4<f32>,
-    physical_params: vec4<f32>,
-    sheen_params: vec4<f32>,
-    extra_params: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var shadow_atlas: texture_depth_2d;
-@group(0) @binding(2) var shadow_sampler: sampler_comparison;
-@group(0) @binding(3) var ibl_sampler: sampler;
-@group(0) @binding(4) var ibl_irradiance: texture_cube<f32>;
-@group(0) @binding(5) var ibl_prefiltered: texture_cube<f32>;
-@group(0) @binding(6) var ibl_brdf_lut: texture_2d<f32>;
-@group(0) @binding(7) var transmission_grab: texture_2d<f32>;
-
-@group(1) @binding(0) var mat_sampler: sampler;
-@group(1) @binding(1) var albedo_tex: texture_2d<f32>;
-@group(1) @binding(2) var normal_tex: texture_2d<f32>;
-@group(1) @binding(3) var roughness_tex: texture_2d<f32>;
-@group(1) @binding(4) var emissive_tex: texture_2d<f32>;
-@group(1) @binding(5) var ao_tex: texture_2d<f32>;
-
-@group(2) @binding(0) var<uniform> skin: SkinnedDrawUniforms;
-
-struct VertIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) joints: vec4<u32>,
-    @location(4) weights: vec4<f32>,
-};
-
-struct VertOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) color_metallic: vec4<f32>,
-    @location(3) uv: vec2<f32>,
-    @location(4) emissive_fog_shadow: vec3<f32>,
-    @location(5) mat_params: vec4<f32>,
-};
-
-fn rotate_env_y(v: vec3<f32>, cos_yaw: f32, sin_yaw: f32) -> vec3<f32> {
-    return vec3<f32>(
-        v.x * cos_yaw + v.z * sin_yaw,
-        v.y,
-        -v.x * sin_yaw + v.z * cos_yaw,
-    );
-}
-
-@vertex
-fn vs_main(v: VertIn) -> VertOut {
-    let j = min(v.joints, vec4<u32>(63u));
-    let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
-    let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), v.weights / w_sum, w_sum > 1e-6);
-    let skin_mat = w.x * skin.joints[j.x]
-        + w.y * skin.joints[j.y]
-        + w.z * skin.joints[j.z]
-        + w.w * skin.joints[j.w];
-
-    let world_pos = (skin_mat * vec4<f32>(v.pos, 1.0)).xyz;
-
-    let c0 = skin_mat[0].xyz;
-    let c1 = skin_mat[1].xyz;
-    let c2 = skin_mat[2].xyz;
-    let det_sign = select(-1.0, 1.0, dot(c0, cross(c1, c2)) >= 0.0);
-    let cof_n = (cross(c1, c2) * v.normal.x + cross(c2, c0) * v.normal.y + cross(c0, c1) * v.normal.z) * det_sign;
-    let fallback_n = (skin_mat * vec4<f32>(v.normal, 0.0)).xyz;
-    let raw_n = select(fallback_n, cof_n, dot(cof_n, cof_n) > 1e-12);
-    let world_normal = normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_n, dot(raw_n, raw_n) > 1e-12));
-
-    var out: VertOut;
-    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
-    out.world_pos = world_pos;
-    out.world_normal = world_normal;
-    out.color_metallic = skin.color_metallic;
-    out.uv = v.uv * skin.uv_transform.xy + skin.uv_transform.zw;
-    out.emissive_fog_shadow = skin.emissive_fog_shadow.xyz;
-    out.mat_params = skin.material_params;
-    return out;
-}
-
-fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
-    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * denom * denom, 1e-12);
-}
-
-fn pow5(x: f32) -> f32 {
-    let x2 = x * x;
-    return x2 * x2 * x;
-}
-
-fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
-}
-
-fn f_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let max_f = max(vec3<f32>(1.0 - roughness), f0);
-    return f0 + (max_f - f0) * pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
-}
-
-fn d_charlie_inv(ndoth: f32, inv_alpha: f32) -> f32 {
-    let sin2h = max(1.0 - ndoth * ndoth, 0.0078125);
-    return (2.0 + inv_alpha) * pow(sin2h, inv_alpha * 0.5) / TAU;
-}
-
-fn v_neubelt(ndotv: f32, ndotl: f32) -> f32 {
-    return 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 1e-4);
-}
-
-fn studio_env(refl: vec3<f32>, key_dir: vec3<f32>, key_tint: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let sky_t = smoothstep(-0.2, 0.9, refl.y);
-    let ground = vec3<f32>(0.025, 0.022, 0.02);
-    let zenith = vec3<f32>(0.24, 0.27, 0.34);
-    let horizon = vec3<f32>(0.42, 0.40, 0.38) * exp(-abs(refl.y) * 5.0);
-
-    let soft_sharp = mix(28.0, 2.5, roughness);
-    let softbox = pow(max(dot(refl, normalize(key_dir + vec3<f32>(0.0, 0.45, 0.0))), 0.0), soft_sharp)
-        * (1.6 - 1.05 * roughness) * vec3<f32>(1.0, 0.96, 0.88) * key_tint;
-    let cool_panel = pow(max(dot(refl, normalize(vec3<f32>(0.7, 0.35, -0.6))), 0.0), mix(18.0, 2.0, roughness))
-        * (0.75 - 0.45 * roughness) * vec3<f32>(0.68, 0.82, 1.0);
-
-    return mix(ground, zenith, sky_t) + horizon * (1.0 - 0.5 * roughness) + softbox + cool_panel;
-}
-
-struct BrdfSurface {
-    n: vec3<f32>,
-    v: vec3<f32>,
-    albedo_diff: vec3<f32>,
-    f0: vec3<f32>,
-    ndotv: f32,
-    alpha2: f32,
-    k_direct: f32,
-    gv: f32,
-    has_clearcoat: bool,
-    clearcoat: f32,
-    cc_alpha2: f32,
-    cc_k_direct: f32,
-    gv_cc: f32,
-    has_sheen: bool,
-    sheen_scaled: vec3<f32>,
-    sheen_inv_alpha: f32,
-};
-
-fn build_brdf_surface(
-    n: vec3<f32>,
-    v: vec3<f32>,
-    ndotv: f32,
-    albedo: vec3<f32>,
-    f0: vec3<f32>,
-    metallic: f32,
-    roughness: f32,
-    transmission: f32,
-    clearcoat: f32,
-    cc_rough: f32,
-    sheen_rgb: vec3<f32>,
-    sheen_rough: f32,
-) -> BrdfSurface {
-    let alpha = max(roughness * roughness, 0.002);
-    let r = roughness + 1.0;
-    let k_direct = (r * r) * 0.125;
-    let gv = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
-    let has_clearcoat = clearcoat > 1e-4;
-    var cc_alpha2 = 0.0;
-    var cc_k_direct = 0.0;
-    var gv_cc = 0.0;
-    if has_clearcoat {
-        let cc_alpha = max(cc_rough * cc_rough, 0.002);
-        cc_alpha2 = cc_alpha * cc_alpha;
-        let cc_r = cc_rough + 1.0;
-        cc_k_direct = (cc_r * cc_r) * 0.125;
-        gv_cc = ndotv / max(ndotv * (1.0 - cc_k_direct) + cc_k_direct, 1e-5);
-    }
-    let has_sheen = max(sheen_rgb.x, max(sheen_rgb.y, sheen_rgb.z)) > 1e-4;
-    var sheen_inv_alpha = 0.0;
-    if has_sheen {
-        sheen_inv_alpha = 1.0 / max(sheen_rough * sheen_rough, 0.002);
-    }
-    var surf: BrdfSurface;
-    surf.n = n;
-    surf.v = v;
-    surf.albedo_diff = albedo * ((1.0 - metallic) * (1.0 - transmission) * (1.0 / PI));
-    surf.f0 = f0;
-    surf.ndotv = ndotv;
-    surf.alpha2 = alpha * alpha;
-    surf.k_direct = k_direct;
-    surf.gv = gv;
-    surf.has_clearcoat = has_clearcoat;
-    surf.clearcoat = clearcoat;
-    surf.cc_alpha2 = cc_alpha2;
-    surf.cc_k_direct = cc_k_direct;
-    surf.gv_cc = gv_cc;
-    surf.has_sheen = has_sheen;
-    surf.sheen_scaled = (1.0 - metallic) * sheen_rgb;
-    surf.sheen_inv_alpha = sheen_inv_alpha;
-    return surf;
-}
-
-fn eval_direct_brdf(
-    surf: BrdfSurface,
-    l: vec3<f32>,
-    ndotl: f32,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    let h = normalize(surf.v + l);
-    let ndoth = max(dot(surf.n, h), 0.0);
-    let vdoth = max(dot(surf.v, h), 0.0);
-
-    let d = d_ggx_a2(ndoth, surf.alpha2);
-    let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
-    let g = surf.gv * gl;
-    let f = f_schlick(vdoth, surf.f0);
-
-    let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * g * inv_denom) * f;
-    var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
-
-    if surf.has_sheen {
-        base += surf.sheen_scaled * (d_charlie_inv(ndoth, surf.sheen_inv_alpha) * v_neubelt(surf.ndotv, ndotl));
-    }
-
-    if surf.has_clearcoat {
-        let d_cc = d_ggx_a2(ndoth, surf.cc_alpha2);
-        let gl_cc = ndotl / max(ndotl * (1.0 - surf.cc_k_direct) + surf.cc_k_direct, 1e-5);
-        let f_cc = f_schlick(vdoth, vec3<f32>(0.04));
-        let spec_cc = (surf.clearcoat * d_cc * (surf.gv_cc * gl_cc) * inv_denom) * f_cc;
-        base = base * (vec3<f32>(1.0) - surf.clearcoat * f_cc) + spec_cc;
-    }
-
-    return base * (radiance * ndotl);
-}
-
-fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
-    let inv_sq = 1.0 / max(dist2, 0.04);
-    if cutoff_range <= 0.0 {
-        return inv_sq;
-    }
-    let r2 = dist2 / (cutoff_range * cutoff_range);
-    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
-    return inv_sq * window * window;
-}
-
-fn get_shadow_slot(idx: u32) -> ShadowSlot {
-    switch idx {
-        case 0u: { return u.shadows[0]; }
-        case 1u: { return u.shadows[1]; }
-        case 2u: { return u.shadows[2]; }
-        case 3u: { return u.shadows[3]; }
-        case 4u: { return u.shadows[4]; }
-        case 5u: { return u.shadows[5]; }
-        case 6u: { return u.shadows[6]; }
-        case 7u: { return u.shadows[7]; }
-        case 8u: { return u.shadows[8]; }
-        case 9u: { return u.shadows[9]; }
-        case 10u: { return u.shadows[10]; }
-        case 11u: { return u.shadows[11]; }
-        case 12u: { return u.shadows[12]; }
-        case 13u: { return u.shadows[13]; }
-        case 14u: { return u.shadows[14]; }
-        default: { return u.shadows[15]; }
-    }
-}
-
-fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f32 {
-    let shadow_count = u32(u.counts.y);
-    if slot_idx >= shadow_count {
-        return 1.0;
-    }
-    let slot = get_shadow_slot(slot_idx);
-    let tile_size = slot.atlas_rect_bias.z;
-    if tile_size <= 0.0 {
-        return 1.0;
-    }
-    let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
-    if clip.w <= 1e-6 {
-        return 1.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0
-        || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-    let tile_min = slot.atlas_rect_bias.xy;
-    let base_uv = tile_min + local_uv * tile_size;
-    let inv_atlas = 1.0 / max(u.counts.z, 1.0);
-    let half_texel = 0.5 * inv_atlas;
-    let uv_min = tile_min + vec2<f32>(half_texel);
-    let uv_max = tile_min + vec2<f32>(tile_size - half_texel);
-    let slope_bias = slot.atlas_rect_bias.w * (1.0 + 1.5 * (1.0 - ndotl));
-    let ref_depth = clamp(ndc.z - slope_bias, 0.0, 1.0);
-
-    var sum = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let tap_offset = vec2<f32>(f32(dx), f32(dy)) * inv_atlas;
-            let sample_uv = clamp(base_uv + tap_offset, uv_min, uv_max);
-            sum += textureSampleCompareLevel(shadow_atlas, shadow_sampler, sample_uv, ref_depth);
-        }
-    }
-    return sum * (1.0 / 9.0);
-}
-
-fn sample_shadow_pcf(
-    slot_idx: u32,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    light_dir: vec3<f32>,
-    normal_offset: f32,
-) -> f32 {
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
-    return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
-}
-
-fn sample_csm_shadow_pcf(
-    base_slot: u32,
-    cascade_count: u32,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    light_dir: vec3<f32>,
-    normal_offset: f32,
-) -> f32 {
-    let shadow_count = u32(u.counts.y);
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    for (var c: u32 = 0u; c < cascade_count; c = c + 1u) {
-        let slot_idx = base_slot + c;
-        if slot_idx >= shadow_count {
-            break;
-        }
-        let slot = get_shadow_slot(slot_idx);
-        if slot.atlas_rect_bias.z <= 0.0 {
-            continue;
-        }
-        let offset_scale = 1.0 + 0.5 * f32(c);
-        let offset_pos = world_pos + geom_n * (normal_offset * offset_scale * (1.0 - 0.5 * ndotl));
-        let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
-        if clip.w > 1e-6 {
-            let ndc = clip.xyz / clip.w;
-            let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if local_uv.x >= 0.02 && local_uv.x <= 0.98
-                && local_uv.y >= 0.02 && local_uv.y <= 0.98
-                && ndc.z >= 0.02 && ndc.z <= 0.98 {
-                return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
-            }
-        }
-    }
-    return 1.0;
-}
-
-fn select_point_cube_face(rel: vec3<f32>) -> u32 {
-    let a = abs(rel);
-    if a.x >= a.y && a.x >= a.z {
-        return select(1u, 0u, rel.x >= 0.0);
-    }
-    if a.y >= a.z {
-        return select(3u, 2u, rel.y >= 0.0);
-    }
-    return select(5u, 4u, rel.z >= 0.0);
-}
-
-fn sample_point_shadow_pcf(
-    base_slot: u32,
-    light_pos: vec3<f32>,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    light_dir: vec3<f32>,
-    normal_offset: f32,
-) -> f32 {
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
-    let face = select_point_cube_face(offset_pos - light_pos);
-    return sample_shadow_slot_at(base_slot + face, offset_pos, ndotl);
-}
-
-fn perturb_normal(
-    geom_n: vec3<f32>,
-    dp1: vec3<f32>,
-    dp2: vec3<f32>,
-    duv1: vec2<f32>,
-    duv2: vec2<f32>,
-    map_rgb: vec3<f32>,
-    normal_scale: f32,
-) -> vec3<f32> {
-    if abs(normal_scale) <= 1e-4 {
-        return geom_n;
-    }
-    let det = duv1.x * duv2.y - duv1.y * duv2.x;
-    if abs(det) <= 1e-10 {
-        return geom_n;
-    }
-    let sign_det = select(-1.0, 1.0, det >= 0.0);
-    let pu = (dp1 * duv2.y - dp2 * duv1.y) * sign_det;
-    let pv = (dp2 * duv1.x - dp1 * duv2.x) * sign_det;
-    let t_ortho = pu - geom_n * dot(geom_n, pu);
-    let b_ortho = pv - geom_n * dot(geom_n, pv);
-    let t_len2 = dot(t_ortho, t_ortho);
-    let b_len2 = dot(b_ortho, b_ortho);
-    if t_len2 <= 1e-10 || b_len2 <= 1e-10 {
-        return geom_n;
-    }
-    let t = t_ortho * inverseSqrt(t_len2);
-    let b = b_ortho * inverseSqrt(b_len2);
-    let ts_n = vec3<f32>(
-        (map_rgb.x * 2.0 - 1.0) * normal_scale,
-        (map_rgb.y * 2.0 - 1.0) * normal_scale,
-        max(map_rgb.z * 2.0 - 1.0, 1e-3),
-    );
-    return normalize(t * ts_n.x + b * ts_n.y + geom_n * ts_n.z);
-}
-
-@fragment
-fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    // CRITICAL PORTABILITY: sample all 5 material textures and compute derivatives unconditionally
-    // in uniform control flow at the top of `fs_main`.
-    let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-    let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-    let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-    let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-    let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
-    let dp1 = dpdx(in.world_pos);
-    let dp2 = dpdy(in.world_pos);
-    let duv1 = dpdx(in.uv);
-    let duv2 = dpdy(in.uv);
-
-    let albedo = in.color_metallic.rgb * albedo_sample.rgb;
-    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let alpha_cutoff = skin.extra_params.y;
-    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
-        discard;
-    }
-
-    let glow = in.emissive_fog_shadow.x;
-    var shaded = albedo;
-
-    if glow >= 0.0 {
-        let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
-        let roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
-        let rim_strength = max(in.mat_params.y, 0.0);
-        let normal_scale = in.mat_params.w;
-        let receive_shadow = in.emissive_fog_shadow.z >= 0.5;
-        let ao_intensity = clamp(skin.extra_params.x, 0.0, 1.0);
-        let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
-
-        let clearcoat = clamp(skin.physical_params.x, 0.0, 1.0);
-        let cc_rough = clamp(skin.physical_params.y, 0.04, 1.0);
-        let transmission = clamp(skin.physical_params.z, 0.0, 1.0);
-        let ior = clamp(skin.physical_params.w, 1.0, 2.5);
-        let thickness = max(skin.extra_params.z, 0.0);
-        let sheen_rgb = max(skin.sheen_params.rgb, vec3<f32>(0.0));
-        let sheen_rough = clamp(skin.sheen_params.w, 0.04, 1.0);
-
-        let face_sign = select(-1.0, 1.0, front_facing);
-        let geom_n = normalize(in.world_normal) * face_sign;
-        let n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
-        let v = normalize(u.camera_pos.xyz - in.world_pos);
-        let ndotv = max(dot(n, v), 1e-4);
-
-        let ior_ratio = (ior - 1.0) / (ior + 1.0);
-        let dielec_f0 = clamp(ior_ratio * ior_ratio, 0.0, 0.25);
-        let f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
-
-        let surf = build_brdf_surface(
-            n, v, ndotv, albedo, f0, metallic, roughness,
-            transmission, clearcoat, cc_rough, sheen_rgb, sheen_rough,
-        );
-
-        let env_scale = max(u.env_params.x, 0.0);
-        let rim_global = max(u.env_params.y, 0.0);
-        let bevel_strength = u.env_params.z;
-
-        var lo = vec3<f32>(0.0);
-        var hemi_extra = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
-        var primary_key_tint = vec3<f32>(1.0);
-        var found_dir = false;
-
-        let light_count = min(u32(u.counts.x), 128u);
-        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
-            let pos_kind = u.lights[i].pos_kind;
-            let kind = pos_kind.w;
-
-            if kind < 0.5 {
-                let dir_range = u.lights[i].dir_range;
-                let color_int = u.lights[i].color_intensity;
-                let l_color = color_int.rgb;
-                let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
-                if !found_dir {
-                    primary_key_dir = l;
-                    primary_key_tint = l_color;
-                    found_dir = true;
-                }
-                let ndotl = dot(n, l);
-                if l_intensity <= 0.0 || ndotl <= 0.0 {
-                    continue;
-                }
-                let spot_shadow = u.lights[i].spot_shadow;
-                var shadow = 1.0;
-                if receive_shadow && spot_shadow.z >= -0.25 {
-                    let base_slot = u32(spot_shadow.z + 0.5);
-                    let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
-                    if cascades > 1u {
-                        shadow = sample_csm_shadow_pcf(
-                            base_slot,
-                            cascades,
-                            in.world_pos,
-                            geom_n,
-                            l,
-                            spot_shadow.w,
-                        );
-                    } else {
-                        shadow = sample_shadow_pcf(
-                            base_slot,
-                            in.world_pos,
-                            geom_n,
-                            l,
-                            spot_shadow.w,
-                        );
-                    }
-                    if shadow <= 0.0 {
-                        continue;
-                    }
-                }
-                let rad = vec3<f32>(1.0, 0.97, 0.92) * l_color * (l_intensity * 2.35 * shadow);
-                lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else if kind < 1.5 {
-                let to_light = pos_kind.xyz - in.world_pos;
-                let range = u.lights[i].dir_range.w;
-                let dist2 = dot(to_light, to_light);
-                if (range > 0.0 && dist2 >= range * range) || dot(n, to_light) <= 0.0 {
-                    continue;
-                }
-                let color_int = u.lights[i].color_intensity;
-                let l_intensity = color_int.w;
-                if l_intensity <= 0.0 {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let ndotl = dot(n, l);
-                if ndotl <= 0.0 {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if atten <= 0.0 {
-                    continue;
-                }
-                let spot_shadow = u.lights[i].spot_shadow;
-                var shadow = 1.0;
-                if receive_shadow && spot_shadow.z >= -0.25 {
-                    shadow = sample_point_shadow_pcf(
-                        u32(spot_shadow.z + 0.5),
-                        pos_kind.xyz,
-                        in.world_pos,
-                        geom_n,
-                        l,
-                        spot_shadow.w,
-                    );
-                    if shadow <= 0.0 {
-                        continue;
-                    }
-                }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
-                lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else if kind < 2.5 {
-                let to_light = pos_kind.xyz - in.world_pos;
-                let dir_range = u.lights[i].dir_range;
-                let range = dir_range.w;
-                let dist2 = dot(to_light, to_light);
-                if (range > 0.0 && dist2 >= range * range) || dot(n, to_light) <= 0.0 {
-                    continue;
-                }
-                let color_int = u.lights[i].color_intensity;
-                let l_intensity = color_int.w;
-                if l_intensity <= 0.0 {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let spot_shadow = u.lights[i].spot_shadow;
-                let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
-                if cos_theta <= cos_outer {
-                    continue;
-                }
-                let ndotl = dot(n, l);
-                if ndotl <= 0.0 {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                let cos_inner = spot_shadow.x;
-                let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
-                if atten * cone <= 0.0 {
-                    continue;
-                }
-                var shadow = 1.0;
-                if receive_shadow && spot_shadow.z >= -0.25 {
-                    shadow = sample_shadow_pcf(
-                        u32(spot_shadow.z + 0.5),
-                        in.world_pos,
-                        geom_n,
-                        l,
-                        spot_shadow.w,
-                    );
-                    if shadow <= 0.0 {
-                        continue;
-                    }
-                }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * cone * shadow);
-                lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else {
-                let color_int = u.lights[i].color_intensity;
-                if color_int.w > 0.0 {
-                    let up = normalize(u.lights[i].dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
-                    hemi_extra += mix(u.lights[i].spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
-                }
-            }
-        }
-
-        if rim_global > 0.0 && env_scale > 0.0 {
-            let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
-            let fill_ndotl = dot(n, fill_dir);
-            if fill_ndotl > 0.0 {
-                let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale);
-                lo += eval_direct_brdf(surf, fill_dir, fill_ndotl, fill_rad);
-            }
-        }
-
-        let f_env = f_schlick_roughness(ndotv, f0, roughness);
-        let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
-        var f_cc_env = 0.0;
-        if surf.has_clearcoat {
-            f_cc_env = f_schlick_roughness(ndotv, vec3<f32>(0.04), cc_rough).x;
-        }
-        let cc_atten = 1.0 - clearcoat * f_cc_env;
-        let refl = reflect(-v, n);
-
-        let ibl_intensity = u.ibl_params.x;
-        var ambient_diff = vec3<f32>(0.0);
-        var env_spec = vec3<f32>(0.0);
-
-        if ibl_intensity > 0.0 {
-            let rot_n = rotate_env_y(n, u.ibl_params.y, u.ibl_params.z);
-            let rot_refl = rotate_env_y(refl, u.ibl_params.y, u.ibl_params.z);
-            let brdf = textureSampleLevel(ibl_brdf_lut, ibl_sampler, vec2<f32>(ndotv, roughness), 0.0).xyz;
-            let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
-            let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
-
-            ambient_diff = kd_env * (1.0 - transmission) * albedo
-                * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
-            env_spec = prefiltered * (f_env * brdf.x + vec3<f32>(brdf.y)) * ao * cc_atten;
-
-            if surf.has_clearcoat {
-                let cc_brdf = textureSampleLevel(ibl_brdf_lut, ibl_sampler, vec2<f32>(ndotv, cc_rough), 0.0).xy;
-                let cc_pref = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, cc_rough * 5.0).rgb * ibl_intensity;
-                env_spec += clearcoat * cc_pref * (0.04 * cc_brdf.x + cc_brdf.y) * ao;
-            }
-            if surf.has_sheen {
-                let sheen_alb = textureSampleLevel(ibl_brdf_lut, ibl_sampler, vec2<f32>(ndotv, sheen_rough), 0.0).z;
-                ambient_diff += surf.sheen_scaled * sheen_alb * irradiance * ao * cc_atten;
-            }
-        } else {
-            let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
-            ambient_diff = kd_env * (1.0 - transmission) * albedo
-                * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
-            env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
-                * f_env * env_scale * ao * cc_atten;
-            if surf.has_clearcoat {
-                env_spec += studio_env(refl, primary_key_dir, primary_key_tint, cc_rough)
-                    * (clearcoat * f_cc_env * env_scale * ao);
-            }
-            if surf.has_sheen {
-                let sheen_alb = textureSampleLevel(ibl_brdf_lut, ibl_sampler, vec2<f32>(ndotv, sheen_rough), 0.0).z;
-                ambient_diff += surf.sheen_scaled * sheen_alb
-                    * (hemi * u.ambient.rgb * max(u.ambient.w, 0.25) + vec3<f32>(0.25) * env_scale) * ao * cc_atten;
-            }
-        }
-
-        var transmitted = vec3<f32>(0.0);
-        if transmission > 0.001 {
-            let eta = 1.0 / max(ior, 1.0);
-            let raw_refr = refract(-v, n, eta);
-            let refr_dir = select(-v, normalize(raw_refr), dot(raw_refr, raw_refr) > 1e-6);
-            let exit_pos = in.world_pos + refr_dir * thickness;
-            let refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);
-            let refr_ndc = refr_clip.xy / max(refr_clip.w, 1e-5);
-            let refracted_uv = clamp(
-                vec2<f32>(refr_ndc.x * 0.5 + 0.5, 0.5 - refr_ndc.y * 0.5),
-                vec2<f32>(0.001),
-                vec2<f32>(0.999),
-            );
-            let grab_mip = clamp(roughness, 0.0, 1.0) * u.ibl_params.w;
-            let grab_rgb = max(
-                textureSampleLevel(transmission_grab, ibl_sampler, refracted_uv, grab_mip).rgb,
-                vec3<f32>(0.0),
-            );
-            transmitted = grab_rgb * albedo * transmission
-                * (vec3<f32>(1.0) - f_env) * (1.0 - metallic) * cc_atten;
-        }
-
-        var fresnel_rim = vec3<f32>(0.0);
-        let rim_factor = rim_strength * rim_global;
-        if rim_factor > 0.0 {
-            fresnel_rim = pow(1.0 - ndotv, 3.5) * rim_factor
-                * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
-        }
-
-        var bevel = vec3<f32>(0.0);
-        if bevel_strength > 0.0001 {
-            let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
-            let ndl = max(dot(n, primary_key_dir), 0.0);
-            let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
-            bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
-        }
-
-        let emissive_term = in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
-        let hdr = ambient_diff + env_spec + transmitted + lo + fresnel_rim + bevel + emissive_term;
-        if u.fog_color.w >= 0.5 {
-            shaded = hdr;
-        } else {
-            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
-        }
-    }
-
-    var rgb = shaded;
-    let fog_near = u.env_params.w;
-    let fog_range = u.counts.w;
-    if fog_range > 0.0001 && in.emissive_fog_shadow.y > 0.5 {
-        let dist = length(in.world_pos - u.camera_pos.xyz);
-        let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(shaded, u.fog_color.rgb, fog);
-    }
-    return vec4<f32>(rgb, alpha);
-}
-"#;
-
-const SKINNED_SHADOW_WGSL: &str = r#"
-struct LightUniforms {
-    view_proj: mat4x4<f32>,
-};
-
-struct SkinnedDrawUniforms {
-    joints: array<mat4x4<f32>, 64>,
-    color_metallic: vec4<f32>,
-    material_params: vec4<f32>,
-    emissive_fog_shadow: vec4<f32>,
-    uv_transform: vec4<f32>,
-    physical_params: vec4<f32>,
-    sheen_params: vec4<f32>,
-    extra_params: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> light: LightUniforms;
-@group(1) @binding(0) var<uniform> skin: SkinnedDrawUniforms;
-
-struct VertIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) joints: vec4<u32>,
-    @location(4) weights: vec4<f32>,
-};
-
-@vertex
-fn vs_shadow(v: VertIn) -> @builtin(position) vec4<f32> {
-    let j = min(v.joints, vec4<u32>(63u));
-    let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
-    let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), v.weights / w_sum, w_sum > 1e-6);
-    let skin_mat = w.x * skin.joints[j.x]
-        + w.y * skin.joints[j.y]
-        + w.z * skin.joints[j.z]
-        + w.w * skin.joints[j.w];
-    let world_pos = (skin_mat * vec4<f32>(v.pos, 1.0)).xyz;
-    return light.view_proj * vec4<f32>(world_pos, 1.0);
-}
-"#;
-
 #[derive(Debug)]
 struct CachedSkinnedMesh {
     vertex_buf: wgpu::Buffer,
@@ -1349,9 +540,14 @@ impl SkinnedSceneBindGroupKey {
 /// [`crate::ShadowAtlas`] tiles.
 #[derive(Debug)]
 pub struct SkinnedMeshPass {
+    device: wgpu::Device,
     formats: TargetFormats,
-    pipelines: [wgpu::RenderPipeline; 12],
-    shadow_pipeline: wgpu::RenderPipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    shadow_pl: wgpu::PipelineLayout,
+    shader: OnceLock<wgpu::ShaderModule>,
+    shadow_shader: OnceLock<wgpu::ShaderModule>,
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
+    shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     scene_bgl: wgpu::BindGroupLayout,
     skin_bgl: wgpu::BindGroupLayout,
     defaults: DefaultTextures,
@@ -1372,18 +568,12 @@ pub struct SkinnedMeshPass {
 }
 
 impl SkinnedMeshPass {
-    /// Compiles all 12 blend/depth/cull PBR skinned-mesh pipeline permutations plus the depth-only
-    /// skinned shadow-caster pipeline targeting `formats`.
+    /// Creates a skinned-mesh pass targeting `formats`.
+    ///
+    /// Shader modules and the 12 blend/depth/cull PBR pipeline permutations (plus the depth-only
+    /// skinned shadow-caster pipeline) are compiled lazily on first draw so scenes without skinned
+    /// meshes incur zero skinned shader/pipeline startup cost.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-skinned-mesh-shader"),
-            source: wgpu::ShaderSource::Wgsl(SKINNED_WGSL.into()),
-        });
-        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-skinned-shadow-shader"),
-            source: wgpu::ShaderSource::Wgsl(SKINNED_SHADOW_WGSL.into()),
-        });
-
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-skinned-scene-bgl"),
             entries: &[
@@ -1423,56 +613,10 @@ impl SkinnedMeshPass {
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
 
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-skinned-mesh-pl"),
             bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout), Some(&skin_bgl)],
             immediate_size: 0,
-        });
-
-        let buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuSkinVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &SKIN_VERTEX_ATTRS,
-        })];
-
-        let pipelines = std::array::from_fn(|i| {
-            let key = MeshPipelineKey::from_index(i);
-            let compare = if key.depth_write {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
-            let cull_mode = if key.double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-skinned-mesh-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(formats.color, key.blend.to_blend_state()),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: formats.depth_state(key.depth_write, compare),
-                multisample: formats.multisample(),
-                multiview_mask: None,
-                cache: None,
-            })
         });
 
         let shadow_light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1483,41 +627,6 @@ impl SkinnedMeshPass {
             label: Some("relic-skinned-shadow-pl"),
             bind_group_layouts: &[Some(&shadow_light_bgl), Some(&skin_bgl)],
             immediate_size: 0,
-        });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-skinned-shadow-pipeline"),
-            layout: Some(&shadow_pl),
-            vertex: wgpu::VertexState {
-                module: &shadow_shader,
-                entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
-                buffers: &buffers,
-            },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
         });
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1599,9 +708,14 @@ impl SkinnedMeshPass {
         });
 
         Self {
+            device: device.clone(),
             formats,
-            pipelines,
-            shadow_pipeline,
+            pipeline_layout,
+            shadow_pl,
+            shader: OnceLock::new(),
+            shadow_shader: OnceLock::new(),
+            pipelines: std::array::from_fn(|_| OnceLock::new()),
+            shadow_pipeline: OnceLock::new(),
             scene_bgl,
             skin_bgl,
             defaults,
@@ -1620,6 +734,124 @@ impl SkinnedMeshPass {
             draw_pool: Vec::new(),
             prepared: Vec::new(),
         }
+    }
+
+    /// Number of lazily-compiled render pipelines (out of 12 PBR permutations + 1 shadow pipeline).
+    #[inline]
+    pub fn compiled_pipeline_count(&self) -> usize {
+        self.pipelines.iter().filter(|p| p.get().is_some()).count()
+            + usize::from(self.shadow_pipeline.get().is_some())
+    }
+
+    fn vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
+        [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuSkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &SKIN_VERTEX_ATTRS,
+        })]
+    }
+
+    fn pbr_shader(&self) -> &wgpu::ShaderModule {
+        self.shader.get_or_init(|| {
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-skinned-mesh-shader"),
+                    source: wgpu::ShaderSource::Wgsl(shaders::SKINNED_WGSL.into()),
+                })
+        })
+    }
+
+    fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
+        self.pipelines[key.index()].get_or_init(|| {
+            let shader = self.pbr_shader();
+            let buffers = Self::vertex_buffers();
+            let compare = if key.depth_write {
+                wgpu::CompareFunction::Less
+            } else {
+                wgpu::CompareFunction::LessEqual
+            };
+            let cull_mode = if key.double_sided {
+                None
+            } else {
+                Some(wgpu::Face::Back)
+            };
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-skinned-mesh-pipeline"),
+                    layout: Some(&self.pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: self.formats.depth_state(key.depth_write, compare),
+                    multisample: self.formats.multisample(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
+    }
+
+    fn shadow_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.shadow_pipeline.get_or_init(|| {
+            let shadow_shader = self.shadow_shader.get_or_init(|| {
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("relic-skinned-shadow-shader"),
+                        source: wgpu::ShaderSource::Wgsl(shaders::SKINNED_SHADOW_WGSL.into()),
+                    })
+            });
+            let buffers = Self::vertex_buffers();
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-skinned-shadow-pipeline"),
+                    layout: Some(&self.shadow_pl),
+                    vertex: wgpu::VertexState {
+                        module: shadow_shader,
+                        entry_point: Some("vs_shadow"),
+                        compilation_options: Default::default(),
+                        buffers: &buffers,
+                    },
+                    fragment: None,
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        },
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: 1,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
     }
 
     /// Target attachment formats this pass compiles pipelines for.
@@ -2018,7 +1250,7 @@ impl SkinnedMeshPass {
                 .as_ref()
                 .unwrap_or_else(|| self.defaults.bind_group());
 
-            pass.set_pipeline(&self.pipelines[item.key.index()]);
+            pass.set_pipeline(self.pipeline(item.key));
             pass.set_bind_group(0, scene_bg, &[]);
             pass.set_bind_group(1, mat_bg, &[]);
             pass.set_bind_group(2, &self.draw_pool[item.pool_slot].bind_group, &[]);
@@ -2068,7 +1300,7 @@ impl SkinnedMeshPass {
                 continue;
             }
             if !bound_pipeline {
-                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_pipeline(self.shadow_pipeline());
                 pass.set_bind_group(0, light_bg, &[]);
                 bound_pipeline = true;
             }
