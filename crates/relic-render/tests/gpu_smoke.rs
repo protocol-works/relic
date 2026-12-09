@@ -2514,13 +2514,39 @@ fn viewport_pool_renders_and_blits_two_declarative_slots_side_by_side() {
     );
     gpu.queue.submit([enc2.finish()]);
     assert_eq!(pool.total_stats().instances, 1);
+    assert_eq!(pool.active_target_count(), 2);
     pool.evict_unused(0);
-    assert_eq!(pool.slot_count(), 1);
-    assert!(pool.has_slot(1) && !pool.has_slot(2));
+    // Idle eviction releases slot 2's screen-sized offscreen targets while keeping both slots'
+    // compiled pipelines warm in the pool.
+    assert_eq!(pool.slot_count(), 2);
+    assert_eq!(pool.active_target_count(), 1);
+    assert!(pool.has_slot(1) && pool.has_slot(2));
+    assert!(pool.has_slot_targets(1) && !pool.has_slot_targets(2));
+    assert!(
+        pool.viewport(2)
+            .is_some_and(|vp| vp.target().is_none() && !vp.has_targets())
+    );
+
+    // Re-encoding evicted slot 2 reallocates its targets cleanly using the warm pipelines.
+    let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+    pool.encode_slot(
+        2,
+        &gpu.device,
+        &gpu.queue,
+        &mut enc3,
+        right_scene,
+        &right_cam,
+        (slot_w, slot_h),
+        dst_format,
+    );
+    gpu.queue.submit([enc3.finish()]);
+    assert_eq!(pool.active_target_count(), 2);
+    assert!(pool.has_slot_targets(2));
 
     // release_gpu drops all GPU viewports cleanly.
     pool.release_gpu();
     assert_eq!(pool.slot_count(), 0);
+    assert_eq!(pool.active_target_count(), 0);
     assert_eq!(pool.slot_stats(1), None);
     assert_eq!(pool.total_stats(), RenderStats::default());
 }

@@ -139,9 +139,27 @@ impl EmbeddedViewport {
         &mut self.renderer
     }
 
-    /// Currently allocated [`OffscreenTarget`], if at least one frame has been encoded.
+    /// Currently allocated [`OffscreenTarget`], if screen-sized offscreen targets are resident.
     pub fn target(&self) -> Option<&OffscreenTarget> {
         self.surface.as_ref().map(|(t, _)| t)
+    }
+
+    /// Returns `true` when screen-sized offscreen render targets are currently resident (i.e. at
+    /// least one frame has been encoded since creation or the last [`Self::release_targets`]).
+    #[inline]
+    pub fn has_targets(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    /// Releases screen-sized offscreen color, MSAA, depth, and post-processing target textures
+    /// while keeping all compiled [`Renderer`], [`BlitPass`], and [`EffectComposer`] GPU
+    /// pipelines warm for zero-stall re-entry on the next [`Self::encode_frame`].
+    pub fn release_targets(&mut self) {
+        self.surface = None;
+        if let Some(composer) = &mut self.composer {
+            composer.release_targets();
+        }
+        self.renderer.release_transient_targets();
     }
 
     /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`) in the optimal mode
@@ -397,16 +415,35 @@ impl ViewportPool {
             .unwrap_or(self.default_post_config)
     }
 
-    /// Number of GPU-allocated viewport slots currently held in the pool.
+    /// Number of GPU-allocated viewport slots currently held in the pool (including idle slots
+    /// whose screen-sized render targets were released via [`Self::evict_unused`] while keeping
+    /// compiled pipelines warm).
     #[inline]
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Number of viewport slots currently holding resident screen-sized offscreen render targets.
+    #[inline]
+    pub fn active_target_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|entry| entry.viewport.has_targets())
+            .count()
     }
 
     /// Returns `true` if `slot` currently holds an allocated [`EmbeddedViewport`].
     #[inline]
     pub fn has_slot(&self, slot: u32) -> bool {
         self.slots.contains_key(&slot)
+    }
+
+    /// Returns `true` if `slot` currently holds resident screen-sized offscreen render targets.
+    #[inline]
+    pub fn has_slot_targets(&self, slot: u32) -> bool {
+        self.slots
+            .get(&slot)
+            .is_some_and(|entry| entry.viewport.has_targets())
     }
 
     /// Read-only access to `slot`'s [`EmbeddedViewport`], if already allocated on the GPU.
@@ -441,13 +478,17 @@ impl ViewportPool {
         }
     }
 
-    /// Evicts every GPU viewport slot that has not been encoded within the last `max_idle_frames`
-    /// frames (`frame - last_used_frame > max_idle_frames`).
+    /// Releases screen-sized offscreen render targets on every viewport slot that has not been
+    /// encoded within the last `max_idle_frames` frames (`frame - last_used_frame > max_idle_frames`),
+    /// while keeping each slot's compiled [`Renderer`], [`BlitPass`], and [`EffectComposer`]
+    /// pipelines warm for instant re-entry (use [`Self::release_gpu`] to drop slots completely).
     pub fn evict_unused(&mut self, max_idle_frames: u64) {
         let current_frame = self.frame;
-        self.slots.retain(|_, entry| {
-            current_frame.saturating_sub(entry.last_used_frame) <= max_idle_frames
-        });
+        for entry in self.slots.values_mut() {
+            if current_frame.saturating_sub(entry.last_used_frame) > max_idle_frames {
+                entry.viewport.release_targets();
+            }
+        }
     }
 
     /// Lazily allocates/resizes `slot` to `pixel_size` and encodes `scene` from `camera` (including
@@ -746,11 +787,46 @@ mod tests {
         gpu.queue.submit([enc2.finish()]);
         {
             let vp = pool.viewport_mut(&gpu.device, 1);
+            assert!(vp.has_targets());
             assert!(vp.renderer().has_shadow_atlas());
             assert!(vp.renderer().has_transmission_grab());
-            vp.renderer_mut().release_transient_targets();
+            assert!(
+                vp.composer
+                    .as_ref()
+                    .is_some_and(EffectComposer::has_active_targets)
+            );
+            vp.release_targets();
+            assert!(!vp.has_targets());
             assert!(!vp.renderer().has_shadow_atlas());
             assert!(!vp.renderer().has_transmission_grab());
+            let comp = vp.composer.as_ref().expect("warm composer retained");
+            assert!(!comp.has_active_targets());
+            assert_eq!((comp.width(), comp.height()), (1, 1));
+            assert_eq!(comp.estimated_post_attachment_bytes(), 0);
+        }
+
+        // Re-encoding after warm target release reallocates targets and restores active status.
+        let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            1,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc3,
+            &plain_scene,
+            &cam,
+            (w, h),
+            pool.formats().color,
+        );
+        gpu.queue.submit([enc3.finish()]);
+        {
+            let vp = pool.viewport(1).expect("slot 1");
+            assert!(vp.has_targets());
+            assert!(vp.renderer().has_shadow_atlas());
+            assert!(vp.renderer().has_transmission_grab());
+            let comp = vp.composer.as_ref().expect("composer active again");
+            assert!(comp.has_active_targets());
+            assert_eq!((comp.width(), comp.height()), (w, h));
         }
     }
 }

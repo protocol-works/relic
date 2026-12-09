@@ -12,7 +12,7 @@ mod wgsl;
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
@@ -20,17 +20,13 @@ use relic_core::{Aabb, Camera};
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
-use crate::ibl::{DummyIbl, IblEnvironment, sampled_cube_entry};
+use crate::ibl::IblEnvironment;
 use crate::mesh::{
     INSTANCE_ATTRS, InstanceData, Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey,
-    SceneLighting,
+    SceneLighting, SharedMeshResources,
 };
 use crate::post::OUTLINE_MASK_FORMAT;
-use crate::shadow::{
-    MAX_SHADOW_MAPS, create_depth_texture, create_shadow_comparison_sampler,
-    record_depth_clear_pass,
-};
-use crate::texture::{DefaultTextures, sampled_texture_entry};
+use crate::shadow::MAX_SHADOW_MAPS;
 
 /// Static carrier vertex storing normalized `[0.0..=1.0]` `(u, v)` surface coordinates (8 bytes).
 #[repr(C)]
@@ -134,16 +130,10 @@ pub struct VatMeshPass {
     shadow_cull_pipeline: OnceLock<wgpu::RenderPipeline>,
     shadow_double_sided_pipeline: OnceLock<wgpu::RenderPipeline>,
     outline_mask_pipeline: OnceLock<wgpu::RenderPipeline>,
-    scene_bgl: wgpu::BindGroupLayout,
+    shared: Arc<SharedMeshResources>,
     vat_bgl: wgpu::BindGroupLayout,
-    defaults: DefaultTextures,
-    dummy_ibl: DummyIbl,
-    _dummy_shadow_texture: wgpu::Texture,
-    dummy_shadow_view: wgpu::TextureView,
-    dummy_shadow_sampler: wgpu::Sampler,
-    dummy_shadow_init_cmd: Option<wgpu::CommandBuffer>,
     uniform_buf: wgpu::Buffer,
-    default_scene_bg: wgpu::BindGroup,
+    default_scene_bg: OnceLock<wgpu::BindGroup>,
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
     shadow_slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
@@ -164,38 +154,14 @@ impl VatMeshPass {
     /// pipelines, and the silhouette selection-outline pipeline are compiled lazily on first draw
     /// so scenes without VAT meshes incur zero VAT shader/pipeline startup cost.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-vat-scene-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_cube_entry(4),
-                sampled_cube_entry(5),
-                sampled_texture_entry(6),
-                sampled_texture_entry(7),
-            ],
-        });
+        Self::with_shared_resources(device, formats, Arc::new(SharedMeshResources::new(device)))
+    }
+
+    pub(crate) fn with_shared_resources(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        shared: Arc<SharedMeshResources>,
+    ) -> Self {
         let vat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-vat-source-bgl"),
             entries: &[
@@ -217,12 +183,13 @@ impl VatMeshPass {
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
         });
 
-        let defaults = DefaultTextures::from_device(device);
-        let dummy_ibl = DummyIbl::new(device);
-
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-vat-pbr-pl"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout), Some(&vat_bgl)],
+            bind_group_layouts: &[
+                Some(&shared.scene_bgl),
+                Some(&shared.defaults.layout),
+                Some(&vat_bgl),
+            ],
             immediate_size: 0,
         });
         let aux_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -235,58 +202,6 @@ impl VatMeshPass {
             label: Some("relic-vat-scene-ub"),
             contents: bytemuck::bytes_of(&MeshUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let (dummy_shadow_texture, dummy_shadow_view) =
-            create_depth_texture(device, "relic-vat-dummy-shadow", 1);
-        let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
-        let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-vat-dummy-shadow-init"),
-        });
-        record_depth_clear_pass(
-            &mut init_enc,
-            &dummy_shadow_view,
-            "relic-vat-dummy-shadow-clear",
-        );
-        let dummy_shadow_init_cmd = Some(init_enc.finish());
-
-        let default_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-vat-default-scene-bg"),
-            layout: &scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&dummy_shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.irradiance_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.prefiltered_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.brdf_lut_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
-                },
-            ],
         });
 
         let shadow_slot_buffers = std::array::from_fn(|i| {
@@ -342,16 +257,10 @@ impl VatMeshPass {
             shadow_cull_pipeline: OnceLock::new(),
             shadow_double_sided_pipeline: OnceLock::new(),
             outline_mask_pipeline: OnceLock::new(),
-            scene_bgl,
+            shared,
             vat_bgl,
-            defaults,
-            dummy_ibl,
-            _dummy_shadow_texture: dummy_shadow_texture,
-            dummy_shadow_view,
-            dummy_shadow_sampler,
-            dummy_shadow_init_cmd,
             uniform_buf,
-            default_scene_bg,
+            default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             use_lit_scene_bg: false,
             shadow_slot_buffers,
@@ -364,6 +273,13 @@ impl VatMeshPass {
             instance_capacity,
             instance_count: 0,
         }
+    }
+
+    fn default_scene_bg(&self) -> &wgpu::BindGroup {
+        self.default_scene_bg.get_or_init(|| {
+            self.shared
+                .create_default_scene_bg("relic-vat-default-scene-bg", &self.uniform_buf)
+        })
     }
 
     /// Number of lazily-compiled render pipelines (out of 12 PBR + 2 shadow + 1 outline).
@@ -587,12 +503,8 @@ impl VatMeshPass {
         self.source_pool.len()
     }
 
-    fn flush_fallback_init(&mut self, queue: &wgpu::Queue) {
-        self.defaults.ensure_uploaded(queue);
-        self.dummy_ibl.ensure_initialized(queue);
-        if let Some(cmd) = self.dummy_shadow_init_cmd.take() {
-            queue.submit([cmd]);
-        }
+    fn flush_fallback_init(&self, queue: &wgpu::Queue) {
+        self.shared.flush_fallback_init(queue);
     }
 
     fn ensure_instance_capacity(&mut self, device: &wgpu::Device, needed: usize) {
@@ -743,13 +655,13 @@ impl VatMeshPass {
         lighting: &Lighting,
         instances: &[InstanceData],
     ) -> u32 {
+        let _ = self.default_scene_bg();
         self.flush_fallback_init(queue);
         self.ensure_instance_capacity(device, instances.len());
         let scene_lighting = SceneLighting::from_legacy(lighting);
         let uniforms = MeshUniforms::from_scene_lighting(camera, &scene_lighting);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         self.use_lit_scene_bg = false;
-        let _ = (&self.dummy_shadow_view, &self.dummy_shadow_sampler);
 
         if !instances.is_empty() {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
@@ -777,7 +689,6 @@ impl VatMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
-        self.flush_fallback_init(queue);
         self.ensure_instance_capacity(device, instances.len());
 
         let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
@@ -795,14 +706,18 @@ impl VatMeshPass {
                 env.prefiltered_view(),
                 env.brdf_lut_view(),
             ),
-            None => (
-                self.dummy_ibl.sampler(),
-                self.dummy_ibl.irradiance_view(),
-                self.dummy_ibl.prefiltered_view(),
-                self.dummy_ibl.brdf_lut_view(),
-            ),
+            None => {
+                let dummy_ibl = self.shared.dummy_ibl();
+                (
+                    dummy_ibl.sampler(),
+                    dummy_ibl.irradiance_view(),
+                    dummy_ibl.prefiltered_view(),
+                    dummy_ibl.brdf_lut_view(),
+                )
+            }
         };
-        let active_grab = grab_view.unwrap_or_else(|| self.dummy_ibl.grab_view());
+        let active_grab = grab_view.unwrap_or_else(|| self.shared.dummy_ibl().grab_view());
+        self.flush_fallback_init(queue);
 
         let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
             key.matches(
@@ -818,7 +733,7 @@ impl VatMeshPass {
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-vat-lit-scene-bg"),
-                layout: &self.scene_bgl,
+                layout: &self.shared.scene_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -925,11 +840,11 @@ impl VatMeshPass {
         let scene_bg = if self.use_lit_scene_bg {
             self.cached_lit_scene_bg
                 .as_ref()
-                .map_or(&self.default_scene_bg, |(_, bg)| bg)
+                .map_or_else(|| self.default_scene_bg(), |(_, bg)| bg)
         } else {
-            &self.default_scene_bg
+            self.default_scene_bg()
         };
-        let mat_bg = material_bg.unwrap_or_else(|| self.defaults.bind_group());
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.defaults.bind_group());
 
         pass.set_pipeline(self.pipeline(key));
         pass.set_bind_group(0, scene_bg, &[]);

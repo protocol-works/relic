@@ -18,7 +18,7 @@ use super::{
 use crate::mesh::{InstanceData, MeshPipelineKey};
 use crate::shadow::MAX_SHADOW_MAPS;
 use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
-use crate::vat::{VatCarrierKey, VatUniforms};
+use crate::vat::{VatCarrierKey, VatMeshPass, VatUniforms};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct VideoVatCacheKey {
@@ -382,7 +382,13 @@ impl Renderer {
                         continue;
                     };
                     let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
-                    self.vat_pass.ensure_carrier_stamped(device, carrier, frame);
+                    let formats = self.formats;
+                    let shared = Arc::clone(self.mesh_shared.resources());
+                    self.vat_pass
+                        .get_or_insert_with(|| {
+                            VatMeshPass::with_shared_resources(device, formats, shared)
+                        })
+                        .ensure_carrier_stamped(device, carrier, frame);
                     if let Some(wb) = world_aabb {
                         caster_bounds.add_aabb(wb);
                     }
@@ -426,7 +432,11 @@ impl Renderer {
                 continue;
             };
             let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
-            self.vat_pass.ensure_carrier_stamped(device, carrier, frame);
+            let formats = self.formats;
+            let shared = Arc::clone(self.mesh_shared.resources());
+            self.vat_pass
+                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared))
+                .ensure_carrier_stamped(device, carrier, frame);
 
             self.stats.instances += 1;
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
@@ -612,6 +622,10 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
+        if self.vat_state.sources.is_empty() {
+            return;
+        }
+        let formats = self.formats;
         for (slot, &(key, uniforms)) in self.vat_state.sources.iter().enumerate() {
             let view_opt = match key {
                 ResolvedVatSourceKey::SceneTexture { content_id, .. } => {
@@ -620,15 +634,22 @@ impl Renderer {
                 ResolvedVatSourceKey::VideoCache(idx) => self.video_vat_cache.view(idx),
             };
             if let Some(view) = view_opt {
+                let shared = Arc::clone(self.mesh_shared.resources());
                 self.vat_pass
+                    .get_or_insert_with(|| {
+                        VatMeshPass::with_shared_resources(device, formats, shared)
+                    })
                     .prepare_source_slot(device, queue, slot, uniforms, view);
             }
         }
     }
 
     pub(super) fn draw_vat(&self, pass: &mut wgpu::RenderPass<'_>, draw: &VatDraw) {
+        let Some(vat_pass) = &self.vat_pass else {
+            return;
+        };
         let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
-        self.vat_pass.draw_styled(
+        vat_pass.draw_styled(
             pass,
             draw.carrier,
             draw.source_slot,

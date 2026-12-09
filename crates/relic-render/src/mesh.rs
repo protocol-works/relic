@@ -10,6 +10,7 @@
 //! draw call.
 
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
@@ -17,13 +18,10 @@ use relic_core::{Camera, MeshData, Transform};
 pub use relic_core::{Material, StandardMaterial};
 use wgpu::util::DeviceExt;
 
-use crate::context::{TargetFormats, color_target, uniform_entry};
-use crate::ibl::{DummyIbl, IblEnvironment, sampled_cube_entry};
-use crate::shadow::{
-    GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, create_depth_texture,
-    create_shadow_comparison_sampler, record_depth_clear_pass,
-};
-use crate::texture::{DefaultTextures, sampled_texture_entry};
+use crate::context::TargetFormats;
+use crate::ibl::IblEnvironment;
+use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE};
+use crate::texture::DefaultTextures;
 
 /// Maximum number of simultaneous dynamic lights evaluated per fragment in [`InstancedMeshPass`]
 /// and [`crate::SkinnedMeshPass`].
@@ -77,6 +75,7 @@ impl GpuBlendMode {
         }
     }
 
+    #[cfg(test)]
     const fn from_index(idx: usize) -> Self {
         match idx {
             0 => Self::Opaque,
@@ -142,6 +141,7 @@ impl MeshPipelineKey {
         blend_i * 4 + dw_i * 2 + ds_i
     }
 
+    #[cfg(test)]
     pub(crate) const fn from_index(idx: usize) -> Self {
         let blend = GpuBlendMode::from_index(idx / 4);
         let dw_i = (idx / 2) % 2;
@@ -840,7 +840,10 @@ impl MeshUniforms {
     }
 }
 
+mod shared;
 pub(crate) mod wgsl;
+
+pub(crate) use shared::{SharedMeshPipelines, SharedMeshResources};
 
 pub(crate) const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
@@ -890,25 +893,18 @@ impl SceneBindGroupKey {
 }
 
 /// Draws up to `capacity` [`InstanceData`] transforms of a [`MeshData`] with multi-light PBR
-/// shading, PCF shadow sampling, 4-slot material textures, and 12 pre-built blend/depth/cull
+/// shading, PCF shadow sampling, 4-slot material textures, and 12 on-demand blend/depth/cull
 /// pipeline permutations.
 #[derive(Debug)]
 pub struct InstancedMeshPass {
-    pipelines: [wgpu::RenderPipeline; 12],
-    scene_bgl: wgpu::BindGroupLayout,
-    defaults: DefaultTextures,
-    dummy_ibl: DummyIbl,
-    _dummy_shadow_texture: wgpu::Texture,
-    dummy_shadow_view: wgpu::TextureView,
-    dummy_shadow_sampler: wgpu::Sampler,
-    dummy_shadow_init_cmd: Option<wgpu::CommandBuffer>,
+    shared: Arc<SharedMeshPipelines>,
     vertex_buf: wgpu::Buffer,
     vertex_capacity: usize,
     index_buf: wgpu::Buffer,
     index_count: u32,
     instance_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
-    default_scene_bg: wgpu::BindGroup,
+    default_scene_bg: OnceLock<wgpu::BindGroup>,
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
     capacity: usize,
@@ -923,102 +919,20 @@ impl InstancedMeshPass {
         mesh: &MeshData,
         capacity: usize,
     ) -> Self {
-        let mesh_wgsl = wgsl::build_mesh_wgsl();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-mesh-shader"),
-            source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
-        });
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-mesh-scene-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_cube_entry(4),
-                sampled_cube_entry(5),
-                sampled_texture_entry(6),
-                sampled_texture_entry(7),
-            ],
-        });
-        let defaults = DefaultTextures::from_device(device);
-        let dummy_ibl = DummyIbl::new(device);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-mesh-pl"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout)],
-            immediate_size: 0,
-        });
-        let buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VERTEX_ATTRS,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<InstanceData>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &INSTANCE_ATTRS,
-            }),
-        ];
-        let pipelines = std::array::from_fn(|i| {
-            let key = MeshPipelineKey::from_index(i);
-            let compare = if key.depth_write {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
-            let cull_mode = if key.double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-mesh-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(formats.color, key.blend.to_blend_state()),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: formats.depth_state(key.depth_write, compare),
-                multisample: formats.multisample(),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
+        Self::with_shared(
+            device,
+            Arc::new(SharedMeshPipelines::new(device, formats)),
+            mesh,
+            capacity,
+        )
+    }
 
+    pub(crate) fn with_shared(
+        device: &wgpu::Device,
+        shared: Arc<SharedMeshPipelines>,
+        mesh: &MeshData,
+        capacity: usize,
+    ) -> Self {
         let gpu_verts: Vec<GpuVertex> = if mesh.vertices.is_empty() {
             vec![GpuVertex::zeroed()]
         } else {
@@ -1061,79 +975,33 @@ impl InstancedMeshPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let (dummy_shadow_texture, dummy_shadow_view) =
-            create_depth_texture(device, "relic-mesh-dummy-shadow", 1);
-        let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
-        let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-mesh-dummy-shadow-init"),
-        });
-        record_depth_clear_pass(
-            &mut init_enc,
-            &dummy_shadow_view,
-            "relic-mesh-dummy-shadow-clear",
-        );
-        let dummy_shadow_init_cmd = Some(init_enc.finish());
-
-        let default_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-mesh-default-scene-bg"),
-            layout: &scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&dummy_shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.irradiance_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.prefiltered_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.brdf_lut_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
-                },
-            ],
-        });
-
         Self {
-            pipelines,
-            scene_bgl,
-            defaults,
-            dummy_ibl,
-            _dummy_shadow_texture: dummy_shadow_texture,
-            dummy_shadow_view,
-            dummy_shadow_sampler,
-            dummy_shadow_init_cmd,
+            shared,
             vertex_buf,
             vertex_capacity,
             index_buf,
             index_count: mesh.indices.len() as u32,
             instance_buf,
             uniform_buf,
-            default_scene_bg,
+            default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             use_lit_scene_bg: false,
             capacity,
             count: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_shared(&mut self, shared: Arc<SharedMeshPipelines>) {
+        self.shared = shared;
+    }
+
+    fn default_scene_bg(&self) -> &wgpu::BindGroup {
+        self.default_scene_bg.get_or_init(|| {
+            self.shared
+                .resources()
+                .create_default_scene_bg("relic-mesh-default-scene-bg", &self.uniform_buf)
+        })
     }
 
     /// Convenience constructor for instanced unit boxes ([`MeshData::unit_box`]).
@@ -1254,15 +1122,11 @@ impl InstancedMeshPass {
     /// Shared `@group(1)` [`DefaultTextures`] owned by this pass.
     #[inline]
     pub fn default_textures(&self) -> &DefaultTextures {
-        &self.defaults
+        &self.shared.resources().defaults
     }
 
-    fn flush_fallback_init(&mut self, queue: &wgpu::Queue) {
-        self.defaults.ensure_uploaded(queue);
-        self.dummy_ibl.ensure_initialized(queue);
-        if let Some(cmd) = self.dummy_shadow_init_cmd.take() {
-            queue.submit([cmd]);
-        }
+    fn flush_fallback_init(&self, queue: &wgpu::Queue) {
+        self.shared.resources().flush_fallback_init(queue);
     }
 
     /// Uploads camera, single-sun legacy [`Lighting`], and instances (extra instances beyond
@@ -1274,12 +1138,12 @@ impl InstancedMeshPass {
         lighting: &Lighting,
         instances: &[InstanceData],
     ) -> u32 {
+        let _ = self.default_scene_bg();
         self.flush_fallback_init(queue);
         let scene_lighting = SceneLighting::from_legacy(lighting);
         let uniforms = MeshUniforms::from_scene_lighting(camera, &scene_lighting);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         self.use_lit_scene_bg = false;
-        let _ = (&self.dummy_shadow_view, &self.dummy_shadow_sampler);
 
         let n = instances.len().min(self.capacity);
         if n > 0 {
@@ -1335,7 +1199,6 @@ impl InstancedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
-        self.flush_fallback_init(queue);
         self.ensure_capacity(device, instances.len());
 
         let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
@@ -1353,14 +1216,19 @@ impl InstancedMeshPass {
                 env.prefiltered_view(),
                 env.brdf_lut_view(),
             ),
-            None => (
-                self.dummy_ibl.sampler(),
-                self.dummy_ibl.irradiance_view(),
-                self.dummy_ibl.prefiltered_view(),
-                self.dummy_ibl.brdf_lut_view(),
-            ),
+            None => {
+                let dummy_ibl = self.shared.resources().dummy_ibl();
+                (
+                    dummy_ibl.sampler(),
+                    dummy_ibl.irradiance_view(),
+                    dummy_ibl.prefiltered_view(),
+                    dummy_ibl.brdf_lut_view(),
+                )
+            }
         };
-        let active_grab = grab_view.unwrap_or_else(|| self.dummy_ibl.grab_view());
+        let active_grab =
+            grab_view.unwrap_or_else(|| self.shared.resources().dummy_ibl().grab_view());
+        self.flush_fallback_init(queue);
 
         let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
             key.matches(
@@ -1376,7 +1244,7 @@ impl InstancedMeshPass {
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-mesh-lit-scene-bg"),
-                layout: &self.scene_bgl,
+                layout: &self.shared.resources().scene_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -1455,13 +1323,13 @@ impl InstancedMeshPass {
         let scene_bg = if self.use_lit_scene_bg {
             self.cached_lit_scene_bg
                 .as_ref()
-                .map_or(&self.default_scene_bg, |(_, bg)| bg)
+                .map_or_else(|| self.default_scene_bg(), |(_, bg)| bg)
         } else {
-            &self.default_scene_bg
+            self.default_scene_bg()
         };
-        let mat_bg = material_bg.unwrap_or_else(|| self.defaults.bind_group());
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.resources().defaults.bind_group());
 
-        pass.set_pipeline(&self.pipelines[key.index()]);
+        pass.set_pipeline(self.shared.pipeline(key));
         pass.set_bind_group(0, scene_bg, &[]);
         pass.set_bind_group(1, mat_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
@@ -1506,7 +1374,7 @@ impl InstancedMeshPass {
         if start >= end || self.index_count == 0 {
             return;
         }
-        let mat_bg = material_bg.unwrap_or_else(|| self.defaults.bind_group());
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.resources().defaults.bind_group());
         pass.set_bind_group(0, slot_bind_group, &[]);
         pass.set_bind_group(1, mat_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));

@@ -18,6 +18,7 @@
 //!   refraction.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
@@ -303,7 +304,26 @@ pub struct DummyIbl {
     _grab_tex: wgpu::Texture,
     grab_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    init_cmd: Option<wgpu::CommandBuffer>,
+    init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
+}
+
+fn clear_black_pass(encoder: &mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureView) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 }
 
 impl DummyIbl {
@@ -319,44 +339,10 @@ impl DummyIbl {
         for face in 0..CUBE_FACES {
             let irr_face =
                 create_cube_face_mip_view(&irradiance_tex, "relic-dummy-irr-face", face, 0);
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-dummy-irr-clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &irr_face,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
+            clear_black_pass(&mut encoder, "relic-dummy-irr-clear", &irr_face);
             let pref_face =
                 create_cube_face_mip_view(&prefiltered_tex, "relic-dummy-pref-face", face, 0);
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-dummy-pref-clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &pref_face,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
+            clear_black_pass(&mut encoder, "relic-dummy-pref-clear", &pref_face);
         }
 
         let grab_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -377,24 +363,7 @@ impl DummyIbl {
             label: Some("relic-dummy-transmission-grab-view"),
             ..Default::default()
         });
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-dummy-grab-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &grab_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
+        clear_black_pass(&mut encoder, "relic-dummy-grab-clear", &grab_view);
 
         let sampler = create_trilinear_clamp_sampler(device, "relic-dummy-ibl-sampler");
 
@@ -408,13 +377,21 @@ impl DummyIbl {
             _grab_tex: grab_tex,
             grab_view,
             sampler,
-            init_cmd: Some(encoder.finish()),
+            init_cmd: Mutex::new(Some(encoder.finish())),
         }
     }
 
     /// Flushes the one-time BRDF LUT bake and dummy cubemap/grab clears onto `queue`.
     pub fn ensure_initialized(&mut self, queue: &wgpu::Queue) {
-        if let Some(cmd) = self.init_cmd.take() {
+        self.ensure_initialized_shared(queue);
+    }
+
+    pub(crate) fn ensure_initialized_shared(&self, queue: &wgpu::Queue) {
+        let cmd = match self.init_cmd.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(cmd) = cmd {
             queue.submit([cmd]);
         }
     }

@@ -1024,33 +1024,6 @@ fn create_2d_attachment(
     (tex, view)
 }
 
-fn create_2d_depth_attachment(
-    device: &wgpu::Device,
-    label: &str,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor {
-        label: Some(label),
-        ..Default::default()
-    });
-    (tex, view)
-}
-
 fn create_fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -1092,8 +1065,10 @@ fn create_fullscreen_pipeline(
 /// mapping, and FXAA 3.11 anti-aliasing into any output target or swapchain view.
 #[derive(Debug)]
 pub struct EffectComposer {
+    device: wgpu::Device,
     config: PostProcessConfig,
     hdr_target: OffscreenTarget,
+    targets_released: bool,
     linear_sampler: wgpu::Sampler,
     ssao_1x: OnceLock<SsaoPipelines>,
     ssao_msaa: OnceLock<SsaoPipelines>,
@@ -1362,8 +1337,10 @@ impl EffectComposer {
         };
 
         Self {
+            device: device.clone(),
             config,
             hdr_target,
+            targets_released: false,
             linear_sampler,
             ssao_1x: OnceLock::new(),
             ssao_msaa: OnceLock::new(),
@@ -1679,7 +1656,7 @@ impl EffectComposer {
         let (outline_mask_tex, outline_mask_view) =
             create_2d_attachment(device, "relic-outline-mask", w, h, OUTLINE_MASK_FORMAT);
         let (outline_depth_tex, outline_depth_view) =
-            create_2d_depth_attachment(device, "relic-outline-depth", w, h);
+            create_2d_attachment(device, "relic-outline-depth", w, h, DEPTH_FORMAT);
         let _ = self.active_outline_pipelines_mut(device);
         let outline_bgl = if self.hdr_target.samples() > 1 {
             &self
@@ -1822,6 +1799,7 @@ impl EffectComposer {
             formats,
         );
         self.invalidate_attachments(device);
+        self.targets_released = false;
         true
     }
 
@@ -1894,11 +1872,30 @@ impl EffectComposer {
     /// Resizes the HDR target and invalidates cached optional post-processing attachments in
     /// place when `(width, height)` (clamped to `>= 1`) changes. Returns `true` if reallocated.
     pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
+        self.targets_released = false;
         if !self.hdr_target.ensure_size(device, width, height) {
             return false;
         }
         self.invalidate_attachments(device);
         true
+    }
+
+    /// Releases screen-sized HDR, SSAO, Bloom, FXAA, and outline offscreen textures down to a
+    /// minimal `1 × 1` placeholder while keeping all compiled [`wgpu::RenderPipeline`]s, shader
+    /// modules, layouts, samplers, and uniform buffers warm for zero-stall resizing on the next
+    /// [`Self::ensure_size`].
+    pub fn release_targets(&mut self) {
+        let device = self.device.clone();
+        self.hdr_target.ensure_size(&device, 1, 1);
+        self.invalidate_attachments(&device);
+        self.targets_released = true;
+    }
+
+    /// Returns `true` when screen-sized post-processing attachments are resident (i.e. not
+    /// currently shrunk by [`Self::release_targets`]).
+    #[inline]
+    pub fn has_active_targets(&self) -> bool {
+        !self.targets_released
     }
 
     /// Begins the HDR scene render pass on [`Self::hdr_target`], clearing color to `clear` and
