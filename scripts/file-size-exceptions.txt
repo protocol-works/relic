@@ -4,7 +4,6 @@ crates/relic-core/src/assets.rs 5372
 crates/relic-core/src/view.rs 2210
 crates/relic-core/src/world.rs 2503
 crates/relic-physics/src/collide.rs 2102
-crates/relic-render/src/compute.rs 4516
 crates/relic-render/src/ibl.rs 1768
 crates/relic-render/src/mesh.rs 2282
 crates/relic-render/src/post.rs 2906
