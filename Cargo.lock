@@ -1459,6 +1459,7 @@ version = "0.1.0-dev"
 dependencies = [
  "bytemuck",
  "glam",
+ "png",
  "pollster",
  "relic-core",
  "relic-physics",

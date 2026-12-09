@@ -14,7 +14,7 @@
 //! | Module | Crate | GPU? |
 //! |--------|-------|------|
 //! | [`core`] | `relic-core` — `Scene`, declarative `SceneView` / `SceneReconciler` (`scene3d`, `group3d`, `mesh3d`, `vat_mesh3d`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
-//! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, and `SpringCamera` | no |
+//! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, `SpringCamera`, and the `MapControls` / `ArcballControls` / `FlyControls` camera rigs | no |
 //! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
@@ -307,12 +307,13 @@ pub mod prelude {
         unpack_vat_position_texture, vat_carrier_mesh, vat_mesh3d, write_hdr, write_obj,
     };
     pub use relic_physics::{
-        BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,
-        ContactPoint, DistanceJoint, HingeJoint, JointId, MAX_MANIFOLD_POINTS, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, RigidBody, RigidBodyId,
-        SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh,
-        WheelSuspensionSample, closest_point_on_triangle, closest_points_segment_segment,
-        collide_bodies, collide_shapes,
+        ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterMoveResult,
+        ColliderMaterial, ContactManifold, ContactPoint, DistanceJoint, FlyControls, FlyInput,
+        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
+        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
+        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
+        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
+        closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     pub use relic_render::wgpu;
     pub use relic_render::{
