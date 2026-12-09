@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
+
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
 
 - `relic-render` (opt-in `compute`, Geometry-Image Bicubic `GpuSpringCloth` & Anti-Kink Bending):

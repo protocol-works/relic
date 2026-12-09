@@ -144,7 +144,7 @@ drives all of this automatically via `App::with_relic()`, `.with_scene3d(key, bu
    Give dynamic children stable keys such as `("node", i)` (or `("node", entity_id)`) so transforms,
    selection outlines, and hover state survive list edits without spurious hover-leave/enter churn.
 3. **Match Rune's `[patch.crates-io]` block at one `(git URL, rev)` in Rune workspaces:**
-   Standalone `relic` needs zero `[patch.crates-io]` entries (`wgpu ~30.0.1` + `glam 0.29` from
+   Standalone `relic` needs zero `[patch.crates-io]` entries (`wgpu ~30.0.1` + `glam 0.34` from
    crates.io, `wgpu::Features::empty()`). When combining `relic` + `relic-rune` with `rune`, copy
    Rune's exact `[patch.crates-io]` table at the **exact same `(git URL, rev)`** into your consumer
    workspace root `Cargo.toml` (see [`crates/relic-rune/README.md`](../relic-rune/README.md)).

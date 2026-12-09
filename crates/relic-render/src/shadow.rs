@@ -12,6 +12,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bytemuck::{Pod, Zeroable};
+use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3, Vec4};
 use relic_core::{Camera, Projection};
 use wgpu::util::DeviceExt;
@@ -89,7 +90,7 @@ pub fn directional_shadow_matrix(
     let dir = direction_towards_light.normalize_or(Vec3::Y);
     let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let eye = focus_center + dir * (r * 2.0);
-    Mat4::orthographic_rh(-r, r, -r, r, 0.1, r * 4.0) * Mat4::look_at_rh(eye, focus_center, up)
+    directx::orthographic(-r, r, -r, r, 0.1, r * 4.0) * look_at_mat4(eye, focus_center, up)
 }
 
 /// Computes `k = cascades.clamp(1, 4)` logarithmic-uniform Cascaded Shadow Map orthographic
@@ -151,7 +152,7 @@ pub fn csm_directional_matrices(
     let dir = direction_towards_light.normalize_or(Vec3::Y);
     let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     // Fixed-origin light-space basis depending strictly on light direction (invariant to camera pan).
-    let light_basis = Mat4::look_at_rh(dir, Vec3::ZERO, up);
+    let light_basis = look_at_mat4(dir, Vec3::ZERO, up);
     let inv_light_basis = light_basis.inverse();
     let cam_span = (safe_cam_far - raw_near).max(1e-4);
 
@@ -190,9 +191,9 @@ pub fn csm_directional_matrices(
         // Extended Z pullback captures tall off-camera shadow casters upstream along the sun ray.
         let z_pullback = (radius * 3.0).max(40.0);
         let eye = snapped_center + dir * z_pullback;
-        let light_view = Mat4::look_at_rh(eye, snapped_center, up);
+        let light_view = look_at_mat4(eye, snapped_center, up);
         let light_proj =
-            Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.1, z_pullback * 2.0);
+            directx::orthographic(-radius, radius, -radius, radius, 0.1, z_pullback * 2.0);
         matrices.push(light_proj * light_view);
 
         prev_dist = curr_dist;
@@ -207,7 +208,7 @@ pub fn csm_directional_matrices(
 pub fn point_light_shadow_matrices(position: Vec3, near: f32, range: f32) -> [Mat4; 6] {
     let safe_near = near.max(0.05);
     let safe_far = range.max(safe_near + 0.1);
-    let proj = Mat4::perspective_rh(FRAC_PI_2, 1.0, safe_near, safe_far);
+    let proj = directx::perspective(FRAC_PI_2, 1.0, safe_near, safe_far);
     let faces: [(Vec3, Vec3); 6] = [
         (Vec3::X, Vec3::Y),
         (Vec3::NEG_X, Vec3::Y),
@@ -218,7 +219,7 @@ pub fn point_light_shadow_matrices(position: Vec3, near: f32, range: f32) -> [Ma
     ];
     std::array::from_fn(|i| {
         let (dir, up) = faces[i];
-        proj * Mat4::look_at_rh(position, position + dir, up)
+        proj * look_at_mat4(position, position + dir, up)
     })
 }
 
@@ -236,8 +237,7 @@ pub fn spot_shadow_matrix(
     let safe_near = near.max(0.05);
     let safe_far = far.max(safe_near + 0.1);
     let fov = (outer_half_angle * 2.0).clamp(0.05, 3.0);
-    Mat4::perspective_rh(fov, 1.0, safe_near, safe_far)
-        * Mat4::look_at_rh(position, position + dir, up)
+    directx::perspective(fov, 1.0, safe_near, safe_far) * look_at_mat4(position, position + dir, up)
 }
 
 pub(crate) fn create_depth_texture(

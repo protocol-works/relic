@@ -5,6 +5,7 @@
 
 use std::ops::{Deref, DerefMut};
 
+use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3, Vec4};
 
 /// Camera projection mode.
@@ -130,7 +131,7 @@ impl Camera {
 
     /// World → view matrix.
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye, self.target, self.up)
+        look_at_mat4(self.eye, self.target, self.up)
     }
 
     /// View → clip matrix (depth `0..=1`).
@@ -141,7 +142,7 @@ impl Camera {
                 aspect,
                 near,
                 far,
-            } => Mat4::perspective_rh(fov_y_rad, aspect, near, far),
+            } => directx::perspective(fov_y_rad, aspect, near, far),
             Projection::Orthographic {
                 half_height,
                 aspect,
@@ -149,7 +150,7 @@ impl Camera {
                 far,
             } => {
                 let half_w = half_height * aspect;
-                Mat4::orthographic_rh(-half_w, half_w, -half_height, half_height, near, far)
+                directx::orthographic(-half_w, half_w, -half_height, half_height, near, far)
             }
         }
     }
@@ -422,5 +423,47 @@ mod tests {
             cam.project_to_screen(Vec3::new(0.0, 0.0, 2.0), 100.0, 100.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn right_handed_wgpu_clip_depth_maps_near_to_zero_far_to_one_and_y_up() {
+        let (near, far) = (0.25, 25.0);
+        for cam in [
+            PerspectiveCamera::new(1.0, 16.0 / 9.0, near, far)
+                .look_at(Vec3::ZERO, Vec3::NEG_Z)
+                .into_camera(),
+            OrthographicCamera::new(2.0, 16.0 / 9.0, near, far)
+                .look_at(Vec3::ZERO, Vec3::NEG_Z)
+                .into_camera(),
+        ] {
+            let sample_view = cam
+                .view_matrix()
+                .transform_point3(Vec3::new(1.0, 2.0, -3.0));
+            assert!(sample_view.distance(Vec3::new(1.0, 2.0, -3.0)) < 1e-6);
+
+            let near_clip = cam.view_proj() * Vec4::new(0.0, 0.0, -near, 1.0);
+            let near_ndc = near_clip.truncate() / near_clip.w;
+            assert!(
+                near_ndc.z.abs() < 1e-6,
+                "near plane must map to NDC z = 0, got {}",
+                near_ndc.z
+            );
+
+            let far_clip = cam.view_proj() * Vec4::new(0.0, 0.0, -far, 1.0);
+            let far_ndc = far_clip.truncate() / far_clip.w;
+            assert!(
+                (far_ndc.z - 1.0).abs() < 1e-6,
+                "far plane must map to NDC z = 1, got {}",
+                far_ndc.z
+            );
+
+            let up_clip = cam.view_proj() * Vec4::new(0.0, 0.2, -1.0, 1.0);
+            let up_ndc = up_clip.truncate() / up_clip.w;
+            assert!(
+                up_ndc.y > 0.0,
+                "+Y world must map to +Y NDC (no Vulkan Y-flip)"
+            );
+            assert!(up_ndc.z > 0.0 && up_ndc.z < 1.0);
+        }
     }
 }
