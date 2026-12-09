@@ -24,7 +24,7 @@ struct AppState {
     selected: bool,
 }
 
-fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut stage = el()
         .w_full()
         .h_full()
@@ -111,7 +111,7 @@ fn main() {
   orbits, right/middle/Shift-drag pans, scroll wheel zooms). Updating `target` or `distance` from
   `AppState` triggers a smooth damped `SpringCamera::fly_to` automatically.
 - **`.environment_preset(EnvPreset)`** — configures split-sum GPU cubemap IBL and an optional
-  blurred HDR skybox (`EnvPreset::StudioSoftbox`, `SunsetSky`, `NebulaStudio`, or custom `.hdr` maps
+  blurred HDR skybox (`EnvPreset::StudioSoftbox`, `Sunset`, `Nebula`, or custom `.hdr` maps
   via `cx.environment_with`).
 - **`cx.time()`** — returns elapsed seconds for the slot and marks the view as actively animated for
   that frame. Scenes that do not call `cx.time()` automatically rest at `0%` GPU once camera springs
@@ -137,7 +137,7 @@ fn main() {
 | `new THREE.MeshStandardMaterial({ color: 0xffcb52 })` | `StandardMaterial::from_hex(0xffcb52).with_metallic(1.0).with_roughness(0.15)` |
 | `new THREE.MeshPhysicalMaterial({ transmission: 1, ior: 1.52 })` | `PhysicalMaterial::refractive_glass(0xe0f2fe, 1.52, 0.05)` |
 | `useFrame((state) => state.clock.elapsedTime)` | `let t = cx.time();` inside `with_scene3d` (or `RelicConfig::on_tick`) |
-| `useMemo(() => buildGeometry(), [])` | `Geometry::custom(cx.mesh_with("terrain", \|\| build_mesh_data()))` |
+| `useMemo(() => buildGeometry(), [])` | `Geometry::from_shared(cx.mesh_with("terrain", \|\| build_mesh_data()))` |
 | `useLoader(TextureLoader, ...)` / procedural texture | `cx.texture_with("albedo", \|\| Texture2D::from_rgba8(w, h, bytes))` |
 | `<Html position={[0, 1, 0]}>` | `anchor_pin(scene_anchor("main", "node", Vec3::Y), [dx, dy], \|proj\| ...)` |
 | `<EffectComposer><Bloom /><SSAO /></EffectComposer>` | Enabled by default (`4×` MSAA + HDR Bloom/SSAO/ACES/FXAA); override via `.post_processing(...)` |

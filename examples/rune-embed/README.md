@@ -27,7 +27,7 @@ struct AppState {
     selected: usize,
 }
 
-fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     el().w_full()
         .h_full()
         .with_scene3d("main", |s: &AppState, cx| {

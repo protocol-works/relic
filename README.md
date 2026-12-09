@@ -92,7 +92,7 @@ struct AppState {
     selected: usize,
 }
 
-fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut stage = el()
         .w_full()
         .h_full()

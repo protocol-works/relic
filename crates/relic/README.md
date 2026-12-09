@@ -49,7 +49,7 @@ fn scene_view(s: &ViewerState, cx: &mut Cx3d<'_>) -> SceneView<ViewerState> {
         .child(
             mesh3d(
                 "pedestal",
-                Geometry::custom(custom_pedestal),
+                Geometry::from_shared(custom_pedestal),
                 StandardMaterial::obsidian().with_albedo_map(checker),
             )
             .xyz(0.0, -0.75, 0.0),
