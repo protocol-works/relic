@@ -11,13 +11,17 @@ const MAX_TREE_DEPTH: u32 = 48;
 const TRAVERSAL_STACK_CAP: usize = 64;
 const SLAB_PAD_EPS: f32 = 2e-6;
 
+/// Flat pre-order BVH node stored inside [`TriMeshBvh`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct TriBvhNode {
-    aabb: Aabb,
-    /// Internal node (`tri_count == 0`): right-child index in `nodes` (left child is `node_idx + 1`).
-    /// Leaf node (`tri_count > 0`): starting index in `tris`.
-    right_or_first: u32,
-    tri_count: u32,
+pub struct TriBvhNode {
+    /// Tight bounding box enclosing all triangles in this subtree.
+    pub aabb: Aabb,
+    /// Internal node (`tri_count == 0`): right-child index in [`TriMeshBvh::nodes`]
+    /// (left child is `node_idx + 1`).
+    /// Leaf node (`tri_count > 0`): starting index in [`TriMeshBvh::triangles`].
+    pub right_or_first: u32,
+    /// Number of contiguous triangles in [`TriMeshBvh::triangles`] (`0` for internal nodes).
+    pub tri_count: u32,
 }
 
 /// Pre-extracted local-space triangle stored in leaf order inside [`TriMeshBvh`].
@@ -176,7 +180,7 @@ impl TriMeshBvh {
         if mesh.vertices.is_empty() || tri_cap == 0 {
             return Self::default();
         }
-        let mut build_tris = Vec::with_capacity(tri_cap);
+        let mut tris = Vec::with_capacity(tri_cap);
         for (face_idx, idx_tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
             let (Some(va), Some(vb), Some(vc)) = (
                 mesh.vertices.get(idx_tri[0] as usize),
@@ -191,18 +195,34 @@ impl TriMeshBvh {
             if !(a.is_finite() && b.is_finite() && c.is_finite()) {
                 continue;
             }
+            tris.push(CachedTriangle {
+                face_index: face_idx as u32,
+                a,
+                b,
+                c,
+            });
+        }
+        Self::from_triangles(tris)
+    }
+
+    /// Builds a 12-bin SAH hierarchy directly from pre-extracted (local- or world-space)
+    /// [`CachedTriangle`] records, skipping any triangle with non-finite vertex coordinates.
+    pub fn from_triangles(tris: Vec<CachedTriangle>) -> Self {
+        if tris.is_empty() {
+            return Self::default();
+        }
+        let mut build_tris = Vec::with_capacity(tris.len());
+        for tri in tris {
+            if !(tri.a.is_finite() && tri.b.is_finite() && tri.c.is_finite()) {
+                continue;
+            }
             build_tris.push(BuildTri {
-                tri: CachedTriangle {
-                    face_index: face_idx as u32,
-                    a,
-                    b,
-                    c,
-                },
+                tri,
                 aabb: Aabb {
-                    min: a.min(b).min(c),
-                    max: a.max(b).max(c),
+                    min: tri.a.min(tri.b).min(tri.c),
+                    max: tri.a.max(tri.b).max(tri.c),
                 },
-                centroid: (a + b + c) * (1.0 / 3.0),
+                centroid: (tri.a + tri.b + tri.c) * (1.0 / 3.0),
             });
         }
         if build_tris.is_empty() {
@@ -214,6 +234,19 @@ impl TriMeshBvh {
         };
         bvh.build_recursive(&mut build_tris, 1);
         bvh
+    }
+
+    /// Flat pre-order SAH node array (`nodes[0]` is the root; internal left child is `idx + 1` and
+    /// right child is [`TriBvhNode::right_or_first`]).
+    #[inline]
+    pub fn nodes(&self) -> &[TriBvhNode] {
+        &self.nodes
+    }
+
+    /// Leaf-ordered [`CachedTriangle`] slice referenced by leaf [`TriBvhNode`] ranges.
+    #[inline]
+    pub fn triangles(&self) -> &[CachedTriangle] {
+        &self.tris
     }
 
     /// Whether this hierarchy contains zero triangles.
@@ -560,4 +593,51 @@ fn partition_median_fallback(tris: &mut [BuildTri], bounds_extent: Vec3) -> usiz
             .then_with(|| a.tri.face_index.cmp(&b.tri.face_index))
     });
     tris.len() / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relic_core::sphere_mesh;
+
+    #[test]
+    fn from_triangles_exposes_valid_preorder_nodes_and_leaf_ranges() {
+        let mesh = sphere_mesh(1.25, 12, 24);
+        let from_mesh = TriMeshBvh::from_mesh(&mesh);
+        assert!(!from_mesh.is_empty());
+        assert_eq!(from_mesh.triangles().len(), from_mesh.triangle_count());
+        assert!(!from_mesh.nodes().is_empty());
+
+        let extracted: Vec<CachedTriangle> = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, tri)| CachedTriangle {
+                face_index: i as u32,
+                a: Vec3::from(mesh.vertices[tri[0] as usize].pos),
+                b: Vec3::from(mesh.vertices[tri[1] as usize].pos),
+                c: Vec3::from(mesh.vertices[tri[2] as usize].pos),
+            })
+            .collect();
+        let rebuilt = TriMeshBvh::from_triangles(extracted);
+        assert_eq!(from_mesh.nodes(), rebuilt.nodes());
+        assert_eq!(from_mesh.triangles(), rebuilt.triangles());
+
+        let mut leaf_tri_total = 0_usize;
+        for (idx, node) in rebuilt.nodes().iter().enumerate() {
+            if node.tri_count > 0 {
+                let start = node.right_or_first as usize;
+                let end = start + node.tri_count as usize;
+                assert!(end <= rebuilt.triangles().len());
+                leaf_tri_total += node.tri_count as usize;
+            } else {
+                assert!(idx + 1 < rebuilt.nodes().len());
+                assert!((node.right_or_first as usize) < rebuilt.nodes().len());
+                assert!((node.right_or_first as usize) > idx + 1);
+            }
+        }
+        assert_eq!(leaf_tri_total, rebuilt.triangle_count());
+    }
 }

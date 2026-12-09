@@ -127,17 +127,19 @@ impl GpuContext {
     }
 }
 
-/// Returns `true` when `device` was created with baseline WebGPU storage-buffer and compute-shader
-/// limits sufficient to run Relic's Tier-4 GPU compute passes (`max_storage_buffers_per_shader_stage >= 2`,
-/// `max_compute_workgroup_size_x >= 64`, and `max_compute_workgroups_per_dimension >= 256`).
+/// Returns `true` when `device` was created with WebGPU storage-buffer and compute-shader
+/// limits sufficient to run Relic's Tier-4 GPU compute passes
+/// (`max_storage_buffers_per_shader_stage >= 4`, `max_compute_workgroup_size_x >= 64`, and
+/// `max_compute_workgroups_per_dimension >= 256`).
 ///
-/// Devices created via [`GpuContext::headless`] use [`wgpu::Limits::downlevel_defaults()`] and
-/// may report `0` storage buffers, in which case this function returns `false` and compute systems
-/// fall back gracefully without panicking.
+/// Holds on both [`wgpu::Limits::default()`] (`8` storage buffers per stage) and
+/// [`wgpu::Limits::downlevel_defaults()`] (`4` storage buffers per stage), while returning `false`
+/// on non-compute downlevel adapters such as [`wgpu::Limits::downlevel_webgl2_defaults()`] (`0`
+/// storage buffers) so compute systems fall back gracefully without panicking.
 #[cfg(feature = "compute")]
 pub fn supports_compute(device: &wgpu::Device) -> bool {
     let limits = device.limits();
-    limits.max_storage_buffers_per_shader_stage >= 2
+    limits.max_storage_buffers_per_shader_stage >= 4
         && limits.max_compute_workgroup_size_x >= 64
         && limits.max_compute_workgroups_per_dimension >= 256
 }

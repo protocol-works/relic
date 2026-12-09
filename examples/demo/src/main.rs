@@ -35,10 +35,7 @@ use std::time::Instant;
 
 use relic::prelude::*;
 #[cfg(feature = "compute")]
-use relic_example_scenes::{
-    ARENA_FLOOR_Y, TIER4_CLOTH_COLLIDER_CENTER, TIER4_CLOTH_COLLIDER_RADIUS, TIER4_CLOTH_GRID,
-    TIER4_CLOTH_SIZE,
-};
+use relic_example_scenes::{ARENA_FLOOR_Y, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE};
 use relic_example_scenes::{
     DEFAULT_TIER2_EXPOSURE, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
     MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture, RenderStatsSnapshot,
@@ -76,6 +73,9 @@ struct Args {
     lights: Option<usize>,
     particles: Option<usize>,
     compute_particles: Option<u32>,
+    frames: Option<u32>,
+    wind: Option<f32>,
+    fire_cannon: bool,
     postfx: Option<bool>,
     perf: bool,
 }
@@ -189,6 +189,9 @@ where
         lights: None,
         particles: None,
         compute_particles: None,
+        frames: None,
+        wind: None,
+        fire_cannon: false,
         postfx: None,
         perf: false,
     };
@@ -240,10 +243,26 @@ where
                 )?;
                 args.compute_particles = Some(n as u32);
             }
+            "--frames" => {
+                let n = parse_usize_clean(&next_val()?, "--frames", 3_600)?;
+                args.frames = Some(n as u32);
+            }
+            "--wind" => {
+                let raw = next_val()?;
+                let w = raw
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("--wind expects a float in 0.0..=2.5, got '{raw}'"))?;
+                if !w.is_finite() || !(0.0..=2.5).contains(&w) {
+                    return Err(format!("--wind expects 0.0..=2.5, got {raw}").into());
+                }
+                args.wind = Some(w);
+            }
+            "--fire-cannon" => args.fire_cannon = true,
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene relic|materials|tier1|tier2|tier3|tier4] [--tier1] [--tier2] [--tier3] [--tier4] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene relic|materials|tier1|tier2|tier3|tier4] [--tier1] [--tier2] [--tier3] [--tier4] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -311,10 +330,6 @@ impl Tier4ComputeGpu {
             let cloth_params = ClothParams::new()
                 .with_wind(arena.cloth_wind_vector(), 1.45)
                 .with_springs(420.0, 2.55)
-                .with_sphere_collider(Some((
-                    TIER4_CLOTH_COLLIDER_CENTER,
-                    TIER4_CLOTH_COLLIDER_RADIUS,
-                )))
                 .with_material([0.86, 0.14, 0.22], 0.14, 0.35);
             self.cloth = GpuSpringCloth::try_new(
                 device,
@@ -325,6 +340,13 @@ impl Tier4ComputeGpu {
                 ClothPins::LeftFlagpole,
                 cloth_params,
             );
+
+            if let Some(ps) = &mut self.particles {
+                ps.sync_physics_world(device, queue, &arena.physics);
+            }
+            if let Some(cl) = &mut self.cloth {
+                cl.sync_physics_world(device, queue, &arena.physics);
+            }
 
             // Warm up 64 particle steps + 22 cloth steps (each within its own 256-slot uniform
             // ring) so curl-noise filaments are braided and the banner is billowing at t=0.
@@ -351,6 +373,12 @@ impl Tier4ComputeGpu {
         }
 
         self.sync_controls(arena);
+        if let Some(ps) = &mut self.particles {
+            ps.sync_physics_world(device, queue, &arena.physics);
+        }
+        if let Some(cl) = &mut self.cloth {
+            cl.sync_physics_world(device, queue, &arena.physics);
+        }
         if dt > 0.0 {
             let step_dt = dt.clamp(0.0, 0.05);
             self.sim_clock += step_dt;
@@ -485,6 +513,13 @@ impl DemoWorld {
         }
         if let Some(cp) = args.compute_particles {
             self.tier4.set_compute_particle_count(cp);
+        }
+        if let Some(wind) = args.wind {
+            self.tier4.set_wind_strength(wind);
+        }
+        if args.fire_cannon && self.scene == SceneKind::Tier4Arena {
+            let eye = self.rig.eye();
+            let _ = self.tier4.fire_cannon_at_citadel(eye);
         }
         if args.wireframe {
             self.lab.set_wireframe(true);
@@ -1052,7 +1087,41 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
     let mut world = DemoWorld::new(args.scene, false);
     world.apply_cli(args);
 
-    if args.shatter {
+    let mut composer = world.active_postfx().map(|cfg| {
+        EffectComposer::with_config(
+            &gpu.device,
+            target.width(),
+            target.height(),
+            target.formats().samples,
+            cfg,
+        )
+    });
+    #[cfg(feature = "compute")]
+    let scene_formats = composer
+        .as_ref()
+        .map_or_else(|| target.formats(), |c| c.hdr_target().formats());
+    #[cfg(feature = "compute")]
+    let mut compute_gpu = Tier4ComputeGpu::default();
+
+    #[cfg(feature = "compute")]
+    if world.scene == SceneKind::Tier4Arena {
+        let mut init_enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic-demo-snap-compute-init"),
+            });
+        compute_gpu.prepare_and_step(
+            &gpu.device,
+            &gpu.queue,
+            &mut init_enc,
+            scene_formats,
+            &world.tier4,
+            0.0,
+        );
+        gpu.queue.submit([init_enc.finish()]);
+    }
+
+    let sim_frames = if args.shatter {
         let w = args.width as f32;
         let h = args.height as f32;
         let cam = world.rig.camera(w / h);
@@ -1073,20 +1142,46 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
                 let _ = world.click_at(sx, sy, w, h);
             }
         }
-        for _ in 0..22 {
-            world.step(1.0 / 60.0, false);
-        }
+        Some(args.frames.unwrap_or(22))
     } else if args.pulse {
         world.trigger_rebuild_or_wave();
-        for _ in 0..14 {
-            world.step(1.0 / 60.0, false);
-        }
+        Some(args.frames.unwrap_or(14))
+    } else if let Some(n_frames) = args.frames {
+        Some(n_frames)
     } else if world.scene == SceneKind::Tier4Arena {
-        for _ in 0..38 {
-            world.step(1.0 / 60.0, false);
-        }
+        Some(38)
     } else {
         world.step(0.0, false);
+        None
+    };
+
+    if let Some(count) = sim_frames {
+        for frame_idx in 0..count {
+            if args.fire_cannon && world.scene == SceneKind::Tier4Arena && frame_idx == 114 {
+                let eye = world.rig.eye();
+                let banner_aim = Vec3::new(-0.15, 0.91, 0.25);
+                let dir = (banner_aim - eye).normalize_or(Vec3::NEG_Z);
+                let _ = world.tier4.fire_cannon(Ray::new(eye, dir));
+            }
+            world.step(1.0 / 60.0, false);
+            #[cfg(feature = "compute")]
+            if world.scene == SceneKind::Tier4Arena {
+                let mut step_enc =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("relic-demo-snap-compute-step"),
+                        });
+                compute_gpu.prepare_and_step(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut step_enc,
+                    scene_formats,
+                    &world.tier4,
+                    1.0 / 60.0,
+                );
+                gpu.queue.submit([step_enc.finish()]);
+            }
+        }
     }
 
     world.sync_tier3_for_aspect(target.aspect());
@@ -1098,29 +1193,20 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
         });
 
     #[cfg(feature = "compute")]
-    let mut compute_gpu = Tier4ComputeGpu::default();
-
-    if let Some(cfg) = world.active_postfx() {
-        let mut composer = EffectComposer::with_config(
+    if world.scene == SceneKind::Tier4Arena {
+        compute_gpu.prepare_and_step(
             &gpu.device,
-            target.width(),
-            target.height(),
-            target.formats().samples,
-            cfg,
+            &gpu.queue,
+            &mut encoder,
+            scene_formats,
+            &world.tier4,
+            0.0,
         );
-        #[cfg(feature = "compute")]
-        if world.scene == SceneKind::Tier4Arena {
-            compute_gpu.prepare_and_step(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                composer.hdr_target().formats(),
-                &world.tier4,
-                1.0 / 60.0,
-            );
-        }
+    }
+
+    if let Some(composer) = &mut composer {
         renderer.encode_with_composer_and_custom_draws(
-            &mut composer,
+            composer,
             &gpu.device,
             &gpu.queue,
             &mut encoder,
@@ -1135,17 +1221,6 @@ fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
             },
         );
     } else {
-        #[cfg(feature = "compute")]
-        if world.scene == SceneKind::Tier4Arena {
-            compute_gpu.prepare_and_step(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                target.formats(),
-                &world.tier4,
-                1.0 / 60.0,
-            );
-        }
         renderer.encode_into_with_custom_draws(
             &gpu.device,
             &gpu.queue,
@@ -2154,9 +2229,25 @@ mod tests {
         assert!(world.end_pointer_up());
         assert!(world.tier3.scene.world_position(hero0_node).x > hero0_start.x + 0.25);
 
-        // 2. Scene 6 (`--tier4`): click launches physical cannonballs & title reports 1.05M particles!
-        let args4 = parse_args_from(["--tier4"]).expect("valid tier4 CLI");
+        // 2. Scene 6 (`--tier4`): click launches physical cannonballs, CLI `--frames`/`--wind`/
+        //    `--fire-cannon` parse & apply cleanly, and title reports 1.05M particles!
+        let args4 = parse_args_from([
+            "--tier4",
+            "--frames",
+            "240",
+            "--wind",
+            "0.0",
+            "--fire-cannon",
+        ])
+        .expect("valid tier4 timeline CLI");
         assert_eq!(args4.scene, SceneKind::Tier4Arena);
+        assert_eq!(args4.frames, Some(240));
+        assert_eq!(args4.wind, Some(0.0));
+        assert!(args4.fire_cannon);
+        assert!(parse_args_from(["--frames", "3601"]).is_err());
+        assert!(parse_args_from(["--wind", "-0.1"]).is_err());
+        assert!(parse_args_from(["--wind", "2.6"]).is_err());
+
         world.set_scene(SceneKind::Tier4Arena);
         assert_eq!(world.render_stats.particles, DEFAULT_COMPUTE_PARTICLES);
         assert!(world.format_window_title().contains("1.05M particles"));
@@ -2165,5 +2256,9 @@ mod tests {
         assert_eq!(world.click_at(704.0, 384.0, w, h), 1);
         assert_eq!(world.tier4.shots_fired(), 1);
         assert_eq!(world.tier4.body_count(), bodies_before + 1);
+
+        world.apply_cli(&args4);
+        assert!((world.tier4.wind_strength() - 0.0).abs() < 1e-6);
+        assert_eq!(world.tier4.shots_fired(), 2);
     }
 }

@@ -262,8 +262,9 @@ pub mod prelude {
         BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,
         ContactPoint, DistanceJoint, HingeJoint, JointId, MAX_MANIFOLD_POINTS, POSITION_BETA,
         POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, RigidBody, RigidBodyId,
-        SpringCamera, SpringValue, SpringVec3, SweepHit, TriMeshBvh, WheelSuspensionSample,
-        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
+        SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh,
+        WheelSuspensionSample, closest_point_on_triangle, closest_points_segment_segment,
+        collide_bodies, collide_shapes,
     };
     pub use relic_render::wgpu;
     pub use relic_render::{
@@ -287,8 +288,9 @@ pub mod prelude {
     };
     #[cfg(feature = "compute")]
     pub use relic_render::{
-        ClothParams, ClothPins, GpuClothVertex, GpuParticleParams, GpuParticleSystem,
-        GpuSimParticle, GpuSpringCloth, supports_compute,
+        ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape,
+        GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth,
+        MAX_GPU_COLLIDER_PRIMITIVES, supports_compute,
     };
 }
 
@@ -301,8 +303,11 @@ mod compute_prelude_tests {
         let _p = GpuParticleParams::new();
         let _c = ClothParams::new();
         let _pins = ClothPins::LeftFlagpole;
+        let _col = GpuColliderBody::new(GpuColliderShape::sphere(0.5));
+        assert_eq!(MAX_GPU_COLLIDER_PRIMITIVES, 128);
         assert_eq!(std::mem::size_of::<GpuSimParticle>(), 48);
         assert_eq!(std::mem::size_of::<GpuClothVertex>(), 64);
+        let _node_opt: Option<TriBvhNode> = None;
         let _fn_ptr: fn(&wgpu::Device) -> bool = supports_compute;
         let _sys_opt: Option<GpuParticleSystem> = None;
         let _cloth_opt: Option<GpuSpringCloth> = None;

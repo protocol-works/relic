@@ -69,8 +69,8 @@ pub mod texture;
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
 pub use compute::{
-    ClothParams, ClothPins, GpuClothVertex, GpuParticleParams, GpuParticleSystem, GpuSimParticle,
-    GpuSpringCloth,
+    ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuParticleParams,
+    GpuParticleSystem, GpuSimParticle, GpuSpringCloth, MAX_GPU_COLLIDER_PRIMITIVES,
 };
 #[cfg(feature = "compute")]
 pub use context::supports_compute;

@@ -1,18 +1,21 @@
 //! Opt-in Tier-4 WebGPU compute simulation and zero-copy rendering (`#[cfg(feature = "compute")]`):
-//! [`GpuParticleSystem`] for 1,000,000+ curl-noise / attractor / depth-colliding particles and
-//! [`GpuSpringCloth`] for zero-copy 3D mass-spring cloth simulation.
+//! [`GpuParticleSystem`] for 1,000,000+ curl-noise / attractor / depth- and rigid-body-colliding
+//! particles and [`GpuSpringCloth`] for zero-copy 3D mass-spring cloth simulation synchronized
+//! with [`relic_physics::PhysicsWorld`] rigid bodies and `O(log N)` concave `TriMesh` hierarchies.
 //!
 //! Both systems require **zero** optional [`wgpu::Features`] (`wgpu::Features::empty()`), relying
-//! solely on baseline WebGPU compute and storage-buffer [`wgpu::Limits`]. On downlevel adapters
-//! without compute support ([`supports_compute`] returns `false`), [`GpuParticleSystem::try_new`]
-//! and [`GpuSpringCloth::try_new`] return `None` without panicking.
+//! solely on baseline WebGPU compute and `<= 4` storage-buffer [`wgpu::Limits`]. On downlevel
+//! adapters without compute support ([`supports_compute`] returns `false`),
+//! [`GpuParticleSystem::try_new`] and [`GpuSpringCloth::try_new`] return `None` without panicking.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec2, Vec3};
-use relic_core::Camera;
+use glam::{Mat3, Quat, Vec2, Vec3};
+use relic_core::{Camera, MeshData};
+use relic_physics::{BodyType, CachedTriangle, PhysicsShape, PhysicsWorld, RigidBody, TriMeshBvh};
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, supports_compute};
@@ -81,6 +84,23 @@ fn dynamic_uniform_entry(
     }
 }
 
+fn static_uniform_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    min_size: usize,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(min_size as u64),
+        },
+        count: None,
+    }
+}
+
 fn storage_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
@@ -135,6 +155,1025 @@ fn cosmic_palette(u: f32, brightness: f32) -> [f32; 4] {
     } * brightness;
     [rgb.x, rgb.y, rgb.z, 0.9]
 }
+
+// ============================================================================
+// Shared GPU Rigid-Body & Concave TriMesh BVH Collider Synchronization
+// ============================================================================
+
+/// Maximum number of rigid-body primitive colliders (`Sphere`, `Box`, `Capsule`) packed into the
+/// hardware-broadcast `<= 16 KiB` uniform collider bank per compute dispatch (`10,288` bytes).
+pub const MAX_GPU_COLLIDER_PRIMITIVES: usize = 128;
+
+const GPU_PRIMITIVE_SPHERE: f32 = 1.0;
+const GPU_PRIMITIVE_BOX: f32 = 2.0;
+const GPU_PRIMITIVE_CAPSULE: f32 = 3.0;
+
+#[inline]
+fn safe_unit_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Analytic rigid-body primitive collision shape uploaded to [`GpuSpringCloth`] and
+/// [`GpuParticleSystem`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GpuColliderShape {
+    /// Sphere centered at the body's local origin.
+    Sphere {
+        /// Sphere radius in world units (`> 0.0`).
+        radius: f32,
+    },
+    /// Oriented box spanning `-half_extents..=+half_extents` around the body's local origin.
+    Box {
+        /// Local half-dimensions `(hx, hy, hz)`.
+        half_extents: Vec3,
+    },
+    /// Capsule aligned with local `+Y` spanning `(0, -half_height, 0)..=(0, +half_height, 0)`
+    /// swept by `radius`.
+    Capsule {
+        /// Hemisphere cap and cylindrical shaft radius in world units (`> 0.0`).
+        radius: f32,
+        /// Half-length of the interior `+Y` line segment (`>= 0.0`).
+        half_height: f32,
+    },
+}
+
+impl GpuColliderShape {
+    /// Creates a [`Self::Sphere`] with positive radius.
+    #[inline]
+    pub fn sphere(radius: f32) -> Self {
+        Self::Sphere {
+            radius: radius.abs().max(1e-5),
+        }
+    }
+
+    /// Creates a [`Self::Box`] from local half-extents `(hx, hy, hz)`.
+    #[inline]
+    pub fn box_shape(half_extents: Vec3) -> Self {
+        Self::Box {
+            half_extents: half_extents.abs().max(Vec3::splat(1e-5)),
+        }
+    }
+
+    /// Creates a local-`+Y` [`Self::Capsule`] with `radius` and interior `half_height`.
+    #[inline]
+    pub fn capsule(radius: f32, half_height: f32) -> Self {
+        Self::Capsule {
+            radius: radius.abs().max(1e-5),
+            half_height: half_height.abs(),
+        }
+    }
+}
+
+/// World-space pose, velocity, and surface material of one rigid-body collider synchronized with
+/// [`GpuSpringCloth`] or [`GpuParticleSystem`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuColliderBody {
+    /// Primitive collision geometry (`Sphere`, `Box`, or `Capsule`).
+    pub shape: GpuColliderShape,
+    /// World-space center-of-mass position.
+    pub position: Vec3,
+    /// World-space unit orientation quaternion.
+    pub rotation: Quat,
+    /// World-space linear velocity in units per second.
+    pub linear_velocity: Vec3,
+    /// World-space angular velocity in radians per second.
+    pub angular_velocity: Vec3,
+    /// Tangential Coulomb friction coefficient (`>= 0.0`, default `0.55`).
+    pub friction: f32,
+    /// Normal bounce restitution coefficient (`0.0..=1.0`, default `0.25`).
+    pub restitution: f32,
+}
+
+impl GpuColliderBody {
+    /// Constructs a stationary collider at [`Vec3::ZERO`] with identity rotation, `friction = 0.55`,
+    /// and `restitution = 0.25`.
+    #[inline]
+    pub const fn new(shape: GpuColliderShape) -> Self {
+        Self {
+            shape,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            friction: 0.55,
+            restitution: 0.25,
+        }
+    }
+
+    /// Constructs a [`GpuColliderShape::Sphere`] collider centered at `position`.
+    #[inline]
+    pub fn sphere(position: Vec3, radius: f32) -> Self {
+        Self::new(GpuColliderShape::sphere(radius)).with_position(position)
+    }
+
+    /// Constructs an axis-aligned [`GpuColliderShape::Box`] collider centered at `position`.
+    #[inline]
+    pub fn box_shape(position: Vec3, half_extents: Vec3) -> Self {
+        Self::new(GpuColliderShape::box_shape(half_extents)).with_position(position)
+    }
+
+    /// Constructs a local-`+Y` [`GpuColliderShape::Capsule`] collider centered at `position`.
+    #[inline]
+    pub fn capsule(position: Vec3, radius: f32, half_height: f32) -> Self {
+        Self::new(GpuColliderShape::capsule(radius, half_height)).with_position(position)
+    }
+
+    /// Converts a primitive (`Sphere`, `Box`, or `Capsule`) [`RigidBody`] into a
+    /// [`GpuColliderBody`], returning `None` for [`PhysicsShape::TriMesh`] bodies.
+    pub fn from_rigid_body(body: &RigidBody) -> Option<Self> {
+        let shape = match &body.shape {
+            PhysicsShape::Sphere { radius } => GpuColliderShape::sphere(*radius),
+            PhysicsShape::Box { half_extents } => GpuColliderShape::box_shape(*half_extents),
+            PhysicsShape::Capsule {
+                radius,
+                half_height,
+            } => GpuColliderShape::capsule(*radius, *half_height),
+            PhysicsShape::TriMesh { .. } => return None,
+        };
+        let stationary = body.sleeping || body.body_type == BodyType::Static;
+        let linear_velocity = if stationary {
+            Vec3::ZERO
+        } else {
+            body.linear_velocity
+        };
+        let angular_velocity = if stationary {
+            Vec3::ZERO
+        } else {
+            body.angular_velocity
+        };
+        Some(Self {
+            shape,
+            position: body.position,
+            rotation: safe_unit_quat(body.rotation),
+            linear_velocity,
+            angular_velocity,
+            friction: body.friction.max(0.0),
+            restitution: body.restitution.clamp(0.0, 1.0),
+        })
+    }
+
+    /// Sets [`Self::position`].
+    #[inline]
+    #[must_use]
+    pub const fn with_position(mut self, position: Vec3) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Sets [`Self::rotation`] (normalized defensively).
+    #[inline]
+    #[must_use]
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = safe_unit_quat(rotation);
+        self
+    }
+
+    /// Sets [`Self::linear_velocity`].
+    #[inline]
+    #[must_use]
+    pub const fn with_linear_velocity(mut self, linear_velocity: Vec3) -> Self {
+        self.linear_velocity = linear_velocity;
+        self
+    }
+
+    /// Alias for [`Self::with_linear_velocity`].
+    #[inline]
+    #[must_use]
+    pub const fn with_velocity(self, linear_velocity: Vec3) -> Self {
+        self.with_linear_velocity(linear_velocity)
+    }
+
+    /// Sets [`Self::angular_velocity`] in world-space radians per second.
+    #[inline]
+    #[must_use]
+    pub const fn with_angular_velocity(mut self, angular_velocity: Vec3) -> Self {
+        self.angular_velocity = angular_velocity;
+        self
+    }
+
+    /// Sets [`Self::friction`] (`>= 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_friction(mut self, friction: f32) -> Self {
+        self.friction = if friction > 0.0 { friction } else { 0.0 };
+        self
+    }
+
+    /// Sets [`Self::restitution`] (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_restitution(mut self, restitution: f32) -> Self {
+        self.restitution = restitution.clamp(0.0, 1.0);
+        self
+    }
+}
+
+/// 32-byte 16-byte-aligned flat pre-order SAH BVH node uploaded to GPU read-only storage.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuBvhNode {
+    /// `xyz` = `aabb.min`; `w` = `f32::from_bits(right_or_first)`.
+    min_right: [f32; 4],
+    /// `xyz` = `aabb.max`; `w` = `f32::from_bits(tri_count)`.
+    max_count: [f32; 4],
+}
+
+/// 64-byte 16-byte-aligned world-space triangle record uploaded to GPU read-only storage.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuBvhTri {
+    /// `xyz` = world vertex `a`; `w` = surface friction.
+    a_friction: [f32; 4],
+    /// `xyz` = world vertex `b`; `w` = surface restitution.
+    b_restitution: [f32; 4],
+    /// `xyz` = world vertex `c`; `w` = `0.0`.
+    c_pad: [f32; 4],
+    /// `xyz` = precomputed unit outward triangle normal; `w` = `0.0`.
+    normal_pad: [f32; 4],
+}
+
+/// 80-byte 16-byte-aligned primitive collider slot inside [`GpuPrimitiveBank`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuPrimitiveSlot {
+    /// `xyz` = world center; `w` = shape kind (`1.0` = Sphere, `2.0` = Box, `3.0` = Capsule).
+    pos_kind: [f32; 4],
+    /// Unit orientation quaternion `(x, y, z, w)`.
+    rot: [f32; 4],
+    /// `xyz` = shape dimensions (`[r, 0, 0]`, `[hx, hy, hz]`, or `[r, hh, 0]`); `w` = friction.
+    extents_friction: [f32; 4],
+    /// `xyz` = linear velocity; `w` = restitution.
+    lin_vel_rest: [f32; 4],
+    /// `xyz` = angular velocity; `w` = `0.0`.
+    ang_vel_pad: [f32; 4],
+}
+
+/// `10,288`-byte (`<= 16,384` WebGPU uniform limit) hardware-broadcast primitive collider bank.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuPrimitiveBank {
+    /// `[primitive_count, bvh_node_count, bvh_tri_count, 0]`.
+    counts_pad: [u32; 4],
+    /// World-space union AABB minimum of active primitives (`w = 0.0`).
+    union_min: [f32; 4],
+    /// World-space union AABB maximum of active primitives (`w = 0.0`).
+    union_max: [f32; 4],
+    /// Fixed array of [`MAX_GPU_COLLIDER_PRIMITIVES`] (`128`) primitive collider slots.
+    slots: [GpuPrimitiveSlot; MAX_GPU_COLLIDER_PRIMITIVES],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TriMeshBodyStamp {
+    mesh_ptr: usize,
+    vertex_count: usize,
+    index_count: usize,
+    pos_bits: [u32; 3],
+    rot_bits: [u32; 4],
+    scale_bits: [u32; 3],
+    friction_bits: u32,
+    restitution_bits: u32,
+}
+
+#[derive(Debug)]
+struct GpuColliderState {
+    bvh_nodes_buf: wgpu::Buffer,
+    bvh_tris_buf: wgpu::Buffer,
+    primitive_bank_buf: wgpu::Buffer,
+    bvh_node_count: u32,
+    bvh_tri_count: u32,
+    primitive_count: u32,
+    bank_shadow: Box<GpuPrimitiveBank>,
+    trimesh_fingerprint: Option<Vec<TriMeshBodyStamp>>,
+    bvh_upload_generations: u64,
+}
+
+impl GpuColliderState {
+    fn new(device: &wgpu::Device) -> Self {
+        let (bvh_nodes_buf, bvh_tris_buf) = Self::create_sentinel_bvh_buffers(device);
+        let bank_shadow = Box::new(GpuPrimitiveBank::zeroed());
+        let primitive_bank_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-collider-primitive-bank"),
+            contents: bytemuck::bytes_of(&*bank_shadow),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        Self {
+            bvh_nodes_buf,
+            bvh_tris_buf,
+            primitive_bank_buf,
+            bvh_node_count: 0,
+            bvh_tri_count: 0,
+            primitive_count: 0,
+            bank_shadow,
+            trimesh_fingerprint: None,
+            bvh_upload_generations: 0,
+        }
+    }
+
+    fn create_sentinel_bvh_buffers(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer) {
+        let dummy_node = [GpuBvhNode::zeroed()];
+        let dummy_tri = [GpuBvhTri::zeroed()];
+        let nodes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-bvh-nodes-sentinel"),
+            contents: bytemuck::cast_slice(&dummy_node),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let tris = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-bvh-tris-sentinel"),
+            contents: bytemuck::cast_slice(&dummy_tri),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        (nodes, tris)
+    }
+
+    fn upload_world_bvh(
+        &mut self,
+        device: &wgpu::Device,
+        world_tris: Vec<CachedTriangle>,
+        tri_materials: &[(f32, f32)],
+    ) {
+        let limits = device.limits();
+        let max_nodes = (limits.max_storage_buffer_binding_size
+            / (std::mem::size_of::<GpuBvhNode>() as u64))
+            .min(limits.max_buffer_size / (std::mem::size_of::<GpuBvhNode>() as u64));
+        let max_tris = (limits.max_storage_buffer_binding_size
+            / (std::mem::size_of::<GpuBvhTri>() as u64))
+            .min(limits.max_buffer_size / (std::mem::size_of::<GpuBvhTri>() as u64));
+
+        let bvh = TriMeshBvh::from_triangles(world_tris);
+        if bvh.is_empty()
+            || (bvh.nodes().len() as u64) > max_nodes
+            || (bvh.triangles().len() as u64) > max_tris
+        {
+            let (nodes_buf, tris_buf) = Self::create_sentinel_bvh_buffers(device);
+            self.bvh_nodes_buf = nodes_buf;
+            self.bvh_tris_buf = tris_buf;
+            self.bvh_node_count = 0;
+            self.bvh_tri_count = 0;
+        } else {
+            let gpu_nodes: Vec<GpuBvhNode> = bvh
+                .nodes()
+                .iter()
+                .map(|n| GpuBvhNode {
+                    min_right: [
+                        n.aabb.min.x,
+                        n.aabb.min.y,
+                        n.aabb.min.z,
+                        f32::from_bits(n.right_or_first),
+                    ],
+                    max_count: [
+                        n.aabb.max.x,
+                        n.aabb.max.y,
+                        n.aabb.max.z,
+                        f32::from_bits(n.tri_count),
+                    ],
+                })
+                .collect();
+
+            let gpu_tris: Vec<GpuBvhTri> = bvh
+                .triangles()
+                .iter()
+                .map(|t| {
+                    let (friction, restitution) = tri_materials
+                        .get(t.face_index as usize)
+                        .copied()
+                        .unwrap_or((0.65, 0.22));
+                    let tri_n = (t.b - t.a).cross(t.c - t.a).normalize_or(Vec3::Y);
+                    GpuBvhTri {
+                        a_friction: [t.a.x, t.a.y, t.a.z, friction],
+                        b_restitution: [t.b.x, t.b.y, t.b.z, restitution],
+                        c_pad: [t.c.x, t.c.y, t.c.z, 0.0],
+                        normal_pad: [tri_n.x, tri_n.y, tri_n.z, 0.0],
+                    }
+                })
+                .collect();
+
+            self.bvh_nodes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-compute-bvh-nodes"),
+                contents: bytemuck::cast_slice(&gpu_nodes),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            self.bvh_tris_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-compute-bvh-tris"),
+                contents: bytemuck::cast_slice(&gpu_tris),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            self.bvh_node_count = gpu_nodes.len() as u32;
+            self.bvh_tri_count = gpu_tris.len() as u32;
+        }
+        self.bvh_upload_generations = self.bvh_upload_generations.wrapping_add(1);
+    }
+
+    fn flush_bank(&mut self, queue: &wgpu::Queue) {
+        self.bank_shadow.counts_pad = [
+            self.primitive_count,
+            self.bvh_node_count,
+            self.bvh_tri_count,
+            0,
+        ];
+        let active_bytes =
+            48 + (self.primitive_count as usize) * std::mem::size_of::<GpuPrimitiveSlot>();
+        let raw = bytemuck::bytes_of(&*self.bank_shadow);
+        queue.write_buffer(&self.primitive_bank_buf, 0, &raw[..active_bytes]);
+    }
+
+    fn pack_primitives(
+        &mut self,
+        queue: &wgpu::Queue,
+        bodies: impl IntoIterator<Item = GpuColliderBody>,
+    ) {
+        let mut u_min = Vec3::splat(f32::INFINITY);
+        let mut u_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut count = 0_usize;
+
+        for body in bodies {
+            if count >= MAX_GPU_COLLIDER_PRIMITIVES {
+                break;
+            }
+            if !(body.position.is_finite()
+                && body.linear_velocity.is_finite()
+                && body.angular_velocity.is_finite())
+            {
+                continue;
+            }
+            let q = safe_unit_quat(body.rotation);
+            let friction = body.friction.max(0.0);
+            let rest = body.restitution.clamp(0.0, 1.0);
+            let (kind, ext, b_min, b_max) = match body.shape {
+                GpuColliderShape::Sphere { radius } => {
+                    let r = radius.abs().max(1e-5);
+                    let rv = Vec3::splat(r);
+                    (
+                        GPU_PRIMITIVE_SPHERE,
+                        [r, 0.0, 0.0, friction],
+                        body.position - rv,
+                        body.position + rv,
+                    )
+                }
+                GpuColliderShape::Box { half_extents } => {
+                    let he = half_extents.abs().max(Vec3::splat(1e-5));
+                    let m = Mat3::from_quat(q);
+                    let wh = m.x_axis.abs() * he.x + m.y_axis.abs() * he.y + m.z_axis.abs() * he.z;
+                    (
+                        GPU_PRIMITIVE_BOX,
+                        [he.x, he.y, he.z, friction],
+                        body.position - wh,
+                        body.position + wh,
+                    )
+                }
+                GpuColliderShape::Capsule {
+                    radius,
+                    half_height,
+                } => {
+                    let r = radius.abs().max(1e-5);
+                    let hh = half_height.abs();
+                    let offset = (q * Vec3::Y) * hh;
+                    let p0 = body.position - offset;
+                    let p1 = body.position + offset;
+                    let rv = Vec3::splat(r);
+                    (
+                        GPU_PRIMITIVE_CAPSULE,
+                        [r, hh, 0.0, friction],
+                        p0.min(p1) - rv,
+                        p0.max(p1) + rv,
+                    )
+                }
+            };
+
+            u_min = u_min.min(b_min);
+            u_max = u_max.max(b_max);
+            self.bank_shadow.slots[count] = GpuPrimitiveSlot {
+                pos_kind: [body.position.x, body.position.y, body.position.z, kind],
+                rot: [q.x, q.y, q.z, q.w],
+                extents_friction: ext,
+                lin_vel_rest: [
+                    body.linear_velocity.x,
+                    body.linear_velocity.y,
+                    body.linear_velocity.z,
+                    rest,
+                ],
+                ang_vel_pad: [
+                    body.angular_velocity.x,
+                    body.angular_velocity.y,
+                    body.angular_velocity.z,
+                    0.0,
+                ],
+            };
+            count += 1;
+        }
+
+        self.primitive_count = count as u32;
+        if count > 0 {
+            self.bank_shadow.union_min = [u_min.x, u_min.y, u_min.z, 0.0];
+            self.bank_shadow.union_max = [u_max.x, u_max.y, u_max.z, 0.0];
+        } else {
+            self.bank_shadow.union_min = [0.0; 4];
+            self.bank_shadow.union_max = [0.0; 4];
+        }
+        self.flush_bank(queue);
+    }
+
+    fn set_collider_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &MeshData,
+    ) -> bool {
+        self.trimesh_fingerprint = None;
+        let tri_cap = mesh.indices.len() / 3;
+        let mut world_tris = Vec::with_capacity(tri_cap);
+        let mut tri_materials = Vec::with_capacity(tri_cap);
+        for idx_tri in mesh.indices.as_chunks::<3>().0 {
+            let (Some(va), Some(vb), Some(vc)) = (
+                mesh.vertices.get(idx_tri[0] as usize),
+                mesh.vertices.get(idx_tri[1] as usize),
+                mesh.vertices.get(idx_tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let a = Vec3::from(va.pos);
+            let b = Vec3::from(vb.pos);
+            let c = Vec3::from(vc.pos);
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                continue;
+            }
+            if (b - a).cross(c - a).length_squared() <= 1e-12 {
+                continue;
+            }
+            let face_index = world_tris.len() as u32;
+            world_tris.push(CachedTriangle {
+                face_index,
+                a,
+                b,
+                c,
+            });
+            tri_materials.push((0.65_f32, 0.22_f32));
+        }
+        self.upload_world_bvh(device, world_tris, &tri_materials);
+        self.flush_bank(queue);
+        true
+    }
+
+    fn set_collider_bodies(&mut self, queue: &wgpu::Queue, bodies: &[GpuColliderBody]) {
+        self.pack_primitives(queue, bodies.iter().copied());
+    }
+
+    fn clear_colliders(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        self.trimesh_fingerprint = None;
+        self.primitive_count = 0;
+        self.bank_shadow.union_min = [0.0; 4];
+        self.bank_shadow.union_max = [0.0; 4];
+        let had_bvh = self.bvh_node_count > 0 || self.bvh_tri_count > 0;
+        if had_bvh {
+            let (nodes_buf, tris_buf) = Self::create_sentinel_bvh_buffers(device);
+            self.bvh_nodes_buf = nodes_buf;
+            self.bvh_tris_buf = tris_buf;
+            self.bvh_node_count = 0;
+            self.bvh_tri_count = 0;
+        }
+        self.flush_bank(queue);
+        had_bvh
+    }
+
+    fn sync_physics_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &PhysicsWorld,
+    ) -> bool {
+        let mut stamps = Vec::new();
+        for (_id, body) in world.bodies() {
+            if let PhysicsShape::TriMesh { mesh, scale } = &body.shape {
+                stamps.push(TriMeshBodyStamp {
+                    mesh_ptr: Arc::as_ptr(mesh) as usize,
+                    vertex_count: mesh.vertices.len(),
+                    index_count: mesh.indices.len(),
+                    pos_bits: [
+                        body.position.x.to_bits(),
+                        body.position.y.to_bits(),
+                        body.position.z.to_bits(),
+                    ],
+                    rot_bits: [
+                        body.rotation.x.to_bits(),
+                        body.rotation.y.to_bits(),
+                        body.rotation.z.to_bits(),
+                        body.rotation.w.to_bits(),
+                    ],
+                    scale_bits: [scale.x.to_bits(), scale.y.to_bits(), scale.z.to_bits()],
+                    friction_bits: body.friction.to_bits(),
+                    restitution_bits: body.restitution.to_bits(),
+                });
+            }
+        }
+
+        let mut reallocated_bvh = false;
+        if self.trimesh_fingerprint.as_deref() != Some(stamps.as_slice()) {
+            if stamps.is_empty() && self.bvh_node_count == 0 && self.bvh_tri_count == 0 {
+                self.trimesh_fingerprint = Some(stamps);
+            } else {
+                let mut world_tris = Vec::new();
+                let mut tri_materials = Vec::new();
+                for (_id, body) in world.bodies() {
+                    let PhysicsShape::TriMesh { mesh, scale } = &body.shape else {
+                        continue;
+                    };
+                    if !(body.position.is_finite() && scale.is_finite()) {
+                        continue;
+                    }
+                    let rot = safe_unit_quat(body.rotation);
+                    let flip_winding = scale.x * scale.y * scale.z < 0.0;
+                    let friction = body.friction.max(0.0);
+                    let restitution = body.restitution.clamp(0.0, 1.0);
+
+                    for idx_tri in mesh.indices.as_chunks::<3>().0 {
+                        let (Some(va), Some(vb), Some(vc)) = (
+                            mesh.vertices.get(idx_tri[0] as usize),
+                            mesh.vertices.get(idx_tri[1] as usize),
+                            mesh.vertices.get(idx_tri[2] as usize),
+                        ) else {
+                            continue;
+                        };
+                        let wa = body.position + rot * (Vec3::from(va.pos) * *scale);
+                        let raw_b = body.position + rot * (Vec3::from(vb.pos) * *scale);
+                        let raw_c = body.position + rot * (Vec3::from(vc.pos) * *scale);
+                        let (wb, wc) = if flip_winding {
+                            (raw_c, raw_b)
+                        } else {
+                            (raw_b, raw_c)
+                        };
+                        if !(wa.is_finite() && wb.is_finite() && wc.is_finite()) {
+                            continue;
+                        }
+                        if (wb - wa).cross(wc - wa).length_squared() <= 1e-12 {
+                            continue;
+                        }
+                        let face_index = world_tris.len() as u32;
+                        world_tris.push(CachedTriangle {
+                            face_index,
+                            a: wa,
+                            b: wb,
+                            c: wc,
+                        });
+                        tri_materials.push((friction, restitution));
+                    }
+                }
+                self.upload_world_bvh(device, world_tris, &tri_materials);
+                self.trimesh_fingerprint = Some(stamps);
+                reallocated_bvh = true;
+            }
+        }
+
+        self.pack_primitives(
+            queue,
+            world
+                .bodies()
+                .filter_map(|(_id, body)| GpuColliderBody::from_rigid_body(body)),
+        );
+        reallocated_bvh
+    }
+}
+
+const COLLIDER_COMMON_STRUCTS_WGSL: &str = r#"
+struct BvhNode {
+    min_v: vec3<f32>,
+    right_or_first: u32,
+    max_v: vec3<f32>,
+    tri_count: u32,
+};
+
+struct BvhTri {
+    a_friction: vec4<f32>,
+    b_restitution: vec4<f32>,
+    c_pad: vec4<f32>,
+    normal_pad: vec4<f32>,
+};
+
+struct GpuPrimitiveSlot {
+    pos_kind: vec4<f32>,
+    rot: vec4<f32>,
+    extents_friction: vec4<f32>,
+    lin_vel_rest: vec4<f32>,
+    ang_vel_pad: vec4<f32>,
+};
+
+struct GpuPrimitiveBank {
+    counts_pad: vec4<u32>,
+    union_min: vec4<f32>,
+    union_max: vec4<f32>,
+    slots: array<GpuPrimitiveSlot, 128>,
+};
+
+struct CollideState {
+    pos: vec3<f32>,
+    vel: vec3<f32>,
+};
+"#;
+
+const COLLIDER_COMMON_FUNCS_WGSL: &str = r#"
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn quat_rotate_inv(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let nq = -q.xyz;
+    let t = 2.0 * cross(nq, v);
+    return v + q.w * t + cross(nq, t);
+}
+
+fn aabb_overlap(a_min: vec3<f32>, a_max: vec3<f32>, b_min: vec3<f32>, b_max: vec3<f32>) -> bool {
+    return a_min.x <= b_max.x && a_max.x >= b_min.x
+        && a_min.y <= b_max.y && a_max.y >= b_min.y
+        && a_min.z <= b_max.z && a_max.z >= b_min.z;
+}
+
+fn closest_point_on_triangle(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / max(d1 - d3, 1e-12);
+        return a + ab * v;
+    }
+
+    let cp = p - c;
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / max(d2 - d6, 1e-12);
+        return a + ac * w;
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / max((d4 - d3) + (d5 - d6), 1e-12);
+        return b + (c - b) * w;
+    }
+
+    let sum = va + vb + vc;
+    if abs(sum) <= 1e-12 {
+        return (a + b + c) * 0.33333334;
+    }
+    let inv = 1.0 / sum;
+    return a + ab * (vb * inv) + ac * (vc * inv);
+}
+
+fn apply_contact_velocity(
+    vel: vec3<f32>,
+    push_n: vec3<f32>,
+    v_body: vec3<f32>,
+    friction: f32,
+    restitution: f32,
+    is_cloth: bool,
+) -> vec3<f32> {
+    let v_rel = vel - v_body;
+    let vn = dot(v_rel, push_n);
+    if vn >= 0.0 {
+        return vel;
+    }
+    let v_t = v_rel - push_n * vn;
+    let damp_t = clamp(1.0 - friction * 0.40, 0.20, 0.96);
+    let eff_rest = select(max(0.45, restitution), 0.05 * restitution, is_cloth);
+    return v_body + v_t * damp_t - push_n * (vn * eff_rest);
+}
+
+fn resolve_collider_primitives(in_state: CollideState, skin: f32, is_cloth: bool) -> CollideState {
+    var pos = in_state.pos;
+    var vel = in_state.vel;
+    let prim_count = colliders.counts_pad.x;
+    if prim_count == 0u {
+        return CollideState(pos, vel);
+    }
+
+    let u_min = colliders.union_min.xyz - vec3<f32>(skin);
+    let u_max = colliders.union_max.xyz + vec3<f32>(skin);
+    if pos.x < u_min.x || pos.y < u_min.y || pos.z < u_min.z
+        || pos.x > u_max.x || pos.y > u_max.y || pos.z > u_max.z
+    {
+        return CollideState(pos, vel);
+    }
+
+    for (var i: u32 = 0u; i < prim_count; i = i + 1u) {
+        let slot = colliders.slots[i];
+        let body_pos = slot.pos_kind.xyz;
+        let kind = u32(slot.pos_kind.w + 0.5);
+        let rot = slot.rot;
+        let ext = slot.extents_friction.xyz;
+        let friction = slot.extents_friction.w;
+        let lin_vel = slot.lin_vel_rest.xyz;
+        let rest = slot.lin_vel_rest.w;
+        let ang_vel = slot.ang_vel_pad.xyz;
+
+        if kind == 1u {
+            let r = ext.x + skin;
+            let diff = pos - body_pos;
+            let d2 = dot(diff, diff);
+            if d2 < r * r {
+                let d = sqrt(d2);
+                let push_n = select(vec3<f32>(0.0, 1.0, 0.0), diff / max(d, 1e-5), d > 1e-5);
+                pos = body_pos + push_n * r;
+                let v_body = lin_vel + cross(ang_vel, pos - body_pos);
+                vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+            }
+        } else if kind == 2u {
+            let local_p = quat_rotate_inv(rot, pos - body_pos);
+            let he_skin = ext + vec3<f32>(skin);
+            if abs(local_p.x) < he_skin.x && abs(local_p.y) < he_skin.y && abs(local_p.z) < he_skin.z {
+                let closest = clamp(local_p, -ext, ext);
+                let diff_local = local_p - closest;
+                let d2 = dot(diff_local, diff_local);
+                if d2 > 1e-10 {
+                    if d2 < skin * skin {
+                        let d = sqrt(d2);
+                        let local_n = diff_local / d;
+                        let resolved_local = closest + local_n * skin;
+                        let push_n = quat_rotate(rot, local_n);
+                        pos = body_pos + quat_rotate(rot, resolved_local);
+                        let v_body = lin_vel + cross(ang_vel, pos - body_pos);
+                        vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+                    }
+                } else {
+                    let dx = ext.x - abs(local_p.x);
+                    let dy = ext.y - abs(local_p.y);
+                    let dz = ext.z - abs(local_p.z);
+                    var local_n: vec3<f32>;
+                    var resolved_local = local_p;
+                    if dx <= dy && dx <= dz {
+                        let sx = select(-1.0, 1.0, local_p.x >= 0.0);
+                        local_n = vec3<f32>(sx, 0.0, 0.0);
+                        resolved_local.x = sx * (ext.x + skin);
+                    } else if dy <= dz {
+                        let sy = select(-1.0, 1.0, local_p.y >= 0.0);
+                        local_n = vec3<f32>(0.0, sy, 0.0);
+                        resolved_local.y = sy * (ext.y + skin);
+                    } else {
+                        let sz = select(-1.0, 1.0, local_p.z >= 0.0);
+                        local_n = vec3<f32>(0.0, 0.0, sz);
+                        resolved_local.z = sz * (ext.z + skin);
+                    }
+                    let push_n = quat_rotate(rot, local_n);
+                    pos = body_pos + quat_rotate(rot, resolved_local);
+                    let v_body = lin_vel + cross(ang_vel, pos - body_pos);
+                    vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+                }
+            }
+        } else if kind == 3u {
+            let r = ext.x + skin;
+            let hh = ext.y;
+            let local_p = quat_rotate_inv(rot, pos - body_pos);
+            let seg_pt = vec3<f32>(0.0, clamp(local_p.y, -hh, hh), 0.0);
+            let diff_local = local_p - seg_pt;
+            let d2 = dot(diff_local, diff_local);
+            if d2 < r * r {
+                let d = sqrt(d2);
+                let local_n = select(vec3<f32>(1.0, 0.0, 0.0), diff_local / max(d, 1e-5), d > 1e-5);
+                let resolved_local = seg_pt + local_n * r;
+                let push_n = quat_rotate(rot, local_n);
+                pos = body_pos + quat_rotate(rot, resolved_local);
+                let v_body = lin_vel + cross(ang_vel, pos - body_pos);
+                vel = apply_contact_velocity(vel, push_n, v_body, friction, rest, is_cloth);
+            }
+        }
+    }
+
+    return CollideState(pos, vel);
+}
+
+fn resolve_trimesh_bvh(
+    prev_pos: vec3<f32>,
+    in_state: CollideState,
+    skin: f32,
+    is_cloth: bool,
+) -> CollideState {
+    var next_pos = in_state.pos;
+    var vel = in_state.vel;
+    let node_count = colliders.counts_pad.y;
+    let total_tris = colliders.counts_pad.z;
+    if node_count == 0u || total_tris == 0u {
+        return CollideState(next_pos, vel);
+    }
+
+    let pad = vec3<f32>(skin + 0.25);
+    let q_min = min(prev_pos, next_pos) - pad;
+    let q_max = max(prev_pos, next_pos) + pad;
+
+    let root = bvh_nodes[0u];
+    if !aabb_overlap(root.min_v, root.max_v, q_min, q_max) {
+        return CollideState(next_pos, vel);
+    }
+
+    var stack: array<u32, 32>;
+    stack[0] = 0u;
+    var sp: u32 = 1u;
+    var iter: u32 = 0u;
+
+    while sp > 0u && iter < 256u {
+        iter = iter + 1u;
+        sp = sp - 1u;
+        let node_idx = stack[sp];
+        if node_idx >= node_count {
+            continue;
+        }
+        let node = bvh_nodes[node_idx];
+        if node.tri_count > 0u {
+            let first = node.right_or_first;
+            let end = min(first + node.tri_count, total_tris);
+            for (var ti: u32 = first; ti < end; ti = ti + 1u) {
+                let tri = bvh_tris[ti];
+                let a = tri.a_friction.xyz;
+                let b = tri.b_restitution.xyz;
+                let c = tri.c_pad.xyz;
+                let tri_n = tri.normal_pad.xyz;
+
+                let t_min = min(a, min(b, c));
+                let t_max = max(a, max(b, c));
+                if !aabb_overlap(t_min, t_max, q_min, q_max) {
+                    continue;
+                }
+
+                let cp = closest_point_on_triangle(next_pos, a, b, c);
+                let rel = next_pos - cp;
+                let sh = dot(rel, tri_n);
+                let lat_d = length(rel - tri_n * sh);
+
+                var hit = false;
+                var push_n = tri_n;
+                var push_dist = 0.0;
+
+                if sh >= 0.0 {
+                    let d = length(rel);
+                    if d < skin {
+                        push_n = select(tri_n, rel / max(d, 1e-5), d > 1e-5);
+                        push_dist = skin - d;
+                        hit = true;
+                    }
+                } else if sh > -0.25
+                    && lat_d <= (skin + 0.03 + abs(sh) * 0.5)
+                    && dot(prev_pos - cp, tri_n) >= -0.15
+                {
+                    push_n = tri_n;
+                    push_dist = skin - sh;
+                    hit = true;
+                }
+
+                if hit {
+                    next_pos = next_pos + push_n * push_dist;
+                    vel = apply_contact_velocity(
+                        vel,
+                        push_n,
+                        vec3<f32>(0.0),
+                        tri.a_friction.w,
+                        tri.b_restitution.w,
+                        is_cloth,
+                    );
+                }
+            }
+        } else {
+            let left_idx = node_idx + 1u;
+            let right_idx = node.right_or_first;
+            if right_idx < node_count && sp < 32u {
+                let rn = bvh_nodes[right_idx];
+                if aabb_overlap(rn.min_v, rn.max_v, q_min, q_max) {
+                    stack[sp] = right_idx;
+                    sp = sp + 1u;
+                }
+            }
+            if left_idx < node_count && sp < 32u {
+                let ln = bvh_nodes[left_idx];
+                if aabb_overlap(ln.min_v, ln.max_v, q_min, q_max) {
+                    stack[sp] = left_idx;
+                    sp = sp + 1u;
+                }
+            }
+        }
+    }
+
+    return CollideState(next_pos, vel);
+}
+"#;
 
 // ============================================================================
 // A. GpuParticleSystem (1,000,000+ Zero-Copy GPU Compute Particles)
@@ -384,7 +1423,7 @@ fn scene_depth_dims() -> vec2<u32> {
 }
 "#;
 
-const PARTICLE_COMPUTE_BODY_WGSL: &str = r#"
+const PARTICLE_COMPUTE_BINDINGS_WGSL: &str = r#"
 const TAU: f32 = 6.28318530718;
 
 struct SimParticle {
@@ -407,7 +1446,12 @@ struct SimUniforms {
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read_write> particles: array<SimParticle>;
+@group(0) @binding(4) var<storage, read> bvh_nodes: array<BvhNode>;
+@group(0) @binding(5) var<storage, read> bvh_tris: array<BvhTri>;
+@group(0) @binding(6) var<uniform> colliders: GpuPrimitiveBank;
+"#;
 
+const PARTICLE_COMPUTE_BODY_WGSL: &str = r#"
 fn pcg_hash(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -560,6 +1604,14 @@ fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var next_pos = pos + vel * dt;
     let restitution = u.size_floor.z;
+
+    // Synchronized PhysicsWorld primitive rigid bodies + O(log N) concave TriMesh BVH.
+    let p_skin = max(radius, 0.008);
+    var col_state = CollideState(next_pos, vel);
+    col_state = resolve_collider_primitives(col_state, p_skin, false);
+    col_state = resolve_trimesh_bvh(pos, col_state, p_skin, false);
+    next_pos = col_state.pos;
+    vel = col_state.vel;
 
     // Screen-space 3D depth collision against 1x or 4x MSAA Depth32Float scene targets.
     if u.counts_flags.z != 0u {
@@ -720,7 +1772,9 @@ pub struct GpuParticleSystem {
     sim_uniform_buf: wgpu::Buffer,
     sim_uniform_stride: u64,
     sim_slot_cursor: AtomicU32,
+    sim_bgl: wgpu::BindGroupLayout,
     sim_bg: wgpu::BindGroup,
+    colliders: GpuColliderState,
     depth_1x_bgl: wgpu::BindGroupLayout,
     depth_msaa_bgl: wgpu::BindGroupLayout,
     dummy_depth_1x_bg: wgpu::BindGroup,
@@ -808,6 +1862,8 @@ impl GpuParticleSystem {
             mapped_at_creation: false,
         });
 
+        let colliders = GpuColliderState::new(device);
+
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-compute-particle-sim-bgl"),
             entries: &[
@@ -818,26 +1874,33 @@ impl GpuParticleSystem {
                     false,
                     std::mem::size_of::<GpuSimParticle>(),
                 ),
+                storage_entry(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    true,
+                    std::mem::size_of::<GpuBvhNode>(),
+                ),
+                storage_entry(
+                    5,
+                    wgpu::ShaderStages::COMPUTE,
+                    true,
+                    std::mem::size_of::<GpuBvhTri>(),
+                ),
+                static_uniform_entry(
+                    6,
+                    wgpu::ShaderStages::COMPUTE,
+                    std::mem::size_of::<GpuPrimitiveBank>(),
+                ),
             ],
         });
-        let sim_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-compute-particle-sim-bg"),
-            layout: &sim_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &sim_uniform_buf,
-                        offset: 0,
-                        size: NonZeroU64::new(sim_struct_size as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: particle_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let sim_bg = Self::build_sim_bind_group(
+            device,
+            &sim_bgl,
+            &sim_uniform_buf,
+            sim_struct_size,
+            &particle_buf,
+            &colliders,
+        );
 
         let make_depth_bgl = |label: &str, multisampled: bool| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -882,7 +1945,9 @@ impl GpuParticleSystem {
         });
 
         let make_compute_pipeline = |label: &str, decl: &str, depth_bgl: &wgpu::BindGroupLayout| {
-            let wgsl = format!("{decl}\n{PARTICLE_COMPUTE_BODY_WGSL}");
+            let wgsl = format!(
+                "{decl}\n{COLLIDER_COMMON_STRUCTS_WGSL}\n{PARTICLE_COMPUTE_BINDINGS_WGSL}\n{COLLIDER_COMMON_FUNCS_WGSL}\n{PARTICLE_COMPUTE_BODY_WGSL}"
+            );
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -1004,7 +2069,9 @@ impl GpuParticleSystem {
             sim_uniform_buf,
             sim_uniform_stride,
             sim_slot_cursor: AtomicU32::new(0),
+            sim_bgl,
             sim_bg,
+            colliders,
             depth_1x_bgl,
             depth_msaa_bgl,
             dummy_depth_1x_bg,
@@ -1059,6 +2126,106 @@ impl GpuParticleSystem {
     #[inline]
     pub fn particle_buffer(&self) -> &wgpu::Buffer {
         &self.particle_buf
+    }
+
+    fn build_sim_bind_group(
+        device: &wgpu::Device,
+        sim_bgl: &wgpu::BindGroupLayout,
+        sim_uniform_buf: &wgpu::Buffer,
+        sim_struct_size: usize,
+        particle_buf: &wgpu::Buffer,
+        colliders: &GpuColliderState,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-compute-particle-sim-bg"),
+            layout: sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: sim_uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(sim_struct_size as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: colliders.bvh_nodes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: colliders.bvh_tris_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: colliders.primitive_bank_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn rebuild_sim_bind_group(&mut self, device: &wgpu::Device) {
+        self.sim_bg = Self::build_sim_bind_group(
+            device,
+            &self.sim_bgl,
+            &self.sim_uniform_buf,
+            std::mem::size_of::<ParticleSimUniforms>(),
+            &self.particle_buf,
+            &self.colliders,
+        );
+    }
+
+    /// Builds and uploads a flat pre-order SAH `TriMesh` BVH from `mesh` in world space so GPU
+    /// particles collide and bounce off concave triangle geometry in `O(log N)`.
+    pub fn set_collider_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &MeshData,
+    ) {
+        if self.colliders.set_collider_mesh(device, queue, mesh) {
+            self.rebuild_sim_bind_group(device);
+        }
+    }
+
+    /// Uploads up to [`MAX_GPU_COLLIDER_PRIMITIVES`] (`128`) world-space primitive rigid bodies
+    /// (`Sphere`, `Box`, `Capsule`) into the hardware-broadcast uniform collider bank.
+    pub fn set_collider_bodies(
+        &mut self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bodies: &[GpuColliderBody],
+    ) {
+        self.colliders.set_collider_bodies(queue, bodies);
+    }
+
+    /// Removes all `TriMesh` BVH triangles and primitive rigid-body colliders.
+    pub fn clear_colliders(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.colliders.clear_colliders(device, queue) {
+            self.rebuild_sim_bind_group(device);
+        }
+    }
+
+    /// Synchronizes all `PhysicsShape::TriMesh` and primitive (`Sphere`, `Box`, `Capsule`) rigid
+    /// bodies from `world`.
+    ///
+    /// `TriMesh` bodies are fingerprinted by `(Arc pointer, vertex/index counts, pose, scale,
+    /// material)`: the unified world-space SAH BVH and compute bind group are rebuilt **only**
+    /// when a `TriMesh` changes, while moving primitive rigid bodies stream every frame via
+    /// `queue.write_buffer` with zero allocations.
+    pub fn sync_physics_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &PhysicsWorld,
+    ) {
+        if self.colliders.sync_physics_world(device, queue, world) {
+            self.rebuild_sim_bind_group(device);
+        }
     }
 
     /// Encodes one `@workgroup_size(256)` GPU compute integration step over `0..self.active_count`.
@@ -1327,10 +2494,13 @@ pub enum ClothPins {
     LeftFlagpole,
 }
 
-/// Physical simulation, sphere-collider, and Cook-Torrance PBR material settings for
-/// [`GpuSpringCloth`].
+/// Physical simulation, world placement, collision skin, and Cook-Torrance PBR material settings
+/// for [`GpuSpringCloth`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClothParams {
+    /// World-space translation offset applied when seeding initial cloth vertices
+    /// (default [`Vec3::ZERO`]).
+    pub origin: Vec3,
     /// Constant world-space gravitational acceleration (default `Vec3::new(0.0, -9.81, 0.0)`).
     pub gravity: Vec3,
     /// Mean world-space wind velocity driving aerodynamic pressure and drag
@@ -1343,6 +2513,10 @@ pub struct ClothParams {
     pub stiffness: f32,
     /// Exponential velocity damping coefficient in `1/s` (default `2.8`).
     pub damping: f32,
+    /// Surface collision skin offset in world units maintained above `TriMesh` triangles and
+    /// rigid-body primitives so cloth triangle edges never poke through curved facets
+    /// (default `0.035`).
+    pub collision_margin: f32,
     /// Optional 3D sphere obstacle `(center, radius)` around which the cloth drapes smoothly
     /// (default `None`).
     pub sphere_collider: Option<(Vec3, f32)>,
@@ -1366,16 +2540,26 @@ impl ClothParams {
     #[inline]
     pub const fn new() -> Self {
         Self {
+            origin: Vec3::ZERO,
             gravity: Vec3::new(0.0, -9.81, 0.0),
             wind: Vec3::new(4.5, 0.0, 0.6),
             wind_turbulence: 1.25,
             stiffness: 380.0,
             damping: 2.8,
+            collision_margin: 0.035,
             sphere_collider: None,
             albedo: [0.82, 0.16, 0.22],
             metallic: 0.08,
             roughness: 0.42,
         }
+    }
+
+    /// Sets [`Self::origin`] world-space initial translation offset.
+    #[inline]
+    #[must_use]
+    pub const fn with_origin(mut self, origin: Vec3) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// Sets [`Self::gravity`].
@@ -1401,6 +2585,15 @@ impl ClothParams {
     pub const fn with_springs(mut self, stiffness: f32, damping: f32) -> Self {
         self.stiffness = stiffness;
         self.damping = damping;
+        self
+    }
+
+    /// Sets [`Self::collision_margin`] surface skin offset above `TriMesh` and rigid-body
+    /// colliders.
+    #[inline]
+    #[must_use]
+    pub const fn with_collision_margin(mut self, collision_margin: f32) -> Self {
+        self.collision_margin = collision_margin;
         self
     }
 
@@ -1447,7 +2640,7 @@ struct ClothDrawUniforms {
     fog_color: [f32; 4],
 }
 
-const CLOTH_COMPUTE_WGSL: &str = r#"
+const CLOTH_COMPUTE_BINDINGS_WGSL: &str = r#"
 struct ClothVertex {
     pos_inv_mass: vec4<f32>,
     prev_or_vel: vec4<f32>,
@@ -1467,7 +2660,12 @@ struct ClothSimUniforms {
 @group(0) @binding(0) var<uniform> u: ClothSimUniforms;
 @group(0) @binding(1) var<storage, read> src_verts: array<ClothVertex>;
 @group(0) @binding(2) var<storage, read_write> dst_verts: array<ClothVertex>;
+@group(0) @binding(3) var<storage, read> bvh_nodes: array<BvhNode>;
+@group(0) @binding(4) var<storage, read> bvh_tris: array<BvhTri>;
+@group(0) @binding(5) var<uniform> colliders: GpuPrimitiveBank;
+"#;
 
+const CLOTH_COMPUTE_BODY_WGSL: &str = r#"
 fn spring_force(
     pos: vec3<f32>,
     vel: vec3<f32>,
@@ -1580,6 +2778,21 @@ fn cs_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
+
+    // Synchronized PhysicsWorld primitive rigid bodies (Sphere, Minkowski-rounded Box OBB, +Y
+    // Capsule) followed by O(log N) concave TriMesh BVH traversal so blocks never squish cloth
+    // through the floor.
+    let skin = max(u.time_pad.y, 0.002);
+    var col_state = CollideState(next_pos, vel);
+    col_state = resolve_collider_primitives(col_state, skin, true);
+    col_state = resolve_trimesh_bvh(pos, col_state, skin, true);
+    let after_bvh = col_state.pos;
+    col_state = resolve_collider_primitives(col_state, skin, true);
+    if any(col_state.pos != after_bvh) {
+        col_state = resolve_trimesh_bvh(after_bvh, col_state, skin, true);
+    }
+    next_pos = col_state.pos;
+    vel = col_state.vel;
 
     v.pos_inv_mass = vec4<f32>(next_pos, inv_mass);
     v.prev_or_vel = vec4<f32>(vel, 0.0);
@@ -1762,8 +2975,10 @@ pub struct GpuSpringCloth {
     sim_uniform_buf: wgpu::Buffer,
     sim_uniform_stride: u64,
     sim_slot_cursor: AtomicU32,
+    sim_bgl: wgpu::BindGroupLayout,
     bg_a_to_b: wgpu::BindGroup,
     bg_b_to_a: wgpu::BindGroup,
+    colliders: GpuColliderState,
     integrate_pipeline: wgpu::ComputePipeline,
     normals_pipeline: wgpu::ComputePipeline,
     draw_uniform_buf: wgpu::Buffer,
@@ -1824,7 +3039,8 @@ impl GpuSpringCloth {
         let rest_dx = width / ((cols - 1) as f32);
         let rest_dy = height / ((rows - 1) as f32);
 
-        let initial_verts = build_initial_cloth_vertices(cols, rows, width, height, pins);
+        let initial_verts =
+            build_initial_cloth_vertices(cols, rows, width, height, params.origin, pins);
         let indices = build_cloth_grid_indices(cols, rows);
         let index_count = indices.len() as u32;
 
@@ -1857,6 +3073,8 @@ impl GpuSpringCloth {
             mapped_at_creation: false,
         });
 
+        let colliders = GpuColliderState::new(device);
+
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-compute-cloth-sim-bgl"),
             entries: &[
@@ -1873,38 +3091,48 @@ impl GpuSpringCloth {
                     false,
                     std::mem::size_of::<GpuClothVertex>(),
                 ),
+                storage_entry(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    true,
+                    std::mem::size_of::<GpuBvhNode>(),
+                ),
+                storage_entry(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    true,
+                    std::mem::size_of::<GpuBvhTri>(),
+                ),
+                static_uniform_entry(
+                    5,
+                    wgpu::ShaderStages::COMPUTE,
+                    std::mem::size_of::<GpuPrimitiveBank>(),
+                ),
             ],
         });
-        let make_sim_bg = |label: &str, src: &wgpu::Buffer, dst: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &sim_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &sim_uniform_buf,
-                            offset: 0,
-                            size: NonZeroU64::new(sim_struct_size as u64),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: src.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: dst.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        let bg_a_to_b = make_sim_bg("relic-compute-cloth-bg-ab", &buf_a, &buf_b);
-        let bg_b_to_a = make_sim_bg("relic-compute-cloth-bg-ba", &buf_b, &buf_a);
+        let bg_a_to_b = Self::build_sim_bind_group(
+            device,
+            "relic-compute-cloth-bg-ab",
+            &sim_bgl,
+            (&sim_uniform_buf, sim_struct_size),
+            (&buf_a, &buf_b),
+            &colliders,
+        );
+        let bg_b_to_a = Self::build_sim_bind_group(
+            device,
+            "relic-compute-cloth-bg-ba",
+            &sim_bgl,
+            (&sim_uniform_buf, sim_struct_size),
+            (&buf_b, &buf_a),
+            &colliders,
+        );
 
+        let cloth_wgsl = format!(
+            "{COLLIDER_COMMON_STRUCTS_WGSL}\n{CLOTH_COMPUTE_BINDINGS_WGSL}\n{COLLIDER_COMMON_FUNCS_WGSL}\n{CLOTH_COMPUTE_BODY_WGSL}"
+        );
         let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-compute-cloth-cs"),
-            source: wgpu::ShaderSource::Wgsl(CLOTH_COMPUTE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(cloth_wgsl.into()),
         });
         let compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-compute-cloth-cs-pl"),
@@ -2002,8 +3230,10 @@ impl GpuSpringCloth {
             sim_uniform_buf,
             sim_uniform_stride,
             sim_slot_cursor: AtomicU32::new(0),
+            sim_bgl,
             bg_a_to_b,
             bg_b_to_a,
+            colliders,
             integrate_pipeline,
             normals_pipeline,
             draw_uniform_buf,
@@ -2070,6 +3300,119 @@ impl GpuSpringCloth {
         &self.buffers[0]
     }
 
+    fn build_sim_bind_group(
+        device: &wgpu::Device,
+        label: &str,
+        sim_bgl: &wgpu::BindGroupLayout,
+        (sim_uniform_buf, sim_struct_size): (&wgpu::Buffer, usize),
+        (src, dst): (&wgpu::Buffer, &wgpu::Buffer),
+        colliders: &GpuColliderState,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: sim_uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(sim_struct_size as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: colliders.bvh_nodes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: colliders.bvh_tris_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: colliders.primitive_bank_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn rebuild_sim_bind_groups(&mut self, device: &wgpu::Device) {
+        let sim_struct_size = std::mem::size_of::<ClothSimUniforms>();
+        self.bg_a_to_b = Self::build_sim_bind_group(
+            device,
+            "relic-compute-cloth-bg-ab",
+            &self.sim_bgl,
+            (&self.sim_uniform_buf, sim_struct_size),
+            (&self.buffers[0], &self.buffers[1]),
+            &self.colliders,
+        );
+        self.bg_b_to_a = Self::build_sim_bind_group(
+            device,
+            "relic-compute-cloth-bg-ba",
+            &self.sim_bgl,
+            (&self.sim_uniform_buf, sim_struct_size),
+            (&self.buffers[1], &self.buffers[0]),
+            &self.colliders,
+        );
+    }
+
+    /// Builds and uploads a flat pre-order SAH `TriMesh` BVH from `mesh` in world space so cloth
+    /// vertices drape smoothly over concave triangle geometry in `O(log N)`.
+    pub fn set_collider_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &MeshData,
+    ) {
+        if self.colliders.set_collider_mesh(device, queue, mesh) {
+            self.rebuild_sim_bind_groups(device);
+        }
+    }
+
+    /// Uploads up to [`MAX_GPU_COLLIDER_PRIMITIVES`] (`128`) world-space primitive rigid bodies
+    /// (`Sphere`, `Box`, `Capsule`) into the hardware-broadcast uniform collider bank.
+    pub fn set_collider_bodies(
+        &mut self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bodies: &[GpuColliderBody],
+    ) {
+        self.colliders.set_collider_bodies(queue, bodies);
+    }
+
+    /// Removes all `TriMesh` BVH triangles and primitive rigid-body colliders.
+    pub fn clear_colliders(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.colliders.clear_colliders(device, queue) {
+            self.rebuild_sim_bind_groups(device);
+        }
+    }
+
+    /// Synchronizes all `PhysicsShape::TriMesh` and primitive (`Sphere`, `Box`, `Capsule`) rigid
+    /// bodies from `world`.
+    ///
+    /// `TriMesh` bodies are fingerprinted by `(Arc pointer, vertex/index counts, pose, scale,
+    /// material)`: the unified world-space SAH BVH and compute bind groups are rebuilt **only**
+    /// when a `TriMesh` changes, while moving primitive rigid bodies stream every frame via
+    /// `queue.write_buffer` with zero allocations.
+    pub fn sync_physics_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &PhysicsWorld,
+    ) {
+        if self.colliders.sync_physics_world(device, queue, world) {
+            self.rebuild_sim_bind_groups(device);
+        }
+    }
+
     /// Advances the cloth simulation by `dt` seconds at simulation clock `time`, automatically
     /// subdividing into `8` stable spring-integration + smooth-normal compute substeps.
     pub fn step(
@@ -2132,7 +3475,7 @@ impl GpuSpringCloth {
                     self.params.wind_turbulence,
                 ],
                 sphere,
-                time_pad: [sub_time, 0.0, 0.0, 0.0],
+                time_pad: [sub_time, self.params.collision_margin.max(0.002), 0.0, 0.0],
             };
             let dyn_offset = next_ring_offset(&self.sim_slot_cursor, self.sim_uniform_stride);
             queue.write_buffer(
@@ -2223,6 +3566,7 @@ fn build_initial_cloth_vertices(
     rows: u32,
     width: f32,
     height: f32,
+    origin: Vec3,
     pins: ClothPins,
 ) -> Vec<GpuClothVertex> {
     let mut verts = Vec::with_capacity((cols * rows) as usize);
@@ -2244,7 +3588,7 @@ fn build_initial_cloth_vertices(
             };
             let inv_mass = if pinned { 0.0 } else { 1.0 };
 
-            let (pos, normal) = match pins {
+            let (local_pos, normal) = match pins {
                 ClothPins::LeftFlagpole => {
                     let x = -0.5 * width + u * width * flag_cos;
                     let y = (0.5 - v) * height;
@@ -2257,6 +3601,7 @@ fn build_initial_cloth_vertices(
                     (Vec3::new(x, y, 0.0), Vec3::Z)
                 }
             };
+            let pos = local_pos + origin;
 
             // Subtle banner trim gradient near borders for rich visual depth.
             let border = (u.min(1.0 - u).min(v.min(1.0 - v)) * 14.0).clamp(0.0, 1.0);
@@ -2351,6 +3696,23 @@ mod tests {
         assert_eq!(std::mem::size_of::<ClothDrawUniforms>(), 176);
         assert_eq!(std::mem::size_of::<ClothDrawUniforms>() % 16, 0);
 
+        assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
+        assert_eq!(std::mem::size_of::<GpuBvhNode>() % 16, 0);
+        assert_eq!(std::mem::align_of::<GpuBvhNode>(), 4);
+        assert_eq!(std::mem::size_of::<GpuBvhTri>(), 64);
+        assert_eq!(std::mem::size_of::<GpuBvhTri>() % 16, 0);
+        assert_eq!(std::mem::align_of::<GpuBvhTri>(), 4);
+        assert_eq!(std::mem::size_of::<GpuPrimitiveSlot>(), 80);
+        assert_eq!(std::mem::size_of::<GpuPrimitiveSlot>() % 16, 0);
+        assert_eq!(std::mem::align_of::<GpuPrimitiveSlot>(), 4);
+        assert_eq!(
+            std::mem::size_of::<GpuPrimitiveBank>(),
+            48 + MAX_GPU_COLLIDER_PRIMITIVES * 80
+        );
+        assert_eq!(std::mem::size_of::<GpuPrimitiveBank>(), 10_288);
+        assert_eq!(std::mem::size_of::<GpuPrimitiveBank>() % 16, 0);
+        assert!(std::mem::size_of::<GpuPrimitiveBank>() <= 16_384);
+
         // Request an explicit WebGL2-style downlevel device with 0 storage buffers and verify
         // graceful None fallback with zero panics.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -2393,6 +3755,49 @@ mod tests {
             )
             .is_none()
         );
+
+        // Request an explicit `wgpu::Limits::downlevel_defaults()` device (4 storage buffers/stage,
+        // 16 KiB max uniform buffer binding) and verify both compute systems + PhysicsWorld sync
+        // compile and execute within the strict 4-storage-buffer + 16 KiB uniform budget.
+        if let Ok((dl4_device, dl4_queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("test-downlevel-4-storage-buffers"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+        {
+            assert_eq!(dl4_device.limits().max_storage_buffers_per_shader_stage, 4);
+            assert!(supports_compute(&dl4_device));
+            let err_scope = dl4_device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut world = PhysicsWorld::new();
+            world.add_body(RigidBody::fixed(PhysicsShape::sphere(0.4)));
+            let mut ps = GpuParticleSystem::try_new(
+                &dl4_device,
+                TargetFormats::default(),
+                512,
+                GpuParticleParams::default(),
+            )
+            .expect("GpuParticleSystem fits 4-storage-buffer downlevel limits");
+            let mut cl = GpuSpringCloth::try_new(
+                &dl4_device,
+                TargetFormats::default(),
+                16,
+                16,
+                Vec2::new(1.5, 1.5),
+                ClothPins::TopEdge,
+                ClothParams::default(),
+            )
+            .expect("GpuSpringCloth fits 4-storage-buffer downlevel limits");
+            ps.sync_physics_world(&dl4_device, &dl4_queue, &world);
+            cl.sync_physics_world(&dl4_device, &dl4_queue, &world);
+            let mut enc = dl4_device.create_command_encoder(&Default::default());
+            ps.step(&dl4_queue, &mut enc, 1.0 / 60.0, 0.0, None);
+            cl.step(&dl4_queue, &mut enc, 1.0 / 60.0, 0.0);
+            dl4_queue.submit([enc.finish()]);
+            assert!(pollster::block_on(err_scope.pop()).is_none());
+        }
     }
 
     #[test]
@@ -2776,6 +4181,440 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "expected zero WebGPU validation errors in cloth sim + render, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    fn curled_basin_height_at(r: f32, flat_r: f32, outer_r: f32, floor_y: f32, rim_y: f32) -> f32 {
+        if r <= flat_r {
+            floor_y
+        } else {
+            let t = ((r - flat_r) / (outer_r - flat_r).max(1e-4)).clamp(0.0, 1.0);
+            floor_y + (rim_y - floor_y) * t * t
+        }
+    }
+
+    fn build_test_curled_basin_mesh(
+        flat_r: f32,
+        outer_r: f32,
+        floor_y: f32,
+        rim_y: f32,
+        slices: u32,
+    ) -> MeshData {
+        use relic_core::Vertex;
+
+        let n_slices = slices.clamp(8, 64);
+        let rings = [
+            0.0,
+            flat_r,
+            flat_r + (outer_r - flat_r) * 0.35,
+            flat_r + (outer_r - flat_r) * 0.70,
+            outer_r,
+        ];
+        let mut vertices = Vec::with_capacity(1 + 4 * n_slices as usize);
+        let mut indices = Vec::with_capacity((n_slices * 21) as usize);
+
+        vertices.push(Vertex::new(
+            [0.0, floor_y, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.5],
+        ));
+        for &r in &rings[1..] {
+            let y = curled_basin_height_at(r, flat_r, outer_r, floor_y, rim_y);
+            for s in 0..n_slices {
+                let theta = (s as f32 / n_slices as f32) * std::f32::consts::TAU;
+                let (sin_t, cos_t) = theta.sin_cos();
+                vertices.push(Vertex::new(
+                    [r * cos_t, y, r * sin_t],
+                    [0.0, 1.0, 0.0],
+                    [0.5, 0.5],
+                ));
+            }
+        }
+        for s in 0..n_slices {
+            let next = (s + 1) % n_slices;
+            indices.extend_from_slice(&[0, 1 + next as u16, 1 + s as u16]);
+        }
+        for ring_idx in 0..3_u16 {
+            let base_in = 1 + ring_idx * (n_slices as u16);
+            let base_out = 1 + (ring_idx + 1) * (n_slices as u16);
+            for s in 0..(n_slices as u16) {
+                let next = (s + 1) % (n_slices as u16);
+                let a = base_in + s;
+                let b = base_in + next;
+                let c = base_out + next;
+                let d = base_out + s;
+                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        MeshData::new(vertices, indices)
+    }
+
+    #[test]
+    fn gpu_cloth_zero_wind_freefall_drapes_above_curled_trimesh_rotated_box_and_capsule()
+    -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (flat_r, outer_r, floor_y, rim_y) = (1.80_f32, 4.20_f32, -1.75_f32, -0.25_f32);
+        let basin = Arc::new(build_test_curled_basin_mesh(
+            flat_r, outer_r, floor_y, rim_y, 32,
+        ));
+
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::trimesh(Arc::clone(&basin)))
+                .with_friction(0.70)
+                .with_restitution(0.15),
+        );
+
+        let box_pos = Vec3::new(-0.65, floor_y + 0.36, 1.15);
+        let box_he = Vec3::new(0.42, 0.36, 0.34);
+        let box_rot = safe_unit_quat(Quat::from_rotation_y(0.62) * Quat::from_rotation_z(0.14));
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(box_he))
+                .with_position(box_pos)
+                .with_rotation(box_rot)
+                .with_friction(0.68),
+        );
+
+        let cap_pos = Vec3::new(-0.15, floor_y + 0.38, 2.05);
+        let cap_radius = 0.28_f32;
+        let cap_hh = 0.44_f32;
+        let cap_rot = safe_unit_quat(
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2 * 0.85) * Quat::from_rotation_y(0.40),
+        );
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::capsule(cap_radius, cap_hh))
+                .with_position(cap_pos)
+                .with_rotation(cap_rot)
+                .with_friction(0.62),
+        );
+
+        let skin = 0.035_f32;
+        let cloth_params = ClothParams::new()
+            .with_origin(Vec3::new(0.60, -0.55, 0.0))
+            .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+            .with_wind(Vec3::ZERO, 0.0)
+            .with_springs(400.0, 2.8)
+            .with_collision_margin(skin);
+
+        let Some(mut cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            TargetFormats::default(),
+            48,
+            32,
+            Vec2::new(4.2, 1.5),
+            ClothPins::LeftFlagpole,
+            cloth_params,
+        ) else {
+            return Ok(());
+        };
+
+        // Exercise direct mesh/body/clear API before switching to PhysicsWorld sync.
+        cloth.set_collider_mesh(&gpu.device, &gpu.queue, &basin);
+        cloth.set_collider_bodies(
+            &gpu.device,
+            &gpu.queue,
+            &[GpuColliderBody::sphere(Vec3::new(0.0, 2.0, 0.0), 0.25)],
+        );
+        cloth.clear_colliders(&gpu.device, &gpu.queue);
+        let gens_after_clear = cloth.colliders.bvh_upload_generations;
+
+        // Step 180 frames (3.0s) under -9.81 gravity and 0.0 wind, syncing PhysicsWorld every frame.
+        for frame in 0..180_u32 {
+            cloth.sync_physics_world(&gpu.device, &gpu.queue, &world);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            cloth.step(&gpu.queue, &mut enc, 1.0 / 60.0, (frame as f32) / 60.0);
+            gpu.queue.submit([enc.finish()]);
+        }
+
+        // Unchanged TriMesh topology/pose must trigger exactly 1 BVH upload across all 180 frames.
+        assert_eq!(
+            cloth.colliders.bvh_upload_generations - gens_after_clear,
+            1,
+            "unchanged TriMesh bodies must not rebuild BVH or reallocate buffers across frames"
+        );
+
+        let verts = read_gpu_pod_slice::<GpuClothVertex>(
+            &gpu.device,
+            &gpu.queue,
+            cloth.current_vertex_buffer(),
+            cloth.vertex_count() as usize,
+        )?;
+
+        let mut elevated_ramp_vertices = 0_usize;
+        let mut draped_on_bodies = 0_usize;
+
+        for (idx, v) in verts.iter().enumerate() {
+            let pos = v.position();
+            assert!(pos.is_finite(), "vertex {idx} non-finite: {pos:?}");
+
+            let r = pos.x.hypot(pos.z);
+            let local_floor = curled_basin_height_at(r, flat_r, outer_r, floor_y, rim_y);
+            assert!(
+                pos.y >= local_floor + 0.005,
+                "vertex {idx} clipped through curled TriMesh floor at r={r:.3}: y={:.4} < floor={local_floor:.4}",
+                pos.y
+            );
+            if r > 2.35 && pos.y > floor_y + 0.08 {
+                elevated_ramp_vertices += 1;
+            }
+
+            // Rotated Box OBB exterior check.
+            let local_box = box_rot.conjugate() * (pos - box_pos);
+            let box_signed_axes = local_box.abs() - box_he;
+            let box_outside_margin = box_signed_axes
+                .x
+                .max(box_signed_axes.y)
+                .max(box_signed_axes.z);
+            assert!(
+                box_outside_margin >= -5e-3,
+                "vertex {idx} penetrated rotated Box OBB: local={local_box:?}, he={box_he:?}"
+            );
+            if box_outside_margin < 0.08 && pos.y > floor_y + 0.30 {
+                draped_on_bodies += 1;
+            }
+
+            // Tilted +Y Capsule exterior check.
+            let local_cap = cap_rot.conjugate() * (pos - cap_pos);
+            let seg_pt = Vec3::new(0.0, local_cap.y.clamp(-cap_hh, cap_hh), 0.0);
+            let cap_dist = local_cap.distance(seg_pt);
+            assert!(
+                cap_dist >= cap_radius - 5e-3,
+                "vertex {idx} penetrated tilted Capsule: dist={cap_dist:.4} < radius={cap_radius:.4}"
+            );
+            if cap_dist < cap_radius + 0.08 && pos.y > floor_y + 0.30 {
+                draped_on_bodies += 1;
+            }
+        }
+
+        assert!(
+            elevated_ramp_vertices >= 40,
+            "outer cloth must rest on raised quadratic TriMesh ramp, got {elevated_ramp_vertices} vertices"
+        );
+        assert!(
+            draped_on_bodies >= 10,
+            "cloth must drape directly over rotated Box and Capsule bodies, got {draped_on_bodies} vertices"
+        );
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors in curled TriMesh cloth test, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_moving_cannonball_deflects_gpu_cloth_along_travel_direction_without_penetration()
+    -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let formats = TargetFormats::default();
+        let params = ClothParams::new()
+            .with_gravity(Vec3::new(0.0, -3.0, 0.0))
+            .with_wind(Vec3::ZERO, 0.0)
+            .with_springs(360.0, 2.4)
+            .with_collision_margin(0.035);
+
+        let (cols, rows) = (32_u32, 24_u32);
+        let Some(mut cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            formats,
+            cols,
+            rows,
+            Vec2::new(2.0, 1.8),
+            ClothPins::TopEdge,
+            params,
+        ) else {
+            return Ok(());
+        };
+        let Some(mut control_cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            formats,
+            cols,
+            rows,
+            Vec2::new(2.0, 1.8),
+            ClothPins::TopEdge,
+            params,
+        ) else {
+            return Ok(());
+        };
+
+        let mut world = PhysicsWorld::new().with_gravity(Vec3::ZERO);
+        let ball_radius = 0.42_f32;
+        let ball_id = world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(ball_radius), 8.0)
+                .with_position(Vec3::new(0.0, -0.15, -1.15))
+                .with_velocity(Vec3::new(0.0, 0.0, 7.2))
+                .with_damping(0.0, 0.0)
+                .with_can_sleep(false),
+        );
+
+        let mut peak_center_z = 0.0_f32;
+
+        for frame in 0..24_u32 {
+            let dt = 1.0 / 60.0;
+            let t = (frame as f32) * dt;
+            let _ = world.step(dt);
+            cloth.sync_physics_world(&gpu.device, &gpu.queue, &world);
+
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            cloth.step(&gpu.queue, &mut enc, dt, t);
+            control_cloth.step(&gpu.queue, &mut enc, dt, t);
+            gpu.queue.submit([enc.finish()]);
+
+            let Some(ball) = world.body(ball_id) else {
+                continue;
+            };
+            let ball_pos = ball.position;
+            let verts = read_gpu_pod_slice::<GpuClothVertex>(
+                &gpu.device,
+                &gpu.queue,
+                cloth.current_vertex_buffer(),
+                cloth.vertex_count() as usize,
+            )?;
+            for (idx, v) in verts.iter().enumerate() {
+                if v.inv_mass() <= 0.0 {
+                    continue;
+                }
+                let pos = v.position();
+                let dist = pos.distance(ball_pos);
+                assert!(
+                    dist >= ball_radius - 1e-2,
+                    "frame {frame}: dynamic cannonball at {ball_pos:?} penetrated cloth vertex {idx} at {pos:?} (dist={dist:.4} < r={ball_radius})"
+                );
+                let r = (idx as u32) / cols;
+                let c = (idx as u32) % cols;
+                if (12..=20).contains(&c) && (8..=18).contains(&r) {
+                    peak_center_z = peak_center_z.max(pos.z);
+                }
+            }
+        }
+
+        let control_verts = read_gpu_pod_slice::<GpuClothVertex>(
+            &gpu.device,
+            &gpu.queue,
+            control_cloth.current_vertex_buffer(),
+            control_cloth.vertex_count() as usize,
+        )?;
+        let control_max_z = control_verts
+            .iter()
+            .map(|v| v.position().z)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        assert!(
+            peak_center_z > 0.35 && peak_center_z > control_max_z + 0.30,
+            "moving cannonball must deflect central cloth vertices forward along +Z (peak_z={peak_center_z:.3}, control_z={control_max_z:.3})"
+        );
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors in dynamic cannonball cloth test, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_particles_sync_physics_world_bounces_above_raised_curled_trimesh_rim()
+    -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (flat_r, outer_r, floor_y, rim_y) = (1.60_f32, 4.20_f32, -1.75_f32, 0.15_f32);
+        let basin = Arc::new(build_test_curled_basin_mesh(
+            flat_r, outer_r, floor_y, rim_y, 32,
+        ));
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::trimesh(basin))
+                .with_friction(0.35)
+                .with_restitution(0.65),
+        );
+
+        // Drop 2,048 particles onto the raised outer ramp (`x = 3.72`, where `ramp_y ~= -0.49`,
+        // over `1.25 m` above flat `floor_y = -1.75`) with `floor_y: None`.
+        let emitter_x = 3.72_f32;
+        let params = GpuParticleParams::new()
+            .with_emitter(Vec3::new(emitter_x, 0.55, 0.0), 0.22)
+            .with_attractor(Vec3::ZERO, 0.0)
+            .with_curl(0.0, 0.5)
+            .with_drag(0.15)
+            .with_gravity(Vec3::new(0.0, -14.0, 0.0))
+            .with_point_size(0.024)
+            .with_floor_y(None);
+
+        let count = 2_048_u32;
+        let Some(mut particles) =
+            GpuParticleSystem::try_new(&gpu.device, TargetFormats::default(), count, params)
+        else {
+            return Ok(());
+        };
+
+        particles.sync_physics_world(&gpu.device, &gpu.queue, &world);
+        for frame in 0..32_u32 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            particles.step(
+                &gpu.queue,
+                &mut enc,
+                1.0 / 60.0,
+                (frame as f32) / 60.0,
+                None,
+            );
+            gpu.queue.submit([enc.finish()]);
+        }
+
+        let readback = read_gpu_pod_slice::<GpuSimParticle>(
+            &gpu.device,
+            &gpu.queue,
+            particles.particle_buffer(),
+            count as usize,
+        )?;
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        let mut raised_rim_count = 0_usize;
+
+        for (idx, p) in readback.iter().enumerate() {
+            let pos = p.position();
+            assert!(pos.is_finite(), "particle {idx} non-finite: {pos:?}");
+            let r = pos.x.hypot(pos.z);
+            let ramp_y = curled_basin_height_at(r, flat_r, outer_r, floor_y, rim_y);
+            assert!(
+                pos.y >= ramp_y - 1e-2,
+                "particle {idx} tunnelled below curled TriMesh rim at r={r:.3}: y={:.4} < ramp_y={ramp_y:.4}",
+                pos.y
+            );
+            if pos.y > floor_y + 0.65 {
+                raised_rim_count += 1;
+            }
+            sum_x += f64::from(pos.x);
+            sum_y += f64::from(pos.y);
+        }
+
+        let mean_x = sum_x / f64::from(count);
+        let mean_y = sum_y / f64::from(count);
+        assert!(
+            raised_rim_count > (count as usize * 3 / 4) && mean_y > f64::from(floor_y) + 0.85,
+            "particles dropped on raised outer TriMesh ramp must stay well above flat floor_y ({floor_y}): mean_y={mean_y:.3}, raised={raised_rim_count}"
+        );
+        assert!(
+            mean_x < f64::from(emitter_x) - 0.15,
+            "sloped TriMesh rim normal must deflect bouncing particles inward (-X) toward basin center: mean_x={mean_x:.3}, emitter_x={emitter_x}"
+        );
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors in particle TriMesh rim bounce test, got {validation_err:?}"
         );
         Ok(())
     }

@@ -21,6 +21,7 @@ bytemuck.workspace = true
 glam.workspace = true
 pollster.workspace = true
 relic-core.workspace = true
+relic-physics.workspace = true
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -31,9 +32,6 @@ wgpu = { workspace = true, features = ["dx12"] }
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
-
-[dev-dependencies]
-relic-physics.workspace = true
 
 [lints]
 workspace = true

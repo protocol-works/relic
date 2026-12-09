@@ -2670,6 +2670,7 @@ dependencies = [
  "glam",
  "pollster",
  "relic-core",
+ "relic-physics",
  "wgpu",
 ]
 

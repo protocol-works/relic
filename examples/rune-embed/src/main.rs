@@ -46,9 +46,8 @@ use relic_example_scenes::{
     ALBEDO_TINTS, ARENA_FLOOR_Y, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats,
     LabPickInfo, LabToggle, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
     MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, PbrParam, RelicSculpture,
-    RenderStatsSnapshot, SHATTER_BITE, SceneKind, TIER4_CLOTH_COLLIDER_CENTER,
-    TIER4_CLOTH_COLLIDER_RADIUS, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE, Tier1Lab, Tier2Lab,
-    Tier3EnvPreset, Tier3Studio, Tier4Arena, compute_particles_from_slider_frac,
+    RenderStatsSnapshot, SHATTER_BITE, SceneKind, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE, Tier1Lab,
+    Tier2Lab, Tier3EnvPreset, Tier3Studio, Tier4Arena, compute_particles_from_slider_frac,
     estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
     particles_from_slider_frac, slider_frac_from_compute_particles, slider_frac_from_particles,
     step_compute_particle_count, step_light_count, step_particle_count,
@@ -207,10 +206,6 @@ impl Tier4ComputeGpu {
             let cloth_params = ClothParams::new()
                 .with_wind(arena.cloth_wind_vector(), 1.45)
                 .with_springs(420.0, 2.55)
-                .with_sphere_collider(Some((
-                    TIER4_CLOTH_COLLIDER_CENTER,
-                    TIER4_CLOTH_COLLIDER_RADIUS,
-                )))
                 .with_material([0.86, 0.14, 0.22], 0.14, 0.35);
             self.cloth = GpuSpringCloth::try_new(
                 device,
@@ -221,6 +216,13 @@ impl Tier4ComputeGpu {
                 ClothPins::LeftFlagpole,
                 cloth_params,
             );
+
+            if let Some(ps) = &mut self.particles {
+                ps.sync_physics_world(device, queue, &arena.physics);
+            }
+            if let Some(cl) = &mut self.cloth {
+                cl.sync_physics_world(device, queue, &arena.physics);
+            }
 
             self.sync_controls(arena);
             // Warm up 64 particle steps + 22 cloth steps (each within its own 256-slot uniform
@@ -247,6 +249,12 @@ impl Tier4ComputeGpu {
         }
 
         self.sync_controls(arena);
+        if let Some(ps) = &mut self.particles {
+            ps.sync_physics_world(device, queue, &arena.physics);
+        }
+        if let Some(cl) = &mut self.cloth {
+            cl.sync_physics_world(device, queue, &arena.physics);
+        }
         if dt > 0.0 {
             let step_dt = dt.clamp(0.0, 0.05);
             self.sim_clock += step_dt;
@@ -3748,8 +3756,52 @@ fn run_headless_snap(
         scene: Some(scene),
         ..cfg
     });
+    let mut composer = state.active_postfx().map(|postfx_cfg| {
+        EffectComposer::with_config(
+            &gpu.device,
+            target.width(),
+            target.height(),
+            target.formats().samples,
+            postfx_cfg,
+        )
+    });
+    let scene_formats = composer
+        .as_ref()
+        .map_or_else(|| target.formats(), |c| c.hdr_target().formats());
+    if state.scene == SceneKind::Tier4Arena {
+        let mut init_enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic-rune-snap-compute-init"),
+            });
+        compute.prepare_and_step(
+            &gpu.device,
+            &gpu.queue,
+            &mut init_enc,
+            scene_formats,
+            &state.tier4,
+            0.0,
+        );
+        gpu.queue.submit([init_enc.finish()]);
+    }
     for _ in 0..32 {
         state.step(1.0 / 60.0);
+        if state.scene == SceneKind::Tier4Arena {
+            let mut step_enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("relic-rune-snap-compute-step"),
+                });
+            compute.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut step_enc,
+                scene_formats,
+                &state.tier4,
+                1.0 / 60.0,
+            );
+            gpu.queue.submit([step_enc.finish()]);
+        }
     }
 
     let camera = state.rig.camera(target.aspect());
@@ -3762,26 +3814,20 @@ fn run_headless_snap(
             label: Some("relic-rune-headless-snap"),
         });
 
-    if let Some(postfx_cfg) = state.active_postfx() {
-        let mut composer = EffectComposer::with_config(
+    if state.scene == SceneKind::Tier4Arena {
+        compute.prepare_and_step(
             &gpu.device,
-            target.width(),
-            target.height(),
-            target.formats().samples,
-            postfx_cfg,
+            &gpu.queue,
+            &mut encoder,
+            scene_formats,
+            &state.tier4,
+            0.0,
         );
-        if state.scene == SceneKind::Tier4Arena {
-            compute.prepare_and_step(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                composer.hdr_target().formats(),
-                &state.tier4,
-                1.0 / 60.0,
-            );
-        }
+    }
+
+    if let Some(composer) = &mut composer {
         renderer.encode_with_composer_and_custom_draws(
-            &mut composer,
+            composer,
             &gpu.device,
             &gpu.queue,
             &mut encoder,
@@ -3795,16 +3841,6 @@ fn run_headless_snap(
             },
         );
     } else {
-        if state.scene == SceneKind::Tier4Arena {
-            compute.prepare_and_step(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                target.formats(),
-                &state.tier4,
-                1.0 / 60.0,
-            );
-        }
         renderer.encode_into_with_custom_draws(
             &gpu.device,
             &gpu.queue,
