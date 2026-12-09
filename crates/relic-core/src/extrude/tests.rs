@@ -319,7 +319,8 @@ fn oversized_requests_degrade_to_fit_u16_indices() {
     assert!(signed_volume(&mesh) > 3.0);
 
     let path = LineCurve3::new(Vec3::ZERO, Vec3::Z);
-    let swept = extrude_along_mesh(&Shape2D::circle(1.0), &path, false, &options);
+    let sweep = SweepOptions::new(1_000_000).with_curve_segments(4_000);
+    let swept = extrude_along_mesh(&Shape2D::circle(1.0), &path, &sweep);
     assert!(swept.vertices.len() <= usize::from(u16::MAX));
     assert_watertight(&swept);
 }
@@ -331,7 +332,7 @@ fn degenerate_input_produces_an_empty_mesh() {
     let line = Shape2D::from_points(&[Vec2::ZERO, Vec2::X, Vec2::X * 2.0]);
     assert!(extrude_mesh(&line, &options).is_empty());
     let path = LineCurve3::new(Vec3::ZERO, Vec3::Z);
-    assert!(extrude_along_mesh(&line, &path, false, &options).is_empty());
+    assert!(extrude_along_mesh(&line, &path, &SweepOptions::default()).is_empty());
 
     // Zero depth is nudged to a sliver rather than emitting collapsed walls.
     let flat = extrude_mesh(&Shape2D::rect(1.0, 1.0), &options.with_depth(0.0));
@@ -343,9 +344,9 @@ fn degenerate_input_produces_an_empty_mesh() {
 fn sweeping_along_a_straight_path_matches_a_depth_extrusion() {
     let shape = Shape2D::star(1.0, 0.45, 6).with_hole(Path2D::circle(Vec2::ZERO, 0.2));
     let path = LineCurve3::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 7.0));
-    let options = ExtrudeOptions::default().with_steps(5);
-    let swept = extrude_along_mesh(&shape, &path, false, &options);
+    let swept = extrude_along_mesh(&shape, &path, &SweepOptions::new(5));
     assert_closed_solid(&swept);
+    let options = ExtrudeOptions::default().with_steps(5);
     let depth = extrude_mesh(&shape, &options.with_depth(4.0));
     assert_eq!(swept.vertices.len(), depth.vertices.len());
     assert_close(signed_volume(&swept), signed_volume(&depth), 1e-4);
@@ -362,13 +363,8 @@ fn sweeping_along_a_curved_path_caps_both_ends_squarely() {
         Vec3::new(2.0, 0.0, 2.0),
         Vec3::new(2.0, 0.0, 4.0),
     );
-    let options = ExtrudeOptions::default().with_steps(40);
-    let mesh = extrude_along_mesh(
-        &Shape2D::rounded_rect(0.4, 0.2, 0.05),
-        &path,
-        false,
-        &options,
-    );
+    let options = SweepOptions::new(40);
+    let mesh = extrude_along_mesh(&Shape2D::rounded_rect(0.4, 0.2, 0.05), &path, &options);
     assert_closed_solid(&mesh);
     // Pappus: a constant cross-section swept along its centroid encloses area x path length.
     let area = Shape2D::rounded_rect(0.4, 0.2, 0.05)
@@ -383,12 +379,9 @@ fn sweeping_along_a_curved_path_caps_both_ends_squarely() {
         .count();
     assert!(start_cap >= 4, "the start cap faces back along the path");
 
-    let Geometry::Custom(shared) = ExtrudeGeometry::along(
-        &Shape2D::rounded_rect(0.4, 0.2, 0.05),
-        &path,
-        false,
-        &options,
-    ) else {
+    let Geometry::Custom(shared) =
+        ExtrudeGeometry::along(&Shape2D::rounded_rect(0.4, 0.2, 0.05), &path, &options)
+    else {
         panic!("extrusions are custom meshes");
     };
     assert_eq!(*shared, mesh);
@@ -397,10 +390,10 @@ fn sweeping_along_a_curved_path_caps_both_ends_squarely() {
 #[test]
 fn closed_path_sweeps_join_into_a_seamless_ring() {
     let ring = Ring { radius: 2.0 };
-    let options = ExtrudeOptions::default()
-        .with_steps(96)
-        .with_curve_segments(8);
-    let mesh = extrude_along_mesh(&Shape2D::circle(0.5), &ring, true, &options);
+    let options = SweepOptions::new(96)
+        .with_curve_segments(8)
+        .with_closed(true);
+    let mesh = extrude_along_mesh(&Shape2D::circle(0.5), &ring, &options);
     assert_closed_solid(&mesh);
     // Torus volume 2 π² R r², approached from below by the inscribed polygons.
     let torus = 2.0 * PI * PI * 2.0 * 0.25;
@@ -423,7 +416,7 @@ fn closed_path_sweeps_join_into_a_seamless_ring() {
         Vec3::new(0.0, -0.8, -1.5),
     ])
     .with_closed(true);
-    let twisted = extrude_along_mesh(&Shape2D::rect(0.3, 0.15), &knot, true, &options);
+    let twisted = extrude_along_mesh(&Shape2D::rect(0.3, 0.15), &knot, &options);
     assert_closed_solid(&twisted);
 }
 
@@ -456,4 +449,89 @@ fn extruded_meshes_are_pickable_through_the_scene_graph() {
         "front cap at z = 0.25, got {}",
         hit.point
     );
+}
+
+#[test]
+fn a_plate_with_too_many_holes_keeps_as_many_as_fit() {
+    // 60 x 60 square holes need about 86,000 vertices at the lowest resolution, and squares
+    // cannot be thinned: the extrusion has to drop holes rather than come back empty.
+    let side = 60;
+    let mut plate = Shape2D::rect(side as f32 * 2.0, side as f32 * 2.0);
+    for i in 0..side {
+        for j in 0..side {
+            let center = Vec2::new(i as f32, j as f32) * 2.0 - Vec2::splat(side as f32 - 1.0);
+            plate.add_hole(Path2D::rect(center, Vec2::splat(1.0)));
+        }
+    }
+    let mesh = extrude_mesh(&plate, &ExtrudeOptions::default());
+    assert!(mesh.vertices.len() <= usize::from(u16::MAX));
+    assert!(
+        mesh.vertices.len() > 60_000,
+        "budget is used, not abandoned"
+    );
+    assert_watertight(&mesh);
+    // 24 vertices per square hole (8 cap + 16 wall), as for the outline.
+    let holes = mesh.vertices.len() / 24 - 1;
+    assert_close(signed_volume(&mesh), 120.0 * 120.0 - holes as f32, 1.0);
+}
+
+#[test]
+fn back_cap_uvs_are_mirrored_so_textures_read_from_behind() {
+    let mesh = extrude_mesh(&Shape2D::rect(2.0, 2.0), &ExtrudeOptions::default());
+    let cap_u_at_right_edge = |normal_z: f32| -> f32 {
+        let vertex = mesh
+            .vertices
+            .iter()
+            .find(|v| (v.normal[2] - normal_z).abs() < 1e-6 && v.pos[0] > 0.0)
+            .expect("cap vertex");
+        vertex.uv[0]
+    };
+    assert_eq!(cap_u_at_right_edge(1.0), 1.0);
+    // Seen from behind, +X is on the viewer's left.
+    assert_eq!(cap_u_at_right_edge(-1.0), 0.0);
+}
+
+#[test]
+fn non_finite_options_fall_back_instead_of_poisoning_vertices() {
+    let shape = Shape2D::circle(1.0);
+    let plain = extrude_mesh(&shape, &ExtrudeOptions::default());
+    let options = ExtrudeOptions::default()
+        .with_bevel(Bevel::new(f32::NAN, 0.1))
+        .with_crease_angle(f32::NAN);
+    let mesh = extrude_mesh(&shape, &options);
+    assert_closed_solid(&mesh);
+    assert_eq!(
+        mesh, plain,
+        "a NaN bevel is ignored and a NaN crease is the default"
+    );
+
+    // A non-finite depth is treated like a zero one: nudged to a sliver.
+    let sliver = extrude_mesh(&shape, &ExtrudeOptions::default().with_depth(f32::INFINITY));
+    assert_eq!(sliver.vertices.len(), plain.vertices.len());
+    assert!(
+        sliver
+            .vertices
+            .iter()
+            .all(|v| Vec3::from(v.pos).is_finite())
+    );
+}
+
+#[test]
+fn sweep_options_default_to_a_smooth_open_capped_sweep() {
+    let options = SweepOptions::default();
+    assert_eq!(options, SweepOptions::new(64));
+    assert!(!options.closed);
+    assert_eq!(options.with_steps(8).with_crease_angle(0.2).steps, 8);
+
+    // A curved path is followed with the default options, not cut short into one prism.
+    let path = CubicBezierCurve3::new(
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(2.0, 0.0, 2.0),
+        Vec3::new(2.0, 0.0, 4.0),
+    );
+    let shape = Shape2D::rect(0.2, 0.2);
+    let mesh = extrude_along_mesh(&shape, &path, &options);
+    assert_closed_solid(&mesh);
+    assert_close(signed_volume(&mesh), 0.04 * path.length(), 2e-3);
 }

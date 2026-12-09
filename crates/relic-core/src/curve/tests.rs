@@ -169,6 +169,40 @@ fn catmull_rom_passes_through_every_control_point() {
 }
 
 #[test]
+fn catmull_rom_kinds_space_uneven_control_points_differently() {
+    // One short and one long span: chordal knots follow the chord lengths, centripetal knots
+    // their square roots, so the two splines leave the shared control points on different arcs.
+    let controls = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 4.0),
+        Vec2::new(5.0, 4.0),
+    ];
+    let centripetal = CatmullRomCurve2::new(controls.clone());
+    let chordal = CatmullRomCurve2::new(controls).with_kind(CatmullRomKind::Chordal);
+    assert!(centripetal.point(0.5).distance(chordal.point(0.5)) > 1e-2);
+}
+
+#[test]
+fn composite_curves_flatten_each_segment_at_its_own_resolution() {
+    // The documented contract of `Curve::points`: exactly `divisions + 1` for a single curve,
+    // at most `resolution(divisions) + 1` for a chain, and `spaced_points` always exact.
+    let arc = QuadraticBezierCurve2::new(Vec2::ZERO, Vec2::new(1.0, 2.0), Vec2::new(2.0, 0.0));
+    assert_eq!(arc.points(10).len(), 11);
+
+    let path = CurvePath::new()
+        .with(LineCurve2::new(Vec2::new(-1.0, 0.0), Vec2::ZERO))
+        .with(arc);
+    assert_eq!(
+        path.resolution(10),
+        11,
+        "one chord for the line, ten for the arc"
+    );
+    assert_eq!(path.points(10).len(), 12);
+    assert_eq!(path.spaced_points(10).len(), 11);
+}
+
+#[test]
 fn catmull_rom_zero_tension_degenerates_to_straight_spans() {
     let spline = CatmullRomCurve2::new(vec![Vec2::ZERO, Vec2::X, Vec2::new(1.0, 1.0)])
         .with_kind(CatmullRomKind::Uniform(0.0));
@@ -364,20 +398,41 @@ fn closed_frames_meet_without_a_seam() {
     }
 }
 
+/// A (2, 3) torus knot: a closed space curve around which a parallel-transported frame comes
+/// back rotated, unlike planar or mirror-symmetric loops.
+#[derive(Debug)]
+struct TrefoilKnot;
+
+impl Curve<Vec3> for TrefoilKnot {
+    fn point(&self, t: f32) -> Vec3 {
+        let a = t * TAU;
+        Vec3::new(
+            a.sin() + 2.0 * (2.0 * a).sin(),
+            a.cos() - 2.0 * (2.0 * a).cos(),
+            -(3.0 * a).sin(),
+        )
+    }
+}
+
 #[test]
 fn closed_frames_distribute_holonomy_twist() {
-    // A non-planar loop: parallel transport returns rotated, so the closing correction matters.
-    let knot = CatmullRomCurve3::new(vec![
-        Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(0.0, 0.8, 1.0),
-        Vec3::new(-1.0, 0.0, 0.0),
-        Vec3::new(0.0, -0.8, -1.0),
-    ])
-    .with_closed(true);
-    let frames = CurveFrames::compute(&knot, 64, true);
-    assert_orthonormal_right_handed(&frames);
-    for pair in frames.normals.windows(2) {
-        assert!(pair[0].dot(pair[1]) > 0.9, "discontinuous normals {pair:?}");
+    let segments = 220;
+    // Carried once around the knot without correction, the normal arrives more than a quarter
+    // turn away from where it started: joined as-is, a tube would show a hard kink at the seam.
+    let open = CurveFrames::compute(&TrefoilKnot, segments as u32, false);
+    assert_vec3(open.tangents[segments], open.tangents[0], 1e-3);
+    assert!(open.normals[segments].dot(open.normals[0]) < 0.0);
+
+    // Closing the loop spreads that twist over every frame instead.
+    let closed = CurveFrames::compute(&TrefoilKnot, segments as u32, true);
+    assert_orthonormal_right_handed(&closed);
+    assert_vec3(closed.normals[segments], closed.normals[0], 0.0);
+    for (i, pair) in closed.normals.windows(2).enumerate() {
+        assert!(
+            pair[0].dot(pair[1]) > 10.0_f32.to_radians().cos(),
+            "normals {i} and {} are more than 10 degrees apart",
+            i + 1
+        );
     }
 }
 

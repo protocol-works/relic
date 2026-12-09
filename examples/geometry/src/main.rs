@@ -286,14 +286,20 @@ fn build_gallery(typography: Option<(&Font, &str)>) -> (Scene, Vec<(&'static str
     place(
         &mut scene,
         "Lathed Goblet",
-        LatheGeometry::new(&goblet_profile(), 64),
+        LatheGeometry::new(&goblet_profile(), &LatheOptions::new(64)),
         StandardMaterial::copper(),
         Vec3::new(-0.9, 0.0, 0.2),
         upright,
     );
 
     // Closed tube along a trefoil knot on twist-free frames.
-    let knot = TubeGeometry::new(&TrefoilKnot { scale: 0.27 }, 220, 0.085, 14, true);
+    let knot = TubeGeometry::new(
+        &TrefoilKnot { scale: 0.27 },
+        &TubeOptions::new(0.085)
+            .with_tubular_segments(220)
+            .with_radial_segments(14)
+            .with_closed(true),
+    );
     place(
         &mut scene,
         "Trefoil Tube",
@@ -333,10 +339,7 @@ fn build_gallery(typography: Option<(&Font, &str)>) -> (Scene, Vec<(&'static str
     let rail = ExtrudeGeometry::along(
         &Shape2D::rounded_rect(0.34, 0.12, 0.05),
         &spine,
-        false,
-        &ExtrudeOptions::default()
-            .with_steps(120)
-            .with_curve_segments(6),
+        &SweepOptions::new(120).with_curve_segments(6),
     );
     place(
         &mut scene,

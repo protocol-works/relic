@@ -6,13 +6,25 @@
 //! locally self-intersecting rings) is handled by progressively more tolerant fallback passes
 //! rather than by failing, so the result is always a best-effort triangulation.
 //!
+//! Cost: compact outlines clip in close to linear time, long winding ones (a spiral, a comb) and
+//! crossing input in up to quadratic time, and every hole adds one pass over the outer ring for
+//! its bridge. The last fallback, which hunts for a diagonal to split a ring no ear can be
+//! clipped from, would be cubic, so it runs on a work budget linear in the point count
+//! ([`split_work_limit`]): a ring that still cannot be resolved when the budget runs out (only
+//! large self-intersecting input gets there) is left partly untriangulated instead of stalling
+//! the caller.
+//!
 //! Unlike the reference algorithm, collinear boundary points are kept as triangle corners: every
 //! input edge then appears as exactly one triangle edge, so extruded walls weld to their caps
 //! without T-junctions.
 //!
 //! All predicates run in `f64` over a doubly linked ring of nodes stored in one arena `Vec`.
 
+mod grid;
+
 use glam::Vec2;
+
+use grid::Grid;
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -40,50 +52,40 @@ const SPATIAL_INDEX_THRESHOLD: usize = 80;
 /// zero-area slivers and orphan the point from the boundary edge it sits on.
 const MIN_EAR_SINE: f64 = 1e-5;
 
-/// Quantization of the polygon's bounding box onto a `32768 x 32768` Morton grid.
-#[derive(Clone, Copy, Debug)]
-struct Grid {
-    min_x: f64,
-    min_y: f64,
-    /// Grid cells per unit length.
-    scale: f64,
-}
+/// Ring-node visits the diagonal-splitting fallback may always spend, enough to resolve any ring
+/// of a few hundred points completely.
+const SPLIT_WORK_BASE: u64 = 1 << 26;
 
-impl Grid {
-    fn covering<'a>(rings: impl Iterator<Item = &'a [Vec2]>) -> Option<Self> {
-        let (mut lo, mut hi) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
-        for &p in rings.flatten() {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let extent = f64::from((hi - lo).max_element());
-        (extent.is_finite() && extent > 0.0).then(|| Self {
-            min_x: f64::from(lo.x),
-            min_y: f64::from(lo.y),
-            scale: 32767.0 / extent,
-        })
-    }
+/// Additional ring-node visits granted to the splitting fallback per input point.
+const SPLIT_WORK_PER_POINT: u64 = 4096;
 
-    /// Interleaves the 15-bit cell coordinates of `(x, y)` into one Morton code. Monotonic in
-    /// both axes, so every point inside a box has a code between those of the box's corners.
-    fn z_order(&self, x: f64, y: f64) -> u32 {
-        let spread = |value: f64| -> u32 {
-            let mut v = value.clamp(0.0, 32767.0) as u32;
-            v = (v | (v << 8)) & 0x00FF_00FF;
-            v = (v | (v << 4)) & 0x0F0F_0F0F;
-            v = (v | (v << 2)) & 0x3333_3333;
-            (v | (v << 1)) & 0x5555_5555
-        };
-        spread((x - self.min_x) * self.scale) | (spread((y - self.min_y) * self.scale) << 1)
-    }
+/// Ring-node visits [`Earcut::split_and_clip`] may spend on a polygon of `point_count` points
+/// before it stops looking for further diagonals.
+pub(super) fn split_work_limit(point_count: usize) -> u64 {
+    SPLIT_WORK_BASE.saturating_add((point_count as u64).saturating_mul(SPLIT_WORK_PER_POINT))
 }
 
 /// Triangulates the polygon bounded by `contour` minus the regions enclosed by `holes`.
 ///
 /// Returns counter-clockwise triangles (in a `+Y`-up plane) indexing the flattened point list
 /// `contour ++ holes[0] ++ holes[1] ++ …`. Ring winding is detected automatically, so rings may
-/// be supplied in either orientation. Rings with fewer than three points contribute nothing.
+/// be supplied in either orientation. A contour with fewer than three points yields nothing; a
+/// one-point hole is kept as a forced interior vertex and a two-point hole as a forced edge.
+///
+/// Rings are expected not to cross themselves or each other. Such input is still triangulated
+/// best-effort, but without a guarantee that every part is covered or that triangles do not
+/// overlap.
+///
+/// Compact outlines take close to linear time; long winding outlines and crossing input take up
+/// to quadratic time (see the module docs), so triangulate outlines of more than a few thousand
+/// points off the frame loop.
 pub fn triangulate_polygon(contour: &[Vec2], holes: &[Vec<Vec2>]) -> Vec<[u32; 3]> {
+    triangulate_counting(contour, holes).0
+}
+
+/// [`triangulate_polygon`] that also reports the ring-node visits spent in the splitting
+/// fallback, for asserting its work bound.
+pub(super) fn triangulate_counting(contour: &[Vec2], holes: &[Vec<Vec2>]) -> (Vec<[u32; 3]>, u64) {
     let point_count = contour.len() + holes.iter().map(Vec::len).sum::<usize>();
     let mut earcut = Earcut {
         nodes: Vec::with_capacity(point_count + holes.len() * 2),
@@ -95,19 +97,21 @@ pub fn triangulate_polygon(contour: &[Vec2], holes: &[Vec<Vec2>]) -> Vec<[u32; 3
             })
             .flatten(),
         order: Vec::new(),
+        split_work: 0,
+        split_work_limit: split_work_limit(point_count),
     };
 
     let Some(mut outer) = earcut.linked_ring(contour, 0, true) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     if earcut.nodes[outer].next == earcut.nodes[outer].prev {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     if !holes.is_empty() {
         outer = earcut.eliminate_holes(holes, contour.len() as u32, outer);
     }
     earcut.clip(Some(outer), Pass::Strict);
-    earcut.triangles
+    (earcut.triangles, earcut.split_work)
 }
 
 /// Escalating tolerance of the ear-clipping loop when no further ear can be found.
@@ -133,6 +137,10 @@ struct Earcut {
     grid: Option<Grid>,
     /// Scratch buffer for sorting a ring into Morton order.
     order: Vec<usize>,
+    /// Ring-node visits spent so far by [`Self::split_and_clip`].
+    split_work: u64,
+    /// Budget for [`Self::split_work`]; see [`split_work_limit`].
+    split_work_limit: u64,
 }
 
 /// Exact floating-point equality, intended: bridge and ring logic depends on coincident points.
@@ -493,13 +501,30 @@ impl Earcut {
         self.filter_points(p, None)
     }
 
+    /// Number of nodes in the ring containing `start`.
+    fn ring_len(&self, start: usize) -> u64 {
+        let mut len = 1;
+        let mut p = self.next(start);
+        while p != start {
+            len += 1;
+            p = self.next(p);
+        }
+        len
+    }
+
     /// Splits the remaining ring along a valid diagonal and clips both halves. Returns `false`
-    /// when no valid diagonal exists.
+    /// when no valid diagonal exists or the work budget is spent.
     fn split_and_clip(&mut self, start: usize) -> bool {
+        // Validating one candidate diagonal walks the whole ring.
+        let cost = self.ring_len(start);
         let mut a = start;
         loop {
             let mut b = self.next(self.next(a));
             while b != self.prev(a) {
+                if self.split_work_limit - self.split_work < cost {
+                    return false;
+                }
+                self.split_work += cost;
                 if self.nodes[a].index != self.nodes[b].index && self.is_valid_diagonal(a, b) {
                     let c = self.split_polygon(a, b);
                     let a = self.filter_points(a, Some(self.next(a)));

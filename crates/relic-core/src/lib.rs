@@ -109,7 +109,8 @@ pub use environment::{
     parse_hdr, write_hdr,
 };
 pub use extrude::{
-    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, extrude_along_mesh, extrude_mesh,
+    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, SweepOptions, extrude_along_mesh,
+    extrude_mesh,
 };
 pub use font::{Font, FontError, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use geometry::{
@@ -138,14 +139,14 @@ pub use raycast::{
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use shape::{
-    DEFAULT_CURVE_SEGMENTS, FillRule, Path2D, Shape2D, ShapeGeometry, ShapePoints, shape_mesh,
-    triangulate_polygon,
+    DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
+    ShapePoints, shape_mesh, triangulate_polygon,
 };
 pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
     normalize_skin_weights,
 };
-pub use sweep::{LatheGeometry, TubeGeometry, lathe_mesh, tube_mesh};
+pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
     SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextOptions, sdf_text_mesh,
