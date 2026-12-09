@@ -84,6 +84,42 @@ static START_CONFIG: OnceLock<StartupConfig> = OnceLock::new();
 
 fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
     match scene {
+        SceneKind::Sculpture => PostProcessConfig::new()
+            .with_exposure(1.04)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.90)
+                    .with_intensity(0.28),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.42).with_intensity(0.95))
+            .with_fxaa(true),
+        SceneKind::Materials => PostProcessConfig::new()
+            .with_exposure(1.05)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.26),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.50).with_intensity(1.05))
+            .with_fxaa(true),
+        SceneKind::Tier1Lab => PostProcessConfig::new()
+            .with_exposure(1.05)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.84)
+                    .with_intensity(0.38),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.10))
+            .with_fxaa(true),
+        SceneKind::Tier2Lab => PostProcessConfig::new()
+            .with_exposure(DEFAULT_TIER2_EXPOSURE)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.82)
+                    .with_intensity(0.46),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
+            .with_fxaa(true),
         SceneKind::Tier3Studio => PostProcessConfig::new()
             .with_exposure(1.02)
             .with_bloom(
@@ -92,7 +128,8 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
                     .with_intensity(0.32),
             )
             .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
-            .with_outline(OutlineConfig::gold(2.5)),
+            .with_outline(OutlineConfig::gold(2.5))
+            .with_fxaa(true),
         SceneKind::Tier4Arena => PostProcessConfig::new()
             .with_exposure(1.04)
             .with_bloom(
@@ -100,23 +137,13 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
                     .with_threshold(0.76)
                     .with_intensity(0.42),
             )
-            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12)),
-        _ => PostProcessConfig::new()
-            .with_exposure(DEFAULT_TIER2_EXPOSURE)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.82)
-                    .with_intensity(0.46),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30)),
+            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
+            .with_fxaa(true),
     }
 }
 
-const fn scene_uses_postfx_by_default(scene: SceneKind) -> bool {
-    matches!(
-        scene,
-        SceneKind::Tier2Lab | SceneKind::Tier3Studio | SceneKind::Tier4Arena
-    )
+const fn scene_uses_postfx_by_default(_scene: SceneKind) -> bool {
+    true
 }
 
 const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
@@ -361,7 +388,7 @@ impl Default for AppState {
             auto_orbit: false,
             pan_mode: false,
             show_perf_overlay: false,
-            postfx_enabled: false,
+            postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
             last_drag: [0.0, 0.0],
             gizmo_dragging: false,
@@ -3439,14 +3466,22 @@ impl Compositor<AppState> for RelicCompositor {
     }
 }
 
+fn sync_startup_postfx(s: &mut AppState) {
+    if let Some(postfx) = START_CONFIG.get().and_then(|c| c.postfx) {
+        s.postfx_enabled = postfx;
+    }
+}
+
 fn scene_sculpture(s: &mut AppState) {
     s.set_scene(SceneKind::Sculpture);
+    sync_startup_postfx(s);
     s.rig.step(2.0);
     s.step(1.0 / 60.0);
 }
 
 fn scene_shattered(s: &mut AppState) {
     s.set_scene(SceneKind::Sculpture);
+    sync_startup_postfx(s);
     s.rig.step(2.0);
     let p0 = s.relic.tiles()[42].home_pos;
     let p1 = s.relic.tiles()[186].home_pos;
@@ -3459,12 +3494,14 @@ fn scene_shattered(s: &mut AppState) {
 
 fn scene_materials(s: &mut AppState) {
     s.set_scene(SceneKind::Materials);
+    sync_startup_postfx(s);
     s.rig.step(2.0);
     s.step(1.0 / 60.0);
 }
 
 fn scene_materials_custom(s: &mut AppState) {
     s.set_scene(SceneKind::Materials);
+    sync_startup_postfx(s);
     s.focus_swatch(2);
     s.gallery.set_albedo_tint(0x2ec486);
     s.gallery.set_param(PbrParam::Metallic, 0.92);
@@ -3487,6 +3524,7 @@ fn eye_ray(s: &AppState, target: Vec3) -> Ray {
 
 fn scene_tier1(s: &mut AppState) {
     s.set_scene(SceneKind::Tier1Lab);
+    sync_startup_postfx(s);
     let home = SceneKind::Tier1Lab.home_camera_with_hud(true);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
@@ -3509,6 +3547,7 @@ fn scene_tier1_wireframe(s: &mut AppState) {
 
 fn scene_tier2(s: &mut AppState) {
     s.set_scene(SceneKind::Tier2Lab);
+    sync_startup_postfx(s);
     let home = SceneKind::Tier2Lab.home_camera_with_hud(true);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
@@ -3526,6 +3565,7 @@ fn scene_tier2(s: &mut AppState) {
 
 fn scene_tier3(s: &mut AppState) {
     s.set_scene(SceneKind::Tier3Studio);
+    sync_startup_postfx(s);
     let home = SceneKind::Tier3Studio.home_camera_with_hud(true);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
@@ -3542,6 +3582,7 @@ fn scene_tier3(s: &mut AppState) {
 
 fn scene_tier4(s: &mut AppState) {
     s.set_scene(SceneKind::Tier4Arena);
+    sync_startup_postfx(s);
     let home = SceneKind::Tier4Arena.home_camera_with_hud(true);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
@@ -3880,7 +3921,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
             );
             std::process::exit(2);
         }
@@ -4453,6 +4494,22 @@ mod tests {
             parse_cli(args(&["--tier4"])).expect("tier4").scene,
             Some(SceneKind::Tier4Arena)
         );
+        assert_eq!(
+            parse_cli(args(&["--postfx"])).expect("postfx").postfx,
+            Some(true)
+        );
+        assert_eq!(
+            parse_cli(args(&["--no-postfx"])).expect("no-postfx").postfx,
+            Some(false)
+        );
+        let mut no_fx_state = AppState::default();
+        assert!(no_fx_state.postfx_enabled);
+        no_fx_state.apply_startup(StartupConfig {
+            postfx: Some(false),
+            ..StartupConfig::default()
+        });
+        assert!(!no_fx_state.postfx_enabled);
+        assert!(no_fx_state.active_postfx().is_none());
         assert!(parse_cli(args(&["--size", "0x0"])).is_err());
     }
 
@@ -4651,7 +4708,39 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
 
+        assert!(
+            rt.state.postfx_enabled,
+            "Scene 1 (Sculpture) enables PostProcessConfig by default"
+        );
+        assert!((rt.state.postfx_config.exposure - 1.04).abs() < 1e-6);
+        assert!((rt.state.postfx_config.bloom.threshold - 0.90).abs() < 1e-6);
+        assert!((rt.state.postfx_config.bloom.intensity - 0.28).abs() < 1e-6);
+        assert!((rt.state.postfx_config.ssao.radius - 0.42).abs() < 1e-6);
+        assert!((rt.state.postfx_config.ssao.intensity - 0.95).abs() < 1e-6);
+        assert!(rt.state.postfx_config.fxaa);
+
+        // `[V]` key and `"btn-postfx"` toggle PostFX off and back on cleanly.
+        rt.key(KeyEvent {
+            key: Key::Text("v".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
         assert!(!rt.state.postfx_enabled);
+        assert!(rt.state.active_postfx().is_none());
+        click(&mut rt, "btn-postfx");
+        assert!(rt.state.postfx_enabled);
+        assert!(rt.state.active_postfx().is_some());
+
+        for (tab_key, expected_scene, expected_ev) in [
+            ("tab-materials", SceneKind::Materials, 1.05_f32),
+            ("tab-tier1", SceneKind::Tier1Lab, 1.05_f32),
+        ] {
+            click(&mut rt, tab_key);
+            assert_eq!(rt.state.scene, expected_scene);
+            assert!(rt.state.postfx_enabled);
+            assert!((rt.state.postfx_config.exposure - expected_ev).abs() < 1e-6);
+        }
+
         click(&mut rt, "tab-tier2");
         assert_eq!(rt.state.scene, SceneKind::Tier2Lab);
         assert!(

@@ -18,7 +18,7 @@ demo, deterministic headless PNG renderers for CI and coding agents, and a stand
 - **Click any 3D object** — shatter a 24-ingot 3D chunk across all 3 depth layers with spin, gravity, and elastic neighbor shockwaves (Scene 1; auto-regrows after `4.6s`), fly `SpringCamera` to inspect a material sphere up close (Scene 2), or print the exact raycast hit — mesh name, triangle `face_index`, `uv`, and world `normal` (Scenes 3 & 4, including deformed `.glb` `SkinnedMesh`, active `Lod` tier, and SAH `Bvh` torus)
 - **`[` / `]`** — step active lights down / up across `0..=128` in Scene 3 (`Shift` for fine `±1` step), or step HDR exposure down / up across `0.25..=2.50` in Scene 4 (or when PostFX is active)
 - **`-` / `=`** — step active GPU particles down / up across `0..=250_000` (`Shift` for fine step)
-- **`B` / `O` / `T` / `F` / `V`** — toggle HDR **Bloom** (`B`), **SSAO** (`O`), cycle **ToneMapping** `ACES → AgX → Reinhard → None` (`T`), toggle **FXAA** (`F`), or toggle the `EffectComposer` PostFX pipeline (`V`, enabled by default in Scene 4)
+- **`B` / `O` / `T` / `F` / `V`** — toggle HDR **Bloom** (`B`), **SSAO** (`O`), cycle **ToneMapping** `ACES → AgX → Reinhard → None` (`T`), toggle **FXAA** (`F`), or toggle the `EffectComposer` PostFX pipeline (`V`, enabled by default across all scenes `1..=6`)
 - **`C`** — crossfade the `.glb` kinetic arm between `"Sweep"` and `"Pulse"` animation clips in Scene 4
 - **`F3`** — toggle live console performance telemetry (`FPS`, `avg/max ms`, `draws`, `tris`, `culled`, `lods`, `lights`, `particles`, caches)
 - **`X`** — shatter all 492 gold ingots of the `RELIC` sculpture outward at once (Scene 1)
@@ -38,7 +38,7 @@ Headless & stress flags on `demo` and `rune-embed`:
 
 - `--snap PATH` — renders one 4× MSAA 3D frame headlessly (no window) to `PATH` and exits (`rune-embed --ui-snap PATH` renders the full composited 2D HUD + 3D viewport).
 - `--scene sculpture|materials|raycast|postfx|studio|physics` (`1`..`6`; `--sculpture`, `--materials`, `--raycast`, `--animation`, `--studio`, `--physics` / `--arena`, plus legacy `tier1..tier4` / `--tier1..--tier4` aliases) — selects the initial or snapped scene.
-- `--postfx` / `--no-postfx` — explicitly enables or disables the HDR `EffectComposer` PostFX pipeline (enabled automatically in Scene 4 unless `--no-postfx` is passed on `demo`).
+- `--postfx` / `--no-postfx` — explicitly enables or disables the HDR `EffectComposer` PostFX pipeline (enabled by default across all scenes `1..=6` unless `--no-postfx` is passed or `[V]` is toggled).
 - `--lights 0..128` — configures active dynamic lights in the Raycast scene (`0` disables all dynamic lights; `4..=128` adds multi-ring orbiting colored point lights).
 - `--particles 0..250000` — configures instanced GPU particle count across the counter-rotating orbital galaxy rings.
 - `--perf` — enables the `F3` performance telemetry readout on launch.

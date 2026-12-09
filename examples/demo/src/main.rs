@@ -84,6 +84,42 @@ struct Args {
 
 fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
     match scene {
+        SceneKind::Sculpture => PostProcessConfig::new()
+            .with_exposure(1.04)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.90)
+                    .with_intensity(0.28),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.42).with_intensity(0.95))
+            .with_fxaa(true),
+        SceneKind::Materials => PostProcessConfig::new()
+            .with_exposure(1.05)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.26),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.50).with_intensity(1.05))
+            .with_fxaa(true),
+        SceneKind::Tier1Lab => PostProcessConfig::new()
+            .with_exposure(1.05)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.84)
+                    .with_intensity(0.38),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.10))
+            .with_fxaa(true),
+        SceneKind::Tier2Lab => PostProcessConfig::new()
+            .with_exposure(DEFAULT_TIER2_EXPOSURE)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.82)
+                    .with_intensity(0.46),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
+            .with_fxaa(true),
         SceneKind::Tier3Studio => PostProcessConfig::new()
             .with_exposure(1.02)
             .with_bloom(
@@ -92,7 +128,8 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
                     .with_intensity(0.32),
             )
             .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
-            .with_outline(OutlineConfig::gold(2.5)),
+            .with_outline(OutlineConfig::gold(2.5))
+            .with_fxaa(true),
         SceneKind::Tier4Arena => PostProcessConfig::new()
             .with_exposure(1.04)
             .with_bloom(
@@ -100,23 +137,13 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
                     .with_threshold(0.76)
                     .with_intensity(0.42),
             )
-            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12)),
-        _ => PostProcessConfig::new()
-            .with_exposure(DEFAULT_TIER2_EXPOSURE)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.82)
-                    .with_intensity(0.46),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30)),
+            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
+            .with_fxaa(true),
     }
 }
 
-const fn scene_uses_postfx_by_default(scene: SceneKind) -> bool {
-    matches!(
-        scene,
-        SceneKind::Tier2Lab | SceneKind::Tier3Studio | SceneKind::Tier4Arena
-    )
+const fn scene_uses_postfx_by_default(_scene: SceneKind) -> bool {
+    true
 }
 
 const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
@@ -2006,6 +2033,22 @@ mod tests {
     #[test]
     fn click_shatters_gold_tiles_and_rebuild_reassembles_relic_sculpture() {
         let mut world = DemoWorld::new(SceneKind::Sculpture, false);
+        assert!(world.postfx_enabled);
+        let sculp_fx = world
+            .active_postfx()
+            .expect("PostFX on by default in Scene 1");
+        assert_eq!(sculp_fx.tone_mapping, ToneMapping::Aces);
+        assert!(sculp_fx.fxaa);
+        assert!((sculp_fx.exposure - 1.04).abs() < 1e-6);
+        assert!((sculp_fx.bloom.threshold - 0.90).abs() < 1e-6);
+        assert!((sculp_fx.bloom.intensity - 0.28).abs() < 1e-6);
+        assert!((sculp_fx.ssao.radius - 0.42).abs() < 1e-6);
+        assert!((sculp_fx.ssao.intensity - 0.95).abs() < 1e-6);
+        assert!(!world.toggle_postfx());
+        assert!(world.active_postfx().is_none());
+        assert!(world.toggle_postfx());
+        assert!(world.active_postfx().is_some());
+
         let total = world.relic.tile_count();
         assert_eq!(total, 492);
         assert_eq!(world.relic.intact_count(), total);
@@ -2185,6 +2228,28 @@ mod tests {
 
         assert_eq!(world.step_lights(false, false), 112);
         assert_eq!(world.step_particles(true, false), 175_000);
+
+        for scene in [
+            SceneKind::Sculpture,
+            SceneKind::Materials,
+            SceneKind::Tier1Lab,
+            SceneKind::Tier2Lab,
+            SceneKind::Tier3Studio,
+            SceneKind::Tier4Arena,
+        ] {
+            world.set_scene(scene);
+            assert!(
+                world.postfx_enabled && world.active_postfx().is_some(),
+                "{scene:?} must enable PostFX by default"
+            );
+        }
+
+        let no_fx = parse_args_from(["--sculpture", "--no-postfx"]).expect("no-postfx CLI");
+        assert_eq!(no_fx.postfx, Some(false));
+        let mut plain_world = DemoWorld::new(no_fx.scene, false);
+        plain_world.apply_cli(&no_fx);
+        assert!(!plain_world.postfx_enabled);
+        assert!(plain_world.active_postfx().is_none());
     }
 
     #[test]
