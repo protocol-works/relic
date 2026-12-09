@@ -413,3 +413,18 @@ fn image_decoder_plugs_into_the_gltf_loader_for_embedded_png_and_jpeg() {
     assert!(image_decoder(b"RGBA....", Some("image/x-rgba8")).is_none());
     assert!(image_decoder(b"not a png", Some("image/png")).is_none());
 }
+
+#[cfg(not(feature = "ktx2"))]
+#[test]
+fn ktx2_files_are_recognized_but_need_the_ktx2_feature() {
+    let mut file = vec![
+        0xab, b'K', b'T', b'X', b' ', b'2', b'0', 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
+    ];
+    file.extend_from_slice(&[0; 68]);
+    assert_eq!(ImageFormat::sniff(&file), Some(ImageFormat::Ktx2));
+    match decode_image(&file) {
+        Err(ImageError::Unsupported(message)) => assert!(message.contains("ktx2"), "{message}"),
+        other => panic!("expected an unsupported error, got {other:?}"),
+    }
+    assert!(image_decoder(&file, Some("image/ktx2")).is_none());
+}

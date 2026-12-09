@@ -1,5 +1,6 @@
-//! Headless render of two panels textured from encoded image files decoded by `relic-image`
-//! (`image_textures`): a PNG on the left and a progressive JPEG on the right.
+//! Headless render of three panels textured from encoded image files decoded by `relic-image`
+//! (`image_textures`): a PNG, a progressive JPEG, and a KTX2 file (BC3 blocks, zstd-compressed,
+//! with its own mip chain).
 //!
 //! ```bash
 //! cargo run -p relic-render --example image_textures --release -- --out target/image-textures.png
@@ -22,9 +23,11 @@ use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 const POSTER_PNG: &[u8] = include_bytes!("../../../demo/relic-poster.png");
 const POSTER_JPEG: &[u8] =
     include_bytes!("../../relic-image/tests/fixtures/poster-progressive.jpg");
+const POSTER_KTX2: &[u8] =
+    include_bytes!("../../relic-image/tests/fixtures/poster-bc3-mips-zstd.ktx2");
 
 const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 460;
+const HEIGHT: u32 = 380;
 
 fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -54,24 +57,28 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let png = Texture2D::from_png_bytes(POSTER_PNG)?;
     let jpeg = Texture2D::from_jpeg_bytes(POSTER_JPEG)?;
+    let ktx2 = Texture2D::from_ktx2_bytes(POSTER_KTX2)?;
     println!(
-        "decoded PNG {}x{} and JPEG {}x{}",
+        "decoded PNG {}x{}, JPEG {}x{}, and KTX2 {}x{} with {} mip levels",
         png.width(),
         png.height(),
         jpeg.width(),
-        jpeg.height()
+        jpeg.height(),
+        ktx2.width(),
+        ktx2.height(),
+        ktx2.mip_level_count()
     );
 
     let mut scene = Scene::new()
         .with_background(0x0b0d12)
         .with_ambient_light(AmbientLight::new(0xffffff, 0.9))
         .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 0.5, 1.0), 0.4));
-    for (texture, x, yaw) in [(png, -1.72, 0.22_f32), (jpeg, 1.72, -0.22)] {
+    for (texture, x, yaw) in [(png, -2.5, 0.22_f32), (jpeg, 0.0, 0.0), (ktx2, 2.5, -0.22)] {
         let aspect = texture.width() as f32 / texture.height() as f32;
         let id = scene.add_texture(texture.with_anisotropy(8));
         scene.add(
             Mesh::new(
-                PlaneGeometry::new(1.8 * aspect, 1.8),
+                PlaneGeometry::new(1.3 * aspect, 1.3),
                 // An upright plane has `v = 0` along its bottom edge; image row 0 is the top.
                 StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 0.9)
                     .with_map(id)
