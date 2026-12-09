@@ -26,6 +26,200 @@ pub const DEFAULT_ORBIT_SENSITIVITY: f32 = 0.0072;
 /// Exponential scroll-wheel zoom sensitivity (`factor = (-dy * sensitivity).exp()`).
 pub const DEFAULT_ZOOM_WHEEL_SENSITIVITY: f32 = 0.0018;
 
+/// Explicit single-gesture interaction state machine for 3D viewports.
+///
+/// Stored per active [`rune::Drag`] gesture so multi-window viewports remain isolated across `view`
+/// rebuilds without boolean or `Option` mode clusters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GestureState {
+    Idle,
+    /// Primary press whose cumulative travel has not yet reached `click_threshold`; still orbits
+    /// incrementally so camera response has zero deadzone, and promotes to [`Self::Orbit`] as soon
+    /// as travel reaches `click_threshold`.
+    PrimaryPress {
+        last_offset: [f32; 2],
+    },
+    /// Active primary-button camera orbit drag; releasing the button will not fire a 3D click even
+    /// if the pointer returns near its press origin.
+    Orbit {
+        last_offset: [f32; 2],
+    },
+    /// Active secondary/middle/modifier camera pan drag; never fires a 3D click on release.
+    Pan {
+        last_offset: [f32; 2],
+    },
+    /// Active 3D gizmo handle drag (`TransformControls`); suppresses camera orbit/pan and click.
+    Gizmo,
+}
+
+impl GestureState {
+    const TAG_IDLE: u32 = 0;
+    const TAG_PRIMARY_PRESS: u32 = 1;
+    const TAG_ORBIT: u32 = 2;
+    const TAG_PAN: u32 = 3;
+    const TAG_GIZMO: u32 = 4;
+
+    fn load(d: &Drag) -> Self {
+        let last_offset = d.data_xy();
+        match d.data.to_bits() {
+            Self::TAG_PRIMARY_PRESS => Self::PrimaryPress { last_offset },
+            Self::TAG_ORBIT => Self::Orbit { last_offset },
+            Self::TAG_PAN => Self::Pan { last_offset },
+            Self::TAG_GIZMO => Self::Gizmo,
+            _ => Self::Idle,
+        }
+    }
+
+    fn store(self, d: &mut Drag) {
+        let (tag, xy) = match self {
+            Self::Idle => (Self::TAG_IDLE, [0.0, 0.0]),
+            Self::PrimaryPress { last_offset } => (Self::TAG_PRIMARY_PRESS, last_offset),
+            Self::Orbit { last_offset } => (Self::TAG_ORBIT, last_offset),
+            Self::Pan { last_offset } => (Self::TAG_PAN, last_offset),
+            Self::Gizmo => (Self::TAG_GIZMO, [0.0, 0.0]),
+        };
+        d.data = f32::from_bits(tag);
+        d.set_data_xy(xy);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GestureEvent {
+    Down {
+        pan: bool,
+        gizmo_claimed: bool,
+    },
+    Move {
+        dx: f32,
+        dy: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pan: bool,
+    },
+    Up {
+        dx: f32,
+        dy: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cancelled: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GestureEffect {
+    Orbit { dx: f32, dy: f32 },
+    Pan { dx: f32, dy: f32, w: f32, h: f32 },
+    GizmoMove { x: f32, y: f32, w: f32, h: f32 },
+    GizmoEnd,
+    Click { x: f32, y: f32, w: f32, h: f32 },
+}
+
+fn step_gesture(
+    state: &mut GestureState,
+    event: GestureEvent,
+    click_threshold: f32,
+) -> Option<GestureEffect> {
+    match event {
+        GestureEvent::Down { pan, gizmo_claimed } => {
+            *state = if gizmo_claimed {
+                GestureState::Gizmo
+            } else if pan {
+                GestureState::Pan {
+                    last_offset: [0.0, 0.0],
+                }
+            } else {
+                GestureState::PrimaryPress {
+                    last_offset: [0.0, 0.0],
+                }
+            };
+            None
+        }
+        GestureEvent::Move {
+            dx,
+            dy,
+            x,
+            y,
+            w,
+            h,
+            pan,
+        } => match *state {
+            GestureState::Gizmo => {
+                (w > 1.0 && h > 1.0).then_some(GestureEffect::GizmoMove { x, y, w, h })
+            }
+            GestureState::Idle => None,
+            GestureState::PrimaryPress { last_offset }
+            | GestureState::Orbit { last_offset }
+            | GestureState::Pan { last_offset } => {
+                let frame_dx = dx - last_offset[0];
+                let frame_dy = dy - last_offset[1];
+                let next_offset = [dx, dy];
+                let exceeded_click = dx.hypot(dy) >= click_threshold;
+                *state = match (*state, pan) {
+                    (_, true) => GestureState::Pan {
+                        last_offset: next_offset,
+                    },
+                    (GestureState::Pan { .. }, false) | (GestureState::Orbit { .. }, false) => {
+                        GestureState::Orbit {
+                            last_offset: next_offset,
+                        }
+                    }
+                    (GestureState::PrimaryPress { .. }, false) if exceeded_click => {
+                        GestureState::Orbit {
+                            last_offset: next_offset,
+                        }
+                    }
+                    _ => GestureState::PrimaryPress {
+                        last_offset: next_offset,
+                    },
+                };
+                if frame_dx == 0.0 && frame_dy == 0.0 {
+                    None
+                } else if pan {
+                    Some(GestureEffect::Pan {
+                        dx: frame_dx,
+                        dy: frame_dy,
+                        w,
+                        h,
+                    })
+                } else {
+                    Some(GestureEffect::Orbit {
+                        dx: frame_dx,
+                        dy: frame_dy,
+                    })
+                }
+            }
+        },
+        GestureEvent::Up {
+            dx,
+            dy,
+            x,
+            y,
+            w,
+            h,
+            cancelled,
+        } => {
+            let prior = *state;
+            *state = GestureState::Idle;
+            match prior {
+                GestureState::Gizmo => Some(GestureEffect::GizmoEnd),
+                GestureState::PrimaryPress { .. }
+                    if !cancelled && dx.hypot(dy) < click_threshold && w > 1.0 && h > 1.0 =>
+                {
+                    Some(GestureEffect::Click { x, y, w, h })
+                }
+                GestureState::Idle
+                | GestureState::PrimaryPress { .. }
+                | GestureState::Orbit { .. }
+                | GestureState::Pan { .. } => None,
+            }
+        }
+    }
+}
+
 fn attach_declarative_scene3d<S: 'static>(
     base: El,
     key: Key3d,
@@ -61,59 +255,58 @@ fn attach_declarative_scene3d<S: 'static>(
             }
         })
         .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
-        .on_drag_any(move |d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => {
-                d.set_data_xy([0.0, 0.0]);
-            }
-            Phase::Move => {
-                let [prev_dx, prev_dy] = d.data_xy();
-                let frame_dx = d.dx - prev_dx;
-                let frame_dy = d.dy - prev_dy;
-                d.set_data_xy([d.dx, d.dy]);
-                if frame_dx == 0.0 && frame_dy == 0.0 {
-                    return;
+        .on_drag_any(move |d: &mut Drag, tx: &mut Tx| {
+            let mut state = GestureState::load(d);
+            let is_pan = matches!(
+                tx.button(),
+                PointerButton::Secondary | PointerButton::Middle
+            ) || tx.mods().shift;
+            let event = match d.phase {
+                Phase::Down => GestureEvent::Down {
+                    pan: is_pan,
+                    gizmo_claimed: false,
+                },
+                Phase::Move => GestureEvent::Move {
+                    dx: d.dx,
+                    dy: d.dy,
+                    x: d.x,
+                    y: d.y,
+                    w: d.w,
+                    h: d.h,
+                    pan: is_pan,
+                },
+                Phase::Up => GestureEvent::Up {
+                    dx: d.dx,
+                    dy: d.dy,
+                    x: d.x,
+                    y: d.y,
+                    w: d.w,
+                    h: d.h,
+                    cancelled: d.cancelled()
+                        || tx.button() != PointerButton::Primary
+                        || tx.mods().shift,
+                },
+            };
+            let effect = step_gesture(&mut state, event, DEFAULT_CLICK_DRAG_THRESHOLD_PX);
+            state.store(d);
+            match effect {
+                Some(GestureEffect::Orbit { dx, dy }) => {
+                    push_slot_input(slot, SlotInput::Orbit { dx, dy });
                 }
-                let is_pan = matches!(
-                    tx.button(),
-                    PointerButton::Secondary | PointerButton::Middle
-                ) || tx.mods().shift;
-                if is_pan {
+                Some(GestureEffect::Pan { dx, dy, h, .. }) => {
                     push_slot_input(
                         slot,
                         SlotInput::Pan {
-                            dx: frame_dx,
-                            dy: frame_dy,
-                            viewport_h: d.h.max(1.0),
-                        },
-                    );
-                } else {
-                    push_slot_input(
-                        slot,
-                        SlotInput::Orbit {
-                            dx: frame_dx,
-                            dy: frame_dy,
+                            dx,
+                            dy,
+                            viewport_h: h.max(1.0),
                         },
                     );
                 }
-            }
-            Phase::Up => {
-                if !d.cancelled()
-                    && tx.button() == PointerButton::Primary
-                    && !tx.mods().shift
-                    && d.dx.hypot(d.dy) < DEFAULT_CLICK_DRAG_THRESHOLD_PX
-                    && d.w > 1.0
-                    && d.h > 1.0
-                {
-                    push_slot_input(
-                        slot,
-                        SlotInput::Click {
-                            x: d.x,
-                            y: d.y,
-                            w: d.w,
-                            h: d.h,
-                        },
-                    );
+                Some(GestureEffect::Click { x, y, w, h }) => {
+                    push_slot_input(slot, SlotInput::Click { x, y, w, h });
                 }
+                Some(GestureEffect::GizmoMove { .. } | GestureEffect::GizmoEnd) | None => {}
             }
         })
         .on_wheel_handler(WheelHandler::any(move |ev, _tx| {
@@ -545,68 +738,74 @@ impl<S: 'static> ViewportSlot<S> {
         let gizmo_update = self.gizmo_update;
         let gizmo_end = self.gizmo_end;
 
-        out = out.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => {
-                d.set_data_xy([0.0, 0.0]);
-                d.data = 0.0;
-                let secondary = matches!(
-                    tx.button(),
-                    PointerButton::Secondary | PointerButton::Middle
-                );
-                let in_pan = secondary || pan_when.as_ref().is_some_and(|pred| pred(s));
-                if !in_pan
-                    && d.w > 1.0
-                    && d.h > 1.0
-                    && let Some(begin) = &gizmo_begin
-                    && begin(s, d.x, d.y, d.w, d.h)
-                {
-                    d.data = 1.0;
-                }
-            }
-            Phase::Move => {
-                let [prev_dx, prev_dy] = d.data_xy();
-                let frame_dx = d.dx - prev_dx;
-                let frame_dy = d.dy - prev_dy;
-                d.set_data_xy([d.dx, d.dy]);
-
-                if d.data > 0.5 {
-                    if d.w > 1.0
+        out = out.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            let mut state = GestureState::load(d);
+            let secondary = matches!(
+                tx.button(),
+                PointerButton::Secondary | PointerButton::Middle
+            );
+            let use_pan = secondary || pan_when.as_ref().is_some_and(|pred| pred(s));
+            let event = match d.phase {
+                Phase::Down => {
+                    let gizmo_claimed = !use_pan
+                        && d.w > 1.0
                         && d.h > 1.0
-                        && let Some(update) = &gizmo_update
-                    {
-                        update(s, d.x, d.y, d.w, d.h);
+                        && gizmo_begin
+                            .as_ref()
+                            .is_some_and(|begin| begin(s, d.x, d.y, d.w, d.h));
+                    GestureEvent::Down {
+                        pan: use_pan,
+                        gizmo_claimed,
                     }
-                    return;
                 }
-
-                let secondary = matches!(
-                    tx.button(),
-                    PointerButton::Secondary | PointerButton::Middle
-                );
-                let use_pan = secondary || pan_when.as_ref().is_some_and(|pred| pred(s));
-                if use_pan {
-                    if let Some(pan) = &on_pan {
-                        pan(s, frame_dx, frame_dy, d.w, d.h);
+                Phase::Move => GestureEvent::Move {
+                    dx: d.dx,
+                    dy: d.dy,
+                    x: d.x,
+                    y: d.y,
+                    w: d.w,
+                    h: d.h,
+                    pan: use_pan,
+                },
+                Phase::Up => GestureEvent::Up {
+                    dx: d.dx,
+                    dy: d.dy,
+                    x: d.x,
+                    y: d.y,
+                    w: d.w,
+                    h: d.h,
+                    cancelled: d.cancelled() || tx.button() != PointerButton::Primary,
+                },
+            };
+            let effect = step_gesture(&mut state, event, click_threshold);
+            state.store(d);
+            match effect {
+                Some(GestureEffect::GizmoMove { x, y, w, h }) => {
+                    if let Some(update) = &gizmo_update {
+                        update(s, x, y, w, h);
                     }
-                } else if let Some(orbit) = &on_orbit {
-                    orbit(s, frame_dx, frame_dy);
                 }
-            }
-            Phase::Up => {
-                if d.data > 0.5 {
-                    d.data = 0.0;
+                Some(GestureEffect::GizmoEnd) => {
                     if let Some(end) = &gizmo_end {
                         end(s);
                     }
-                } else if !d.cancelled()
-                    && tx.button() == PointerButton::Primary
-                    && d.dx.hypot(d.dy) < click_threshold
-                    && d.w > 1.0
-                    && d.h > 1.0
-                    && let Some(click) = &on_click
-                {
-                    click(s, d.x, d.y, d.w, d.h);
                 }
+                Some(GestureEffect::Pan { dx, dy, w, h }) => {
+                    if let Some(pan) = &on_pan {
+                        pan(s, dx, dy, w, h);
+                    }
+                }
+                Some(GestureEffect::Orbit { dx, dy }) => {
+                    if let Some(orbit) = &on_orbit {
+                        orbit(s, dx, dy);
+                    }
+                }
+                Some(GestureEffect::Click { x, y, w, h }) => {
+                    if let Some(click) = &on_click {
+                        click(s, x, y, w, h);
+                    }
+                }
+                None => {}
             }
         });
 

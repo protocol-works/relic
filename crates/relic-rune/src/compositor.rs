@@ -9,7 +9,7 @@ use relic::prelude::{
     SceneReconciler, SpringCamera, TargetFormats, Vec2, Vec3, ViewportPool, wgpu,
 };
 use rune::compose::{Compositor, DeviceKey, Frame};
-use rune::{App, Runtime};
+use rune::{App, Env, Runtime};
 
 use crate::elements::DEFAULT_ORBIT_SENSITIVITY;
 use crate::mailbox::{
@@ -830,7 +830,8 @@ pub fn eval_relic_frame<S: 'static>(rt: &mut Runtime<S>, dt: f32) {
 }
 
 /// Extension trait upgrading any [`rune::App<S>`] with zero-copy multi-slot Relic 3D rendering via
-/// `.with_relic()` or `.with_relic_config(...)`.
+/// `.with_relic()` or `.with_relic_config(...)`, plus zero-GPU [`RelicCompositor`] unit-test
+/// harnesses.
 pub trait RelicAppExt<S: 'static> {
     /// Attaches [`RelicCompositor::new`] (`4×` MSAA + HDR Bloom, SSAO, Tone Mapping, and FXAA on by
     /// default) without wrapping [`rune::App`], preserving native `on_key`, `scenes`, `.args(...)`,
@@ -842,6 +843,24 @@ pub trait RelicAppExt<S: 'static> {
     /// hooks, or hybrid retained/compute [`RelicFrame`] passes.
     #[must_use]
     fn with_relic_config(self, config: RelicConfig<S>) -> App<S>;
+
+    /// Builds a zero-GPU `(Runtime<S>, RelicCompositor<S>)` test harness via
+    /// [`App::headless_runtime`] so unit tests can drive pointer, keyboard, damped `.orbit(...)`
+    /// camera springs, declarative [`relic::prelude::SceneView`] reconciliation, and 2D
+    /// [`crate::scene_anchor`] pins via [`RelicCompositor::step_headless`].
+    #[must_use]
+    fn headless_relic_runtime(self, size: (f32, f32), env: Env)
+    -> (Runtime<S>, RelicCompositor<S>);
+
+    /// Like [`Self::headless_relic_runtime`], configuring the companion [`RelicCompositor`] with
+    /// `config` (for example [`RelicConfig::on_tick`] or [`RelicConfig::is_animating`]).
+    #[must_use]
+    fn headless_relic_runtime_with_config(
+        self,
+        size: (f32, f32),
+        env: Env,
+        config: RelicConfig<S>,
+    ) -> (Runtime<S>, RelicCompositor<S>);
 }
 
 impl<S: 'static> RelicAppExt<S> for App<S> {
@@ -853,5 +872,30 @@ impl<S: 'static> RelicAppExt<S> for App<S> {
     #[inline]
     fn with_relic_config(self, config: RelicConfig<S>) -> App<S> {
         self.compositor(RelicCompositor::with_config(config))
+    }
+
+    #[inline]
+    fn headless_relic_runtime(
+        self,
+        size: (f32, f32),
+        env: Env,
+    ) -> (Runtime<S>, RelicCompositor<S>) {
+        (
+            self.headless_runtime(size, env),
+            RelicCompositor::<S>::new(),
+        )
+    }
+
+    #[inline]
+    fn headless_relic_runtime_with_config(
+        self,
+        size: (f32, f32),
+        env: Env,
+        config: RelicConfig<S>,
+    ) -> (Runtime<S>, RelicCompositor<S>) {
+        (
+            self.headless_runtime(size, env),
+            RelicCompositor::with_config(config),
+        )
     }
 }

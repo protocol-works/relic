@@ -14,8 +14,8 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 [dependencies]
 relic = { path = "../../crates/relic", features = ["compute"] }
 relic-example-scenes = { path = "../scenes" }
-relic-rune = { path = "../../crates/relic-rune" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }
+relic-rune = { path = "../../crates/relic-rune", features = ["tooling"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c", features = ["tooling"] }
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }

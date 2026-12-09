@@ -1,91 +1,76 @@
-# Examples
+# Relic examples
 
-Relic ships a shared GPU/UI-free scene library (`examples/scenes`), an interactive 60–120fps desktop
-demo, deterministic headless PNG renderers for CI and coding agents, and a standalone zero-copy
-[Rune](https://github.com/anomalyco/rune) UI embedding example.
+Every runnable example, named scene, and benchmark in the repository, grouped by what it teaches.
+All commands below run from the repository root.
 
-| Example | Crate | Demonstrates | Command |
-|---------|-------|--------------|---------|
-| [`scenes`](scenes/src/lib.rs) | `relic-example-scenes` | Shared GPU- and UI-free showcase scenes (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), exact `LabPickInfo` raycast state, 3D `TransformControls` & 2D anchor controllers, deterministic `PhysicsWorld` rigid-body arena, and 60-frame rolling `FrameStats` + 1:1 `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
-| [`demo`](demo/src/main.rs) | `relic-example-demo` | Thin `winit` + `wgpu` shell over `relic-example-scenes` across Scenes `1..=6` (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio` with HDR IBL skybox, clearcoat/refraction/velvet/cutout, CSM + 6-face point shadows, 3D gizmos & gold selection outlines, and `Physics` with `PhysicsWorld` towers/pendulum/gate/cannon + opt-in `--features compute` 1.05M curl-noise particles & PBD `GpuSpringCloth`), ~4 Hz telemetry title, `F3` perf logging, and `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --features compute --release` |
-| [`hello`](hello/src/main.rs) | `relic-example-hello` | High-level Three.js-style `Scene` + `Renderer`: 6 signature `StandardMaterial` spheres (**Liquid Gold**, **Brushed Chrome**, **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) casting PCF shadows from the studio key light + `RibbonCurve` trails → PNG | `just hello` / `cargo run -p relic-example-hello --release -- --out out/hello.png` |
-| [`hero`](hero/src/main.rs) | `relic-example-hero` | Headless 4× MSAA render of the shared 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`Scene::pick_screen` center raycast, `--pulse` 3D blast + `SpringValue` shockwave) → PNG | `just hero` / `cargo run -p relic-example-hero --release -- --out out/hero.png` |
-| [`rune-embed`](rune-embed) | `relic-example-rune-embed` | Zero-copy Relic × Rune UI studio built on [`crates/relic-rune`](../crates/relic-rune) (`App::with_relic_config`, `ViewportPool`, `viewport_slot`, `occlude_orbit`) across Scenes `1..=6` (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, and `Physics` 1.05M compute arena) + `F3` sparkline overlay | `just rune-embed` / `cargo run --manifest-path examples/rune-embed/Cargo.toml` |
-| [`minimal_view`](rune-embed/examples/minimal_view.rs) | `relic-example-rune-embed` | Concise (~50-line) declarative `use relic_rune::prelude::*;` quickstart: `App::new(AppSpec::new(...)).with_relic().run()`, `.with_scene3d("main", ...)` + `.orbit(...)`, `cx.time()`, `EnvPreset::StudioSoftbox`, `.outlined(...)`, `.on_click(...)`, and 2D `scene_anchor` + `anchor_pin` HUD badge (supports `--snap PATH`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
+Apps built with [`crates/relic-rune`](../crates/relic-rune) (`minimal_view` and `rune-embed`)
+include Rune's deterministic headless CLI (`--list-scenes`, `--scene`, `--snap`, `--at`, `--tree`,
+`--script`, `--frames`, `--every`, `--strip`). Standalone `winit` / headless examples (`demo`,
+`hello`, `hero`) render directly through `GpuContext::headless()` (`--snap` / `--out`).
 
-## Declarative 3D + Rune Quickstart (`crates/relic-rune`)
+## Declarative `relic-rune` & named studio scenes
 
-```rust
-use relic_rune::prelude::*;
+| Example / Scene | What it teaches | Main APIs | Repo-root headless command |
+| --- | --- | --- | --- |
+| [`minimal_view`](rune-embed/examples/minimal_view.rs) | ~50-line declarative 3D + 2D Rune starter with pure domain `AppState`, damped orbit camera, `cx.time()` bobbing orbs, gold selection outline, projected 2D `anchor_pin` badge, and `occlude_orbit` header pill | `relic_rune::prelude::*`, `App::with_relic`, `RelicElExt::with_scene3d`, `RelicElExt::orbit`, `Cx3d::time`, `EnvPreset::StudioSoftbox`, `Node3d::outlined`, `Node3d::on_click`, `scene_anchor`, `anchor_pin`, `occlude_orbit`, `rune_srgb_color` | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-view.png` |
+| [`rune-embed`](rune-embed) — **`Sculpture`** (`--scene sculpture`) | 492-ingot 3D beveled liquid-gold **`RELIC`** sculpture composited zero-copy beneath floating Rune glass chrome; click to blast 24-cube chunks with 3D spin, gravity, and elastic neighbor shockwaves (`--scene shattered` captures mid-blast) | `App::with_relic_config`, `RelicConfig::on_frame`, `ViewportSlot`, `Scene`, `InstancedMeshPass`, `SpringValue`, `SpringCamera`, `occlude_orbit_and_hover` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene sculpture --ui-snap target/rune-sculpture.png` |
+| [`rune-embed`](rune-embed) — **`Materials`** (`--scene materials`) | Interactive 6-sphere Cook-Torrance GGX PBR studio (**Liquid Gold**, **Brushed Titanium**, **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) with live sliders, 8 albedo swatches, and click-to-focus `SpringCamera::fly_to` (`--scene materials-custom` previews custom emerald alloy) | `StandardMaterial` (`metallic`, `roughness`, `rim`, `emissive`), `SpringCamera::fly_to`, `Scene::pick_screen`, Rune `on_drag` sliders | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials --ui-snap target/rune-materials.png` |
+| [`rune-embed`](rune-embed) — **`Raycast`** (`--scene raycast`) | Exact Möller–Trumbore triangle raycast inspector (`face_index`, `uv`, `normal`, `point`, `distance`) that misses through the torus hole, `0..=128` dynamic light & `0..=250k` particle stress sliders, PCF shadow atlas, translucent glass, and fragment WGSL plasma (`--scene raycast-wireframe` enables wireframe overlays) | `Scene::pick`, `RayHit`, `Texture2D`, `ShaderMaterial::from_fragment`, `DirectionalLight`, `SpotLight`, `PointLight`, `HemisphereLight`, `Sprite`, `LineSegments`, `Points` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene raycast --ui-snap target/rune-raycast.png` |
+| [`rune-embed`](rune-embed) — **`PostFX`** (`--scene postfx`) | Imported 4-bone `.glb` kinetic arm with `Sweep` ↔ `Pulse` `AnimationMixer` crossfading, `.obj`+`.mtl` crystal, `MorphTarget` orb, 3-tier `Lod` colonnade, `Frustum` culling, SAH `Bvh` torus, and live HDR SSAO, Jimenez Bloom, ACES/AgX/Reinhard `ToneMapping`, exposure, and FXAA controls | `parse_glb`, `AnimationMixer`, `SkinnedMesh`, `parse_obj_with_mtl`, `MorphTarget`, `Lod`, `Frustum`, `Bvh`, `EffectComposer`, `PostProcessConfig`, `ToneMapping` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene postfx --ui-snap target/rune-postfx.png` |
+| [`rune-embed`](rune-embed) — **`Studio`** (`--scene studio`) | Split-sum GPU cubemap IBL & `.hdr` (`RGBE`) skybox switcher with mip blur, `PhysicalMaterial` clearcoat / screen-space Snell refraction (`IOR 1.52` & `2.42`) / Charlie velvet sheen / `alpha_cutoff` shadows, 3-cascade CSM + 6-face `PointLight` shadows, BVH `DecalGeometry`, gold selection outlines, 3D `TransformControls` gizmo, and occlusion-aware 2D HUD anchor pins | `EnvironmentMap`, `parse_hdr`, `IblCache`, `PhysicalMaterial`, `TransmissionGrabChain`, `DirectionalLight::with_csm`, `TransformControls`, `GizmoMode`, `DecalGeometry`, `OutlineConfig`, `Scene::project_node_anchor` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene studio --ui-snap target/rune-studio.png` |
+| [`rune-embed`](rune-embed) — **`Physics`** (`--scene physics`) | Deterministic `PhysicsWorld` concave `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint` wrecking ball, `HingeJoint` gate, ballistic cannonballs (`--fire-cannon`), plus zero-copy **1.05M** WebGPU compute curl-noise particles & `48×32` PBD `GpuSpringCloth` banner + `F3` `RenderStats` sparkline (`--perf`) | `PhysicsWorld`, `RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, `GpuParticleSystem`, `GpuSpringCloth`, `RelicFrame::present_scene_with_custom_draws`, `RenderStats` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --perf --ui-snap target/rune-physics.png` |
 
-#[derive(Default)]
-struct AppState {
-    selected: usize,
-}
+## Standalone `wgpu` apps, scene suite & engine benchmarks
 
-fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
-    el().w_full()
-        .h_full()
-        .with_scene3d("main", |s: &AppState, cx| {
-            let t = cx.time();
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .child(
-                    mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
-                        .rotation_y(t)
-                        .outlined(s.selected == 1)
-                        .on_click(|s: &mut AppState, _| s.selected ^= 1),
-                )
-        })
-        .orbit(Vec3::ZERO, 5.5)
-}
+| Example | What it teaches | Main APIs | Repo-root headless command |
+| --- | --- | --- | --- |
+| [`demo`](demo/src/main.rs) | Standalone 60–120fps `winit` + `wgpu` viewer driving all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) without a 2D UI framework, plus ~4 Hz window-title telemetry and deterministic `--snap` renders | `relic::prelude::*`, `GpuContext`, `OffscreenTarget`, `Renderer`, `EffectComposer`, `SpringCamera`, `GpuParticleSystem`, `GpuSpringCloth` | `cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png` |
+| [`hello`](hello/src/main.rs) | Minimal standalone headless `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF key-light shadows, and 3D `RibbonCurve` trails) written to PNG | `GpuContext::headless`, `OffscreenTarget`, `Scene`, `Mesh`, `StandardMaterial`, `RibbonCurve`, `PerspectiveCamera`, `Renderer::render` | `cargo run -p relic-example-hello --release -- --out target/hello.png` |
+| [`hero`](hero/src/main.rs) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` triggers a 3D blast + underdamped `SpringValue` shockwave) | `RelicSculpture`, `Scene::pick_screen`, `Renderer`, `OffscreenTarget::read_rgba` | `cargo run -p relic-example-hero --release -- --pulse --out target/hero-pulse.png` |
+| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
+| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | Self-contained `--release` Retina (`2560×1440` 4× MSAA + HDR `EffectComposer`) GPU & CPU benchmark suite reporting median, mean, and p90 `ms/frame`, `us/step`, and `ns/ray` across PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, and 10k-ray SAH `Bvh` | `EffectComposer`, `Renderer`, `PointsPass`, `GpuParticleSystem`, `GpuSpringCloth`, `PhysicsWorld`, `Bvh` | `cargo run -p relic-render --example bench_engine --features compute --release` |
 
-fn main() {
-    App::new(AppSpec::new("Relic × Rune", (1280.0, 720.0), AppState::default, view))
-        .with_relic()
-        .run();
-}
+## Multi-timestamp headless verification for motion & physics
+
+Whenever a view uses `cx.time()`, damped `.orbit(...)` camera springs, `PhysicsWorld`, or GPU
+cloth/particles, capture **at least two timestamps** (`t = 0s` and `--at 3.0`) alongside `--tree` so
+coding agents verify motion, settling, and layout bounds rather than only frame 0:
+
+```bash
+# Discover all registered Rune scenes on rune-embed:
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
+
+# Minimal declarative view at t = 0s vs t = 3.0s (+ JSON element/a11y tree):
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-t0.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-t3.png --at 3.0
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --tree target/minimal-tree.json
+
+# Physics & 1.05M compute arena with cannonball impact at t = 0s vs t = 3.0s:
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fire-cannon --ui-snap target/physics-t0.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fire-cannon --ui-snap target/physics-t3.png --at 3.0
 ```
 
-## Interactive `demo` controls
+Note: on `rune-embed`, `--ui-snap PATH` captures the full Rune window (2D glass HUD + composited 3D
+viewport via Rune's headless clock), whereas `--snap PATH` renders the raw 3D `OffscreenTarget`
+without 2D UI chrome. On `minimal_view` (and any standard `App::with_relic()` binary), `--snap PATH`
+is Rune's native full-window snapshot flag directly.
 
-- **Hover any gold tile** — brighten its molten-gold specular glint (Scene 1) or sphere rim (Scene 2)
-- **Click any 3D object** — shatter a 24-ingot 3D chunk across all 3 depth layers with spin, gravity, and elastic neighbor shockwaves (Scene 1; auto-regrows after `4.6s`), fly `SpringCamera` to inspect a material sphere up close (Scene 2), or print the exact raycast hit — mesh name, triangle `face_index`, `uv`, and world `normal` (Scenes 3 & 4, including deformed `.glb` `SkinnedMesh`, active `Lod` tier, and SAH `Bvh` torus)
-- **`[` / `]`** — step active lights down / up across `0..=128` in Scene 3 (`Shift` for fine `±1` step), or step HDR exposure down / up across `0.25..=2.50` in Scene 4 (or when PostFX is active)
-- **`-` / `=`** — step active GPU particles down / up across `0..=250_000` (`Shift` for fine step)
-- **`B` / `O` / `T` / `F` / `V`** — toggle HDR **Bloom** (`B`), **SSAO** (`O`), cycle **ToneMapping** `ACES → AgX → Reinhard → None` (`T`), toggle **FXAA** (`F`), or toggle the `EffectComposer` PostFX pipeline (`V`, enabled by default across all scenes `1..=6`)
-- **`C`** — crossfade the `.glb` kinetic arm between `"Sweep"` and `"Pulse"` animation clips in Scene 4
-- **`F3`** — toggle live console performance telemetry (`FPS`, `avg/max ms`, `draws`, `tris`, `culled`, `lods`, `lights`, `particles`, caches)
-- **`X`** — shatter all 492 gold ingots of the `RELIC` sculpture outward at once (Scene 1)
-- **`R`** — magnetically spiral-rebuild all scattered gold ingots from left to right with an elastic `SpringValue` snap (or trigger a full-scene spring wave when intact); in Scene 3, surge the plasma orb's `energy` uniform; in Scene 4, crossfade the `.glb` kinetic arm clip
-- **`W`** — toggle wireframe rendering of the Raycast Lab sculptures (Scene 3)
-- **Left-drag** — orbit (`SpringCamera::orbit_by` with damped inertia)
-- **Right-drag / Shift + drag** — pixel-locked pan in camera plane (`SpringCamera::pan_pixels`)
-- **Scroll wheel / trackpad** — zoom (`SpringCamera::zoom_by`)
-- **`Space`** — toggle gentle auto-turntable orbit
-- **`1` / `2` / `3` / `4` / `5` / `6`** — switch between Scene 1 (`Sculpture`), Scene 2 (`Materials`), Scene 3 (`Raycast`), Scene 4 (`PostFX`), Scene 5 (`Studio`), and Scene 6 (`Physics`)
-- **Scene 5 (`Studio`) controls** — click any hero sculpture to select it, outline it in gold, and attach the 3D RGB `TransformControls` gizmo; drag any gizmo handle to transform (suppressing camera orbit); `W` / `E` / `S` (or `M`) switches `Translate` / `Rotate` / `Scale`; `L` toggles `World` / `Local` space; `I` (or `R`) cycles HDR `EnvironmentMap` (`Sunset Sky`, `Studio Softbox .hdr`, `Nebula Studio`); `[` / `]` adjusts skybox mip blur; `H` toggles `BoxHelper` / `LightHelper` / `BvhHelper` wireframes
-- **Scene 6 (`Physics`) controls** — click anywhere in 3D (or press `Space`) to fire a gravity-compensated physical cannonball at the masonry towers or PBD banner; `R` resets the rigid-body arena; `G` toggles `1.05M` zero-copy WebGPU compute curl-noise particles (`-` / `=` steps particle count); `C` toggles the `48×32` `GpuSpringCloth` flagpole banner (`[` / `]` steps wind speed)
-- **`0`** — reset camera smoothly to home framing (`SpringCamera::fly_to`)
-- **`Esc`** — quit
+## Interactive keyboard & pointer controls (`demo` & `rune-embed`)
 
-Headless & stress flags on `demo` and `rune-embed`:
-
-- `--snap PATH` — renders one 4× MSAA 3D frame headlessly (no window) to `PATH` and exits (`rune-embed --ui-snap PATH` renders the full composited 2D HUD + 3D viewport).
-- `--scene sculpture|materials|raycast|postfx|studio|physics` (`1`..`6`; `--sculpture`, `--materials`, `--raycast`, `--animation`, `--studio`, `--physics` / `--arena`, plus legacy `tier1..tier4` / `--tier1..--tier4` aliases) — selects the initial or snapped scene.
-- `--postfx` / `--no-postfx` — explicitly enables or disables the HDR `EffectComposer` PostFX pipeline (enabled by default across all scenes `1..=6` unless `--no-postfx` is passed or `[V]` is toggled).
-- `--lights 0..128` — configures active dynamic lights in the Raycast scene (`0` disables all dynamic lights; `4..=128` adds multi-ring orbiting colored point lights).
-- `--particles 0..250000` — configures instanced GPU particle count across the counter-rotating orbital galaxy rings.
-- `--perf` — enables the `F3` performance telemetry readout on launch.
-- `--size WxH` — window logical size or `--snap` pixel dimensions (default `1408x768`).
-- `demo`-only snapshot flags: `--wireframe`, `--no-shadows`, `--shatter`, `--pulse`, `--focus 0..5`, `--fire-at-cloth`.
-
-## Headless renderer flags (`hello` & `hero`)
-
-- `--out PATH` — output PNG (directories are created).
-- `--size WxH` — render size (`hello` default `1280x720`, `hero` default `1600x900`).
-- `hello --frames N` — writes `N` frames of a full orbit as `PATH_000.png …`.
-- `hello --no-shadows` — disables the key light's PCF shadows for A/B comparison.
-- `hero --pulse` — blasts a 3D cluster of gold ingots outward with an underdamped `SpringValue` shockwave.
-
-If no GPU adapter is available the examples exit with a clear `no GPU adapter available` error.
+- **`1`..`6`** — switch between **`Sculpture`** (`1`), **`Materials`** (`2`), **`Raycast`** (`3`),
+  **`PostFX`** (`4`), **`Studio`** (`5`), and **`Physics`** (`6`).
+- **Left-drag / Right-or-Shift-drag / Wheel** — damped `SpringCamera` orbit, pixel-locked pan (`P`
+  toggles pan mode in `rune-embed`), and exponential zoom; **`0`** flies back to home framing;
+  **`Space`** toggles turntable orbit (or fires a cannonball in **`Physics`**; **`U`** toggles
+  turntable in `rune-embed` **`Physics`**).
+- **`B` / `O` / `T` / `F` / `V`** — toggle HDR **Bloom**, **SSAO**, cycle **ToneMapping** (`ACES →
+  AgX → Reinhard → None`), toggle **FXAA**, or toggle the HDR `EffectComposer` (`V`).
+- **Scene actions:** **`X`** shatters all 492 gold ingots (`Sculpture`); **`R`** spiral-rebuilds
+  (`Sculpture`), sends a spring/plasma wave (`Materials` / `Raycast`), crossfades clips (`demo`
+  `PostFX`), cycles HDR skyboxes (`demo` `Studio`), or resets the rigid-body arena (`Physics`);
+  **`C`** crossfades `.glb` clips (`PostFX`) or toggles PBD cloth (`Physics`); **`G`** toggles
+  1.05M compute particles (`Physics`); **`W` / `E` / `S` (`M`)** & **`L`** & **`H`** & **`I`**
+  control `TransformControls` gizmo mode, World/Local space, debug helpers, and HDR IBL presets
+  (`Studio`); **`[` / `]`** steps dynamic lights (`Raycast`), exposure (`PostFX`), skybox blur
+  (`Studio`), or wind (`Physics`); **`-` / `=`** steps particle counts; **`F3`** toggles live
+  `RenderStats` telemetry.

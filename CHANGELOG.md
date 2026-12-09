@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
+
+- `relic-core` & `relic-render` (Declarative 3D & Multi-Slot Viewports): Rune-style declarative 3D
+  view tree (`SceneView`, `El3d` / `Node3d`, `Cx3d`, `Key3d`, `CameraView`, `OrbitSpec`,
+  `EnvPreset`, `HitEvent`, `scene3d`, `group3d`, `mesh3d`, `shader_mesh3d`, `lod3d`, `sprite3d`,
+  `lines3d`, `points3d`, `point_light3d`, `spot_light3d`) and stateful `SceneReconciler` (`cx.time()`
+  liveness tracking, `cx.mesh_with` / `cx.texture_with` / `cx.environment_with` `O(1)` memoization,
+  hover/click bubbling, and `cx.anchor` 3D-to-2D projections), paired with multi-slot HiDPI
+  `ViewportPool` in `relic-render`.
+- `relic-rune` & `examples/rune-embed`: new modifier-based Rune integration crate
+  (`relic_rune::prelude::*`, `RelicAppExt::{with_relic, with_relic_config,
+  headless_relic_runtime, headless_relic_runtime_with_config}`, `RelicElExt::{with_scene3d, orbit,
+  post_processing}`, `canvas3d`, `viewport_slot` explicit `GestureState` state machine,
+  `occlude_orbit`, `scene_anchor` / `scene_window_anchor` + `anchor_pin`, `rune_srgb_color`), plus
+  `examples/rune-embed/examples/minimal_view.rs` and native Rune CLI tooling forwarding
+  (`--list-scenes`, `--scene`, `--tree`, `--at`, `--frames`, `--fire-cannon`) across `Sculpture`,
+  `Materials`, `Raycast`, `PostFX`, `Studio`, and `Physics`.
+- Performance hill-climb & `bench_engine`: accelerated `EffectComposer` HDR PostFX, 128-light PBR &
+  `SkinnedMeshPass` light culling/uploads, PBD `GpuSpringCloth` & `GpuParticleSystem` compute passes
+  with `PhysicsWorld` collider sync, `PhysicsWorld` broadphase/narrowphase/PGS solver, and 12-bin SAH
+  `Bvh` traversal, validated by the self-contained `--release` `relic-render` `bench_engine` suite.
+- Agent guidance & mechanical repo guardrails: added `crates/relic-rune/README.md`, expanded
+  `crates/relic/README.md`, `README.md`, `examples/README.md`, and `AGENTS.md`, and wired
+  `scripts/file-size.sh` (+ ratchet-down `scripts/file-size-exceptions.txt`),
+  `scripts/check-hygiene.sh`, `scripts/check-rune-pins.sh`, and offline `relic-rune` + `rune-embed`
+  `fmt`/`clippy`/`test`/`doc` checks into `scripts/check.sh` (`just check`).
+
 ### Added — Tier 4 (Rigid-Body Physics & Opt-In WebGPU Compute)
 
 - `relic-physics`: deterministic fixed-substep (`<= 1/240 s`) `PhysicsWorld` rigid-body and

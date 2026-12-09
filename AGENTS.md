@@ -1,77 +1,97 @@
 # AGENTS.md
 
-Canonical guidance for coding agents (and humans) working in this repository. `CLAUDE.md`
-includes this file; keep durable instructions here.
+Canonical guidance for coding agents (and humans) contributing to `relic`. `CLAUDE.md` includes this
+file via `@AGENTS.md`; keep durable repository rules here.
 
-## What this is
-
-Relic is a portable, Three.js-style embeddable 3D engine on `wgpu` + `glam`: `relic-core` (`Scene`,
-`Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Geometry`, `StandardMaterial` / `PhysicalMaterial`,
-`EnvironmentMap`, `TransformControls`, `DecalGeometry`, cameras, `Raycaster` / `Bvh`), `relic-render`
-(`Renderer`, `EmbeddedViewport`, `IblCache`, `EffectComposer`, `ShadowAtlas`, `InstancedMeshPass`,
-`SkinnedMeshPass`, plus opt-in `compute` `GpuParticleSystem` & `GpuSpringCloth`), `relic-physics`
-(`PhysicsWorld`, `RigidBody`, `SpringValue`, `SpringVec3`, `SpringCamera`), and the `relic` facade.
-Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing crate boundaries, coordinate conventions,
-or pass ordering.
-
-## Layout
+## Crate layering
 
 ```text
-crates/relic-core/      GPU-free core: Scene, Mesh, PhysicalMaterial, IBL/.hdr, gizmos, decals, BVH
-crates/relic-physics/   Deterministic PhysicsWorld rigid bodies/joints + damped springs + SpringCamera
-crates/relic-render/    Renderer, IBL/PBR/CSM passes, EffectComposer, MSAA targets, opt-in compute
-crates/relic/           facade + prelude (no logic)
-examples/scenes/        shared GPU/UI-free showcase scenes (1..=6) & telemetry controllers
-examples/demo/          interactive 60-120fps winit + wgpu demo across Scenes 1..=6 (plus --snap PNG)
-examples/hello/         6-material studio showcase (Scene + Renderer) → PNG
-examples/hero/          3D metallic gold RELIC sculpture → PNG
-examples/rune-embed/    standalone Rune UI Compositor<S> integration package across Scenes 1..=6
-scripts/check.sh        default + --features compute fmt, clippy -D warnings, test & doc (same as CI)
-demo/                   README imagery
+crates/relic-core/      GPU- & UI-free core (`glam` only): Scene, SceneView/El3d, SceneReconciler, PBR/IBL, loaders, gizmos, BVH
+crates/relic-physics/   GPU- & UI-free physics (`glam` + relic-core): deterministic PhysicsWorld, joints, queries, damped springs, SpringCamera
+crates/relic-render/    wgpu renderer (`Features::empty()` default + opt-in `compute`): Renderer, ViewportPool, EffectComposer, IBL/CSM passes
+crates/relic/           standalone facade + `relic::prelude::*` (no logic)
+crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppExt, RelicCompositor, RelicElExt, ViewportSlot
+examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics)
+examples/demo|hello|hero/  standalone winit / headless wgpu binaries
+examples/rune-embed/    isolated workspace hosting `rune-embed` (6-scene studio) and `examples/minimal_view.rs`
+scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), check-hygiene.sh, check-rune-pins.sh
 ```
+
+- **`relic-core` and `relic-physics` never depend on `wgpu`, `winit`, `rune`, or any GPU/UI crate.**
+- **`relic-render` owns `wgpu`:** default builds require only `wgpu::Features::empty()`,
+  `Limits::downlevel_defaults()`, uniform buffers, and portable WGSL. Opt-in `--features compute`
+  adds baseline WebGPU compute shaders & storage buffers (`GpuParticleSystem`, `GpuSpringCloth`) —
+  still `wgpu::Features::empty()`, with runtime `supports_compute` graceful fallback.
+- **`relic-rune` is the sole Rune bridge** (excluded from the root workspace alongside
+  `examples/rune-embed` so core crates stay pure crates.io `wgpu` + `glam` with zero
+  `[patch.crates-io]` overrides). Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing pass
+  ordering or coordinate conventions.
 
 ## Commands
 
 ```bash
-scripts/check.sh                                                 # the definition of "green"
-cargo test -p relic-core -p relic-physics                        # fast, no GPU
-cargo run -p relic-example-demo --features compute --release     # interactive 3D window (or -- --snap out/demo.png)
-cargo run -p relic-example-hello --release -- --out out/hello.png
-cargo run -p relic-example-hero --release -- --out out/hero.png
+./scripts/check.sh                                                               # full CI + guardrails + offline Rune checks (`just check`)
+cargo test -p relic-core -p relic-physics                                        # fast CPU-only tests
+cargo run -p relic-render --example bench_engine --features compute --release    # repeatable GPU + CPU benchmark suite
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/t0.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/t3.png --at 3.0
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
 ```
 
-The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.1, edition 2024).
+Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).
 
-## Invariants (do not break)
+## Architecture & code rules
 
-1. **No `unsafe`.** Every crate is `#![forbid(unsafe_code)]` and the workspace lint forbids it.
-2. **Portable GPU only.** Default passes use `wgpu::Features::empty()`, `Limits::downlevel_defaults()`,
-   uniform buffers, and WGSL (no push constants/immediates, storage buffers, compute shaders, or
-   backend-specific calls). Opt-in `--features compute` adds baseline WebGPU compute shaders &
-   storage buffers — still `wgpu::Features::empty()`, with runtime `supports_compute` graceful fallback.
-3. **`relic-core` and `relic-physics` never depend on a GPU or windowing crate.**
-4. **General-purpose 3D only.** Keep domain-specific application concepts out of Relic; Relic owns
-   generic 3D scene, geometry, material, camera, raycasting, rendering, and spring primitives.
-5. **Determinism.** Physics takes `dt` as an argument; no clocks or global RNG. Use
-   `relic_core::math::hash` for stable pseudo-randomness.
-6. **Linear color on the GPU.** Convert authored sRGB with `color::srgb_to_linear` (or use the
-   `*_hex` constructors on `Scene`, `StandardMaterial`, `AmbientLight`, and `Fog`).
-7. **GPU tests skip without an adapter** (`GpuContext::headless()` → `Err` → return). Never make
-   CI depend on a GPU.
-8. **GPU structs** stay `#[repr(C)]`, `Pod`, and 16-byte multiples, with a test asserting layout.
+1. **No `unsafe`.** Every crate enforces `#![forbid(unsafe_code)]`; avoid `unwrap`/`expect` in
+   library code (`clippy::unwrap_used` warns — return errors or fall back explicitly).
+2. **Core-fundamentals purity.** Fix and optimize general 3D, physics, and rendering primitives in
+   `crates/**`. Never leak demo-scene heuristics, showcase magic numbers, or scene-specific
+   workarounds into library crates.
+3. **Explicit state machines & builder compatibility.** Model multi-phase interactions (3D gizmo
+   drags, orbit/pan/dolly gestures, click-vs-drag promotion) as one `enum` state machine whose
+   variants hold only phase-valid data, stepped by a pure transition function — never clusters of
+   booleans, `Option`s, or magic floats. Evolve public config/descriptor structs via `with_*`
+   builders and `Default` rather than breaking callers.
+4. **Determinism, coordinates & linear color.** Physics and springs take `dt` explicitly (no clocks
+   or global RNG; use `relic_core::math::hash`). World space is right-handed (`+X` right, `+Y` up,
+   `+Z` toward viewer), clip depth `0..=1`, angles in radians. GPU shading is linear RGB (`*_hex`
+   helpers and `rune_srgb_color` decode sRGB). GPU uniform/vertex structs stay `#[repr(C)]`, `Pod`,
+   and 16-byte aligned with layout assertions.
+5. **GPU-less safety.** GPU tests skip cleanly when `GpuContext::headless()` finds no adapter; zero-GPU
+   Rune integration tests use `App::headless_relic_runtime` (`App::headless_runtime` +
+   `RelicCompositor::step_headless`).
+
+## Idle power, frame-loop discipline & benchmarks
+
+- **Zero frame-loop churn:** never perform file I/O, shader/pipeline compilation, or unbounded allocations/caches
+  during `render`, `step`, or pointer input. Evict unused GPU batches/slots on bounded frame horizons
+  and memoize procedural/loaded assets via `cx.mesh_with` and `cx.texture_with`.
+- **Rest at `0%` GPU when idle:** `relic-rune`'s `Compositor::animating()` must return `false` once
+  damped camera springs, orbit inertia, `cx.time()` readers, and active simulations settle.
+- **Evidence-backed performance:** performance changes require paired `--release` before/after
+  numbers from `bench_engine` (`median` / `p90` `ms/frame`, `us/step`, `ns/ray`) and `RenderStats`.
+
+## Mechanical guardrails & public-repo hygiene
+
+`./scripts/check.sh` enforces three repo-wide mechanical checks in addition to Cargo checks:
+
+- **File sizes (`scripts/file-size.sh`):** keep Rust files under `800` non-test lines (`1500` hard
+  cap; `1000` test-module warning). Legacy >1500-line ceilings in `scripts/file-size-exceptions.txt`
+  only ratchet down — split a submodule before adding to a capped file.
+- **Rune pin parity (`scripts/check-rune-pins.sh`):** every Rune git dependency and
+  `[patch.crates-io]` entry in `crates/relic-rune/Cargo.toml` and `examples/rune-embed/Cargo.toml`
+  must share one identical `(git URL, rev)` matching `examples/rune-embed/Cargo.lock` with zero
+  unused-patch warnings.
+- **Public-repo hygiene (`scripts/check-hygiene.sh`):** this repository is public. Keep secrets,
+  local home or OS temp paths, tailnet hostnames (use `host.example.ts.net` in tests), private
+  session IDs, and internal handoff notes out of tracked files and diffs.
 
 ## Definition of done
 
-- `scripts/check.sh` passes with zero warnings.
-- New public items have rustdoc (`missing_docs` is on); behavior changes have tests that would
-  fail if the behavior regressed.
-- Rendering changes: run the relevant example (`--out` or `--snap`), inspect the PNG, and confirm
-  it looks right.
-- User-visible changes are recorded under `[Unreleased]` in `CHANGELOG.md`.
-
-## Style
-
-- Prefer small, explicit types over heavy abstractions; keep shaders next to the Rust that feeds them.
-- Avoid `unwrap`/`expect` in library code (`clippy::unwrap_used` warns); return errors or fall
-  back explicitly. Tests may unwrap.
-- Keep headless example modes self-contained and deterministic; they double as visual tests.
+- `./scripts/check.sh` (`just check`) passes with zero warnings across default, `--features compute`,
+  and offline `relic-rune` + `rune-embed`.
+- Public items carry rustdoc (`missing_docs` is enabled) and behavior changes include intent-focused
+  regression tests.
+- Visual, physics, or animation changes are verified headlessly (`--out` / `--snap`, using
+  multi-timestamp `--snap t0.png` and `--snap t3.png --at 3.0` whenever motion or physics is active).
+- User-visible changes are recorded concisely under `[Unreleased]` in `CHANGELOG.md`.

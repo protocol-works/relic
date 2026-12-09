@@ -14,6 +14,7 @@ categories = ["graphics", "gui", "rendering"]
 [features]
 default = []
 compute = ["relic/compute"]
+tooling = ["rune/tooling"]
 
 [dependencies]
 relic = { path = "../relic", version = "0.1.0-dev" }

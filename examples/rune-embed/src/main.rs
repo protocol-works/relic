@@ -75,6 +75,7 @@ struct StartupConfig {
     particles: Option<usize>,
     postfx: Option<bool>,
     perf: bool,
+    fire_cannon: bool,
 }
 
 static START_CONFIG: OnceLock<StartupConfig> = OnceLock::new();
@@ -430,6 +431,9 @@ impl AppState {
         }
         if let Some(postfx) = cfg.postfx {
             self.postfx_enabled = postfx;
+        }
+        if cfg.fire_cannon {
+            self.fire_tier4_cannon();
         }
         let cam = self.rig.camera(self.aspect());
         self.lab.step(0.0, self.time);
@@ -3519,6 +3523,9 @@ struct CliArgs {
     particles: Option<usize>,
     postfx: Option<bool>,
     perf: bool,
+    fire_cannon: bool,
+    frames: Option<u32>,
+    at_secs: Option<f32>,
     size: (u32, u32),
     passthrough: Vec<String>,
 }
@@ -3549,6 +3556,9 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
         particles: None,
         postfx: None,
         perf: false,
+        fire_cannon: false,
+        frames: None,
+        at_secs: None,
         size: (1408, 768),
         passthrough: Vec::new(),
     };
@@ -3581,6 +3591,29 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
                 )?);
             }
             "--perf" => cli.perf = true,
+            "--fire-cannon" => cli.fire_cannon = true,
+            "--frames" => {
+                let value = it.next().ok_or("--frames needs N")?;
+                let frames = value
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("--frames expects 0..=3600, got '{value}'"))?;
+                if frames > 3600 {
+                    return Err(format!("--frames expects 0..=3600, got {frames}"));
+                }
+                cli.frames = Some(frames);
+                cli.passthrough.extend([arg, value]);
+            }
+            "--at" => {
+                let value = it.next().ok_or("--at needs SECONDS")?;
+                if let Ok(secs) = value.trim().parse::<f32>()
+                    && secs.is_finite()
+                    && secs >= 0.0
+                {
+                    cli.at_secs = Some(secs);
+                }
+                cli.passthrough.extend([arg, value]);
+            }
             "--scene" => {
                 let value = it.next().ok_or("--scene needs a value")?;
                 match SceneKind::parse(&value) {
@@ -3686,6 +3719,7 @@ fn run_headless_snap(
     out: &Path,
     cfg: StartupConfig,
     size: (u32, u32),
+    sim_steps: u32,
 ) -> Result<(), Box<dyn Error>> {
     let gpu = GpuContext::headless_compute()?;
     let target = OffscreenTarget::new(&gpu.device, size.0, size.1, TargetFormats::default());
@@ -3729,7 +3763,7 @@ fn run_headless_snap(
         );
         gpu.queue.submit([init_enc.finish()]);
     }
-    for _ in 0..32 {
+    for _ in 0..sim_steps {
         state.step(1.0 / 60.0);
         if state.scene == SceneKind::Tier4Arena {
             let mut step_enc = gpu
@@ -3818,12 +3852,33 @@ fn run_headless_snap(
     Ok(())
 }
 
+fn build_rune_args(cli: &CliArgs) -> Vec<String> {
+    let mut rune_args = cli.passthrough.clone();
+    if let Some(scene) = cli.scene
+        && !rune_args.iter().any(|a| a == "--scene")
+    {
+        let name = match scene {
+            SceneKind::Sculpture => "sculpture",
+            SceneKind::Materials => "materials",
+            SceneKind::Tier1Lab => "raycast",
+            SceneKind::Tier2Lab => "postfx",
+            SceneKind::Tier3Studio => "studio",
+            SceneKind::Tier4Arena => "physics",
+        };
+        rune_args.extend(["--scene".to_string(), name.to_string()]);
+    }
+    if let Some(path) = &cli.ui_snap {
+        rune_args.extend(["--snap".to_string(), path.clone()]);
+    }
+    rune_args
+}
+
 fn main() {
     let cli = match parse_cli(std::env::args().skip(1).collect()) {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--perf] [--size WxH]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [RUNE_TOOLING_FLAGS...]"
             );
             std::process::exit(2);
         }
@@ -3835,10 +3890,15 @@ fn main() {
         particles: cli.particles,
         postfx: cli.postfx,
         perf: cli.perf,
+        fire_cannon: cli.fire_cannon,
     };
 
     if let Some(out) = &cli.snap {
-        if let Err(e) = run_headless_snap(out, startup, cli.size) {
+        let sim_steps = cli
+            .frames
+            .or_else(|| cli.at_secs.map(|s| (s * 60.0).round() as u32))
+            .unwrap_or(32);
+        if let Err(e) = run_headless_snap(out, startup, cli.size, sim_steps) {
             eprintln!("rune-embed: --snap failed: {e}");
             std::process::exit(1);
         }
@@ -3846,36 +3906,21 @@ fn main() {
     }
 
     let _ = START_CONFIG.set(startup);
-
-    let mut rune_args = cli.passthrough;
-    if let Some(path) = cli.ui_snap {
-        if let Some(scene) = cli.scene {
-            let name = match scene {
-                SceneKind::Sculpture => "sculpture",
-                SceneKind::Materials => "materials",
-                SceneKind::Tier1Lab => "raycast",
-                SceneKind::Tier2Lab => "postfx",
-                SceneKind::Tier3Studio => "studio",
-                SceneKind::Tier4Arena => "physics",
-            };
-            rune_args.extend(["--scene".to_string(), name.to_string()]);
-        }
-        rune_args.extend(["--snap".to_string(), path]);
-    }
+    let rune_args = build_rune_args(&cli);
 
     let spec = AppSpec::<AppState> {
         on_key: Some(on_key),
         scenes: &[
             ("sculpture", scene_sculpture),
-            ("shattered", scene_shattered),
             ("materials", scene_materials),
-            ("materials-custom", scene_materials_custom),
             ("raycast", scene_tier1),
-            ("raycast-wireframe", scene_tier1_wireframe),
             ("postfx", scene_tier2),
-            ("animation", scene_tier2),
             ("studio", scene_tier3),
             ("physics", scene_tier4),
+            ("shattered", scene_shattered),
+            ("materials-custom", scene_materials_custom),
+            ("raycast-wireframe", scene_tier1_wireframe),
+            ("animation", scene_tier2),
             ("arena", scene_tier4),
             ("tier1", scene_tier1),
             ("tier1-wireframe", scene_tier1_wireframe),
@@ -4413,6 +4458,40 @@ mod tests {
         assert!(!no_fx_state.postfx_enabled);
         assert!(no_fx_state.active_postfx().is_none());
         assert!(parse_cli(args(&["--size", "0x0"])).is_err());
+
+        // Native Rune flags (--list-scenes, --tree, --at, --strip, --frames) and --fire-cannon
+        // compose cleanly with named scenes.
+        let tree_cli =
+            parse_cli(args(&["--studio", "--tree", "tree.json", "--at", "1.5"])).expect("tree");
+        assert_eq!(tree_cli.scene, Some(SceneKind::Tier3Studio));
+        assert_eq!(tree_cli.at_secs, Some(1.5));
+        assert_eq!(
+            build_rune_args(&tree_cli),
+            args(&["--tree", "tree.json", "--at", "1.5", "--scene", "studio"])
+        );
+
+        let cannon_cli = parse_cli(args(&[
+            "--physics",
+            "--fire-cannon",
+            "--frames",
+            "120",
+            "--ui-snap",
+            "arena.png",
+        ]))
+        .expect("cannon");
+        assert!(cannon_cli.fire_cannon);
+        assert_eq!(cannon_cli.frames, Some(120));
+        assert_eq!(
+            build_rune_args(&cannon_cli),
+            args(&[
+                "--frames",
+                "120",
+                "--scene",
+                "physics",
+                "--snap",
+                "arena.png"
+            ])
+        );
     }
 
     #[test]

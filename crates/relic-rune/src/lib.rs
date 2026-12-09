@@ -71,7 +71,8 @@ pub mod prelude {
     };
     pub use relic::prelude::*;
     pub use rune::{
-        App, AppSpec, Color, Cursor, Cx, El, Key, KeyEvent, Mods, Shadow, col, el, row, text,
+        App, AppSpec, Color, Cursor, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Shadow, col, el,
+        row, text,
     };
 }
 
@@ -80,7 +81,6 @@ mod tests {
     use super::prelude::*;
     use crate::DEFAULT_ORBIT_SENSITIVITY;
     use rune::compose::Compositor;
-    use rune::{Env, Runtime};
 
     #[derive(Default)]
     struct TestApp {
@@ -393,5 +393,95 @@ mod tests {
             .slot_orbit_rig("fly-slot")
             .map_or(0.0, |rig| rig.focus.target.x);
         assert!((target_x - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn app_headless_relic_runtime_and_drag_return_to_origin_suppresses_false_click() {
+        #[derive(Default)]
+        struct DragApp {
+            clicks: usize,
+            gizmo_active: bool,
+            gizmo_moves: usize,
+            gizmo_ends: usize,
+            orbit_dx: f32,
+        }
+
+        fn drag_view(_s: &DragApp, _cx: &mut Cx<DragApp>) -> El {
+            row()
+                .w_full()
+                .h_full()
+                .child(
+                    el().w(400.0)
+                        .h(400.0)
+                        .with_scene3d("decl-drag", |_: &DragApp, _cx| {
+                            scene3d().orbit(Vec3::ZERO, 5.0).child(
+                                mesh3d(
+                                    "orb",
+                                    SphereGeometry::new(0.8, 24),
+                                    StandardMaterial::gold(),
+                                )
+                                .on_click(|s: &mut DragApp, _| s.clicks += 1),
+                            )
+                        }),
+                )
+                .child(
+                    viewport_slot::<DragApp>(7)
+                        .key("gizmo-slot")
+                        .size(400.0, 400.0)
+                        .gizmo_interceptor(
+                            |s, x, _y, _w, _h| {
+                                if x < 100.0 {
+                                    s.gizmo_active = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                            |s, _x, _y, _w, _h| s.gizmo_moves += 1,
+                            |s| {
+                                s.gizmo_active = false;
+                                s.gizmo_ends += 1;
+                            },
+                        )
+                        .on_orbit_drag(|s, dx, _dy| s.orbit_dx += dx)
+                        .on_click_local(|s, _x, _y, _w, _h| s.clicks += 100)
+                        .build(),
+                )
+        }
+
+        let (mut rt, mut comp) = App::new(AppSpec::new(
+            "Headless Relic Test",
+            (800.0, 400.0),
+            DragApp::default,
+            drag_view,
+        ))
+        .headless_relic_runtime((800.0, 400.0), Env::new(true, 1.0));
+        comp.step_headless(&mut rt, 0.0);
+
+        // 1. Dragging out 40pt past `DEFAULT_CLICK_DRAG_THRESHOLD_PX` and returning to the exact
+        //    starting pixel transitions `PrimaryPress -> Orbit` and must NOT fire a 3D click.
+        rt.pointer_down(200.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_move(240.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_move(200.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_up(200.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        assert_eq!(rt.state.clicks, 0);
+
+        // 2. Gizmo claim on `viewport_slot(7)` suppresses orbit and click across the gesture.
+        rt.pointer_down(450.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        assert!(rt.state.gizmo_active);
+        rt.pointer_move(452.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_up(452.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        assert!(!rt.state.gizmo_active);
+        assert_eq!(rt.state.gizmo_moves, 1);
+        assert_eq!(rt.state.gizmo_ends, 1);
+        assert_eq!(rt.state.orbit_dx, 0.0);
+        assert_eq!(rt.state.clicks, 0);
     }
 }

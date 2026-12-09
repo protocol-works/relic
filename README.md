@@ -5,7 +5,7 @@
 <h1 align="center">Relic</h1>
 
 <p align="center">
-  <b>A small, portable, Three.js-style embeddable 3D engine for Rust — scene graph, PBR materials, raycasting, automatic instanced rendering, and damped springs on <code>wgpu</code> + <code>glam</code>.</b>
+  <b>A small, portable, Three.js-style embeddable 3D engine for Rust — declarative <code>SceneView</code> &amp; retained scene graph, PBR &amp; IBL materials, raycasting, automatic instancing, rigid-body physics, and zero-copy Rune UI viewports on <code>wgpu</code> + <code>glam</code>.</b>
 </p>
 
 <p align="center">
@@ -20,35 +20,20 @@
 Relic gives Rust applications the pieces 3D viewports, UI compositors, editors, and interactive
 scenes actually need — without an ECS, an asset pipeline, or a mandatory window loop:
 
-- **`relic-core`** — Three.js-style `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`,
-  `LineSegments`, `Points`, parametric & custom `Geometry`, `StandardMaterial` & `PhysicalMaterial`
-  (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`, `alpha_cutoff`, `ao_map`), HDR
-  `EnvironmentMap` & Radiance `.hdr` (`RGBE`) `parse_hdr` / `write_hdr`, custom WGSL
-  `ShaderMaterial`, `AnimationMixer`, `MorphTarget`, 64-joint `Skeleton`, `.obj`/`.mtl` & glTF 2.0 /
-  `.glb` loaders, `TransformControls` 3D gizmos, `BoxHelper` / `SkeletonHelper` / `LightHelper` /
-  `BvhHelper`, BVH `DecalGeometry`, `AnchorProjection` 3D→2D pins, CSM `DirectionalLight` &
-  shadow-casting `PointLight` / `SpotLight`, `Frustum` culling, and 12-bin SAH `Bvh` picking.
-  **No GPU required.**
-- **`relic-render`** — high-level hardware-instanced `Renderer` & `EffectComposer` with GPU
-  `IblCache` split-sum cubemap IBL & `SkyboxPass`, 2-pass screen-space refractive transmission
-  (`TransmissionGrabChain` at 1×/4× MSAA), clearcoat & Charlie velvet sheen, 128-light PBR, 16-tile
-  `4096²` PCF `ShadowAtlas` (4-cascade CSM + spot + 6-face omnidirectional `PointLight` + alpha
-  cutout shadows), `SkinnedMeshPass`, `Lod` batching, SSAO, 5-mip Jimenez Bloom, ACES / AgX /
-  Reinhard `ToneMapping`, FXAA 3.11, `OutlineConfig` silhouette selection outlines, zero-copy
-  `EmbeddedViewport`, and opt-in `--features compute` zero-copy **1,000,000+ `GpuParticleSystem`** &
-  **`GpuSpringCloth`**.
-- **`relic-physics`** — deterministic fixed-substep `PhysicsWorld` rigid-body engine (`Sphere`,
-  4-point SAT `Box`, `Capsule`, `O(log N)` BVH concave `TriMesh`, PGS friction solver,
-  `DistanceJoint`, `HingeJoint`, raycast / sweep / character / vehicle queries, `sync_to_scene`),
-  plus 1D/3D damped springs (`SpringValue`, `SpringVec3`) and `SpringCamera`. **No GPU required.**
-- **`relic`** — one facade crate with `relic::prelude::*`.
+| Crate | Role | GPU / UI? |
+| --- | --- | --- |
+| [`relic-core`](crates/relic-core) | Declarative `SceneView` / `El3d` (`scene3d`, `group3d`, `mesh3d`) + stateful `SceneReconciler`, Three.js-style `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, parametric & custom `Geometry`, `StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`, `alpha_cutoff`, `ao_map`), HDR `EnvironmentMap` (`EnvPreset`, `.hdr` RGBE), custom WGSL `ShaderMaterial`, `AnimationMixer`, `MorphTarget`, 64-joint `Skeleton`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `TransformControls` 3D gizmos, debug helpers, BVH `DecalGeometry`, `AnchorProjection` 3D→2D pins, `Frustum` culling, and 12-bin SAH `Bvh` picking | No (`glam` only) |
+| [`relic-physics`](crates/relic-physics) | Deterministic fixed-substep `PhysicsWorld` rigid-body engine (`Sphere`, 4-point SAT `Box`, `Capsule`, `O(log N)` BVH concave `TriMesh`, PGS friction solver, `DistanceJoint`, `HingeJoint`, raycast / sweep / character / vehicle queries, `sync_to_scene`), plus 1D/3D damped springs (`SpringValue`, `SpringVec3`) and `SpringCamera` | No (`glam` + `relic-core`) |
+| [`relic-render`](crates/relic-render) | Hardware-instanced `Renderer` & `EffectComposer` (SSAO, 5-mip Jimenez Bloom, ACES/AgX/Reinhard `ToneMapping`, FXAA 3.11, `OutlineConfig` selection silhouettes), multi-slot `ViewportPool` & zero-copy `EmbeddedViewport`, split-sum `IblCache` & `SkyboxPass`, 2-pass screen-space Snell refraction (`TransmissionGrabChain`), 128-light PBR, 16-tile `4096²` PCF `ShadowAtlas` (4-cascade CSM + spot + 6-face `PointLight` + cutout), `SkinnedMeshPass`, default `wgpu::Features::empty()`, and opt-in `compute` (**1,000,000+ `GpuParticleSystem`** & PBD **`GpuSpringCloth`**) | `wgpu` (`Features::empty()`) |
+| [`relic`](crates/relic) | Standalone facade crate with `use relic::prelude::*;` ([guide](crates/relic/README.md)) | Re-exports above |
+| [`relic-rune`](crates/relic-rune) | First-class modifier bridge for [Rune](https://github.com/anomalyco/rune) UIs: `use relic_rune::prelude::*;`, `App::with_relic()`, `.with_scene3d(key, \|s, cx\| ...)` / `canvas3d(...)`, damped `.orbit(target, distance)`, `scene_anchor` + `anchor_pin`, and `occlude_orbit` ([guide](crates/relic-rune/README.md)) | `relic` + `rune` |
 
 Every default pass needs only `wgpu::Features::empty()` and plain uniform buffers (with opt-in
-`--features compute` adding baseline WebGPU compute shaders & storage buffers, still
-`wgpu::Features::empty()`), so the same code runs on **Metal, Vulkan, DX12, and WebGPU**. All crates
-are `#![forbid(unsafe_code)]`.
+`--features compute` adding baseline WebGPU compute shaders & storage buffers — still
+`wgpu::Features::empty()`, with graceful runtime fallback), so the same code runs on **Metal,
+Vulkan, DX12, and WebGPU**. All crates are `#![forbid(unsafe_code)]`.
 
-## Quick look
+## Quick look (standalone `relic`)
 
 ```rust
 use relic::prelude::*;
@@ -92,310 +77,191 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Tier 1: textures, shadows, transparency, shaders, sprites, lines & points
+## Using with Rune (`crates/relic-rune`)
+
+Upgrade any [Rune](https://github.com/anomalyco/rune) app to zero-copy `4×` MSAA + HDR 3D with two
+modifiers — `App::with_relic()` and `.with_scene3d(key, |s, cx| ...)` — while keeping `AppState`
+100% pure domain state (no `Compositor` boilerplate, manual `DeviceKey` tracking, or `last_drag`
+fields):
 
 ```rust
-use relic::prelude::*;
+use relic_rune::prelude::*;
 
-let mut scene = Scene::new()
-    .with_hemisphere_light(HemisphereLight::new(0x9ab8ff, 0x1a1410, 0.35))
-    .with_directional_light(
-        DirectionalLight::new(Vec3::new(-0.5, 0.9, 0.4), 1.1).with_cast_shadow(true),
-    );
-scene.add_spot_light(
-    SpotLight::look_at(Vec3::new(3.0, 5.0, 2.0), Vec3::ZERO, 0xff8a3d, 3.0, 14.0, 0.5)
-        .with_cast_shadow(true),
-);
-scene.add_point_light(PointLight::new(Vec3::new(-2.0, 1.5, 1.0), 0x38bdf8, 2.0, 6.0));
-
-let checker = scene.add_texture(Texture2D::checkerboard(256, 8, 0x2a2f3a, 0x14171d));
-let bumps = scene.add_texture(Texture2D::normal_wave(256, 6.0, 0.8));
-scene.add_mesh(Mesh::new(
-    PlaneGeometry::new(12.0, 12.0),
-    StandardMaterial::obsidian().with_albedo_map(checker).with_uv_scale(4.0, 4.0),
-));
-scene.add_mesh(
-    Mesh::new(TorusGeometry::new(0.8, 0.28, 32, 96), StandardMaterial::gold().with_normal_map(bumps))
-        .with_xyz(0.0, 1.3, 0.0),
-);
-scene.add_mesh(
-    Mesh::new(SphereGeometry::new(1.6, 64), StandardMaterial::glass(0x9fd8ff, 0.25))
-        .with_xyz(0.0, 1.3, 0.0),
-);
-scene.add_mesh(
-    Mesh::from_shader(
-        CapsuleGeometry::new(0.35, 0.8, 12, 32),
-        ShaderMaterial::from_fragment(
-            "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
-                 let t = 0.5 + 0.5 * sin(in.world_pos.y * 8.0 + scene.time.x * 3.0);
-                 return vec4<f32>(model.custom[0].rgb * t, 1.0);
-             }",
-        )
-        .with_uniform_color_hex(0, 0xc084fc, 1.0),
-    )
-    .with_xyz(2.2, 1.0, 0.0),
-);
-let glow = scene.add_texture(Texture2D::radial_glow(128, 0xffc46b, 2.0));
-scene.add_sprite(Sprite::from_hex(0.8, 0.8, 0xffffff, 1.0).with_texture(glow).additive().with_xyz(0.0, 3.0, 0.0));
-scene.add_lines(LineSegments::grid(12.0, 24, 0x3a4150, 0.6));
-scene.add_points(Points::new(
-    (0..256).map(|i| Vec3::new((i as f32 * 0.37).sin() * 4.0, 0.5 + (i % 7) as f32 * 0.3, (i as f32 * 0.21).cos() * 4.0)).collect(),
-    PointsMaterial::from_hex(0x7dd3fc, 0.06).additive(),
-));
-// renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
-```
-
-### Tier 2: glTF skeletal animation, LOD, frustum culling & HDR PostFX
-
-```rust
-use relic::prelude::*;
-
-let mut scene = Scene::new()
-    .with_directional_light(DirectionalLight::new(Vec3::new(-0.5, 0.9, 0.4), 1.3).with_cast_shadow(true));
-let mut mixer = AnimationMixer::new();
-
-// Load a rigged + animated glTF 2.0 binary (.glb) directly into Scene + AnimationMixer.
-let gltf = parse_glb(&glb_bytes)?;
-let instance = gltf.instantiate_animated_into(&mut scene, &mut mixer);
-if let Some(&clip) = instance.clips.first() {
-    mixer.play(clip);
+#[derive(Default)]
+struct AppState {
+    selected: usize,
 }
-mixer.update(1.0 / 60.0, &mut scene);
 
-// Add a 3-tier distance-switched LOD sculpture (hardware-instanced per active level).
-scene.add_lod(
-    Lod::new(StandardMaterial::gold())
-        .with_level(0.0, SphereGeometry::new(0.8, 64))
-        .with_level(12.0, SphereGeometry::new(0.8, 24))
-        .with_level(28.0, SphereGeometry::new(0.8, 10))
-        .with_xyz(3.0, 1.0, 0.0),
-);
+fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let mut stage = el()
+        .w_full()
+        .h_full()
+        .with_scene3d("main", |s: &AppState, cx| {
+            let t = cx.time();
+            scene3d()
+                .environment_preset(EnvPreset::StudioSoftbox)
+                .directional_light(
+                    DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
+                        .with_cast_shadow(true),
+                )
+                .child(
+                    mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
+                        .rotation_y(t)
+                        .outlined(s.selected == 1)
+                        .on_click(|s: &mut AppState, _| s.selected ^= 1),
+                )
+        })
+        .orbit(Vec3::ZERO, 5.5);
 
-// Render through the HDR EffectComposer: SSAO + 5-mip Jimenez Bloom + ACES/AgX ToneMapping + FXAA.
-let mut composer =
-    EffectComposer::with_config(&gpu.device, 1280, 720, 4, PostProcessConfig::default());
-renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &camera, &target);
-let stats = renderer.stats(); // draw_calls, triangles, culled_meshes, active_lods, active_lights, ...
+    if let Some(badge) = anchor_pin(
+        scene_anchor("main", "orb", Vec3::new(0.0, 1.0, 0.0)),
+        [-44.0, -26.0],
+        |_| {
+            row()
+                .px(10.0)
+                .py(4.0)
+                .radius(999.0)
+                .fill(rune_srgb_color(0x090b10, 0.88))
+                .child(text("Gold Orb").color(rune_srgb_color(0xffe69c, 1.0)))
+        },
+    ) {
+        stage = stage.child(badge);
+    }
+
+    stage.child(occlude_orbit(
+        row()
+            .absolute(18.0, 18.0)
+            .px(12.0)
+            .py(6.0)
+            .radius(999.0)
+            .fill(rune_srgb_color(0x090b10, 0.82))
+            .child(text("Click orb · Drag to orbit · Scroll to zoom")),
+    ))
+}
+
+fn main() {
+    App::new(AppSpec::new("Relic × Rune", (1280.0, 720.0), AppState::default, view))
+        .with_relic()
+        .run();
+}
 ```
 
-### Tier 3 & Tier 4: HDR IBL, PhysicalMaterial refraction, 3D gizmos, PhysicsWorld & 1M compute
+See [`crates/relic-rune/README.md`](crates/relic-rune/README.md) for multi-slot split-pane 3D
+viewports, the Three.js / R3F → Relic cheat sheet, `[patch.crates-io]` setup, and hybrid
+`App::with_relic_config(...)` GPU compute passes.
 
-```rust
-use relic::prelude::*;
+## Engine capabilities at a glance
 
-let hdr = EnvironmentMap::sunset_sky(64, 32, Vec3::new(0.4, 0.3, 0.85));
-let mut scene = Scene::new()
-    .with_environment(EnvironmentConfig::new(hdr).with_background_blur(0.15))
-    .with_directional_light(
-        DirectionalLight::new(Vec3::new(-0.4, 0.85, 0.35), 1.4).with_csm(3, 45.0),
-    );
-scene.add_point_light(
-    PointLight::new(Vec3::new(2.0, 2.5, 1.5), 0xffc46b, 4.0, 12.0).with_cast_shadow(true),
-);
-
-let glass_orb = scene.add_mesh(
-    Mesh::new(
-        SphereGeometry::new(0.75, 48),
-        PhysicalMaterial::refractive_glass(0xe0f2fe, 1.52, 0.05),
-    )
-    .with_xyz(0.0, 2.0, 0.0),
-);
-scene.set_outlined_nodes([glass_orb]);
-
-let camera = PerspectiveCamera::new(0.6, 16.0 / 9.0, 0.1, 80.0)
-    .look_at(Vec3::new(0.0, 2.2, 6.0), Vec3::new(0.0, 1.2, 0.0));
-let mut gizmo = TransformControls::new().with_target(glass_orb).with_mode(GizmoMode::Translate);
-let _gizmo_group = gizmo.sync_to_scene(&mut scene, &camera);
-let _anchor = scene.project_node_anchor(&camera, glass_orb, Vec3::Y * 0.9, 1280.0, 720.0);
-
-let mut physics = PhysicsWorld::new();
-physics.add_body(
-    RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(8.0, 0.5, 8.0))).with_xyz(0.0, -0.5, 0.0),
-);
-physics.add_body(
-    RigidBody::dynamic(PhysicsShape::sphere(0.75), 1.5)
-        .with_xyz(0.0, 2.0, 0.0)
-        .with_scene_node(glass_orb),
-);
-physics.step(1.0 / 60.0);
-physics.sync_to_scene(&mut scene);
-// With `relic = { ..., features = ["compute"] }`: GpuParticleSystem (1M+) & GpuSpringCloth!
-```
+- **Textures, shadows, transparency, custom WGSL, sprites, lines & points:** procedural & RGBA
+  `Texture2D` maps, 16-tile `4096²` PCF `ShadowAtlas` (1..=4 cascade CSM directional, spot cones,
+  6-face omnidirectional `PointLight`, and `alpha_cutoff` cutout shadows), back-to-front sorted
+  glass & additive draws, fragment-only or full custom `ShaderMaterial`, `Sprite`, `LineSegments`,
+  `Points`, and `RibbonCurve`.
+- **Assets, skeletal animation, LOD & HDR PostFX:** zero-dependency `.glb` / glTF 2.0, `.obj`/`.mtl`,
+  and Radiance `.hdr` (`RGBE`) loaders, 64-joint GPU `SkinnedMeshPass` & `MorphTarget`s,
+  `AnimationMixer` crossfades, distance-switched `Lod` instancing, `Frustum` culling, and
+  `EffectComposer` (SSAO, 5-mip Jimenez Bloom, ACES / AgX / Reinhard tone mapping, FXAA 3.11, and
+  anti-aliased `OutlineConfig` selection silhouettes).
+- **Physical PBR, 3D gizmos, decals & deterministic physics + 1M compute:** split-sum GPU cubemap
+  IBL (`IblCache` + blurred `SkyboxPass`), `PhysicalMaterial` clearcoat / 2-pass screen-space Snell
+  refraction (`TransmissionGrabChain`) / Charlie velvet sheen, interactive `TransformControls` 3D
+  gizmos, BVH-clipped `DecalGeometry`, deterministic `PhysicsWorld` rigid-body & joint solver, and
+  opt-in `--features compute` **1,000,000+ `GpuParticleSystem`** & PBD **`GpuSpringCloth`** collided
+  against `PhysicsWorld`.
 
 ## Examples
 
-Launch the interactive 60–120fps 3D demo window (`just demo`, or via Cargo):
+Launch the interactive 60–120fps 3D demo (`just demo`) or the zero-copy Rune 3D studio
+(`just rune-embed`):
 
 ```bash
 cargo run -p relic-example-demo --features compute --release
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view
 ```
 
-Drag to orbit, right/Shift-drag to pan, scroll to zoom, **hover or click any gold `RELIC` ingot**
-to blast a 24-cube 3D chunk outward with spin, gravity, and elastic neighbor shockwaves (`[X]`
-shatters all 492 ingots, `[R]` magnetically spiral-rebuilds them left-to-right), or press `[2]`
-for the **6-Material PBR Showcase** and click any sphere (**Liquid Gold**, **Brushed Titanium**,
-**Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) to fly
-`SpringCamera` into a close-up inspection view. Press `[3]` for the **Tier 1 Lab** (up to 128
-dynamic lights & 250k GPU particles), `[4]` for the **Tier 2 Lab** (animated `.glb` 4-bone kinetic
-arm, `.obj`+`.mtl` crystal, morph targets, 3-tier `Lod` pillars, SAH `Bvh` picking, and HDR
-SSAO + Bloom + ACES/AgX PostFX), `[5]` for the **Tier 3 Studio** (HDR `.hdr` RGBE IBL skybox,
-clearcoat / screen-space Snell refraction / velvet sheen / alpha-cutout shadows, 3-cascade CSM +
-6-face `PointLight` shadows, BVH `DecalGeometry`, gold selection outlines, and interactive 3D
-`TransformControls` gizmo dragging), or `[6]` for the **Tier 4 Arena** (deterministic
-`PhysicsWorld` concave `TriMesh` amphitheater, 4-point SAT masonry towers, `DistanceJoint`
-pendulum, `HingeJoint` gate, click-to-fire cannonballs, and **1.05M** zero-copy WebGPU compute
-curl-noise particles + `48×32` `GpuSpringCloth` banner; `[F3]` toggles live `RenderStats`).
+Both [`examples/demo`](examples/demo) and [`examples/rune-embed`](examples/rune-embed) share 6 named
+scenes from [`examples/scenes`](examples/scenes):
+
+1. **`Sculpture`** (`[1]` / `--scene sculpture`) — 492-ingot 3D beveled liquid-gold **`RELIC`**
+   sculpture; click to blast 24-cube chunks with elastic shockwaves (`[X]` shatter all, `[R]`
+   magnetic spiral rebuild).
+2. **`Materials`** (`[2]` / `--scene materials`) — 6-sphere Cook-Torrance GGX PBR studio (**Liquid
+   Gold**, **Brushed Titanium**, **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**,
+   **Emissive Amber Core**) with live sliders, albedo swatches, and click-to-focus `SpringCamera`
+   fly-to.
+3. **`Raycast`** (`[3]` / `--scene raycast`) — exact Möller–Trumbore triangle raycast inspector
+   (`face_index`, `uv`, `normal`), `0..=128` dynamic lights, `0..=250k` instanced particles, PCF
+   shadows, wireframe toggle, translucent glass, and custom WGSL plasma shader.
+4. **`PostFX`** (`[4]` / `--scene postfx`) — animated 4-bone `.glb` kinetic arm (`[C]` clip
+   crossfade), `.obj`+`.mtl` crystal, morph targets, 3-tier `Lod` colonnade, SAH `Bvh` torus, and
+   live HDR SSAO, Jimenez Bloom, ACES/AgX/Reinhard tone mapping, exposure, and FXAA controls.
+5. **`Studio`** (`[5]` / `--scene studio`) — HDR `.hdr` RGBE IBL skybox switcher, `PhysicalMaterial`
+   clearcoat / refractive glass / diamond / velvet / alpha-cutout shadows, 3-cascade CSM + 6-face
+   point shadows, BVH `DecalGeometry`, gold selection outlines, interactive 3D `TransformControls`
+   gizmo, and projected 2D HUD anchor pins.
+6. **`Physics`** (`[6]` / `--scene physics`) — deterministic `PhysicsWorld` concave `TriMesh`
+   amphitheater, 4-point SAT masonry towers, `DistanceJoint` wrecking ball, `HingeJoint` gate,
+   click-to-fire ballistic cannonballs, and **1.05M** zero-copy WebGPU compute curl-noise particles +
+   `48×32` PBD `GpuSpringCloth` flagpole banner (`[F3]` toggles live `RenderStats`).
 
 | Example | What it shows | Run |
-|---------|---------------|-----|
-| [`scenes`](examples/scenes) | Shared GPU/UI-free scene suite (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), 3D gizmo/anchor controllers, deterministic rigid-body arena, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
-| [`demo`](examples/demo) | Interactive `winit` + `wgpu` 3D app across all 6 scenes: **`RELIC`** sculpture, PBR Materials, **Tier 1 Lab** (`[3]`), **Tier 2 Lab** (`[4]`), **Tier 3 Studio** (`[5]` / `--tier3`: HDR IBL skybox, clearcoat/refraction/velvet/cutout, CSM & point shadows, 3D gizmos & outlines), and **Tier 4 Arena** (`[6]` / `--tier4`: `PhysicsWorld` towers/joints/cannon + 1.05M compute particles & cloth), plus `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --features compute --release` |
-| [`hello`](examples/hello) | High-level `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF shadows + ribbons) → PNG | `just hello` / `cargo run -p relic-example-hello --release` |
-| [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` blasts a 3D cluster + spring shockwave) → PNG | `just hero` / `cargo run -p relic-example-hero --release` |
-| [`rune-embed`](examples/rune-embed) | Zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D [Rune](https://github.com/anomalyco/rune) UI across all 6 scenes, including **Tier 3 Studio** (3D gizmo + 2D HUD anchor pins + gold selection outlines) and **Tier 4 Arena** (rigid-body cannon + 1.05M zero-copy compute particles & spring cloth + `F3` telemetry) | `just rune-embed` |
+| --- | --- | --- |
+| [`minimal_view`](examples/rune-embed/examples/minimal_view.rs) | ~50-line declarative `relic_rune::prelude::*` starter (`App::with_relic`, `.with_scene3d`, `.orbit`, `cx.time()`, `EnvPreset`, `.outlined`, `scene_anchor` + `anchor_pin`, `occlude_orbit`, headless `--snap`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
+| [`rune-embed`](examples/rune-embed) | Full 6-scene Relic × Rune 3D studio (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) with floating glass HUDs, `--list-scenes`, `--ui-snap`, and `--tree` | `just rune-embed` |
+| [`demo`](examples/demo) | Native `winit` + `wgpu` 60–120fps viewer across all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) + `--snap PATH` | `just demo` |
+| [`hello`](examples/hello) | Headless 6-material `Scene` + `Renderer` studio showcase (`StandardMaterial` presets, PCF shadows + `RibbonCurve`) → PNG | `just hello` |
+| [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot liquid-gold **`RELIC`** sculpture (`--pulse` blasts a 3D cluster) → PNG | `just hero` |
+| [`scenes`](examples/scenes) | Shared GPU/UI-free showcase scene suite (`1..=6`), gizmo/anchor controllers, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
+| [`bench_engine`](crates/relic-render/examples/bench_engine.rs) | Repeatable `--release` Retina (`2560×1440` 4× MSAA + HDR PostFX) GPU & CPU benchmark suite (PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, 10k-ray SAH `Bvh`) | `cargo run -p relic-render --example bench_engine --features compute --release` |
 
-See [`examples/README.md`](examples/README.md) for all controls and CLI flags.
-
-## Using with Rune
-
-Relic embeds directly into a [Rune](https://github.com/anomalyco/rune) UI with **zero CPU copies**
-via `EmbeddedViewport`: record your 3D `Scene` onto Rune's own `f.encoder` before UI preparation,
-then composite the 4× MSAA resolved texture into any `rune::effect(RELIC_SLOT)` element inside
-`f.ui.draw_with(...)`:
-
-```rust
-use relic::prelude::*;
-use rune::compose::{Compositor, DeviceKey, Frame};
-
-const RELIC_SLOT: u32 = 1;
-const VIEWPORT_KEY: &str = "relic-3d-viewport";
-
-#[derive(Default)]
-struct RelicCompositor {
-    device_key: Option<DeviceKey>,
-    viewport: Option<EmbeddedViewport>,
-    active: bool,
-}
-
-impl Compositor<AppState> for RelicCompositor {
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::empty()
-    }
-
-    fn render(&mut self, f: &mut Frame<'_, AppState>) {
-        if self.device_key != Some(f.device_key()) {
-            self.device_key = Some(f.device_key());
-            self.viewport = Some(EmbeddedViewport::new(f.device));
-        }
-
-        f.rt.state.step(f.dt as f32);
-        self.active = f.rt.state.is_moving();
-
-        let Some(viewport) = self.viewport.as_mut() else {
-            return f.draw_ui();
-        };
-
-        // 1. Encode the 4x MSAA 3D pass directly onto Rune's frame CommandEncoder.
-        let scale = f.rt.env.scale.max(1.0);
-        if let Some((rect, _)) = f.rt.presented(VIEWPORT_KEY) {
-            let px_w = ((rect[2] * scale).round() as u32).max(1);
-            let px_h = ((rect[3] * scale).round() as u32).max(1);
-            let camera = f.rt.state.rig.camera(px_w as f32 / px_h as f32);
-            viewport.encode_frame(
-                f.device,
-                f.queue,
-                f.encoder,
-                &f.rt.state.scene,
-                &camera,
-                px_w,
-                px_h,
-                f.format,
-            );
-        }
-
-        // 2. Blit in painter order at `RELIC_SLOT` so 2D Rune glass HUDs draw cleanly on top.
-        let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
-        f.ui.set_fade_stops(f.rt.fade_stops());
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
-        f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if site.mark == RELIC_SLOT {
-                let [x, y, w, h] = site.instance.rect;
-                viewport.blit(
-                    queue,
-                    pass,
-                    [x - site.origin[0], y - site.origin[1], w, h],
-                    [site.size[0] as f32, site.size[1] as f32],
-                    site.format,
-                    site.srgb_blend,
-                );
-            }
-        });
-    }
-
-    fn release_gpu(&mut self) {
-        self.device_key = None;
-        self.viewport = None;
-    }
-
-    fn animating(&self) -> bool {
-        self.active
-    }
-}
-```
-
-Three Rune × Relic tips worth knowing up front (all shown in
-[`examples/rune-embed`](examples/rune-embed)):
-
-1. **Block pointer pass-through on floating 2D HUDs (`occlude_3d`)** — when layering floating 2D
-   glass cards or toolbars over a full-bleed `rune::effect(RELIC_SLOT)`, attach no-op move, drag,
-   and wheel handlers to each floating card container so hovers, drags, and scroll wheels on 2D
-   controls don't fall through to the 3D viewport underneath.
-2. **Diff cumulative `Drag.dx / dy` (`last_drag`)** — Rune's `on_drag` reports total pointer offset
-   since `Phase::Down`, not per-frame deltas. Store `last_drag: [f32; 2]` (reset to `[0.0, 0.0]` on
-   `Phase::Down`) and pass the per-frame difference to `SpringCamera::orbit_by` or
-   `SpringCamera::pan_pixels` for 1:1 linear camera response.
-3. **Linear sRGB colors** — `rune::Color` expects linear floats (`rune::theme::srgb_decode`),
-   matching Relic's linear color pipeline (`srgb_to_linear` and `*_hex` constructors).
-
-Run the standalone Rune integration example with `just rune-embed`.
+See [`examples/README.md`](examples/README.md) for every scene's headless `--snap` command and
+keyboard controls.
 
 ## Add it
 
-Relic is pre-release (`0.1.0-dev`). Until the first crates.io publish, depend on Git:
+Relic is pre-release (`0.1.0-dev`). Depend on Git:
 
 ```toml
 [dependencies]
 relic = { git = "https://github.com/protocol-works/relic" }
-# or pick only what you need:
-relic-core = { git = "https://github.com/protocol-works/relic" }     # no GPU
-relic-physics = { git = "https://github.com/protocol-works/relic" }  # no GPU
+# For Rune UI apps (plus Rune's matching [patch.crates-io] block — see crates/relic-rune/README.md):
+relic-rune = { git = "https://github.com/protocol-works/relic" }
+# Or pick only GPU-free crates:
+relic-core = { git = "https://github.com/protocol-works/relic" }
+relic-physics = { git = "https://github.com/protocol-works/relic" }
 ```
 
-Relic pins `wgpu ~30.0` and `glam 0.29`; both are re-exported (`relic::wgpu`, `relic::glam`)
-so your code always matches.
+Relic pins `wgpu ~30.0` and `glam 0.29`; both are re-exported (`relic::wgpu`, `relic::glam`).
 
 ## Use it with your agent
 
-Relic is designed to be driven by coding agents as well as people:
+Relic and `relic-rune` are built for closed-loop agent workflows — zero-GPU interaction unit tests
+plus deterministic multi-timestamp headless PNG snapshots. Copy-paste this starter prompt into your
+coding agent when building a 3D app or Rune viewport:
 
-- **[`AGENTS.md`](AGENTS.md)** is the canonical guide: layout, invariants, commands, and the
-  definition of done. `CLAUDE.md` simply includes it.
-- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** explains the crate boundaries, shading model, and
-  coordinate conventions — read it before adding a pass or geometry type.
-- **`scripts/check.sh`** runs exactly what CI runs: `fmt`, `clippy -D warnings`, `test`, `doc`.
-- GPU tests **skip cleanly** when no adapter exists, so agents in sandboxes get green runs and
-  real machines get real coverage.
-- Every example supports deterministic headless PNG rendering (`--out` / `--snap`), so an agent can
-  render, inspect the PNG, and verify visually.
+```text
+Build this 3D feature with Relic + Rune (`relic_rune::prelude::*`).
+Before writing code, read:
+1. crates/relic-rune/README.md (or crates/relic/README.md for standalone wgpu apps) — single-import prelude, App::with_relic(), .with_scene3d(key, |s, cx| ...), .orbit(target, distance), coordinate/sRGB invariants, and the 3 pitfalls (cx.mesh_with / cx.texture_with memoization, stable ("tag", i) loop keys, and matching Rune [patch.crates-io] rev).
+2. examples/rune-embed/examples/minimal_view.rs and examples/README.md — reference declarative 3D + 2D anchor_pin + occlude_orbit patterns and headless CLI commands.
 
-A good first prompt: *"Read AGENTS.md and ARCHITECTURE.md, then add an anodized emerald preset to
-`StandardMaterial` and showcase it in `examples/hello`."*
+Verify your changes in a closed loop before finishing:
+- Add a zero-GPU interaction test using `App::headless_relic_runtime` (built on Rune's `App::headless_runtime` + `RelicCompositor::step_headless`) covering 3D clicks/hover/anchors.
+- Render headless snapshots (`--list-scenes`, `--tree target/tree.json`, `--snap target/t0.png`, and `--snap target/t3.png --at 3.0` whenever `cx.time()`, springs, physics, or cloth are involved) and inspect the PNGs visually.
+```
+
+Contributing to Relic itself? Read **[`AGENTS.md`](AGENTS.md)** and
+**[`ARCHITECTURE.md`](ARCHITECTURE.md)**, and run **`./scripts/check.sh`** (`just check`) — it
+enforces file-size ceilings, diff hygiene, Rune pin parity, and `fmt` / `clippy -D warnings` /
+`test` / `doc` across the default workspace, `--features compute`, and offline `relic-rune` +
+`rune-embed` (GPU tests skip cleanly when no adapter exists).
 
 ## Project
 
-- [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) ·
-  [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) ·
-  [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [Architecture](ARCHITECTURE.md) · [`relic-rune` Guide](crates/relic-rune/README.md) ·
+  [`relic` Guide](crates/relic/README.md) · [Examples](examples/README.md) ·
+  [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
+  [Code of Conduct](CODE_OF_CONDUCT.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## License
 
