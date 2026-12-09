@@ -87,6 +87,59 @@ impl GpuContext {
             queue,
         })
     }
+
+    /// Creates a headless context with baseline WebGPU compute and storage-buffer limits unlocked
+    /// up to the adapter's resolution (`required_features: wgpu::Features::empty()`,
+    /// `required_limits: wgpu::Limits::default().using_resolution(adapter.limits())`).
+    ///
+    /// Returns [`RenderError::NoAdapter`] when no GPU is reachable or
+    /// [`RenderError::RequestDevice`] when the adapter only supports downlevel non-compute limits.
+    #[cfg(feature = "compute")]
+    pub fn headless_compute() -> Result<Self, RenderError> {
+        pollster::block_on(Self::headless_compute_async())
+    }
+
+    /// Async form of [`Self::headless_compute`].
+    #[cfg(feature = "compute")]
+    pub async fn headless_compute_async() -> Result<Self, RenderError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("relic-headless-compute-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| RenderError::RequestDevice(e.to_string()))?;
+        Ok(Self {
+            adapter,
+            device,
+            queue,
+        })
+    }
+}
+
+/// Returns `true` when `device` was created with baseline WebGPU storage-buffer and compute-shader
+/// limits sufficient to run Relic's Tier-4 GPU compute passes (`max_storage_buffers_per_shader_stage >= 2`,
+/// `max_compute_workgroup_size_x >= 64`, and `max_compute_workgroups_per_dimension >= 256`).
+///
+/// Devices created via [`GpuContext::headless`] use [`wgpu::Limits::downlevel_defaults()`] and
+/// may report `0` storage buffers, in which case this function returns `false` and compute systems
+/// fall back gracefully without panicking.
+#[cfg(feature = "compute")]
+pub fn supports_compute(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_storage_buffers_per_shader_stage >= 2
+        && limits.max_compute_workgroup_size_x >= 64
+        && limits.max_compute_workgroups_per_dimension >= 256
 }
 
 /// The attachment formats a pass renders into.

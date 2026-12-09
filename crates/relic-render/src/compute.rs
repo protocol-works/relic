@@ -1,0 +1,2782 @@
+//! Opt-in Tier-4 WebGPU compute simulation and zero-copy rendering (`#[cfg(feature = "compute")]`):
+//! [`GpuParticleSystem`] for 1,000,000+ curl-noise / attractor / depth-colliding particles and
+//! [`GpuSpringCloth`] for zero-copy 3D mass-spring cloth simulation.
+//!
+//! Both systems require **zero** optional [`wgpu::Features`] (`wgpu::Features::empty()`), relying
+//! solely on baseline WebGPU compute and storage-buffer [`wgpu::Limits`]. On downlevel adapters
+//! without compute support ([`supports_compute`] returns `false`), [`GpuParticleSystem::try_new`]
+//! and [`GpuSpringCloth::try_new`] return `None` without panicking.
+
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Vec2, Vec3};
+use relic_core::Camera;
+use wgpu::util::DeviceExt;
+
+use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, supports_compute};
+use crate::mesh::Lighting;
+
+const PARTICLE_WORKGROUP_SIZE: u32 = 256;
+const CLOTH_WORKGROUP_SIZE: u32 = 64;
+const UNIFORM_RING_SLOTS: u32 = 256;
+const FLOOR_RESTITUTION: f32 = 0.55;
+
+const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct UnitQuadVertex {
+    quad: [f32; 2],
+}
+
+const UNIT_QUAD_VERTICES: [UnitQuadVertex; 4] = [
+    UnitQuadVertex { quad: [-1.0, -1.0] },
+    UnitQuadVertex { quad: [1.0, -1.0] },
+    UnitQuadVertex { quad: [1.0, 1.0] },
+    UnitQuadVertex { quad: [-1.0, 1.0] },
+];
+
+const UNIT_QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+const UNIT_QUAD_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x2];
+const PARTICLE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4
+];
+const CLOTH_VERTEX_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    0 => Float32x4,
+    1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4
+];
+
+fn dynamic_uniform_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    min_size: usize,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: NonZeroU64::new(min_size as u64),
+        },
+        count: None,
+    }
+}
+
+fn storage_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    read_only: bool,
+    min_size: usize,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(min_size as u64),
+        },
+        count: None,
+    }
+}
+
+fn uniform_ring_stride(device: &wgpu::Device, struct_size: usize) -> u64 {
+    let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
+    (struct_size as u64).div_ceil(align) * align
+}
+
+fn next_ring_offset(cursor: &AtomicU32, stride: u64) -> u32 {
+    let slot = cursor.fetch_add(1, Ordering::Relaxed) % UNIFORM_RING_SLOTS;
+    slot * (stride as u32)
+}
+
+#[inline]
+fn pcg_hash(input: u32) -> u32 {
+    let state = input.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((state >> ((state >> 28).wrapping_add(4))) ^ state).wrapping_mul(277_803_737);
+    (word >> 22) ^ word
+}
+
+#[inline]
+fn pcg_f32(seed: &mut u32) -> f32 {
+    *seed = pcg_hash(*seed);
+    (*seed as f32) * (1.0 / 4_294_967_296.0)
+}
+
+#[inline]
+fn cosmic_palette(u: f32, brightness: f32) -> [f32; 4] {
+    // Golden amber, electric cyan, and cosmic magenta in linear RGB.
+    let gold = Vec3::new(1.00, 0.66, 0.16);
+    let cyan = Vec3::new(0.14, 0.82, 1.00);
+    let magenta = Vec3::new(0.96, 0.22, 0.78);
+    let rgb = if u < 0.5 {
+        gold.lerp(cyan, u * 2.0)
+    } else {
+        cyan.lerp(magenta, (u - 0.5) * 2.0)
+    } * brightness;
+    [rgb.x, rgb.y, rgb.z, 0.9]
+}
+
+// ============================================================================
+// A. GpuParticleSystem (1,000,000+ Zero-Copy GPU Compute Particles)
+// ============================================================================
+
+/// Packed GPU state for one simulated particle (48 bytes, 16-byte aligned).
+///
+/// Stored inside a single `STORAGE | VERTEX` GPU buffer updated in place by the compute pass and
+/// bound directly as per-instance vertex attributes (`@location(1..=3)`) during rendering —
+/// eliminating CPU readback and vertex-stage storage-buffer indirection.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuSimParticle {
+    /// `xyz` = world-space position; `w` = remaining lifetime in seconds (`<= 0.0` triggers respawn).
+    pub pos_life: [f32; 4],
+    /// `xyz` = world-space velocity; `w` = world-space particle radius.
+    pub vel_size: [f32; 4],
+    /// **Linear** RGBA particle color and opacity.
+    pub color: [f32; 4],
+}
+
+impl GpuSimParticle {
+    /// Constructs a particle from world `position`, remaining `lifetime` (seconds), world
+    /// `velocity`, world `radius`, and **linear** RGBA `color`.
+    #[inline]
+    pub const fn new(
+        position: Vec3,
+        lifetime: f32,
+        velocity: Vec3,
+        radius: f32,
+        color: [f32; 4],
+    ) -> Self {
+        Self {
+            pos_life: [position.x, position.y, position.z, lifetime],
+            vel_size: [velocity.x, velocity.y, velocity.z, radius],
+            color,
+        }
+    }
+
+    /// World-space particle center.
+    #[inline]
+    pub fn position(&self) -> Vec3 {
+        Vec3::new(self.pos_life[0], self.pos_life[1], self.pos_life[2])
+    }
+
+    /// Remaining lifetime in seconds.
+    #[inline]
+    pub fn lifetime(&self) -> f32 {
+        self.pos_life[3]
+    }
+
+    /// World-space particle velocity.
+    #[inline]
+    pub fn velocity(&self) -> Vec3 {
+        Vec3::new(self.vel_size[0], self.vel_size[1], self.vel_size[2])
+    }
+
+    /// World-space billboard radius.
+    #[inline]
+    pub fn radius(&self) -> f32 {
+        self.vel_size[3]
+    }
+}
+
+/// Physical and rendering parameters governing a [`GpuParticleSystem`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuParticleParams {
+    /// Center of the spherical emission volume in world space (default [`Vec3::ZERO`]).
+    pub emitter_origin: Vec3,
+    /// Radius of the spherical emission volume in world units (default `2.5`).
+    pub emitter_radius: f32,
+    /// World-space point attractor / repulsor center (default [`Vec3::ZERO`]).
+    pub attractor_pos: Vec3,
+    /// Signed radial acceleration towards [`Self::attractor_pos`] (`> 0.0` attracts, `< 0.0` repels;
+    /// default `4.5`).
+    pub attractor_strength: f32,
+    /// Magnitude of 3D divergence-free curl-noise turbulence acceleration (default `2.8`).
+    pub curl_strength: f32,
+    /// Spatial frequency of the 3D curl-noise potential field (default `0.45`).
+    pub curl_frequency: f32,
+    /// Exponential velocity drag coefficient in `1/s` (default `0.85`).
+    pub drag: f32,
+    /// Constant world-space gravitational acceleration (default `Vec3::new(0.0, -0.4, 0.0)`).
+    pub gravity: Vec3,
+    /// Base world-space particle radius (default `0.032`).
+    pub point_size: f32,
+    /// Optional horizontal floor plane height `y`; particles bounce above `y` with restitution
+    /// `0.55` (default `None`).
+    pub floor_y: Option<f32>,
+    /// When `true` and a `1×` or `4×` `Depth32Float` scene depth view is supplied to
+    /// [`GpuParticleSystem::step`], projects predicted world positions by `view_proj`, samples
+    /// `textureLoad(scene_depth, px, 0)`, and reflects velocities off 3D scene depth surfaces
+    /// (default `false`).
+    pub depth_collision: bool,
+    /// When `true`, renders with additive glow blending (`src * alpha + dst`); when `false`, uses
+    /// standard straight-alpha blending (default `true`).
+    pub additive: bool,
+}
+
+impl Default for GpuParticleParams {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuParticleParams {
+    /// Default cosmic curl-noise + central-attractor preset.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            emitter_origin: Vec3::ZERO,
+            emitter_radius: 2.5,
+            attractor_pos: Vec3::ZERO,
+            attractor_strength: 4.5,
+            curl_strength: 2.8,
+            curl_frequency: 0.45,
+            drag: 0.85,
+            gravity: Vec3::new(0.0, -0.4, 0.0),
+            point_size: 0.032,
+            floor_y: None,
+            depth_collision: false,
+            additive: true,
+        }
+    }
+
+    /// Sets [`Self::emitter_origin`] and [`Self::emitter_radius`].
+    #[inline]
+    #[must_use]
+    pub const fn with_emitter(mut self, origin: Vec3, radius: f32) -> Self {
+        self.emitter_origin = origin;
+        self.emitter_radius = radius;
+        self
+    }
+
+    /// Sets [`Self::attractor_pos`] and signed [`Self::attractor_strength`].
+    #[inline]
+    #[must_use]
+    pub const fn with_attractor(mut self, pos: Vec3, strength: f32) -> Self {
+        self.attractor_pos = pos;
+        self.attractor_strength = strength;
+        self
+    }
+
+    /// Sets [`Self::curl_strength`] and [`Self::curl_frequency`].
+    #[inline]
+    #[must_use]
+    pub const fn with_curl(mut self, strength: f32, frequency: f32) -> Self {
+        self.curl_strength = strength;
+        self.curl_frequency = frequency;
+        self
+    }
+
+    /// Sets [`Self::drag`].
+    #[inline]
+    #[must_use]
+    pub const fn with_drag(mut self, drag: f32) -> Self {
+        self.drag = drag;
+        self
+    }
+
+    /// Sets [`Self::gravity`].
+    #[inline]
+    #[must_use]
+    pub const fn with_gravity(mut self, gravity: Vec3) -> Self {
+        self.gravity = gravity;
+        self
+    }
+
+    /// Sets [`Self::point_size`].
+    #[inline]
+    #[must_use]
+    pub const fn with_point_size(mut self, point_size: f32) -> Self {
+        self.point_size = point_size;
+        self
+    }
+
+    /// Sets [`Self::floor_y`] analytic floor collision plane (`Some(y)` enables bounce with
+    /// restitution `0.55`).
+    #[inline]
+    #[must_use]
+    pub const fn with_floor_y(mut self, floor_y: Option<f32>) -> Self {
+        self.floor_y = floor_y;
+        self
+    }
+
+    /// Enables or disables screen-space 3D scene depth collision.
+    #[inline]
+    #[must_use]
+    pub const fn with_depth_collision(mut self, enabled: bool) -> Self {
+        self.depth_collision = enabled;
+        self
+    }
+
+    /// Selects additive glow (`true`) or straight-alpha (`false`) blending.
+    #[inline]
+    #[must_use]
+    pub const fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
+        self
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ParticleSimUniforms {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    emitter_origin_radius: [f32; 4],
+    attractor_pos_strength: [f32; 4],
+    gravity_drag: [f32; 4],
+    curl_time_dt: [f32; 4],
+    size_floor: [f32; 4],
+    counts_flags: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ParticleDrawUniforms {
+    view_proj: [[f32; 4]; 4],
+    camera_right_scale: [f32; 4],
+    camera_up: [f32; 4],
+    camera_pos: [f32; 4],
+}
+
+const PARTICLE_DEPTH_1X_DECL: &str = r#"
+@group(1) @binding(0) var scene_depth: texture_depth_2d;
+
+fn load_scene_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(scene_depth, px, 0);
+}
+
+fn scene_depth_dims() -> vec2<u32> {
+    return textureDimensions(scene_depth);
+}
+"#;
+
+const PARTICLE_DEPTH_MSAA_DECL: &str = r#"
+@group(1) @binding(0) var scene_depth: texture_depth_multisampled_2d;
+
+fn load_scene_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(scene_depth, px, 0);
+}
+
+fn scene_depth_dims() -> vec2<u32> {
+    return textureDimensions(scene_depth);
+}
+"#;
+
+const PARTICLE_COMPUTE_BODY_WGSL: &str = r#"
+const TAU: f32 = 6.28318530718;
+
+struct SimParticle {
+    pos_life: vec4<f32>,
+    vel_size: vec4<f32>,
+    color: vec4<f32>,
+};
+
+struct SimUniforms {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    emitter_origin_radius: vec4<f32>,
+    attractor_pos_strength: vec4<f32>,
+    gravity_drag: vec4<f32>,
+    curl_time_dt: vec4<f32>,
+    size_floor: vec4<f32>,
+    counts_flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SimUniforms;
+@group(0) @binding(1) var<storage, read_write> particles: array<SimParticle>;
+
+fn pcg_hash(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn rand01(state: ptr<function, u32>) -> f32 {
+    let next = pcg_hash(*state);
+    *state = next;
+    return f32(next) * (1.0 / 4294967296.0);
+}
+
+fn lattice_potential(cell: vec3<i32>) -> vec3<f32> {
+    let hx = u32(cell.x) * 73856093u ^ u32(cell.y) * 19349663u ^ u32(cell.z) * 83492791u;
+    let h0 = pcg_hash(hx);
+    let h1 = pcg_hash(h0 ^ 0x9e3779b9u);
+    let h2 = pcg_hash(h1 ^ 0x85ebca6bu);
+    return vec3<f32>(
+        f32(h0) * (2.0 / 4294967296.0) - 1.0,
+        f32(h1) * (2.0 / 4294967296.0) - 1.0,
+        f32(h2) * (2.0 / 4294967296.0) - 1.0,
+    );
+}
+
+// Analytic divergence-free 3D curl of a C^2 quintic-interpolated 3-vector potential:
+// div(curl(psi)) == 0 identically with only 8 lattice evaluations per particle.
+fn curl_noise_3d(p: vec3<f32>) -> vec3<f32> {
+    let i0 = vec3<i32>(floor(p));
+    let f = p - floor(p);
+    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let dw = 30.0 * f * f * (f - vec3<f32>(1.0)) * (f - vec3<f32>(1.0));
+
+    let c000 = lattice_potential(i0 + vec3<i32>(0, 0, 0));
+    let c100 = lattice_potential(i0 + vec3<i32>(1, 0, 0));
+    let c010 = lattice_potential(i0 + vec3<i32>(0, 1, 0));
+    let c110 = lattice_potential(i0 + vec3<i32>(1, 1, 0));
+    let c001 = lattice_potential(i0 + vec3<i32>(0, 0, 1));
+    let c101 = lattice_potential(i0 + vec3<i32>(1, 0, 1));
+    let c011 = lattice_potential(i0 + vec3<i32>(0, 1, 1));
+    let c111 = lattice_potential(i0 + vec3<i32>(1, 1, 1));
+
+    let x00 = mix(c000, c100, w.x);
+    let x10 = mix(c010, c110, w.x);
+    let x01 = mix(c001, c101, w.x);
+    let x11 = mix(c011, c111, w.x);
+
+    let dx00 = c100 - c000;
+    let dx10 = c110 - c010;
+    let dx01 = c101 - c001;
+    let dx11 = c111 - c011;
+
+    let dpsi_dx = mix(mix(dx00, dx10, w.y), mix(dx01, dx11, w.y), w.z) * dw.x;
+    let dpsi_dy = mix(x10 - x00, x11 - x01, w.z) * dw.y;
+    let y0 = mix(x00, x10, w.y);
+    let y1 = mix(x01, x11, w.y);
+    let dpsi_dz = (y1 - y0) * dw.z;
+
+    return vec3<f32>(
+        dpsi_dz.y - dpsi_dy.z,
+        dpsi_dx.z - dpsi_dz.x,
+        dpsi_dy.x - dpsi_dx.y,
+    );
+}
+
+fn cosmic_color(u_pal: f32, bright: f32) -> vec4<f32> {
+    let gold = vec3<f32>(1.00, 0.66, 0.16);
+    let cyan = vec3<f32>(0.14, 0.82, 1.00);
+    let magenta = vec3<f32>(0.96, 0.22, 0.78);
+    var rgb: vec3<f32>;
+    if u_pal < 0.5 {
+        rgb = mix(gold, cyan, u_pal * 2.0);
+    } else {
+        rgb = mix(cyan, magenta, (u_pal - 0.5) * 2.0);
+    }
+    return vec4<f32>(rgb * bright, 0.9);
+}
+
+fn unproject_world(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let w = u.inv_view_proj * ndc;
+    return w.xyz / max(abs(w.w), 1e-6);
+}
+
+fn respawn_particle(idx: u32, epoch: u32) -> SimParticle {
+    var rng = pcg_hash(idx ^ (epoch * 2654435761u + 1013904223u));
+    let u1 = rand01(&rng);
+    let u2 = rand01(&rng);
+    let u3 = rand01(&rng);
+    let u_life = rand01(&rng);
+    let u_size = rand01(&rng);
+    let u_pal = rand01(&rng);
+    let u_br = rand01(&rng);
+
+    let cos_t = 2.0 * u1 - 1.0;
+    let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    let phi = TAU * u2;
+    let dir = vec3<f32>(sin_t * cos(phi), cos_t, sin_t * sin(phi));
+    let rad = max(u.emitter_origin_radius.w, 0.0) * pow(max(u3, 1e-6), 0.33333334);
+    var pos = u.emitter_origin_radius.xyz + dir * rad;
+    let p_radius = max(u.size_floor.x, 1e-4) * (0.75 + 0.5 * u_size);
+
+    if u.counts_flags.y != 0u {
+        pos.y = max(pos.y, u.size_floor.y + p_radius);
+    }
+
+    let tangent = vec3<f32>(-dir.z, 0.25 * dir.y, dir.x);
+    let vel = tangent * 0.65;
+    let life = 1.2 + u_life * 4.8;
+    let col = cosmic_color(u_pal, 0.8 + 0.45 * u_br);
+
+    var out: SimParticle;
+    out.pos_life = vec4<f32>(pos, life);
+    out.vel_size = vec4<f32>(vel, p_radius);
+    out.color = col;
+    return out;
+}
+
+@compute @workgroup_size(256)
+fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= u.counts_flags.x {
+        return;
+    }
+
+    let dt = clamp(u.curl_time_dt.w, 0.0, 0.1);
+    let time = u.curl_time_dt.z;
+    var p = particles[idx];
+
+    var life = p.pos_life.w - dt;
+    if life <= 0.0 {
+        particles[idx] = respawn_particle(idx, u.counts_flags.w + 1u);
+        return;
+    }
+
+    let pos = p.pos_life.xyz;
+    var vel = p.vel_size.xyz;
+    let radius = max(p.vel_size.w, 1e-4);
+
+    let curl_q = pos * u.curl_time_dt.y + vec3<f32>(0.0, time * 0.22, time * 0.15);
+    let curl_acc = curl_noise_3d(curl_q) * u.curl_time_dt.x;
+
+    let to_attr = u.attractor_pos_strength.xyz - pos;
+    let dist2 = dot(to_attr, to_attr) + 0.12;
+    let inv_dist = inverseSqrt(dist2);
+    let attr_acc = to_attr * (inv_dist * u.attractor_pos_strength.w / max(dist2 * 0.25 + 1.0, 0.25));
+
+    let acc = curl_acc + attr_acc + u.gravity_drag.xyz;
+    let damping = exp(-max(u.gravity_drag.w, 0.0) * dt);
+    vel = (vel + acc * dt) * damping;
+
+    var next_pos = pos + vel * dt;
+    let restitution = u.size_floor.z;
+
+    // Screen-space 3D depth collision against 1x or 4x MSAA Depth32Float scene targets.
+    if u.counts_flags.z != 0u {
+        let clip = u.view_proj * vec4<f32>(next_pos, 1.0);
+        if clip.w > 1e-4 {
+            let ndc = clip.xyz / clip.w;
+            if abs(ndc.x) < 0.995 && abs(ndc.y) < 0.995 && ndc.z > 0.0 && ndc.z < 1.0 {
+                let dims_u = scene_depth_dims();
+                let dims = vec2<f32>(max(dims_u, vec2<u32>(1u)));
+                let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                let max_px = max(vec2<i32>(dims_u) - vec2<i32>(1), vec2<i32>(0));
+                let px = clamp(vec2<i32>(uv * dims), vec2<i32>(0), max_px);
+                let scene_d = load_scene_depth(px);
+
+                if scene_d < 0.9999 && ndc.z >= scene_d {
+                    let uv_c = (vec2<f32>(px) + vec2<f32>(0.5)) / dims;
+                    let surf_c = unproject_world(uv_c, scene_d);
+                    let pen = length(next_pos - surf_c);
+                    let thickness = max(length(vel) * dt * 4.0 + radius * 4.0, 0.55);
+
+                    if pen <= thickness {
+                        let px_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), max_px);
+                        let px_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), max_px);
+                        let px_d = clamp(px + vec2<i32>(0, 1), vec2<i32>(0), max_px);
+                        let px_u = clamp(px + vec2<i32>(0, -1), vec2<i32>(0), max_px);
+
+                        let d_r = load_scene_depth(px_r);
+                        let d_l = load_scene_depth(px_l);
+                        let d_d = load_scene_depth(px_d);
+                        let d_u = load_scene_depth(px_u);
+
+                        let use_r = abs(d_r - scene_d) <= abs(d_l - scene_d);
+                        let use_d = abs(d_d - scene_d) <= abs(d_u - scene_d);
+
+                        let px_h = select(px_l, px_r, use_r);
+                        let d_h = select(d_l, d_r, use_r);
+                        let px_v = select(px_u, px_d, use_d);
+                        let d_v = select(d_u, d_d, use_d);
+
+                        let surf_h = unproject_world((vec2<f32>(px_h) + vec2<f32>(0.5)) / dims, d_h);
+                        let surf_v = unproject_world((vec2<f32>(px_v) + vec2<f32>(0.5)) / dims, d_v);
+
+                        let dh = select(surf_c - surf_h, surf_h - surf_c, use_r);
+                        let dv = select(surf_c - surf_v, surf_v - surf_c, use_d);
+                        var n = cross(dv, dh);
+                        let n_len2 = dot(n, n);
+                        let to_cam = u.camera_pos.xyz - surf_c;
+                        if n_len2 > 1e-10 {
+                            n = n * inverseSqrt(n_len2);
+                            if dot(n, to_cam) < 0.0 {
+                                n = -n;
+                            }
+                        } else {
+                            n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-8));
+                        }
+
+                        next_pos = surf_c + n * (radius + 0.006);
+                        let vn = dot(vel, n);
+                        if vn < 0.0 {
+                            vel = vel - (1.0 + restitution) * vn * n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Analytic horizontal floor bounce with restitution 0.55.
+    if u.counts_flags.y != 0u {
+        let min_y = u.size_floor.y + radius;
+        if next_pos.y < min_y {
+            next_pos.y = min_y;
+            if vel.y < 0.0 {
+                vel.y = -vel.y * restitution;
+                vel.x = vel.x * 0.92;
+                vel.z = vel.z * 0.92;
+            }
+        }
+    }
+
+    p.pos_life = vec4<f32>(next_pos, life);
+    p.vel_size = vec4<f32>(vel, p.vel_size.w);
+    particles[idx] = p;
+}
+"#;
+
+const PARTICLE_RENDER_WGSL: &str = r#"
+struct DrawUniforms {
+    view_proj: mat4x4<f32>,
+    camera_right_scale: vec4<f32>,
+    camera_up: vec4<f32>,
+    camera_pos: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: DrawUniforms;
+
+struct VertIn {
+    @location(0) quad: vec2<f32>,
+    @location(1) pos_life: vec4<f32>,
+    @location(2) vel_size: vec4<f32>,
+    @location(3) color: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_xy: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    let radius = max(v.vel_size.w * u.camera_right_scale.w, 1e-4);
+    let world_pos = v.pos_life.xyz
+        + (u.camera_right_scale.xyz * v.quad.x + u.camera_up.xyz * v.quad.y) * radius;
+    let life_fade = clamp(v.pos_life.w * 2.5, 0.0, 1.0);
+
+    var out: VertOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.local_xy = v.quad;
+    out.color = vec4<f32>(v.color.rgb, v.color.a * life_fade);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.local_xy, in.local_xy);
+    if r2 > 1.0 {
+        discard;
+    }
+    let falloff = exp(-r2 * 3.0) * (1.0 - r2);
+    let core = exp(-r2 * 9.5) * 0.45;
+    let alpha = clamp(in.color.a * (falloff + core), 0.0, 1.0);
+    if alpha < 0.003 {
+        discard;
+    }
+    let rgb = in.color.rgb * (1.0 + core);
+    return vec4<f32>(rgb, alpha);
+}
+"#;
+
+/// Zero-copy GPU compute particle simulator and hardware-instanced billboard renderer capable of
+/// stepping and drawing **1,000,000+** particles in a single draw call.
+///
+/// Particle state lives permanently inside one `STORAGE | VERTEX` [`wgpu::Buffer`]:
+/// * [`Self::step`] dispatches a `@workgroup_size(256)` compute shader integrating 3D
+///   divergence-free curl noise, signed point attraction/repulsion, gravity, exponential drag,
+///   analytic floor bounce, optional `1×`/`4×` MSAA scene depth collision, and deterministic PCG
+///   respawn.
+/// * [`Self::draw`] binds that exact buffer directly as `@location(1..=3)` (`VertexStepMode::Instance`)
+///   alongside a 4-vertex unit quad — zero CPU readback and zero vertex-shader storage-buffer
+///   reads.
+#[derive(Debug)]
+pub struct GpuParticleSystem {
+    device: wgpu::Device,
+    particle_buf: wgpu::Buffer,
+    quad_vb: wgpu::Buffer,
+    quad_ib: wgpu::Buffer,
+    sim_uniform_buf: wgpu::Buffer,
+    sim_uniform_stride: u64,
+    sim_slot_cursor: AtomicU32,
+    sim_bg: wgpu::BindGroup,
+    depth_1x_bgl: wgpu::BindGroupLayout,
+    depth_msaa_bgl: wgpu::BindGroupLayout,
+    dummy_depth_1x_bg: wgpu::BindGroup,
+    compute_pipeline_1x: wgpu::ComputePipeline,
+    compute_pipeline_msaa: wgpu::ComputePipeline,
+    draw_uniform_buf: wgpu::Buffer,
+    draw_uniform_stride: u64,
+    draw_slot_cursor: AtomicU32,
+    draw_bg: wgpu::BindGroup,
+    /// `[alpha_pipeline, additive_pipeline]`.
+    render_pipelines: [wgpu::RenderPipeline; 2],
+    capacity: u32,
+    active_count: u32,
+    step_counter: u32,
+    seed_point_size: f32,
+    params: GpuParticleParams,
+}
+
+impl GpuParticleSystem {
+    /// Allocates and deterministically seeds a GPU compute particle system for `formats`.
+    ///
+    /// Returns `None` gracefully when `!supports_compute(device)` or when the device cannot
+    /// execute `@workgroup_size(256)` compute shaders. Otherwise clamps `requested_count` to
+    /// `(max_storage_buffer_binding_size / 48).min(max_buffer_size / 48).min(max_compute_workgroups_per_dimension * 256)`.
+    pub fn try_new(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        requested_count: u32,
+        params: GpuParticleParams,
+    ) -> Option<Self> {
+        if !supports_compute(device) {
+            return None;
+        }
+        let limits = device.limits();
+        if limits.max_compute_workgroup_size_x < PARTICLE_WORKGROUP_SIZE
+            || limits.max_compute_invocations_per_workgroup < PARTICLE_WORKGROUP_SIZE
+        {
+            return None;
+        }
+
+        let stride = std::mem::size_of::<GpuSimParticle>() as u64;
+        let max_by_storage = limits.max_storage_buffer_binding_size / stride;
+        let max_by_buffer = limits.max_buffer_size / stride;
+        let max_by_dispatch = u64::from(limits.max_compute_workgroups_per_dimension)
+            * u64::from(PARTICLE_WORKGROUP_SIZE);
+        let max_supported = max_by_storage
+            .min(max_by_buffer)
+            .min(max_by_dispatch)
+            .min(u64::from(u32::MAX)) as u32;
+        if max_supported == 0 {
+            return None;
+        }
+
+        let active_count = requested_count.min(max_supported);
+        let capacity = active_count.max(1);
+        let seed_point_size = params.point_size.max(1e-4);
+
+        let initial = seed_initial_particles(capacity, &params, seed_point_size);
+        let particle_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-particles"),
+            contents: bytemuck::cast_slice(&initial),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+
+        let quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-particle-quad-vb"),
+            contents: bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-particle-quad-ib"),
+            contents: bytemuck::cast_slice(&UNIT_QUAD_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let sim_struct_size = std::mem::size_of::<ParticleSimUniforms>();
+        let sim_uniform_stride = uniform_ring_stride(device, sim_struct_size);
+        let sim_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-compute-particle-sim-uniforms"),
+            size: sim_uniform_stride * u64::from(UNIFORM_RING_SLOTS),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-compute-particle-sim-bgl"),
+            entries: &[
+                dynamic_uniform_entry(0, wgpu::ShaderStages::COMPUTE, sim_struct_size),
+                storage_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    false,
+                    std::mem::size_of::<GpuSimParticle>(),
+                ),
+            ],
+        });
+        let sim_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-compute-particle-sim-bg"),
+            layout: &sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &sim_uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(sim_struct_size as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let make_depth_bgl = |label: &str, multisampled: bool| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled,
+                    },
+                    count: None,
+                }],
+            })
+        };
+        let depth_1x_bgl = make_depth_bgl("relic-compute-particle-depth-1x-bgl", false);
+        let depth_msaa_bgl = make_depth_bgl("relic-compute-particle-depth-msaa-bgl", true);
+
+        let dummy_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-compute-particle-dummy-depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_depth_view = dummy_depth_tex.create_view(&Default::default());
+        let dummy_depth_1x_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-compute-particle-dummy-depth-bg"),
+            layout: &depth_1x_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&dummy_depth_view),
+            }],
+        });
+
+        let make_compute_pipeline = |label: &str, decl: &str, depth_bgl: &wgpu::BindGroupLayout| {
+            let wgsl = format!("{decl}\n{PARTICLE_COMPUTE_BODY_WGSL}");
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(&sim_bgl), Some(depth_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("cs_step"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let compute_pipeline_1x = make_compute_pipeline(
+            "relic-compute-particle-cs-1x",
+            PARTICLE_DEPTH_1X_DECL,
+            &depth_1x_bgl,
+        );
+        let compute_pipeline_msaa = make_compute_pipeline(
+            "relic-compute-particle-cs-msaa",
+            PARTICLE_DEPTH_MSAA_DECL,
+            &depth_msaa_bgl,
+        );
+
+        let draw_struct_size = std::mem::size_of::<ParticleDrawUniforms>();
+        let draw_uniform_stride = uniform_ring_stride(device, draw_struct_size);
+        let draw_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-compute-particle-draw-uniforms"),
+            size: draw_uniform_stride * u64::from(UNIFORM_RING_SLOTS),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-compute-particle-draw-bgl"),
+            entries: &[dynamic_uniform_entry(
+                0,
+                wgpu::ShaderStages::VERTEX,
+                draw_struct_size,
+            )],
+        });
+        let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-compute-particle-draw-bg"),
+            layout: &draw_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &draw_uniform_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(draw_struct_size as u64),
+                }),
+            }],
+        });
+
+        let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-compute-particle-render-shader"),
+            source: wgpu::ShaderSource::Wgsl(PARTICLE_RENDER_WGSL.into()),
+        });
+        let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-compute-particle-render-pl"),
+            bind_group_layouts: &[Some(&draw_bgl)],
+            immediate_size: 0,
+        });
+        let vertex_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<UnitQuadVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &UNIT_QUAD_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuSimParticle>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &PARTICLE_INSTANCE_ATTRS,
+            }),
+        ];
+        let make_render_pipeline = |additive: bool| {
+            let blend = if additive {
+                ADDITIVE_BLENDING
+            } else {
+                wgpu::BlendState::ALPHA_BLENDING
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("relic-compute-particle-render-pipeline"),
+                layout: Some(&render_pl),
+                vertex: wgpu::VertexState {
+                    module: &render_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &vertex_buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &render_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &color_target(formats.color, Some(blend)),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
+                multisample: formats.multisample(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let render_pipelines = [make_render_pipeline(false), make_render_pipeline(true)];
+
+        Some(Self {
+            device: device.clone(),
+            particle_buf,
+            quad_vb,
+            quad_ib,
+            sim_uniform_buf,
+            sim_uniform_stride,
+            sim_slot_cursor: AtomicU32::new(0),
+            sim_bg,
+            depth_1x_bgl,
+            depth_msaa_bgl,
+            dummy_depth_1x_bg,
+            compute_pipeline_1x,
+            compute_pipeline_msaa,
+            draw_uniform_buf,
+            draw_uniform_stride,
+            draw_slot_cursor: AtomicU32::new(0),
+            draw_bg,
+            render_pipelines,
+            capacity,
+            active_count,
+            step_counter: 0,
+            seed_point_size,
+            params,
+        })
+    }
+
+    /// Maximum number of particles allocated in the GPU storage/vertex buffer.
+    #[inline]
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Number of active particles currently simulated and drawn (`0..=self.capacity()`).
+    #[inline]
+    pub fn active_count(&self) -> u32 {
+        self.active_count
+    }
+
+    /// Dynamically adjusts the active particle count without reallocating GPU memory (clamped to
+    /// `0..=self.capacity()`).
+    #[inline]
+    pub fn set_active_count(&mut self, count: u32) {
+        self.active_count = count.min(self.capacity);
+    }
+
+    /// Read-only view of the current [`GpuParticleParams`].
+    #[inline]
+    pub fn params(&self) -> &GpuParticleParams {
+        &self.params
+    }
+
+    /// Mutable access to [`GpuParticleParams`] for live force, floor, collision, or blend tuning.
+    #[inline]
+    pub fn params_mut(&mut self) -> &mut GpuParticleParams {
+        &mut self.params
+    }
+
+    /// Underlying zero-copy `STORAGE | VERTEX` buffer storing [`Self::capacity`] [`GpuSimParticle`]
+    /// records.
+    #[inline]
+    pub fn particle_buffer(&self) -> &wgpu::Buffer {
+        &self.particle_buf
+    }
+
+    /// Encodes one `@workgroup_size(256)` GPU compute integration step over `0..self.active_count`.
+    ///
+    /// Pass `Some((camera, depth_view, sample_count))` (for example
+    /// `Some((&camera, target.depth_view(), target.samples()))`) when
+    /// [`GpuParticleParams::depth_collision`] is `true` so particles collide and reflect off `1×`
+    /// or `4×` MSAA `Depth32Float` scene geometry.
+    pub fn step(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dt: f32,
+        time: f32,
+        camera: Option<(&Camera, &wgpu::TextureView, u32)>,
+    ) {
+        if self.active_count == 0 {
+            return;
+        }
+        self.step_counter = self.step_counter.wrapping_add(1);
+
+        let (view_proj, inv_view_proj, cam_pos, depth_collision_on) = match camera {
+            Some((cam, _, _)) if self.params.depth_collision => {
+                let vp = cam.view_proj();
+                (
+                    vp.to_cols_array_2d(),
+                    vp.inverse().to_cols_array_2d(),
+                    [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
+                    1_u32,
+                )
+            }
+            _ => (
+                glam::Mat4::IDENTITY.to_cols_array_2d(),
+                glam::Mat4::IDENTITY.to_cols_array_2d(),
+                [0.0, 0.0, 0.0, 1.0],
+                0_u32,
+            ),
+        };
+        let (has_floor, floor_y) = match self.params.floor_y {
+            Some(y) => (1_u32, y),
+            None => (0_u32, 0.0),
+        };
+
+        let uniforms = ParticleSimUniforms {
+            view_proj,
+            inv_view_proj,
+            camera_pos: cam_pos,
+            emitter_origin_radius: [
+                self.params.emitter_origin.x,
+                self.params.emitter_origin.y,
+                self.params.emitter_origin.z,
+                self.params.emitter_radius.max(0.0),
+            ],
+            attractor_pos_strength: [
+                self.params.attractor_pos.x,
+                self.params.attractor_pos.y,
+                self.params.attractor_pos.z,
+                self.params.attractor_strength,
+            ],
+            gravity_drag: [
+                self.params.gravity.x,
+                self.params.gravity.y,
+                self.params.gravity.z,
+                self.params.drag.max(0.0),
+            ],
+            curl_time_dt: [
+                self.params.curl_strength,
+                self.params.curl_frequency,
+                time,
+                dt.max(0.0),
+            ],
+            size_floor: [
+                self.params.point_size.max(1e-4),
+                floor_y,
+                FLOOR_RESTITUTION,
+                0.0,
+            ],
+            counts_flags: [
+                self.active_count,
+                has_floor,
+                depth_collision_on,
+                self.step_counter,
+            ],
+        };
+
+        let dyn_offset = next_ring_offset(&self.sim_slot_cursor, self.sim_uniform_stride);
+        queue.write_buffer(
+            &self.sim_uniform_buf,
+            u64::from(dyn_offset),
+            bytemuck::bytes_of(&uniforms),
+        );
+
+        let custom_depth_bg = match camera {
+            Some((_, depth_view, samples)) if self.params.depth_collision => {
+                let layout = if samples > 1 {
+                    &self.depth_msaa_bgl
+                } else {
+                    &self.depth_1x_bgl
+                };
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-compute-particle-scene-depth-bg"),
+                    layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    }],
+                });
+                Some((bg, samples > 1))
+            }
+            _ => None,
+        };
+
+        let workgroups = self.active_count.div_ceil(PARTICLE_WORKGROUP_SIZE);
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("relic-compute-particle-step"),
+            timestamp_writes: None,
+        });
+        match &custom_depth_bg {
+            Some((bg, true)) => {
+                cpass.set_pipeline(&self.compute_pipeline_msaa);
+                cpass.set_bind_group(0, &self.sim_bg, &[dyn_offset]);
+                cpass.set_bind_group(1, bg, &[]);
+            }
+            Some((bg, false)) => {
+                cpass.set_pipeline(&self.compute_pipeline_1x);
+                cpass.set_bind_group(0, &self.sim_bg, &[dyn_offset]);
+                cpass.set_bind_group(1, bg, &[]);
+            }
+            None => {
+                cpass.set_pipeline(&self.compute_pipeline_1x);
+                cpass.set_bind_group(0, &self.sim_bg, &[dyn_offset]);
+                cpass.set_bind_group(1, &self.dummy_depth_1x_bg, &[]);
+            }
+        }
+        cpass.dispatch_workgroups(workgroups, 1, 1);
+    }
+
+    /// Zero-copy instanced billboard draw of `0..self.active_count` directly from the GPU storage
+    /// buffer in a single indexed draw call (`draw_indexed(0..6, 0, 0..self.active_count)`).
+    pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, camera: &Camera) {
+        if self.active_count == 0 {
+            return;
+        }
+        let view = camera.view_matrix();
+        let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize_or(Vec3::X);
+        let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize_or(Vec3::Y);
+        let size_scale = self.params.point_size.max(1e-4) / self.seed_point_size;
+
+        let uniforms = ParticleDrawUniforms {
+            view_proj: camera.view_proj().to_cols_array_2d(),
+            camera_right_scale: [right.x, right.y, right.z, size_scale],
+            camera_up: [up.x, up.y, up.z, 0.0],
+            camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
+        };
+        let dyn_offset = next_ring_offset(&self.draw_slot_cursor, self.draw_uniform_stride);
+        queue.write_buffer(
+            &self.draw_uniform_buf,
+            u64::from(dyn_offset),
+            bytemuck::bytes_of(&uniforms),
+        );
+
+        let pipeline = &self.render_pipelines[usize::from(self.params.additive)];
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
+        pass.set_vertex_buffer(0, self.quad_vb.slice(..));
+        pass.set_vertex_buffer(1, self.particle_buf.slice(..));
+        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..6, 0, 0..self.active_count);
+    }
+}
+
+fn seed_initial_particles(
+    count: u32,
+    params: &GpuParticleParams,
+    base_size: f32,
+) -> Vec<GpuSimParticle> {
+    let mut out = Vec::with_capacity(count as usize);
+    let radius_max = params.emitter_radius.max(0.0);
+    for i in 0..count {
+        let mut rng = pcg_hash(i ^ 0x9e37_79b9);
+        let u1 = pcg_f32(&mut rng);
+        let u2 = pcg_f32(&mut rng);
+        let u3 = pcg_f32(&mut rng);
+        let u_life = pcg_f32(&mut rng);
+        let u_size = pcg_f32(&mut rng);
+        let u_pal = pcg_f32(&mut rng);
+        let u_br = pcg_f32(&mut rng);
+
+        let cos_t = 2.0 * u1 - 1.0;
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let phi = std::f32::consts::TAU * u2;
+        let dir = Vec3::new(sin_t * phi.cos(), cos_t, sin_t * phi.sin());
+        let r = radius_max * u3.max(1e-6).cbrt();
+        let p_radius = base_size * (0.75 + 0.5 * u_size);
+
+        let mut pos = params.emitter_origin + dir * r;
+        if let Some(fy) = params.floor_y {
+            pos.y = pos.y.max(fy + p_radius);
+        }
+
+        let vel = Vec3::new(-dir.z, 0.25 * dir.y, dir.x) * 0.65;
+        let life = 0.4 + u_life * 5.6;
+        let color = cosmic_palette(u_pal, 0.8 + 0.45 * u_br);
+        out.push(GpuSimParticle::new(pos, life, vel, p_radius, color));
+    }
+    out
+}
+
+// ============================================================================
+// B. GpuSpringCloth (Zero-Copy GPU Mass-Spring Cloth Simulation)
+// ============================================================================
+
+/// Packed GPU vertex & simulation record for one [`GpuSpringCloth`] grid node
+/// (64 bytes, 16-byte aligned).
+///
+/// Ping-ponged between two `STORAGE | VERTEX` GPU buffers during compute substeps and bound
+/// directly as `VertexStepMode::Vertex` during 3D lit rendering with zero CPU readback.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuClothVertex {
+    /// `xyz` = world-space vertex position; `w` = inverse mass (`0.0` = pinned, `1.0` = free).
+    pub pos_inv_mass: [f32; 4],
+    /// `xyz` = world-space vertex velocity; `w` = reserved (`0.0`).
+    pub prev_or_vel: [f32; 4],
+    /// `xyz` = smooth area-weighted unit world normal; `w` = `u` texture coordinate (`0.0..=1.0`).
+    pub normal_u: [f32; 4],
+    /// `xyz` = **linear** RGB vertex color tint; `w` = `v` texture coordinate (`0.0..=1.0`).
+    pub color_v: [f32; 4],
+}
+
+impl GpuClothVertex {
+    /// World-space vertex position.
+    #[inline]
+    pub fn position(&self) -> Vec3 {
+        Vec3::new(
+            self.pos_inv_mass[0],
+            self.pos_inv_mass[1],
+            self.pos_inv_mass[2],
+        )
+    }
+
+    /// Inverse mass (`0.0` when pinned).
+    #[inline]
+    pub fn inv_mass(&self) -> f32 {
+        self.pos_inv_mass[3]
+    }
+
+    /// Smooth unit world normal.
+    #[inline]
+    pub fn normal(&self) -> Vec3 {
+        Vec3::new(self.normal_u[0], self.normal_u[1], self.normal_u[2])
+    }
+}
+
+/// Boundary pinning constraint mode for [`GpuSpringCloth`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClothPins {
+    /// Pins every vertex along the top edge (`row == 0`), forming a hanging curtain.
+    #[default]
+    TopEdge,
+    /// Pins only the top-left `(0, 0)` and top-right `(cols - 1, 0)` corners, forming a draped
+    /// canopy or cape.
+    TopCorners,
+    /// Pins every vertex along the vertical left edge (`col == 0`), forming a banner waving
+    /// horizontally from a flagpole.
+    LeftFlagpole,
+}
+
+/// Physical simulation, sphere-collider, and Cook-Torrance PBR material settings for
+/// [`GpuSpringCloth`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClothParams {
+    /// Constant world-space gravitational acceleration (default `Vec3::new(0.0, -9.81, 0.0)`).
+    pub gravity: Vec3,
+    /// Mean world-space wind velocity driving aerodynamic pressure and drag
+    /// (default `Vec3::new(4.5, 0.0, 0.6)`).
+    pub wind: Vec3,
+    /// Amplitude of traveling sinusoidal wind-gust turbulence (default `1.25`).
+    pub wind_turbulence: f32,
+    /// Structural Hooke spring stiffness coefficient (shear uses `0.75×`, bend uses `0.45×`;
+    /// default `380.0`).
+    pub stiffness: f32,
+    /// Exponential velocity damping coefficient in `1/s` (default `2.8`).
+    pub damping: f32,
+    /// Optional 3D sphere obstacle `(center, radius)` around which the cloth drapes smoothly
+    /// (default `None`).
+    pub sphere_collider: Option<(Vec3, f32)>,
+    /// **Linear** RGB surface albedo for double-sided Cook-Torrance GGX shading
+    /// (default `[0.82, 0.16, 0.22]`).
+    pub albedo: [f32; 3],
+    /// Metallic factor in `[0.0, 1.0]` (default `0.08`).
+    pub metallic: f32,
+    /// Perceptual roughness in `[0.04, 1.0]` (default `0.42`).
+    pub roughness: f32,
+}
+
+impl Default for ClothParams {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClothParams {
+    /// Default crimson fabric preset under Earth gravity and gentle breeze.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            wind: Vec3::new(4.5, 0.0, 0.6),
+            wind_turbulence: 1.25,
+            stiffness: 380.0,
+            damping: 2.8,
+            sphere_collider: None,
+            albedo: [0.82, 0.16, 0.22],
+            metallic: 0.08,
+            roughness: 0.42,
+        }
+    }
+
+    /// Sets [`Self::gravity`].
+    #[inline]
+    #[must_use]
+    pub const fn with_gravity(mut self, gravity: Vec3) -> Self {
+        self.gravity = gravity;
+        self
+    }
+
+    /// Sets [`Self::wind`] and [`Self::wind_turbulence`].
+    #[inline]
+    #[must_use]
+    pub const fn with_wind(mut self, wind: Vec3, turbulence: f32) -> Self {
+        self.wind = wind;
+        self.wind_turbulence = turbulence;
+        self
+    }
+
+    /// Sets [`Self::stiffness`] and [`Self::damping`].
+    #[inline]
+    #[must_use]
+    pub const fn with_springs(mut self, stiffness: f32, damping: f32) -> Self {
+        self.stiffness = stiffness;
+        self.damping = damping;
+        self
+    }
+
+    /// Sets [`Self::sphere_collider`] (`Some((center, radius))` enables smooth 3D sphere repulsion).
+    #[inline]
+    #[must_use]
+    pub const fn with_sphere_collider(mut self, collider: Option<(Vec3, f32)>) -> Self {
+        self.sphere_collider = collider;
+        self
+    }
+
+    /// Sets PBR [`Self::albedo`], [`Self::metallic`], and [`Self::roughness`].
+    #[inline]
+    #[must_use]
+    pub const fn with_material(mut self, albedo: [f32; 3], metallic: f32, roughness: f32) -> Self {
+        self.albedo = albedo;
+        self.metallic = metallic;
+        self.roughness = roughness;
+        self
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ClothSimUniforms {
+    grid_counts: [u32; 4],
+    rest_stiff_damp: [f32; 4],
+    gravity_dt: [f32; 4],
+    wind_turb: [f32; 4],
+    sphere: [f32; 4],
+    time_pad: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ClothDrawUniforms {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    sun_dir_diffuse: [f32; 4],
+    sun_color_spec: [f32; 4],
+    ambient_rim: [f32; 4],
+    albedo_metallic: [f32; 4],
+    mat_fog: [f32; 4],
+    fog_color: [f32; 4],
+}
+
+const CLOTH_COMPUTE_WGSL: &str = r#"
+struct ClothVertex {
+    pos_inv_mass: vec4<f32>,
+    prev_or_vel: vec4<f32>,
+    normal_u: vec4<f32>,
+    color_v: vec4<f32>,
+};
+
+struct ClothSimUniforms {
+    grid_counts: vec4<u32>,
+    rest_stiff_damp: vec4<f32>,
+    gravity_dt: vec4<f32>,
+    wind_turb: vec4<f32>,
+    sphere: vec4<f32>,
+    time_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: ClothSimUniforms;
+@group(0) @binding(1) var<storage, read> src_verts: array<ClothVertex>;
+@group(0) @binding(2) var<storage, read_write> dst_verts: array<ClothVertex>;
+
+fn spring_force(
+    pos: vec3<f32>,
+    vel: vec3<f32>,
+    cols: i32,
+    rows: i32,
+    nc: i32,
+    nr: i32,
+    rest_len: f32,
+    stiffness: f32,
+) -> vec3<f32> {
+    if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
+        return vec3<f32>(0.0);
+    }
+    let n_idx = u32(nr * cols + nc);
+    let nb = src_verts[n_idx];
+    let delta = nb.pos_inv_mass.xyz - pos;
+    let dist = length(delta);
+    if dist <= 1e-6 {
+        return vec3<f32>(0.0);
+    }
+    let dir = delta / dist;
+    let stretch = clamp(dist - rest_len, -rest_len * 0.85, rest_len * 1.5);
+    let rel_v = dot(nb.prev_or_vel.xyz - vel, dir);
+    let dashpot = stiffness * 0.012;
+    return dir * (stiffness * stretch + dashpot * rel_v);
+}
+
+// Pass 1 (A -> B): 12-neighbor structural, shear, and bend Hooke springs + wind + gravity + sphere.
+@compute @workgroup_size(64)
+fn cs_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let count = u.grid_counts.z;
+    if idx >= count {
+        return;
+    }
+
+    var v = src_verts[idx];
+    let inv_mass = v.pos_inv_mass.w;
+    if inv_mass <= 0.0 {
+        dst_verts[idx] = v;
+        return;
+    }
+
+    let cols = i32(u.grid_counts.x);
+    let rows = i32(u.grid_counts.y);
+    let c = i32(idx) % cols;
+    let r = i32(idx) / cols;
+
+    let dx = u.rest_stiff_damp.x;
+    let dy = u.rest_stiff_damp.y;
+    let diag = sqrt(dx * dx + dy * dy);
+    let k_struct = u.rest_stiff_damp.z;
+    let k_shear = k_struct * 0.75;
+    let k_bend = k_struct * 0.45;
+
+    let pos = v.pos_inv_mass.xyz;
+    var vel = v.prev_or_vel.xyz;
+    let n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), v.normal_u.xyz, dot(v.normal_u.xyz, v.normal_u.xyz) > 1e-8));
+
+    var force = vec3<f32>(0.0);
+    // 4 structural springs (±1)
+    force += spring_force(pos, vel, cols, rows, c - 1, r, dx, k_struct);
+    force += spring_force(pos, vel, cols, rows, c + 1, r, dx, k_struct);
+    force += spring_force(pos, vel, cols, rows, c, r - 1, dy, k_struct);
+    force += spring_force(pos, vel, cols, rows, c, r + 1, dy, k_struct);
+
+    // 4 shear springs (±1, ±1)
+    force += spring_force(pos, vel, cols, rows, c - 1, r - 1, diag, k_shear);
+    force += spring_force(pos, vel, cols, rows, c + 1, r - 1, diag, k_shear);
+    force += spring_force(pos, vel, cols, rows, c - 1, r + 1, diag, k_shear);
+    force += spring_force(pos, vel, cols, rows, c + 1, r + 1, diag, k_shear);
+
+    // 4 bend springs (±2)
+    force += spring_force(pos, vel, cols, rows, c - 2, r, dx * 2.0, k_bend);
+    force += spring_force(pos, vel, cols, rows, c + 2, r, dx * 2.0, k_bend);
+    force += spring_force(pos, vel, cols, rows, c, r - 2, dy * 2.0, k_bend);
+    force += spring_force(pos, vel, cols, rows, c, r + 2, dy * 2.0, k_bend);
+
+    // Traveling sinusoidal wind wave + normal aerodynamic pressure & viscous wind carry.
+    let time = u.time_pad.x;
+    let phase = dot(pos, vec3<f32>(2.1, 1.4, 1.7)) - time * 4.5;
+    let gust = vec3<f32>(
+        sin(phase),
+        cos(phase * 0.87 + f32(c) * 0.11),
+        sin(phase * 1.23 + 1.1),
+    ) * u.wind_turb.w;
+    let wind_vel = u.wind_turb.xyz + gust;
+    let rel_wind = wind_vel - vel;
+    let n_proj = dot(rel_wind, n);
+    let wind_acc = n * (n_proj * abs(n_proj) * 0.7) + rel_wind * 2.2;
+
+    let dt = clamp(u.gravity_dt.w, 0.0, 0.02);
+    let acc = force * inv_mass + u.gravity_dt.xyz + wind_acc;
+    let damp = exp(-max(u.rest_stiff_damp.w, 0.0) * dt);
+    vel = clamp((vel + acc * dt) * damp, vec3<f32>(-40.0), vec3<f32>(40.0));
+    var next_pos = pos + vel * dt;
+
+    // Smooth interactive 3D sphere collider push-out.
+    if u.grid_counts.w != 0u {
+        let center = u.sphere.xyz;
+        let min_r = u.sphere.w + 0.02;
+        let to_vert = next_pos - center;
+        let dist = length(to_vert);
+        if dist < min_r {
+            let push_n = select(vec3<f32>(0.0, 1.0, 0.0), to_vert / max(dist, 1e-5), dist > 1e-5);
+            next_pos = center + push_n * min_r;
+            let vn = dot(vel, push_n);
+            if vn < 0.0 {
+                vel = (vel - push_n * vn) * 0.88;
+            }
+        }
+    }
+
+    v.pos_inv_mass = vec4<f32>(next_pos, inv_mass);
+    v.prev_or_vel = vec4<f32>(vel, 0.0);
+    dst_verts[idx] = v;
+}
+
+// Pass 2 (B -> A): area-weighted smooth unit vertex normal from 4 grid neighbors.
+@compute @workgroup_size(64)
+fn cs_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let count = u.grid_counts.z;
+    if idx >= count {
+        return;
+    }
+
+    let cols = i32(u.grid_counts.x);
+    let rows = i32(u.grid_counts.y);
+    let c = i32(idx) % cols;
+    let r = i32(idx) / cols;
+
+    var v = src_verts[idx];
+    let p = v.pos_inv_mass.xyz;
+
+    let has_l = c > 0;
+    let has_r = (c + 1) < cols;
+    let has_u = r > 0;
+    let has_d = (r + 1) < rows;
+
+    var e_l = vec3<f32>(0.0);
+    var e_r = vec3<f32>(0.0);
+    var e_u = vec3<f32>(0.0);
+    var e_d = vec3<f32>(0.0);
+
+    if has_l { e_l = src_verts[u32(r * cols + (c - 1))].pos_inv_mass.xyz - p; }
+    if has_r { e_r = src_verts[u32(r * cols + (c + 1))].pos_inv_mass.xyz - p; }
+    if has_u { e_u = src_verts[u32((r - 1) * cols + c)].pos_inv_mass.xyz - p; }
+    if has_d { e_d = src_verts[u32((r + 1) * cols + c)].pos_inv_mass.xyz - p; }
+
+    var n_sum = vec3<f32>(0.0);
+    if has_r && has_u { n_sum += cross(e_r, e_u); }
+    if has_u && has_l { n_sum += cross(e_u, e_l); }
+    if has_l && has_d { n_sum += cross(e_l, e_d); }
+    if has_d && has_r { n_sum += cross(e_d, e_r); }
+
+    let len2 = dot(n_sum, n_sum);
+    let unit_n = select(vec3<f32>(0.0, 0.0, 1.0), n_sum * inverseSqrt(max(len2, 1e-12)), len2 > 1e-12);
+    v.normal_u = vec4<f32>(unit_n, v.normal_u.w);
+    dst_verts[idx] = v;
+}
+"#;
+
+const CLOTH_RENDER_WGSL: &str = r#"
+const PI: f32 = 3.14159265359;
+
+struct ClothDrawUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir_diffuse: vec4<f32>,
+    sun_color_spec: vec4<f32>,
+    ambient_rim: vec4<f32>,
+    albedo_metallic: vec4<f32>,
+    mat_fog: vec4<f32>,
+    fog_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: ClothDrawUniforms;
+
+struct VertIn {
+    @location(0) pos_inv_mass: vec4<f32>,
+    @location(1) prev_or_vel: vec4<f32>,
+    @location(2) normal_u: vec4<f32>,
+    @location(3) color_v: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec3<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    let world_pos = v.pos_inv_mass.xyz;
+    var out: VertOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = v.normal_u.xyz;
+    out.uv = vec2<f32>(v.normal_u.w, v.color_v.w);
+    out.color = v.color_v.rgb;
+    return out;
+}
+
+fn d_ggx(ndoth: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-5);
+}
+
+fn g_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) * 0.125;
+    return ndotv / max(ndotv * (1.0 - k) + k, 1e-5);
+}
+
+fn g_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
+    return g_schlick_ggx(ndotv, roughness) * g_schlick_ggx(ndotl, roughness);
+}
+
+fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+@fragment
+fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let raw_n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), in.world_normal, dot(in.world_normal, in.world_normal) > 1e-8));
+    let n = select(-raw_n, raw_n, front_facing);
+    let v = normalize(u.camera_pos.xyz - in.world_pos);
+    let l = normalize(u.sun_dir_diffuse.xyz);
+    let h = normalize(v + l);
+
+    let ndotv = max(dot(n, v), 1e-4);
+    let ndotl = max(dot(n, l), 0.0);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    // Subtle procedural fabric weave modulation from grid UV.
+    let weave = 0.96 + 0.04 * sin(in.uv.x * 96.0) * sin(in.uv.y * 96.0);
+    let albedo = u.albedo_metallic.rgb * in.color * weave;
+    let metallic = clamp(u.albedo_metallic.w, 0.0, 1.0);
+    let roughness = clamp(u.mat_fog.x, 0.04, 1.0);
+    let f0 = mix(vec3<f32>(0.045), albedo, metallic);
+
+    let alpha = max(roughness * roughness, 0.002);
+    let d = d_ggx(ndoth, alpha);
+    let g = g_smith(ndotv, ndotl, roughness);
+    let f = f_schlick(vdoth, f0);
+    let spec = (d * g * f) / max(4.0 * ndotv * ndotl, 1e-4) * u.sun_color_spec.w;
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+
+    let key_radiance = u.sun_color_spec.rgb * (u.sun_dir_diffuse.w * 2.2);
+    let direct = (kd * albedo / PI + spec) * key_radiance * ndotl;
+
+    let hemi_t = n.y * 0.5 + 0.5;
+    let ambient = albedo * u.ambient_rim.rgb * mix(0.55, 1.15, hemi_t);
+    let sheen = pow(1.0 - ndotv, 3.0) * u.ambient_rim.w * mix(albedo, vec3<f32>(0.78, 0.88, 1.0), 0.45);
+
+    var color = ambient + direct + sheen;
+    // Smooth studio highlight rolloff into LDR targets.
+    color = color / (vec3<f32>(1.0) + color * 0.35);
+
+    if u.mat_fog.z > 1e-4 {
+        let dist = length(in.world_pos - u.camera_pos.xyz);
+        let fog_t = clamp((dist - u.mat_fog.y) / u.mat_fog.z, 0.0, 1.0);
+        color = mix(color, u.fog_color.rgb, fog_t);
+    }
+
+    return vec4<f32>(color, 1.0);
+}
+"#;
+
+/// Zero-copy GPU mass-spring cloth simulator and double-sided Cook-Torrance GGX 3D renderer.
+///
+/// Ping-pongs two `STORAGE | VERTEX` [`wgpu::Buffer`]s across two `@workgroup_size(64)` compute
+/// passes per substep:
+/// 1. **Spring integration (`A -> B`)**: evaluates 12-neighbor structural (`±1`), shear (`±1, ±1`),
+///    and bend (`±2`) Hooke springs alongside traveling sinusoidal wind waves, gravity, and
+///    optional smooth 3D sphere-collider repulsion.
+/// 2. **Smooth normal reconstruction (`B -> A`)**: computes area-weighted unit vertex normals from
+///    the 4 adjacent grid neighbors and writes the render-ready mesh back to buffer `A`.
+///
+/// [`Self::draw`] binds buffer `A` directly as `VertexStepMode::Vertex` with a triangle-grid index
+/// buffer (`cull_mode: None` with `select(-n, n, front_facing)` two-sided normal flip) — rendering
+/// billowing 3D cloth into any [`crate::OffscreenTarget`] with zero CPU readback.
+#[derive(Debug)]
+pub struct GpuSpringCloth {
+    buffers: [wgpu::Buffer; 2],
+    index_buf: wgpu::Buffer,
+    sim_uniform_buf: wgpu::Buffer,
+    sim_uniform_stride: u64,
+    sim_slot_cursor: AtomicU32,
+    bg_a_to_b: wgpu::BindGroup,
+    bg_b_to_a: wgpu::BindGroup,
+    integrate_pipeline: wgpu::ComputePipeline,
+    normals_pipeline: wgpu::ComputePipeline,
+    draw_uniform_buf: wgpu::Buffer,
+    draw_uniform_stride: u64,
+    draw_slot_cursor: AtomicU32,
+    draw_bg: wgpu::BindGroup,
+    render_pipeline: wgpu::RenderPipeline,
+    cols: u32,
+    rows: u32,
+    vertex_count: u32,
+    index_count: u32,
+    rest_dx: f32,
+    rest_dy: f32,
+    pins: ClothPins,
+    params: ClothParams,
+}
+
+impl GpuSpringCloth {
+    /// Allocates a `(cols × rows)` zero-copy GPU mass-spring cloth sheet of world dimensions
+    /// `size` (`x` = width, `y` = height) for `formats`.
+    ///
+    /// Returns `None` gracefully when `!supports_compute(device)`, when `cols < 2` or `rows < 2`,
+    /// or when the requested grid exceeds `device.limits()`.
+    pub fn try_new(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        cols: u32,
+        rows: u32,
+        size: Vec2,
+        pins: ClothPins,
+        params: ClothParams,
+    ) -> Option<Self> {
+        if !supports_compute(device) || cols < 2 || rows < 2 {
+            return None;
+        }
+        let limits = device.limits();
+        if limits.max_compute_invocations_per_workgroup < CLOTH_WORKGROUP_SIZE {
+            return None;
+        }
+
+        let vertex_count_u64 = u64::from(cols) * u64::from(rows);
+        let vert_stride = std::mem::size_of::<GpuClothVertex>() as u64;
+        let max_by_storage = limits.max_storage_buffer_binding_size / vert_stride;
+        let max_by_buffer = limits.max_buffer_size / vert_stride;
+        let max_by_dispatch = u64::from(limits.max_compute_workgroups_per_dimension)
+            * u64::from(CLOTH_WORKGROUP_SIZE);
+        if vertex_count_u64 > max_by_storage
+            || vertex_count_u64 > max_by_buffer
+            || vertex_count_u64 > max_by_dispatch
+            || vertex_count_u64 > u64::from(u32::MAX)
+        {
+            return None;
+        }
+        let vertex_count = vertex_count_u64 as u32;
+
+        let width = size.x.abs().max(0.05);
+        let height = size.y.abs().max(0.05);
+        let rest_dx = width / ((cols - 1) as f32);
+        let rest_dy = height / ((rows - 1) as f32);
+
+        let initial_verts = build_initial_cloth_vertices(cols, rows, width, height, pins);
+        let indices = build_cloth_grid_indices(cols, rows);
+        let index_count = indices.len() as u32;
+
+        let buf_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let buf_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-cloth-vb-a"),
+            contents: bytemuck::cast_slice(&initial_verts),
+            usage: buf_usage,
+        });
+        let buf_b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-cloth-vb-b"),
+            contents: bytemuck::cast_slice(&initial_verts),
+            usage: buf_usage,
+        });
+        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-compute-cloth-ib"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let sim_struct_size = std::mem::size_of::<ClothSimUniforms>();
+        let sim_uniform_stride = uniform_ring_stride(device, sim_struct_size);
+        let sim_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-compute-cloth-sim-uniforms"),
+            size: sim_uniform_stride * u64::from(UNIFORM_RING_SLOTS),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-compute-cloth-sim-bgl"),
+            entries: &[
+                dynamic_uniform_entry(0, wgpu::ShaderStages::COMPUTE, sim_struct_size),
+                storage_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    true,
+                    std::mem::size_of::<GpuClothVertex>(),
+                ),
+                storage_entry(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    false,
+                    std::mem::size_of::<GpuClothVertex>(),
+                ),
+            ],
+        });
+        let make_sim_bg = |label: &str, src: &wgpu::Buffer, dst: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &sim_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &sim_uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(sim_struct_size as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let bg_a_to_b = make_sim_bg("relic-compute-cloth-bg-ab", &buf_a, &buf_b);
+        let bg_b_to_a = make_sim_bg("relic-compute-cloth-bg-ba", &buf_b, &buf_a);
+
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-compute-cloth-cs"),
+            source: wgpu::ShaderSource::Wgsl(CLOTH_COMPUTE_WGSL.into()),
+        });
+        let compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-compute-cloth-cs-pl"),
+            bind_group_layouts: &[Some(&sim_bgl)],
+            immediate_size: 0,
+        });
+        let integrate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-integrate"),
+            layout: Some(&compute_pl),
+            module: &compute_shader,
+            entry_point: Some("cs_integrate"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let normals_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relic-compute-cloth-normals"),
+            layout: Some(&compute_pl),
+            module: &compute_shader,
+            entry_point: Some("cs_normals"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let draw_struct_size = std::mem::size_of::<ClothDrawUniforms>();
+        let draw_uniform_stride = uniform_ring_stride(device, draw_struct_size);
+        let draw_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-compute-cloth-draw-uniforms"),
+            size: draw_uniform_stride * u64::from(UNIFORM_RING_SLOTS),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-compute-cloth-draw-bgl"),
+            entries: &[dynamic_uniform_entry(
+                0,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                draw_struct_size,
+            )],
+        });
+        let draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-compute-cloth-draw-bg"),
+            layout: &draw_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &draw_uniform_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(draw_struct_size as u64),
+                }),
+            }],
+        });
+
+        let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-compute-cloth-render-shader"),
+            source: wgpu::ShaderSource::Wgsl(CLOTH_RENDER_WGSL.into()),
+        });
+        let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-compute-cloth-render-pl"),
+            bind_group_layouts: &[Some(&draw_bgl)],
+            immediate_size: 0,
+        });
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-compute-cloth-render-pipeline"),
+            layout: Some(&render_pl),
+            vertex: wgpu::VertexState {
+                module: &render_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuClothVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &CLOTH_VERTEX_ATTRS,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &render_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &color_target(formats.color, None),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),
+            multisample: formats.multisample(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Some(Self {
+            buffers: [buf_a, buf_b],
+            index_buf,
+            sim_uniform_buf,
+            sim_uniform_stride,
+            sim_slot_cursor: AtomicU32::new(0),
+            bg_a_to_b,
+            bg_b_to_a,
+            integrate_pipeline,
+            normals_pipeline,
+            draw_uniform_buf,
+            draw_uniform_stride,
+            draw_slot_cursor: AtomicU32::new(0),
+            draw_bg,
+            render_pipeline,
+            cols,
+            rows,
+            vertex_count,
+            index_count,
+            rest_dx,
+            rest_dy,
+            pins,
+            params,
+        })
+    }
+
+    /// Number of horizontal grid columns (`>= 2`).
+    #[inline]
+    pub fn cols(&self) -> u32 {
+        self.cols
+    }
+
+    /// Number of vertical grid rows (`>= 2`).
+    #[inline]
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// Total simulated vertex count (`cols * rows`).
+    #[inline]
+    pub fn vertex_count(&self) -> u32 {
+        self.vertex_count
+    }
+
+    /// Total triangle index count (`(cols - 1) * (rows - 1) * 6`).
+    #[inline]
+    pub fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    /// Active [`ClothPins`] boundary constraint preset.
+    #[inline]
+    pub fn pins(&self) -> ClothPins {
+        self.pins
+    }
+
+    /// Read-only view of [`ClothParams`].
+    #[inline]
+    pub fn params(&self) -> &ClothParams {
+        &self.params
+    }
+
+    /// Mutable access to [`ClothParams`] for interactive wind, sphere-collider, or material tuning.
+    #[inline]
+    pub fn params_mut(&mut self) -> &mut ClothParams {
+        &mut self.params
+    }
+
+    /// Zero-copy `STORAGE | VERTEX` buffer holding the latest simulated [`GpuClothVertex`] state.
+    #[inline]
+    pub fn current_vertex_buffer(&self) -> &wgpu::Buffer {
+        &self.buffers[0]
+    }
+
+    /// Advances the cloth simulation by `dt` seconds at simulation clock `time`, automatically
+    /// subdividing into `8` stable spring-integration + smooth-normal compute substeps.
+    pub fn step(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dt: f32,
+        time: f32,
+    ) {
+        self.step_substeps(queue, encoder, dt, time, 8);
+    }
+
+    /// Advances the cloth simulation by `dt` seconds split across `substeps` (`1..=32`) pairs of
+    /// `@workgroup_size(64)` spring-integration (`A -> B`) and smooth-normal (`B -> A`) passes.
+    pub fn step_substeps(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dt: f32,
+        time: f32,
+        substeps: u32,
+    ) {
+        let clamped_dt = dt.clamp(0.0, 0.1);
+        if clamped_dt <= 0.0 {
+            return;
+        }
+        let n_sub = substeps.clamp(1, 32);
+        let sub_dt = clamped_dt / (n_sub as f32);
+        let (has_sphere, sphere) = match self.params.sphere_collider {
+            Some((center, radius)) => (1_u32, [center.x, center.y, center.z, radius.max(0.0)]),
+            None => (0_u32, [0.0; 4]),
+        };
+
+        let workgroups = self.vertex_count.div_ceil(CLOTH_WORKGROUP_SIZE);
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("relic-compute-cloth-step"),
+            timestamp_writes: None,
+        });
+
+        for s in 0..n_sub {
+            let sub_time = time + (s as f32) * sub_dt;
+            let uniforms = ClothSimUniforms {
+                grid_counts: [self.cols, self.rows, self.vertex_count, has_sphere],
+                rest_stiff_damp: [
+                    self.rest_dx,
+                    self.rest_dy,
+                    self.params.stiffness.max(0.0),
+                    self.params.damping.max(0.0),
+                ],
+                gravity_dt: [
+                    self.params.gravity.x,
+                    self.params.gravity.y,
+                    self.params.gravity.z,
+                    sub_dt,
+                ],
+                wind_turb: [
+                    self.params.wind.x,
+                    self.params.wind.y,
+                    self.params.wind.z,
+                    self.params.wind_turbulence,
+                ],
+                sphere,
+                time_pad: [sub_time, 0.0, 0.0, 0.0],
+            };
+            let dyn_offset = next_ring_offset(&self.sim_slot_cursor, self.sim_uniform_stride);
+            queue.write_buffer(
+                &self.sim_uniform_buf,
+                u64::from(dyn_offset),
+                bytemuck::bytes_of(&uniforms),
+            );
+
+            // Pass 1: 12-neighbor Hooke spring integration + wind + sphere push-out (A -> B).
+            cpass.set_pipeline(&self.integrate_pipeline);
+            cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+            cpass.dispatch_workgroups(workgroups, 1, 1);
+
+            // Pass 2: 4-neighbor area-weighted smooth normal update (B -> A).
+            cpass.set_pipeline(&self.normals_pipeline);
+            cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+            cpass.dispatch_workgroups(workgroups, 1, 1);
+        }
+    }
+
+    /// Zero-copy double-sided Cook-Torrance GGX draw of the cloth mesh using [`Lighting::default`].
+    pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, camera: &Camera) {
+        self.draw_with_lighting(queue, pass, camera, &Lighting::default());
+    }
+
+    /// Zero-copy double-sided Cook-Torrance GGX draw of the cloth mesh using custom [`Lighting`].
+    pub fn draw_with_lighting(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+        lighting: &Lighting,
+    ) {
+        let sun = lighting.sun_dir.normalize_or(Vec3::Y);
+        let fog_range = (lighting.fog_far - lighting.fog_near).max(0.0);
+        let uniforms = ClothDrawUniforms {
+            view_proj: camera.view_proj().to_cols_array_2d(),
+            camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
+            sun_dir_diffuse: [sun.x, sun.y, sun.z, lighting.diffuse.max(0.0)],
+            sun_color_spec: [
+                lighting.sun_color[0],
+                lighting.sun_color[1],
+                lighting.sun_color[2],
+                lighting.specular.max(0.0),
+            ],
+            ambient_rim: [
+                lighting.ambient_color[0] * lighting.ambient.max(0.0),
+                lighting.ambient_color[1] * lighting.ambient.max(0.0),
+                lighting.ambient_color[2] * lighting.ambient.max(0.0),
+                lighting.rim_light.max(0.0),
+            ],
+            albedo_metallic: [
+                self.params.albedo[0],
+                self.params.albedo[1],
+                self.params.albedo[2],
+                self.params.metallic.clamp(0.0, 1.0),
+            ],
+            mat_fog: [
+                self.params.roughness.clamp(0.04, 1.0),
+                lighting.fog_near,
+                fog_range,
+                0.0,
+            ],
+            fog_color: [
+                lighting.fog_color[0],
+                lighting.fog_color[1],
+                lighting.fog_color[2],
+                1.0,
+            ],
+        };
+        let dyn_offset = next_ring_offset(&self.draw_slot_cursor, self.draw_uniform_stride);
+        queue.write_buffer(
+            &self.draw_uniform_buf,
+            u64::from(dyn_offset),
+            bytemuck::bytes_of(&uniforms),
+        );
+
+        pass.set_pipeline(&self.render_pipeline);
+        pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
+        pass.set_vertex_buffer(0, self.buffers[0].slice(..));
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
+
+fn build_initial_cloth_vertices(
+    cols: u32,
+    rows: u32,
+    width: f32,
+    height: f32,
+    pins: ClothPins,
+) -> Vec<GpuClothVertex> {
+    let mut verts = Vec::with_capacity((cols * rows) as usize);
+    // For LeftFlagpole, angle the banner 60 degrees forward from the flagpole at x = -0.5 * width
+    // so every spring begins at its exact natural rest length, the sheet is visible face-on at
+    // frame 0, and +X wind unfurls and billows the banner cleanly towards +X.
+    let flag_cos = 0.5_f32;
+    let flag_sin = 0.866_025_4_f32;
+    let flag_normal = Vec3::new(flag_sin, 0.0, -flag_cos);
+
+    for r in 0..rows {
+        let v = (r as f32) / ((rows - 1) as f32);
+        for c in 0..cols {
+            let u = (c as f32) / ((cols - 1) as f32);
+            let pinned = match pins {
+                ClothPins::TopEdge => r == 0,
+                ClothPins::TopCorners => r == 0 && (c == 0 || c + 1 == cols),
+                ClothPins::LeftFlagpole => c == 0,
+            };
+            let inv_mass = if pinned { 0.0 } else { 1.0 };
+
+            let (pos, normal) = match pins {
+                ClothPins::LeftFlagpole => {
+                    let x = -0.5 * width + u * width * flag_cos;
+                    let y = (0.5 - v) * height;
+                    let z = u * width * flag_sin;
+                    (Vec3::new(x, y, z), flag_normal)
+                }
+                ClothPins::TopEdge | ClothPins::TopCorners => {
+                    let x = (u - 0.5) * width;
+                    let y = (0.5 - v) * height;
+                    (Vec3::new(x, y, 0.0), Vec3::Z)
+                }
+            };
+
+            // Subtle banner trim gradient near borders for rich visual depth.
+            let border = (u.min(1.0 - u).min(v.min(1.0 - v)) * 14.0).clamp(0.0, 1.0);
+            let tint = 0.88 + 0.12 * border;
+
+            verts.push(GpuClothVertex {
+                pos_inv_mass: [pos.x, pos.y, pos.z, inv_mass],
+                prev_or_vel: [0.0, 0.0, 0.0, 0.0],
+                normal_u: [normal.x, normal.y, normal.z, u],
+                color_v: [tint, tint, tint, v],
+            });
+        }
+    }
+    verts
+}
+
+fn build_cloth_grid_indices(cols: u32, rows: u32) -> Vec<u32> {
+    let quads = ((cols - 1) * (rows - 1)) as usize;
+    let mut indices = Vec::with_capacity(quads * 6);
+    for r in 0..(rows - 1) {
+        for c in 0..(cols - 1) {
+            let i00 = r * cols + c;
+            let i10 = i00 + 1;
+            let i01 = i00 + cols;
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+        }
+    }
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use relic_core::{Mesh, PerspectiveCamera, Scene, SphereGeometry, StandardMaterial};
+
+    use super::*;
+    use crate::{GpuContext, OffscreenTarget, RenderError, Renderer};
+
+    fn read_gpu_pod_slice<T: Pod>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Buffer,
+        count: usize,
+    ) -> Result<Vec<T>, RenderError> {
+        let byte_len = (count * std::mem::size_of::<T>()) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-compute-readback"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
+        queue.submit([enc.finish()]);
+
+        let (tx, rx) = mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| RenderError::Readback(e.to_string()))?
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+
+        let out = {
+            let mapped = staging
+                .get_mapped_range(..)
+                .map_err(|e| RenderError::Readback(e.to_string()))?;
+            bytemuck::cast_slice::<u8, T>(&mapped).to_vec()
+        };
+        staging.unmap();
+        Ok(out)
+    }
+
+    #[test]
+    fn compute_gpu_structs_are_16_byte_aligned_and_downlevel_falls_back_gracefully() {
+        assert_eq!(std::mem::size_of::<GpuSimParticle>(), 48);
+        assert_eq!(std::mem::size_of::<GpuSimParticle>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ParticleSimUniforms>(), 240);
+        assert_eq!(std::mem::size_of::<ParticleSimUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ParticleDrawUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<ParticleDrawUniforms>() % 16, 0);
+
+        assert_eq!(std::mem::size_of::<GpuClothVertex>(), 64);
+        assert_eq!(std::mem::size_of::<GpuClothVertex>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ClothSimUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<ClothSimUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ClothDrawUniforms>(), 176);
+        assert_eq!(std::mem::size_of::<ClothDrawUniforms>() % 16, 0);
+
+        // Request an explicit WebGL2-style downlevel device with 0 storage buffers and verify
+        // graceful None fallback with zero panics.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((downlevel_device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("test-downlevel-no-compute"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        assert!(!supports_compute(&downlevel_device));
+        assert!(
+            GpuParticleSystem::try_new(
+                &downlevel_device,
+                TargetFormats::default(),
+                1_024,
+                GpuParticleParams::default(),
+            )
+            .is_none()
+        );
+        assert!(
+            GpuSpringCloth::try_new(
+                &downlevel_device,
+                TargetFormats::default(),
+                16,
+                16,
+                Vec2::new(2.0, 2.0),
+                ClothPins::TopEdge,
+                ClothParams::default(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn million_gpu_particles_step_curl_attractor_and_render_zero_copy() -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        assert!(supports_compute(&gpu.device));
+        assert_eq!(gpu.device.features(), wgpu::Features::empty());
+
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let formats = TargetFormats::default();
+        let target = OffscreenTarget::new(&gpu.device, 256, 256, formats);
+        let params = GpuParticleParams::new()
+            .with_emitter(Vec3::ZERO, 2.6)
+            .with_attractor(Vec3::ZERO, 5.0)
+            .with_curl(2.8, 0.45)
+            .with_point_size(0.025)
+            .with_additive(true);
+
+        let requested = 1_048_576_u32;
+        let Some(mut particles) =
+            GpuParticleSystem::try_new(&gpu.device, formats, requested, params)
+        else {
+            return Ok(());
+        };
+        assert_eq!(particles.capacity(), requested);
+        assert_eq!(particles.active_count(), requested);
+
+        let camera = PerspectiveCamera::new(0.85, target.aspect(), 0.1, 80.0)
+            .look_at(Vec3::new(0.0, 1.2, 6.2), Vec3::ZERO);
+
+        // Step 10 compute frames on all 1,048,576 particles.
+        for frame in 0..10_u32 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            particles.step(
+                &gpu.queue,
+                &mut enc,
+                1.0 / 60.0,
+                (frame as f32) / 60.0,
+                None,
+            );
+            gpu.queue.submit([enc.finish()]);
+        }
+
+        // Render all 1,048,576 particles zero-copy in 1 instanced draw call.
+        let mut render_enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut render_enc, wgpu::Color::BLACK);
+            particles.draw(&gpu.queue, &mut pass, &camera);
+        }
+        gpu.queue.submit([render_enc.finish()]);
+
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
+        let lit_pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) > 45)
+            .count();
+        let saturated_core_pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 200 || px[1] > 200 || px[2] > 200)
+            .count();
+
+        assert!(
+            lit_pixels > 8_000 && saturated_core_pixels > 1_500,
+            "1M additive cosmic particles should illuminate a rich nebula (lit={lit_pixels}, core={saturated_core_pixels})"
+        );
+
+        // Dynamic active-count scaling draws a small subset without reallocation.
+        particles.set_active_count(512);
+        assert_eq!(particles.active_count(), 512);
+        let mut sub_enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut sub_enc, wgpu::Color::BLACK);
+            particles.draw(&gpu.queue, &mut pass, &camera);
+        }
+        gpu.queue.submit([sub_enc.finish()]);
+        let sub_rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
+        let sub_lit = sub_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) > 45)
+            .count();
+        assert!(
+            sub_lit > 0 && sub_lit * 3 < lit_pixels,
+            "512 active particles must light far fewer pixels than 1,048,576 (sub={sub_lit}, full={lit_pixels})"
+        );
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors on 1M particle sim + render, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_particles_respect_floor_y_and_3d_scene_depth_collision() -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        // 1. Analytic floor bounce: strong downward gravity over 30 frames must keep every single
+        //    particle >= floor_y.
+        let floor_y = -0.25_f32;
+        let formats = TargetFormats::default();
+        let floor_params = GpuParticleParams::new()
+            .with_emitter(Vec3::new(0.0, 0.6, 0.0), 0.9)
+            .with_attractor(Vec3::ZERO, 0.0)
+            .with_curl(0.4, 0.5)
+            .with_gravity(Vec3::new(0.0, -22.0, 0.0))
+            .with_point_size(0.03)
+            .with_floor_y(Some(floor_y));
+
+        let count = 4_096_u32;
+        let Some(mut floor_sys) =
+            GpuParticleSystem::try_new(&gpu.device, formats, count, floor_params)
+        else {
+            return Ok(());
+        };
+
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        for step_i in 0..30_u32 {
+            floor_sys.step(
+                &gpu.queue,
+                &mut enc,
+                1.0 / 60.0,
+                (step_i as f32) / 60.0,
+                None,
+            );
+        }
+        gpu.queue.submit([enc.finish()]);
+
+        let readback = read_gpu_pod_slice::<GpuSimParticle>(
+            &gpu.device,
+            &gpu.queue,
+            floor_sys.particle_buffer(),
+            count as usize,
+        )?;
+        for (idx, p) in readback.iter().enumerate() {
+            assert!(
+                p.pos_life[1] >= floor_y - 1e-5,
+                "particle {idx} fell below floor_y ({floor_y}): y = {}",
+                p.pos_life[1]
+            );
+        }
+
+        // 2. 3D scene depth collision against a rendered sphere obstacle in a 4x MSAA Depth32Float
+        //    OffscreenTarget (plus 1x Depth32Float verification).
+        for samples in [1_u32, 4_u32] {
+            let depth_formats = TargetFormats {
+                samples,
+                ..TargetFormats::default()
+            };
+            let target = OffscreenTarget::new(&gpu.device, 128, 128, depth_formats);
+            let mut renderer = Renderer::new(&gpu.device, depth_formats);
+            let mut scene = Scene::new();
+            scene.add_mesh(Mesh::new(
+                SphereGeometry::new(1.15, 32),
+                StandardMaterial::gold(),
+            ));
+            let camera = PerspectiveCamera::new(0.8, target.aspect(), 0.1, 40.0)
+                .look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+            renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+
+            let collide_params = GpuParticleParams::new()
+                .with_emitter(Vec3::new(0.0, 0.0, 1.8), 0.25)
+                .with_attractor(Vec3::ZERO, 28.0)
+                .with_curl(0.0, 0.5)
+                .with_gravity(Vec3::ZERO)
+                .with_drag(0.2)
+                .with_depth_collision(true);
+
+            let n_probe = 1_024_u32;
+            let Some(mut depth_sys) =
+                GpuParticleSystem::try_new(&gpu.device, depth_formats, n_probe, collide_params)
+            else {
+                return Ok(());
+            };
+            let Some(mut free_sys) = GpuParticleSystem::try_new(
+                &gpu.device,
+                depth_formats,
+                n_probe,
+                collide_params.with_depth_collision(false),
+            ) else {
+                return Ok(());
+            };
+
+            let mut sim_enc = gpu.device.create_command_encoder(&Default::default());
+            for step_i in 0..32_u32 {
+                let t = (step_i as f32) / 60.0;
+                depth_sys.step(
+                    &gpu.queue,
+                    &mut sim_enc,
+                    1.0 / 60.0,
+                    t,
+                    Some((&camera, target.depth_view(), target.samples())),
+                );
+                free_sys.step(&gpu.queue, &mut sim_enc, 1.0 / 60.0, t, None);
+            }
+            gpu.queue.submit([sim_enc.finish()]);
+
+            let collided = read_gpu_pod_slice::<GpuSimParticle>(
+                &gpu.device,
+                &gpu.queue,
+                depth_sys.particle_buffer(),
+                n_probe as usize,
+            )?;
+            let uncollided = read_gpu_pod_slice::<GpuSimParticle>(
+                &gpu.device,
+                &gpu.queue,
+                free_sys.particle_buffer(),
+                n_probe as usize,
+            )?;
+
+            let mean_z_collided: f32 =
+                collided.iter().map(|p| p.pos_life[2]).sum::<f32>() / (n_probe as f32);
+            let mean_z_free: f32 =
+                uncollided.iter().map(|p| p.pos_life[2]).sum::<f32>() / (n_probe as f32);
+            assert!(
+                mean_z_collided > 1.10 && mean_z_collided > mean_z_free + 0.5,
+                "{samples}x MSAA depth collision should deflect particles in front of the sphere (collided_z={mean_z_collided}, free_z={mean_z_free})"
+            );
+        }
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero validation errors in floor & depth collision test, got {validation_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_spring_cloth_flagpole_waves_rightward_over_sphere_collider() -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (w, h) = (256_u32, 192_u32);
+        let formats = TargetFormats::default();
+        let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+
+        let sphere_center = Vec3::new(0.25, -0.15, 0.55);
+        let sphere_radius = 0.48_f32;
+        let cloth_params = ClothParams::new()
+            .with_gravity(Vec3::new(0.0, -3.5, 0.0))
+            .with_wind(Vec3::new(11.0, 0.6, -1.5), 1.4)
+            .with_springs(420.0, 2.6)
+            .with_sphere_collider(Some((sphere_center, sphere_radius)))
+            .with_material([0.90, 0.20, 0.24], 0.08, 0.38);
+
+        let Some(mut cloth) = GpuSpringCloth::try_new(
+            &gpu.device,
+            formats,
+            48,
+            32,
+            Vec2::new(2.4, 1.5),
+            ClothPins::LeftFlagpole,
+            cloth_params,
+        ) else {
+            return Ok(());
+        };
+        assert_eq!(cloth.cols(), 48);
+        assert_eq!(cloth.rows(), 32);
+        assert_eq!(cloth.vertex_count(), 48 * 32);
+
+        let camera = PerspectiveCamera::new(0.75, target.aspect(), 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 4.6), Vec3::ZERO);
+
+        let measure_centroid_x = |rgba: &[u8]| -> (usize, f64) {
+            let mut count = 0_usize;
+            let mut weighted_x = 0.0_f64;
+            let mut total_w = 0.0_f64;
+            for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                let lum = f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2]);
+                if lum > 30.0 {
+                    let x = (i % (w as usize)) as f64;
+                    weighted_x += x * lum;
+                    total_w += lum;
+                    count += 1;
+                }
+            }
+            let mean_x = if total_w > 0.0 {
+                weighted_x / total_w
+            } else {
+                0.0
+            };
+            (count, mean_x)
+        };
+
+        // Frame 0 zero-copy render & centroid measurement.
+        let mut enc0 = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut enc0, wgpu::Color::BLACK);
+            cloth.draw(&gpu.queue, &mut pass, &camera);
+        }
+        gpu.queue.submit([enc0.finish()]);
+        let rgba0 = target.read_rgba(&gpu.device, &gpu.queue)?;
+        let (lit0, centroid_x0) = measure_centroid_x(&rgba0);
+        assert!(
+            lit0 > 1_500,
+            "frame 0 cloth banner must render visible lit triangles, got {lit0} pixels"
+        );
+
+        // Simulate 30 steps in +X wind draped over the 3D sphere collider.
+        for step_i in 0..30_u32 {
+            let mut step_enc = gpu.device.create_command_encoder(&Default::default());
+            cloth.step(
+                &gpu.queue,
+                &mut step_enc,
+                1.0 / 60.0,
+                (step_i as f32) / 60.0,
+            );
+            gpu.queue.submit([step_enc.finish()]);
+        }
+
+        // Frame 30 zero-copy render & centroid measurement.
+        let mut enc30 = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut enc30, wgpu::Color::BLACK);
+            cloth.draw(&gpu.queue, &mut pass, &camera);
+        }
+        gpu.queue.submit([enc30.finish()]);
+        let rgba30 = target.read_rgba(&gpu.device, &gpu.queue)?;
+        let (lit30, centroid_x30) = measure_centroid_x(&rgba30);
+
+        assert!(
+            lit30 > 1_500,
+            "frame 30 cloth banner must remain visibly lit, got {lit30} pixels"
+        );
+        assert!(
+            centroid_x30 > centroid_x0 + 12.0,
+            "lit cloth pixels must shift rightward (+X) under +X wind (frame0_x={centroid_x0:.2}, frame30_x={centroid_x30:.2})"
+        );
+
+        // Verify GPU vertex invariants: flagpole pins stayed locked, sphere collider repelled all
+        // vertices outside sphere_radius, and reconstructed normals are finite unit vectors.
+        let verts = read_gpu_pod_slice::<GpuClothVertex>(
+            &gpu.device,
+            &gpu.queue,
+            cloth.current_vertex_buffer(),
+            cloth.vertex_count() as usize,
+        )?;
+        for (idx, v) in verts.iter().enumerate() {
+            let col = (idx as u32) % cloth.cols();
+            let pos = v.position();
+            let n = v.normal();
+            assert!(
+                pos.is_finite() && n.is_finite(),
+                "vertex {idx} produced non-finite state: pos={pos:?}, n={n:?}"
+            );
+            assert!(
+                (n.length() - 1.0).abs() < 1e-2,
+                "vertex {idx} normal must be unit length, got {}",
+                n.length()
+            );
+            if col == 0 {
+                assert!(
+                    v.inv_mass().abs() < 1e-6 && (pos.x + 1.2).abs() < 1e-5 && pos.z.abs() < 1e-5,
+                    "flagpole column 0 vertex {idx} must stay pinned at (-1.2, y, 0.0), got {pos:?}"
+                );
+            } else {
+                let dist_to_sphere = pos.distance(sphere_center);
+                assert!(
+                    dist_to_sphere >= sphere_radius - 1e-3,
+                    "free cloth vertex {idx} penetrated sphere collider (dist={dist_to_sphere}, radius={sphere_radius})"
+                );
+            }
+        }
+
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected zero WebGPU validation errors in cloth sim + render, got {validation_err:?}"
+        );
+        Ok(())
+    }
+}

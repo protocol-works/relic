@@ -211,4 +211,26 @@ pub mod prelude {
         directional_shadow_matrix, push_polyline_ribbon, push_ribbon, push_transformed_segments,
         spot_shadow_matrix,
     };
+    #[cfg(feature = "compute")]
+    pub use relic_render::{
+        ClothParams, ClothPins, GpuClothVertex, GpuParticleParams, GpuParticleSystem,
+        GpuSimParticle, GpuSpringCloth, supports_compute,
+    };
+}
+
+#[cfg(all(test, feature = "compute"))]
+mod compute_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_tier4_compute_types() {
+        let _p = GpuParticleParams::new();
+        let _c = ClothParams::new();
+        let _pins = ClothPins::LeftFlagpole;
+        assert_eq!(std::mem::size_of::<GpuSimParticle>(), 48);
+        assert_eq!(std::mem::size_of::<GpuClothVertex>(), 64);
+        let _fn_ptr: fn(&wgpu::Device) -> bool = supports_compute;
+        let _sys_opt: Option<GpuParticleSystem> = None;
+        let _cloth_opt: Option<GpuSpringCloth> = None;
+    }
 }

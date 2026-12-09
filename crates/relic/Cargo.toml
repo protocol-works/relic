@@ -12,6 +12,10 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+compute = ["relic-render/compute"]
+
 [dependencies]
 relic-core.workspace = true
 relic-physics.workspace = true

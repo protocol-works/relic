@@ -49,6 +49,8 @@
 #![warn(missing_docs)]
 
 pub mod blit;
+#[cfg(feature = "compute")]
+pub mod compute;
 pub mod context;
 pub mod ibl;
 pub mod line;
@@ -65,6 +67,13 @@ pub mod target;
 pub mod texture;
 
 pub use blit::{BlitPass, BlitSource};
+#[cfg(feature = "compute")]
+pub use compute::{
+    ClothParams, ClothPins, GpuClothVertex, GpuParticleParams, GpuParticleSystem, GpuSimParticle,
+    GpuSpringCloth,
+};
+#[cfg(feature = "compute")]
+pub use context::supports_compute;
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext, RenderError,
     SceneUniforms, TargetFormats,

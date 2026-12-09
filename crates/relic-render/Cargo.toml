@@ -12,6 +12,10 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+compute = []
+
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
