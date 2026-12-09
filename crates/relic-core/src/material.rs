@@ -1,6 +1,6 @@
-//! PBR-style materials ([`StandardMaterial`]), custom WGSL [`ShaderMaterial`], surface
-//! [`BlendMode`]s, lights ([`AmbientLight`], [`HemisphereLight`], [`DirectionalLight`],
-//! [`PointLight`], [`SpotLight`]), and distance [`Fog`].
+//! PBR-style materials ([`StandardMaterial`], [`PhysicalMaterial`], [`MeshPhysicalMaterial`]),
+//! custom WGSL [`ShaderMaterial`], surface [`BlendMode`]s, lights ([`AmbientLight`],
+//! [`HemisphereLight`], [`DirectionalLight`], [`PointLight`], [`SpotLight`]), and distance [`Fog`].
 
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -59,10 +59,40 @@ pub struct StandardMaterial {
     pub emissive_map: Option<TextureId>,
     /// Tangent-space normal perturbation strength (`1.0` = authored strength, `0.0` = flat).
     pub normal_scale: f32,
+    /// Secondary dielectric clearcoat lacquer factor in `0.0..=1.0` (`0.0` = none, fixed `F0 = 0.04` / `IOR = 1.5`).
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat layer in `0.04..=1.0` (default `0.08`).
+    pub clearcoat_roughness: f32,
+    /// Optical screen-space refractive transmission factor in `0.0..=1.0` (`0.0` = opaque).
+    pub transmission: f32,
+    /// Dielectric index of refraction in `1.0..=2.5` (default `1.5`; `F0 = ((ior - 1.0) / (ior + 1.0))^2`).
+    pub ior: f32,
+    /// World/screen refraction offset thickness (`>= 0.0`, default `0.5`).
+    pub thickness: f32,
+    /// Cloth/velvet retro-reflective grazing sheen intensity in `0.0..=1.0` (`0.0` = none).
+    pub sheen: f32,
+    /// Perceptual roughness of the cloth sheen lobe in `0.04..=1.0` (default `0.5`).
+    pub sheen_roughness: f32,
+    /// **Linear** RGB tint of the grazing sheen lobe (default `[1.0, 1.0, 1.0]`).
+    pub sheen_color: [f32; 3],
+    /// Optional linear red-channel ambient occlusion texture (`srgb = false`).
+    pub ao_map: Option<TextureId>,
+    /// Ambient occlusion attenuation strength in `0.0..=1.0` (default `1.0`).
+    pub ao_intensity: f32,
+    /// Alpha-mask cutout threshold (`0.0` = disabled; when `> 0.0`, fragments with `alpha < alpha_cutoff` are discarded in opaque and shadow passes).
+    pub alpha_cutoff: f32,
 }
 
 /// Alias for [`StandardMaterial`].
 pub type Material = StandardMaterial;
+
+/// Three.js `PhysicalMaterial` alias for [`StandardMaterial`], exposing [`Self::clearcoat_paint`],
+/// [`Self::refractive_glass`], [`Self::diamond`], and [`Self::velvet`] presets alongside all
+/// [`StandardMaterial`] builders.
+pub type PhysicalMaterial = StandardMaterial;
+
+/// Three.js `MeshPhysicalMaterial` alias for [`StandardMaterial`].
+pub type MeshPhysicalMaterial = StandardMaterial;
 
 impl Default for StandardMaterial {
     fn default() -> Self {
@@ -92,6 +122,17 @@ impl StandardMaterial {
             roughness_map: None,
             emissive_map: None,
             normal_scale: 1.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
+            transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.5,
+            sheen: 0.0,
+            sheen_roughness: 0.5,
+            sheen_color: [1.0, 1.0, 1.0],
+            ao_map: None,
+            ao_intensity: 1.0,
+            alpha_cutoff: 0.0,
         }
     }
 
@@ -181,6 +222,50 @@ impl StandardMaterial {
     #[inline]
     pub fn amber_core() -> Self {
         Self::emissive(srgb_to_linear(hex_rgb(0xff9a28)), 1.65)
+    }
+
+    /// Preset: automotive metallic flake lacquer **Clearcoat Paint** (`metallic = 0.85`,
+    /// `clearcoat = 1.0`) from an sRGB `0xRRGGBB` base tint, `base_roughness`, and `coat_roughness`.
+    #[inline]
+    pub fn clearcoat_paint(hex_srgb: u32, base_roughness: f32, coat_roughness: f32) -> Self {
+        Self::new(
+            srgb_to_linear(hex_rgb(hex_srgb)),
+            0.85,
+            base_roughness.clamp(0.04, 1.0),
+        )
+        .with_clearcoat(1.0, coat_roughness)
+        .with_rim(0.35)
+    }
+
+    /// Preset: optical screen-space **Refractive Glass** (`transmission = 0.96`, `metallic = 0.0`,
+    /// `thickness = 0.65`, `clearcoat = 0.35`) with dielectric `ior` and perceptual `roughness`.
+    #[inline]
+    pub fn refractive_glass(hex_srgb: u32, ior: f32, roughness: f32) -> Self {
+        Self::dielectric_hex(hex_srgb, roughness.clamp(0.04, 1.0))
+            .with_transmission(0.96, ior)
+            .with_thickness(0.65)
+            .with_clearcoat(0.35, 0.06)
+            .with_rim(0.45)
+    }
+
+    /// Preset: high-dispersion **Diamond** dielectric (`ior = 2.42`, `transmission = 0.98`,
+    /// `roughness = 0.04`, `clearcoat = 1.0`).
+    #[inline]
+    pub fn diamond() -> Self {
+        Self::dielectric_hex(0xf6fbff, 0.04)
+            .with_transmission(0.98, 2.42)
+            .with_thickness(0.85)
+            .with_clearcoat(1.0, 0.04)
+            .with_rim(0.55)
+    }
+
+    /// Preset: retro-reflective **Velvet / Microfiber Cloth** (`metallic = 0.0`, `sheen = 1.0`,
+    /// `sheen_roughness = 0.42`) from sRGB `base_hex` albedo and `sheen_hex` grazing highlights.
+    #[inline]
+    pub fn velvet(base_hex: u32, sheen_hex: u32, roughness: f32) -> Self {
+        Self::dielectric_hex(base_hex, roughness.clamp(0.04, 1.0))
+            .with_sheen(1.0, 0.42, sheen_hex)
+            .with_rim(0.20)
     }
 
     /// Replaces the base color from an sRGB `0xRRGGBB` hex literal.
@@ -343,6 +428,103 @@ impl StandardMaterial {
     pub const fn with_emissive_map(mut self, id: TextureId) -> Self {
         self.emissive_map = Some(id);
         self
+    }
+
+    /// Configures a secondary dielectric clearcoat lacquer layer (`clearcoat` in `0.0..=1.0`,
+    /// perceptual `roughness` clamped to `0.04..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_clearcoat(mut self, clearcoat: f32, roughness: f32) -> Self {
+        self.clearcoat = clearcoat.clamp(0.0, 1.0);
+        self.clearcoat_roughness = roughness.clamp(0.04, 1.0);
+        self
+    }
+
+    /// Configures optical screen-space refractive `transmission` (`0.0..=1.0`) and dielectric
+    /// index of refraction `ior` (`1.0..=2.5`).
+    #[inline]
+    #[must_use]
+    pub const fn with_transmission(mut self, transmission: f32, ior: f32) -> Self {
+        self.transmission = transmission.clamp(0.0, 1.0);
+        self.ior = ior.clamp(1.0, 2.5);
+        self
+    }
+
+    /// Sets the dielectric index of refraction (`1.0..=2.5`).
+    #[inline]
+    #[must_use]
+    pub const fn with_ior(mut self, ior: f32) -> Self {
+        self.ior = ior.clamp(1.0, 2.5);
+        self
+    }
+
+    /// Sets the refractive volume thickness (`>= 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_thickness(mut self, thickness: f32) -> Self {
+        self.thickness = if thickness > 0.0 { thickness } else { 0.0 };
+        self
+    }
+
+    /// Configures cloth/velvet grazing sheen from `sheen` (`0.0..=1.0`), `roughness`
+    /// (`0.04..=1.0`), and an sRGB `0xRRGGBB` tint.
+    #[inline]
+    #[must_use]
+    pub fn with_sheen(self, sheen: f32, roughness: f32, color_hex_srgb: u32) -> Self {
+        self.with_sheen_linear(sheen, roughness, srgb_to_linear(hex_rgb(color_hex_srgb)))
+    }
+
+    /// Configures cloth/velvet grazing sheen from `sheen` (`0.0..=1.0`), `roughness`
+    /// (`0.04..=1.0`), and an already-linear RGB tint.
+    #[inline]
+    #[must_use]
+    pub const fn with_sheen_linear(
+        mut self,
+        sheen: f32,
+        roughness: f32,
+        color_linear: [f32; 3],
+    ) -> Self {
+        self.sheen = sheen.clamp(0.0, 1.0);
+        self.sheen_roughness = roughness.clamp(0.04, 1.0);
+        self.sheen_color = color_linear;
+        self
+    }
+
+    /// Attaches a linear red-channel ambient occlusion texture (`srgb = false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_ao_map(mut self, tex: TextureId) -> Self {
+        self.ao_map = Some(tex);
+        self
+    }
+
+    /// Sets ambient occlusion attenuation strength (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_ao_intensity(mut self, intensity: f32) -> Self {
+        self.ao_intensity = intensity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the alpha-mask cutout threshold (`0.0..=1.0`; values `> 0.0` discard fragments with
+    /// `alpha < cutoff` in opaque and shadow passes).
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_cutoff(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = cutoff.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Whether this material uses optical screen-space refractive transmission (`transmission > 1e-4`).
+    #[inline]
+    pub fn is_transmissive(&self) -> bool {
+        self.transmission > 1e-4
+    }
+
+    /// Whether this material enables `AlphaMode::Mask` fragment cutout (`alpha_cutoff > 1e-4`).
+    #[inline]
+    pub fn is_alpha_masked(&self) -> bool {
+        self.alpha_cutoff > 1e-4
     }
 
     /// Whether this material requires transparent sorting / non-opaque blending.
@@ -565,6 +747,10 @@ pub struct DirectionalLight {
     pub shadow_bias: f32,
     /// Orthographic shadow frustum half-extent in world units (`0.0` = auto-fit to scene bounds).
     pub shadow_extent: f32,
+    /// Number of Cascaded Shadow Map slices (`1..=4`, default `1` = single orthographic shadow map).
+    pub csm_cascades: u8,
+    /// Maximum camera view distance covered by Cascaded Shadow Maps in world units (default `45.0`).
+    pub csm_max_distance: f32,
 }
 
 impl Default for DirectionalLight {
@@ -584,6 +770,8 @@ impl DirectionalLight {
             cast_shadow: false,
             shadow_bias: 0.0015,
             shadow_extent: 0.0,
+            csm_cascades: 1,
+            csm_max_distance: 45.0,
         }
     }
 
@@ -617,9 +805,46 @@ impl DirectionalLight {
         self.shadow_extent = if extent > 0.0 { extent } else { 0.0 };
         self
     }
+
+    /// Sets the Cascaded Shadow Map cascade count (clamped to `1..=4`) and enables
+    /// [`Self::cast_shadow`].
+    #[inline]
+    #[must_use]
+    pub const fn with_cascades(mut self, count: u8) -> Self {
+        self.cast_shadow = true;
+        self.csm_cascades = if count < 1 {
+            1
+        } else if count > 4 {
+            4
+        } else {
+            count
+        };
+        self
+    }
+
+    /// Sets the maximum camera distance covered by Cascaded Shadow Map splits (`>= 1.0` world units).
+    #[inline]
+    #[must_use]
+    pub const fn with_csm_max_distance(mut self, max_distance: f32) -> Self {
+        self.csm_max_distance = if max_distance > 1.0 {
+            max_distance
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Enables Cascaded Shadow Maps with `cascades` slices (clamped to `1..=4`), `max_distance`
+    /// camera coverage (`>= 1.0`), and `cast_shadow = true`.
+    #[inline]
+    #[must_use]
+    pub const fn with_csm(self, cascades: u8, max_distance: f32) -> Self {
+        self.with_cascades(cascades)
+            .with_csm_max_distance(max_distance)
+    }
 }
 
-/// Omnidirectional point light with smooth finite-range attenuation.
+/// Omnidirectional point light with smooth finite-range attenuation and optional 6-face shadow casting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
     /// World-space light position.
@@ -630,6 +855,10 @@ pub struct PointLight {
     pub intensity: f32,
     /// Cutoff attenuation radius in world units (`> 0.0`).
     pub range: f32,
+    /// Whether this point light casts 6-face omnidirectional cubemap shadows into the shadow atlas.
+    pub cast_shadow: bool,
+    /// Depth comparison bias preventing omnidirectional shadow acne (default `0.003`).
+    pub shadow_bias: f32,
 }
 
 impl PointLight {
@@ -650,6 +879,8 @@ impl PointLight {
             color,
             intensity: intensity.max(0.0),
             range: range.max(1e-3),
+            cast_shadow: false,
+            shadow_bias: 0.003,
         }
     }
 
@@ -681,6 +912,22 @@ impl PointLight {
     #[must_use]
     pub const fn with_intensity(mut self, intensity: f32) -> Self {
         self.intensity = if intensity > 0.0 { intensity } else { 0.0 };
+        self
+    }
+
+    /// Enables or disables 6-face omnidirectional PCF shadow casting.
+    #[inline]
+    #[must_use]
+    pub const fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+
+    /// Sets the omnidirectional shadow depth comparison bias (default `0.003`).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_bias(mut self, shadow_bias: f32) -> Self {
+        self.shadow_bias = shadow_bias;
         self
     }
 }
@@ -925,5 +1172,61 @@ mod tests {
 
         let hemi = HemisphereLight::new(0x88bbff, 0x221810, 0.6).with_up(Vec3::new(0.0, 2.0, 0.0));
         assert!((hemi.up - Vec3::Y).length() < 1e-6);
+    }
+
+    #[test]
+    fn physical_material_presets_alpha_cutoff_csm_and_point_shadow_builders_work() {
+        let ao_tex = TextureId::from_raw(7);
+        let paint: MeshPhysicalMaterial = PhysicalMaterial::clearcoat_paint(0xd41c2c, 0.24, 0.05)
+            .with_ao_map(ao_tex)
+            .with_ao_intensity(0.85)
+            .with_alpha_cutoff(0.45);
+        assert!((paint.clearcoat - 1.0).abs() < 1e-6);
+        assert!((paint.clearcoat_roughness - 0.05).abs() < 1e-6);
+        assert_eq!(paint.ao_map, Some(ao_tex));
+        assert!((paint.ao_intensity - 0.85).abs() < 1e-6);
+        assert!(paint.is_alpha_masked());
+        assert!(!paint.is_transmissive());
+        assert!(!paint.is_transparent());
+
+        let glass = PhysicalMaterial::refractive_glass(0xd8f3ff, 1.52, 0.05);
+        assert!(glass.is_transmissive());
+        assert!(!glass.is_alpha_masked());
+        assert!((glass.transmission - 0.96).abs() < 1e-6);
+        assert!((glass.ior - 1.52).abs() < 1e-6);
+        assert!((glass.thickness - 0.65).abs() < 1e-6);
+        assert!((glass.clearcoat - 0.35).abs() < 1e-6);
+
+        let diamond = PhysicalMaterial::diamond();
+        assert!(diamond.is_transmissive());
+        assert!((diamond.ior - 2.42).abs() < 1e-6);
+        assert!((diamond.transmission - 0.98).abs() < 1e-6);
+        assert!((diamond.roughness - 0.04).abs() < 1e-6);
+        assert!((diamond.clearcoat - 1.0).abs() < 1e-6);
+
+        let velvet = PhysicalMaterial::velvet(0x3a0f2e, 0xff9ad5, 0.72);
+        assert!((velvet.sheen - 1.0).abs() < 1e-6);
+        assert!((velvet.sheen_roughness - 0.42).abs() < 1e-6);
+        assert!(velvet.sheen_color[0] > velvet.sheen_color[1]);
+
+        let custom = PhysicalMaterial::from_hex(0xffffff)
+            .with_ior(9.0)
+            .with_thickness(-2.0);
+        assert!((custom.ior - 2.5).abs() < 1e-6);
+        assert!(custom.thickness.abs() < 1e-6);
+
+        let csm_sun = DirectionalLight::default().with_csm(9, 80.0);
+        assert!(csm_sun.cast_shadow);
+        assert_eq!(csm_sun.csm_cascades, 4);
+        assert!((csm_sun.csm_max_distance - 80.0).abs() < 1e-6);
+
+        let min_csm = DirectionalLight::default().with_cascades(0);
+        assert_eq!(min_csm.csm_cascades, 1);
+
+        let pt_shadow = PointLight::new(Vec3::Y, 0xffe4b5, 8.0, 18.0)
+            .with_cast_shadow(true)
+            .with_shadow_bias(0.0045);
+        assert!(pt_shadow.cast_shadow);
+        assert!((pt_shadow.shadow_bias - 0.0045).abs() < 1e-6);
     }
 }

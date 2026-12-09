@@ -54,6 +54,8 @@ pub enum AssetError {
     MalformedJson(String),
     /// Malformed Wavefront `.obj` or `.mtl` directive or out-of-range face index.
     MalformedObj(String),
+    /// Malformed or truncated Radiance `.hdr` (`RGBE`) environment map.
+    MalformedHdr(String),
     /// Referenced glTF buffer index is missing, unresolved, or truncated.
     MissingBuffer(usize),
     /// Referenced glTF `bufferView` or `accessor` is out of bounds or uses an invalid layout.
@@ -70,6 +72,7 @@ impl fmt::Display for AssetError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported asset version: {v}"),
             Self::MalformedJson(msg) => write!(f, "malformed glTF JSON: {msg}"),
             Self::MalformedObj(msg) => write!(f, "malformed Wavefront OBJ/MTL: {msg}"),
+            Self::MalformedHdr(msg) => write!(f, "malformed Radiance HDR: {msg}"),
             Self::MissingBuffer(idx) => write!(f, "missing or truncated glTF buffer {idx}"),
             Self::InvalidAccessor(msg) => write!(f, "invalid glTF accessor/bufferView: {msg}"),
             Self::Base64(msg) => write!(f, "invalid base64 data: {msg}"),
@@ -1635,6 +1638,10 @@ pub struct ImportedMaterial {
     pub normal_texture: Option<usize>,
     /// Tangent-space normal perturbation multiplier (`normalTexture.scale`, defaults to `1.0`).
     pub normal_scale: f32,
+    /// Optional index into [`GltfAsset::textures`] for the linear red-channel `occlusionTexture`.
+    pub occlusion_texture: Option<usize>,
+    /// Ambient occlusion strength multiplier (`occlusionTexture.strength`, defaults to `1.0`).
+    pub occlusion_strength: f32,
     /// **Linear** RGB `emissiveFactor` (defaults to `[0.0, 0.0, 0.0]`).
     pub emissive_factor: [f32; 3],
     /// Optional index into [`GltfAsset::textures`] for the sRGB `emissiveTexture`.
@@ -1645,6 +1652,22 @@ pub struct ImportedMaterial {
     pub alpha_cutoff: f32,
     /// Disables backface culling when `true`.
     pub double_sided: bool,
+    /// `KHR_materials_clearcoat` lacquer factor in `0.0..=1.0` (defaults to `0.0`).
+    pub clearcoat_factor: f32,
+    /// `KHR_materials_clearcoat` perceptual roughness in `0.0..=1.0` (defaults to `0.08`).
+    pub clearcoat_roughness_factor: f32,
+    /// `KHR_materials_transmission` refractive transmission factor in `0.0..=1.0` (defaults to `0.0`).
+    pub transmission_factor: f32,
+    /// `KHR_materials_ior` dielectric index of refraction (defaults to `1.5`).
+    pub ior: f32,
+    /// `KHR_materials_volume` `thicknessFactor` (`>= 0.0`, defaults to `0.5`).
+    pub thickness_factor: f32,
+    /// `KHR_materials_sheen` intensity factor in `0.0..=1.0` (defaults to `0.0`).
+    pub sheen_factor: f32,
+    /// `KHR_materials_sheen` **linear** RGB `sheenColorFactor` (defaults to `[1.0, 1.0, 1.0]`).
+    pub sheen_color_factor: [f32; 3],
+    /// `KHR_materials_sheen` perceptual `sheenRoughnessFactor` in `0.0..=1.0` (defaults to `0.5`).
+    pub sheen_roughness_factor: f32,
 }
 
 impl Default for ImportedMaterial {
@@ -1666,11 +1689,21 @@ impl ImportedMaterial {
             metallic_roughness_texture: None,
             normal_texture: None,
             normal_scale: 1.0,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
             emissive_factor: [0.0, 0.0, 0.0],
             emissive_texture: None,
             alpha_mode: ImportedAlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
+            clearcoat_factor: 0.0,
+            clearcoat_roughness_factor: 0.08,
+            transmission_factor: 0.0,
+            ior: 1.5,
+            thickness_factor: 0.5,
+            sheen_factor: 0.0,
+            sheen_color_factor: [1.0, 1.0, 1.0],
+            sheen_roughness_factor: 0.5,
         }
     }
 
@@ -1749,6 +1782,58 @@ impl ImportedMaterial {
         self
     }
 
+    /// Binds `occlusionTexture` to glTF texture `index` with AO `strength` (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_occlusion_texture(mut self, index: usize, strength: f32) -> Self {
+        self.occlusion_texture = Some(index);
+        self.occlusion_strength = strength.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets `KHR_materials_clearcoat` factor and perceptual roughness.
+    #[inline]
+    #[must_use]
+    pub const fn with_clearcoat(mut self, factor: f32, roughness: f32) -> Self {
+        self.clearcoat_factor = factor.clamp(0.0, 1.0);
+        self.clearcoat_roughness_factor = roughness.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets `KHR_materials_transmission` refractive transmission factor (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_transmission(mut self, factor: f32) -> Self {
+        self.transmission_factor = factor.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets `KHR_materials_ior` index of refraction (`1.0..=2.5`).
+    #[inline]
+    #[must_use]
+    pub const fn with_ior(mut self, ior: f32) -> Self {
+        self.ior = ior.clamp(1.0, 2.5);
+        self
+    }
+
+    /// Sets `KHR_materials_volume` `thicknessFactor` (`>= 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_thickness(mut self, thickness: f32) -> Self {
+        self.thickness_factor = if thickness > 0.0 { thickness } else { 0.0 };
+        self
+    }
+
+    /// Sets `KHR_materials_sheen` intensity, **linear** RGB color, and perceptual roughness.
+    #[inline]
+    #[must_use]
+    pub const fn with_sheen(mut self, factor: f32, color: [f32; 3], roughness: f32) -> Self {
+        self.sheen_factor = factor.clamp(0.0, 1.0);
+        self.sheen_color_factor = color;
+        self.sheen_roughness_factor = roughness.clamp(0.0, 1.0);
+        self
+    }
+
     /// Converts this glTF PBR material into Relic's [`StandardMaterial`], binding scene [`TextureId`]s.
     pub fn to_standard_material(&self, textures: &[Option<TextureId>]) -> StandardMaterial {
         let color = [
@@ -1766,10 +1851,29 @@ impl ImportedMaterial {
         let mut mat = StandardMaterial::new(color, metallic, roughness)
             .with_emissive(emissive)
             .with_double_sided(self.double_sided)
-            .with_normal_scale(self.normal_scale);
+            .with_normal_scale(self.normal_scale)
+            .with_ao_intensity(self.occlusion_strength)
+            .with_clearcoat(self.clearcoat_factor, self.clearcoat_roughness_factor)
+            .with_transmission(self.transmission_factor, self.ior)
+            .with_thickness(self.thickness_factor)
+            .with_sheen_linear(
+                self.sheen_factor,
+                self.sheen_roughness_factor,
+                [
+                    self.sheen_color_factor[0].max(0.0),
+                    self.sheen_color_factor[1].max(0.0),
+                    self.sheen_color_factor[2].max(0.0),
+                ],
+            );
 
-        if self.alpha_mode == ImportedAlphaMode::Blend {
-            mat = mat.transparent(self.base_color_factor[3].clamp(0.0, 1.0));
+        match self.alpha_mode {
+            ImportedAlphaMode::Opaque => {}
+            ImportedAlphaMode::Mask => {
+                mat = mat.with_alpha_cutoff(self.alpha_cutoff);
+            }
+            ImportedAlphaMode::Blend => {
+                mat = mat.transparent(self.base_color_factor[3].clamp(0.0, 1.0));
+            }
         }
 
         if let Some(id) = self
@@ -1789,6 +1893,12 @@ impl ImportedMaterial {
             .and_then(|i| textures.get(i).copied().flatten())
         {
             mat.normal_map = Some(id);
+        }
+        if let Some(id) = self
+            .occlusion_texture
+            .and_then(|i| textures.get(i).copied().flatten())
+        {
+            mat.ao_map = Some(id);
         }
         if let Some(id) = self
             .emissive_texture
@@ -3602,6 +3712,12 @@ fn decode_gltf_root(
                     mat.normal_scale = scale;
                 }
             }
+            if let Some(ot) = m_obj.get("occlusionTexture") {
+                mat.occlusion_texture = ot.get("index").and_then(JsonValue::as_usize);
+                if let Some(strength) = ot.get("strength").and_then(JsonValue::as_f32) {
+                    mat.occlusion_strength = strength.clamp(0.0, 1.0);
+                }
+            }
             if let Some(ef) = m_obj.get("emissiveFactor") {
                 mat.emissive_factor =
                     json_f32_array::<3>(ef, &format!("materials[{mi}].emissiveFactor"))?;
@@ -3627,11 +3743,77 @@ fn decode_gltf_root(
             if let Some(ds) = m_obj.get("doubleSided").and_then(JsonValue::as_bool) {
                 mat.double_sided = ds;
             }
+            if let Some(exts) = m_obj.get("extensions") {
+                if let Some(cc) = exts.get("KHR_materials_clearcoat") {
+                    mat.clearcoat_factor = cc
+                        .get("clearcoatFactor")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    mat.clearcoat_roughness_factor = cc
+                        .get("clearcoatRoughnessFactor")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                }
+                if let Some(tr) = exts.get("KHR_materials_transmission") {
+                    mat.transmission_factor = tr
+                        .get("transmissionFactor")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                }
+                if let Some(ior_ext) = exts.get("KHR_materials_ior") {
+                    let parsed_ior = ior_ext
+                        .get("ior")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(1.5);
+                    mat.ior = parsed_ior.clamp(1.0, 2.5);
+                }
+                if let Some(vol) = exts.get("KHR_materials_volume") {
+                    mat.thickness_factor = vol
+                        .get("thicknessFactor")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                }
+                if let Some(sh) = exts.get("KHR_materials_sheen") {
+                    let explicit_factor = sh.get("sheenFactor").and_then(JsonValue::as_f32);
+                    if let Some(scf_val) = sh.get("sheenColorFactor") {
+                        let scf = json_f32_array::<3>(
+                            scf_val,
+                            &format!(
+                                "materials[{mi}].extensions.KHR_materials_sheen.sheenColorFactor"
+                            ),
+                        )?;
+                        let max_c = scf[0].max(scf[1]).max(scf[2]).max(0.0);
+                        mat.sheen_color_factor = scf;
+                        mat.sheen_factor = explicit_factor
+                            .unwrap_or(if max_c > 1e-6 { 1.0 } else { 0.0 })
+                            .clamp(0.0, 1.0);
+                    } else {
+                        mat.sheen_color_factor = [0.0, 0.0, 0.0];
+                        if let Some(sf) = explicit_factor {
+                            mat.sheen_factor = sf.clamp(0.0, 1.0);
+                            if mat.sheen_factor > 1e-6 {
+                                mat.sheen_color_factor = [1.0, 1.0, 1.0];
+                            }
+                        } else {
+                            mat.sheen_factor = 0.0;
+                        }
+                    }
+                    mat.sheen_roughness_factor = sh
+                        .get("sheenRoughnessFactor")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                }
+            }
             materials.push(mat);
         }
     }
 
-    // Mark textures referenced solely as linear data maps (normal / metallicRoughness) with `srgb = false`.
+    // Mark textures referenced solely as linear data maps (normal / metallicRoughness / occlusion) with `srgb = false`.
     let mut used_srgb = vec![false; textures.len()];
     let mut used_linear = vec![false; textures.len()];
     for m in &materials {
@@ -3643,9 +3825,13 @@ fn decode_gltf_root(
                 *slot = true;
             }
         }
-        for idx in [m.normal_texture, m.metallic_roughness_texture]
-            .into_iter()
-            .flatten()
+        for idx in [
+            m.normal_texture,
+            m.metallic_roughness_texture,
+            m.occlusion_texture,
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Some(slot) = used_linear.get_mut(idx) {
                 *slot = true;
@@ -4466,12 +4652,16 @@ impl GlbBuilder {
         name: impl Into<String>,
         mat: &StandardMaterial,
     ) -> usize {
-        let alpha_mode = if mat.blend_mode == BlendMode::Alpha || mat.opacity < 0.999 {
+        let alpha_mode = if mat.blend_mode == BlendMode::Alpha
+            || (mat.opacity < 0.999 && !mat.is_alpha_masked())
+        {
             ImportedAlphaMode::Blend
+        } else if mat.is_alpha_masked() {
+            ImportedAlphaMode::Mask
         } else {
             ImportedAlphaMode::Opaque
         };
-        let imported = ImportedMaterial::new(name)
+        let mut imported = ImportedMaterial::new(name)
             .with_base_color([mat.color[0], mat.color[1], mat.color[2], mat.opacity])
             .with_metallic_roughness(mat.metallic, mat.roughness)
             .with_emissive(
@@ -4483,7 +4673,16 @@ impl GlbBuilder {
                 None,
             )
             .with_alpha_mode(alpha_mode)
-            .with_double_sided(mat.double_sided);
+            .with_double_sided(mat.double_sided)
+            .with_clearcoat(mat.clearcoat, mat.clearcoat_roughness)
+            .with_transmission(mat.transmission)
+            .with_ior(mat.ior)
+            .with_thickness(mat.thickness)
+            .with_sheen(mat.sheen, mat.sheen_color, mat.sheen_roughness);
+        imported.occlusion_strength = mat.ao_intensity;
+        if alpha_mode == ImportedAlphaMode::Mask {
+            imported = imported.with_alpha_cutoff(mat.alpha_cutoff);
+        }
         self.add_material(imported)
     }
 
@@ -4791,8 +4990,53 @@ impl GlbBuilder {
                     fmt_json_f32(mat.normal_scale)
                 ));
             }
+            if let Some(idx) = mat.occlusion_texture {
+                m_fields.push(format!(
+                    "\"occlusionTexture\":{{\"index\":{idx},\"strength\":{}}}",
+                    fmt_json_f32(mat.occlusion_strength)
+                ));
+            }
             if let Some(idx) = mat.emissive_texture {
                 m_fields.push(format!("\"emissiveTexture\":{{\"index\":{idx}}}"));
+            }
+            let mut ext_fields = Vec::new();
+            if mat.clearcoat_factor > 1e-6 {
+                ext_fields.push(format!(
+                    "\"KHR_materials_clearcoat\":{{\"clearcoatFactor\":{},\"clearcoatRoughnessFactor\":{}}}",
+                    fmt_json_f32(mat.clearcoat_factor),
+                    fmt_json_f32(mat.clearcoat_roughness_factor),
+                ));
+            }
+            if mat.transmission_factor > 1e-6 {
+                ext_fields.push(format!(
+                    "\"KHR_materials_transmission\":{{\"transmissionFactor\":{}}}",
+                    fmt_json_f32(mat.transmission_factor),
+                ));
+                ext_fields.push(format!(
+                    "\"KHR_materials_volume\":{{\"thicknessFactor\":{}}}",
+                    fmt_json_f32(mat.thickness_factor),
+                ));
+            }
+            if (mat.ior - 1.5).abs() > 1e-5 {
+                ext_fields.push(format!(
+                    "\"KHR_materials_ior\":{{\"ior\":{}}}",
+                    fmt_json_f32(mat.ior),
+                ));
+            }
+            if mat.sheen_factor > 1e-6 {
+                let scaled_sheen = [
+                    mat.sheen_color_factor[0] * mat.sheen_factor,
+                    mat.sheen_color_factor[1] * mat.sheen_factor,
+                    mat.sheen_color_factor[2] * mat.sheen_factor,
+                ];
+                ext_fields.push(format!(
+                    "\"KHR_materials_sheen\":{{\"sheenColorFactor\":{},\"sheenRoughnessFactor\":{}}}",
+                    fmt_json_f32_slice(&scaled_sheen),
+                    fmt_json_f32(mat.sheen_roughness_factor),
+                ));
+            }
+            if !ext_fields.is_empty() {
+                m_fields.push(format!("\"extensions\":{{{}}}", ext_fields.join(",")));
             }
             materials_json.push(format!("{{{}}}", m_fields.join(",")));
         }
@@ -5957,5 +6201,102 @@ mod tests {
         // Unskinned morphed + Step-scaled orb at x=-3.0 grew top face from y=0.3 -> (0.3 + 1.0)*1.5 = 1.95!
         let stretched_orb_ray = Ray::new(Vec3::new(-3.0, 1.7, 5.0), Vec3::NEG_Z);
         assert_eq!(scene.pick(&stretched_orb_ray).map(|h| h.tag), Some(orb_id));
+    }
+
+    #[test]
+    fn gltf_mask_alpha_cutoff_occlusion_texture_and_physical_khr_extensions_parse_and_bind() {
+        // Two 1x1 raw RGBA8 data-URI textures: index 0 = sRGB baseColor, index 1 = linear AO map.
+        let tex_a = encode_raw_rgba8_image(&Texture2D::solid_rgba8([200, 220, 255, 255], true));
+        let tex_ao = encode_raw_rgba8_image(&Texture2D::solid_rgba8([128, 128, 128, 255], false));
+        let uri_a = format!("data:image/x-rgba8;base64,{}", encode_base64(&tex_a));
+        let uri_ao = format!("data:image/x-rgba8;base64,{}", encode_base64(&tex_ao));
+
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "images": [
+                    {{ "uri": "{uri_a}", "mimeType": "image/x-rgba8" }},
+                    {{ "uri": "{uri_ao}", "mimeType": "image/x-rgba8" }}
+                ],
+                "textures": [
+                    {{ "source": 0 }},
+                    {{ "source": 1 }}
+                ],
+                "materials": [
+                    {{
+                        "name": "FoliageCutoutClearcoat",
+                        "pbrMetallicRoughness": {{
+                            "baseColorFactor": [0.4, 0.85, 0.35, 1.0],
+                            "baseColorTexture": {{ "index": 0 }},
+                            "metallicFactor": 0.0,
+                            "roughnessFactor": 0.32
+                        }},
+                        "occlusionTexture": {{ "index": 1, "strength": 0.65 }},
+                        "alphaMode": "MASK",
+                        "alphaCutoff": 0.4,
+                        "doubleSided": true,
+                        "extensions": {{
+                            "KHR_materials_clearcoat": {{
+                                "clearcoatFactor": 0.9,
+                                "clearcoatRoughnessFactor": 0.07
+                            }}
+                        }}
+                    }},
+                    {{
+                        "name": "CrystalSheenGlass",
+                        "pbrMetallicRoughness": {{
+                            "baseColorFactor": [0.9, 0.95, 1.0, 1.0],
+                            "metallicFactor": 0.0,
+                            "roughnessFactor": 0.06
+                        }},
+                        "alphaMode": "MASK",
+                        "extensions": {{
+                            "KHR_materials_transmission": {{ "transmissionFactor": 0.95 }},
+                            "KHR_materials_ior": {{ "ior": 1.62 }},
+                            "KHR_materials_volume": {{ "thicknessFactor": 0.85 }},
+                            "KHR_materials_sheen": {{
+                                "sheenColorFactor": [0.75, 0.35, 0.55],
+                                "sheenRoughnessFactor": 0.38
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#
+        );
+
+        let asset = parse_gltf(&json).expect("parse glTF physical + MASK materials");
+        assert_eq!(asset.materials.len(), 2);
+
+        // Texture 0 (`baseColorTexture`) stays sRGB; Texture 1 (`occlusionTexture`) is linear!
+        assert!(asset.textures[0].texture.as_ref().expect("tex0").srgb());
+        assert!(!asset.textures[1].texture.as_ref().expect("tex1").srgb());
+
+        let tex_ids = [Some(TextureId::from_raw(10)), Some(TextureId::from_raw(11))];
+
+        let m0 = asset.materials[0].to_standard_material(&tex_ids);
+        assert_eq!(m0.blend_mode, BlendMode::Opaque);
+        assert!(m0.depth_write);
+        assert!(m0.double_sided);
+        assert!(!m0.is_transparent());
+        assert!(m0.is_alpha_masked());
+        assert!((m0.alpha_cutoff - 0.4).abs() < 1e-6);
+        assert_eq!(m0.albedo_map, Some(TextureId::from_raw(10)));
+        assert_eq!(m0.ao_map, Some(TextureId::from_raw(11)));
+        assert!((m0.ao_intensity - 0.65).abs() < 1e-6);
+        assert!((m0.clearcoat - 0.9).abs() < 1e-6);
+        assert!((m0.clearcoat_roughness - 0.07).abs() < 1e-6);
+
+        let m1 = asset.materials[1].to_standard_material(&tex_ids);
+        // Omitted `alphaCutoff` defaults to 0.5 per glTF 2.0 specification!
+        assert!((m1.alpha_cutoff - 0.5).abs() < 1e-6);
+        assert!(m1.is_transmissive());
+        assert!((m1.transmission - 0.95).abs() < 1e-6);
+        assert!((m1.ior - 1.62).abs() < 1e-6);
+        assert!((m1.thickness - 0.85).abs() < 1e-6);
+        assert!((m1.sheen - 1.0).abs() < 1e-6);
+        assert!((m1.sheen_color[0] - 0.75).abs() < 1e-6);
+        assert!((m1.sheen_color[1] - 0.35).abs() < 1e-6);
+        assert!((m1.sheen_color[2] - 0.55).abs() < 1e-6);
+        assert!((m1.sheen_roughness - 0.38).abs() < 1e-6);
     }
 }

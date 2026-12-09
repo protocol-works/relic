@@ -10,7 +10,7 @@
 //! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
-//! * [`StandardMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] — PBR & custom shader appearance.
+//! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/sheen, HDR IBL & custom shader appearance.
 //! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
@@ -52,6 +52,7 @@ pub mod bvh;
 pub mod camera;
 pub mod color;
 pub mod cull;
+pub mod environment;
 pub mod geometry;
 pub mod lod;
 pub mod material;
@@ -79,6 +80,10 @@ pub use assets::{
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
+pub use environment::{
+    EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path, parse_hdr,
+    write_hdr,
+};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
@@ -86,8 +91,9 @@ pub use geometry::{
 };
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
-    AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material, PointLight,
-    ShaderMaterial, SpotLight, StandardMaterial,
+    AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,
+    MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
+    StandardMaterial,
 };
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
