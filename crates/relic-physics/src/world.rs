@@ -1,0 +1,1858 @@
+//! Deterministic rigid-body simulation container ([`PhysicsWorld`]): fixed-substep semi-implicit
+//! Euler integration, sweep-and-prune broadphase, PGS contact & joint solving, spatial queries,
+//! collide-and-slide character movement, raycast vehicle suspension, and [`relic_core::Scene`] sync.
+
+use std::sync::Arc;
+
+use glam::{Quat, Vec3};
+use relic_core::{Aabb, MeshData, Ray, Scene};
+
+use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
+use crate::bvh::TriMeshBvh;
+use crate::collide::{
+    BROADPHASE_AABB_MARGIN, BroadphaseProxy, ContactManifold, ShapeQueryRef, collide_shapes_into,
+    sweep_and_prune,
+};
+use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
+use crate::query::{
+    CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample, raycast_shape,
+    sweep_sphere_shape,
+};
+use crate::solver::{
+    BodyArenaAccess, WarmStartCache, pre_step_contacts, propagate_wake_across_links,
+    solve_contacts_position_iteration, solve_contacts_velocity_iteration, store_warm_cache,
+    update_island_sleeping,
+};
+
+#[derive(Clone, Debug)]
+struct BodySlot {
+    body: RigidBody,
+    trimesh_cache: Option<(Arc<MeshData>, usize, usize, Arc<TriMeshBvh>)>,
+}
+
+impl BodySlot {
+    fn new(mut body: RigidBody) -> Self {
+        body.rotation = normalize_quat_safe(body.rotation);
+        let trimesh_cache = build_slot_bvh(&body.shape);
+        Self {
+            body,
+            trimesh_cache,
+        }
+    }
+
+    fn refresh_bvh_if_needed(&mut self) {
+        match &self.body.shape {
+            PhysicsShape::TriMesh { mesh, .. } => {
+                let valid = self
+                    .trimesh_cache
+                    .as_ref()
+                    .is_some_and(|(m, vlen, ilen, _)| {
+                        Arc::ptr_eq(m, mesh)
+                            && *vlen == mesh.vertices.len()
+                            && *ilen == mesh.indices.len()
+                    });
+                if !valid {
+                    self.trimesh_cache = Some((
+                        Arc::clone(mesh),
+                        mesh.vertices.len(),
+                        mesh.indices.len(),
+                        Arc::new(TriMeshBvh::from_mesh(mesh)),
+                    ));
+                }
+            }
+            _ => {
+                self.trimesh_cache = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn valid_cached_bvh(&self) -> Option<&TriMeshBvh> {
+        let PhysicsShape::TriMesh { mesh, .. } = &self.body.shape else {
+            return None;
+        };
+        let (cached_mesh, vlen, ilen, bvh) = self.trimesh_cache.as_ref()?;
+        if Arc::ptr_eq(cached_mesh, mesh)
+            && *vlen == mesh.vertices.len()
+            && *ilen == mesh.indices.len()
+        {
+            Some(bvh.as_ref())
+        } else {
+            None
+        }
+    }
+}
+
+fn build_slot_bvh(shape: &PhysicsShape) -> Option<(Arc<MeshData>, usize, usize, Arc<TriMeshBvh>)> {
+    if let PhysicsShape::TriMesh { mesh, .. } = shape {
+        Some((
+            Arc::clone(mesh),
+            mesh.vertices.len(),
+            mesh.indices.len(),
+            Arc::new(TriMeshBvh::from_mesh(mesh)),
+        ))
+    } else {
+        None
+    }
+}
+
+struct SlotArena<'a>(&'a mut [Option<BodySlot>]);
+
+impl BodyArenaAccess for SlotArena<'_> {
+    #[inline]
+    fn get_body(&self, id: RigidBodyId) -> Option<&RigidBody> {
+        self.0.get(id.index())?.as_ref().map(|s| &s.body)
+    }
+
+    #[inline]
+    fn get_body_mut(&mut self, id: RigidBodyId) -> Option<&mut RigidBody> {
+        self.0.get_mut(id.index())?.as_mut().map(|s| &mut s.body)
+    }
+
+    #[inline]
+    fn get_pair_mut(
+        &mut self,
+        a: RigidBodyId,
+        b: RigidBodyId,
+    ) -> Option<(&mut RigidBody, &mut RigidBody)> {
+        let ia = a.index();
+        let ib = b.index();
+        if ia == ib {
+            return None;
+        }
+        if ia < ib {
+            let (left, right) = self.0.split_at_mut(ib);
+            let sa = left.get_mut(ia)?.as_mut()?;
+            let sb = right.first_mut()?.as_mut()?;
+            Some((&mut sa.body, &mut sb.body))
+        } else {
+            let (left, right) = self.0.split_at_mut(ia);
+            let sb = left.get_mut(ib)?.as_mut()?;
+            let sa = right.first_mut()?.as_mut()?;
+            Some((&mut sa.body, &mut sb.body))
+        }
+    }
+}
+
+/// Deterministic 3D rigid-body physics world.
+///
+/// Stepping with identical `dt` sequences produces bit-identical positions, orientations, and
+/// velocities on every run (no wall-clock reads, no global state, no randomized hash iteration).
+#[derive(Clone, Debug)]
+pub struct PhysicsWorld {
+    /// Uniform world gravity acceleration in units/s² (`(0.0, -9.81, 0.0)` by default).
+    pub gravity: Vec3,
+    /// Target maximum integration substep duration in seconds (`1.0 / 240.0` by default).
+    pub fixed_dt: f32,
+    /// Maximum number of substeps executed in a single [`Self::step`] call (`8` by default).
+    pub max_substeps: u32,
+    /// Number of sequential-impulse velocity solver iterations per substep (`10` by default).
+    pub velocity_iterations: u32,
+    /// Number of nonlinear position-projection iterations per substep (`4` by default).
+    pub position_iterations: u32,
+
+    slots: Vec<Option<BodySlot>>,
+    live_bodies: usize,
+    joints: Vec<Option<StoredJoint>>,
+    live_joints: usize,
+    manifolds: Vec<ContactManifold>,
+    warm_cache: WarmStartCache,
+}
+
+impl Default for PhysicsWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhysicsWorld {
+    /// Creates an empty physics world with Earth gravity `(0.0, -9.81, 0.0)`, `fixed_dt = 1/240 s`,
+    /// `max_substeps = 8`, `velocity_iterations = 10`, and `position_iterations = 4`.
+    pub fn new() -> Self {
+        Self {
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            fixed_dt: 1.0 / 240.0,
+            max_substeps: 8,
+            velocity_iterations: 10,
+            position_iterations: 4,
+            slots: Vec::new(),
+            live_bodies: 0,
+            joints: Vec::new(),
+            live_joints: 0,
+            manifolds: Vec::new(),
+            warm_cache: WarmStartCache::new(),
+        }
+    }
+
+    /// Replaces world gravity acceleration.
+    #[inline]
+    #[must_use]
+    pub fn with_gravity(mut self, gravity: Vec3) -> Self {
+        self.gravity = gravity;
+        self
+    }
+
+    /// Replaces the target fixed substep duration (`> 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn with_fixed_dt(mut self, fixed_dt: f32) -> Self {
+        self.fixed_dt = fixed_dt.max(1e-5);
+        self
+    }
+
+    /// Replaces the maximum substep cap per [`Self::step`] call (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn with_max_substeps(mut self, max_substeps: u32) -> Self {
+        self.max_substeps = max_substeps.max(1);
+        self
+    }
+
+    /// Replaces `(velocity_iterations, position_iterations)` per substep.
+    #[inline]
+    #[must_use]
+    pub fn with_solver_iterations(
+        mut self,
+        velocity_iterations: u32,
+        position_iterations: u32,
+    ) -> Self {
+        self.velocity_iterations = velocity_iterations.max(1);
+        self.position_iterations = position_iterations;
+        self
+    }
+
+    /// Inserts a [`RigidBody`] into the world and returns its [`RigidBodyId`].
+    pub fn add_body(&mut self, body: RigidBody) -> RigidBodyId {
+        let id = RigidBodyId(self.slots.len() as u32);
+        self.slots.push(Some(BodySlot::new(body)));
+        self.live_bodies += 1;
+        id
+    }
+
+    /// Looks up a [`RigidBody`] by [`RigidBodyId`].
+    #[inline]
+    pub fn body(&self, id: RigidBodyId) -> Option<&RigidBody> {
+        self.slots.get(id.index())?.as_ref().map(|s| &s.body)
+    }
+
+    /// Mutable access to a [`RigidBody`] by [`RigidBodyId`].
+    #[inline]
+    pub fn body_mut(&mut self, id: RigidBodyId) -> Option<&mut RigidBody> {
+        self.slots
+            .get_mut(id.index())?
+            .as_mut()
+            .map(|s| &mut s.body)
+    }
+
+    /// Removes a [`RigidBody`] (along with any joints or cached contacts attached to it), waking
+    /// neighbors that were resting against it.
+    pub fn remove_body(&mut self, id: RigidBodyId) -> Option<RigidBody> {
+        let slot = self.slots.get_mut(id.index())?.take()?;
+        self.live_bodies = self.live_bodies.saturating_sub(1);
+
+        // Wake any neighbor that had a cached or active contact/joint with `id`.
+        let mut neighbors_to_wake = Vec::new();
+        for &(a, b) in self.warm_cache.keys() {
+            if a == id {
+                neighbors_to_wake.push(b);
+            } else if b == id {
+                neighbors_to_wake.push(a);
+            }
+        }
+        for m in &self.manifolds {
+            if m.body_a == id {
+                neighbors_to_wake.push(m.body_b);
+            } else if m.body_b == id {
+                neighbors_to_wake.push(m.body_a);
+            }
+        }
+        for j_opt in &mut self.joints {
+            if let Some(j) = j_opt {
+                let (ja, jb) = j.bodies();
+                if ja == id || jb == id {
+                    let other = if ja == id { jb } else { ja };
+                    neighbors_to_wake.push(other);
+                    *j_opt = None;
+                    self.live_joints = self.live_joints.saturating_sub(1);
+                }
+            }
+        }
+        for nid in neighbors_to_wake {
+            if let Some(nb) = self.body_mut(nid) {
+                nb.wake_up();
+            }
+        }
+
+        self.manifolds.retain(|m| m.body_a != id && m.body_b != id);
+        self.warm_cache.retain(|&(a, b), _| a != id && b != id);
+
+        Some(slot.body)
+    }
+
+    /// Iterates `(id, &RigidBody)` over all live bodies in deterministic ascending [`RigidBodyId`] order.
+    pub fn bodies(&self) -> impl Iterator<Item = (RigidBodyId, &RigidBody)> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|s| (RigidBodyId(i as u32), &s.body)))
+    }
+
+    /// Iterates `(id, &mut RigidBody)` over all live bodies in deterministic ascending [`RigidBodyId`] order.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = (RigidBodyId, &mut RigidBody)> + '_ {
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_mut().map(|s| (RigidBodyId(i as u32), &mut s.body)))
+    }
+
+    /// Number of live rigid bodies currently in the world.
+    #[inline]
+    pub fn body_count(&self) -> usize {
+        self.live_bodies
+    }
+
+    /// Attaches a [`DistanceJoint`] between two bodies and returns its [`JointId`].
+    pub fn add_distance_joint(&mut self, joint: DistanceJoint) -> JointId {
+        if let Some(b) = self.body_mut(joint.body_a) {
+            b.wake_up();
+        }
+        if let Some(b) = self.body_mut(joint.body_b) {
+            b.wake_up();
+        }
+        let id = JointId(self.joints.len() as u32);
+        self.joints.push(Some(StoredJoint::new_distance(joint)));
+        self.live_joints += 1;
+        id
+    }
+
+    /// Attaches a [`HingeJoint`] between two bodies (capturing their current relative orientation
+    /// as `0.0` twist angle) and returns its [`JointId`].
+    pub fn add_hinge_joint(&mut self, joint: HingeJoint) -> JointId {
+        let rot_a = self
+            .body(joint.body_a)
+            .map_or(Quat::IDENTITY, |b| b.rotation);
+        let rot_b = self
+            .body(joint.body_b)
+            .map_or(Quat::IDENTITY, |b| b.rotation);
+        if let Some(b) = self.body_mut(joint.body_a) {
+            b.wake_up();
+        }
+        if let Some(b) = self.body_mut(joint.body_b) {
+            b.wake_up();
+        }
+        let id = JointId(self.joints.len() as u32);
+        self.joints
+            .push(Some(StoredJoint::new_hinge(joint, rot_a, rot_b)));
+        self.live_joints += 1;
+        id
+    }
+
+    /// Removes a joint by [`JointId`], returning `true` if it was present.
+    pub fn remove_joint(&mut self, id: JointId) -> bool {
+        let Some(slot) = self.joints.get_mut(id.index()) else {
+            return false;
+        };
+        if let Some(j) = slot.take() {
+            self.live_joints = self.live_joints.saturating_sub(1);
+            let (a, b) = j.bodies();
+            if let Some(ba) = self.body_mut(a) {
+                ba.wake_up();
+            }
+            if let Some(bb) = self.body_mut(b) {
+                bb.wake_up();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of live joints currently in the world.
+    #[inline]
+    pub fn joint_count(&self) -> usize {
+        self.live_joints
+    }
+
+    /// Total number of active contact points generated during the most recent substep.
+    #[inline]
+    pub fn active_contact_count(&self) -> usize {
+        self.manifolds.iter().map(|m| m.points.len()).sum()
+    }
+
+    /// Active [`ContactManifold`]s from the most recent substep.
+    #[inline]
+    pub fn contact_manifolds(&self) -> &[ContactManifold] {
+        &self.manifolds
+    }
+
+    /// Advances the simulation by `dt` seconds using fixed substeps (`<= self.fixed_dt`, capped at
+    /// `self.max_substeps`) and returns the number of substeps executed.
+    pub fn step(&mut self, dt: f32) -> u32 {
+        if !dt.is_finite() || dt <= 0.0 {
+            return 0;
+        }
+        let fixed_dt = self.fixed_dt.max(1e-5);
+        let max_substeps = self.max_substeps.max(1);
+        let max_total_dt = fixed_dt * (max_substeps as f32);
+        let clamped_dt = dt.min(max_total_dt);
+        let substeps = (((clamped_dt / fixed_dt) - 1e-5).ceil().max(1.0) as u32).min(max_substeps);
+        let h = clamped_dt / (substeps as f32);
+
+        for slot in self.slots.iter_mut().flatten() {
+            slot.refresh_bvh_if_needed();
+        }
+
+        for _ in 0..substeps {
+            self.step_substep(h);
+        }
+
+        // Clear external force and torque accumulators after integrating across all substeps of `dt`.
+        for slot in self.slots.iter_mut().flatten() {
+            slot.body.force_accum = Vec3::ZERO;
+            slot.body.torque_accum = Vec3::ZERO;
+        }
+
+        substeps
+    }
+
+    fn step_substep(&mut self, h: f32) {
+        // 1. Semi-implicit Euler velocity integration & exponential damping.
+        for slot in self.slots.iter_mut().flatten() {
+            let b = &mut slot.body;
+            b.rotation = normalize_quat_safe(b.rotation);
+            if b.body_type == BodyType::Dynamic && !b.sleeping {
+                let inv_m = b.inv_mass();
+                if inv_m > 0.0 {
+                    let lin_acc = self.gravity * b.gravity_scale + b.force_accum * inv_m;
+                    b.linear_velocity += lin_acc * h;
+                    b.angular_velocity += (b.world_inv_inertia() * b.torque_accum) * h;
+
+                    let lin_damp = (-b.linear_damping.max(0.0) * h).exp();
+                    let ang_damp = (-b.angular_damping.max(0.0) * h).exp();
+                    b.linear_velocity *= lin_damp;
+                    b.angular_velocity *= ang_damp;
+                }
+            }
+        }
+
+        // 2. Deterministic `+X` sweep-and-prune broadphase + narrowphase contact generation.
+        let mut proxies = Vec::with_capacity(self.live_bodies);
+        let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
+        for (i, slot_opt) in self.slots.iter().enumerate() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let mut aabb = slot.body.world_aabb();
+            aabb.min -= margin;
+            aabb.max += margin;
+            proxies.push(BroadphaseProxy {
+                id: RigidBodyId(i as u32),
+                body_type: slot.body.body_type,
+                sleeping: slot.body.sleeping,
+                aabb,
+            });
+        }
+
+        let mut candidate_pairs = Vec::new();
+        sweep_and_prune(&mut proxies, &mut candidate_pairs);
+
+        self.manifolds.clear();
+        for &(id_a, id_b) in &candidate_pairs {
+            let pair_disabled = self.joints.iter().flatten().any(|j| {
+                if !j.disables_collision() {
+                    return false;
+                }
+                let (ja, jb) = j.bodies();
+                (ja == id_a && jb == id_b) || (ja == id_b && jb == id_a)
+            });
+            if pair_disabled {
+                continue;
+            }
+            let (Some(sa), Some(sb)) = (
+                self.slots.get(id_a.index()).and_then(Option::as_ref),
+                self.slots.get(id_b.index()).and_then(Option::as_ref),
+            ) else {
+                continue;
+            };
+            collide_shapes_into(
+                ShapeQueryRef {
+                    id: id_a,
+                    shape: &sa.body.shape,
+                    pos: sa.body.position,
+                    rot: sa.body.rotation,
+                    bvh: sa.valid_cached_bvh(),
+                },
+                ShapeQueryRef {
+                    id: id_b,
+                    shape: &sb.body.shape,
+                    pos: sb.body.position,
+                    rot: sb.body.rotation,
+                    bvh: sb.valid_cached_bvh(),
+                },
+                &mut self.manifolds,
+            );
+        }
+
+        // 3. Propagate wake across active contacts and joints.
+        let contact_pairs: Vec<(RigidBodyId, RigidBodyId)> = self
+            .manifolds
+            .iter()
+            .map(|m| (m.body_a, m.body_b))
+            .collect();
+        let joint_pairs: Vec<(RigidBodyId, RigidBodyId)> = self
+            .joints
+            .iter()
+            .flatten()
+            .map(StoredJoint::bodies)
+            .collect();
+
+        {
+            let mut arena = SlotArena(&mut self.slots);
+            propagate_wake_across_links(arena.0.len(), &contact_pairs, &joint_pairs, &mut arena);
+        }
+
+        // 4. Pre-step contacts (warm-starting) and joints.
+        let mut prepared_contacts = {
+            let mut arena = SlotArena(&mut self.slots);
+            pre_step_contacts(&self.manifolds, &self.warm_cache, &mut arena)
+        };
+
+        for joint in self.joints.iter_mut().flatten() {
+            let (ja, jb) = joint.bodies();
+            let (Some(sa), Some(sb)) = (
+                self.slots.get(ja.index()).and_then(Option::as_ref),
+                self.slots.get(jb.index()).and_then(Option::as_ref),
+            ) else {
+                continue;
+            };
+            joint.pre_step(&sa.body, &sb.body);
+        }
+
+        // 5. Iterative Projected Gauss-Seidel velocity solver.
+        let vel_iters = self.velocity_iterations.max(1);
+        for iter in 0..vel_iters {
+            {
+                let mut arena = SlotArena(&mut self.slots);
+                for joint in self.joints.iter_mut().flatten() {
+                    let (ja, jb) = joint.bodies();
+                    if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
+                        joint.solve_velocity(ba, bb, h);
+                    }
+                }
+            }
+            {
+                let mut arena = SlotArena(&mut self.slots);
+                solve_contacts_velocity_iteration(
+                    &mut prepared_contacts,
+                    &mut arena,
+                    iter % 2 == 1,
+                );
+            }
+        }
+
+        // Preserve warm-start cache for sleeping pairs while updating active pairs.
+        let mut sleeping_warm = Vec::new();
+        for (&(a, b), entries) in &self.warm_cache {
+            let a_asleep_or_static = self
+                .body(a)
+                .is_some_and(|ba| ba.sleeping || ba.body_type != BodyType::Dynamic);
+            let b_asleep_or_static = self
+                .body(b)
+                .is_some_and(|bb| bb.sleeping || bb.body_type != BodyType::Dynamic);
+            if a_asleep_or_static && b_asleep_or_static {
+                sleeping_warm.push(((a, b), entries.clone()));
+            }
+        }
+        store_warm_cache(&prepared_contacts, &mut self.warm_cache);
+        for (pair, entries) in sleeping_warm {
+            self.warm_cache.entry(pair).or_insert(entries);
+        }
+
+        // 6. Position and quaternion orientation integration (`dq = 0.5 * Quat(w, 0) * q`).
+        for slot in self.slots.iter_mut().flatten() {
+            let b = &mut slot.body;
+            match b.body_type {
+                BodyType::Dynamic if !b.sleeping => {
+                    b.position += b.linear_velocity * h;
+                    let w = b.angular_velocity;
+                    let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rotation;
+                    b.rotation = normalize_quat_safe(b.rotation + dq * (0.5 * h));
+                }
+                BodyType::Kinematic => {
+                    b.position += b.linear_velocity * h;
+                    let w = b.angular_velocity;
+                    let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rotation;
+                    b.rotation = normalize_quat_safe(b.rotation + dq * (0.5 * h));
+                }
+                _ => {}
+            }
+        }
+
+        // 7. Split-impulse / Baumgarte nonlinear position projection (`slop = 0.005`, `beta = 0.22`).
+        for iter in 0..self.position_iterations {
+            {
+                let mut arena = SlotArena(&mut self.slots);
+                for joint in self.joints.iter().flatten() {
+                    let (ja, jb) = joint.bodies();
+                    if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
+                        joint.solve_position(ba, bb);
+                    }
+                }
+            }
+            {
+                let mut arena = SlotArena(&mut self.slots);
+                solve_contacts_position_iteration(&prepared_contacts, &mut arena, iter % 2 == 1);
+            }
+        }
+
+        // 8. Connected-island sleep detection.
+        let slot_len = self.slots.len();
+        let mut arena = SlotArena(&mut self.slots);
+        update_island_sleeping(slot_len, &contact_pairs, &joint_pairs, h, &mut arena);
+    }
+
+    /// Casts `ray` up to `max_distance` against all rigid bodies (optionally skipping `exclude`),
+    /// returning the closest [`PhysicsRayHit`].
+    pub fn raycast(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+        exclude: Option<RigidBodyId>,
+    ) -> Option<PhysicsRayHit> {
+        if !max_distance.is_finite() || max_distance < 0.0 || ray.dir.length_squared() < 1e-12 {
+            return None;
+        }
+        let unit_ray = Ray::new(ray.origin, ray.dir);
+        let mut best_limit = max_distance;
+        let mut best: Option<PhysicsRayHit> = None;
+
+        for (i, slot_opt) in self.slots.iter().enumerate() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let id = RigidBodyId(i as u32);
+            if exclude == Some(id) {
+                continue;
+            }
+            if let Some((dist, point, normal)) = raycast_shape(
+                &unit_ray,
+                best_limit,
+                &slot.body.shape,
+                slot.body.position,
+                slot.body.rotation,
+                slot.valid_cached_bvh(),
+            ) {
+                let wins = match best {
+                    None => true,
+                    Some(prev) => dist < prev.distance || (dist <= prev.distance && id < prev.body),
+                };
+                if wins {
+                    best_limit = dist;
+                    best = Some(PhysicsRayHit {
+                        body: id,
+                        distance: dist,
+                        point,
+                        normal,
+                    });
+                }
+            }
+        }
+
+        best
+    }
+
+    /// Continuously sweeps a sphere of `radius` from `origin` along `dir` up to `max_distance`
+    /// (optionally skipping `exclude`), returning the earliest time-of-impact [`SweepHit`].
+    pub fn sweep_sphere(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max_distance: f32,
+        exclude: Option<RigidBodyId>,
+    ) -> Option<SweepHit> {
+        if !max_distance.is_finite() || max_distance < 0.0 {
+            return None;
+        }
+        let dir_len = dir.length();
+        if dir_len <= 1e-12 {
+            return None;
+        }
+        let unit_dir = dir / dir_len;
+        let r = radius.abs();
+
+        let mut best_limit = max_distance;
+        let mut best: Option<SweepHit> = None;
+
+        for (i, slot_opt) in self.slots.iter().enumerate() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let id = RigidBodyId(i as u32);
+            if exclude == Some(id) {
+                continue;
+            }
+            if let Some((dist, point, normal)) = sweep_sphere_shape(
+                origin,
+                r,
+                unit_dir,
+                best_limit,
+                &slot.body.shape,
+                slot.body.position,
+                slot.body.rotation,
+                slot.valid_cached_bvh(),
+            ) {
+                let wins = match best {
+                    None => true,
+                    Some(prev) => dist < prev.distance || (dist <= prev.distance && id < prev.body),
+                };
+                if wins {
+                    best_limit = dist;
+                    let toi = if max_distance > 1e-8 {
+                        (dist / max_distance).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    best = Some(SweepHit {
+                        body: id,
+                        distance: dist,
+                        toi,
+                        point,
+                        normal,
+                        center_at_hit: origin + unit_dir * dist,
+                    });
+                }
+            }
+        }
+
+        best
+    }
+
+    /// Executes a kinematic collide-and-slide character movement step for an upright `+Y` capsule of
+    /// `(radius, half_height)` starting at `position` with `desired_displacement`.
+    ///
+    /// Surfaces whose outward normal satisfies `normal.y >= max_slope_cos` mark the character
+    /// `grounded` and update `ground_normal`.
+    pub fn move_character(
+        &self,
+        position: Vec3,
+        radius: f32,
+        half_height: f32,
+        desired_displacement: Vec3,
+        max_slope_cos: f32,
+    ) -> CharacterMoveResult {
+        const SKIN_WIDTH: f32 = 0.002;
+        const MAX_SLIDE_BOUNCES: usize = 3;
+
+        let r = radius.abs().max(1e-4);
+        let hh = half_height.abs();
+        let mut pos = position;
+        let mut grounded = false;
+        let mut ground_normal = Vec3::Y;
+
+        // 1. Initial overlap depenetration at starting pose.
+        self.depenetrate_character_capsule(
+            &mut pos,
+            r,
+            hh,
+            SKIN_WIDTH,
+            max_slope_cos,
+            &mut grounded,
+            &mut ground_normal,
+        );
+
+        // 2. Iterative collide-and-slide along `desired_displacement`.
+        let mut remaining = desired_displacement;
+        let mut prev_slide_normal: Option<Vec3> = None;
+        let sample_count = if hh <= 1e-5 {
+            1_usize
+        } else {
+            (((2.0 * hh) / r).ceil() as usize + 1).clamp(2, 7)
+        };
+
+        for _ in 0..MAX_SLIDE_BOUNCES {
+            let dist = remaining.length();
+            if dist <= 1e-6 {
+                break;
+            }
+            let unit_dir = remaining / dist;
+
+            // Sweep multi-sphere cover of the upright capsule shaft + hemispheres.
+            let mut earliest: Option<SweepHit> = None;
+            let search_dist = dist + SKIN_WIDTH;
+            for s_idx in 0..sample_count {
+                let frac = if sample_count == 1 {
+                    0.5
+                } else {
+                    s_idx as f32 / (sample_count - 1) as f32
+                };
+                let y_off = -hh + 2.0 * hh * frac;
+                let limit = earliest.map_or(search_dist, |h| h.distance);
+                if let Some(hit) =
+                    self.sweep_sphere(pos + Vec3::Y * y_off, r, unit_dir, limit, None)
+                    && earliest.is_none_or(|prev| hit.distance < prev.distance)
+                {
+                    earliest = Some(hit);
+                }
+            }
+
+            let Some(hit) = earliest else {
+                pos += remaining;
+                break;
+            };
+
+            let safe_advance = (hit.distance - SKIN_WIDTH).max(0.0).min(dist);
+            pos += unit_dir * safe_advance;
+
+            let mut slide_n = hit.normal.normalize_or(-unit_dir);
+            if slide_n.y >= max_slope_cos {
+                grounded = true;
+                ground_normal = slide_n;
+            } else if grounded && slide_n.y < max_slope_cos && slide_n.y > -0.2 {
+                // Keep steep walls purely horizontal when grounded so the player doesn't climb unwalkable walls.
+                let horiz = Vec3::new(slide_n.x, 0.0, slide_n.z);
+                if horiz.length_squared() > 1e-6 {
+                    slide_n = horiz.normalize();
+                }
+            }
+
+            let leftover = unit_dir * (dist - safe_advance);
+            let inward = leftover.dot(slide_n).min(0.0);
+            let mut next_rem = leftover - slide_n * inward;
+
+            // Two-plane crease handling to prevent acute-corner oscillation.
+            if let Some(n_prev) = prev_slide_normal
+                && next_rem.dot(n_prev) < -1e-4
+            {
+                let crease = n_prev.cross(slide_n).normalize_or_zero();
+                next_rem = crease * leftover.dot(crease);
+            }
+            prev_slide_normal = Some(slide_n);
+            remaining = next_rem;
+        }
+
+        // 3. Final exact capsule depenetration & downward ground contact probe.
+        self.depenetrate_character_capsule(
+            &mut pos,
+            r,
+            hh,
+            SKIN_WIDTH * 0.5,
+            max_slope_cos,
+            &mut grounded,
+            &mut ground_normal,
+        );
+
+        if !grounded {
+            let probe_dist = 0.03 + SKIN_WIDTH * 2.0;
+            if let Some(floor_hit) =
+                self.sweep_sphere(pos - Vec3::Y * hh, r * 0.98, Vec3::NEG_Y, probe_dist, None)
+                && floor_hit.normal.y >= max_slope_cos
+            {
+                grounded = true;
+                ground_normal = floor_hit.normal;
+            }
+        }
+
+        CharacterMoveResult {
+            position: pos,
+            grounded,
+            ground_normal,
+        }
+    }
+
+    fn depenetrate_character_capsule(
+        &self,
+        pos: &mut Vec3,
+        r: f32,
+        hh: f32,
+        skin: f32,
+        max_slope_cos: f32,
+        grounded: &mut bool,
+        ground_normal: &mut Vec3,
+    ) {
+        let cap_shape = PhysicsShape::Capsule {
+            radius: r + skin,
+            half_height: hh,
+        };
+        let sentinel_id = RigidBodyId(u32::MAX);
+        let mut manifolds = Vec::new();
+
+        for _ in 0..4 {
+            let query_aabb = Aabb {
+                min: *pos - Vec3::new(r + skin, hh + r + skin, r + skin),
+                max: *pos + Vec3::new(r + skin, hh + r + skin, r + skin),
+            };
+            manifolds.clear();
+            for (i, slot_opt) in self.slots.iter().enumerate() {
+                let Some(slot) = slot_opt else {
+                    continue;
+                };
+                let b_aabb = slot.body.world_aabb();
+                if query_aabb.min.x > b_aabb.max.x
+                    || query_aabb.max.x < b_aabb.min.x
+                    || query_aabb.min.y > b_aabb.max.y
+                    || query_aabb.max.y < b_aabb.min.y
+                    || query_aabb.min.z > b_aabb.max.z
+                    || query_aabb.max.z < b_aabb.min.z
+                {
+                    continue;
+                }
+                collide_shapes_into(
+                    ShapeQueryRef {
+                        id: sentinel_id,
+                        shape: &cap_shape,
+                        pos: *pos,
+                        rot: Quat::IDENTITY,
+                        bvh: None,
+                    },
+                    ShapeQueryRef {
+                        id: RigidBodyId(i as u32),
+                        shape: &slot.body.shape,
+                        pos: slot.body.position,
+                        rot: slot.body.rotation,
+                        bvh: slot.valid_cached_bvh(),
+                    },
+                    &mut manifolds,
+                );
+            }
+
+            if manifolds.is_empty() {
+                break;
+            }
+            let mut moved = false;
+            for m in &manifolds {
+                let max_pen = m
+                    .points
+                    .iter()
+                    .map(|p| p.penetration)
+                    .fold(0.0_f32, f32::max);
+                if max_pen > 1e-5 {
+                    // `m.normal` points Character (`A`) -> Obstacle (`B`), so `-m.normal` pushes out!
+                    let push_out_n = -m.normal;
+                    *pos += push_out_n * max_pen;
+                    if push_out_n.y >= max_slope_cos {
+                        *grounded = true;
+                        *ground_normal = push_out_n;
+                    }
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    /// Samples a single raycast vehicle suspension wheel mounted on `chassis_id` at `attach_world`
+    /// casting along `down_world` for up to `rest_length + wheel_radius`.
+    pub fn sample_vehicle_wheel(
+        &self,
+        chassis_id: RigidBodyId,
+        attach_world: Vec3,
+        down_world: Vec3,
+        rest_length: f32,
+        wheel_radius: f32,
+        stiffness: f32,
+        damping: f32,
+        chassis_vel_at_wheel: Vec3,
+    ) -> WheelSuspensionSample {
+        let rest = rest_length.max(0.0);
+        let radius = wheel_radius.max(0.0);
+        let down = down_world.normalize_or(Vec3::NEG_Y);
+        let max_ray = rest + radius;
+        let ray = Ray::new(attach_world, down);
+
+        let Some(hit) = self.raycast(&ray, max_ray, Some(chassis_id)) else {
+            return WheelSuspensionSample {
+                grounded: false,
+                contact_body: None,
+                contact_point: attach_world + down * max_ray,
+                contact_normal: -down,
+                suspension_length: rest,
+                compression: 0.0,
+                force_magnitude: 0.0,
+                force: Vec3::ZERO,
+            };
+        };
+
+        let suspension_length = (hit.distance - radius).clamp(0.0, rest);
+        let compression = (rest - suspension_length).max(0.0);
+        let ground_vel = self
+            .body(hit.body)
+            .map_or(Vec3::ZERO, |b| b.velocity_at_point(hit.point));
+        let rel_vel_n = (chassis_vel_at_wheel - ground_vel).dot(hit.normal);
+        let force_magnitude =
+            (stiffness.max(0.0) * compression - damping.max(0.0) * rel_vel_n).max(0.0);
+
+        WheelSuspensionSample {
+            grounded: true,
+            contact_body: Some(hit.body),
+            contact_point: hit.point,
+            contact_normal: hit.normal,
+            suspension_length,
+            compression,
+            force_magnitude,
+            force: hit.normal * force_magnitude,
+        }
+    }
+
+    /// Synchronizes `transform.position` and `transform.rotation` in `scene` for every live
+    /// [`RigidBody`] whose [`RigidBody::scene_node`] is `Some(node_id)`.
+    pub fn sync_to_scene(&self, scene: &mut Scene) {
+        for slot in self.slots.iter().flatten() {
+            if let Some(node_id) = slot.body.scene_node
+                && let Some(transform) = scene.transform_mut(node_id)
+            {
+                transform.position = slot.body.position;
+                transform.rotation = slot.body.rotation;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::{FRAC_PI_4, TAU};
+    use std::sync::Arc;
+
+    use glam::{Quat, Vec3};
+    use relic_core::{BoxGeometry, Mesh, MeshData, Ray, Scene, StandardMaterial, Vertex};
+
+    use crate::{
+        BodyType, ColliderMaterial, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld,
+        RigidBody, RigidBodyId, collide_shapes,
+    };
+
+    /// Builds a concave parabolic bowl `MeshData` (`y = 0.35 * (x² + z²)`, radius `0..=2.4`)
+    /// with upward-facing interior counter-clockwise triangles.
+    fn build_concave_bowl_mesh(rings: u32, slices: u32) -> Arc<MeshData> {
+        let max_r = 2.4_f32;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        // Center bottom vertex at (0, 0, 0).
+        vertices.push(Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5]));
+
+        for ring in 1..=rings {
+            let r = max_r * (ring as f32 / rings as f32);
+            let y = 0.35 * r * r;
+            for s in 0..slices {
+                let theta = (s as f32 / slices as f32) * TAU;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let x = r * cos_t;
+                let z = r * sin_t;
+                // Inward/upward normal of `y - 0.35*(x^2 + z^2) = 0` is `(-0.7x, 1, -0.7z)`.
+                let n = Vec3::new(-0.7 * x, 1.0, -0.7 * z).normalize();
+                vertices.push(Vertex::new(
+                    [x, y, z],
+                    n.to_array(),
+                    [0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t],
+                ));
+            }
+        }
+
+        // Inner fan around vertex 0 (CCW looking down -Y so front normal points +Y).
+        for s in 0..slices {
+            let curr = 1 + s as u16;
+            let next = 1 + ((s + 1) % slices) as u16;
+            indices.extend_from_slice(&[0, next, curr]);
+        }
+
+        // Quad rings 1..rings.
+        for ring in 1..rings {
+            let inner_base = 1 + (ring - 1) * slices;
+            let outer_base = 1 + ring * slices;
+            for s in 0..slices {
+                let s_next = (s + 1) % slices;
+                let i0 = (inner_base + s) as u16;
+                let i1 = (inner_base + s_next) as u16;
+                let o0 = (outer_base + s) as u16;
+                let o1 = (outer_base + s_next) as u16;
+                indices.extend_from_slice(&[i0, i1, o1, i0, o1, o0]);
+            }
+        }
+
+        Arc::new(MeshData::new(vertices, indices))
+    }
+
+    fn build_chaotic_world() -> (PhysicsWorld, Vec<RigidBodyId>) {
+        let mut world = PhysicsWorld::new();
+
+        // Arena floor and 4 containment walls.
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(8.0, 0.5, 8.0)))
+                .with_xyz(0.0, -0.5, 0.0),
+        );
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.5, 4.0, 8.0)))
+                .with_xyz(-6.5, 3.5, 0.0),
+        );
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.5, 4.0, 8.0)))
+                .with_xyz(6.5, 3.5, 0.0),
+        );
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(8.0, 4.0, 0.5)))
+                .with_xyz(0.0, 3.5, -6.5),
+        );
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(8.0, 4.0, 0.5)))
+                .with_xyz(0.0, 3.5, 6.5),
+        );
+
+        let mut dynamic_ids = Vec::with_capacity(20);
+        for i in 0..20_u32 {
+            let fi = i as f32;
+            let shape = match i % 3 {
+                0 => PhysicsShape::sphere(0.35 + 0.03 * ((i % 4) as f32)),
+                1 => PhysicsShape::box_shape(Vec3::new(0.38, 0.32, 0.42)),
+                _ => PhysicsShape::capsule(0.26, 0.32),
+            };
+            let angle = fi * 0.73;
+            let r = 1.2 + (i % 5) as f32 * 0.65;
+            let pos = Vec3::new(
+                r * angle.cos(),
+                1.0 + (i / 4) as f32 * 0.95,
+                r * angle.sin(),
+            );
+            let vel = Vec3::new(
+                -pos.x * 1.4 + (fi * 1.1).sin() * 2.0,
+                -0.5,
+                -pos.z * 1.4 + (fi * 1.7).cos() * 2.0,
+            );
+            let ang_vel = Vec3::new((fi * 0.9).sin(), (fi * 1.3).cos(), -0.6) * 2.5;
+            let rot = Quat::from_euler(glam::EulerRot::YXZ, fi * 0.4, fi * 0.25, fi * 0.15);
+
+            let id = world.add_body(
+                RigidBody::dynamic(shape, 1.0 + 0.2 * ((i % 3) as f32))
+                    .with_position(pos)
+                    .with_rotation(rot)
+                    .with_velocity(vel)
+                    .with_angular_velocity(ang_vel)
+                    .with_restitution(0.2 + 0.15 * ((i % 4) as f32))
+                    .with_friction(0.45),
+            );
+            dynamic_ids.push(id);
+        }
+
+        // Link two pairs with joints so joints participate in the determinism check too.
+        world.add_distance_joint(DistanceJoint::rope(
+            dynamic_ids[0],
+            Vec3::ZERO,
+            dynamic_ids[1],
+            Vec3::ZERO,
+            2.2,
+        ));
+        world.add_hinge_joint(HingeJoint::new(
+            dynamic_ids[2],
+            Vec3::new(0.4, 0.0, 0.0),
+            Vec3::Y,
+            dynamic_ids[3],
+            Vec3::new(-0.4, 0.0, 0.0),
+            Vec3::Y,
+        ));
+
+        (world, dynamic_ids)
+    }
+
+    fn vec3_bits(v: Vec3) -> [u32; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    fn quat_bits(q: Quat) -> [u32; 4] {
+        [q.x.to_bits(), q.y.to_bits(), q.z.to_bits(), q.w.to_bits()]
+    }
+
+    #[test]
+    fn twenty_body_chaotic_world_is_bit_exact_deterministic_over_300_steps() {
+        let (mut world_a, ids_a) = build_chaotic_world();
+        let (mut world_b, ids_b) = build_chaotic_world();
+        assert_eq!(ids_a, ids_b);
+
+        for step_idx in 0..300_u32 {
+            let dt = match step_idx % 4 {
+                0 => 1.0 / 60.0,
+                1 => 1.0 / 75.0,
+                2 => 1.0 / 50.0,
+                _ => 1.0 / 120.0,
+            };
+            let sub_a = world_a.step(dt);
+            let sub_b = world_b.step(dt);
+            assert_eq!(sub_a, sub_b);
+        }
+
+        for id in ids_a {
+            let ba = world_a.body(id).expect("body in world_a");
+            let bb = world_b.body(id).expect("body in world_b");
+            assert_eq!(
+                vec3_bits(ba.position),
+                vec3_bits(bb.position),
+                "position bit mismatch on {id:?}: {:?} vs {:?}",
+                ba.position,
+                bb.position
+            );
+            assert_eq!(
+                quat_bits(ba.rotation),
+                quat_bits(bb.rotation),
+                "rotation bit mismatch on {id:?}: {:?} vs {:?}",
+                ba.rotation,
+                bb.rotation
+            );
+            assert_eq!(
+                vec3_bits(ba.linear_velocity),
+                vec3_bits(bb.linear_velocity),
+                "linear_velocity bit mismatch on {id:?}"
+            );
+            assert_eq!(
+                vec3_bits(ba.angular_velocity),
+                vec3_bits(bb.angular_velocity),
+                "angular_velocity bit mismatch on {id:?}"
+            );
+            assert!(ba.position.is_finite());
+            assert!(ba.position.y > -0.2, "body {id:?} tunneled below floor");
+        }
+    }
+
+    #[test]
+    fn five_box_vertical_stack_settles_stably_within_tolerance() {
+        let mut world = PhysicsWorld::new();
+        // Static floor with top surface at y = 0.0.
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(10.0, 0.5, 10.0)))
+                .with_xyz(0.0, -0.5, 0.0)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+
+        // Stack 5 unit 1x1x1 dynamic boxes slightly separated above y = 0.5..4.5 so they fall into contact.
+        let mut boxes = Vec::new();
+        for i in 0..5_usize {
+            let start_y = 0.52 + (i as f32) * 1.03;
+            let id = world.add_body(
+                RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                    .with_xyz(0.0, start_y, 0.0)
+                    .with_restitution(0.0)
+                    .with_friction(0.8),
+            );
+            boxes.push(id);
+        }
+
+        // Step 3.0 simulated seconds (180 frames at 60 Hz).
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+
+        for (i, &id) in boxes.iter().enumerate() {
+            let b = world.body(id).expect("stacked box");
+            let expected_y = 0.5 + (i as f32);
+            assert!(
+                (b.position.y - expected_y).abs() <= 0.05,
+                "box {i} settled at y = {}, expected {expected_y} ± 0.05",
+                b.position.y
+            );
+            assert!(
+                b.position.x.abs() < 0.03 && b.position.z.abs() < 0.03,
+                "box {i} drifted laterally: {:?}",
+                b.position
+            );
+            let up = b.rotation * Vec3::Y;
+            assert!(
+                up.y > 0.995,
+                "box {i} tilted away from upright: up = {up:?}"
+            );
+            assert!(
+                b.linear_velocity.length() < 0.05,
+                "box {i} failed to settle: vel = {:?}",
+                b.linear_velocity
+            );
+        }
+    }
+
+    #[test]
+    fn restitution_bounces_elastic_sphere_vs_inelastic_and_friction_halts_sliding_box() {
+        // 1. Elastic (e = 0.9) vs inelastic (e = 0.0) sphere drop from y = 3.0 (radius 0.5 -> fall 2.5m).
+        let run_drop = |restitution: f32| -> (f32, f32) {
+            let mut world = PhysicsWorld::new();
+            world.add_body(
+                RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(5.0, 0.5, 5.0)))
+                    .with_xyz(0.0, -0.5, 0.0)
+                    .with_restitution(restitution),
+            );
+            let ball = world.add_body(
+                RigidBody::dynamic(PhysicsShape::sphere(0.5), 1.0)
+                    .with_xyz(0.0, 3.0, 0.0)
+                    .with_restitution(restitution)
+                    .with_damping(0.0, 0.0),
+            );
+            let mut touched_ground = false;
+            let mut peak_after_bounce = 0.5_f32;
+            for _ in 0..180 {
+                world.step(1.0 / 60.0);
+                let b = world.body(ball).expect("ball");
+                if b.position.y <= 0.6 && b.linear_velocity.y >= 0.0 {
+                    touched_ground = true;
+                }
+                if touched_ground {
+                    peak_after_bounce = peak_after_bounce.max(b.position.y);
+                }
+            }
+            let final_y = world.body(ball).expect("ball").position.y;
+            (peak_after_bounce, final_y)
+        };
+
+        let (elastic_peak, _) = run_drop(0.9);
+        let (inelastic_peak, inelastic_final_y) = run_drop(0.0);
+        assert!(
+            elastic_peak > 2.1,
+            "expected elastic sphere (e=0.9) to rebound above 2.1, got {elastic_peak}"
+        );
+        assert!(
+            inelastic_peak < 0.56 && (inelastic_final_y - 0.5).abs() < 0.03,
+            "expected inelastic sphere (e=0.0) not to bounce, peak={inelastic_peak}, final={inelastic_final_y}"
+        );
+
+        // 2. Frictional flat slide vs frictionless slide + static friction on an incline.
+        let run_slide = |friction: f32| -> (f32, f32) {
+            let mut world = PhysicsWorld::new();
+            world.add_body(
+                RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(50.0, 0.5, 5.0)))
+                    .with_xyz(0.0, -0.5, 0.0)
+                    .with_friction(friction)
+                    .with_restitution(0.0),
+            );
+            let slider = world.add_body(
+                RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                    .with_xyz(0.0, 0.5, 0.0)
+                    .with_velocity(Vec3::new(4.0, 0.0, 0.0))
+                    .with_friction(friction)
+                    .with_restitution(0.0)
+                    .with_damping(0.0, 0.0),
+            );
+            for _ in 0..150 {
+                world.step(1.0 / 60.0);
+            }
+            let b = world.body(slider).expect("slider");
+            (b.position.x, b.linear_velocity.length())
+        };
+
+        let (rough_x, rough_speed) = run_slide(0.75);
+        let (ice_x, ice_speed) = run_slide(0.0);
+        assert!(
+            rough_speed < 1e-3 && rough_x > 0.5 && rough_x < 2.5,
+            "frictional box must slide to a clean halt: x={rough_x}, speed={rough_speed}"
+        );
+        assert!(
+            ice_x > 9.0 && ice_speed > 3.9,
+            "frictionless box must maintain velocity: x={ice_x}, speed={ice_speed}"
+        );
+
+        // Inclined plane (`15 deg` about Z): high friction holds, low friction slides down.
+        let tilt = Quat::from_rotation_z(-15.0_f32.to_radians());
+        let ramp_up = tilt * Vec3::Y;
+        let box_start = ramp_up * 1.0; // ramp thickness half=0.5 + cube half=0.5
+        let mut ramp_world = PhysicsWorld::new();
+        ramp_world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(10.0, 0.5, 4.0)))
+                .with_rotation(tilt)
+                .with_friction(0.85)
+                .with_restitution(0.0),
+        );
+        let grippy = ramp_world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_position(box_start)
+                .with_rotation(tilt)
+                .with_friction(0.85)
+                .with_restitution(0.0),
+        );
+        for _ in 0..90 {
+            ramp_world.step(1.0 / 60.0);
+        }
+        let grippy_b = ramp_world.body(grippy).expect("grippy");
+        assert!(
+            grippy_b.position.distance(box_start) < 0.06,
+            "high-friction box should hold on 15-deg ramp, moved to {:?}",
+            grippy_b.position
+        );
+    }
+
+    #[test]
+    fn concave_trimesh_bowl_cradles_sphere_and_capsule() {
+        let bowl_mesh = build_concave_bowl_mesh(12, 28);
+        assert!(bowl_mesh.triangle_count() > 500);
+
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::trimesh(bowl_mesh))
+                .with_friction(0.6)
+                .with_restitution(0.15),
+        );
+
+        let sphere = world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.32), 1.0)
+                .with_xyz(1.2, 2.2, -0.4)
+                .with_restitution(0.2)
+                .with_friction(0.6),
+        );
+        let capsule = world.add_body(
+            RigidBody::dynamic(PhysicsShape::capsule(0.24, 0.35), 1.2)
+                .with_xyz(-1.1, 2.5, 0.6)
+                .with_rotation(Quat::from_rotation_z(0.6))
+                .with_restitution(0.2)
+                .with_friction(0.6),
+        );
+
+        for _ in 0..240 {
+            world.step(1.0 / 60.0);
+        }
+
+        let sb = world.body(sphere).expect("sphere in bowl");
+        let cb = world.body(capsule).expect("capsule in bowl");
+
+        // Both bodies must stay cradled near the bottom interior of the bowl without tunneling (`y > 0.0`).
+        assert!(
+            sb.position.y > 0.15 && sb.position.y < 1.2,
+            "sphere escaped or tunneled bowl: {:?}",
+            sb.position
+        );
+        assert!(
+            Vec3::new(sb.position.x, 0.0, sb.position.z).length() < 1.1,
+            "sphere did not roll into concave bowl center: {:?}",
+            sb.position
+        );
+
+        assert!(
+            cb.position.y > 0.15 && cb.position.y < 1.4,
+            "capsule escaped or tunneled bowl: {:?}",
+            cb.position
+        );
+        assert!(
+            Vec3::new(cb.position.x, 0.0, cb.position.z).length() < 1.2,
+            "capsule did not cradle inside concave bowl: {:?}",
+            cb.position
+        );
+
+        // Also drop a dynamic Box into the concave TriMesh bowl and verify O(log N) TriMeshBvh pruning.
+        let crate_in_bowl = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.22), 1.0)
+                .with_xyz(0.8, 1.8, 0.7)
+                .with_rotation(Quat::from_rotation_x(0.4)),
+        );
+        for _ in 0..150 {
+            world.step(1.0 / 60.0);
+        }
+        let bx = world.body(crate_in_bowl).expect("box in bowl");
+        assert!(
+            bx.position.y > 0.1 && bx.position.y < 1.5,
+            "box escaped or tunneled concave bowl: {:?}",
+            bx.position
+        );
+
+        // Verify O(log N) AABB overlap pruning on a 9,216-triangle torus mesh.
+        let dense_torus = relic_core::TorusGeometry::new(2.0, 0.45, 48, 96).to_mesh_data();
+        assert_eq!(dense_torus.triangle_count(), 9_216);
+        let bvh = crate::TriMeshBvh::from_mesh(&dense_torus);
+        let probe =
+            relic_core::Aabb::from_center_half(Vec3::new(2.0, 0.0, 0.45), Vec3::splat(0.08));
+        let mut visited = 0_usize;
+        bvh.query_aabb(&probe, |_| visited += 1);
+        assert!(
+            visited > 0 && visited < 80,
+            "expected O(log N) triangle pruning (< 80 of 9,216), visited {visited}"
+        );
+    }
+
+    #[test]
+    fn distance_joint_pendulum_and_hinge_joint_swinging_door_hold_constraints() {
+        // 1. DistanceJoint pendulum under gravity.
+        let mut world = PhysicsWorld::new();
+        let pivot =
+            world.add_body(RigidBody::fixed(PhysicsShape::sphere(0.1)).with_xyz(0.0, 4.0, 0.0));
+        let bob = world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.25), 1.5)
+                .with_xyz(2.0, 4.0, 0.0)
+                .with_damping(0.01, 0.01)
+                .with_can_sleep(false),
+        );
+        let rod_len = 2.0_f32;
+        world.add_distance_joint(DistanceJoint::rod(
+            pivot,
+            Vec3::ZERO,
+            bob,
+            Vec3::ZERO,
+            rod_len,
+        ));
+
+        let mut min_y = 4.0_f32;
+        for _ in 0..240 {
+            world.step(1.0 / 60.0);
+            let p_pos = world.body(pivot).expect("pivot").position;
+            let b_pos = world.body(bob).expect("bob").position;
+            min_y = min_y.min(b_pos.y);
+            let dist_err = (b_pos.distance(p_pos) - rod_len).abs();
+            assert!(
+                dist_err < 0.01,
+                "pendulum rod separation error {dist_err} exceeded 0.01"
+            );
+        }
+        assert!(
+            min_y < 2.2,
+            "pendulum bob must swing downward through bottom of arc, min_y={min_y}"
+        );
+
+        // 2. HingeJoint swinging door with off-axis disturbance, angular limits, and anchor check.
+        let mut h_world = PhysicsWorld::new();
+        let frame = h_world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.1, 1.0, 0.1)))
+                .with_xyz(0.0, 2.0, 0.0),
+        );
+        // Door panel of half-width 0.6 hinged at its left edge `local_anchor_b = (-0.6, 0, 0)` around `+Y`.
+        let door = h_world.add_body(
+            RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.6, 0.9, 0.08)), 3.0)
+                .with_xyz(0.6, 2.0, 0.0)
+                .with_can_sleep(false),
+        );
+        h_world.add_hinge_joint(
+            HingeJoint::new(
+                frame,
+                Vec3::ZERO,
+                Vec3::Y,
+                door,
+                Vec3::new(-0.6, 0.0, 0.0),
+                Vec3::Y,
+            )
+            .with_limits(-1.2, 1.2),
+        );
+
+        // Kick the door both tangentially (`+Z`, swinging it open) AND vertically/twistingly to test axis lock!
+        h_world
+            .body_mut(door)
+            .expect("door")
+            .apply_impulse_at_point(Vec3::new(0.0, 1.5, 8.0), Vec3::new(1.1, 2.4, 0.0));
+
+        let mut max_yaw_swing = 0.0_f32;
+        for _ in 0..180 {
+            h_world.step(1.0 / 60.0);
+            let fb = h_world.body(frame).expect("frame");
+            let db = h_world.body(door).expect("door");
+
+            let wa = fb.position;
+            let wb = db.position + db.rotation * Vec3::new(-0.6, 0.0, 0.0);
+            let anchor_sep = wa.distance(wb);
+            assert!(
+                anchor_sep < 0.01,
+                "hinge anchor separation {anchor_sep} exceeded 0.01"
+            );
+
+            let door_hinge_axis = db.rotation * Vec3::Y;
+            let axis_alignment = door_hinge_axis.dot(Vec3::Y);
+            assert!(
+                axis_alignment > 0.998,
+                "hinge rotation drifted off +Y axis: {door_hinge_axis:?}"
+            );
+
+            let door_arm = db.rotation * Vec3::X;
+            let yaw = door_arm.z.atan2(door_arm.x).abs();
+            max_yaw_swing = max_yaw_swing.max(yaw);
+            assert!(
+                yaw <= 1.25,
+                "hinge exceeded angular limit 1.2 rad: yaw={yaw}"
+            );
+        }
+        assert!(
+            max_yaw_swing > 0.4,
+            "door failed to swing around hinge axis: max_yaw={max_yaw_swing}"
+        );
+    }
+
+    #[test]
+    fn raycast_sweep_sphere_move_character_vehicle_wheel_and_scene_sync() {
+        let mut scene = Scene::new();
+        let mesh_node = scene.add_mesh(
+            Mesh::new(BoxGeometry::cube(1.0), StandardMaterial::default()).with_xyz(0.0, 5.0, 0.0),
+        );
+
+        let bowl_mesh = build_concave_bowl_mesh(8, 16);
+        let mut world = PhysicsWorld::new();
+
+        // Floor at y = 0.
+        let floor = world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(20.0, 0.5, 20.0)))
+                .with_xyz(0.0, -0.5, 0.0),
+        );
+        // Angled 45-degree wall on XZ blocking `+X` travel and deflecting toward `+Z`.
+        let wall_rot = Quat::from_rotation_y(FRAC_PI_4);
+        let wall = world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.25, 2.0, 4.0)))
+                .with_xyz(3.0, 2.0, 0.0)
+                .with_rotation(wall_rot),
+        );
+        // Capsule pillar and concave TriMesh prop for raycast & sweep tests.
+        let pillar = world
+            .add_body(RigidBody::fixed(PhysicsShape::capsule(0.4, 1.0)).with_xyz(-4.0, 1.4, 0.0));
+        let bowl_id = world.add_body(
+            RigidBody::fixed(PhysicsShape::trimesh_scaled(
+                bowl_mesh,
+                Vec3::new(1.0, 0.5, 1.0),
+            ))
+            .with_xyz(0.0, 0.0, -8.0),
+        );
+        // Dynamic crate bound to `mesh_node`.
+        let crate_id = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 2.0)
+                .with_xyz(-2.0, 2.5, 3.0)
+                .with_rotation(Quat::from_rotation_y(0.5))
+                .with_scene_node(mesh_node),
+        );
+
+        // 1. Raycasts against Box, Capsule, and scaled TriMesh (plus `exclude`).
+        let hit_pillar = world
+            .raycast(&Ray::new(Vec3::new(-7.0, 1.4, 0.0), Vec3::X), 10.0, None)
+            .expect("raycast capsule pillar");
+        assert_eq!(hit_pillar.body, pillar);
+        assert!((hit_pillar.distance - 2.6).abs() < 1e-4);
+        assert!((hit_pillar.normal - Vec3::NEG_X).length() < 1e-4);
+
+        // Excluding `pillar` lets the ray continue past x = -4 and hit `wall` near x = 3!
+        let hit_wall = world
+            .raycast(
+                &Ray::new(Vec3::new(-7.0, 1.4, 0.0), Vec3::X),
+                20.0,
+                Some(pillar),
+            )
+            .expect("raycast wall excluding pillar");
+        assert_eq!(hit_wall.body, wall);
+
+        let hit_bowl = world
+            .raycast(
+                &Ray::new(Vec3::new(0.5, 4.0, -8.0), Vec3::NEG_Y),
+                10.0,
+                None,
+            )
+            .expect("raycast concave trimesh");
+        assert_eq!(hit_bowl.body, bowl_id);
+        assert!(hit_bowl.normal.y > 0.7);
+
+        // 2. Continuous `sweep_sphere` TOI against capsule pillar (`r_pillar = 0.4`, `r_sweep = 0.25`).
+        // Center starts at x = -7.0 -> impacts at x = -4.65 -> travel distance = 2.35!
+        let sweep = world
+            .sweep_sphere(Vec3::new(-7.0, 1.4, 0.0), 0.25, Vec3::X, 10.0, None)
+            .expect("sweep_sphere hit");
+        assert_eq!(sweep.body, pillar);
+        assert!((sweep.distance - 2.35).abs() < 1e-4, "{sweep:?}");
+        assert!((sweep.point.x - (-4.4)).abs() < 1e-4);
+
+        // 3. `move_character` collide-and-slide: stand on floor (`y = 0.9` for `r = 0.3, hh = 0.6`)
+        // and push `+X` by `3.5m` into the 45-degree angled wall at `x = 3.0` -> must slide along `+Z`
+        // while staying grounded!
+        let char_res = world.move_character(
+            Vec3::new(1.0, 0.9, 0.0),
+            0.3,
+            0.6,
+            Vec3::new(3.0, -0.05, 0.0),
+            0.7, // ~45 deg walkable threshold
+        );
+        assert!(
+            char_res.grounded,
+            "character should be grounded: {char_res:?}"
+        );
+        assert!((char_res.ground_normal - Vec3::Y).length() < 1e-3);
+        assert!(
+            char_res.position.z > 0.35,
+            "character should slide along 45-deg wall in +Z: {char_res:?}"
+        );
+        assert!(
+            (char_res.position.y - 0.9).abs() < 0.02,
+            "character height should stay on floor: {}",
+            char_res.position.y
+        );
+
+        // 4. `sample_vehicle_wheel`: chassis suspended above `floor` (`y = 0`).
+        // Mount at `y = 0.75`, `rest_length = 0.5`, `wheel_radius = 0.35` -> hit distance `0.75`,
+        // suspension_length = `0.75 - 0.35 = 0.40`, compression = `0.10`.
+        let wheel = world.sample_vehicle_wheel(
+            crate_id,
+            Vec3::new(0.0, 0.75, 3.0),
+            Vec3::NEG_Y,
+            0.5,
+            0.35,
+            10_000.0,
+            500.0,
+            Vec3::new(0.0, -0.4, 0.0),
+        );
+        assert!(wheel.grounded);
+        assert_eq!(wheel.contact_body, Some(floor));
+        assert!((wheel.compression - 0.10).abs() < 1e-4);
+        // `10_000 * 0.10 - 500 * (-0.4) = 1_000 + 200 = 1_200 N` upward!
+        assert!((wheel.force_magnitude - 1_200.0).abs() < 1e-2);
+        assert!((wheel.force - Vec3::new(0.0, 1_200.0, 0.0)).length() < 1e-2);
+
+        // 5. Step world & `sync_to_scene`.
+        for _ in 0..90 {
+            world.step(1.0 / 60.0);
+        }
+        world.sync_to_scene(&mut scene);
+        let crate_body = world.body(crate_id).expect("crate");
+        let synced_pos = scene.world_position(mesh_node);
+        assert!(
+            synced_pos.distance(crate_body.position) < 1e-5,
+            "scene transform failed to sync: {synced_pos:?} vs {:?}",
+            crate_body.position
+        );
+        assert!((synced_pos.y - 0.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn deep_interior_sphere_box_inertia_material_and_remove_body_wake() {
+        // Capsule inertia with `half_height = 0` must match Sphere inertia analytically.
+        let m = 3.5_f32;
+        let i_sph = PhysicsShape::sphere(0.6).local_inertia(m);
+        let i_cap0 = PhysicsShape::capsule(0.6, 0.0).local_inertia(m);
+        assert!(i_sph.distance(i_cap0) < 1e-5, "{i_sph:?} vs {i_cap0:?}");
+
+        // Deep-interior sphere inside box generates outward exit manifold with `penetration = r + face_dist`.
+        let manifolds = collide_shapes(
+            RigidBodyId(0),
+            &PhysicsShape::sphere(0.4),
+            Vec3::new(0.0, 0.7, 0.0),
+            Quat::IDENTITY,
+            RigidBodyId(1),
+            &PhysicsShape::cube(1.0),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        assert_eq!(manifolds.len(), 1);
+        assert!((manifolds[0].normal - Vec3::NEG_Y).length() < 1e-5);
+        assert!((manifolds[0].points[0].penetration - 0.7).abs() < 1e-5);
+
+        // Removing a supporting box wakes a sleeping dynamic body resting on top of it.
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(5.0, 0.5, 5.0)))
+                .with_xyz(0.0, -0.5, 0.0),
+        );
+        let pedestal = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 2.0)
+                .with_xyz(0.0, 0.5, 0.0)
+                .with_material(ColliderMaterial::stone()),
+        );
+        let top = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(0.0, 1.5, 0.0)
+                .with_material(ColliderMaterial::stone()),
+        );
+        assert_eq!(world.body(top).expect("top").body_type, BodyType::Dynamic);
+
+        // Settle until both dynamic bodies enter sleep.
+        for _ in 0..150 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.body(top).expect("top").sleeping);
+
+        // Remove pedestal -> top must wake up and fall to y = 0.5!
+        let removed = world.remove_body(pedestal);
+        assert!(removed.is_some());
+        assert!(!world.body(top).expect("top").sleeping);
+
+        for _ in 0..90 {
+            world.step(1.0 / 60.0);
+        }
+        let top_y = world.body(top).expect("top").position.y;
+        assert!(
+            (top_y - 0.5).abs() < 0.04,
+            "woken top box should drop onto floor at y=0.5, got {top_y}"
+        );
+    }
+
+    #[test]
+    fn compliant_spring_joint_motorized_hinge_and_rotated_box_capsule_contacts() {
+        // 1. Compliant spring DistanceJoint settles to mg / k extension below rest length.
+        let mut s_world = PhysicsWorld::new();
+        let anchor =
+            s_world.add_body(RigidBody::fixed(PhysicsShape::sphere(0.1)).with_xyz(0.0, 5.0, 0.0));
+        let weight = s_world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.2), 1.0)
+                .with_xyz(0.0, 4.0, 0.0)
+                .with_damping(0.2, 0.2)
+                .with_can_sleep(false),
+        );
+        // Rest length = 1.0, stiffness k = 98.1 N/m -> equilibrium stretch = mg/k = 9.81/98.1 = 0.1m -> len = 1.1m -> y = 3.9!
+        s_world.add_distance_joint(DistanceJoint::spring(
+            anchor,
+            Vec3::ZERO,
+            weight,
+            Vec3::ZERO,
+            1.0,
+            98.1,
+            18.0,
+        ));
+        for _ in 0..240 {
+            s_world.step(1.0 / 60.0);
+        }
+        let wy = s_world.body(weight).expect("spring weight").position.y;
+        assert!(
+            (wy - 3.9).abs() < 0.03,
+            "spring distance joint should settle near y = 3.9, got {wy}"
+        );
+
+        // 2. Motorized HingeJoint spins rotor around +Y at target angular velocity.
+        let mut m_world = PhysicsWorld::new().with_gravity(Vec3::ZERO);
+        let hub = m_world.add_body(RigidBody::fixed(PhysicsShape::sphere(0.1)));
+        let blade = m_world.add_body(
+            RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.8, 0.1, 0.1)), 1.0)
+                .with_xyz(0.8, 0.0, 0.0)
+                .with_damping(0.0, 0.0)
+                .with_can_sleep(false),
+        );
+        m_world.add_hinge_joint(
+            HingeJoint::new(
+                hub,
+                Vec3::ZERO,
+                Vec3::Y,
+                blade,
+                Vec3::new(-0.8, 0.0, 0.0),
+                Vec3::Y,
+            )
+            .with_motor(3.0, 5.0),
+        );
+        for _ in 0..60 {
+            m_world.step(1.0 / 60.0);
+        }
+        let blade_b = m_world.body(blade).expect("motorized blade");
+        assert!(
+            (blade_b.angular_velocity.y - 3.0).abs() < 0.15,
+            "hinge motor failed to reach 3.0 rad/s: {:?}",
+            blade_b.angular_velocity
+        );
+        let blade_pivot = blade_b.position + blade_b.rotation * Vec3::new(-0.8, 0.0, 0.0);
+        assert!(blade_pivot.length() < 0.005);
+
+        // 3. Horizontal capsule and 45-deg rotated cube resting stably on a box table.
+        let mut c_world = PhysicsWorld::new();
+        c_world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(6.0, 0.5, 6.0)))
+                .with_xyz(0.0, -0.5, 0.0),
+        );
+        let horiz_cap = c_world.add_body(
+            RigidBody::dynamic(PhysicsShape::capsule(0.25, 0.6), 1.0)
+                .with_xyz(-1.5, 0.8, 0.0)
+                .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+        );
+        let rot_cube = c_world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(1.5, 0.6, 0.0)
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_4)),
+        );
+        for _ in 0..120 {
+            c_world.step(1.0 / 60.0);
+        }
+        assert!(
+            (c_world.body(horiz_cap).expect("horiz_cap").position.y - 0.25).abs() < 0.03,
+            "horizontal capsule should rest at radius 0.25"
+        );
+        assert!(
+            (c_world.body(rot_cube).expect("rot_cube").position.y - 0.5).abs() < 0.03,
+            "rotated cube should rest at half_extent 0.5"
+        );
+        assert!(c_world.active_contact_count() <= 16);
+    }
+}

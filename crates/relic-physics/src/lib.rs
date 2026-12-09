@@ -1,8 +1,15 @@
 //! # relic-physics
 //!
-//! Deterministic damped springs and spring-eased orbit camera helpers for
+//! Deterministic GPU-free rigid-body simulation, collision manifolds, constraints, spatial queries,
+//! damped springs, and spring-eased orbit camera helpers for
 //! [Relic](https://github.com/protocol-works/relic):
 //!
+//! * [`PhysicsWorld`] — deterministic fixed-substep (`<= 1/240 s`) rigid-body & collision engine
+//!   with `+X` sweep-and-prune broadphase, exact `Sphere` / `Box` / `Capsule` / `O(log N)` concave
+//!   `TriMesh` contact manifolds, sequential-impulse (PGS) Coulomb friction & Baumgarte position
+//!   projection, [`DistanceJoint`] and [`HingeJoint`] constraints, raycasts, continuous sphere
+//!   sweeps, collide-and-slide character movement, raycast vehicle suspension, and
+//!   [`relic_core::Scene`] transform synchronization.
 //! * [`SpringValue`] and [`SpringVec3`] — 1D and 3D damped springs integrated with fixed
 //!   sub-steps (≤ 1/240 s) so stiff and elastic springs stay stable at any framerate.
 //! * [`SpringCamera`] — smooth damped orbit, pan, and zoom camera controller.
@@ -10,7 +17,7 @@
 //! Everything here is a pure function of the `dt` inputs you feed it: no clocks, no global RNG.
 //!
 //! ```
-//! use relic_physics::{SpringCamera, SpringValue};
+//! use relic_physics::{PhysicsShape, PhysicsWorld, RigidBody, SpringCamera, SpringValue};
 //! use glam::Vec3;
 //!
 //! let mut pulse = SpringValue::underdamped(0.0, 140.0, 0.45);
@@ -22,14 +29,44 @@
 //! rig.step(1.0 / 60.0);
 //! let cam = rig.camera(16.0 / 9.0);
 //! assert!(cam.eye.length() > 9.0);
+//!
+//! let mut world = PhysicsWorld::new();
+//! world.add_body(
+//!     RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(10.0, 0.5, 10.0)))
+//!         .with_xyz(0.0, -0.5, 0.0),
+//! );
+//! let ball = world.add_body(
+//!     RigidBody::dynamic(PhysicsShape::sphere(0.5), 1.0).with_xyz(0.0, 2.0, 0.0),
+//! );
+//! for _ in 0..120 {
+//!     world.step(1.0 / 60.0);
+//! }
+//! assert!((world.body(ball).expect("ball").position.y - 0.5).abs() < 0.05);
 //! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod body;
+pub mod bvh;
+pub mod collide;
+pub mod joints;
+pub mod query;
+pub mod solver;
 pub mod spring;
+pub mod world;
 
+pub use body::{BodyType, ColliderMaterial, PhysicsShape, RigidBody, RigidBodyId};
+pub use bvh::{CachedTriangle, TriMeshBvh};
+pub use collide::{
+    ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, closest_point_on_triangle,
+    closest_points_segment_segment, collide_bodies, collide_shapes,
+};
+pub use joints::{DistanceJoint, HingeJoint, JointId};
+pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
+pub use solver::{POSITION_BETA, POSITION_SLOP};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};
+pub use world::PhysicsWorld;
 
 /// Re-export of the math library used in this crate's public API.
 pub use relic_core::glam;
