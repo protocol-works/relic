@@ -402,10 +402,19 @@ fn build_synthetic_concave_bowl(
 }
 
 #[cfg(feature = "compute")]
+struct ClothBenchReport {
+    step_only: Stats,
+    step_and_draw_sub1: Stats,
+    step_and_draw_sub2: Stats,
+    step_and_draw_sub4: Stats,
+    full_compute: Stats,
+}
+
+#[cfg(feature = "compute")]
 fn bench_compute_particles_and_cloth(
     gpu: &GpuContext,
     target: &OffscreenTarget,
-) -> Result<(Stats, Stats), Box<dyn Error>> {
+) -> Result<ClothBenchReport, Box<dyn Error>> {
     const COMPUTE_PARTICLES: u32 = 1_048_576;
     let mut composer = EffectComposer::with_config(
         &gpu.device,
@@ -499,6 +508,48 @@ fn bench_compute_particles_and_cloth(
         cloth_only_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
     }
 
+    let mut measure_cloth_subdiv = |subdiv: u32| -> Result<Stats, Box<dyn Error>> {
+        cloth.set_params(c_params.with_render_subdivision(subdiv));
+        for _ in 0..4 {
+            clock += dt;
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bench-cloth-subdiv-warmup"),
+                });
+            cloth.step(&gpu.queue, &mut enc, dt, clock);
+            {
+                let mut pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+                cloth.draw_with_lighting(&gpu.queue, &mut pass, &camera, &lighting);
+            }
+            gpu.queue.submit([enc.finish()]);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        }
+        let mut samples = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+        for _ in 0..GPU_SAMPLE_FRAMES {
+            clock += dt;
+            let t0 = Instant::now();
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bench-cloth-subdiv"),
+                });
+            cloth.step(&gpu.queue, &mut enc, dt, clock);
+            {
+                let mut pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+                cloth.draw_with_lighting(&gpu.queue, &mut pass, &camera, &lighting);
+            }
+            gpu.queue.submit([enc.finish()]);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        Ok(Stats::from_samples(&samples))
+    };
+    let step_and_draw_sub1 = measure_cloth_subdiv(1)?;
+    let step_and_draw_sub2 = measure_cloth_subdiv(2)?;
+    let step_and_draw_sub4 = measure_cloth_subdiv(4)?;
+    cloth.set_params(c_params);
+
     let mut full_compute_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
     for _ in 0..GPU_SAMPLE_FRAMES {
         clock += dt;
@@ -523,10 +574,13 @@ fn bench_compute_particles_and_cloth(
         full_compute_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
     }
 
-    Ok((
-        Stats::from_samples(&cloth_only_ms),
-        Stats::from_samples(&full_compute_ms),
-    ))
+    Ok(ClothBenchReport {
+        step_only: Stats::from_samples(&cloth_only_ms),
+        step_and_draw_sub1,
+        step_and_draw_sub2,
+        step_and_draw_sub4,
+        full_compute: Stats::from_samples(&full_compute_ms),
+    })
 }
 
 fn build_synthetic_200_body_physics_world(
@@ -773,14 +827,32 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             #[cfg(feature = "compute")]
             {
-                let (cloth_ms, comp_ms) = bench_compute_particles_and_cloth(&gpu, &target)?;
+                let rep = bench_compute_particles_and_cloth(&gpu, &target)?;
                 println!(
                     "4. Compute (1.05M particles + 48x32 cloth) + Post  : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
-                    comp_ms.median, comp_ms.mean, comp_ms.p90
+                    rep.full_compute.median, rep.full_compute.mean, rep.full_compute.p90
                 );
                 println!(
-                    "   └─ Isolated GpuSpringCloth PBD (6 substeps)     : median {:8.3} ms/step  | mean {:8.3} ms/step  | p90 {:8.3} ms/step",
-                    cloth_ms.median, cloth_ms.mean, cloth_ms.p90
+                    "   ├─ Isolated GpuSpringCloth PBD (6 substeps)     : median {:8.3} ms/step  | mean {:8.3} ms/step  | p90 {:8.3} ms/step",
+                    rep.step_only.median, rep.step_only.mean, rep.step_only.p90
+                );
+                println!(
+                    "   ├─ Isolated Cloth PBD+Draw subdiv=1 ( 2,914 tri): median {:8.3} ms/step  | mean {:8.3} ms/step  | p90 {:8.3} ms/step",
+                    rep.step_and_draw_sub1.median,
+                    rep.step_and_draw_sub1.mean,
+                    rep.step_and_draw_sub1.p90
+                );
+                println!(
+                    "   ├─ Isolated Cloth PBD+Draw subdiv=2 (11,656 tri): median {:8.3} ms/step  | mean {:8.3} ms/step  | p90 {:8.3} ms/step",
+                    rep.step_and_draw_sub2.median,
+                    rep.step_and_draw_sub2.mean,
+                    rep.step_and_draw_sub2.p90
+                );
+                println!(
+                    "   └─ Isolated Cloth PBD+Draw subdiv=4 (46,624 tri): median {:8.3} ms/step  | mean {:8.3} ms/step  | p90 {:8.3} ms/step",
+                    rep.step_and_draw_sub4.median,
+                    rep.step_and_draw_sub4.mean,
+                    rep.step_and_draw_sub4.p90
                 );
             }
             #[cfg(not(feature = "compute"))]
