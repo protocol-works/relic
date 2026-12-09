@@ -405,6 +405,13 @@ impl SplatDepthSorter {
         }))
     }
 
+    /// [`Self::sort`] for bare splat centers, for callers that keep positions without the rest of
+    /// the cloud (a renderer whose other attributes already live on the GPU).
+    pub fn sort_positions(&mut self, positions: &[Vec3], view: &Mat4) -> &[u32] {
+        let depth_row = view.row(2);
+        self.sort_by_depth(positions.iter().map(|p| depth_row.dot(p.extend(1.0))))
+    }
+
     /// Indices of `depths` in ascending order, with `NaN` first.
     fn sort_by_depth(&mut self, depths: impl Iterator<Item = f32>) -> &[u32] {
         self.entries.clear();

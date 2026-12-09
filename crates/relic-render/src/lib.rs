@@ -18,6 +18,7 @@
 //! | [`SpritePass`] | Hardware-instanced camera-facing 3D billboards ([`SpriteInstance`]) |
 //! | [`LinePass`] | Hardware 3D line segments, grids, axes, and wireframe overlays ([`LineVertex`], [`LineBlend`]) |
 //! | [`PointsPass`] | Portable world-attenuated and constant-pixel 3D particles ([`PointInstance`]) |
+//! | [`SplatPass`] | Anisotropic 3D Gaussian splats: depth-sorted instanced screen-space ellipses ([`SplatMesh`], [`SplatSortMode`]) |
 //! | [`RibbonPass`] | Glowing camera-facing 3D curves and splines ([`push_ribbon`], [`push_polyline_ribbon`]) |
 //! | [`OffscreenTarget`] | Color + `Depth32Float` (+ 4× MSAA resolve) target with [`OffscreenTarget::read_rgba`] |
 //! | [`BlitPass`] | Composites an offscreen texture into any rectangle of a UI or window swapchain |
@@ -64,6 +65,7 @@ pub mod ribbon;
 pub mod shader_pass;
 pub mod shadow;
 pub mod skinned;
+pub mod splat;
 pub mod sprite;
 pub mod target;
 pub mod texture;
@@ -109,6 +111,7 @@ pub use shadow::{
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
 };
+pub use splat::{SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, SplatUniforms};
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 pub use texture::{

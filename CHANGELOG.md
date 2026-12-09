@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Gaussian Splat Rendering
+
+- `relic-render` (`SplatPass` / `SplatMesh`): anisotropic 3D Gaussian splat rendering. Each splat
+  is one instanced quad stretched over the ellipse its 3D covariance projects to (perspective or
+  orthographic), blended back to front, depth-tested against geometry already in the target, and
+  never writing depth. `SplatPass::upload` packs a `GaussianSplatCloud` into a float texture once;
+  the only per-view data is a `u32` draw order, rebuilt only when the view direction or the mesh
+  transform changes. Runs on `wgpu::Features::empty()` with downlevel limits.
+- Draw order comes from the CPU radix sort by default. With `--features compute` on a capable
+  device, `SplatSortMode::Auto` sorts on the GPU (a 16-bit counting sort written straight into the
+  instance buffer, no upload or readback); `SplatSortMode::Cpu` forces the exact CPU order.
+- `SplatFootprint::project` mirrors the shader's projection on the CPU for picking and bounds.
+  `SplatDepthSorter::sort_positions` sorts bare centers. `RenderError::SplatCapacity` reports a
+  cloud too large for one mesh.
+- `relic-render` example `splat_viewer`: renders a capture or a procedural cloud through
+  `SplatPass` inside the `Renderer`'s pass, beside the isotropic point preview.
+
 ### Added — `.ply` & Gaussian Splat Loaders
 
 - `relic-core` (`parse_ply` / `PlyAsset`): zero-dependency, zero-`unsafe` Stanford `.ply` reader
@@ -21,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   linear RGB) and `parse_splat` reads 32-byte `.splat` records; `to_splat_bytes` / `to_ply_bytes`
   write both. `GaussianSplat::covariance`, a reusable back-to-front radix `SplatDepthSorter`, and
   `GaussianSplatCloud::to_points` (an isotropic soft-disc preview through the existing points
-  pass) cover the CPU side of splat rendering; an anisotropic splat pass is not included yet.
+  pass) cover the CPU side of splat rendering.
 - `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
 
 ### Changed

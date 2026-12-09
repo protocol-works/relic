@@ -366,3 +366,24 @@ fn point_preview_uses_color_opacity_and_mean_extent() {
     assert_eq!(aabb.max, Vec3::new(1.0, 2.0, 3.0));
     assert!(GaussianSplatCloud::new().aabb().is_none());
 }
+
+#[test]
+fn sorting_bare_positions_matches_sorting_the_cloud() {
+    let cloud = GaussianSplatCloud::from_splats(
+        (0..500)
+            .map(|i| {
+                let p = Vec3::new(hash(i, 1), hash(i, 2), hash(i, 3)) * 20.0 - Vec3::splat(10.0);
+                GaussianSplat::new(p, Vec3::splat(0.1), Quat::IDENTITY)
+            })
+            .collect(),
+    );
+    let positions: Vec<Vec3> = cloud.splats.iter().map(|s| s.position).collect();
+    let view = PerspectiveCamera::new(0.8, 1.5, 0.1, 100.0)
+        .look_at(Vec3::new(3.0, 7.0, -12.0), Vec3::ZERO)
+        .view_matrix();
+
+    let mut sorter = SplatDepthSorter::new();
+    let from_cloud = sorter.sort(&cloud, &view).to_vec();
+    assert_eq!(sorter.sort_positions(&positions, &view), from_cloud);
+    assert!(sorter.sort_positions(&[], &view).is_empty());
+}

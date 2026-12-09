@@ -215,6 +215,7 @@ scenes from [`examples/scenes`](examples/scenes):
 | [`scenes`](examples/scenes) | Shared GPU/UI-free showcase scene suite (`1..=6`), gizmo/anchor controllers, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
 | [`bench_engine`](crates/relic-render/examples/bench_engine.rs) | Repeatable `--release` Retina (`2560×1440` 4× MSAA + HDR PostFX) GPU & CPU benchmark suite (PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, 10k-ray SAH `Bvh`) | `cargo run -p relic-render --example bench_engine --features compute --release` |
 | [`ply_viewer`](crates/relic-render/examples/ply_viewer.rs) | Headless `.ply` / `.splat` viewer: renders a file as a lit mesh, a colored point cloud, or depth-sorted Gaussian splat discs; without a file it round-trips one of each through its format → PNG | `cargo run -p relic-render --example ply_viewer --release -- [FILE] --out target/ply_viewer.png` |
+| [`splat_viewer`](crates/relic-render/examples/splat_viewer.rs) | Headless 3D Gaussian splat viewer: a `.ply` / `.splat` capture or a procedural cloud rendered through `SplatPass` (anisotropic, depth-sorted, depth-tested against meshes) beside the isotropic point preview → PNG | `cargo run -p relic-render --example splat_viewer --release -- --out target/splats.png` |
 
 See [`examples/README.md`](examples/README.md) for every scene's headless `--snap` command and
 keyboard controls.
