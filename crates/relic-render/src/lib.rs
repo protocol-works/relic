@@ -9,9 +9,10 @@
 //! |------|---------|
 //! | [`Renderer`] | High-level Three.js-style [`relic_core::Scene`] renderer (`renderer.render(...)`) |
 //! | [`EmbeddedViewport`] | Turnkey zero-copy 3D viewport (`encode_frame` + `blit`) for UI compositors & windows |
-//! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
+//! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX + clearcoat/transmission/sheen instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
 //! | [`SkinnedMeshPass`] | 4-bone linear-blend GPU skeletal skinning + shadow pass ([`GpuSkinVertex`], [`SkinnedDrawUniforms`]) |
-//! | [`EffectComposer`] | HDR post-processing pipeline: SSAO, dual-filter Bloom, ACES/AgX [`ToneMapping`], and FXAA |
+//! | [`IblCache`] | GPU-convolved split-sum BRDF LUT, 6-mip specular & irradiance cubemaps ([`IblEnvironment`], [`SkyboxPass`], [`TransmissionGrabChain`]) |
+//! | [`EffectComposer`] | HDR post-processing pipeline: SSAO, dual-filter Bloom, ACES/AgX [`ToneMapping`], FXAA, and [`OutlineConfig`] |
 //! | [`SpritePass`] | Hardware-instanced camera-facing 3D billboards ([`SpriteInstance`]) |
 //! | [`LinePass`] | Hardware 3D line segments, grids, axes, and wireframe overlays ([`LineVertex`], [`LineBlend`]) |
 //! | [`PointsPass`] | Portable world-attenuated and constant-pixel 3D particles ([`PointInstance`]) |
@@ -49,6 +50,7 @@
 
 pub mod blit;
 pub mod context;
+pub mod ibl;
 pub mod line;
 pub mod mesh;
 pub mod points;
@@ -67,6 +69,11 @@ pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext, RenderError,
     SceneUniforms, TargetFormats,
 };
+pub use ibl::{
+    DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
+    IblCache, IblEnvironment, SkyboxParams, SkyboxPass, TRANSMISSION_GRAB_MIPS,
+    TransmissionGrabChain,
+};
 pub use line::{
     LineBlend, LinePass, LineUniforms, LineVertex, PrimBlendMode, push_transformed_segments,
 };
@@ -76,14 +83,16 @@ pub use mesh::{
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
-    BloomConfig, EffectComposer, MAX_BLOOM_MIPS, PostProcessConfig, SsaoConfig, ToneMapping,
+    BloomConfig, EffectComposer, MAX_BLOOM_MIPS, OUTLINE_MASK_FORMAT, OutlineConfig,
+    OutlineMaskPipeline, PostProcessConfig, SsaoConfig, ToneMapping,
 };
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
 pub use shadow::{
     DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
-    ShadowPass, ShadowTile, directional_shadow_matrix, spot_shadow_matrix,
+    ShadowPass, ShadowTile, csm_directional_matrices, directional_shadow_matrix,
+    point_light_shadow_matrices, spot_shadow_matrix,
 };
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,

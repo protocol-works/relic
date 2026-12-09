@@ -7,21 +7,31 @@
 //! both `1×` and `4×` MSAA HDR scene targets (`Rgba16Float` + `Depth32Float`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEFAULT_SAMPLES, DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
+use crate::mesh::{GpuVertex, InstanceData, InstancedMeshPass};
+use crate::shadow::create_depth_texture;
+use crate::skinned::{GpuSkinVertex, SKIN_VERTEX_ATTRS};
 use crate::target::OffscreenTarget;
 use crate::texture::sampled_texture_entry;
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
 pub const MAX_BLOOM_MIPS: usize = 5;
 
+/// Color attachment format of [`EffectComposer`]'s `1×` selection silhouette mask (`Rgba8Unorm`).
+pub const OUTLINE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
 const HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const AO_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const FXAA_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
+const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
 
 fn sanitize_samples(samples: u32) -> u32 {
     if samples >= 4 { 4 } else { 1 }
@@ -204,6 +214,113 @@ impl BloomConfig {
     }
 }
 
+/// Post-processing silhouette selection outline configuration for [`EffectComposer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutlineConfig {
+    /// Whether the selection outline composite executes (`false` by default).
+    pub enabled: bool,
+    /// **Linear** RGB outline tint (defaults to Relic gold `srgb_to_linear([0.96, 0.78, 0.36])`).
+    pub color: [f32; 3],
+    /// Anti-aliased ring width outside the silhouette in pixels (default `2.5`).
+    pub thickness_px: f32,
+    /// Outline opacity (`0.0..=1.0`) where scene geometry occludes the selected silhouette
+    /// (default `0.22`).
+    pub occluded_opacity: f32,
+}
+
+impl Default for OutlineConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl OutlineConfig {
+    /// Disabled selection outline configuration with default Relic gold styling.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            color: RELIC_GOLD_LINEAR,
+            thickness_px: 2.5,
+            occluded_opacity: 0.22,
+        }
+    }
+
+    /// Enabled Relic gold (`srgb_to_linear([0.96, 0.78, 0.36])`) selection outline of
+    /// `thickness_px` pixels.
+    #[inline]
+    #[must_use]
+    pub const fn gold(thickness_px: f32) -> Self {
+        Self {
+            enabled: true,
+            color: RELIC_GOLD_LINEAR,
+            thickness_px,
+            occluded_opacity: 0.22,
+        }
+    }
+
+    /// Enabled selection outline from a **linear** RGB color and `thickness_px`.
+    #[inline]
+    #[must_use]
+    pub const fn from_linear(color: [f32; 3], thickness_px: f32) -> Self {
+        Self {
+            enabled: true,
+            color,
+            thickness_px,
+            occluded_opacity: 0.22,
+        }
+    }
+
+    /// Enabled selection outline from an sRGB `0xRRGGBB` hex color and `thickness_px`.
+    #[inline]
+    #[must_use]
+    pub fn from_hex(hex_srgb: u32, thickness_px: f32) -> Self {
+        let linear = relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
+        Self::from_linear(linear, thickness_px)
+    }
+
+    /// Enables or disables the selection outline pass.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the **linear** RGB outline color.
+    #[inline]
+    #[must_use]
+    pub const fn with_color(mut self, color: [f32; 3]) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Sets the outline color from an sRGB `0xRRGGBB` hex literal.
+    #[inline]
+    #[must_use]
+    pub fn with_color_hex(mut self, hex_srgb: u32) -> Self {
+        self.color = relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
+        self
+    }
+
+    /// Sets the outline ring thickness in pixels.
+    #[inline]
+    #[must_use]
+    pub const fn with_thickness_px(mut self, thickness_px: f32) -> Self {
+        self.thickness_px = thickness_px;
+        self
+    }
+
+    /// Sets the opacity (`0.0..=1.0`) applied to occluded silhouette edges.
+    #[inline]
+    #[must_use]
+    pub const fn with_occluded_opacity(mut self, occluded_opacity: f32) -> Self {
+        self.occluded_opacity = occluded_opacity;
+        self
+    }
+}
+
 /// Complete post-processing configuration consumed by [`EffectComposer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PostProcessConfig {
@@ -217,6 +334,8 @@ pub struct PostProcessConfig {
     pub exposure: f32,
     /// Whether FXAA 3.11 edge anti-aliasing runs after tone mapping (default `true`).
     pub fxaa: bool,
+    /// Optional silhouette selection outline configuration (`enabled = false` by default).
+    pub outline: OutlineConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -226,7 +345,8 @@ impl Default for PostProcessConfig {
 }
 
 impl PostProcessConfig {
-    /// Default cinematic post-processing preset (SSAO + Bloom + ACES + Exposure `1.0` + FXAA).
+    /// Default cinematic post-processing preset (SSAO + Bloom + ACES + Exposure `1.0` + FXAA,
+    /// selection outline disabled until [`Self::with_outline`] is configured).
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -246,6 +366,7 @@ impl PostProcessConfig {
             tone_mapping: ToneMapping::Aces,
             exposure: 1.0,
             fxaa: true,
+            outline: OutlineConfig::disabled(),
         }
     }
 
@@ -312,6 +433,22 @@ impl PostProcessConfig {
         self.fxaa = false;
         self
     }
+
+    /// Replaces the [`OutlineConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_outline(mut self, outline: OutlineConfig) -> Self {
+        self.outline = outline;
+        self
+    }
+
+    /// Disables the selection outline pass (`outline.enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_outline(mut self) -> Self {
+        self.outline.enabled = false;
+        self
+    }
 }
 
 #[repr(C)]
@@ -348,6 +485,499 @@ struct CompositeUniforms {
 struct FxaaUniforms {
     /// `[1.0 / width, 1.0 / height, width, height]`.
     texel_size: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct OutlineCameraUniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct OutlineOverlayUniforms {
+    /// `[r, g, b, occluded_opacity]`.
+    color_occluded: [f32; 4],
+    /// `[width, height, thickness_px, 0.0]`.
+    params: [f32; 4],
+}
+
+const OUTLINE_MASK_VERTEX_ATTRS: [wgpu::VertexAttribute; 1] =
+    wgpu::vertex_attr_array![0 => Float32x3];
+const OUTLINE_MASK_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    3 => Float32x4,
+    4 => Float32x4,
+    5 => Float32x4
+];
+
+const OUTLINE_MASK_INSTANCED_WGSL: &str = r#"
+struct CameraUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: CameraUniforms;
+
+struct VertIn {
+    @location(0) pos: vec3<f32>,
+    @location(3) inst_pos_emissive: vec4<f32>,
+    @location(4) inst_scale_fog: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+};
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+@vertex
+fn vs_mask(v: VertIn) -> @builtin(position) vec4<f32> {
+    let scaled = v.pos * v.inst_scale_fog.xyz;
+    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
+    return cam.view_proj * vec4<f32>(world_pos, 1.0);
+}
+
+@fragment
+fn fs_mask() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+const OUTLINE_MASK_SKINNED_WGSL: &str = r#"
+struct CameraUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+struct SkinnedDrawUniforms {
+    joints: array<mat4x4<f32>, 64>,
+    color_metallic: vec4<f32>,
+    material_params: vec4<f32>,
+    emissive_fog_shadow: vec4<f32>,
+    uv_transform: vec4<f32>,
+    physical_params: vec4<f32>,
+    sheen_params: vec4<f32>,
+    extra_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: CameraUniforms;
+@group(1) @binding(0) var<uniform> skin: SkinnedDrawUniforms;
+
+struct VertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+};
+
+@vertex
+fn vs_skin_mask(v: VertIn) -> @builtin(position) vec4<f32> {
+    let j = min(v.joints, vec4<u32>(63u));
+    let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
+    let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), v.weights / w_sum, w_sum > 1e-6);
+    let skin_mat = w.x * skin.joints[j.x]
+        + w.y * skin.joints[j.y]
+        + w.z * skin.joints[j.z]
+        + w.w * skin.joints[j.w];
+    let world_pos = (skin_mat * vec4<f32>(v.pos, 1.0)).xyz;
+    return cam.view_proj * vec4<f32>(world_pos, 1.0);
+}
+
+@fragment
+fn fs_skin_mask() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+const OUTLINE_OVERLAY_BODY_WGSL: &str = r#"
+struct OutlineUniforms {
+    color_occluded: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: OutlineUniforms;
+@group(0) @binding(2) var outline_mask_tex: texture_2d<f32>;
+@group(0) @binding(3) var outline_depth_tex: texture_depth_2d;
+
+fn clamp_px(px: vec2<i32>) -> vec2<i32> {
+    let max_px = max(vec2<i32>(u.params.xy) - vec2<i32>(1), vec2<i32>(0));
+    return clamp(px, vec2<i32>(0), max_px);
+}
+
+@fragment
+fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
+    let px = clamp_px(vec2<i32>(in.uv * u.params.xy));
+    let center_mask = textureLoad(outline_mask_tex, px, 0).r;
+    if center_mask >= 0.5 {
+        discard;
+    }
+
+    let thickness = clamp(u.params.z, 0.5, 8.0);
+    let search_r = i32(ceil(thickness + 1.0));
+    var min_dist = 1e6;
+    var nearest_px = px;
+
+    for (var dy: i32 = -search_r; dy <= search_r; dy = dy + 1) {
+        for (var dx: i32 = -search_r; dx <= search_r; dx = dx + 1) {
+            let tap_px = clamp_px(px + vec2<i32>(dx, dy));
+            let tap_mask = textureLoad(outline_mask_tex, tap_px, 0).r;
+            if tap_mask >= 0.5 {
+                let d = sqrt(f32(dx * dx + dy * dy));
+                if d < min_dist {
+                    min_dist = d;
+                    nearest_px = tap_px;
+                }
+            }
+        }
+    }
+
+    if min_dist > thickness + 0.75 {
+        discard;
+    }
+
+    let ring_aa = 1.0 - smoothstep(max(thickness - 0.5, 0.0), thickness + 0.6, min_dist);
+    if ring_aa <= 1e-3 {
+        discard;
+    }
+
+    let mask_depth = textureLoad(outline_depth_tex, nearest_px, 0);
+    let scene_depth = load_depth(px);
+    let is_occluded = scene_depth + 0.0025 < mask_depth;
+    let vis_opacity = select(1.0, clamp(u.color_occluded.w, 0.0, 1.0), is_occluded);
+    let out_alpha = ring_aa * vis_opacity;
+    if out_alpha <= 1e-3 {
+        discard;
+    }
+
+    return vec4<f32>(max(u.color_occluded.rgb, vec3<f32>(0.0)), out_alpha);
+}
+"#;
+
+/// Lightweight silhouette mask stamp pipeline rendering instanced `(GpuVertex, InstanceData)`
+/// meshes and skeletal [`GpuSkinVertex`] meshes into [`EffectComposer::begin_outline_mask`]
+/// (`OUTLINE_MASK_FORMAT` `.r = 1.0` + `Depth32Float`).
+#[derive(Debug)]
+pub struct OutlineMaskPipeline {
+    instanced_pipeline: wgpu::RenderPipeline,
+    skinned_pipeline: wgpu::RenderPipeline,
+    skin_bgl: wgpu::BindGroupLayout,
+    camera_buf: wgpu::Buffer,
+    camera_bg: wgpu::BindGroup,
+}
+
+impl OutlineMaskPipeline {
+    /// Compiles both the instanced static-mesh and 4-bone skeletal-mesh silhouette mask pipelines.
+    pub fn new(device: &wgpu::Device) -> Self {
+        let inst_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-outline-mask-instanced-shader"),
+            source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_INSTANCED_WGSL.into()),
+        });
+        let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-outline-mask-skinned-shader"),
+            source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_SKINNED_WGSL.into()),
+        });
+
+        let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-outline-mask-cam-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+        });
+        let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-outline-mask-skin-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        });
+
+        let inst_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-outline-mask-inst-pl"),
+            bind_group_layouts: &[Some(&cam_bgl)],
+            immediate_size: 0,
+        });
+        let skin_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-outline-mask-skin-pl"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(&skin_bgl)],
+            immediate_size: 0,
+        });
+
+        let depth_stencil = Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
+        let inst_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &OUTLINE_MASK_VERTEX_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &OUTLINE_MASK_INSTANCE_ATTRS,
+            }),
+        ];
+        let instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-outline-mask-instanced-pipeline"),
+            layout: Some(&inst_pl),
+            vertex: wgpu::VertexState {
+                module: &inst_shader,
+                entry_point: Some("vs_mask"),
+                compilation_options: Default::default(),
+                buffers: &inst_buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &inst_shader,
+                entry_point: Some("fs_mask"),
+                compilation_options: Default::default(),
+                targets: &color_target(OUTLINE_MASK_FORMAT, None),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let skin_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuSkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &SKIN_VERTEX_ATTRS,
+        })];
+        let skinned_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-outline-mask-skinned-pipeline"),
+            layout: Some(&skin_pl),
+            vertex: wgpu::VertexState {
+                module: &skin_shader,
+                entry_point: Some("vs_skin_mask"),
+                compilation_options: Default::default(),
+                buffers: &skin_buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &skin_shader,
+                entry_point: Some("fs_skin_mask"),
+                compilation_options: Default::default(),
+                targets: &color_target(OUTLINE_MASK_FORMAT, None),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-outline-mask-cam-ub"),
+            contents: bytemuck::bytes_of(&OutlineCameraUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-outline-mask-cam-bg"),
+            layout: &cam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buf.as_entire_binding(),
+            }],
+        });
+
+        Self {
+            instanced_pipeline,
+            skinned_pipeline,
+            skin_bgl,
+            camera_buf,
+            camera_bg,
+        }
+    }
+
+    /// Uploads `camera.view_proj()` prior to recording silhouette mask draws.
+    pub fn upload_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
+        let u = OutlineCameraUniforms {
+            view_proj: camera.view_proj().to_cols_array_2d(),
+        };
+        queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
+    }
+
+    /// `@group(1)` [`crate::SkinnedDrawUniforms`] bind-group layout for skinned mask draws.
+    #[inline]
+    pub fn skin_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.skin_bgl
+    }
+
+    /// Creates a `@group(1)` skinned-draw bind group over a [`crate::SkinnedDrawUniforms`] buffer.
+    pub fn create_skin_bind_group(
+        &self,
+        device: &wgpu::Device,
+        skin_uniform_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-outline-mask-skin-bg"),
+            layout: &self.skin_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: skin_uniform_buf.as_entire_binding(),
+            }],
+        })
+    }
+
+    /// Stamps `instance_range` of an [`InstancedMeshPass`] into an active outline mask pass
+    /// (call [`Self::upload_camera`] and [`EffectComposer::begin_outline_mask`] first).
+    pub fn draw_instanced(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh_pass: &InstancedMeshPass,
+        instance_range: Range<u32>,
+    ) {
+        let start = instance_range.start.min(mesh_pass.count());
+        let end = instance_range.end.min(mesh_pass.count());
+        self.draw_instanced_buffers(
+            pass,
+            mesh_pass.vertex_buffer(),
+            mesh_pass.index_buffer(),
+            mesh_pass.index_count(),
+            mesh_pass.instance_buffer(),
+            start..end,
+        );
+    }
+
+    /// Stamps `instance_range` from raw `(GpuVertex, u16 index, InstanceData)` buffers into `pass`.
+    pub fn draw_instanced_buffers(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        vertex_buf: &wgpu::Buffer,
+        index_buf: &wgpu::Buffer,
+        index_count: u32,
+        instance_buf: &wgpu::Buffer,
+        instance_range: Range<u32>,
+    ) {
+        if instance_range.start >= instance_range.end || index_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.instanced_pipeline);
+        pass.set_bind_group(0, &self.camera_bg, &[]);
+        pass.set_vertex_buffer(0, vertex_buf.slice(..));
+        pass.set_vertex_buffer(1, instance_buf.slice(..));
+        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..index_count, 0, instance_range);
+    }
+
+    /// Stamps a [`GpuSkinVertex`] mesh using `skin_bind_group` into an active outline mask pass.
+    pub fn draw_skinned_buffers(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        skin_bind_group: &wgpu::BindGroup,
+        vertex_buf: &wgpu::Buffer,
+        index_buf: &wgpu::Buffer,
+        index_count: u32,
+    ) {
+        if index_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.skinned_pipeline);
+        pass.set_bind_group(0, &self.camera_bg, &[]);
+        pass.set_bind_group(1, skin_bind_group, &[]);
+        pass.set_vertex_buffer(0, vertex_buf.slice(..));
+        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..index_count, 0, 0..1);
+    }
+}
+
+#[derive(Debug)]
+struct OutlineOverlayPipelines {
+    shader: wgpu::ShaderModule,
+    bgl: wgpu::BindGroupLayout,
+    pl: wgpu::PipelineLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+}
+
+impl OutlineOverlayPipelines {
+    fn new(device: &wgpu::Device, multisampled_scene_depth: bool) -> Self {
+        let depth_decl = if multisampled_scene_depth {
+            SSAO_DEPTH_MSAA_DECL
+        } else {
+            SSAO_DEPTH_1X_DECL
+        };
+        let src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{OUTLINE_OVERLAY_BODY_WGSL}");
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-outline-overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-outline-overlay-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: multisampled_scene_depth,
+                    },
+                    count: None,
+                },
+                sampled_texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-outline-overlay-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let mut pipelines = HashMap::new();
+        pipelines.insert(
+            FXAA_INTERMEDIATE_FORMAT,
+            create_fullscreen_pipeline(
+                device,
+                "relic-outline-overlay-pipeline",
+                &pl,
+                &shader,
+                "fs_outline",
+                FXAA_INTERMEDIATE_FORMAT,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            ),
+        );
+        Self {
+            shader,
+            bgl,
+            pl,
+            pipelines,
+        }
+    }
+
+    fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        let pipeline = create_fullscreen_pipeline(
+            device,
+            "relic-outline-overlay-pipeline",
+            &self.pl,
+            &self.shader,
+            "fs_outline",
+            format,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
+        self.pipelines.insert(format, pipeline);
+    }
 }
 
 const FULLSCREEN_VS_WGSL: &str = r#"
@@ -1076,6 +1706,11 @@ struct PostAttachments {
     fxaa_ldr_view: wgpu::TextureView,
     composite_bg: wgpu::BindGroup,
     fxaa_bg: wgpu::BindGroup,
+    _outline_mask_tex: wgpu::Texture,
+    outline_mask_view: wgpu::TextureView,
+    _outline_depth_tex: wgpu::Texture,
+    outline_depth_view: wgpu::TextureView,
+    outline_bg: wgpu::BindGroup,
 }
 
 fn create_2d_attachment(
@@ -1096,6 +1731,33 @@ fn create_2d_attachment(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some(label),
+        ..Default::default()
+    });
+    (tex, view)
+}
+
+fn create_2d_depth_attachment(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -1169,6 +1831,10 @@ pub struct EffectComposer {
     fxaa_pl: wgpu::PipelineLayout,
     fxaa_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     fxaa_uniform_buf: wgpu::Buffer,
+    outline_mask_pipeline: OutlineMaskPipeline,
+    outline_1x: OutlineOverlayPipelines,
+    outline_msaa: OutlineOverlayPipelines,
+    outline_uniform_buf: wgpu::Buffer,
     attachments: PostAttachments,
 }
 
@@ -1382,7 +2048,22 @@ impl EffectComposer {
             ),
         );
 
+        let outline_mask_pipeline = OutlineMaskPipeline::new(device);
+        let outline_1x = OutlineOverlayPipelines::new(device, false);
+        let outline_msaa = OutlineOverlayPipelines::new(device, true);
+        let outline_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-outline-overlay-ub"),
+            contents: bytemuck::bytes_of(&OutlineOverlayUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let _ = create_depth_texture;
+
         let active_ssao = if samples > 1 { &ssao_msaa } else { &ssao_1x };
+        let active_outline = if samples > 1 {
+            &outline_msaa
+        } else {
+            &outline_1x
+        };
         let attachments = Self::build_attachments(
             device,
             &hdr_target,
@@ -1396,6 +2077,8 @@ impl EffectComposer {
             &composite_uniform_buf,
             &fxaa_bgl,
             &fxaa_uniform_buf,
+            &active_outline.bgl,
+            &outline_uniform_buf,
         );
 
         Self {
@@ -1421,6 +2104,10 @@ impl EffectComposer {
             fxaa_pl,
             fxaa_pipelines,
             fxaa_uniform_buf,
+            outline_mask_pipeline,
+            outline_1x,
+            outline_msaa,
+            outline_uniform_buf,
             attachments,
         }
     }
@@ -1442,6 +2129,8 @@ impl EffectComposer {
         composite_uniform_buf: &wgpu::Buffer,
         fxaa_bgl: &wgpu::BindGroupLayout,
         fxaa_uniform_buf: &wgpu::Buffer,
+        outline_bgl: &wgpu::BindGroupLayout,
+        outline_uniform_buf: &wgpu::Buffer,
     ) -> PostAttachments {
         let (w, h) = (hdr_target.width(), hdr_target.height());
 
@@ -1600,6 +2289,33 @@ impl EffectComposer {
             ],
         });
 
+        let (outline_mask_tex, outline_mask_view) =
+            create_2d_attachment(device, "relic-outline-mask", w, h, OUTLINE_MASK_FORMAT);
+        let (outline_depth_tex, outline_depth_view) =
+            create_2d_depth_attachment(device, "relic-outline-depth", w, h);
+        let outline_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-outline-overlay-bg"),
+            layout: outline_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: outline_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(hdr_target.depth_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&outline_mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&outline_depth_view),
+                },
+            ],
+        });
+
         PostAttachments {
             _ao_raw_tex: ao_raw_tex,
             ao_raw_view,
@@ -1614,6 +2330,11 @@ impl EffectComposer {
             fxaa_ldr_view,
             composite_bg,
             fxaa_bg,
+            _outline_mask_tex: outline_mask_tex,
+            outline_mask_view,
+            _outline_depth_tex: outline_depth_tex,
+            outline_depth_view,
+            outline_bg,
         }
     }
 
@@ -1622,6 +2343,11 @@ impl EffectComposer {
             &self.ssao_msaa
         } else {
             &self.ssao_1x
+        };
+        let active_outline = if self.hdr_target.samples() > 1 {
+            &self.outline_msaa
+        } else {
+            &self.outline_1x
         };
         self.attachments = Self::build_attachments(
             device,
@@ -1636,6 +2362,8 @@ impl EffectComposer {
             &self.composite_uniform_buf,
             &self.fxaa_bgl,
             &self.fxaa_uniform_buf,
+            &active_outline.bgl,
+            &self.outline_uniform_buf,
         );
     }
 
@@ -1736,6 +2464,56 @@ impl EffectComposer {
         clear: wgpu::Color,
     ) -> wgpu::RenderPass<'e> {
         self.hdr_target.begin(encoder, clear)
+    }
+
+    /// `1×` `Rgba8Unorm` selection silhouette mask view populated via [`Self::begin_outline_mask`].
+    #[inline]
+    pub fn outline_mask_view(&self) -> &wgpu::TextureView {
+        &self.attachments.outline_mask_view
+    }
+
+    /// `1×` `Depth32Float` depth view paired with [`Self::outline_mask_view`] for visible vs
+    /// occluded silhouette outline testing.
+    #[inline]
+    pub fn outline_depth_view(&self) -> &wgpu::TextureView {
+        &self.attachments.outline_depth_view
+    }
+
+    /// Built-in [`OutlineMaskPipeline`] ready to stamp instanced or skinned meshes inside
+    /// [`Self::begin_outline_mask`].
+    #[inline]
+    pub fn outline_pipeline(&self) -> &OutlineMaskPipeline {
+        &self.outline_mask_pipeline
+    }
+
+    /// Begins the `1×` silhouette mask render pass, clearing `.r` to `0.0` and mask depth to `1.0`.
+    pub fn begin_outline_mask<'e>(
+        &'e self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> wgpu::RenderPass<'e> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-outline-mask-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.attachments.outline_mask_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.attachments.outline_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
     }
 
     fn ensure_composite_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -2043,6 +2821,54 @@ impl EffectComposer {
                 pass.draw(0..3, 0..1);
             }
         }
+
+        // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.
+        if self.config.outline.enabled && self.config.outline.thickness_px > 0.0 {
+            let outline_pipes = if self.hdr_target.samples() > 1 {
+                &mut self.outline_msaa
+            } else {
+                &mut self.outline_1x
+            };
+            outline_pipes.ensure_format(device, dst_format);
+
+            let outline_u = OutlineOverlayUniforms {
+                color_occluded: [
+                    self.config.outline.color[0].max(0.0),
+                    self.config.outline.color[1].max(0.0),
+                    self.config.outline.color[2].max(0.0),
+                    self.config.outline.occluded_opacity.clamp(0.0, 1.0),
+                ],
+                params: [
+                    hdr_w,
+                    hdr_h,
+                    self.config.outline.thickness_px.clamp(0.5, 8.0),
+                    0.0,
+                ],
+            };
+            queue.write_buffer(&self.outline_uniform_buf, 0, bytemuck::bytes_of(&outline_u));
+
+            if let Some(outline_pipeline) = outline_pipes.pipelines.get(&dst_format) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("relic-outline-overlay-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(outline_pipeline);
+                pass.set_bind_group(0, &self.attachments.outline_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
     }
 }
 
@@ -2068,6 +2894,20 @@ mod tests {
         assert_eq!(std::mem::size_of::<CompositeUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<FxaaUniforms>(), 16);
         assert_eq!(std::mem::size_of::<FxaaUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<OutlineCameraUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<OutlineCameraUniforms>() % 16, 0);
+        assert!(std::mem::size_of::<OutlineCameraUniforms>() <= 16_384);
+        assert_eq!(std::mem::size_of::<OutlineOverlayUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<OutlineOverlayUniforms>() % 16, 0);
+        assert!(std::mem::size_of::<OutlineOverlayUniforms>() <= 16_384);
+
+        let expected_gold = relic_core::color::srgb_to_linear([0.96, 0.78, 0.36]);
+        let default_outline = OutlineConfig::default();
+        assert!(!default_outline.enabled);
+        for (got, want) in default_outline.color.into_iter().zip(expected_gold) {
+            assert!((got - want).abs() < 1e-5);
+        }
+        assert!(OutlineConfig::gold(3.0).enabled);
 
         let cfg = PostProcessConfig::default()
             .with_ssao(
@@ -2570,6 +3410,198 @@ mod tests {
         assert!(
             gray_on >= 120,
             "FXAA must produce intermediate anti-aliased gray blend pixels (20..=235) along diagonal edges, got {gray_on}"
+        );
+    }
+
+    #[test]
+    fn selection_outline_renders_gold_ring_around_sphere_leaving_interior_and_far_background_untinted()
+     {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (w, h) = (128_u32, 128_u32);
+        let out_target = OffscreenTarget::new(
+            &gpu.device,
+            w,
+            h,
+            TargetFormats {
+                samples: 1,
+                ..TargetFormats::default()
+            },
+        );
+        // Orthographic half_height = 2.0 on 128×128 (`32 px` per world unit).
+        // Sphere of radius `0.5` at origin occupies exact screen radius `16.0 px` around `(64, 64)`:
+        // - center `(64, 64)` is deep inside the sphere (`r = 0 px`),
+        // - ring pixel `(64 + 18, 64) = (82, 64)` sits `2.0 px` outside the `16 px` silhouette,
+        // - far background `(116, 64)` sits `36 px` outside the silhouette!
+        let cam = OrthographicCamera::new(2.0, 1.0, 0.1, 20.0)
+            .look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+
+        let mut composer = EffectComposer::with_config(
+            &gpu.device,
+            w,
+            h,
+            4,
+            PostProcessConfig::default()
+                .without_ssao()
+                .without_bloom()
+                .without_fxaa()
+                .with_tone_mapping(ToneMapping::None)
+                .with_outline(OutlineConfig::gold(2.8)),
+        );
+        let mut spheres =
+            InstancedMeshPass::spheres(&gpu.device, composer.hdr_formats(), 24, 36, 2);
+        let blue_sphere = [InstanceData::sphere(Vec3::ZERO, 0.5, [0.05, 0.25, 0.9])
+            .emissive()
+            .unfogged()];
+        spheres.upload(&gpu.queue, &cam, &Lighting::default(), &blue_sphere);
+
+        composer.outline_pipeline().upload_camera(&gpu.queue, &cam);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut hdr_pass = composer.begin_hdr(&mut enc, wgpu::Color::BLACK);
+            spheres.draw(&mut hdr_pass);
+        }
+        {
+            let mut mask_pass = composer.begin_outline_mask(&mut enc);
+            composer
+                .outline_pipeline()
+                .draw_instanced(&mut mask_pass, &spheres, 0..1);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &cam, &out_target);
+        gpu.queue.submit([enc.finish()]);
+
+        let rgba = out_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback");
+        let px = |x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+
+        let interior = px(64, 64);
+        // Rightmost masked pixel center inside `64.0 + 16.0 = 80.0` is `x = 79` (`79.5 <= 80.0`),
+        // so `x = 81` sits `2 px` outside the silhouette!
+        let ring = px(81, 64);
+        let far_bg = px(116, 64);
+
+        // 1) Sphere interior remains pure blue (untinted by gold outline!).
+        assert!(
+            interior[2] > 200 && interior[0] < 90,
+            "sphere interior must remain untinted blue, got {interior:?}"
+        );
+        // 2) `2 px` outside the silhouette renders bright Relic gold (`R > 210, G > 160, R > B + 100`).
+        assert!(
+            ring[0] > 210 && ring[1] > 160 && ring[0] > ring[2] + 100,
+            "2 px ring outside silhouette must render Relic gold outline, got {ring:?}"
+        );
+        // 3) Far background remains pure `[0, 0, 0]` black.
+        assert_eq!(
+            far_bg,
+            [0, 0, 0],
+            "far background outside outline thickness must stay untinted black, got {far_bg:?}"
+        );
+
+        // 4) Occluded silhouette check: place a dark opaque occluder wall in front (`z = +2.0`)
+        //    covering the sphere and verify the occluded ring attenuates to `occluded_opacity = 0.22`!
+        let mut wall_pass = InstancedMeshPass::boxes(&gpu.device, composer.hdr_formats(), 2);
+        let occluder = [InstanceData::box_at(
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(3.5, 3.5, 0.2),
+            Quat::IDENTITY,
+            [0.0, 0.0, 0.0],
+        )
+        .emissive()
+        .unfogged()];
+        wall_pass.upload(&gpu.queue, &cam, &Lighting::default(), &occluder);
+
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut hdr_pass = composer.begin_hdr(&mut enc2, wgpu::Color::BLACK);
+            spheres.draw(&mut hdr_pass);
+            wall_pass.draw(&mut hdr_pass);
+        }
+        {
+            let mut mask_pass = composer.begin_outline_mask(&mut enc2);
+            composer
+                .outline_pipeline()
+                .draw_instanced(&mut mask_pass, &spheres, 0..1);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc2, &cam, &out_target);
+        gpu.queue.submit([enc2.finish()]);
+        let occ_rgba = out_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback");
+        let occ_ring_r = occ_rgba[((64 * w + 81) * 4) as usize];
+        assert!(
+            occ_ring_r > 40 && occ_ring_r + 60 < ring[0],
+            "occluded outline ring must draw at attenuated occluded_opacity (visible_r={}, occluded_r={occ_ring_r})",
+            ring[0]
+        );
+
+        // 5) Skinned `GpuSkinVertex` silhouette outline check via `SkinnedMeshPass::draw_outline_mask_one`.
+        let mut skinned = crate::SkinnedMeshPass::new(&gpu.device, composer.hdr_formats());
+        let skin_quad = [
+            GpuSkinVertex::new(
+                [-0.4, -0.4, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0],
+                [0; 4],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+            GpuSkinVertex::new(
+                [0.4, -0.4, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0],
+                [0; 4],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+            GpuSkinVertex::new(
+                [0.4, 0.4, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0],
+                [0; 4],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+            GpuSkinVertex::new(
+                [-0.4, 0.4, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0],
+                [0; 4],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+        ];
+        skinned.upload_mesh(&gpu.device, 7, &skin_quad, &[0, 1, 2, 0, 2, 3]);
+        let skin_u = crate::SkinnedDrawUniforms::new(&[glam::Mat4::IDENTITY], [0.1, 0.5, 0.9])
+            .emissive()
+            .unfogged();
+        skinned.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &cam,
+            &Lighting::default(),
+            &[crate::SkinnedDrawCall::new(7, skin_u)],
+        );
+        let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut hdr_pass = composer.begin_hdr(&mut enc3, wgpu::Color::BLACK);
+            skinned.draw(&mut hdr_pass);
+        }
+        {
+            let mut mask_pass = composer.begin_outline_mask(&mut enc3);
+            skinned.draw_outline_mask_one(composer.outline_pipeline(), &mut mask_pass, 0);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut enc3, &cam, &out_target);
+        gpu.queue.submit([enc3.finish()]);
+        let skin_rgba = out_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback");
+        // Quad half-extent `0.4` covers `0.4 * 32 = 12.8 px` around `64` (`51.2..76.8`, last inside pixel `76`),
+        // so `x = 78` (`2 px` outside) must carry the bright Relic gold outline!
+        let skin_ring_idx = ((64 * w + 78) * 4) as usize;
+        assert!(
+            skin_rgba[skin_ring_idx] > 200 && skin_rgba[skin_ring_idx + 1] > 150,
+            "skinned GpuSkinVertex draw_outline_mask_one must produce Relic gold outline ring"
         );
     }
 }

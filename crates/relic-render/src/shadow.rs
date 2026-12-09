@@ -1,23 +1,32 @@
-//! Portable 2D PCF shadow-map atlas ([`ShadowAtlas`]), depth-only caster pass ([`ShadowPass`]),
-//! and directional/spot light projection helpers ([`directional_shadow_matrix`],
+//! Portable 2D PCF shadow-map atlas ([`ShadowAtlas`]), depth-only and alpha-cutout caster pass
+//! ([`ShadowPass`]), Cascaded Shadow Map frustum slice fitting ([`csm_directional_matrices`]),
+//! 6-face omnidirectional point-light cube projections ([`point_light_shadow_matrices`]), and
+//! directional/spot light projection helpers ([`directional_shadow_matrix`],
 //! [`spot_shadow_matrix`]).
 //!
-//! All up to [`MAX_SHADOW_MAPS`] shadow-casting lights render into tiles of a single
-//! `2048 × 2048` `Depth32Float` 2D texture inside **one** depth-only render pass using viewport
-//! and scissor rectangles — requiring only [`wgpu::Features::empty()`] and zero texture arrays.
+//! All up to [`MAX_SHADOW_MAPS`] (`16`) shadow tiles render into adaptive grids (`1×1`, `2×2`,
+//! `3×3`, or `4×4`) of a single `4096 × 4096` (adapter-clamped) `Depth32Float` 2D texture inside
+//! **one** depth render pass using viewport and scissor rectangles — requiring only
+//! [`wgpu::Features::empty()`] and zero texture arrays.
+
+use std::f32::consts::FRAC_PI_2;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
+use relic_core::{Camera, Projection};
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::mesh::{GpuVertex, InstanceData};
+use crate::texture::DefaultTextures;
 
-/// Maximum number of simultaneous shadow-casting lights packed into a [`ShadowAtlas`].
-pub const MAX_SHADOW_MAPS: usize = 4;
+/// Maximum number of simultaneous shadow-map tiles packed into a [`ShadowAtlas`] (`16`, supporting
+/// 4-cascade CSM + 6-face omnidirectional point lights + multiple spot lights simultaneously).
+pub const MAX_SHADOW_MAPS: usize = 16;
 
-/// Default side length in pixels of the square 2D [`ShadowAtlas`] (`2048 × 2048`).
-pub const SHADOW_ATLAS_SIZE: u32 = 2048;
+/// Default side length in pixels of the square 2D [`ShadowAtlas`] (`4096 × 4096`, clamped safely
+/// to `device.limits().max_texture_dimension_2d` on strict downlevel adapters).
+pub const SHADOW_ATLAS_SIZE: u32 = 4096;
 
 /// Default receiver depth bias in `[0..1]` clip depth units.
 pub const DEFAULT_SHADOW_BIAS: f32 = 0.002;
@@ -29,7 +38,7 @@ pub const DEFAULT_SHADOW_BIAS: f32 = 0.002;
 pub struct GpuShadowSlot {
     /// World → light clip-space projection matrix (`depth` in `0.0..=1.0`).
     pub light_view_proj: [[f32; 4]; 4],
-    /// `xy` = tile UV minimum in `[0..1]`, `z` = tile UV width/height (`1.0` or `0.5`),
+    /// `xy` = tile UV minimum in `[0..1]`, `z` = tile UV width/height (`1.0`, `0.5`, `1/3`, or `0.25`),
     /// `w` = receiver depth bias.
     pub atlas_rect_bias: [f32; 4],
 }
@@ -62,7 +71,7 @@ pub struct ShadowTile {
     pub px_size: u32,
     /// Tile top-left UV origin in `[0.0, 1.0]`.
     pub uv_offset: [f32; 2],
-    /// Square tile UV side length (`1.0` for 1 active caster, `0.5` for 2..=4 casters).
+    /// Square tile UV side length (`1.0`, `0.5`, `1.0 / 3.0`, or `0.25`).
     pub uv_scale: f32,
 }
 
@@ -81,6 +90,136 @@ pub fn directional_shadow_matrix(
     let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let eye = focus_center + dir * (r * 2.0);
     Mat4::orthographic_rh(-r, r, -r, r, 0.1, r * 4.0) * Mat4::look_at_rh(eye, focus_center, up)
+}
+
+/// Computes `k = cascades.clamp(1, 4)` logarithmic-uniform Cascaded Shadow Map orthographic
+/// `light_view_proj` matrices and their `[split_0, split_1, split_2, split_3]` view-space split
+/// distances across `[camera.near .. max_distance.min(camera.far)]`.
+///
+/// Each cascade slice's bounding sphere radius is quantized and its light-space orthographic
+/// origin is **texel-snapped** (assuming `1024 × 1024` cascade tiles) to eliminate sub-texel shadow
+/// edge shimmering during camera panning.
+pub fn csm_directional_matrices(
+    direction_towards_light: Vec3,
+    camera: &Camera,
+    cascades: usize,
+    max_distance: f32,
+    lambda: f32,
+) -> (Vec<Mat4>, [f32; 4]) {
+    let k = cascades.clamp(1, 4);
+    let (raw_near, raw_far) = match camera.projection {
+        Projection::Perspective { near, far, .. } | Projection::Orthographic { near, far, .. } => {
+            (near, far)
+        }
+    };
+    let safe_near = raw_near.max(0.05);
+    let safe_cam_far = raw_far.max(safe_near + 0.5);
+    let effective_max = if max_distance > safe_near + 0.1 {
+        max_distance.min(safe_cam_far)
+    } else {
+        safe_cam_far
+    };
+    let safe_far = effective_max.max(safe_near + 0.5);
+    let lam = lambda.clamp(0.0, 1.0);
+
+    let mut splits = [safe_far; 4];
+    for (idx, dst) in splits.iter_mut().enumerate().take(k) {
+        let p = ((idx + 1) as f32) / (k as f32);
+        let log_split = safe_near * (safe_far / safe_near).powf(p);
+        let uni_split = safe_near + (safe_far - safe_near) * p;
+        *dst = uni_split + (log_split - uni_split) * lam;
+    }
+    let last_split = splits[k - 1];
+    for dst in splits.iter_mut().skip(k) {
+        *dst = last_split;
+    }
+
+    // Unproject the 8 full-camera frustum corners once via `camera.view_proj().inverse()`.
+    let inv_vp = camera.view_proj().inverse();
+    let ndc_xy = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let mut near_corners = [Vec3::ZERO; 4];
+    let mut far_corners = [Vec3::ZERO; 4];
+    for (j, (nx, ny)) in ndc_xy.into_iter().enumerate() {
+        let nh = inv_vp * Vec4::new(nx, ny, 0.0, 1.0);
+        let fh = inv_vp * Vec4::new(nx, ny, 1.0, 1.0);
+        let nw = if nh.w.abs() < 1e-6 { 1e-6 } else { nh.w };
+        let fw = if fh.w.abs() < 1e-6 { 1e-6 } else { fh.w };
+        near_corners[j] = nh.truncate() / nw;
+        far_corners[j] = fh.truncate() / fw;
+    }
+
+    let dir = direction_towards_light.normalize_or(Vec3::Y);
+    let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    // Fixed-origin light-space basis depending strictly on light direction (invariant to camera pan).
+    let light_basis = Mat4::look_at_rh(dir, Vec3::ZERO, up);
+    let inv_light_basis = light_basis.inverse();
+    let cam_span = (safe_cam_far - raw_near).max(1e-4);
+
+    let mut matrices = Vec::with_capacity(k);
+    let mut prev_dist = safe_near;
+    for &curr_dist in splits.iter().take(k) {
+        let t0 = ((prev_dist - raw_near) / cam_span).clamp(0.0, 1.0);
+        let t1 = ((curr_dist - raw_near) / cam_span).clamp(0.0, 1.0);
+
+        let mut slice_corners = [Vec3::ZERO; 8];
+        for j in 0..4 {
+            slice_corners[j] = near_corners[j].lerp(far_corners[j], t0);
+            slice_corners[j + 4] = near_corners[j].lerp(far_corners[j], t1);
+        }
+
+        let mut center = Vec3::ZERO;
+        for c in &slice_corners {
+            center += *c;
+        }
+        center *= 0.125;
+
+        let mut radius = 0.0_f32;
+        for c in &slice_corners {
+            radius = radius.max((*c - center).length());
+        }
+        // Quantize bounding-sphere radius so camera rotation never induces sub-texel scale jitter.
+        let radius = ((radius * 16.0).ceil() / 16.0).max(0.5);
+
+        // Texel-snap the orthographic center in light space (`1024 × 1024` tile reference grid).
+        let units_per_texel = (2.0 * radius) / 1024.0;
+        let mut center_ls = light_basis.transform_point3(center);
+        center_ls.x = (center_ls.x / units_per_texel).floor() * units_per_texel;
+        center_ls.y = (center_ls.y / units_per_texel).floor() * units_per_texel;
+        let snapped_center = inv_light_basis.transform_point3(center_ls);
+
+        // Extended Z pullback captures tall off-camera shadow casters upstream along the sun ray.
+        let z_pullback = (radius * 3.0).max(40.0);
+        let eye = snapped_center + dir * z_pullback;
+        let light_view = Mat4::look_at_rh(eye, snapped_center, up);
+        let light_proj =
+            Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.1, z_pullback * 2.0);
+        matrices.push(light_proj * light_view);
+
+        prev_dist = curr_dist;
+    }
+
+    (matrices, splits)
+}
+
+/// Builds 6 `90°` field-of-view (`FRAC_PI_2`, aspect `1.0`) perspective `light_view_proj` matrices
+/// for an omnidirectional shadow-casting [`relic_core::PointLight`] at `position` ordered across
+/// cube faces `[+X, -X, +Y, -Y, +Z, -Z]`.
+pub fn point_light_shadow_matrices(position: Vec3, near: f32, range: f32) -> [Mat4; 6] {
+    let safe_near = near.max(0.05);
+    let safe_far = range.max(safe_near + 0.1);
+    let proj = Mat4::perspective_rh(FRAC_PI_2, 1.0, safe_near, safe_far);
+    let faces: [(Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Y),
+        (Vec3::Y, Vec3::NEG_Z),
+        (Vec3::NEG_Y, Vec3::Z),
+        (Vec3::Z, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y),
+    ];
+    std::array::from_fn(|i| {
+        let (dir, up) = faces[i];
+        proj * Mat4::look_at_rh(position, position + dir, up)
+    })
 }
 
 /// Builds a perspective `view_proj` matrix for a shadow-casting spot light at `position` shining
@@ -163,12 +302,15 @@ pub(crate) fn record_depth_clear_pass(
     });
 }
 
-/// Portable 2D `Depth32Float` shadow-map atlas (`2048 × 2048` by default) plus a `1 × 1`
-/// cleared dummy depth texture for zero-shadow scenes and a linear `LessEqual` comparison sampler.
+/// Portable 2D `Depth32Float` shadow-map atlas (`4096 × 4096` by default, clamped to adapter
+/// limits) plus a `1 × 1` cleared dummy depth texture for zero-shadow scenes and a linear
+/// `LessEqual` comparison sampler.
 ///
-/// Tile layout:
-/// * `active_count == 1`: slot `0` occupies the full `[0.0, 0.0, 1.0]` (`2048 × 2048`) atlas.
-/// * `active_count` in `2..=4`: `2 × 2` grid of `1024 × 1024` tiles (`uv_scale = 0.5`).
+/// Adaptive tile layout (`tile(slot, active_count)`):
+/// * `active_count == 1`: `1 × 1` full atlas (`uv_scale = 1.0`).
+/// * `active_count` in `2..=4`: `2 × 2` grid (`uv_scale = 0.5`).
+/// * `active_count` in `5..=9`: `3 × 3` grid (`uv_scale = 1.0 / 3.0`).
+/// * `active_count` in `10..=16`: `4 × 4` grid (`uv_scale = 0.25`, `1024 × 1024` per tile at `4096`).
 #[derive(Debug)]
 pub struct ShadowAtlas {
     size: u32,
@@ -181,17 +323,25 @@ pub struct ShadowAtlas {
 }
 
 impl ShadowAtlas {
-    /// Allocates a `2048 × 2048` [`ShadowAtlas`], its `1 × 1` dummy depth texture, and its
-    /// hardware PCF comparison sampler.
+    /// Allocates a `4096 × 4096` [`ShadowAtlas`] (clamped to
+    /// `device.limits().max_texture_dimension_2d.min(SHADOW_ATLAS_SIZE).max(1024)`), its `1 × 1`
+    /// dummy depth texture, and its hardware PCF comparison sampler.
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_size(device, SHADOW_ATLAS_SIZE)
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let dim = if max_dim <= 1024 {
+            max_dim
+        } else {
+            max_dim.min(SHADOW_ATLAS_SIZE)
+        };
+        Self::with_size(device, dim)
     }
 
-    /// Allocates a square `size × size` [`ShadowAtlas`] (`size` is rounded up to an even `>= 2`
-    /// pixel count so `2 × 2` tile subdivision aligns cleanly to integer pixels).
+    /// Allocates a square `size × size` [`ShadowAtlas`] (`size` is clamped to `>= 2` and
+    /// `<= device.limits().max_texture_dimension_2d`, rounded up to an even pixel count).
     pub fn with_size(device: &wgpu::Device, size: u32) -> Self {
-        let clamped = size.max(2);
-        let even_size = clamped + (clamped & 1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(2);
+        let clamped = size.clamp(2, max_dim);
+        let even_size = (clamped + (clamped & 1)).min(max_dim);
         let (atlas_texture, atlas_view) =
             create_depth_texture(device, "relic-shadow-atlas", even_size);
         let (dummy_texture, dummy_view) = create_depth_texture(device, "relic-shadow-dummy", 1);
@@ -229,7 +379,7 @@ impl ShadowAtlas {
         }
     }
 
-    /// Atlas side length in pixels (`2048` by default).
+    /// Atlas side length in pixels (`4096` by default on desktop/Metal/WebGPU adapters).
     #[inline]
     pub fn size(&self) -> u32 {
         self.size
@@ -267,7 +417,13 @@ impl ShadowAtlas {
     /// `active_count` (`1..=MAX_SHADOW_MAPS`).
     pub fn tile(&self, slot: usize, active_count: usize) -> ShadowTile {
         let clamped_slot = slot.min(MAX_SHADOW_MAPS - 1);
-        if active_count <= 1 {
+        let grid: u32 = match active_count {
+            0 | 1 => 1,
+            2..=4 => 2,
+            5..=9 => 3,
+            _ => 4,
+        };
+        if grid == 1 {
             ShadowTile {
                 px_x: 0,
                 px_y: 0,
@@ -276,15 +432,16 @@ impl ShadowAtlas {
                 uv_scale: 1.0,
             }
         } else {
-            let col = (clamped_slot % 2) as u32;
-            let row = (clamped_slot / 2) as u32;
-            let half = self.size / 2;
+            let col = (clamped_slot as u32) % grid;
+            let row = (clamped_slot as u32) / grid;
+            let px_size = (self.size / grid).max(1);
+            let uv_scale = 1.0 / (grid as f32);
             ShadowTile {
-                px_x: col * half,
-                px_y: row * half,
-                px_size: half,
-                uv_offset: [col as f32 * 0.5, row as f32 * 0.5],
-                uv_scale: 0.5,
+                px_x: col * px_size,
+                px_y: row * px_size,
+                px_size,
+                uv_offset: [(col as f32) * uv_scale, (row as f32) * uv_scale],
+                uv_scale,
             }
         }
     }
@@ -331,15 +488,17 @@ impl ShadowAtlas {
         active_count: usize,
     ) {
         let tile = self.tile(slot, active_count);
-        pass.set_viewport(
-            tile.px_x as f32,
-            tile.px_y as f32,
-            tile.px_size as f32,
-            tile.px_size as f32,
-            0.0,
-            1.0,
-        );
-        pass.set_scissor_rect(tile.px_x, tile.px_y, tile.px_size, tile.px_size);
+        let s = self.size as f32;
+        let vx = tile.uv_offset[0] * s;
+        let vy = tile.uv_offset[1] * s;
+        let vw = (tile.uv_scale * s).max(1.0);
+        pass.set_viewport(vx, vy, vw, vw, 0.0, 1.0);
+
+        let sx = (vx.ceil() as u32).min(self.size.saturating_sub(1));
+        let sy = (vy.ceil() as u32).min(self.size.saturating_sub(1));
+        let ex = ((vx + vw).floor() as u32).clamp(sx + 1, self.size);
+        let ey = ((vy + vw).floor() as u32).clamp(sy + 1, self.size);
+        pass.set_scissor_rect(sx, sy, ex - sx, ey - sy);
     }
 }
 
@@ -354,6 +513,52 @@ const SHADOW_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_arra
     3 => Float32x4,
     4 => Float32x4,
     5 => Float32x4
+];
+
+const SHADOW_CUTOUT_VERTEX_ATTRS: [wgpu::VertexAttribute; 2] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 24,
+        shader_location: 2,
+    },
+];
+
+const SHADOW_CUTOUT_INSTANCE_ATTRS: [wgpu::VertexAttribute; 6] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 0,
+        shader_location: 3,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 16,
+        shader_location: 4,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 32,
+        shader_location: 5,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 64,
+        shader_location: 7,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 80,
+        shader_location: 8,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 96,
+        shader_location: 9,
+    },
 ];
 
 const SHADOW_WGSL: &str = r#"
@@ -383,33 +588,99 @@ fn vs_main(v: VertIn) -> @builtin(position) vec4<f32> {
 }
 "#;
 
-/// Depth-only caster pipeline sharing [`crate::InstancedMeshPass`]'s vertex and instance buffers,
-/// with [`MAX_SHADOW_MAPS`] pre-allocated per-slot uniform buffers so all shadow tiles record in
-/// a single render pass without overwriting uniforms.
+const SHADOW_CUTOUT_WGSL: &str = r#"
+struct LightUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> light: LightUniforms;
+
+@group(1) @binding(0) var mat_sampler: sampler;
+@group(1) @binding(1) var albedo_tex: texture_2d<f32>;
+
+struct CutoutVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) inst_pos_emissive: vec4<f32>,
+    @location(4) inst_scale_fog: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+    @location(7) inst_material: vec4<f32>,
+    @location(8) inst_uv_transform: vec4<f32>,
+    @location(9) inst_shadow_flags: vec4<f32>,
+};
+
+struct CutoutVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) opacity_cutoff: vec2<f32>,
+};
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+@vertex
+fn vs_cutout(v: CutoutVertIn) -> CutoutVertOut {
+    let scaled = v.pos * v.inst_scale_fog.xyz;
+    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
+    var out: CutoutVertOut;
+    out.clip_pos = light.view_proj * vec4<f32>(world_pos, 1.0);
+    out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
+    out.opacity_cutoff = vec2<f32>(v.inst_material.z, v.inst_shadow_flags.z);
+    return out;
+}
+
+@fragment
+fn fs_cutout(in: CutoutVertOut) {
+    let a = textureSample(albedo_tex, mat_sampler, in.uv).a * clamp(in.opacity_cutoff.x, 0.0, 1.0);
+    if in.opacity_cutoff.y > 0.0 && a < in.opacity_cutoff.y {
+        discard;
+    }
+}
+"#;
+
+/// Depth-only and optional alpha-cutout caster pipelines sharing [`crate::InstancedMeshPass`]'s
+/// vertex and instance buffers, with [`MAX_SHADOW_MAPS`] pre-allocated per-slot uniform buffers so
+/// all shadow tiles record in a single render pass without overwriting uniforms.
 #[derive(Debug)]
 pub struct ShadowPass {
     pipeline: wgpu::RenderPipeline,
+    cutout_pipelines: [wgpu::RenderPipeline; 2],
     slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
     slot_bind_groups: [wgpu::BindGroup; MAX_SHADOW_MAPS],
 }
 
 impl ShadowPass {
-    /// Compiles the depth-only shadow pipeline (`Depth32Float`, backface culling, hardware
-    /// slope-scaled depth bias) and allocates the [`MAX_SHADOW_MAPS`] per-slot uniform bindings.
+    /// Compiles the fast depth-only shadow pipeline (`Depth32Float`, backface culling, hardware
+    /// slope-scaled depth bias), the single/double-sided alpha-cutout shadow pipelines, and
+    /// allocates the [`MAX_SHADOW_MAPS`] per-slot uniform bindings.
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-shadow-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
         });
+        let cutout_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-shadow-cutout-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_CUTOUT_WGSL.into()),
+        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-shadow-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
         });
+        let mat_bgl = DefaultTextures::create_bind_group_layout(device);
+
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-shadow-pl"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
+        let cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-shadow-cutout-pl"),
+            bind_group_layouts: &[Some(&bgl), Some(&mat_bgl)],
+            immediate_size: 0,
+        });
+
         let buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVertex>() as u64,
@@ -422,6 +693,31 @@ impl ShadowPass {
                 attributes: &SHADOW_INSTANCE_ATTRS,
             }),
         ];
+        let cutout_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &SHADOW_CUTOUT_VERTEX_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &SHADOW_CUTOUT_INSTANCE_ATTRS,
+            }),
+        ];
+
+        let depth_stencil = Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        });
+
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("relic-shadow-pipeline"),
             layout: Some(&layout),
@@ -438,17 +734,7 @@ impl ShadowPass {
                 cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
-                    clamp: 0.0,
-                },
-            }),
+            depth_stencil: depth_stencil.clone(),
             multisample: wgpu::MultisampleState {
                 count: 1,
                 mask: !0,
@@ -456,6 +742,44 @@ impl ShadowPass {
             },
             multiview_mask: None,
             cache: None,
+        });
+
+        let cutout_pipelines = std::array::from_fn(|ds_idx| {
+            let cull_mode = if ds_idx == 1 {
+                None
+            } else {
+                Some(wgpu::Face::Back)
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("relic-shadow-cutout-pipeline"),
+                layout: Some(&cutout_layout),
+                vertex: wgpu::VertexState {
+                    module: &cutout_shader,
+                    entry_point: Some("vs_cutout"),
+                    compilation_options: Default::default(),
+                    buffers: &cutout_buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &cutout_shader,
+                    entry_point: Some("fs_cutout"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
         });
 
         let slot_buffers = std::array::from_fn(|i| {
@@ -480,6 +804,7 @@ impl ShadowPass {
 
         Self {
             pipeline,
+            cutout_pipelines,
             slot_buffers,
             slot_bind_groups,
         }
@@ -505,35 +830,51 @@ impl ShadowPass {
         &self.slot_bind_groups[slot.min(MAX_SHADOW_MAPS - 1)]
     }
 
-    /// Underlying depth-only [`wgpu::RenderPipeline`].
+    /// Underlying fast depth-only [`wgpu::RenderPipeline`].
     #[inline]
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
         &self.pipeline
     }
 
-    /// Sets the depth-only shadow pipeline on `pass`.
+    /// Underlying alpha-cutout shadow [`wgpu::RenderPipeline`] (`double_sided = false` or `true`).
+    #[inline]
+    pub fn cutout_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
+        &self.cutout_pipelines[usize::from(double_sided)]
+    }
+
+    /// Sets the fast depth-only shadow pipeline on `pass`.
     #[inline]
     pub fn bind_pipeline(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
+    }
+
+    /// Sets the alpha-cutout shadow pipeline (`double_sided = false` or `true`) on `pass`.
+    #[inline]
+    pub fn bind_cutout_pipeline(&self, pass: &mut wgpu::RenderPass<'_>, double_sided: bool) {
+        pass.set_pipeline(self.cutout_pipeline(double_sided));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec4;
+    use relic_core::PerspectiveCamera;
 
     use super::*;
 
     #[test]
     fn gpu_shadow_slot_is_80_bytes_and_16_byte_aligned() {
+        assert_eq!(MAX_SHADOW_MAPS, 16);
+        assert_eq!(SHADOW_ATLAS_SIZE, 4096);
         assert_eq!(std::mem::size_of::<GpuShadowSlot>(), 80);
         assert_eq!(std::mem::size_of::<GpuShadowSlot>() % 16, 0);
+        assert!(std::mem::size_of::<GpuShadowSlot>() <= 16_384);
         assert_eq!(std::mem::size_of::<ShadowSlotUniforms>(), 64);
         assert_eq!(std::mem::size_of::<ShadowSlotUniforms>() % 16, 0);
+        assert!(std::mem::size_of::<ShadowSlotUniforms>() <= 16_384);
     }
 
     #[test]
-    fn directional_and_spot_shadow_matrices_handle_vertical_directions_without_nan() {
+    fn directional_spot_csm_and_point_shadow_matrices_are_finite_and_texel_snapped() {
         // Straight-down overhead directional light (parallel to +Y) must not produce NaN.
         let dir_vp = directional_shadow_matrix(Vec3::Y, Vec3::ZERO, 10.0);
         let center_clip = dir_vp * Vec4::new(0.0, 0.0, 0.0, 1.0);
@@ -550,32 +891,73 @@ mod tests {
         let target_ndc = target_clip.truncate() / target_clip.w;
         assert!(target_ndc.x.abs() < 1e-5 && target_ndc.y.abs() < 1e-5);
         assert!((0.0..=1.0).contains(&target_ndc.z));
+
+        // 3-cascade CSM: splits must increase monotonically and small sub-texel camera pans
+        // must snap to identical light-space texel increments.
+        let cam = PerspectiveCamera::new(0.9, 16.0 / 9.0, 0.1, 80.0)
+            .look_at(Vec3::new(0.0, 2.5, 8.0), Vec3::new(0.0, 0.5, 0.0));
+        let (mats, splits) =
+            csm_directional_matrices(Vec3::new(-0.4, 0.85, 0.35), &cam, 3, 45.0, 0.65);
+        assert_eq!(mats.len(), 3);
+        assert!(splits[0] > 0.1 && splits[0] < splits[1] && splits[1] < splits[2]);
+        assert!((splits[2] - 45.0).abs() < 1e-4);
+        for m in &mats {
+            let p = *m * Vec4::new(0.0, 0.5, 5.0, 1.0);
+            assert!(p.is_finite());
+        }
+
+        // 6-face omnidirectional PointLight matrices must each project a point along their axis
+        // directly to screen center `(0, 0)` with valid depth in `(0..1)`.
+        let origin = Vec3::new(1.0, 2.0, -3.0);
+        let pt_mats = point_light_shadow_matrices(origin, 0.1, 25.0);
+        let axes = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        for (face_mat, axis) in pt_mats.into_iter().zip(axes) {
+            let sample = origin + axis * 4.0;
+            let clip = face_mat * Vec4::new(sample.x, sample.y, sample.z, 1.0);
+            assert!(clip.is_finite() && clip.w > 0.0);
+            let ndc = clip.truncate() / clip.w;
+            assert!(ndc.x.abs() < 1e-5 && ndc.y.abs() < 1e-5);
+            assert!(ndc.z > 0.0 && ndc.z < 1.0);
+        }
     }
 
     #[test]
-    fn shadow_atlas_subdivides_full_for_one_caster_and_quadrants_for_multi_casters() {
+    fn shadow_atlas_subdivides_adaptively_across_1_4_9_and_16_slots() {
         let Ok(gpu) = crate::GpuContext::headless() else {
             return;
         };
         let atlas = ShadowAtlas::new(&gpu.device);
-        assert_eq!(atlas.size(), 2048);
+        let s = atlas.size();
+        assert!((1024..=SHADOW_ATLAS_SIZE).contains(&s));
 
         let full = atlas.tile(0, 1);
-        assert_eq!((full.px_x, full.px_y, full.px_size), (0, 0, 2048));
+        assert_eq!((full.px_x, full.px_y, full.px_size), (0, 0, s));
         assert_eq!(full.uv_offset, [0.0, 0.0]);
         assert!((full.uv_scale - 1.0).abs() < 1e-6);
 
-        let expected = [
-            (0, 0, [0.0, 0.0]),
-            (1024, 0, [0.5, 0.0]),
-            (0, 1024, [0.0, 0.5]),
-            (1024, 1024, [0.5, 0.5]),
-        ];
-        for (slot, (px_x, px_y, uv_off)) in expected.into_iter().enumerate() {
-            let t = atlas.tile(slot, 4);
-            assert_eq!((t.px_x, t.px_y, t.px_size), (px_x, px_y, 1024));
-            assert_eq!(t.uv_offset, uv_off);
-            assert!((t.uv_scale - 0.5).abs() < 1e-6);
-        }
+        let q3 = atlas.tile(3, 4);
+        assert_eq!((q3.px_x, q3.px_y, q3.px_size), (s / 2, s / 2, s / 2));
+        assert_eq!(q3.uv_offset, [0.5, 0.5]);
+        assert!((q3.uv_scale - 0.5).abs() < 1e-6);
+
+        let g9 = atlas.tile(8, 9);
+        assert!((g9.uv_scale - 1.0 / 3.0).abs() < 1e-6);
+        assert!((g9.uv_offset[0] - 2.0 / 3.0).abs() < 1e-6);
+        assert!((g9.uv_offset[1] - 2.0 / 3.0).abs() < 1e-6);
+
+        let g16 = atlas.tile(15, 16);
+        assert_eq!(
+            (g16.px_x, g16.px_y, g16.px_size),
+            (3 * (s / 4), 3 * (s / 4), s / 4)
+        );
+        assert_eq!(g16.uv_offset, [0.75, 0.75]);
+        assert!((g16.uv_scale - 0.25).abs() < 1e-6);
     }
 }

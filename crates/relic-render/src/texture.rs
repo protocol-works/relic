@@ -327,8 +327,9 @@ impl GpuTexture2D {
     }
 }
 
-/// Bound `@group(1)` PBR material texture set (filtering sampler + albedo, normal, roughness, and
-/// emissive 2D views) ready to pass to [`crate::InstancedMeshPass::draw_styled`].
+/// Bound `@group(1)` PBR material texture set (filtering sampler + albedo, normal, roughness,
+/// emissive, and ambient-occlusion 2D views) ready to pass to
+/// [`crate::InstancedMeshPass::draw_styled`].
 #[derive(Debug)]
 pub struct MaterialBindGroup {
     /// Underlying [`wgpu::BindGroup`] matching [`DefaultTextures::layout`].
@@ -347,18 +348,34 @@ impl MaterialBindGroup {
         roughness: Option<&GpuTexture2D>,
         emissive: Option<&GpuTexture2D>,
     ) -> Self {
+        Self::from_physical_textures(defaults, device, albedo, normal, roughness, emissive, None)
+    }
+
+    /// Builds a physical material bind group including an optional red-channel ambient-occlusion
+    /// map (`binding 5`).
+    pub fn from_physical_textures(
+        defaults: &DefaultTextures,
+        device: &wgpu::Device,
+        albedo: Option<&GpuTexture2D>,
+        normal: Option<&GpuTexture2D>,
+        roughness: Option<&GpuTexture2D>,
+        emissive: Option<&GpuTexture2D>,
+        ao: Option<&GpuTexture2D>,
+    ) -> Self {
         let sampler = albedo
             .or(normal)
             .or(roughness)
             .or(emissive)
+            .or(ao)
             .map(GpuTexture2D::sampler);
-        let bind_group = defaults.create_material_bind_group(
+        let bind_group = defaults.create_physical_material_bind_group(
             device,
             sampler,
             albedo.map(GpuTexture2D::view),
             normal.map(GpuTexture2D::view),
             roughness.map(GpuTexture2D::view),
             emissive.map(GpuTexture2D::view),
+            ao.map(GpuTexture2D::view),
         );
         Self { bind_group }
     }
@@ -374,14 +391,39 @@ impl MaterialBindGroup {
         roughness: Option<&wgpu::TextureView>,
         emissive: Option<&wgpu::TextureView>,
     ) -> Self {
+        Self::from_physical_views(
+            defaults,
+            device,
+            sampler_override,
+            albedo,
+            normal,
+            roughness,
+            emissive,
+            None,
+        )
+    }
+
+    /// Builds a physical material bind group from raw [`wgpu::TextureView`] slots (including
+    /// optional ambient-occlusion view `ao` at `binding 5`) and an optional sampler override.
+    pub fn from_physical_views(
+        defaults: &DefaultTextures,
+        device: &wgpu::Device,
+        sampler_override: Option<&wgpu::Sampler>,
+        albedo: Option<&wgpu::TextureView>,
+        normal: Option<&wgpu::TextureView>,
+        roughness: Option<&wgpu::TextureView>,
+        emissive: Option<&wgpu::TextureView>,
+        ao: Option<&wgpu::TextureView>,
+    ) -> Self {
         Self {
-            bind_group: defaults.create_material_bind_group(
+            bind_group: defaults.create_physical_material_bind_group(
                 device,
                 sampler_override,
                 albedo,
                 normal,
                 roughness,
                 emissive,
+                ao,
             ),
         }
     }
@@ -431,6 +473,7 @@ pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayout
 /// * `binding 2`: tangent-space normal `texture_2d<f32>` (default [`Self::flat_normal`] → `(0, 0, +1)`)
 /// * `binding 3`: roughness `texture_2d<f32>` (default [`Self::white_linear`] → `sample.g == 1.0`)
 /// * `binding 4`: emissive `texture_2d<f32>` (default [`Self::white_linear`] → `vec3(1.0)`)
+/// * `binding 5`: ambient occlusion `texture_2d<f32>` (default [`Self::white_linear`] → `sample.r == 1.0`)
 #[derive(Debug)]
 pub struct DefaultTextures {
     /// Shared `@group(1)` material bind-group layout.
@@ -439,9 +482,9 @@ pub struct DefaultTextures {
     pub white_srgb: GpuTexture2D,
     /// `1 × 1` flat tangent-space normal texture (`[128, 128, 255, 255]`, `Rgba8Unorm`).
     pub flat_normal: GpuTexture2D,
-    /// `1 × 1` white linear texture (`[255, 255, 255, 255]`, `Rgba8Unorm`) for roughness & emissive.
+    /// `1 × 1` white linear texture (`[255, 255, 255, 255]`, `Rgba8Unorm`) for roughness, emissive, and AO.
     pub white_linear: GpuTexture2D,
-    /// Pre-built `@group(1)` bind group binding all four default fallback maps.
+    /// Pre-built `@group(1)` bind group binding all five default fallback maps.
     pub default_bind_group: wgpu::BindGroup,
     uploaded: bool,
 }
@@ -462,6 +505,7 @@ impl DefaultTextures {
                 sampled_texture_entry(2),
                 sampled_texture_entry(3),
                 sampled_texture_entry(4),
+                sampled_texture_entry(5),
             ],
         })
     }
@@ -506,6 +550,10 @@ impl DefaultTextures {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(white_linear.view()),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(white_linear.view()),
+                },
             ],
         });
         Self {
@@ -536,14 +584,14 @@ impl DefaultTextures {
         self.uploaded = true;
     }
 
-    /// Pre-built `@group(1)` bind group binding all four default fallback maps.
+    /// Pre-built `@group(1)` bind group binding all five default fallback maps.
     #[inline]
     pub fn bind_group(&self) -> &wgpu::BindGroup {
         &self.default_bind_group
     }
 
     /// Creates a `@group(1)` material [`wgpu::BindGroup`], substituting the `1 × 1` defaults for
-    /// any `None` texture view or sampler.
+    /// any `None` texture view or sampler (with default white AO at `binding 5`).
     pub fn create_material_bind_group(
         &self,
         device: &wgpu::Device,
@@ -553,11 +601,35 @@ impl DefaultTextures {
         roughness: Option<&wgpu::TextureView>,
         emissive: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
+        self.create_physical_material_bind_group(
+            device,
+            sampler_override,
+            albedo,
+            normal,
+            roughness,
+            emissive,
+            None,
+        )
+    }
+
+    /// Creates a `@group(1)` physical material [`wgpu::BindGroup`] including optional red-channel
+    /// ambient occlusion (`ao` at `binding 5`), substituting `1 × 1` defaults for any `None` slot.
+    pub fn create_physical_material_bind_group(
+        &self,
+        device: &wgpu::Device,
+        sampler_override: Option<&wgpu::Sampler>,
+        albedo: Option<&wgpu::TextureView>,
+        normal: Option<&wgpu::TextureView>,
+        roughness: Option<&wgpu::TextureView>,
+        emissive: Option<&wgpu::TextureView>,
+        ao: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
         let sampler = sampler_override.unwrap_or_else(|| self.white_srgb.sampler());
         let albedo_view = albedo.unwrap_or_else(|| self.white_srgb.view());
         let normal_view = normal.unwrap_or_else(|| self.flat_normal.view());
         let roughness_view = roughness.unwrap_or_else(|| self.white_linear.view());
         let emissive_view = emissive.unwrap_or_else(|| self.white_linear.view());
+        let ao_view = ao.unwrap_or_else(|| self.white_linear.view());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-material-bg"),
             layout: &self.layout,
@@ -581,6 +653,10 @@ impl DefaultTextures {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(emissive_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(ao_view),
                 },
             ],
         })
