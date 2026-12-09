@@ -19,9 +19,9 @@ flowchart LR
 
 | Crate | Owns | Must not |
 |-------|------|----------|
-| `relic-core` | `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`, Möller–Trumbore `TriangleHit`, 12-bin SAH `Bvh`), `Frustum` & `BoundingSphere`, `MorphTarget`, `Skeleton` & `SkinWeights`, `AnimationClip` / `KeyframeTrack` / `AnimationMixer`, Wavefront `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders (`GlbBuilder`), procedural `Geometry` (`Box`, `Sphere`, `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule`, `MeshData`), `Texture2D`, `StandardMaterial`, `ShaderMaterial`, `BlendMode`, `AmbientLight`, `HemisphereLight`, `DirectionalLight`, `PointLight`, `SpotLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
+| `relic-core` | `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, `RibbonCurve`, `SceneGraph`, `Transform`, `Camera` (`PerspectiveCamera`, `OrthographicCamera`), `Ray`, `Raycaster` (`Aabb`, `Collider`, Möller–Trumbore `TriangleHit`, 12-bin SAH `Bvh`), `Frustum` & `bounding_sphere_of_aabb`, `MorphTarget`, `Skeleton` & `normalize_skin_weights`, `AnimationClip` / `KeyframeTrack` / `AnimationMixer`, Wavefront `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders (`GlbBuilder`), procedural `Geometry` (`Box`, `Sphere`, `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule`, `MeshData`), `Texture2D`, `StandardMaterial`, `ShaderMaterial`, `BlendMode`, `AmbientLight`, `HemisphereLight`, `DirectionalLight`, `PointLight`, `SpotLight`, `Fog`, color & math helpers | depend on a GPU or windowing crate |
 | `relic-physics` | `SpringValue`, `SpringVec3`, `SpringCamera` | read clocks or global RNG — `dt` is always an argument |
-| `relic-render` | High-level `Renderer` & `RenderStats`, zero-copy `EmbeddedViewport`, HDR `EffectComposer` (`PostProcessConfig`, `ToneMapping`, `BloomSettings`, `SsaoSettings`), low-level `InstancedMeshPass`, `SkinnedMeshPass`, `ShadowAtlas` / `ShadowPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `GpuTexture2D` / `DefaultTextures`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
+| `relic-render` | High-level `Renderer` & `RenderStats`, zero-copy `EmbeddedViewport`, HDR `EffectComposer` (`PostProcessConfig`, `ToneMapping`, `BloomConfig`, `SsaoConfig`), low-level `InstancedMeshPass`, `SkinnedMeshPass`, `ShadowAtlas` / `ShadowPass`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `GpuTexture2D` / `DefaultTextures`, `CameraBinding`, `OffscreenTarget`, `BlitPass`, `GpuContext` | request optional `wgpu::Features`, use storage buffers or push constants, call backend-specific APIs |
 | `relic` | re-exports + `prelude` | contain logic |
 
 ## Coordinate conventions
@@ -70,7 +70,7 @@ frame populates `RenderStats` (`draw_calls`, `instances`, `culled_meshes`, `acti
    reconstructs view-space positions/normals from `Depth32Float` for 16-sample hemisphere **SSAO** +
    depth-aware bilateral blur, extracts soft-knee highlights across a 5-mip Jimenez 13-tap
    downsample / 9-tap tent upsample **Bloom** pyramid, applies **Exposure** + **ToneMapping**
-   (`AcesFilmic`, `AgX`, `Reinhard`, or `None`) + sRGB OETF, and finishes with **FXAA 3.11**.
+   (`ToneMapping::Aces`, `AgX`, `Reinhard`, or `None`) + sRGB OETF, and finishes with **FXAA 3.11**.
 
 Lighting supports up to 128 lights per frame (`MAX_LIGHTS = 128`): the primary and extra directional
 lights and spot lights first (so shadow casters are never truncated), then the hemisphere light and

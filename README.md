@@ -172,7 +172,8 @@ scene.add_lod(
 );
 
 // Render through the HDR EffectComposer: SSAO + 5-mip Jimenez Bloom + ACES/AgX ToneMapping + FXAA.
-let mut composer = EffectComposer::new(&gpu.device, 1280, 720, 4, PostProcessConfig::default());
+let mut composer =
+    EffectComposer::with_config(&gpu.device, 1280, 720, 4, PostProcessConfig::default());
 renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &camera, &target);
 let stats = renderer.stats(); // draw_calls, triangles, culled_meshes, active_lods, active_lights, ...
 ```

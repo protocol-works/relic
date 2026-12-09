@@ -9,26 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — Tier 2 (Scale, Animation, PostFX & Asset Loaders)
 
-- `relic-core`: 12-bin Surface Area Heuristic `Bvh` (`MeshData::bvh`, `ensure_bvh`, O(log n)
-  triangle raycasting); 6-plane Gribb–Hartmann `Frustum` (`from_camera`, `from_view_proj`,
-  `intersects_aabb`, `intersects_sphere`), `transform_aabb`, and `BoundingSphere`; distance-switched
-  `Lod` / `LodEntry` (`Scene::add_lod`, `add_lod_to`, `lods`, `lod_mut`, `clear_lods`, plus
-  distance-aware `Scene::pick` and `Scene::raycaster`) and per-object `frustum_culled` flags;
-  keyframe `AnimationClip` / `KeyframeTrack` (`Step`, `Linear`, `CubicSpline` across `Translation`,
-  `Rotation`, `Scale`, and `MorphWeights`) and `AnimationMixer` (`play`, `play_once`,
-  `play_ping_pong`, `crossfade`); `MorphTarget` (`evaluate_morphed_vertices`,
-  `Mesh::with_morph_targets`); 64-joint `Skeleton`, `SkinWeights`, and `SkinnedMesh` /
-  `SkinnedMeshEntry` (`deformed_mesh_data`, exact deformed picking); zero-dependency Wavefront
-  `.obj` + `.mtl` (`parse_obj`, `parse_mtl`, `parse_obj_with_mtl`, `load_obj_file`,
-  `ObjAsset::instantiate_into`) and glTF 2.0 / `.glb` (`parse_glb`, `parse_gltf_json`,
-  `load_gltf_file`, `GlbBuilder`, `GltfAsset::instantiate_into`,
+- `relic-core`: 12-bin Surface Area Heuristic `Bvh` (`MeshData::bvh`, `has_cached_bvh`,
+  `rebuild_bvh`, O(log n) triangle raycasting); 6-plane Gribb–Hartmann `Frustum` (`from_camera`,
+  `from_view_proj`, `intersects_aabb`, `intersects_sphere`), `transform_aabb`, and
+  `bounding_sphere_of_aabb`; distance-switched `Lod` / `LodEntry` (`Lod::with_level`,
+  `Scene::add_lod`, `add_lod_to`, `lods`, `lod_mut`, `clear_lods`, plus distance-aware `Scene::pick`
+  and `Scene::raycaster`) and per-object `frustum_culled` flags; keyframe `AnimationClip` /
+  `KeyframeTrack` (`Step`, `Linear`, `CubicSpline` across `Translation`, `Rotation`, `Scale`,
+  `MorphWeights`, `MaterialOpacity`, and `MaterialEmissive`) and `AnimationMixer` (`play`,
+  `play_once`, `play_ping_pong`, `crossfade`); `MorphTarget` (`evaluate_morph_vertices`,
+  `Mesh::with_morph_targets`); 64-joint `Skeleton`, `normalize_skin_weights`, and `SkinnedMesh` /
+  `SkinnedMeshEntry` (`deformed_world_mesh`, exact deformed picking); zero-dependency Wavefront
+  `.obj` + `.mtl` (`parse_obj`, `parse_mtl`, `parse_obj_with_mtl`, `load_obj_from_path`,
+  `ObjAsset::instantiate_into`) and glTF 2.0 / `.glb` (`parse_glb`, `parse_gltf`,
+  `load_gltf_from_path`, `load_glb_from_path`, `GlbBuilder`, `GltfAsset::instantiate_into`,
   `GltfAsset::instantiate_animated_into`) loaders.
 - `relic-render`: 128-light Cook-Torrance PBR (`MAX_LIGHTS = 128`); `SkinnedMeshPass` (4-bone
   linear-blend GPU vertex skinning, dynamic morph vertex updates, skeletal `ShadowAtlas` casting,
   and opaque + back-to-front transparent draws); `EffectComposer` + `PostProcessConfig` HDR
   post-processing pipeline (`Rgba16Float` 1×/4× MSAA HDR target, depth-reconstructed hemisphere
-  `SsaoSettings` + depth-aware bilateral blur, 5-mip Jimenez dual-filter `BloomSettings`,
-  `Exposure` + `ToneMapping::{None, Reinhard, AcesFilmic, AgX}` + sRGB OETF, and quality
+  `SsaoConfig` + depth-aware bilateral blur, 5-mip Jimenez dual-filter `BloomConfig`,
+  `exposure` + `ToneMapping::{None, Reinhard, Aces, AgX}` + sRGB OETF, and quality
   `FXAA 3.11`); `Renderer` camera frustum culling & per-slot shadow frustum culling (keeping
   off-camera shadow casters active), `LodEntry` hardware-instanced batching, cached morphed mesh
   uploads, `RenderStats` frame counters (`Renderer::stats()`, `EmbeddedViewport::stats()`),

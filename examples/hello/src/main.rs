@@ -6,6 +6,8 @@
 //! cargo run -p relic-example-hello --release -- --frames 24 --out out/materials.png
 //! ```
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};

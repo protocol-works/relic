@@ -906,8 +906,8 @@ fn build_materials_studio_card(s: &AppState) -> El {
             .key("materials-floating-card")
             .w(SLIDER_TRACK_W + 28.0)
             .px(14.0)
-            .py(13.0)
-            .gap(10.0)
+            .py(10.5)
+            .gap(7.5)
             .radius(15.0)
             .fill(ui_color(0x090b10, 0.84))
             .border(1.0, glass_border)
@@ -963,7 +963,7 @@ fn build_materials_studio_card(s: &AppState) -> El {
             .child(
                 col()
                     .w_full()
-                    .gap(8.0)
+                    .gap(6.0)
                     .child(pbr_slider(
                         "slider-metallic",
                         "Metallic",
@@ -1041,7 +1041,7 @@ fn lab_toggle(key: &str, label: &str, detail: &str, on: bool, toggle: LabToggle)
         .label(format!("{label}: {}", if on { "on" } else { "off" }))
         .w_full()
         .px(8.5)
-        .py(4.5)
+        .py(3.2)
         .gap(8.0)
         .center_y()
         .radius(8.0)
@@ -1193,8 +1193,8 @@ fn build_tier1_lab_card(s: &AppState) -> El {
             .key("lab-inspector-card")
             .w(LAB_TRACK_W + 28.0)
             .px(14.0)
-            .py(11.5)
-            .gap(7.0)
+            .py(9.5)
+            .gap(5.0)
             .radius(15.0)
             .fill(ui_color(0x090b10, 0.84))
             .border(1.0, ui_color(0xffe8af, 0.18))
@@ -1223,7 +1223,7 @@ fn build_tier1_lab_card(s: &AppState) -> El {
                             ),
                     ),
             )
-            .child(col().w_full().gap(3.5).children(rows))
+            .child(col().w_full().gap(2.0).children(rows))
             .child(
                 text(last_click)
                     .key("inspector-last-click")
@@ -1250,7 +1250,7 @@ fn build_tier1_lab_card(s: &AppState) -> El {
             .child(
                 col()
                     .w_full()
-                    .gap(5.5)
+                    .gap(4.0)
                     .child(lights_slider)
                     .child(particles_slider),
             )
@@ -1261,7 +1261,7 @@ fn build_tier1_lab_card(s: &AppState) -> El {
                     .color(fg_muted),
             )
             .child(
-                col().w_full().gap(4.0).children(
+                col().w_full().gap(3.2).children(
                     [
                         (
                             "lab-toggle-shadows",
@@ -1659,7 +1659,7 @@ fn perf_stat_row(key: &str, label: &str, value: String) -> El {
 
 /// Toggleable obsidian-glass performance overlay (`"perf-overlay-card"`) below `"perf-status-pill"`.
 fn build_perf_overlay_card(s: &AppState) -> El {
-    const SPARK_H: f32 = 24.0;
+    const SPARK_H: f32 = 20.0;
     const SPARK_CEIL_MS: f32 = 33.33;
 
     let snap = s.frame_stats.snapshot(s.render_stats);
@@ -1703,8 +1703,8 @@ fn build_perf_overlay_card(s: &AppState) -> El {
             .key("perf-overlay-card")
             .w(292.0)
             .px(13.0)
-            .py(9.0)
-            .gap(5.0)
+            .py(7.5)
+            .gap(4.0)
             .radius(14.0)
             .fill(ui_color(0x090b10, 0.88))
             .border(1.0, ui_color(0xffcb52, 0.36))
@@ -1749,7 +1749,7 @@ fn build_perf_overlay_card(s: &AppState) -> El {
             .child(
                 col()
                     .w_full()
-                    .gap(2.0)
+                    .gap(1.2)
                     .child(perf_stat_row(
                         "perf-draws",
                         "Draws",
@@ -2004,9 +2004,10 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         (true, Some(card)) => row()
             .w_full()
             .grow(1.0)
-            .py(6.0)
+            .py(4.0)
+            .center_y()
             .child(el().grow(1.0))
-            .child(col().gap(7.0).child(build_perf_overlay_card(s)).child(card)),
+            .child(col().gap(6.0).child(build_perf_overlay_card(s)).child(card)),
     };
 
     let mut dock = row()
@@ -2343,7 +2344,12 @@ fn scene_tier1(s: &mut AppState) {
     let home = SceneKind::Tier1Lab.home_camera_with_hud(true);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
-    s.step(1.0 / 60.0);
+    if s.frame_stats.frames() <= 2 {
+        for _ in 0..60 {
+            s.frame_stats.record_frame(1.0 / 120.0);
+        }
+    }
+    s.step(1.0 / 120.0);
     let ray = eye_ray(s, s.lab.torus_ring_point());
     let readout = s.lab.pick(&ray);
     s.lab.pin_hit(readout);
@@ -3282,6 +3288,39 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.show_perf_overlay);
         assert!(rt.find("perf-overlay-card").is_some());
+
+        // 4. Verify stacked F3 overlay + scene HUD card + bottom dock fit completely inside
+        //    1408x768 without clipping across all 4 scenes.
+        for (tab_key, card_key) in [
+            ("tab-sculpture", None),
+            ("tab-materials", Some("materials-floating-card")),
+            ("tab-tier1", Some("lab-inspector-card")),
+            ("tab-tier2", Some("tier2-studio-card")),
+        ] {
+            click(&mut rt, tab_key);
+            let (dock_rect, _) = rt
+                .presented("bottom-glass-dock")
+                .expect("bottom-glass-dock presented");
+            assert!(
+                dock_rect[1] >= 0.0 && dock_rect[1] + dock_rect[3] <= 768.0,
+                "{tab_key}: bottom-glass-dock clipped outside 768px viewport: {dock_rect:?}"
+            );
+            let (perf_rect, _) = rt
+                .presented("perf-overlay-card")
+                .expect("perf-overlay-card presented");
+            assert!(
+                perf_rect[1] >= 0.0 && perf_rect[1] + perf_rect[3] <= 768.0,
+                "{tab_key}: perf-overlay-card clipped outside 768px viewport: {perf_rect:?}"
+            );
+            if let Some(ck) = card_key {
+                let (card_rect, _) = rt.presented(ck).expect("scene card presented");
+                assert!(
+                    card_rect[1] >= perf_rect[1] + perf_rect[3]
+                        && card_rect[1] + card_rect[3] <= 768.0,
+                    "{tab_key}: {ck} clipped or overlapped perf overlay: perf={perf_rect:?}, card={card_rect:?}"
+                );
+            }
+        }
     }
 
     #[test]

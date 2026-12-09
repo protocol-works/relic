@@ -156,6 +156,13 @@ impl Lod {
         self
     }
 
+    /// Builder alias for [`Self::add_level`], inserting a detail tier at `min_distance`.
+    #[inline]
+    #[must_use]
+    pub fn with_level(self, min_distance: f32, geometry: Geometry) -> Self {
+        self.add_level(min_distance, geometry)
+    }
+
     /// Inserts a detail tier in place at `min_distance` (clamped to `>= 0.0`), maintaining
     /// ascending [`LodLevel::min_distance`] order.
     pub fn push_level(&mut self, min_distance: f32, geometry: Geometry) {

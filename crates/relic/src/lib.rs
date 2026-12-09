@@ -114,6 +114,48 @@
 //! assert_ne!(scene.pick(&hole).map(|h| h.tag), Some(torus));
 //! // renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
 //! ```
+//!
+//! Tier-2 scenes add Wavefront `.obj`/`.mtl` and glTF 2.0 / `.glb` loaders, skeletal skinning,
+//! morph targets, `AnimationMixer`, 3-tier `Lod`, `Frustum` culling, SAH `Bvh` picking, and HDR
+//! `EffectComposer` post-processing:
+//!
+//! ```no_run
+//! use relic::prelude::*;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let gpu = GpuContext::headless()?;
+//! let target = OffscreenTarget::new(&gpu.device, 1280, 720, TargetFormats::default());
+//! let mut renderer = Renderer::new(&gpu.device, target.formats());
+//!
+//! let mut scene = Scene::new()
+//!     .with_directional_light(DirectionalLight::new(Vec3::new(-0.5, 0.9, 0.4), 1.3).with_cast_shadow(true));
+//! let mut mixer = AnimationMixer::new();
+//!
+//! let glb_bytes = GlbBuilder::new().build();
+//! let gltf = parse_glb(&glb_bytes)?;
+//! let instance = gltf.instantiate_animated_into(&mut scene, &mut mixer);
+//! if let Some(&clip) = instance.clips.first() {
+//!     mixer.play(clip);
+//! }
+//! mixer.update(1.0 / 60.0, &mut scene);
+//!
+//! scene.add_lod(
+//!     Lod::new(StandardMaterial::gold())
+//!         .with_level(0.0, SphereGeometry::new(0.8, 64))
+//!         .with_level(12.0, SphereGeometry::new(0.8, 24))
+//!         .with_level(28.0, SphereGeometry::new(0.8, 10))
+//!         .with_xyz(3.0, 1.0, 0.0),
+//! );
+//!
+//! let camera = PerspectiveCamera::new(0.6, target.aspect(), 0.1, 100.0)
+//!     .look_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO);
+//! let mut composer =
+//!     EffectComposer::with_config(&gpu.device, 1280, 720, 4, PostProcessConfig::default());
+//! renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &camera, &target);
+//! let _stats = renderer.stats();
+//! # Ok(())
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
