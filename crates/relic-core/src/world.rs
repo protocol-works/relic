@@ -3,17 +3,18 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
-use crate::camera::{Camera, Ray};
+use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
+use crate::cull::transform_aabb;
 use crate::geometry::{Geometry, MeshData};
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
     SpotLight, StandardMaterial,
 };
-use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster, raycast_aabb};
+use crate::raycast::{Aabb, Collider, ColliderShape, RayHit, Raycaster, raycast_aabb};
 use crate::scene::{NodeId, SceneGraph, Transform};
 use crate::skin::{MorphTarget, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices};
 use crate::texture::{Texture2D, TextureId};
@@ -962,6 +963,21 @@ impl RibbonCurve {
     }
 }
 
+/// Result of projecting a 3D world-space anchor into a 2D logical pixel viewport via
+/// [`Scene::project_anchor`] or [`Scene::project_node_anchor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnchorProjection {
+    /// Projected `[x, y]` logical viewport coordinates in pixels from the top-left corner.
+    pub screen: [f32; 2],
+    /// Normalized device depth in `0.0..=1.0` (`0.0` = near plane, `1.0` = far plane).
+    pub ndc_depth: f32,
+    /// Euclidean world-space distance from `camera.eye` to the anchor point.
+    pub distance: f32,
+    /// `true` if an opaque, visible, pickable scene surface blocks the line-of-sight from
+    /// `camera.eye` before reaching the anchor point.
+    pub occluded: bool,
+}
+
 /// A Three.js-style 3D scene: hierarchical [`SceneGraph`], [`Mesh`] / [`Sprite`] /
 /// [`LineSegments`] / [`Points`] attachments, [`RibbonCurve`]s, [`Texture2D`] arena, lights
 /// ([`AmbientLight`], [`HemisphereLight`], [`DirectionalLight`]s, [`PointLight`]s, [`SpotLight`]s),
@@ -980,6 +996,7 @@ pub struct Scene {
     extra_directional_lights: Vec<DirectionalLight>,
     point_lights: Vec<PointLight>,
     spot_lights: Vec<SpotLight>,
+    outlined_nodes: Vec<NodeId>,
     /// **Linear** RGB background clear color.
     pub background: [f32; 3],
     /// Ambient fill light.
@@ -1020,6 +1037,7 @@ impl Scene {
             extra_directional_lights: Vec::new(),
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
+            outlined_nodes: Vec::new(),
             background: srgb_to_linear(hex_rgb(0x07080b)),
             ambient_light: AmbientLight::default(),
             hemisphere_light: None,
@@ -1809,6 +1827,319 @@ impl Scene {
     ) -> Option<RayHit<NodeId>> {
         self.pick(&camera.screen_ray(sx, sy, width, height))
     }
+
+    /// Replaces the set of selected [`NodeId`]s highlighted by post-processing selection outlines,
+    /// preserving insertion order and deduplicating repeated handles.
+    pub fn set_outlined_nodes(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.outlined_nodes.clear();
+        for node in nodes {
+            self.add_outlined_node(node);
+        }
+    }
+
+    /// Marks `node` for post-processing selection outline rendering (no-op if already present).
+    pub fn add_outlined_node(&mut self, node: NodeId) {
+        if !self.outlined_nodes.contains(&node) {
+            self.outlined_nodes.push(node);
+        }
+    }
+
+    /// Removes `node` from the selection outline list; returns `true` if it was present.
+    pub fn remove_outlined_node(&mut self, node: NodeId) -> bool {
+        if let Some(pos) = self.outlined_nodes.iter().position(|&n| n == node) {
+            self.outlined_nodes.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all nodes from the selection outline list.
+    pub fn clear_outlined_nodes(&mut self) {
+        self.outlined_nodes.clear();
+    }
+
+    /// Ordered slice of [`NodeId`]s currently marked for selection outline rendering.
+    pub fn outlined_nodes(&self) -> &[NodeId] {
+        &self.outlined_nodes
+    }
+
+    /// Returns `true` if `node` is currently marked for selection outline rendering.
+    pub fn is_outlined(&self, node: NodeId) -> bool {
+        self.outlined_nodes.contains(&node)
+    }
+
+    /// Computes the exact world-space [`Aabb`] of a [`Mesh`], [`SkinnedMesh`], or [`Lod`] attached
+    /// to `node` (or the union of descendant geometry bounds when `node` is a non-empty [`Group`]).
+    ///
+    /// Returns `None` if `node` is unknown or has no attached or descendant geometry.
+    pub fn node_world_aabb(&self, node: NodeId) -> Option<Aabb> {
+        self.graph.node(node)?;
+        let worlds = self.graph.world_matrices();
+        if let Some(aabb) = self.direct_node_world_aabb(node, &worlds) {
+            return Some(aabb);
+        }
+
+        let mut union: Option<Aabb> = None;
+        for (cand_id, _) in self.graph.iter() {
+            if cand_id != node
+                && is_node_or_descendant(&self.graph, cand_id, node)
+                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, &worlds)
+            {
+                union = Some(match union {
+                    None => child_aabb,
+                    Some(acc) => {
+                        Aabb::new(acc.min.min(child_aabb.min), acc.max.max(child_aabb.max))
+                    }
+                });
+            }
+        }
+        union
+    }
+
+    fn direct_node_world_aabb(&self, node: NodeId, worlds: &[Mat4]) -> Option<Aabb> {
+        let world = worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
+        if let Some(mesh_entry) = self.meshes.iter().find(|m| m.node == node) {
+            if let Some(morphed) = mesh_entry.morphed_mesh_data() {
+                return exact_mesh_world_aabb(&morphed, world);
+            }
+            return exact_geometry_world_aabb(&mesh_entry.geometry, world);
+        }
+        if let Some(skinned) = self.skinned_meshes.iter().find(|s| s.node == node) {
+            return skinned.world_aabb(worlds);
+        }
+        if let Some(lod) = self.lods.iter().find(|l| l.node == node) {
+            let mut acc: Option<Aabb> = None;
+            for lvl in &lod.levels {
+                let Some(lvl_aabb) = exact_geometry_world_aabb(&lvl.geometry, world) else {
+                    continue;
+                };
+                acc = Some(match acc {
+                    None => lvl_aabb,
+                    Some(cur) => Aabb::new(cur.min.min(lvl_aabb.min), cur.max.max(lvl_aabb.max)),
+                });
+            }
+            return acc;
+        }
+        None
+    }
+
+    /// Projects a 3D `world_point` into a `(width, height)` logical pixel viewport through `camera`,
+    /// testing whether an opaque, visible, pickable scene surface occludes the line-of-sight from
+    /// `camera.eye` before reaching `world_point`.
+    ///
+    /// Pass `ignore_node: Some(target)` to exclude `target` (and any descendants in its group) from
+    /// self-occluding an anchor attached to that object. Returns `None` when `world_point` lies
+    /// behind the camera or outside the `0.0..=1.0` clip-space depth range.
+    pub fn project_anchor(
+        &self,
+        camera: &Camera,
+        world_point: Vec3,
+        width: f32,
+        height: f32,
+        ignore_node: Option<NodeId>,
+    ) -> Option<AnchorProjection> {
+        if !world_point.is_finite() || !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let clip = camera.view_proj() * Vec4::new(world_point.x, world_point.y, world_point.z, 1.0);
+        if !clip.is_finite() || clip.w <= 1e-6 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        let screen = [(ndc.x * 0.5 + 0.5) * width, (0.5 - ndc.y * 0.5) * height];
+        let distance = camera.eye.distance(world_point);
+        let occluded = self.is_anchor_occluded(camera, world_point, ignore_node);
+        Some(AnchorProjection {
+            screen,
+            ndc_depth: ndc.z,
+            distance,
+            occluded,
+        })
+    }
+
+    /// Projects `local_offset` in `node`'s local space into a `(width, height)` logical pixel
+    /// viewport through `camera`, automatically ignoring `node` (and its subtree) during
+    /// line-of-sight occlusion testing.
+    ///
+    /// Returns `None` if `node` is unknown or if the projected anchor lies behind the camera or
+    /// outside the `0.0..=1.0` depth range.
+    pub fn project_node_anchor(
+        &self,
+        camera: &Camera,
+        node: NodeId,
+        local_offset: Vec3,
+        width: f32,
+        height: f32,
+    ) -> Option<AnchorProjection> {
+        self.graph.node(node)?;
+        let world_point = self.world_matrix(node).transform_point3(local_offset);
+        self.project_anchor(camera, world_point, width, height, Some(node))
+    }
+
+    fn is_anchor_occluded(
+        &self,
+        camera: &Camera,
+        world_point: Vec3,
+        ignore_node: Option<NodeId>,
+    ) -> bool {
+        let (ray, max_ray_dist) = match camera.projection {
+            Projection::Perspective { .. } => {
+                let delta = world_point - camera.eye;
+                let dist = delta.length();
+                if dist <= 1e-4 {
+                    return false;
+                }
+                (
+                    Ray {
+                        origin: camera.eye,
+                        dir: delta / dist,
+                    },
+                    dist,
+                )
+            }
+            Projection::Orthographic { .. } => {
+                let fwd = camera.forward();
+                let depth_along_fwd = (world_point - camera.eye).dot(fwd);
+                if depth_along_fwd <= 1e-4 {
+                    return false;
+                }
+                (
+                    Ray {
+                        origin: world_point - fwd * depth_along_fwd,
+                        dir: fwd,
+                    },
+                    depth_along_fwd,
+                )
+            }
+        };
+
+        let cutoff = max_ray_dist - 1e-4;
+        if cutoff <= 0.0 {
+            return false;
+        }
+
+        let worlds = self.graph.world_matrices();
+
+        for entry in &self.meshes {
+            if !entry.pickable
+                || !is_mesh_entry_opaque(entry)
+                || !self.graph.world_visible(entry.node)
+                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, entry.node, ig))
+            {
+                continue;
+            }
+            let world = worlds
+                .get(entry.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let double_sided = entry.is_double_sided();
+            let hit_dist = if let Some(morphed) = entry.morphed_mesh_data() {
+                let Some(local_aabb) = morphed.local_aabb() else {
+                    continue;
+                };
+                if !pierces_local_aabb_within(&ray, &local_aabb, world, cutoff) {
+                    continue;
+                }
+                morphed
+                    .raycast_world_with_aabb(&ray, &local_aabb, world, double_sided)
+                    .map(|h| h.distance)
+            } else {
+                raycast_geometry_entry(&entry.geometry, world, double_sided, &ray, None)
+                    .map(|(d, ..)| d)
+            };
+            if hit_dist.is_some_and(|d| d >= 0.0 && d < cutoff) {
+                return true;
+            }
+        }
+
+        for lod in &self.lods {
+            if !lod.pickable
+                || lod.material.is_transparent()
+                || !lod.material.depth_write
+                || !self.graph.world_visible(lod.node)
+                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, lod.node, ig))
+            {
+                continue;
+            }
+            let world = worlds
+                .get(lod.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let world_pos = world.w_axis.truncate();
+            let Some((_, geometry)) = lod.select_level(ray.origin, world_pos) else {
+                continue;
+            };
+            if raycast_geometry_entry(geometry, world, lod.material.double_sided, &ray, None)
+                .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
+            {
+                return true;
+            }
+        }
+
+        for skinned in &self.skinned_meshes {
+            if !skinned.pickable
+                || skinned.material.is_transparent()
+                || !skinned.material.depth_write
+                || !self.graph.world_visible(skinned.node)
+                || ignore_node
+                    .is_some_and(|ig| is_node_or_descendant(&self.graph, skinned.node, ig))
+            {
+                continue;
+            }
+            let deformed = skinned.deformed_world_mesh(&worlds);
+            let Some(world_aabb) = deformed.local_aabb() else {
+                continue;
+            };
+            let Some(aabb_hit) = raycast_aabb(&ray, &world_aabb) else {
+                continue;
+            };
+            if aabb_hit.t >= cutoff {
+                continue;
+            }
+            if deformed
+                .raycast_sided(&ray, skinned.material.double_sided)
+                .is_some_and(|h| h.distance >= 0.0 && h.distance < cutoff)
+            {
+                return true;
+            }
+        }
+
+        for sprite in &self.sprites {
+            if !sprite.pickable
+                || sprite.blend_mode != BlendMode::Opaque
+                || sprite.color[3] < 1.0
+                || !self.graph.world_visible(sprite.node)
+                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, sprite.node, ig))
+            {
+                continue;
+            }
+            let world = worlds
+                .get(sprite.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let (scale, _, pos) = world.to_scale_rotation_translation();
+            let radius = 0.5 * sprite.size.abs().max_element() * scale.abs().max_element();
+            if radius <= 0.0 {
+                continue;
+            }
+            let shape = ColliderShape::Sphere {
+                center: pos,
+                radius,
+            };
+            if shape.raycast(&ray).is_some_and(|d| d >= 0.0 && d < cutoff) {
+                return true;
+            }
+        }
+
+        false
+    }
 }
 
 fn push_geometry_collider(
@@ -1965,6 +2296,20 @@ fn pierces_local_aabb_closer(
     world: Mat4,
     best: Option<&RayHit<NodeId>>,
 ) -> bool {
+    pierces_local_aabb_within(
+        ray,
+        local_aabb,
+        world,
+        best.map_or(f32::INFINITY, |bh| bh.distance),
+    )
+}
+
+fn pierces_local_aabb_within(
+    ray: &Ray,
+    local_aabb: &Aabb,
+    world: Mat4,
+    max_world_dist: f32,
+) -> bool {
     if world.determinant().abs() <= 1e-12 {
         return false;
     }
@@ -1983,7 +2328,68 @@ fn pierces_local_aabb_closer(
         return false;
     };
     let world_min_t = aabb_hit.t / local_dir_len;
-    best.is_none_or(|bh| world_min_t < bh.distance)
+    world_min_t < max_world_dist
+}
+
+#[inline]
+fn is_mesh_entry_opaque(entry: &MeshEntry) -> bool {
+    match &entry.shader {
+        Some(shader) => !shader.is_transparent() && shader.depth_write,
+        None => !entry.material.is_transparent() && entry.material.depth_write,
+    }
+}
+
+fn is_node_or_descendant(graph: &SceneGraph, candidate: NodeId, ancestor: NodeId) -> bool {
+    let mut cur = Some(candidate);
+    while let Some(nid) = cur {
+        if nid == ancestor {
+            return true;
+        }
+        cur = graph.node(nid).and_then(|n| n.parent);
+    }
+    false
+}
+
+fn exact_mesh_world_aabb(mesh: &MeshData, world: Mat4) -> Option<Aabb> {
+    let first = mesh.vertices.first()?;
+    let p0 = world.transform_point3(Vec3::from(first.pos));
+    let mut lo = p0;
+    let mut hi = p0;
+    for v in &mesh.vertices[1..] {
+        let wp = world.transform_point3(Vec3::from(v.pos));
+        lo = lo.min(wp);
+        hi = hi.max(wp);
+    }
+    Some(Aabb::new(lo, hi))
+}
+
+fn exact_geometry_world_aabb(geometry: &Geometry, world: Mat4) -> Option<Aabb> {
+    match geometry {
+        Geometry::Box(size) => Some(transform_aabb(
+            Aabb::from_center_half(Vec3::ZERO, size.abs() * 0.5),
+            world,
+        )),
+        Geometry::Plane(ext) => Some(transform_aabb(
+            Aabb::from_center_half(
+                Vec3::ZERO,
+                Vec3::new(ext.x.abs() * 0.5, 0.0, ext.y.abs() * 0.5),
+            ),
+            world,
+        )),
+        Geometry::Sphere { radius, .. } => {
+            let r = radius.abs();
+            let center = world.transform_point3(Vec3::ZERO);
+            let rx = Vec3::new(world.x_axis.x, world.y_axis.x, world.z_axis.x).length() * r;
+            let ry = Vec3::new(world.x_axis.y, world.y_axis.y, world.z_axis.y).length() * r;
+            let rz = Vec3::new(world.x_axis.z, world.y_axis.z, world.z_axis.z).length() * r;
+            Some(Aabb::from_center_half(center, Vec3::new(rx, ry, rz)))
+        }
+        Geometry::Custom(mesh_arc) => exact_mesh_world_aabb(mesh_arc, world),
+        Geometry::Cylinder { .. }
+        | Geometry::Cone { .. }
+        | Geometry::Torus { .. }
+        | Geometry::Capsule { .. } => exact_mesh_world_aabb(&geometry.to_mesh_data(), world),
+    }
 }
 
 #[cfg(test)]
@@ -2330,5 +2736,108 @@ mod tests {
 
         scene.clear_lods();
         assert!(scene.lods().is_empty());
+    }
+
+    #[test]
+    fn project_anchor_detects_opaque_occluders_ignores_glass_and_rejects_behind_camera() {
+        let mut scene = Scene::new();
+        let target_orb = scene.add_mesh(
+            Mesh::new(SphereGeometry::new(0.6, 24), StandardMaterial::gold())
+                .with_xyz(0.0, 0.0, 0.0),
+        );
+        let cam = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO)
+            .into_camera();
+
+        // 1. Unoccluded node anchor at orb center ignores self-sphere and projects to viewport center.
+        let proj = scene
+            .project_node_anchor(&cam, target_orb, Vec3::ZERO, 1280.0, 720.0)
+            .expect("unoccluded anchor");
+        assert!(!proj.occluded);
+        assert!((proj.screen[0] - 640.0).abs() < 1e-3);
+        assert!((proj.screen[1] - 360.0).abs() < 1e-3);
+        assert!((proj.distance - 8.0).abs() < 1e-4);
+        assert!((0.0..=1.0).contains(&proj.ndc_depth));
+
+        // 2. Translucent glass pane placed in front does NOT occlude the anchor.
+        let glass_pane = scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(3.0, 3.0, 0.2),
+                StandardMaterial::glass(0x88ccff, 0.35),
+            )
+            .with_xyz(0.0, 0.0, 3.0),
+        );
+        let through_glass = scene
+            .project_node_anchor(&cam, target_orb, Vec3::ZERO, 1280.0, 720.0)
+            .expect("anchor behind glass");
+        assert!(
+            !through_glass.occluded,
+            "translucent glass must not mark UI anchor occluded"
+        );
+        let _ = glass_pane;
+
+        // 3. Opaque wall placed between camera and orb flips occluded == true.
+        let wall = scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(3.0, 3.0, 0.4),
+                StandardMaterial::obsidian(),
+            )
+            .with_xyz(0.0, 0.0, 4.0),
+        );
+        let blocked = scene
+            .project_node_anchor(&cam, target_orb, Vec3::ZERO, 1280.0, 720.0)
+            .expect("occluded anchor still projects screen coordinates");
+        assert!(blocked.occluded);
+
+        // Hiding the wall restores line-of-sight immediately.
+        assert!(scene.set_visible(wall, false));
+        let unblocked = scene
+            .project_node_anchor(&cam, target_orb, Vec3::ZERO, 1280.0, 720.0)
+            .expect("unblocked after hiding wall");
+        assert!(!unblocked.occluded);
+
+        // 4. Points behind the camera or beyond far clip plane return None.
+        assert!(
+            scene
+                .project_anchor(&cam, Vec3::new(0.0, 0.0, 12.0), 1280.0, 720.0, None)
+                .is_none()
+        );
+        assert!(
+            scene
+                .project_anchor(&cam, Vec3::new(0.0, 0.0, -150.0), 1280.0, 720.0, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn scene_outlined_nodes_deduplicates_and_manages_selection_state() {
+        let mut scene = Scene::new();
+        let a = scene.add_mesh(Mesh::new(BoxGeometry::cube(1.0), StandardMaterial::gold()));
+        let b = scene.add_mesh(Mesh::new(
+            SphereGeometry::new(0.5, 16),
+            StandardMaterial::chrome(),
+        ));
+        let c = scene.add_group("g", Transform::IDENTITY);
+
+        assert!(scene.outlined_nodes().is_empty());
+        assert!(!scene.is_outlined(a));
+
+        scene.add_outlined_node(a);
+        scene.add_outlined_node(b);
+        scene.add_outlined_node(a);
+        assert_eq!(scene.outlined_nodes(), &[a, b]);
+        assert!(scene.is_outlined(a));
+        assert!(scene.is_outlined(b));
+        assert!(!scene.is_outlined(c));
+
+        assert!(scene.remove_outlined_node(a));
+        assert!(!scene.remove_outlined_node(a));
+        assert_eq!(scene.outlined_nodes(), &[b]);
+
+        scene.set_outlined_nodes([c, b, c, a]);
+        assert_eq!(scene.outlined_nodes(), &[c, b, a]);
+
+        scene.clear_outlined_nodes();
+        assert!(scene.outlined_nodes().is_empty());
     }
 }

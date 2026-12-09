@@ -330,6 +330,74 @@ impl Bvh {
         }
     }
 
+    /// Collects `(depth, local_aabb)` pairs for every internal and leaf node up to `max_depth`
+    /// (with the root node at `depth == 0`) in pre-order, appending them to `out`.
+    pub fn collect_node_aabbs(&self, max_depth: u32, out: &mut Vec<(u32, Aabb)>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = Vec::with_capacity(32);
+        stack.push((0_u32, 0_u32));
+        while let Some((node_idx, depth)) = stack.pop() {
+            let Some(node) = self.nodes.get(node_idx as usize) else {
+                continue;
+            };
+            out.push((depth, node.aabb));
+            if node.tri_count == 0 && depth < max_depth {
+                let left_idx = node_idx + 1;
+                let right_idx = node.right_or_first;
+                stack.push((right_idx, depth + 1));
+                stack.push((left_idx, depth + 1));
+            }
+        }
+    }
+
+    /// Returns `(depth, local_aabb)` pairs for every BVH node with `depth <= max_depth`
+    /// (`depth == 0` is the root bounding box).
+    pub fn level_aabbs(&self, max_depth: u32) -> Vec<(u32, Aabb)> {
+        let mut out = Vec::new();
+        self.collect_node_aabbs(max_depth, &mut out);
+        out
+    }
+
+    /// Appends zero-based source triangle indices (`0..triangle_count`) from every leaf node whose
+    /// [`Aabb`] overlaps `query`.
+    pub fn query_aabb(&self, query: &Aabb, out_faces: &mut Vec<u32>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let q_min = query.min.min(query.max);
+        let q_max = query.min.max(query.max);
+        let mut stack = Vec::with_capacity(32);
+        stack.push(0_u32);
+        while let Some(node_idx) = stack.pop() {
+            let Some(node) = self.nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.aabb.max.x < q_min.x
+                || node.aabb.min.x > q_max.x
+                || node.aabb.max.y < q_min.y
+                || node.aabb.min.y > q_max.y
+                || node.aabb.max.z < q_min.z
+                || node.aabb.min.z > q_max.z
+            {
+                continue;
+            }
+            if node.tri_count > 0 {
+                let first = node.right_or_first as usize;
+                let end = first.saturating_add(node.tri_count as usize);
+                if let Some(leaf_tris) = self.tri_order.get(first..end) {
+                    out_faces.extend_from_slice(leaf_tris);
+                }
+            } else {
+                let left_idx = node_idx + 1;
+                let right_idx = node.right_or_first;
+                stack.push(right_idx);
+                stack.push(left_idx);
+            }
+        }
+    }
+
     /// Exact Möller–Trumbore raycast accelerated by front-to-back BVH traversal.
     #[inline]
     pub fn raycast(
@@ -895,5 +963,46 @@ mod tests {
         let _ = mesh.raycast(&shifted_ray);
         mesh.vertices.truncate(2);
         assert!(mesh.raycast(&shifted_ray).is_none());
+    }
+
+    #[test]
+    fn level_aabbs_and_query_aabb_prune_accurately() {
+        let mesh = TorusGeometry::new(1.5, 0.4, 24, 48).to_mesh_data();
+        let bvh = Bvh::from_mesh(&mesh);
+
+        let root_level = bvh.level_aabbs(0);
+        assert_eq!(root_level.len(), 1);
+        assert_eq!(root_level[0].0, 0);
+        assert_eq!(Some(root_level[0].1), bvh.root_aabb());
+
+        let all_levels = bvh.level_aabbs(u32::MAX);
+        assert_eq!(all_levels.len(), bvh.stats().node_count);
+
+        // Query a small box around (+1.5, 0, 0): must include every overlapping triangle and prune > 85% of the mesh.
+        let query = Aabb::from_center_half(Vec3::new(1.5, 0.0, 0.0), Vec3::splat(0.3));
+        let mut candidates = Vec::new();
+        bvh.query_aabb(&query, &mut candidates);
+        assert!(!candidates.is_empty());
+        assert!(candidates.len() < mesh.triangle_count() / 6);
+
+        for (face_idx, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            let a = Vec3::from(mesh.vertices[tri[0] as usize].pos);
+            let b = Vec3::from(mesh.vertices[tri[1] as usize].pos);
+            let c = Vec3::from(mesh.vertices[tri[2] as usize].pos);
+            let lo = a.min(b).min(c);
+            let hi = a.max(b).max(c);
+            let overlaps = hi.x >= query.min.x
+                && lo.x <= query.max.x
+                && hi.y >= query.min.y
+                && lo.y <= query.max.y
+                && hi.z >= query.min.z
+                && lo.z <= query.max.z;
+            if overlaps {
+                assert!(
+                    candidates.contains(&(face_idx as u32)),
+                    "BVH query_aabb missed overlapping face {face_idx}"
+                );
+            }
+        }
     }
 }

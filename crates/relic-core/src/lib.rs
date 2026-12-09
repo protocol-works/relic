@@ -14,6 +14,7 @@
 //! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
+//! * [`TransformControls`] / [`DecalGeometry`] / [`BoxHelper`] / [`SkeletonHelper`] / [`LightHelper`] / [`BvhHelper`] / [`AnchorProjection`] — interactive 3D gizmos, BVH-projected surface decals, debug helpers, and depth-tested 3D-to-2D UI anchors.
 //! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
@@ -52,8 +53,11 @@ pub mod bvh;
 pub mod camera;
 pub mod color;
 pub mod cull;
+pub mod decal;
 pub mod environment;
 pub mod geometry;
+pub mod gizmo;
+pub mod helpers;
 pub mod lod;
 pub mod material;
 pub mod math;
@@ -80,6 +84,7 @@ pub use assets::{
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
+pub use decal::{DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, decal_mesh};
 pub use environment::{
     EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path, parse_hdr,
     write_hdr,
@@ -89,6 +94,11 @@ pub use geometry::{
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
     cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
+pub use gizmo::{
+    GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GizmoAxis,
+    GizmoMode, GizmoSpace, TransformControls,
+};
+pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,
@@ -106,8 +116,8 @@ pub use skin::{
 };
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use world::{
-    Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points, PointsEntry,
-    PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry,
+    AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points,
+    PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry,
 };
 
 /// Re-export of the math library used throughout Relic's public API.
