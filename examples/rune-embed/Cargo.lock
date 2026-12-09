@@ -2643,6 +2643,7 @@ version = "0.1.0-dev"
 dependencies = [
  "relic",
  "relic-example-scenes",
+ "relic-rune",
  "rune",
 ]
 
@@ -2672,6 +2673,14 @@ dependencies = [
  "relic-core",
  "relic-physics",
  "wgpu",
+]
+
+[[package]]
+name = "relic-rune"
+version = "0.1.0-dev"
+dependencies = [
+ "relic",
+ "rune",
 ]
 
 [[package]]

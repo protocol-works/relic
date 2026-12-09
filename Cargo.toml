@@ -20,7 +20,7 @@ default-members = [
     "examples/hello",
     "examples/hero",
 ]
-exclude = ["examples/rune-embed"]
+exclude = ["crates/relic-rune", "examples/rune-embed"]
 
 [workspace.package]
 version = "0.1.0-dev"

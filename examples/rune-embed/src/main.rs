@@ -37,11 +37,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
-use relic::prelude::*;
 use relic_example_scenes::{
     ALBEDO_TINTS, ARENA_FLOOR_Y, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats,
     LabPickInfo, LabToggle, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
@@ -52,13 +53,9 @@ use relic_example_scenes::{
     particles_from_slider_frac, slider_frac_from_compute_particles, slider_frac_from_particles,
     step_compute_particle_count, step_light_count, step_particle_count,
 };
-use rune::compose::{Compositor, DeviceKey, Frame};
-use rune::theme::srgb_decode;
+use relic_rune::prelude::*;
 use rune::tok::TextStyle;
-use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Shadow, Tx, WheelHandler, col,
-    el, row, text,
-};
+use rune::{Drag, Phase, Tx};
 
 const RELIC_SLOT: u32 = 1;
 const VIEWPORT_KEY: &str = "relic-3d-viewport";
@@ -358,8 +355,6 @@ pub struct AppState {
     show_perf_overlay: bool,
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
-    last_drag: [f32; 2],
-    gizmo_dragging: bool,
     viewport_size: [f32; 2],
     time: f32,
     hovered_node: Option<NodeId>,
@@ -390,8 +385,6 @@ impl Default for AppState {
             show_perf_overlay: false,
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
-            last_drag: [0.0, 0.0],
-            gizmo_dragging: false,
             viewport_size: [1408.0, 768.0],
             time: 1.2,
             hovered_node: None,
@@ -511,7 +504,6 @@ impl AppState {
         if self.scene == scene {
             return;
         }
-        self.gizmo_dragging = false;
         self.tier3.end_gizmo_drag();
         self.scene = scene;
         self.postfx_enabled = scene_uses_postfx_by_default(scene);
@@ -675,7 +667,7 @@ impl AppState {
     }
 
     fn orbit_drag(&mut self, dx: f32, dy: f32) {
-        if self.gizmo_dragging || self.tier3.is_dragging_gizmo() {
+        if self.tier3.is_dragging_gizmo() {
             return;
         }
         self.rig
@@ -802,7 +794,7 @@ impl AppState {
         self.frame_stats.record_frame(raw_dt);
         let dt = raw_dt.clamp(0.0, 0.1);
         self.time += dt;
-        if self.auto_orbit && !self.gizmo_dragging {
+        if self.auto_orbit && !self.tier3.is_dragging_gizmo() {
             self.rig.orbit_by(dt * 0.36, 0.0);
         }
         self.rig.step(dt);
@@ -878,14 +870,9 @@ impl AppState {
     }
 }
 
+#[inline]
 fn ui_color(hex: u32, a: f32) -> Color {
-    let [r, g, b] = hex_rgb(hex);
-    Color {
-        r: srgb_decode(r),
-        g: srgb_decode(g),
-        b: srgb_decode(b),
-        a,
-    }
+    rune_srgb_color(hex, a)
 }
 
 const fn font_style(size: f32, weight: f32) -> TextStyle {
@@ -1106,10 +1093,7 @@ fn pbr_slider(key: &str, label: &str, value: f32, min: f32, max: f32, param: Pbr
 /// Blocks pointer hover, click/drag, and scroll-wheel events on floating 2D HUD
 /// panels so pointer interaction never falls through to the 3D viewport underneath.
 fn occlude_3d(panel: El) -> El {
-    panel
-        .on_pointer_move_local(|s: &mut AppState, _p, _tx| s.clear_hover())
-        .on_drag(|_s: &mut AppState, _d: &mut Drag, _tx: &mut Tx| {})
-        .on_wheel_handler(WheelHandler::new(|_s: &mut AppState, _ev, _| true))
+    occlude_orbit_and_hover(panel, AppState::clear_hover)
 }
 
 fn build_materials_studio_card(s: &AppState) -> El {
@@ -2759,66 +2743,39 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let fg = ui_color(0xf5f7fa, 1.0);
     let fg_muted = ui_color(0x98a1b2, 0.95);
 
-    let viewport = rune::effect(RELIC_SLOT)
+    let viewport = viewport_slot::<AppState>(RELIC_SLOT)
         .key(VIEWPORT_KEY)
-        .w_full()
-        .h_full()
-        .cursor(if s.hovered_node.is_some() {
-            Cursor::Pointer
-        } else {
-            Cursor::Grab
+        .hovered(s.hovered_node.is_some())
+        .click_drag_threshold(CLICK_DRAG_THRESHOLD_PX)
+        .on_hover_local(|s, x, y, w, h| s.update_hover(x, y, w, h))
+        .on_click_local(|s, x, y, w, h| {
+            let _ = s.click_at(x, y, w, h);
         })
-        .on_pointer_move_local(|s: &mut AppState, p, _tx| {
-            s.update_hover(p.x, p.y, p.w, p.h);
-        })
-        .on_drag(
-            |s: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                Phase::Down => {
-                    s.last_drag = [0.0, 0.0];
-                    s.gizmo_dragging = false;
-                    if d.w > 1.0 && d.h > 1.0 {
-                        s.viewport_size = [d.w, d.h];
-                        if s.scene == SceneKind::Tier3Studio && !s.pan_mode {
-                            let cam = s.rig.camera(d.w / d.h);
-                            let ray = cam.screen_ray(d.x, d.y, d.w, d.h);
-                            if s.tier3.begin_gizmo_drag(&ray, &cam) {
-                                s.gizmo_dragging = true;
-                            }
-                        }
-                    }
-                }
-                Phase::Move => {
-                    let frame_dx = d.dx - s.last_drag[0];
-                    let frame_dy = d.dy - s.last_drag[1];
-                    s.last_drag = [d.dx, d.dy];
-
-                    if s.gizmo_dragging {
-                        if d.w > 1.0 && d.h > 1.0 {
-                            let cam = s.rig.camera(d.w / d.h);
-                            let ray = cam.screen_ray(d.x, d.y, d.w, d.h);
-                            let _ = s.tier3.update_gizmo_drag(&ray, &cam);
-                        }
-                    } else if s.pan_mode {
-                        s.pan_drag(frame_dx, frame_dy, d.w, d.h);
-                    } else {
-                        s.orbit_drag(frame_dx, frame_dy);
-                    }
-                }
-                Phase::Up => {
-                    if s.gizmo_dragging {
-                        let _ = s.tier3.end_gizmo_drag();
-                        s.gizmo_dragging = false;
-                    } else if d.dx.hypot(d.dy) < CLICK_DRAG_THRESHOLD_PX && d.w > 1.0 && d.h > 1.0 {
-                        s.click_at(d.x, d.y, d.w, d.h);
-                    }
+        .on_orbit_drag(|s, dx, dy| s.orbit_drag(dx, dy))
+        .on_pan_drag(|s, dx, dy, w, h| s.pan_drag(dx, dy, w, h))
+        .pan_when(|s| s.pan_mode)
+        .on_zoom_factor(|s, factor| s.zoom_wheel(factor))
+        .gizmo_interceptor(
+            |s, x, y, w, h| {
+                s.viewport_size = [w, h];
+                if s.scene == SceneKind::Tier3Studio {
+                    let cam = s.rig.camera(w / h);
+                    let ray = cam.screen_ray(x, y, w, h);
+                    s.tier3.begin_gizmo_drag(&ray, &cam)
+                } else {
+                    false
                 }
             },
+            |s, x, y, w, h| {
+                let cam = s.rig.camera(w / h);
+                let ray = cam.screen_ray(x, y, w, h);
+                let _ = s.tier3.update_gizmo_drag(&ray, &cam);
+            },
+            |s| {
+                let _ = s.tier3.end_gizmo_drag();
+            },
         )
-        .on_wheel_handler(WheelHandler::new(|s: &mut AppState, ev, _| {
-            let factor = (-ev.dy * 0.0018).exp();
-            s.zoom_wheel(factor);
-            true
-        }));
+        .build();
 
     let shattered = s.relic.any_shattered();
 
@@ -3345,125 +3302,70 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
-#[derive(Default)]
-struct RelicCompositor {
-    device_key: Option<DeviceKey>,
-    viewport: Option<EmbeddedViewport>,
-    compute: Tier4ComputeGpu,
-    active: bool,
-}
+fn build_relic_config() -> RelicConfig<AppState> {
+    let compute = Rc::new(RefCell::new(Tier4ComputeGpu::default()));
+    let compute_release = Rc::clone(&compute);
 
-impl Compositor<AppState> for RelicCompositor {
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::empty()
-    }
-
-    fn render(&mut self, f: &mut Frame<'_, AppState>) {
-        if self.device_key != Some(f.device_key()) {
-            self.device_key = Some(f.device_key());
-            self.viewport = Some(EmbeddedViewport::new(f.device));
-            self.compute.reset();
-        }
-
-        if let Some((rect, _)) = f.rt.presented(VIEWPORT_KEY)
-            && rect[2] > 1.0
-            && rect[3] > 1.0
-        {
-            f.rt.state.viewport_size = [rect[2], rect[3]];
-        }
-
-        let dt = f.dt as f32;
-        f.rt.state.step(dt);
-        self.active = f.rt.state.is_moving();
-
-        if f.rt.state.tier4_needs_gpu_reset {
-            f.rt.state.tier4_needs_gpu_reset = false;
-            self.compute.reset();
-        }
-
-        let scale = f.rt.env.scale.max(1.0);
-        let slot_px = f.rt.presented(VIEWPORT_KEY).map(|(rect, _)| {
-            (
-                ((rect[2] * scale).round() as u32).clamp(64, 3840),
-                ((rect[3] * scale).round() as u32).clamp(64, 2160),
-            )
-        });
-
-        let Some(viewport) = self.viewport.as_mut() else {
-            return f.draw_ui();
-        };
-
-        if let Some((px_w, px_h)) = slot_px {
-            let aspect = px_w as f32 / px_h.max(1) as f32;
-            let camera = f.rt.state.rig.camera(aspect);
-            if f.rt.state.scene == SceneKind::Tier3Studio {
-                f.rt.state.tier3.sync_overlays(&camera);
+    RelicConfig::<AppState>::new()
+        .on_release_gpu(move || {
+            compute_release.borrow_mut().reset();
+        })
+        .on_frame(move |state: &mut AppState, frame| {
+            if let Some(rect) = frame.slot_rect(RELIC_SLOT) {
+                state.viewport_size = [rect[2], rect[3]];
             }
-            viewport.set_post_processing(f.rt.state.active_postfx());
 
-            let is_tier4 = f.rt.state.scene == SceneKind::Tier4Arena;
+            let dt = frame.dt();
+            state.step(dt);
+            frame.set_animating(state.is_moving());
+
+            if state.tier4_needs_gpu_reset {
+                state.tier4_needs_gpu_reset = false;
+                compute.borrow_mut().reset();
+            }
+
+            let Some((px_w, px_h)) = frame.slot_pixel_size(RELIC_SLOT) else {
+                return;
+            };
+            let aspect = px_w.clamp(64, 3840) as f32 / px_h.clamp(64, 2160).max(1) as f32;
+            let camera = state.rig.camera(aspect);
+            if state.scene == SceneKind::Tier3Studio {
+                state.tier3.sync_overlays(&camera);
+            }
+
+            let postfx = state.active_postfx();
+            let is_tier4 = state.scene == SceneKind::Tier4Arena;
             if is_tier4 {
-                let scene_formats = viewport.active_scene_formats();
-                self.compute.prepare_and_step(
-                    f.device,
-                    f.queue,
-                    f.encoder,
+                let scene_formats = frame.active_scene_formats(RELIC_SLOT, postfx);
+                let (device, queue, encoder) = frame.gpu_parts();
+                compute.borrow_mut().prepare_and_step(
+                    device,
+                    queue,
+                    encoder,
                     scene_formats,
-                    &f.rt.state.tier4,
+                    &state.tier4,
                     dt,
                 );
             }
 
-            let compute_ref = &self.compute;
-            let queue_ref = f.queue;
-            let tier4_ref = &f.rt.state.tier4;
-            let active_scene = f.rt.state.active_scene();
-
-            viewport.encode_frame_with_custom_draws(
-                f.device,
-                f.queue,
-                f.encoder,
+            let queue_ref = frame.queue();
+            let compute_ref = compute.borrow();
+            let tier4_ref = &state.tier4;
+            let active_scene = state.active_scene();
+            if let Some(stats) = frame.present_scene_with_custom_draws(
+                RELIC_SLOT,
                 active_scene,
                 &camera,
-                (px_w, px_h),
-                f.format,
+                postfx,
                 |renderer, pass| {
                     if is_tier4 {
                         compute_ref.draw_into(queue_ref, renderer, pass, &camera, tier4_ref);
                     }
                 },
-            );
-            f.rt.state.render_stats = snapshot_from_gpu_stats(viewport.stats());
-        }
-
-        let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
-        f.ui.set_fade_stops(f.rt.fade_stops());
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
-        f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if site.mark != RELIC_SLOT {
-                return;
+            ) {
+                state.render_stats = snapshot_from_gpu_stats(stats);
             }
-            let [x, y, w, h] = site.instance.rect;
-            viewport.blit(
-                queue,
-                pass,
-                [x - site.origin[0], y - site.origin[1], w, h],
-                [site.size[0] as f32, site.size[1] as f32],
-                site.format,
-                site.srgb_blend,
-            );
-        });
-    }
-
-    fn release_gpu(&mut self) {
-        self.device_key = None;
-        self.viewport = None;
-        self.compute.reset();
-    }
-
-    fn animating(&self) -> bool {
-        self.active
-    }
+        })
 }
 
 fn sync_startup_postfx(s: &mut AppState) {
@@ -3990,7 +3892,7 @@ fn main() {
     };
     App::new(spec)
         .args(rune_args)
-        .compositor(RelicCompositor::default())
+        .with_relic_config(build_relic_config())
         .run();
 }
 

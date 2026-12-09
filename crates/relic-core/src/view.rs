@@ -53,6 +53,7 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
@@ -62,7 +63,7 @@ use glam::{EulerRot, Quat, Vec2, Vec3};
 
 use crate::camera::{Camera, OrthographicCamera, PerspectiveCamera, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
-use crate::environment::{EnvironmentConfig, EnvironmentMap};
+use crate::environment::{EnvPreset, EnvironmentConfig, EnvironmentMap};
 use crate::geometry::{Geometry, MeshData};
 use crate::lod::Lod;
 use crate::material::{
@@ -422,15 +423,119 @@ impl From<OrthographicCamera> for CameraView {
     }
 }
 
+/// Declarative orbit camera framing (`target`, `distance`, `yaw`, `pitch`, `fov_y`).
+///
+/// Used by [`SceneView::orbit`] (and UI host integrations such as `relic-rune`) to frame a 3D focus
+/// point with sensible studio defaults while driving damped interactive orbit/pan/zoom rigs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrbitSpec {
+    /// World-space focus point orbited by the camera.
+    pub target: Vec3,
+    /// Initial camera distance from `target` in world units (`>= 0.05`).
+    pub distance: f32,
+    /// Initial horizontal azimuth angle around world `+Y` in radians (`0.42` by default).
+    pub yaw: f32,
+    /// Initial elevation angle above the horizon in radians (`0.32` by default).
+    pub pitch: f32,
+    /// Vertical field of view in radians (`45°` by default).
+    pub fov_y: f32,
+}
+
+impl OrbitSpec {
+    /// Default studio horizontal azimuth in radians.
+    pub const DEFAULT_YAW: f32 = 0.42;
+    /// Default studio elevation pitch in radians.
+    pub const DEFAULT_PITCH: f32 = 0.32;
+    /// Default vertical field of view in radians (`45°`).
+    pub const DEFAULT_FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
+
+    /// Frames `target` from `distance` world units using studio default angles and `45°` vertical
+    /// field of view.
+    #[inline]
+    pub fn new(target: Vec3, distance: f32) -> Self {
+        let d = if distance.is_finite() {
+            distance.max(0.05)
+        } else {
+            6.0
+        };
+        let t = if target.is_finite() {
+            target
+        } else {
+            Vec3::ZERO
+        };
+        Self {
+            target: t,
+            distance: d,
+            yaw: Self::DEFAULT_YAW,
+            pitch: Self::DEFAULT_PITCH,
+            fov_y: Self::DEFAULT_FOV_Y,
+        }
+    }
+
+    /// Overrides the initial `(yaw, pitch)` angles in radians.
+    #[inline]
+    #[must_use]
+    pub fn with_angles(mut self, yaw: f32, pitch: f32) -> Self {
+        if yaw.is_finite() {
+            self.yaw = yaw;
+        }
+        if pitch.is_finite() {
+            self.pitch = pitch.clamp(-1.5, 1.5);
+        }
+        self
+    }
+
+    /// Overrides the vertical field of view in radians.
+    #[inline]
+    #[must_use]
+    pub fn with_fov_y(mut self, fov_y: f32) -> Self {
+        if fov_y.is_finite() && fov_y > 0.01 {
+            self.fov_y = fov_y;
+        }
+        self
+    }
+
+    /// Computes the world-space camera eye position corresponding to `(target, distance, yaw, pitch)`.
+    #[inline]
+    pub fn eye(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        self.target + Vec3::new(sy * cp, sp, cy * cp) * self.distance.max(0.05)
+    }
+
+    /// Converts this orbit framing into an auto-aspect perspective [`CameraView`].
+    #[inline]
+    pub fn to_camera_view(&self) -> CameraView {
+        let d = self.distance.max(0.1);
+        CameraView::Perspective {
+            eye: self.eye(),
+            target: self.target,
+            up: Vec3::Y,
+            fov_y: self.fov_y,
+            near: (d * 0.01).max(0.01),
+            far: d * 20.0 + 50.0,
+        }
+    }
+}
+
+impl Default for OrbitSpec {
+    fn default() -> Self {
+        Self::new(Vec3::ZERO, 6.0)
+    }
+}
+
 /// Declarative 3D build context passed to `fn(&S, &mut Cx3d<'_>) -> SceneView<S>` during
 /// [`SceneReconciler::reconcile_with`].
 ///
-/// Provides logical viewport sizing, `O(1)` content-addressed and key-memoized [`Texture2D`] /
-/// [`MeshData`] registration, hover state queries, and 3D-to-2D [`AnchorProjection`] lookups.
+/// Provides logical viewport sizing, elapsed animation clock (`cx.time()`), `O(1)` content-addressed
+/// and key-memoized [`Texture2D`] / [`MeshData`] registration, hover state queries, and 3D-to-2D
+/// [`AnchorProjection`] lookups.
 pub struct Cx3d<'a> {
     scene: &'a mut Scene,
     camera: Camera,
     viewport_size: Vec2,
+    elapsed_time: f32,
+    time_requested: Cell<bool>,
     textures_by_content_id: &'a mut HashMap<u64, TextureId>,
     memo_textures: &'a mut HashMap<Key3d, TextureId>,
     memo_meshes: &'a mut HashMap<Key3d, Arc<MeshData>>,
@@ -444,6 +549,7 @@ impl fmt::Debug for Cx3d<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cx3d")
             .field("viewport_size", &self.viewport_size)
+            .field("elapsed_time", &self.elapsed_time)
             .field("hovered_key", &self.hovered_key)
             .finish()
     }
@@ -460,6 +566,18 @@ impl Cx3d<'_> {
     #[inline]
     pub fn aspect(&self) -> f32 {
         self.viewport_size.x.max(1.0) / self.viewport_size.y.max(1.0)
+    }
+
+    /// Elapsed animation clock in seconds managed by the owning [`SceneReconciler`].
+    ///
+    /// Reading `cx.time()` marks this view frame as continuously animated
+    /// ([`SceneReconciler::uses_continuous_time`]), allowing UI compositors such as `relic-rune`
+    /// to keep their display link active at `60–120 FPS` automatically while idle scenes that do
+    /// not call `cx.time()` rest at `0%` GPU usage.
+    #[inline]
+    pub fn time(&self) -> f32 {
+        self.time_requested.set(true);
+        self.elapsed_time
     }
 
     /// Registers `tex` in the reconciler's [`Scene`], deduplicating by [`Texture2D::content_id`] in
@@ -732,9 +850,9 @@ impl<S> Node3d<S> {
 
     /// Adds a distance detail tier (`min_distance >= 0.0`) when this node is a [`lod3d`].
     #[must_use]
-    pub fn level(mut self, min_distance: f32, geometry: Geometry) -> Self {
+    pub fn level(mut self, min_distance: f32, geometry: impl Into<Geometry>) -> Self {
         if let NodePayload::Lod(lod) = &mut self.payload {
-            lod.levels.push((min_distance, geometry));
+            lod.levels.push((min_distance, geometry.into()));
         }
         self
     }
@@ -911,14 +1029,14 @@ pub fn group3d<S>(key: impl Into<Key3d>) -> Node3d<S> {
 /// Creates a declarative PBR-shaded 3D mesh node identified by `key`.
 pub fn mesh3d<S>(
     key: impl Into<Key3d>,
-    geometry: Geometry,
-    material: StandardMaterial,
+    geometry: impl Into<Geometry>,
+    material: impl Into<StandardMaterial>,
 ) -> Node3d<S> {
     Node3d::new(
         key.into(),
         NodePayload::Mesh(Box::new(MeshPayload {
-            geometry,
-            material,
+            geometry: geometry.into(),
+            material: material.into(),
             shader: None,
             morph_targets: Arc::from([]),
             morph_weights: Vec::new(),
@@ -929,13 +1047,13 @@ pub fn mesh3d<S>(
 /// Creates a declarative custom-WGSL [`ShaderMaterial`] 3D mesh node identified by `key`.
 pub fn shader_mesh3d<S>(
     key: impl Into<Key3d>,
-    geometry: Geometry,
+    geometry: impl Into<Geometry>,
     shader: ShaderMaterial,
 ) -> Node3d<S> {
     Node3d::new(
         key.into(),
         NodePayload::Mesh(Box::new(MeshPayload {
-            geometry,
+            geometry: geometry.into(),
             material: StandardMaterial::default(),
             shader: Some(shader),
             morph_targets: Arc::from([]),
@@ -947,11 +1065,11 @@ pub fn shader_mesh3d<S>(
 /// Creates a declarative discrete distance Level-of-Detail ([`Lod`]) node identified by `key`.
 ///
 /// Chain [`.level(min_distance, geometry)`](Node3d::level) to populate its detail tiers.
-pub fn lod3d<S>(key: impl Into<Key3d>, material: StandardMaterial) -> Node3d<S> {
+pub fn lod3d<S>(key: impl Into<Key3d>, material: impl Into<StandardMaterial>) -> Node3d<S> {
     Node3d::new(
         key.into(),
         NodePayload::Lod(Box::new(LodPayload {
-            material,
+            material: material.into(),
             levels: Vec::new(),
             hysteresis: 0.0,
         })),
@@ -1005,6 +1123,9 @@ pub fn spot_light3d<S>(key: impl Into<Key3d>, light: SpotLight) -> Node3d<S> {
     Node3d::new(key.into(), NodePayload::SpotLight(light))
 }
 
+/// Ergonomic Rune-style alias for a declarative 3D scene element ([`Node3d`]).
+pub type El3d<S = ()> = Node3d<S>;
+
 /// Complete declarative description of a 3D [`Scene`] and [`CameraView`] for one frame,
 /// constructed with [`scene3d`].
 pub struct SceneView<S = ()> {
@@ -1017,8 +1138,10 @@ pub struct SceneView<S = ()> {
     environment: Option<EnvironmentConfig>,
     environment_intensity: f32,
     box_bevel: f32,
-    time: f32,
+    explicit_time: Option<f32>,
     camera: CameraView,
+    has_explicit_camera: bool,
+    orbit: Option<OrbitSpec>,
     ribbons: Vec<RibbonCurve>,
     children: Vec<Node3d<S>>,
     on_background_click: Option<BackgroundClickCallback<S>>,
@@ -1029,7 +1152,8 @@ impl<S> fmt::Debug for SceneView<S> {
         f.debug_struct("SceneView")
             .field("background", &self.background)
             .field("camera", &self.camera)
-            .field("time", &self.time)
+            .field("orbit", &self.orbit)
+            .field("time", &self.explicit_time)
             .field("ribbons_len", &self.ribbons.len())
             .field("children_len", &self.children.len())
             .finish()
@@ -1055,8 +1179,10 @@ impl<S> SceneView<S> {
             environment: None,
             environment_intensity: 1.0,
             box_bevel: 0.14,
-            time: 0.0,
+            explicit_time: None,
             camera: CameraView::default(),
+            has_explicit_camera: false,
+            orbit: None,
             ribbons: Vec::new(),
             children: Vec::new(),
             on_background_click: None,
@@ -1120,6 +1246,33 @@ impl<S> SceneView<S> {
         self
     }
 
+    /// Configures one of Relic's memoized procedural HDR [`EnvPreset`]s (`StudioSoftbox`, `Sunset`,
+    /// or `Nebula`) for instant Image-Based Lighting and HDR skybox reflections.
+    #[must_use]
+    pub fn environment_preset(mut self, preset: EnvPreset) -> Self {
+        let prev_blur = self.environment.as_ref().map(|e| e.background_blur);
+        let mut cfg = preset.config();
+        if let Some(blur) = prev_blur {
+            cfg = cfg.with_background_blur(blur);
+        }
+        self.environment = Some(cfg);
+        self
+    }
+
+    /// Adjusts the HDR skybox mip blur factor (`0.0..=1.0`) when an [`EnvironmentConfig`] or
+    /// [`EnvPreset`] is configured.
+    #[must_use]
+    pub fn skybox_blur(mut self, blur: f32) -> Self {
+        if let Some(cfg) = &mut self.environment {
+            cfg.background_blur = if blur.is_finite() {
+                blur.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        self
+    }
+
     /// Sets studio specular / environment reflection multiplier (`1.0` = default).
     #[must_use]
     pub fn environment_intensity(mut self, intensity: f32) -> Self {
@@ -1142,10 +1295,11 @@ impl<S> SceneView<S> {
         self
     }
 
-    /// Sets the animation clock in seconds forwarded to shaders and ribbons.
+    /// Sets the animation clock in seconds forwarded to shaders and ribbons, overriding the
+    /// reconciler's automatic elapsed clock.
     #[must_use]
     pub fn time(mut self, time: f32) -> Self {
-        self.time = if time.is_finite() { time } else { 0.0 };
+        self.explicit_time = Some(if time.is_finite() { time } else { 0.0 });
         self
     }
 
@@ -1153,6 +1307,7 @@ impl<S> SceneView<S> {
     #[must_use]
     pub fn camera(mut self, camera: impl Into<Camera>) -> Self {
         self.camera = CameraView::Explicit(camera.into());
+        self.has_explicit_camera = true;
         self
     }
 
@@ -1160,6 +1315,7 @@ impl<S> SceneView<S> {
     #[must_use]
     pub fn camera_view(mut self, camera_view: CameraView) -> Self {
         self.camera = camera_view;
+        self.has_explicit_camera = true;
         self
     }
 
@@ -1168,6 +1324,7 @@ impl<S> SceneView<S> {
     #[must_use]
     pub fn perspective_look_at(mut self, eye: Vec3, target: Vec3, fov_y: f32) -> Self {
         self.camera = CameraView::perspective_look_at(eye, target, fov_y);
+        self.has_explicit_camera = true;
         self
     }
 
@@ -1176,7 +1333,40 @@ impl<S> SceneView<S> {
     #[must_use]
     pub fn orthographic_look_at(mut self, eye: Vec3, target: Vec3, half_height: f32) -> Self {
         self.camera = CameraView::orthographic_look_at(eye, target, half_height);
+        self.has_explicit_camera = true;
         self
+    }
+
+    /// Configures an interactive damped orbit camera framing `target` at `distance` world units.
+    ///
+    /// When no explicit camera has been set on this [`SceneView`], this also configures an
+    /// auto-aspect perspective fallback camera matching [`OrbitSpec::new(target, distance)`].
+    #[must_use]
+    pub fn orbit(self, target: Vec3, distance: f32) -> Self {
+        self.orbit_with(OrbitSpec::new(target, distance))
+    }
+
+    /// Configures an interactive damped orbit camera with custom initial [`OrbitSpec`] parameters.
+    #[must_use]
+    pub fn orbit_with(mut self, spec: OrbitSpec) -> Self {
+        self.orbit = Some(spec);
+        if !self.has_explicit_camera {
+            self.camera = spec.to_camera_view();
+        }
+        self
+    }
+
+    /// Declarative [`OrbitSpec`] configured on this view, if any.
+    #[inline]
+    pub fn orbit_spec(&self) -> Option<OrbitSpec> {
+        self.orbit
+    }
+
+    /// Returns `true` if an explicit camera (`camera`, `camera_view`, `perspective_look_at`, or
+    /// `orthographic_look_at`) was set on this view.
+    #[inline]
+    pub fn has_explicit_camera(&self) -> bool {
+        self.has_explicit_camera
     }
 
     /// Appends a glowing 3D [`RibbonCurve`].
@@ -1246,7 +1436,12 @@ pub struct SceneReconciler<S = ()> {
     scene: Scene,
     camera_view: CameraView,
     camera: Camera,
+    camera_override: Option<Camera>,
+    orbit_spec: Option<OrbitSpec>,
+    has_explicit_camera: bool,
     viewport_size: Vec2,
+    elapsed_time: f32,
+    used_time_last_reconcile: bool,
     textures_by_content_id: HashMap<u64, TextureId>,
     memo_textures: HashMap<Key3d, TextureId>,
     memo_meshes: HashMap<Key3d, Arc<MeshData>>,
@@ -1290,7 +1485,12 @@ impl<S> SceneReconciler<S> {
             scene: Scene::new(),
             camera_view,
             camera,
+            camera_override: None,
+            orbit_spec: None,
+            has_explicit_camera: false,
             viewport_size,
+            elapsed_time: 0.0,
+            used_time_last_reconcile: false,
             textures_by_content_id: HashMap::new(),
             memo_textures: HashMap::new(),
             memo_meshes: HashMap::new(),
@@ -1306,7 +1506,7 @@ impl<S> SceneReconciler<S> {
     }
 
     /// Updates the logical `[width, height]` viewport size in pixels (clamped to `>= 1.0`) and
-    /// re-resolves the active [`Camera`] aspect ratio.
+    /// re-resolves the active [`Camera`] aspect ratio when no external camera override is active.
     pub fn set_viewport_size(&mut self, width: f32, height: f32) {
         let w = if width.is_finite() {
             width.max(1.0)
@@ -1319,7 +1519,59 @@ impl<S> SceneReconciler<S> {
             DEFAULT_VIEWPORT_HEIGHT
         };
         self.viewport_size = Vec2::new(w, h);
-        self.camera = self.camera_view.resolve(self.aspect());
+        if let Some(over) = self.camera_override {
+            self.camera = over;
+        } else {
+            self.camera = self.camera_view.resolve(self.aspect());
+        }
+    }
+
+    /// Advances the reconciler's elapsed animation clock by `dt` seconds (clamping negative or
+    /// non-finite deltas to `0.0`).
+    #[inline]
+    pub fn advance_time(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.elapsed_time += dt;
+        }
+    }
+
+    /// Sets the reconciler's elapsed animation clock in seconds.
+    #[inline]
+    pub fn set_time(&mut self, time: f32) {
+        self.elapsed_time = if time.is_finite() { time } else { 0.0 };
+    }
+
+    /// Current elapsed animation clock in seconds.
+    #[inline]
+    pub fn time(&self) -> f32 {
+        self.elapsed_time
+    }
+
+    /// Returns `true` if the most recent [`Self::reconcile_with`] build called [`Cx3d::time`].
+    #[inline]
+    pub fn uses_continuous_time(&self) -> bool {
+        self.used_time_last_reconcile
+    }
+
+    /// Overrides the active [`Camera`] (for example from a UI host's damped orbit `SpringCamera`)
+    /// so subsequent [`Self::pointer_move`], [`Self::click`], [`Self::project_anchor`], and render
+    /// queries all share the exact interactive camera.
+    #[inline]
+    pub fn set_camera_override(&mut self, camera: Option<Camera>) {
+        self.camera_override = camera;
+        self.camera = camera.unwrap_or_else(|| self.camera_view.resolve(self.aspect()));
+    }
+
+    /// Latest [`OrbitSpec`] declared on the reconciled [`SceneView`], if any.
+    #[inline]
+    pub fn orbit_spec(&self) -> Option<OrbitSpec> {
+        self.orbit_spec
+    }
+
+    /// Returns `true` if the latest reconciled [`SceneView`] set an explicit camera.
+    #[inline]
+    pub fn has_explicit_camera(&self) -> bool {
+        self.has_explicit_camera
     }
 
     /// Current logical `[width, height]` viewport dimensions in pixels.
@@ -1341,11 +1593,13 @@ impl<S> SceneReconciler<S> {
         state: &S,
         build: impl FnOnce(&S, &mut Cx3d<'_>) -> SceneView<S>,
     ) -> (&Scene, Camera) {
-        let view = {
+        let (view, used_time) = {
             let mut cx = Cx3d {
                 scene: &mut self.scene,
                 camera: self.camera,
                 viewport_size: self.viewport_size,
+                elapsed_time: self.elapsed_time,
+                time_requested: Cell::new(false),
                 textures_by_content_id: &mut self.textures_by_content_id,
                 memo_textures: &mut self.memo_textures,
                 memo_meshes: &mut self.memo_meshes,
@@ -1354,15 +1608,22 @@ impl<S> SceneReconciler<S> {
                 hovered_key: self.hovered_key.as_ref(),
                 hovered_chain: &self.hovered_chain,
             };
-            build(state, &mut cx)
+            let built = build(state, &mut cx);
+            (built, cx.time_requested.get())
         };
-        self.reconcile(view)
+        self.used_time_last_reconcile = used_time;
+        self.reconcile_inner(view)
     }
 
     /// Reconciles an already-built [`SceneView`] into [`Self::scene`], preserving [`NodeId`]s for
     /// matching keys, removing unreferenced nodes, transforming hierarchical lights, and resolving
     /// [`Self::camera`].
     pub fn reconcile(&mut self, view: SceneView<S>) -> (&Scene, Camera) {
+        self.used_time_last_reconcile = false;
+        self.reconcile_inner(view)
+    }
+
+    fn reconcile_inner(&mut self, view: SceneView<S>) -> (&Scene, Camera) {
         self.reconcile_frame = self.reconcile_frame.wrapping_add(1).max(1);
         let frame = self.reconcile_frame;
 
@@ -1374,7 +1635,7 @@ impl<S> SceneReconciler<S> {
         self.scene.environment = view.environment;
         self.scene.environment_intensity = view.environment_intensity;
         self.scene.box_bevel = view.box_bevel;
-        self.scene.time = view.time;
+        self.scene.time = view.explicit_time.unwrap_or(self.elapsed_time);
 
         self.scene.clear_extra_lights();
         for light in view.extra_directional_lights {
@@ -1387,8 +1648,13 @@ impl<S> SceneReconciler<S> {
         }
 
         self.on_background_click = view.on_background_click;
+        self.orbit_spec = view.orbit;
+        self.has_explicit_camera = view.has_explicit_camera;
         self.camera_view = view.camera;
-        self.camera = self.camera_view.resolve(self.aspect());
+        self.camera = match self.camera_override {
+            Some(over) if !view.has_explicit_camera => over,
+            _ => self.camera_view.resolve(self.aspect()),
+        };
 
         let mut outlined = Vec::new();
         for child in view.children {
@@ -1754,6 +2020,27 @@ impl<S> SceneReconciler<S> {
     #[inline]
     pub fn hovered_key(&self) -> Option<&Key3d> {
         self.hovered_key.as_ref()
+    }
+
+    /// Returns `true` if `key` (or a pickable descendant inside `key`'s [`group3d`] subtree) is
+    /// currently hovered by the pointer.
+    #[inline]
+    pub fn is_hovered(&self, key: impl Into<Key3d>) -> bool {
+        let key = key.into();
+        self.hovered_chain.contains(&key)
+    }
+
+    /// Leaf-to-root chain of declarative keys currently hovered by the pointer (empty when no 3D
+    /// object is hovered).
+    #[inline]
+    pub fn hovered_chain(&self) -> &[Key3d] {
+        &self.hovered_chain
+    }
+
+    /// Current `Key3d -> NodeId` lookup table from the latest reconciled [`SceneView`].
+    #[inline]
+    pub fn key_map(&self) -> &HashMap<Key3d, NodeId> {
+        &self.key_to_node
     }
 
     /// Projects `local_offset` in `key`'s local coordinate space into 2D logical `[x, y]` viewport
@@ -2346,5 +2633,61 @@ mod tests {
         });
         state.observed_anchor = anchor_in_cx;
         assert_eq!(state.observed_anchor, Some(right_anchor));
+    }
+
+    #[test]
+    fn el3d_cx_time_env_preset_memoization_and_orbit_spec_work_cleanly() {
+        let mut reconciler = SceneReconciler::<()>::new();
+        reconciler.set_viewport_size(1000.0, 500.0);
+
+        // Static view that does NOT read cx.time() reports uses_continuous_time() == false.
+        reconciler.reconcile_with(&(), |_, _cx| {
+            let elem: El3d = mesh3d(
+                "orb",
+                crate::SphereGeometry::new(0.5, 16),
+                StandardMaterial::gold(),
+            );
+            scene3d()
+                .environment_preset(EnvPreset::StudioSoftbox)
+                .skybox_blur(0.25)
+                .orbit(Vec3::new(0.0, 1.0, 0.0), 5.0)
+                .child(elem)
+        });
+        assert!(!reconciler.uses_continuous_time());
+        assert_eq!(
+            reconciler.orbit_spec(),
+            Some(OrbitSpec::new(Vec3::new(0.0, 1.0, 0.0), 5.0))
+        );
+        assert!(!reconciler.has_explicit_camera());
+
+        let env_cfg = reconciler.scene().environment().cloned();
+        assert!(env_cfg.is_some());
+        if let Some(cfg) = env_cfg {
+            assert!((cfg.background_blur - 0.25).abs() < 1e-6);
+            assert!(Arc::ptr_eq(&cfg.map, &EnvPreset::StudioSoftbox.map()));
+        }
+        for preset in EnvPreset::ALL {
+            assert!(Arc::ptr_eq(&preset.map(), &preset.map()));
+            assert_eq!(preset.map().content_id(), preset.config().map.content_id());
+            assert!(!preset.label().is_empty());
+        }
+
+        // Advancing time and reading cx.time() marks uses_continuous_time() == true and forwards clock.
+        reconciler.advance_time(0.5);
+        reconciler.advance_time(0.25);
+        reconciler.reconcile_with(&(), |_, cx| {
+            let t = cx.time();
+            scene3d().child(
+                mesh3d(
+                    "orb",
+                    crate::SphereGeometry::new(0.5, 16),
+                    StandardMaterial::gold(),
+                )
+                .xyz(0.0, t, 0.0),
+            )
+        });
+        assert!(reconciler.uses_continuous_time());
+        assert!((reconciler.time() - 0.75).abs() < 1e-6);
+        assert!((reconciler.scene().time - 0.75).abs() < 1e-6);
     }
 }

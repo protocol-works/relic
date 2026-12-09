@@ -5,8 +5,8 @@
 use std::f32::consts::{PI, TAU};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec3;
 
@@ -873,6 +873,70 @@ impl From<Arc<EnvironmentMap>> for EnvironmentConfig {
     #[inline]
     fn from(map: Arc<EnvironmentMap>) -> Self {
         Self::from_arc(map)
+    }
+}
+
+/// Built-in procedural linear HDR environment presets with process-wide memoized
+/// [`Arc<EnvironmentMap>`] storage so GPU IBL cubemaps convolve only once per preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EnvPreset {
+    /// Warm overhead studio softbox, cool cyan rim panel, warm bounce card, and dark cyclorama.
+    #[default]
+    StudioSoftbox,
+    /// Analytical Rayleigh/Mie sunset sky with an HDR solar disc and warm ground bounce.
+    Sunset,
+    /// Deep obsidian space with sweeping gold, cyan, and magenta HDR light ribbons and stars.
+    Nebula,
+}
+
+impl EnvPreset {
+    /// All built-in HDR environment presets in canonical display order.
+    pub const ALL: [Self; 3] = [Self::StudioSoftbox, Self::Sunset, Self::Nebula];
+
+    /// Human-readable display label for UI switchers and debug inspectors.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StudioSoftbox => "Studio Softbox",
+            Self::Sunset => "Sunset",
+            Self::Nebula => "Nebula",
+        }
+    }
+
+    /// Returns the shared process-wide `256 × 128` linear HDR [`EnvironmentMap`] for this preset.
+    ///
+    /// Repeated calls return the exact same [`Arc`] allocation and [`EnvironmentMap::content_id`],
+    /// keeping GPU IBL specular and irradiance cubemap caches `100%` hot across frames and scenes.
+    pub fn map(self) -> Arc<EnvironmentMap> {
+        static SOFTBOX: OnceLock<Arc<EnvironmentMap>> = OnceLock::new();
+        static SUNSET: OnceLock<Arc<EnvironmentMap>> = OnceLock::new();
+        static NEBULA: OnceLock<Arc<EnvironmentMap>> = OnceLock::new();
+
+        match self {
+            Self::StudioSoftbox => Arc::clone(
+                SOFTBOX.get_or_init(|| Arc::new(EnvironmentMap::studio_softbox(256, 128))),
+            ),
+            Self::Sunset => Arc::clone(SUNSET.get_or_init(|| {
+                let sun = Vec3::new(0.45, 0.22, 0.86).normalize();
+                Arc::new(EnvironmentMap::sunset_sky(256, 128, sun))
+            })),
+            Self::Nebula => {
+                Arc::clone(NEBULA.get_or_init(|| Arc::new(EnvironmentMap::nebula_studio(256, 128))))
+            }
+        }
+    }
+
+    /// Builds a default [`EnvironmentConfig`] backed by [`Self::map`].
+    #[inline]
+    pub fn config(self) -> EnvironmentConfig {
+        EnvironmentConfig::from_arc(self.map())
+    }
+}
+
+impl From<EnvPreset> for EnvironmentConfig {
+    #[inline]
+    fn from(preset: EnvPreset) -> Self {
+        preset.config()
     }
 }
 

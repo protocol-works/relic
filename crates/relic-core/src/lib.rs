@@ -88,8 +88,8 @@ pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray}
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
 pub use decal::{DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, decal_mesh};
 pub use environment::{
-    EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path, parse_hdr,
-    write_hdr,
+    EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,
+    parse_hdr, write_hdr,
 };
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
@@ -118,8 +118,9 @@ pub use skin::{
 };
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{
-    CameraView, Cx3d, HitEvent, Key3d, Node3d, SceneReconciler, SceneView, group3d, lines3d, lod3d,
-    mesh3d, point_light3d, points3d, scene3d, shader_mesh3d, spot_light3d, sprite3d,
+    CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,
+    group3d, lines3d, lod3d, mesh3d, point_light3d, points3d, scene3d, shader_mesh3d, spot_light3d,
+    sprite3d,
 };
 pub use world::{
     AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points,

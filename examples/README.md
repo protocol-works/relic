@@ -10,7 +10,42 @@ demo, deterministic headless PNG renderers for CI and coding agents, and a stand
 | [`demo`](demo/src/main.rs) | `relic-example-demo` | Thin `winit` + `wgpu` shell over `relic-example-scenes` across Scenes `1..=6` (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio` with HDR IBL skybox, clearcoat/refraction/velvet/cutout, CSM + 6-face point shadows, 3D gizmos & gold selection outlines, and `Physics` with `PhysicsWorld` towers/pendulum/gate/cannon + opt-in `--features compute` 1.05M curl-noise particles & PBD `GpuSpringCloth`), ~4 Hz telemetry title, `F3` perf logging, and `--snap PATH` | `just demo` / `cargo run -p relic-example-demo --features compute --release` |
 | [`hello`](hello/src/main.rs) | `relic-example-hello` | High-level Three.js-style `Scene` + `Renderer`: 6 signature `StandardMaterial` spheres (**Liquid Gold**, **Brushed Chrome**, **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) casting PCF shadows from the studio key light + `RibbonCurve` trails → PNG | `just hello` / `cargo run -p relic-example-hello --release -- --out out/hello.png` |
 | [`hero`](hero/src/main.rs) | `relic-example-hero` | Headless 4× MSAA render of the shared 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`Scene::pick_screen` center raycast, `--pulse` 3D blast + `SpringValue` shockwave) → PNG | `just hero` / `cargo run -p relic-example-hero --release -- --out out/hero.png` |
-| [`rune-embed`](rune-embed) | `relic-example-rune-embed` | Standalone zero-copy 3D Relic `EmbeddedViewport` inside a full-bleed 2D Rune UI across Scenes `1..=6`: `Sculpture`, `Materials` PBR Studio, `Raycast` Inspector, `PostFX` & Animation Studio, `Studio` (**IBL & Physical PBR Studio** with 3D gizmo drag, gold selection outlines, and 2D HUD anchor pins), `Physics` (**Physics & 1M Compute Arena** with cannonballs, 1.05M compute particle & PBD cloth wind sliders), and `F3` 60-frame sparkline + `RenderStats` overlay | `just rune-embed` / `cargo run --manifest-path examples/rune-embed/Cargo.toml` |
+| [`rune-embed`](rune-embed) | `relic-example-rune-embed` | Zero-copy Relic × Rune UI studio built on [`crates/relic-rune`](../crates/relic-rune) (`App::with_relic_config`, `ViewportPool`, `viewport_slot`, `occlude_orbit`) across Scenes `1..=6` (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, and `Physics` 1.05M compute arena) + `F3` sparkline overlay | `just rune-embed` / `cargo run --manifest-path examples/rune-embed/Cargo.toml` |
+| [`minimal_view`](rune-embed/examples/minimal_view.rs) | `relic-example-rune-embed` | Concise (~50-line) declarative `use relic_rune::prelude::*;` quickstart: `App::new(AppSpec::new(...)).with_relic().run()`, `.with_scene3d("main", ...)` + `.orbit(...)`, `cx.time()`, `EnvPreset::StudioSoftbox`, `.outlined(...)`, `.on_click(...)`, and 2D `scene_anchor` + `anchor_pin` HUD badge (supports `--snap PATH`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
+
+## Declarative 3D + Rune Quickstart (`crates/relic-rune`)
+
+```rust
+use relic_rune::prelude::*;
+
+#[derive(Default)]
+struct AppState {
+    selected: usize,
+}
+
+fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    el().w_full()
+        .h_full()
+        .with_scene3d("main", |s: &AppState, cx| {
+            let t = cx.time();
+            scene3d()
+                .environment_preset(EnvPreset::StudioSoftbox)
+                .child(
+                    mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
+                        .rotation_y(t)
+                        .outlined(s.selected == 1)
+                        .on_click(|s: &mut AppState, _| s.selected ^= 1),
+                )
+        })
+        .orbit(Vec3::ZERO, 5.5)
+}
+
+fn main() {
+    App::new(AppSpec::new("Relic × Rune", (1280.0, 720.0), AppState::default, view))
+        .with_relic()
+        .run();
+}
+```
 
 ## Interactive `demo` controls
 

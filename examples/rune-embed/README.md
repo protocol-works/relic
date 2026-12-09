@@ -1,34 +1,67 @@
-# `rune-embed` — Zero-Copy Relic × Rune Integration
+# `rune-embed` & `relic-rune` — Zero-Copy Relic × Rune Integration
 
-Embeds a full-bleed 4× MSAA **Relic** 3D viewport (`EmbeddedViewport`, `Scene`, custom molten-gold ingot `MeshData`, Cook-Torrance GGX `StandardMaterial` presets, `RibbonCurve`, `SpringCamera`, `SpringValue`, and `Scene::pick_screen` raycasting) inside a 2D **[Rune](https://github.com/anomalyco/rune)** desktop UI with a whisper-clean floating obsidian-glass HUD, live interactive PBR sliders, and **zero CPU pixel readback**.
+Integrates `4×` MSAA + HDR **Relic** 3D scenes directly into **[Rune](https://github.com/anomalyco/rune)** desktop UIs via [`crates/relic-rune`](../../crates/relic-rune) with **zero CPU pixel readback**, automatic HiDPI `ViewportPool` slot management, damped `SpringCamera` orbit controls, declarative `SceneView<S>` reconciliation, and floating obsidian-glass 2D HUD overlays.
 
-Because `examples/rune-embed/Cargo.toml` declares its own empty `[workspace]`, Relic's root workspace remains 100% pure crates.io `wgpu` + `glam` with zero `[patch.crates-io]` overrides.
+Because `examples/rune-embed/Cargo.toml` declares its own isolated `[workspace]`, Relic's root workspace remains 100% pure crates.io `wgpu` + `glam` with zero `[patch.crates-io]` overrides.
 
-## How Zero-Copy Compositing Works
+## 15-Line Declarative 3D Quickstart (`relic_rune::prelude::*`)
 
-1. **Full-bleed 2D layout slot with `rune::effect(RELIC_SLOT)`**:
-   The slot spans the entire window on pure `#000000` black and participates in Rune's pointer hover (`on_pointer_move_local`), 1:1 linear drag (`on_drag`), and scroll zoom (`on_wheel_handler`).
-2. **Encode 3D directly onto Rune's GPU encoder via `EmbeddedViewport::encode_frame`**:
-   Inside `Compositor::render(&mut self, f: &mut Frame<'_, AppState>)`, Relic queries `f.rt.presented(VIEWPORT_KEY)` for the laid-out pixel rectangle, steps `SpringCamera` + shatter/rebuild physics, and calls `viewport.encode_frame(f.device, f.queue, f.encoder, scene, &camera, px_w, px_h, f.format)` — auto-resizing the 4× MSAA `OffscreenTarget` when the window changes size.
-3. **Blit in painter order with `EmbeddedViewport::blit` inside `f.ui.draw_with(...)`**:
-   When Rune's UI painter reaches `site.mark == RELIC_SLOT`, `viewport.blit(...)` composites the MSAA-resolved texture straight into `site.instance.rect` so the floating top glass pill bar, bottom obsidian-glass dock, and Scene 2 interactive PBR Material Studio card paint crisply on top of the 3D scene.
+Upgrade any standard Rune `App::new(AppSpec::new(...))` to HDR 3D with **two modifiers** — `.with_relic()` on `rune::App` and `.with_scene3d(key, build)` (or `canvas3d(key, build)`) on any `rune::El` inside your single `view()` function (see [`examples/minimal_view.rs`](examples/minimal_view.rs)):
 
-## Rune × Relic Integration Tips
+```rust
+use relic_rune::prelude::*;
 
-1. **Floating 2D HUD occlusion (`occlude_3d`)**:
-   Because the `rune::effect(RELIC_SLOT)` canvas is full-bleed behind floating 2D glass panels, wrap floating cards/docks in `occlude_3d` (attaching move, drag, and wheel handlers) so pointer interactions over 2D controls never leak through to the 3D viewport.
-2. **Cumulative `Drag.dx / dy` (`last_drag`)**:
-   Rune's `on_drag` callback reports cumulative pointer displacement since `Phase::Down`. Diff `(drag.dx, drag.dy)` against `last_drag: [f32; 2]` (reset on `Phase::Down`) before calling `SpringCamera::orbit_by` or `SpringCamera::pan_pixels` so camera motion stays 1:1 linear.
-3. **Linear sRGB colors (`srgb_decode`)**:
-   `rune::Color` expects linear RGB floats (`rune::theme::srgb_decode`), matching Relic's linear GPU color pipeline (`srgb_to_linear` and `*_hex` builders).
+#[derive(Default)]
+struct AppState {
+    selected: usize,
+}
+
+fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    el().w_full()
+        .h_full()
+        .with_scene3d("main", |s: &AppState, cx| {
+            let t = cx.time();
+            scene3d()
+                .environment_preset(EnvPreset::StudioSoftbox)
+                .child(
+                    mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
+                        .rotation_y(t)
+                        .outlined(s.selected == 1)
+                        .on_click(|s: &mut AppState, _| s.selected ^= 1),
+                )
+        })
+        .orbit(Vec3::ZERO, 5.5)
+}
+
+fn main() {
+    App::new(AppSpec::new("Relic × Rune", (1280.0, 720.0), AppState::default, view))
+        .with_relic()
+        .run();
+}
+```
+
+### What `relic-rune` Handles Automatically
+
+1. **Multi-slot discovery & HiDPI `ViewportPool` compositing**:
+   Each `.with_scene3d(key, ...)` / `canvas3d(key, ...)` maps `key` (`Key3d`) to a deterministic internal `El::effect` mark, resolves laid-out `[x, y, w, h]` + HiDPI scale automatically, renders `4×` MSAA + HDR `PostProcessConfig::default()` (Bloom, SSAO, ACES Tone Mapping, FXAA), and blits every active 3D slot in painter order inside Rune's UI pass.
+2. **Zero-state-clutter damped `.orbit(target, distance)` & 3D pointer events**:
+   `RelicCompositor<S>` owns per-slot damped `SpringCamera` rigs and `SceneReconciler<S>` trees — left-drag orbits, right/middle/Shift-drag pans, scroll wheel zooms, and short clicks raycast into `.on_click` / `.on_hover` / `.on_hover_enter` / `.on_hover_leave` / `.on_background_click` with zero camera or `last_drag` fields in `AppState`.
+3. **2D-over-3D HUD occlusion & 3D-to-2D anchors**:
+   `occlude_orbit(panel)` absorbs drag, hover, and scroll events over floating 2D glass cards; `scene_anchor("main", key, offset)` + `anchor_pin(...)` pins 2D Rune badges directly onto projected 3D nodes; and `cx.time()` automatically keeps the display link running at 60–120 FPS only when a mounted 3D view animates.
+4. **Hybrid retained & GPU compute scaling (`with_relic_config`)**:
+   Advanced editors (such as [`src/main.rs`](src/main.rs)'s 6-scene studio and `1.05M` WebGPU compute particle + PBD cloth arena) attach `.with_relic_config(RelicConfig::new().on_frame(...))` and `viewport_slot(slot)` without writing raw `Compositor` / `DeviceKey` / `f.ui.prepare` / `draw_with` boilerplate.
 
 ## Run
 
 ```bash
-# Interactive 60-120fps native window (or `just rune-embed` from repo root):
+# Minimal ~50-line declarative 3D + 2D anchor example (interactive window or headless `--snap`):
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap out/minimal-view.png
+
+# Full 6-scene Relic × Rune 3D Studio (interactive 60-120fps native window, or `just rune-embed`):
 cargo run --manifest-path examples/rune-embed/Cargo.toml
 
-# Headless 3D-viewport-only PNG (rendered before any window opens; `--scene 1..6`, `--raycast`, `--studio`, `--physics`, `--size WxH`):
+# Headless 3D-viewport-only PNG (`--scene 1..6`, `--raycast`, `--studio`, `--physics`, `--size WxH`):
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --snap out/rune-embed-sculpture.png
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --raycast --snap out/rune-embed-raycast.png
 
@@ -40,10 +73,10 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene postfx --per
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene studio --perf --ui-snap out/rune-embed-studio-perf.png
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --perf --ui-snap out/rune-embed-physics-perf.png
 
-# Format check, lint, & headless 3D raycast + PBR slider + Raycast inspector tests:
+# Format check, lint, & headless tests across both `relic-rune` and `rune-embed`:
 cargo fmt --manifest-path examples/rune-embed/Cargo.toml --check
-cargo clippy --manifest-path examples/rune-embed/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path examples/rune-embed/Cargo.toml
+cargo clippy --manifest-path examples/rune-embed/Cargo.toml --offline -p relic-rune -p relic-example-rune-embed --all-targets -- -D warnings
+cargo test --manifest-path examples/rune-embed/Cargo.toml --offline -p relic-rune -p relic-example-rune-embed
 ```
 
 ## Controls

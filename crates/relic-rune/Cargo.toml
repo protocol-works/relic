@@ -1,0 +1,38 @@
+[package]
+name = "relic-rune"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+authors = ["Protocol Works"]
+repository = "https://github.com/protocol-works/relic"
+homepage = "https://github.com/protocol-works/relic"
+description = "Zero-copy Relic 3D viewport and declarative SceneView integration for Rune desktop UIs"
+keywords = ["3d", "wgpu", "rune", "ui", "declarative"]
+categories = ["graphics", "gui", "rendering"]
+
+[features]
+default = []
+compute = ["relic/compute"]
+
+[dependencies]
+relic = { path = "../relic", version = "0.1.0-dev" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+float_cmp = "warn"
