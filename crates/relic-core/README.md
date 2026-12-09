@@ -6,7 +6,8 @@ built on `SceneGraph`, `PerspectiveCamera` & `OrthographicCamera` with `Frustum`
 SAH `Bvh` picking (`Scene::pick_screen`), and depth-tested 3D-to-2D `AnchorProjection` pins,
 `StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`,
 `ao_map`, `alpha_cutoff`), custom WGSL `ShaderMaterial`, HDR `EnvironmentMap` & Radiance `.hdr`
-(`RGBE`) `parse_hdr` / `write_hdr`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `AnimationMixer` /
+(`RGBE`) `parse_hdr` / `write_hdr`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `GltfExporter` / `write_glb` `.glb` export, a
+zero-dependency PNG codec (`encode_png` / `decode_png`), `AnimationMixer` /
 `MorphTarget` / 64-joint `Skeleton`, `TransformControls` 3D gizmos, `BoxHelper` / `SkeletonHelper` /
 `LightHelper` / `BvhHelper`, BVH `DecalGeometry`, CSM `DirectionalLight` & shadow-casting
 `PointLight` / `SpotLight`, procedural `Geometry` & `Texture2D`, and sRGB/math utilities. Depends

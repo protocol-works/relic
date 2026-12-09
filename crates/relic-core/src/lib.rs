@@ -8,6 +8,7 @@
 //!
 //! * [`Scene`] / [`Group`] / [`Mesh`] / [`SkinnedMesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
 //! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
+//! * [`parse_glb`] / [`GltfExporter`] / [`write_glb`] / [`encode_png`] / [`decode_png`] — zero-dependency glTF 2.0 / `.glb` import and export with embedded PNG textures.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/sheen, HDR IBL & custom shader appearance.
@@ -59,10 +60,13 @@ pub mod environment;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
+pub mod gltf_export;
+mod gltf_material;
 pub mod helpers;
 pub mod lod;
 pub mod material;
 pub mod math;
+pub mod png;
 pub mod raycast;
 pub mod scene;
 pub mod skin;
@@ -105,6 +109,7 @@ pub use gizmo::{
     GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GizmoAxis,
     GizmoMode, GizmoSpace, TransformControls,
 };
+pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
@@ -112,6 +117,7 @@ pub use material::{
     MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
 };
+pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
     raycast_sphere, raycast_triangle,
