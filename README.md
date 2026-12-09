@@ -231,7 +231,7 @@ relic-core = { git = "https://github.com/protocol-works/relic" }
 relic-physics = { git = "https://github.com/protocol-works/relic" }
 ```
 
-Relic pins `wgpu ~30.0` and `glam 0.29`; both are re-exported (`relic::wgpu`, `relic::glam`).
+Relic pins `wgpu ~30.0` and `glam 0.34`; both are re-exported (`relic::wgpu`, `relic::glam`).
 
 ## Use it with your agent
 
