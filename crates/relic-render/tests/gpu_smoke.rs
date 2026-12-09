@@ -2753,3 +2753,204 @@ fn vat_mesh_instancing_csm_shadows_texture_source_and_outlines() {
         "outlined VatMesh should stamp a visible gold silhouette border, got {gold_outline_px} px"
     );
 }
+
+#[cfg(feature = "compute")]
+#[test]
+fn live_pbd_cloth_to_geometry_video_rgv_to_vat_mesh_round_trip() {
+    use std::sync::Arc;
+
+    use relic_core::{GeometryVideo, GeometryVideoConfig, PhysicalMaterial, VatMesh, VatSource};
+    use relic_render::{ClothParams, ClothPins, GpuSpringCloth, VatCarrierKey, supports_compute};
+
+    let gpu = match GpuContext::headless_compute() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipping GPU compute->VAT bridge test: {e}");
+            return;
+        }
+    };
+    if !supports_compute(&gpu.device) {
+        eprintln!("skipping GPU compute->VAT bridge test: device lacks compute storage limits");
+        return;
+    }
+    assert_eq!(
+        gpu.device.features(),
+        wgpu::Features::empty(),
+        "live PBD -> GeometryVideo -> VatMesh pipeline must require only wgpu::Features::empty()"
+    );
+
+    let formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let (cols, rows, frame_count, fps) = (32_u32, 24_u32, 24_usize, 30.0_f32);
+    let dt = 1.0 / fps;
+    let params = ClothParams::new()
+        .with_wind(Vec3::new(6.2, 0.45, 2.4), 1.65)
+        .with_bend_smoothing(0.22)
+        .with_render_subdivision(2);
+    let mut cloth = GpuSpringCloth::try_new(
+        &gpu.device,
+        formats,
+        cols,
+        rows,
+        Vec2::new(2.1, 1.45),
+        ClothPins::LeftFlagpole,
+        params,
+    )
+    .expect("allocate 32x24 GpuSpringCloth");
+
+    // Warm up a few steps so wind & gravity establish full 3D billowing folds, then record 24
+    // control-grid frames directly from the 32 B GPU PBD state via `read_control_positions`.
+    let mut sim_time = 0.0_f32;
+    for _ in 0..6 {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        cloth.step(&gpu.queue, &mut enc, dt, sim_time);
+        gpu.queue.submit([enc.finish()]);
+        sim_time += dt;
+    }
+
+    let mut recorded_frames = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        cloth.step(&gpu.queue, &mut enc, dt, sim_time);
+        gpu.queue.submit([enc.finish()]);
+        sim_time += dt;
+
+        let positions = cloth
+            .read_control_positions(&gpu.queue)
+            .expect("read PBD control-grid positions");
+        assert_eq!(positions.len(), (cols * rows) as usize);
+        assert!(
+            positions.iter().all(|p| p.is_finite()),
+            "all simulated PBD control positions must be finite"
+        );
+        recorded_frames.push(positions);
+    }
+
+    let max_motion = recorded_frames[0]
+        .iter()
+        .zip(recorded_frames[frame_count - 1].iter())
+        .map(|(a, b)| (*a - *b).length())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_motion > 0.05,
+        "live GpuSpringCloth simulation must visibly deform across 24 frames, got max delta {max_motion:.4}"
+    );
+
+    // Encode recorded PBD frames into a 2D-DCT + closed-loop DPCM GeometryVideo and round-trip
+    // through `.rgv` (`to_bytes` / `from_bytes`).
+    let encoded = GeometryVideo::encode(
+        cloth.cols(),
+        cloth.rows(),
+        &recorded_frames,
+        GeometryVideoConfig::new()
+            .with_fps(fps)
+            .with_keyframe_interval(12)
+            .with_quant_step(1.0 / 1024.0)
+            .with_looping(true),
+    )
+    .expect("encode live PBD frames into GeometryVideo");
+
+    let rgv_bytes = encoded.to_bytes();
+    let video = Arc::new(GeometryVideo::from_bytes(&rgv_bytes).expect("deserialize .rgv bytes"));
+    assert_eq!(video.cols(), cols);
+    assert_eq!(video.rows(), rows);
+    assert_eq!(video.frame_count(), frame_count);
+
+    let bounds = video.bounds();
+    assert!(
+        bounds.min.is_finite() && bounds.max.is_finite(),
+        "decoded GeometryVideo bounds must be finite: {bounds:?}"
+    );
+    let extent = bounds.size();
+    assert!(
+        extent.x > 0.5 && extent.y > 0.5 && extent.z > 0.02,
+        "3D billowing cloth must span non-degenerate world bounds, got extent {extent:?}"
+    );
+    assert!(
+        video.compression_ratio() > 15.0 && video.zero_coefficient_ratio() > 0.85,
+        "2D-DCT + DPCM .rgv should achieve high compression on PBD cloth (ratio={:.1}x, zero_coeffs={:.1}%)",
+        video.compression_ratio(),
+        video.zero_coefficient_ratio() * 100.0
+    );
+
+    let mut decoded_f0 = Vec::new();
+    video.decode_positions(0.0, 1.0, &mut decoded_f0);
+    let diag = extent.length().max(1e-3);
+    let max_rel_err = decoded_f0
+        .iter()
+        .zip(recorded_frames[0].iter())
+        .map(|(got, orig)| (*got - *orig).length() / diag)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_rel_err < 0.015,
+        "decoded frame 0 must reconstruct live PBD control grid accurately, max_rel_err={max_rel_err:.5}"
+    );
+
+    // Render the deserialized `VatSource::Video` through zero-compute `Renderer` (`VatMeshPass`).
+    let (w, h) = (160_u32, 120_u32);
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.28))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(0.35, 0.75, 0.85), 1.45).with_cast_shadow(false),
+        );
+    let vat_node = scene.add_vat_mesh(
+        VatMesh::new(
+            VatSource::from_video(Arc::clone(&video)).with_time(0.0),
+            PhysicalMaterial::velvet(0xe11d48, 0xfda4af, 0.36),
+        )
+        .with_subdivision(2)
+        .with_cast_shadow(false),
+    );
+    let center = bounds.center();
+    let cam = PerspectiveCamera::new(0.70, w as f32 / h as f32, 0.1, 40.0)
+        .look_at(center + Vec3::new(0.0, 0.15, 3.1), center);
+
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let stats = renderer.stats();
+    assert_eq!(stats.instances, 1);
+    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(
+        stats.triangles,
+        VatCarrierKey::new(cols, rows, 2).triangle_count()
+    );
+    assert_eq!(renderer.cached_video_vat_count(), 1);
+
+    let rgba_t0 = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read VAT frame at t=0");
+    let lit_t0 = lit_pixels(&rgba_t0, [0, 0, 0]);
+    assert!(
+        lit_t0 > 800,
+        "rendered VatMesh from live PBD GeometryVideo must produce abundant lit pixels, got {lit_t0}"
+    );
+
+    // Scrub VatSource::Video to the end of the recorded PBD clip and verify rendered deformation.
+    scene.vat_mesh_mut(vat_node).expect("vat_node").source =
+        VatSource::from_video(Arc::clone(&video)).with_time(23.0 / fps);
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    assert_eq!(
+        renderer.cached_video_vat_count(),
+        1,
+        "playback scrub must reuse the cached GPU VAT texture slot in place"
+    );
+    let rgba_t1 = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read VAT frame at t=end");
+    let diff_px = rgba_t0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_t1.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 10))
+        .count();
+    assert!(
+        diff_px > 100,
+        "scrubbing recorded PBD GeometryVideo must visibly animate VatMesh pixels, got {diff_px}"
+    );
+}

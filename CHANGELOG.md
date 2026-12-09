@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
 
+- `relic-render` (opt-in `compute`, Geometry-Image Bicubic `GpuSpringCloth` & Anti-Kink Bending):
+  compact `32 B` hot PBD ping-pong storage state (`50%` compute memory bandwidth reduction, `O(1)`
+  adjacent-position aerodynamic wind normals, and `GpuSpringCloth::read_control_positions` for
+  `GeometryVideo` baking), zero-storage-buffer `Rgba32Float` Geometry-Image Catmull-Rom bicubic
+  vertex-shader upsampling (`ClothParams::render_subdivision` `1..=4`, default `2`, with analytical
+  `∂P/∂v × ∂P/∂u` tangent normals and active-contact bilinear anti-dip clamping on
+  `wgpu::Features::empty()`), and 2D Laplacian out-of-plane anti-kink bending
+  (`ClothParams::bend_smoothing`) suppressing 1-vertex Nyquist sawtooth kinks without free-boundary
+  shrinkage.
 - `relic-core`, `relic-render` & `examples/rune-embed` (2D-DCT Geometry Videos & Zero-Compute
   Bicubic `VatMesh`): GPU-free 2D Type-II Orthonormal DCT + closed-loop temporal DPCM
   `GeometryVideo` codec (`GeometryVideoConfig`, `GeometryVideoError`, zig-zag RLE `.rgv`
