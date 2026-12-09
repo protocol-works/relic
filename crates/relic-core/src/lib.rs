@@ -8,6 +8,7 @@
 //!
 //! * [`Scene`] / [`Group`] / [`Mesh`] / [`SkinnedMesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
 //! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
+//! * [`parse_ply`] / [`PlyAsset`] / [`parse_splat`] / [`GaussianSplatCloud`] / [`SplatDepthSorter`] — Stanford `.ply` meshes and point clouds, 3D Gaussian Splatting `.ply` / `.splat` captures, and back-to-front splat sorting.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/sheen, HDR IBL & custom shader appearance.
@@ -63,9 +64,11 @@ pub mod helpers;
 pub mod lod;
 pub mod material;
 pub mod math;
+pub mod ply;
 pub mod raycast;
 pub mod scene;
 pub mod skin;
+pub mod splat;
 pub mod texture;
 pub mod view;
 pub mod world;
@@ -112,6 +115,11 @@ pub use material::{
     MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
 };
+pub use ply::{
+    PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,
+    PlyPropertyType, PlyScalarType, load_ply_from_path, parse_ply, parse_ply_header,
+    parse_ply_with_options,
+};
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
     raycast_sphere, raycast_triangle,
@@ -120,6 +128,10 @@ pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
     normalize_skin_weights,
+};
+pub use splat::{
+    GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
+    load_splats_from_path, parse_ply_splats, parse_splat,
 };
 pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{

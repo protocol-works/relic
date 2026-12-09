@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — `.ply` & Gaussian Splat Loaders
+
+- `relic-core` (`parse_ply` / `PlyAsset`): zero-dependency, zero-`unsafe` Stanford `.ply` reader
+  and writer for `ascii`, `binary_little_endian`, and `binary_big_endian` files — positions,
+  normals, sRGB or linear vertex colors, texture coordinates, and polygon faces (fan-triangulated),
+  with every scalar type under its classic and sized names and unknown elements skipped.
+  `PlyAsset::to_points` builds a colored `Points` cloud, `to_meshes` builds `MeshData` (computing
+  normals when the file has none and splitting above 65 535 vertices), and `to_bytes` writes any
+  of the three encodings. Header counts never drive allocation beyond what the file can hold.
+- `relic-core` (`GaussianSplatCloud`): `parse_ply_splats` reads 3D Gaussian Splatting `.ply`
+  captures (log-scale, opacity logit, and band-0 color decoded to scale, `0..=1` opacity, and
+  linear RGB) and `parse_splat` reads 32-byte `.splat` records; `to_splat_bytes` / `to_ply_bytes`
+  write both. `GaussianSplat::covariance`, a reusable back-to-front radix `SplatDepthSorter`, and
+  `GaussianSplatCloud::to_points` (an isotropic soft-disc preview through the existing points
+  pass) cover the CPU side of splat rendering; an anisotropic splat pass is not included yet.
+- `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
+
 ### Changed
 
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
