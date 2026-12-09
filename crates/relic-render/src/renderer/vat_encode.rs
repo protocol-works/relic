@@ -1,0 +1,632 @@
+//! Zero-compute [`VatMeshPass`] collection, [`GeometryVideo`] GPU texture LRU/in-place cache,
+//! instanced batch coalescing, shadow-slot frustum assignment, and draw helpers for [`Renderer`].
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use glam::Mat4;
+use relic_core::{Aabb, Frustum, GeometryVideo, NodeId, Scene, VatSource, transform_aabb};
+
+use super::{
+    Bounds, EVICT_AFTER_FRAMES, MatTexKey, Renderer, SortedItem, SortedKind, TransmissiveItem,
+    TransmissiveKind, mesh_pipeline_key,
+};
+use crate::mesh::{InstanceData, MeshPipelineKey};
+use crate::shadow::MAX_SHADOW_MAPS;
+use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
+use crate::vat::{VatCarrierKey, VatUniforms};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct VideoVatCacheKey {
+    video_ptr: usize,
+    tick: i64,
+    cut: u16,
+}
+
+#[derive(Debug)]
+struct CachedVideoVatTexture {
+    key: VideoVatCacheKey,
+    _keep_alive: Arc<GeometryVideo>,
+    gpu_tex: GpuTexture2D,
+    last_used_frame: u64,
+}
+
+/// Frame-epoch GPU cache of decoded dual-tile 16-bit `(2 * cols) × rows` [`GeometryVideo`] VAT
+/// textures.
+///
+/// Multiple [`relic_core::VatMesh`] instances sharing an `Arc<GeometryVideo>` at `(time, cutoff)`
+/// within a frame decode and upload only once. On subsequent frames, stale slots of matching
+/// `(2 * cols, rows)` dimensions are updated in place via [`GpuTexture2D::update_rgba8`] so steady
+/// 60–120 FPS playback performs zero `wgpu::Texture` or `wgpu::BindGroup` allocations.
+#[derive(Debug, Default)]
+pub(super) struct DecodedVideoVatCache {
+    entries: Vec<CachedVideoVatTexture>,
+}
+
+impl DecodedVideoVatCache {
+    pub(super) fn resolve(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        video: &Arc<GeometryVideo>,
+        time: f32,
+        frequency_cutoff: f32,
+        frame: u64,
+    ) -> usize {
+        let (tick, cut) = video.quantized_playback_key(time, frequency_cutoff);
+        let key = VideoVatCacheKey {
+            video_ptr: Arc::as_ptr(video) as usize,
+            tick,
+            cut,
+        };
+
+        if let Some(hit_idx) = self.entries.iter().position(|e| e.key == key) {
+            self.entries[hit_idx].last_used_frame = frame;
+            return hit_idx;
+        }
+
+        let cpu_tex = video.decode_vat_texture(time, frequency_cutoff);
+        let w = cpu_tex.width();
+        let h = cpu_tex.height();
+
+        let reuse_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.last_used_frame < frame && e.gpu_tex.width() == w && e.gpu_tex.height() == h
+            })
+            .min_by_key(|(_, e)| e.last_used_frame)
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = reuse_idx {
+            let slot = &mut self.entries[idx];
+            slot.gpu_tex.update_rgba8(queue, cpu_tex.rgba());
+            slot.key = key;
+            slot._keep_alive = Arc::clone(video);
+            slot.last_used_frame = frame;
+            return idx;
+        }
+
+        let desc = GpuTextureDesc::linear(w, h)
+            .with_label("relic-video-vat-texture")
+            .with_wrap(GpuWrapMode::ClampToEdge)
+            .with_filter(GpuFilterMode::Nearest);
+        let gpu_tex = GpuTexture2D::new(device, queue, desc, cpu_tex.rgba());
+        let idx = self.entries.len();
+        self.entries.push(CachedVideoVatTexture {
+            key,
+            _keep_alive: Arc::clone(video),
+            gpu_tex,
+            last_used_frame: frame,
+        });
+        idx
+    }
+
+    #[inline]
+    pub(super) fn view(&self, index: usize) -> Option<&wgpu::TextureView> {
+        self.entries.get(index).map(|e| e.gpu_tex.view())
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn evict_stale(&mut self, frame: u64) {
+        self.entries
+            .retain(|e| e.last_used_frame + EVICT_AFTER_FRAMES >= frame);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ResolvedVatSourceKey {
+    SceneTexture {
+        content_id: u64,
+        cols: u32,
+        rows: u32,
+        min_bits: [u32; 3],
+        max_bits: [u32; 3],
+    },
+    VideoCache(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VatDraw {
+    pub(super) source_slot: usize,
+    pub(super) carrier: VatCarrierKey,
+    pub(super) range: Range<u32>,
+    pub(super) pipeline: MeshPipelineKey,
+    pub(super) tex: MatTexKey,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VatShadowDraw {
+    pub(super) source_slot: usize,
+    pub(super) carrier: VatCarrierKey,
+    pub(super) double_sided: bool,
+    pub(super) range: Range<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VatOutlineDraw {
+    pub(super) source_slot: usize,
+    pub(super) carrier: VatCarrierKey,
+    pub(super) range: Range<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VatItem {
+    pub(super) source_slot: usize,
+    pub(super) carrier: VatCarrierKey,
+    pub(super) instance: InstanceData,
+    pub(super) pipeline: MeshPipelineKey,
+    pub(super) tex: MatTexKey,
+    pub(super) double_sided: bool,
+    pub(super) cast_shadow: bool,
+    pub(super) frustum_culled: bool,
+    pub(super) world_aabb: Option<Aabb>,
+    pub(super) outlined: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AssignedVatCaster {
+    pub(super) source_slot: usize,
+    pub(super) carrier: VatCarrierKey,
+    pub(super) double_sided: bool,
+    pub(super) inst_idx: u32,
+    pub(super) frustum_culled: bool,
+    pub(super) world_aabb: Option<Aabb>,
+}
+
+#[derive(Debug)]
+pub(super) struct VatFrameState {
+    pub(super) sources: Vec<(ResolvedVatSourceKey, VatUniforms)>,
+    pub(super) source_slots: HashMap<ResolvedVatSourceKey, usize>,
+    pub(super) instances: Vec<InstanceData>,
+    pub(super) opaque_draws: Vec<VatDraw>,
+    pub(super) shadow_draws: [Vec<VatShadowDraw>; MAX_SHADOW_MAPS],
+    pub(super) outline_draws: Vec<VatOutlineDraw>,
+}
+
+impl Default for VatFrameState {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            source_slots: HashMap::new(),
+            instances: Vec::new(),
+            opaque_draws: Vec::new(),
+            shadow_draws: std::array::from_fn(|_| Vec::new()),
+            outline_draws: Vec::new(),
+        }
+    }
+}
+
+impl VatFrameState {
+    pub(super) fn reset(&mut self) {
+        self.sources.clear();
+        self.source_slots.clear();
+        self.instances.clear();
+        self.opaque_draws.clear();
+        for s in &mut self.shadow_draws {
+            s.clear();
+        }
+        self.outline_draws.clear();
+    }
+
+    fn intern_source(&mut self, key: ResolvedVatSourceKey, uniforms: VatUniforms) -> usize {
+        if let Some(&slot) = self.source_slots.get(&key) {
+            return slot;
+        }
+        let slot = self.sources.len();
+        self.sources.push((key, uniforms));
+        self.source_slots.insert(key, slot);
+        slot
+    }
+}
+
+pub(super) fn push_vat_draw(list: &mut Vec<VatDraw>, draw: VatDraw) {
+    match list.last_mut() {
+        Some(last)
+            if last.source_slot == draw.source_slot
+                && last.carrier == draw.carrier
+                && last.pipeline == draw.pipeline
+                && last.tex == draw.tex
+                && last.range.end == draw.range.start =>
+        {
+            last.range.end = draw.range.end;
+        }
+        _ => list.push(draw),
+    }
+}
+
+pub(super) fn push_outline_vat_draw(
+    list: &mut Vec<VatOutlineDraw>,
+    source_slot: usize,
+    carrier: VatCarrierKey,
+    inst_idx: u32,
+) {
+    match list.last_mut() {
+        Some(last)
+            if last.source_slot == source_slot
+                && last.carrier == carrier
+                && last.range.end == inst_idx =>
+        {
+            last.range.end = inst_idx + 1;
+        }
+        _ => list.push(VatOutlineDraw {
+            source_slot,
+            carrier,
+            range: inst_idx..inst_idx + 1,
+        }),
+    }
+}
+
+impl Renderer {
+    /// Number of decoded [`GeometryVideo`] VAT textures currently resident in the GPU cache.
+    #[inline]
+    pub fn cached_video_vat_count(&self) -> usize {
+        self.video_vat_cache.len()
+    }
+
+    fn resolve_vat_source_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        source: &VatSource,
+        frame: u64,
+    ) -> Option<(usize, u32, u32)> {
+        match source {
+            VatSource::Texture {
+                texture,
+                cols,
+                rows,
+                bounds,
+            } => {
+                let c = (*cols).max(2);
+                let r = (*rows).max(2);
+                let content_id =
+                    self.textures
+                        .resolve(device, queue, scene, Some(*texture), frame)?;
+                let key = ResolvedVatSourceKey::SceneTexture {
+                    content_id,
+                    cols: c,
+                    rows: r,
+                    min_bits: bounds.min.to_array().map(f32::to_bits),
+                    max_bits: bounds.max.to_array().map(f32::to_bits),
+                };
+                let uniforms = VatUniforms::new(c, r, *bounds);
+                let slot = self.vat_state.intern_source(key, uniforms);
+                Some((slot, c, r))
+            }
+            VatSource::Video {
+                video,
+                time,
+                frequency_cutoff,
+            } => {
+                let cache_idx = self.video_vat_cache.resolve(
+                    device,
+                    queue,
+                    video,
+                    *time,
+                    *frequency_cutoff,
+                    frame,
+                );
+                let c = video.cols();
+                let r = video.rows();
+                let uniforms = VatUniforms::new(c, r, video.bounds());
+                let slot = self
+                    .vat_state
+                    .intern_source(ResolvedVatSourceKey::VideoCache(cache_idx), uniforms);
+                Some((slot, c, r))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VAT collection threads frame scene/camera state and output phase queues cleanly"
+    )]
+    pub(super) fn collect_vat_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        worlds: &[Mat4],
+        camera_frustum: &Frustum,
+        eye: glam::Vec3,
+        forward: glam::Vec3,
+        is_node_outlined: impl Fn(NodeId) -> bool,
+        frame: u64,
+        opaque_vat: &mut Vec<VatItem>,
+        offscreen_vat_casters: &mut Vec<VatItem>,
+        transmissive: &mut Vec<TransmissiveItem>,
+        sorted: &mut Vec<SortedItem>,
+        caster_bounds: &mut Bounds,
+    ) {
+        let view_depth = |p: glam::Vec3| (p - eye).dot(forward);
+
+        for entry in scene.vat_meshes() {
+            if !scene.graph().world_visible(entry.node) {
+                continue;
+            }
+            let world = worlds
+                .get(entry.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let local_bounds = entry.local_bounds();
+            let world_aabb = Some(transform_aabb(local_bounds, world));
+            let in_camera = !entry.frustum_culled
+                || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
+
+            if !in_camera {
+                self.stats.culled_meshes += 1;
+                if !entry.material.wireframe
+                    && !entry.material.is_transparent()
+                    && !entry.material.is_transmissive()
+                    && entry.cast_shadow
+                {
+                    let Some((source_slot, cols, rows)) =
+                        self.resolve_vat_source_slot(device, queue, scene, &entry.source, frame)
+                    else {
+                        continue;
+                    };
+                    let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
+                    self.vat_pass.ensure_carrier(device, carrier);
+                    if let Some(wb) = world_aabb {
+                        caster_bounds.add_aabb(wb);
+                    }
+                    let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
+                    let instance = Self::instance_for_material(
+                        &entry.material,
+                        entry.receive_shadow,
+                        world_pos,
+                        world_scale,
+                        world_rot,
+                    );
+                    let double_sided = entry.is_double_sided();
+                    let mut pipeline = mesh_pipeline_key(&entry.material);
+                    pipeline.double_sided = double_sided;
+                    offscreen_vat_casters.push(VatItem {
+                        source_slot,
+                        carrier,
+                        instance,
+                        pipeline,
+                        tex: super::NO_TEXTURES,
+                        double_sided,
+                        cast_shadow: true,
+                        frustum_culled: entry.frustum_culled,
+                        world_aabb,
+                        outlined: false,
+                    });
+                }
+                continue;
+            }
+
+            if entry.material.wireframe {
+                if let Some(mesh) = entry.to_control_mesh_data(scene) {
+                    self.push_mesh_data_wireframe(&mesh, &entry.material, world, glam::Vec3::ONE);
+                }
+                continue;
+            }
+
+            let Some((source_slot, cols, rows)) =
+                self.resolve_vat_source_slot(device, queue, scene, &entry.source, frame)
+            else {
+                continue;
+            };
+            let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
+            self.vat_pass.ensure_carrier(device, carrier);
+
+            self.stats.instances += 1;
+            let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
+            let instance = Self::instance_for_material(
+                &entry.material,
+                entry.receive_shadow,
+                world_pos,
+                world_scale,
+                world_rot,
+            );
+            let tex = self.resolve_material_textures(device, queue, scene, &entry.material, frame);
+            let double_sided = entry.is_double_sided();
+            let mut pipeline = mesh_pipeline_key(&entry.material);
+            pipeline.double_sided = double_sided;
+            let outlined = entry.outlined || is_node_outlined(entry.node);
+            let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
+            let item = VatItem {
+                source_slot,
+                carrier,
+                instance,
+                pipeline,
+                tex,
+                double_sided,
+                cast_shadow: entry.cast_shadow,
+                frustum_culled: entry.frustum_culled,
+                world_aabb,
+                outlined,
+            };
+
+            if entry.material.is_transmissive() {
+                transmissive.push(TransmissiveItem {
+                    depth: view_depth(center),
+                    order: transmissive.len(),
+                    kind: TransmissiveKind::Vat(Box::new(item)),
+                });
+            } else if entry.material.is_transparent() {
+                sorted.push(SortedItem {
+                    depth: view_depth(center),
+                    order: sorted.len(),
+                    kind: SortedKind::Vat(item),
+                });
+            } else {
+                if entry.cast_shadow
+                    && let Some(wb) = world_aabb
+                {
+                    caster_bounds.add_aabb(wb);
+                }
+                opaque_vat.push(item);
+            }
+        }
+    }
+
+    pub(super) fn assign_opaque_vat_draws(
+        &mut self,
+        mut opaque_vat: Vec<VatItem>,
+        assigned_casters: &mut Vec<AssignedVatCaster>,
+    ) {
+        opaque_vat.sort_by_cached_key(|item| {
+            (
+                item.source_slot,
+                item.carrier.sub_cols,
+                item.carrier.sub_rows,
+                !item.cast_shadow,
+                item.pipeline.index(),
+                item.tex,
+            )
+        });
+        for item in &opaque_vat {
+            let start = self.vat_state.instances.len() as u32;
+            self.vat_state.instances.push(item.instance);
+            if item.outlined {
+                push_outline_vat_draw(
+                    &mut self.vat_state.outline_draws,
+                    item.source_slot,
+                    item.carrier,
+                    start,
+                );
+            }
+            if item.cast_shadow {
+                assigned_casters.push(AssignedVatCaster {
+                    source_slot: item.source_slot,
+                    carrier: item.carrier,
+                    double_sided: item.double_sided,
+                    inst_idx: start,
+                    frustum_culled: item.frustum_culled,
+                    world_aabb: item.world_aabb,
+                });
+            }
+            push_vat_draw(
+                &mut self.vat_state.opaque_draws,
+                VatDraw {
+                    source_slot: item.source_slot,
+                    carrier: item.carrier,
+                    range: start..start + 1,
+                    pipeline: item.pipeline,
+                    tex: item.tex,
+                },
+            );
+        }
+    }
+
+    pub(super) fn assign_vat_shadow_draws(
+        &mut self,
+        offscreen_vat_casters: Vec<VatItem>,
+        mut assigned_casters: Vec<AssignedVatCaster>,
+        shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
+    ) {
+        if self.shadow_count == 0 {
+            return;
+        }
+        let mut offscreen = offscreen_vat_casters;
+        offscreen.sort_by_cached_key(|c| {
+            (
+                c.source_slot,
+                c.carrier.sub_cols,
+                c.carrier.sub_rows,
+                c.double_sided,
+            )
+        });
+        for off in &offscreen {
+            let any_slot = (0..self.shadow_count).any(|slot| {
+                !off.frustum_culled
+                    || off
+                        .world_aabb
+                        .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
+            });
+            if !any_slot {
+                continue;
+            }
+            let inst_idx = self.vat_state.instances.len() as u32;
+            self.vat_state.instances.push(off.instance);
+            assigned_casters.push(AssignedVatCaster {
+                source_slot: off.source_slot,
+                carrier: off.carrier,
+                double_sided: off.double_sided,
+                inst_idx,
+                frustum_culled: off.frustum_culled,
+                world_aabb: off.world_aabb,
+            });
+        }
+
+        assigned_casters.sort_by_cached_key(|c| {
+            (
+                c.source_slot,
+                c.carrier.sub_cols,
+                c.carrier.sub_rows,
+                c.double_sided,
+                c.inst_idx,
+            )
+        });
+        for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
+            let slot_list = &mut self.vat_state.shadow_draws[slot];
+            for caster in &assigned_casters {
+                let visible_in_slot = !caster.frustum_culled
+                    || caster
+                        .world_aabb
+                        .is_none_or(|b| slot_frustum.intersects_aabb(&b));
+                if !visible_in_slot {
+                    continue;
+                }
+                match slot_list.last_mut() {
+                    Some(last)
+                        if last.source_slot == caster.source_slot
+                            && last.carrier == caster.carrier
+                            && last.double_sided == caster.double_sided
+                            && last.range.end == caster.inst_idx =>
+                    {
+                        last.range.end = caster.inst_idx + 1;
+                    }
+                    _ => slot_list.push(VatShadowDraw {
+                        source_slot: caster.source_slot,
+                        carrier: caster.carrier,
+                        double_sided: caster.double_sided,
+                        range: caster.inst_idx..caster.inst_idx + 1,
+                    }),
+                }
+            }
+        }
+    }
+
+    pub(super) fn bind_active_vat_source_slots(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        for (slot, &(key, uniforms)) in self.vat_state.sources.iter().enumerate() {
+            let view_opt = match key {
+                ResolvedVatSourceKey::SceneTexture { content_id, .. } => {
+                    self.textures.get(Some(content_id)).map(GpuTexture2D::view)
+                }
+                ResolvedVatSourceKey::VideoCache(idx) => self.video_vat_cache.view(idx),
+            };
+            if let Some(view) = view_opt {
+                self.vat_pass
+                    .prepare_source_slot(device, queue, slot, uniforms, view);
+            }
+        }
+    }
+
+    pub(super) fn draw_vat(&self, pass: &mut wgpu::RenderPass<'_>, draw: &VatDraw) {
+        let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
+        self.vat_pass.draw_styled(
+            pass,
+            draw.carrier,
+            draw.source_slot,
+            draw.pipeline,
+            material_bg,
+            draw.range.clone(),
+        );
+    }
+}

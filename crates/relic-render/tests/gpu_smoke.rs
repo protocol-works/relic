@@ -2528,3 +2528,228 @@ fn viewport_pool_renders_and_blits_two_declarative_slots_side_by_side() {
     assert_eq!(pool.slot_stats(1), None);
     assert_eq!(pool.total_stats(), RenderStats::default());
 }
+
+#[test]
+fn vat_mesh_instancing_csm_shadows_texture_source_and_outlines() {
+    use std::f32::consts::TAU;
+    use std::sync::Arc;
+
+    use relic_core::{GeometryVideo, GeometryVideoConfig, PhysicalMaterial, VatMesh, VatSource};
+    use relic_render::{
+        BloomConfig, EffectComposer, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping,
+        VatCarrierKey,
+    };
+
+    let Some(gpu) = gpu() else { return };
+    assert_eq!(
+        gpu.device.features(),
+        wgpu::Features::empty(),
+        "VatMeshPass must run on strict wgpu::Features::empty()"
+    );
+
+    // 1) Encode a smooth 16 × 12, 24-frame horizontal cloth canopy GeometryVideo on CPU.
+    let (cols, rows, frame_count, fps) = (16_u32, 12_u32, 24_usize, 24.0_f32);
+    let mut frames = Vec::with_capacity(frame_count);
+    for f in 0..frame_count {
+        let phase = (f as f32 / frame_count as f32) * TAU;
+        let mut pts = Vec::with_capacity((cols * rows) as usize);
+        for r in 0..rows {
+            let v = r as f32 / (rows - 1) as f32;
+            for c in 0..cols {
+                let u = c as f32 / (cols - 1) as f32;
+                let x = (u - 0.5) * 1.8;
+                let z = (v - 0.5) * 1.4;
+                let y = 0.22 * (u * TAU + phase).sin() * (v * std::f32::consts::PI).sin();
+                pts.push(Vec3::new(x, y, z));
+            }
+        }
+        frames.push(pts);
+    }
+    let video = Arc::new(
+        GeometryVideo::encode(
+            cols,
+            rows,
+            &frames,
+            GeometryVideoConfig::new().with_fps(fps).with_looping(true),
+        )
+        .expect("encode VAT test video"),
+    );
+
+    let (w, h) = (160_u32, 120_u32);
+    let formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+
+    // 2) Render 10 instanced VatMeshes sharing `video` at t = 0.15 -> MUST batch into 1 draw call!
+    let mut inst_scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.25))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.35, 0.9, 0.45), 1.35).with_cast_shadow(false),
+        );
+    let velvet = PhysicalMaterial::velvet(0xd946ef, 0xf5d0fe, 0.38);
+    let mut banner_nodes = Vec::with_capacity(10);
+    for i in 0..10 {
+        let col = (i % 5) as f32 - 2.0;
+        let row = (i / 5) as f32 - 0.5;
+        let id = inst_scene.add_vat_mesh(
+            VatMesh::new(Arc::clone(&video), velvet)
+                .with_time(0.15)
+                .with_subdivision(2)
+                .with_rotation(Quat::from_rotation_x(1.05))
+                .with_xyz(col * 1.9, row * 1.7, 0.0)
+                .with_cast_shadow(false),
+        );
+        banner_nodes.push(id);
+    }
+    let inst_cam = PerspectiveCamera::new(0.75, w as f32 / h as f32, 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 0.0, 9.0), Vec3::ZERO);
+
+    renderer.render(&gpu.device, &gpu.queue, &inst_scene, &inst_cam, &target);
+    let stats_t0 = renderer.stats();
+    assert_eq!(stats_t0.instances, 10);
+    assert_eq!(
+        stats_t0.draw_calls, 1,
+        "10 compatible VatMesh instances must coalesce into 1 single draw_indexed call"
+    );
+    assert_eq!(
+        stats_t0.triangles,
+        10 * VatCarrierKey::new(cols, rows, 2).triangle_count()
+    );
+    assert_eq!(
+        renderer.cached_video_vat_count(),
+        1,
+        "10 instances sharing (video, time, cutoff) must decode & cache only 1 GPU VAT texture"
+    );
+    let rgba_t0 = target.read_rgba(&gpu.device, &gpu.queue).expect("read t0");
+    let lit_count = lit_pixels(&rgba_t0, [0, 0, 0]);
+    assert!(
+        lit_count > 1_200,
+        "instanced VatMeshes should produce abundant lit pixels, got {lit_count}"
+    );
+
+    // Advance playback time on all 10 banners -> reuses existing GPU texture in place (still 1 slot)
+    // while visibly animating vertices.
+    for &id in &banner_nodes {
+        inst_scene.vat_mesh_mut(id).expect("banner entry").source =
+            VatSource::from_video(Arc::clone(&video)).with_time(0.62);
+    }
+    renderer.render(&gpu.device, &gpu.queue, &inst_scene, &inst_cam, &target);
+    assert_eq!(renderer.stats().draw_calls, 1);
+    assert_eq!(
+        renderer.cached_video_vat_count(),
+        1,
+        "advancing playback time must update the cached GPU VAT texture in place without churn"
+    );
+    let rgba_t1 = target.read_rgba(&gpu.device, &gpu.queue).expect("read t1");
+    let diff_pixels = rgba_t0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_t1.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 10))
+        .count();
+    assert!(
+        diff_pixels > 200,
+        "advancing GeometryVideo playback time should deform rendered pixels, got {diff_pixels}"
+    );
+
+    // 3) Live 2-cascade CSM shadow casting from a VatMesh canopy onto a white receiver floor,
+    //    plus explicit VatSource::Texture and post-processed OutlineConfig selection outlines.
+    let mut shadow_scene = Scene::new()
+        .with_background(0x050608)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.04))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(0.0, 1.0, 0.08), 1.45)
+                .with_cast_shadow(true)
+                .with_csm(2, 24.0),
+        );
+    shadow_scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(14.0, 14.0),
+            StandardMaterial::from_hex(0xf4f5f7).with_roughness(0.92),
+        )
+        .with_cast_shadow(false)
+        .with_receive_shadow(true),
+    );
+    let packed_vat = shadow_scene.add_texture(video.decode_vat_texture(0.25, 1.0));
+    let canopy = shadow_scene.add_vat_mesh(
+        VatMesh::new(
+            VatSource::from_texture(packed_vat, cols, rows, video.bounds()),
+            StandardMaterial::from_hex(0x38bdf8).with_roughness(0.45),
+        )
+        .with_xyz(0.0, 1.45, 0.0)
+        .with_uniform_scale(1.6)
+        .with_cast_shadow(false)
+        .with_outlined(true),
+    );
+    // Low grazing camera views the floor directly underneath the floating canopy at (0, 0, -0.116).
+    let shadow_cam = PerspectiveCamera::new(0.65, w as f32 / h as f32, 0.1, 40.0)
+        .look_at(Vec3::new(0.0, 0.85, 4.6), Vec3::new(0.0, 0.25, 0.0))
+        .into_camera();
+
+    renderer.render(&gpu.device, &gpu.queue, &shadow_scene, &shadow_cam, &target);
+    let unshadowed = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("read unshadowed"),
+    };
+
+    shadow_scene
+        .vat_mesh_mut(canopy)
+        .expect("canopy entry")
+        .cast_shadow = true;
+    renderer.render(&gpu.device, &gpu.queue, &shadow_scene, &shadow_cam, &target);
+    assert_eq!(renderer.stats().shadow_tiles, 2);
+    let shadowed = Frame {
+        w,
+        h,
+        rgba: target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("read shadowed"),
+    };
+
+    let shadow_spot = Vec3::new(0.0, 0.0, -0.116);
+    let luma_before = luma(unshadowed.at(&shadow_cam, shadow_spot, 2));
+    let luma_after = luma(shadowed.at(&shadow_cam, shadow_spot, 2));
+    assert!(
+        luma_after + 40.0 < luma_before,
+        "VatMesh CSM shadow caster must darken receiver floor pixels beneath canopy (before={luma_before:.1}, after={luma_after:.1})"
+    );
+
+    // Verify selection outline stamping through EffectComposer.
+    let mut post_cfg = PostProcessConfig::new()
+        .with_ssao(SsaoConfig::default())
+        .with_bloom(BloomConfig::default())
+        .with_tone_mapping(ToneMapping::Aces)
+        .with_outline(OutlineConfig::gold(3.0));
+    post_cfg.ssao.enabled = false;
+    post_cfg.bloom.enabled = false;
+    let mut composer = EffectComposer::with_config(&gpu.device, w, h, 1, post_cfg);
+    renderer.render_with_composer(
+        &mut composer,
+        &gpu.device,
+        &gpu.queue,
+        &shadow_scene,
+        &shadow_cam,
+        &target,
+    );
+    let outlined_rgba = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read outlined");
+    let gold_outline_px = outlined_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 200 && p[1] > 140 && p[2] < 90)
+        .count();
+    assert!(
+        gold_outline_px > 20,
+        "outlined VatMesh should stamp a visible gold silhouette border, got {gold_outline_px} px"
+    );
+}

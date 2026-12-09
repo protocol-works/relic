@@ -61,7 +61,7 @@ use std::sync::Arc;
 
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
-use crate::camera::{Camera, OrthographicCamera, PerspectiveCamera, Ray};
+use crate::camera::{Camera, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::{EnvPreset, EnvironmentConfig, EnvironmentMap};
 use crate::geometry::{Geometry, MeshData};
@@ -70,459 +70,20 @@ use crate::material::{
     AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
 };
-use crate::raycast::RayHit;
 use crate::scene::{NodeId, Transform};
 use crate::skin::MorphTarget;
 use crate::texture::{Texture2D, TextureId};
 use crate::world::{
-    AnchorProjection, LineSegments, Mesh, Points, RibbonCurve, Scene, Sprite, SpriteEntry,
+    AnchorProjection, LineSegments, Mesh, Points, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh,
+    VatMeshEntry, VatSource,
 };
 
 const DEFAULT_VIEWPORT_WIDTH: f32 = 1280.0;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 720.0;
 
-/// Stable declarative identity key for 3D view nodes, memoized meshes, and memoized textures.
-///
-/// Static string literals (`"hero"`), integer indices (`42_u64`), and loop-indexed pairs
-/// (`("orb", i)`) perform zero heap allocations; dynamic runtime strings use [`Arc<str>`] so
-/// cloning a [`Key3d`] is always `O(1)`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Key3d {
-    /// Zero-allocation static string literal key (e.g. `"pedestal"`).
-    Static(&'static str),
-    /// Zero-allocation 64-bit integer key (e.g. `0_u64` or `0_usize`).
-    Index(u64),
-    /// Zero-allocation `(tag, index)` pair for keyed loop items (e.g. `("orb", i)`).
-    Indexed(&'static str, u64),
-    /// Reference-counted dynamic string key when labels are built at runtime.
-    Owned(Arc<str>),
-}
+mod types;
 
-impl Key3d {
-    fn default_label(&self) -> Cow<'_, str> {
-        match self {
-            Self::Static(s) => Cow::Borrowed(s),
-            Self::Index(i) => Cow::Owned(i.to_string()),
-            Self::Indexed(tag, i) => Cow::Owned(format!("{tag}:{i}")),
-            Self::Owned(s) => Cow::Borrowed(s.as_ref()),
-        }
-    }
-}
-
-impl fmt::Display for Key3d {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Static(s) => f.write_str(s),
-            Self::Index(i) => write!(f, "{i}"),
-            Self::Indexed(tag, i) => write!(f, "{tag}:{i}"),
-            Self::Owned(s) => f.write_str(s),
-        }
-    }
-}
-
-impl From<&'static str> for Key3d {
-    #[inline]
-    fn from(s: &'static str) -> Self {
-        Self::Static(s)
-    }
-}
-
-impl From<u64> for Key3d {
-    #[inline]
-    fn from(index: u64) -> Self {
-        Self::Index(index)
-    }
-}
-
-impl From<usize> for Key3d {
-    #[inline]
-    fn from(index: usize) -> Self {
-        Self::Index(index as u64)
-    }
-}
-
-impl From<u32> for Key3d {
-    #[inline]
-    fn from(index: u32) -> Self {
-        Self::Index(u64::from(index))
-    }
-}
-
-impl From<i32> for Key3d {
-    #[inline]
-    fn from(index: i32) -> Self {
-        Self::Index(index as u64)
-    }
-}
-
-impl From<(&'static str, u64)> for Key3d {
-    #[inline]
-    fn from((tag, index): (&'static str, u64)) -> Self {
-        Self::Indexed(tag, index)
-    }
-}
-
-impl From<(&'static str, usize)> for Key3d {
-    #[inline]
-    fn from((tag, index): (&'static str, usize)) -> Self {
-        Self::Indexed(tag, index as u64)
-    }
-}
-
-impl From<(&'static str, u32)> for Key3d {
-    #[inline]
-    fn from((tag, index): (&'static str, u32)) -> Self {
-        Self::Indexed(tag, u64::from(index))
-    }
-}
-
-impl From<(&'static str, i32)> for Key3d {
-    #[inline]
-    fn from((tag, index): (&'static str, i32)) -> Self {
-        Self::Indexed(tag, index as u64)
-    }
-}
-
-impl From<String> for Key3d {
-    #[inline]
-    fn from(s: String) -> Self {
-        Self::Owned(Arc::from(s))
-    }
-}
-
-impl From<Arc<str>> for Key3d {
-    #[inline]
-    fn from(s: Arc<str>) -> Self {
-        Self::Owned(s)
-    }
-}
-
-impl From<&Key3d> for Key3d {
-    #[inline]
-    fn from(key: &Key3d) -> Self {
-        key.clone()
-    }
-}
-
-/// Pointer raycast hit payload passed to [`Node3d`] interaction handlers ([`Node3d::on_click`],
-/// [`Node3d::on_hover`], and [`Node3d::on_hover_enter`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct HitEvent {
-    /// Declarative key of the intersected 3D node.
-    pub key: Key3d,
-    /// Underlying [`NodeId`] of the intersected 3D node inside [`SceneReconciler::scene`].
-    pub node: NodeId,
-    /// Exact world-space raycast hit (`distance`, `point`, `normal`, `uv`, `face_index`).
-    pub hit: RayHit,
-    /// Logical `[x, y]` pointer coordinates inside the viewport (pixels from top-left).
-    pub pointer: Vec2,
-    /// Logical `[width, height]` viewport dimensions in pixels.
-    pub viewport_size: Vec2,
-}
-
-/// Viewport-aspect-aware camera descriptor for a declarative [`SceneView`].
-///
-/// [`Self::Perspective`] and [`Self::Orthographic`] resolve their projection aspect ratio
-/// automatically against the active [`Cx3d::aspect`] during [`SceneReconciler::reconcile`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CameraView {
-    /// Explicit pre-configured [`Camera`] used verbatim.
-    Explicit(Camera),
-    /// Perspective look-at camera whose horizontal aspect ratio resolves from the viewport.
-    Perspective {
-        /// World-space eye position.
-        eye: Vec3,
-        /// World-space look-at target point.
-        target: Vec3,
-        /// World-space up vector (typically [`Vec3::Y`]).
-        up: Vec3,
-        /// Vertical field of view in radians.
-        fov_y: f32,
-        /// Near clip plane distance (`> 0.0`).
-        near: f32,
-        /// Far clip plane distance.
-        far: f32,
-    },
-    /// Orthographic look-at camera resolving `half_width = half_height * viewport_aspect`.
-    Orthographic {
-        /// World-space eye position.
-        eye: Vec3,
-        /// World-space look-at target point.
-        target: Vec3,
-        /// World-space up vector (typically [`Vec3::Y`]).
-        up: Vec3,
-        /// Half of the visible vertical world height (`> 0.0`).
-        half_height: f32,
-        /// Near clip plane distance.
-        near: f32,
-        /// Far clip plane distance.
-        far: f32,
-    },
-}
-
-impl Default for CameraView {
-    fn default() -> Self {
-        Self::perspective_look_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, 0.7)
-    }
-}
-
-impl CameraView {
-    /// Creates an auto-aspect perspective camera looking from `eye` toward `target` with `+Y` up
-    /// and default clip planes `0.1..100.0`.
-    #[inline]
-    pub const fn perspective_look_at(eye: Vec3, target: Vec3, fov_y: f32) -> Self {
-        Self::Perspective {
-            eye,
-            target,
-            up: Vec3::Y,
-            fov_y,
-            near: 0.1,
-            far: 100.0,
-        }
-    }
-
-    /// Creates an auto-aspect orthographic camera looking from `eye` toward `target` with `+Y` up
-    /// and default clip planes `0.1..100.0`.
-    #[inline]
-    pub const fn orthographic_look_at(eye: Vec3, target: Vec3, half_height: f32) -> Self {
-        Self::Orthographic {
-            eye,
-            target,
-            up: Vec3::Y,
-            half_height,
-            near: 0.1,
-            far: 100.0,
-        }
-    }
-
-    /// Replaces the `up` vector on [`Self::Perspective`], [`Self::Orthographic`], or
-    /// [`Self::Explicit`].
-    #[must_use]
-    pub fn with_up(self, new_up: Vec3) -> Self {
-        match self {
-            Self::Explicit(mut cam) => {
-                cam.up = new_up;
-                Self::Explicit(cam)
-            }
-            Self::Perspective {
-                eye,
-                target,
-                fov_y,
-                near,
-                far,
-                ..
-            } => Self::Perspective {
-                eye,
-                target,
-                up: new_up,
-                fov_y,
-                near,
-                far,
-            },
-            Self::Orthographic {
-                eye,
-                target,
-                half_height,
-                near,
-                far,
-                ..
-            } => Self::Orthographic {
-                eye,
-                target,
-                up: new_up,
-                half_height,
-                near,
-                far,
-            },
-        }
-    }
-
-    /// Replaces the `(near, far)` clip distances on [`Self::Perspective`] or [`Self::Orthographic`].
-    #[must_use]
-    pub const fn with_clip_planes(self, new_near: f32, new_far: f32) -> Self {
-        match self {
-            Self::Explicit(cam) => Self::Explicit(cam),
-            Self::Perspective {
-                eye,
-                target,
-                up,
-                fov_y,
-                ..
-            } => Self::Perspective {
-                eye,
-                target,
-                up,
-                fov_y,
-                near: new_near,
-                far: new_far,
-            },
-            Self::Orthographic {
-                eye,
-                target,
-                up,
-                half_height,
-                ..
-            } => Self::Orthographic {
-                eye,
-                target,
-                up,
-                half_height,
-                near: new_near,
-                far: new_far,
-            },
-        }
-    }
-
-    /// Resolves this camera specification into a concrete [`Camera`] for `aspect` (`width / height`).
-    pub fn resolve(&self, aspect: f32) -> Camera {
-        let safe_aspect = if aspect.is_finite() && aspect > 1e-4 {
-            aspect
-        } else {
-            1.0
-        };
-        match *self {
-            Self::Explicit(camera) => camera,
-            Self::Perspective {
-                eye,
-                target,
-                up,
-                fov_y,
-                near,
-                far,
-            } => Camera::perspective(eye, target, up, fov_y, safe_aspect, near, far),
-            Self::Orthographic {
-                eye,
-                target,
-                up,
-                half_height,
-                near,
-                far,
-            } => Camera::orthographic(eye, target, up, half_height, safe_aspect, near, far),
-        }
-    }
-}
-
-impl From<Camera> for CameraView {
-    #[inline]
-    fn from(camera: Camera) -> Self {
-        Self::Explicit(camera)
-    }
-}
-
-impl From<PerspectiveCamera> for CameraView {
-    #[inline]
-    fn from(camera: PerspectiveCamera) -> Self {
-        Self::Explicit(camera.0)
-    }
-}
-
-impl From<OrthographicCamera> for CameraView {
-    #[inline]
-    fn from(camera: OrthographicCamera) -> Self {
-        Self::Explicit(camera.0)
-    }
-}
-
-/// Declarative orbit camera framing (`target`, `distance`, `yaw`, `pitch`, `fov_y`).
-///
-/// Used by [`SceneView::orbit`] (and UI host integrations such as `relic-rune`) to frame a 3D focus
-/// point with sensible studio defaults while driving damped interactive orbit/pan/zoom rigs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OrbitSpec {
-    /// World-space focus point orbited by the camera.
-    pub target: Vec3,
-    /// Initial camera distance from `target` in world units (`>= 0.05`).
-    pub distance: f32,
-    /// Initial horizontal azimuth angle around world `+Y` in radians (`0.42` by default).
-    pub yaw: f32,
-    /// Initial elevation angle above the horizon in radians (`0.32` by default).
-    pub pitch: f32,
-    /// Vertical field of view in radians (`45°` by default).
-    pub fov_y: f32,
-}
-
-impl OrbitSpec {
-    /// Default studio horizontal azimuth in radians.
-    pub const DEFAULT_YAW: f32 = 0.42;
-    /// Default studio elevation pitch in radians.
-    pub const DEFAULT_PITCH: f32 = 0.32;
-    /// Default vertical field of view in radians (`45°`).
-    pub const DEFAULT_FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
-
-    /// Frames `target` from `distance` world units using studio default angles and `45°` vertical
-    /// field of view.
-    #[inline]
-    pub fn new(target: Vec3, distance: f32) -> Self {
-        let d = if distance.is_finite() {
-            distance.max(0.05)
-        } else {
-            6.0
-        };
-        let t = if target.is_finite() {
-            target
-        } else {
-            Vec3::ZERO
-        };
-        Self {
-            target: t,
-            distance: d,
-            yaw: Self::DEFAULT_YAW,
-            pitch: Self::DEFAULT_PITCH,
-            fov_y: Self::DEFAULT_FOV_Y,
-        }
-    }
-
-    /// Overrides the initial `(yaw, pitch)` angles in radians.
-    #[inline]
-    #[must_use]
-    pub fn with_angles(mut self, yaw: f32, pitch: f32) -> Self {
-        if yaw.is_finite() {
-            self.yaw = yaw;
-        }
-        if pitch.is_finite() {
-            self.pitch = pitch.clamp(-1.5, 1.5);
-        }
-        self
-    }
-
-    /// Overrides the vertical field of view in radians.
-    #[inline]
-    #[must_use]
-    pub fn with_fov_y(mut self, fov_y: f32) -> Self {
-        if fov_y.is_finite() && fov_y > 0.01 {
-            self.fov_y = fov_y;
-        }
-        self
-    }
-
-    /// Computes the world-space camera eye position corresponding to `(target, distance, yaw, pitch)`.
-    #[inline]
-    pub fn eye(&self) -> Vec3 {
-        let (sy, cy) = self.yaw.sin_cos();
-        let (sp, cp) = self.pitch.sin_cos();
-        self.target + Vec3::new(sy * cp, sp, cy * cp) * self.distance.max(0.05)
-    }
-
-    /// Converts this orbit framing into an auto-aspect perspective [`CameraView`].
-    #[inline]
-    pub fn to_camera_view(&self) -> CameraView {
-        let d = self.distance.max(0.1);
-        CameraView::Perspective {
-            eye: self.eye(),
-            target: self.target,
-            up: Vec3::Y,
-            fov_y: self.fov_y,
-            near: (d * 0.01).max(0.01),
-            far: d * 20.0 + 50.0,
-        }
-    }
-}
-
-impl Default for OrbitSpec {
-    fn default() -> Self {
-        Self::new(Vec3::ZERO, 6.0)
-    }
-}
+pub use types::{CameraView, HitEvent, Key3d, OrbitSpec};
 
 /// Declarative 3D build context passed to `fn(&S, &mut Cx3d<'_>) -> SceneView<S>` during
 /// [`SceneReconciler::reconcile_with`].
@@ -607,6 +168,26 @@ impl Cx3d<'_> {
         }
         let tex = init();
         let id = self.texture(&tex);
+        self.memo_textures.insert(key, id);
+        id
+    }
+
+    /// Allocates a single persistent [`TextureId`] slot for `key` on first use and replaces its
+    /// [`Texture2D`] in place via [`Scene::replace_texture`] whenever `tex.content_id()` changes,
+    /// keeping [`Scene::textures`] bounded across animated frames.
+    pub fn dynamic_texture(&mut self, key: impl Into<Key3d>, tex: Texture2D) -> TextureId {
+        let key = key.into();
+        if let Some(&id) = self.memo_textures.get(&key) {
+            if self
+                .scene
+                .texture(id)
+                .is_none_or(|cur| cur.content_id() != tex.content_id())
+            {
+                self.scene.replace_texture(id, tex);
+            }
+            return id;
+        }
+        let id = self.scene.add_texture(tex);
         self.memo_textures.insert(key, id);
         id
     }
@@ -716,9 +297,18 @@ struct LodPayload {
 }
 
 #[derive(Clone, Debug)]
+struct VatPayload {
+    source: VatSource,
+    subdivision: u32,
+    material: StandardMaterial,
+    double_sided: bool,
+}
+
+#[derive(Clone, Debug)]
 enum NodePayload {
     Group,
     Mesh(Box<MeshPayload>),
+    Vat(Box<VatPayload>),
     Lod(Box<LodPayload>),
     Sprite(Box<Sprite>),
     Lines(LineSegments),
@@ -731,6 +321,7 @@ enum NodePayload {
 enum ReconciledKind {
     Group,
     Mesh,
+    Vat,
     Lod,
     Sprite,
     Lines,
@@ -744,6 +335,7 @@ impl NodePayload {
         match self {
             Self::Group => ReconciledKind::Group,
             Self::Mesh(_) => ReconciledKind::Mesh,
+            Self::Vat(_) => ReconciledKind::Vat,
             Self::Lod(_) => ReconciledKind::Lod,
             Self::Sprite(_) => ReconciledKind::Sprite,
             Self::Lines(_) => ReconciledKind::Lines,
@@ -866,6 +458,48 @@ impl<S> Node3d<S> {
             } else {
                 0.0
             };
+        }
+        self
+    }
+
+    /// Sets the playback timestamp in seconds when this node is a [`vat_mesh3d`] backed by a
+    /// [`crate::GeometryVideo`].
+    #[must_use]
+    pub fn time(mut self, time: f32) -> Self {
+        if let NodePayload::Vat(vat) = &mut self.payload {
+            vat.source = vat.source.clone().with_time(time);
+        }
+        self
+    }
+
+    /// Sets the retained 2D-DCT spatial frequency fraction (`0.0..=1.0`) when this node is a
+    /// [`vat_mesh3d`] backed by a [`crate::GeometryVideo`].
+    #[must_use]
+    pub fn frequency_cutoff(mut self, cutoff: f32) -> Self {
+        if let NodePayload::Vat(vat) = &mut self.payload {
+            vat.source = vat.source.clone().with_frequency_cutoff(cutoff);
+        }
+        self
+    }
+
+    /// Sets the Catmull-Rom bicubic render subdivision factor (`1..=4`) when this node is a
+    /// [`vat_mesh3d`].
+    #[must_use]
+    pub fn subdivision(mut self, subdivision: u32) -> Self {
+        if let NodePayload::Vat(vat) = &mut self.payload {
+            vat.subdivision = subdivision.clamp(1, 4);
+        }
+        self
+    }
+
+    /// Controls double-sided rendering (`true` by default on [`vat_mesh3d`]).
+    #[must_use]
+    pub fn double_sided(mut self, double_sided: bool) -> Self {
+        match &mut self.payload {
+            NodePayload::Vat(vat) => vat.double_sided = double_sided,
+            NodePayload::Mesh(mesh) => mesh.material.double_sided = double_sided,
+            NodePayload::Lod(lod) => lod.material.double_sided = double_sided,
+            _ => {}
         }
         self
     }
@@ -1058,6 +692,28 @@ pub fn shader_mesh3d<S>(
             shader: Some(shader),
             morph_targets: Arc::from([]),
             morph_weights: Vec::new(),
+        })),
+    )
+}
+
+/// Creates a declarative zero-compute Catmull-Rom bicubic [`VatMesh`] node identified by `key`
+/// from either an `Arc<GeometryVideo>` or a [`VatSource::Texture`].
+///
+/// Defaults to `subdivision = 2` and `double_sided = true`; chain [`.time(t)`](Node3d::time),
+/// [`.frequency_cutoff(c)`](Node3d::frequency_cutoff), and [`.subdivision(k)`](Node3d::subdivision)
+/// to drive playback declaratively.
+pub fn vat_mesh3d<S>(
+    key: impl Into<Key3d>,
+    source: impl Into<VatSource>,
+    material: impl Into<StandardMaterial>,
+) -> Node3d<S> {
+    Node3d::new(
+        key.into(),
+        NodePayload::Vat(Box::new(VatPayload {
+            source: source.into(),
+            subdivision: 2,
+            material: material.into(),
+            double_sided: true,
         })),
     )
 }
@@ -1303,7 +959,7 @@ impl<S> SceneView<S> {
         self
     }
 
-    /// Sets an explicit [`Camera`] (or [`PerspectiveCamera`] / [`OrthographicCamera`]).
+    /// Sets an explicit [`Camera`] (or [`crate::PerspectiveCamera`] / [`crate::OrthographicCamera`]).
     #[must_use]
     pub fn camera(mut self, camera: impl Into<Camera>) -> Self {
         self.camera = CameraView::Explicit(camera.into());
@@ -1419,6 +1075,7 @@ struct NodeAttrs {
     cast_shadow: bool,
     receive_shadow: bool,
     frustum_culled: bool,
+    outlined: bool,
 }
 
 struct ReconciledRecord<S> {
@@ -1720,6 +1377,7 @@ impl<S> SceneReconciler<S> {
             cast_shadow: node3d.cast_shadow,
             receive_shadow: node3d.receive_shadow,
             frustum_culled: node3d.frustum_culled,
+            outlined: node3d.outlined,
         };
 
         let node_id = if let (true, Some((existing_node, _))) = (can_reuse, existing) {
@@ -1792,6 +1450,22 @@ impl<S> SceneReconciler<S> {
                     frustum_culled: attrs.frustum_culled,
                 };
                 self.scene.update_mesh_on_node(node_id, mesh);
+            }
+            NodePayload::Vat(vp) => {
+                if let Some(entry) = self.scene.vat_mesh_mut(node_id) {
+                    *entry = VatMeshEntry {
+                        node: node_id,
+                        source: vp.source,
+                        subdivision: vp.subdivision.clamp(1, 4),
+                        material: vp.material,
+                        double_sided: vp.double_sided,
+                        pickable: attrs.pickable,
+                        cast_shadow: attrs.cast_shadow,
+                        receive_shadow: attrs.receive_shadow,
+                        frustum_culled: attrs.frustum_culled,
+                        outlined: attrs.outlined,
+                    };
+                }
             }
             NodePayload::Lod(lp) => {
                 let mut lod = Lod::new(lp.material)
@@ -1881,6 +1555,25 @@ impl<S> SceneReconciler<S> {
                 match parent {
                     Some(p) => self.scene.add_mesh_to(p, mesh),
                     None => self.scene.add_mesh(mesh),
+                }
+            }
+            NodePayload::Vat(vp) => {
+                let vat = VatMesh {
+                    name,
+                    source: vp.source,
+                    subdivision: vp.subdivision.clamp(1, 4),
+                    material: vp.material,
+                    double_sided: vp.double_sided,
+                    transform: attrs.transform,
+                    pickable: attrs.pickable,
+                    cast_shadow: attrs.cast_shadow,
+                    receive_shadow: attrs.receive_shadow,
+                    frustum_culled: attrs.frustum_culled,
+                    outlined: attrs.outlined,
+                };
+                match parent {
+                    Some(p) => self.scene.add_vat_mesh_to(p, vat),
+                    None => self.scene.add_vat_mesh(vat),
                 }
             }
             NodePayload::Lod(lp) => {
@@ -2689,5 +2382,97 @@ mod tests {
         assert!(reconciler.uses_continuous_time());
         assert!((reconciler.time() - 0.75).abs() < 1e-6);
         assert!((reconciler.scene().time - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vat_mesh3d_reconciles_picks_and_dynamic_texture_replaces_in_place() {
+        use crate::geometry_video::{GeometryVideo, GeometryVideoConfig};
+
+        let frame: Vec<Vec3> = (0..16)
+            .map(|i| {
+                let u = (i % 4) as f32 / 3.0;
+                let v = (i / 4) as f32 / 3.0;
+                Vec3::new((u - 0.5) * 2.0, (0.5 - v) * 2.0, 0.0)
+            })
+            .collect();
+        let video = Arc::new(
+            GeometryVideo::encode(4, 4, &[frame], GeometryVideoConfig::new()).expect("video"),
+        );
+
+        #[derive(Default)]
+        struct BannerState {
+            selected: bool,
+            cutoff: f32,
+        }
+
+        let mut state = BannerState {
+            selected: false,
+            cutoff: 1.0,
+        };
+        let mut reconciler = SceneReconciler::<BannerState>::new();
+        reconciler.set_viewport_size(800.0, 600.0);
+
+        let vid = Arc::clone(&video);
+        reconciler.reconcile_with(&state, |s, cx| {
+            let pip = cx.dynamic_texture("pip", vid.decode_rgb_preview_texture(0.0, s.cutoff));
+            scene3d()
+                .perspective_look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.7)
+                .child(
+                    vat_mesh3d(
+                        "banner",
+                        Arc::clone(&vid),
+                        StandardMaterial::gold().with_albedo_map(pip),
+                    )
+                    .time(0.0)
+                    .frequency_cutoff(s.cutoff)
+                    .subdivision(3)
+                    .outlined(s.selected)
+                    .on_click(|st: &mut BannerState, _| st.selected = true),
+                )
+        });
+        let banner_node = reconciler
+            .node_id(&Key3d::from("banner"))
+            .expect("banner node");
+        assert_eq!(reconciler.scene().textures().len(), 1);
+        assert_eq!(reconciler.scene().vat_meshes().len(), 1);
+        assert_eq!(reconciler.scene().vat_meshes()[0].subdivision, 3);
+
+        // Clicking center of viewport hits the reconciled vat_mesh3d surface!
+        assert_eq!(
+            reconciler.click(&mut state, 400.0, 300.0),
+            Some(Key3d::from("banner"))
+        );
+        assert!(state.selected);
+
+        // Updating cutoff and re-reconciling preserves NodeId and replaces dynamic_texture in place!
+        state.cutoff = 0.25;
+        let vid2 = Arc::clone(&video);
+        reconciler.reconcile_with(&state, |s, cx| {
+            let pip = cx.dynamic_texture("pip", vid2.decode_rgb_preview_texture(0.0, s.cutoff));
+            scene3d()
+                .perspective_look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.7)
+                .child(
+                    vat_mesh3d(
+                        "banner",
+                        Arc::clone(&vid2),
+                        StandardMaterial::gold().with_albedo_map(pip),
+                    )
+                    .time(0.1)
+                    .frequency_cutoff(s.cutoff)
+                    .subdivision(4)
+                    .outlined(s.selected),
+                )
+        });
+        assert_eq!(
+            reconciler.node_id(&Key3d::from("banner")),
+            Some(banner_node)
+        );
+        assert_eq!(
+            reconciler.scene().textures().len(),
+            1,
+            "dynamic_texture must reuse its single TextureId slot across frames"
+        );
+        assert!(reconciler.scene().is_outlined(banner_node));
+        assert_eq!(reconciler.scene().vat_meshes()[0].subdivision, 4);
     }
 }

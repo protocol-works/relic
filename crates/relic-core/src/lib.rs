@@ -57,6 +57,7 @@ pub mod cull;
 pub mod decal;
 pub mod environment;
 pub mod geometry;
+pub mod geometry_video;
 pub mod gizmo;
 pub mod helpers;
 pub mod lod;
@@ -96,6 +97,10 @@ pub use geometry::{
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
     cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
+pub use geometry_video::{
+    GeometryVideo, GeometryVideoConfig, GeometryVideoError, dct2_orthonormal, idct2_orthonormal,
+    pack_vat_position_texture, unpack_vat_position_texture, vat_carrier_mesh,
+};
 pub use gizmo::{
     GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GizmoAxis,
     GizmoMode, GizmoSpace, TransformControls,
@@ -120,11 +125,12 @@ pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
 pub use view::{
     CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,
     group3d, lines3d, lod3d, mesh3d, point_light3d, points3d, scene3d, shader_mesh3d, spot_light3d,
-    sprite3d,
+    sprite3d, vat_mesh3d,
 };
 pub use world::{
     AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points,
-    PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry,
+    PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry,
+    VatSource,
 };
 
 /// Re-export of the math library used throughout Relic's public API.

@@ -3,16 +3,18 @@
 Every runnable example, named scene, and benchmark in the repository, grouped by what it teaches.
 All commands below run from the repository root.
 
-Apps built with [`crates/relic-rune`](../crates/relic-rune) (`minimal_view` and `rune-embed`)
-include Rune's deterministic headless CLI (`--list-scenes`, `--scene`, `--snap`, `--at`, `--tree`,
-`--script`, `--frames`, `--every`, `--strip`). Standalone `winit` / headless examples (`demo`,
-`hello`, `hero`) render directly through `GpuContext::headless()` (`--snap` / `--out`).
+Apps built with [`crates/relic-rune`](../crates/relic-rune) (`minimal_view`, `geometry_video`, and
+`rune-embed`) include Rune's deterministic headless CLI (`--list-scenes`, `--scene`, `--snap`,
+`--at`, `--tree`, `--script`, `--frames`, `--every`, `--strip`). Standalone `winit` / headless
+examples (`demo`, `hello`, `hero`) render directly through `GpuContext::headless()` (`--snap` /
+`--out`).
 
 ## Declarative `relic-rune` & named studio scenes
 
 | Example / Scene | What it teaches | Main APIs | Repo-root headless command |
 | --- | --- | --- | --- |
 | [`minimal_view`](rune-embed/examples/minimal_view.rs) | ~50-line declarative 3D + 2D Rune starter with pure domain `AppState`, damped orbit camera, `cx.time()` bobbing orbs, gold selection outline, projected 2D `anchor_pin` badge, and `occlude_orbit` header pill | `relic_rune::prelude::*`, `App::with_relic`, `RelicElExt::with_scene3d`, `RelicElExt::orbit`, `Cx3d::time`, `EnvPreset::StudioSoftbox`, `Node3d::outlined`, `Node3d::on_click`, `scene_anchor`, `anchor_pin`, `occlude_orbit`, `rune_srgb_color` | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-view.png` |
+| [`geometry_video`](rune-embed/examples/geometry_video.rs) | Zero-compute 2D-DCT + closed-loop DPCM `GeometryVideo` (`.rgv`) codec & hardware-instanced Catmull-Rom bicubic `vat_mesh3d` banners (`wgpu::Features::empty()`) with 3-cascade CSM shadows, gold selection outlines, interactive **DCT Frequency Cutoff** slider (`5%..100%`, `--scene cutoff-low` vs `--scene cutoff-full`), and live 3D PiP `RGB=(X,Y,Z)` & 2D-DCT spectrum monitors | `GeometryVideo`, `GeometryVideoConfig`, `vat_mesh3d`, `Cx3d::dynamic_texture`, `PhysicalMaterial::velvet`, `DirectionalLight::with_csm`, `OutlineConfig::gold`, `VatMeshPass` | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --snap target/geometry-video-t0.png` (and `--at 2.0`) |
 | [`rune-embed`](rune-embed) — **`Sculpture`** (`--scene sculpture`) | 492-ingot 3D beveled liquid-gold **`RELIC`** sculpture composited zero-copy beneath floating Rune glass chrome; click to blast 24-cube chunks with 3D spin, gravity, and elastic neighbor shockwaves (`--scene shattered` captures mid-blast) | `App::with_relic_config`, `RelicConfig::on_frame`, `ViewportSlot`, `Scene`, `InstancedMeshPass`, `SpringValue`, `SpringCamera`, `occlude_orbit_and_hover` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene sculpture --ui-snap target/rune-sculpture.png` |
 | [`rune-embed`](rune-embed) — **`Materials`** (`--scene materials`) | Interactive 6-sphere Cook-Torrance GGX PBR studio (**Liquid Gold**, **Brushed Titanium**, **Burnished Copper**, **Matte Obsidian**, **Satin Ceramic**, **Emissive Amber Core**) with live sliders, 8 albedo swatches, and click-to-focus `SpringCamera::fly_to` (`--scene materials-custom` previews custom emerald alloy) | `StandardMaterial` (`metallic`, `roughness`, `rim`, `emissive`), `SpringCamera::fly_to`, `Scene::pick_screen`, Rune `on_drag` sliders | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene materials --ui-snap target/rune-materials.png` |
 | [`rune-embed`](rune-embed) — **`Raycast`** (`--scene raycast`) | Exact Möller–Trumbore triangle raycast inspector (`face_index`, `uv`, `normal`, `point`, `distance`) that misses through the torus hole, `0..=128` dynamic light & `0..=250k` particle stress sliders, PCF shadow atlas, translucent glass, and fragment WGSL plasma (`--scene raycast-wireframe` enables wireframe overlays) | `Scene::pick`, `RayHit`, `Texture2D`, `ShaderMaterial::from_fragment`, `DirectionalLight`, `SpotLight`, `PointLight`, `HemisphereLight`, `Sprite`, `LineSegments`, `Points` | `cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene raycast --ui-snap target/rune-raycast.png` |
@@ -44,6 +46,12 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-t0.png
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-t3.png --at 3.0
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --tree target/minimal-tree.json
+
+# 2D-DCT Geometry Video & zero-compute bicubic VatMesh showcase at t = 0s, t = 2.0s, and low vs full DCT cutoff:
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --snap target/geometry-video-t0.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --snap target/geometry-video-t2.png --at 2.0
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --scene cutoff-low --snap target/geometry-video-low.png --at 2.0
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --scene cutoff-full --snap target/geometry-video-full.png --at 2.0
 
 # Physics & 1.05M compute arena with cannonball impact at t = 0s vs t = 3.0s:
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fire-cannon --ui-snap target/physics-t0.png

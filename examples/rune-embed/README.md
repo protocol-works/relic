@@ -60,6 +60,13 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view 
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/minimal-t3.png --at 3.0
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --tree target/minimal-tree.json
 
+# 2D-DCT Geometry Video & zero-compute bicubic VatMesh showcase (`t0`, `--at 2.0`, and `--scene cutoff-low|cutoff-full`):
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --snap target/geometry-video-t0.png
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --snap target/geometry-video-t2.png --at 2.0
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --scene cutoff-low --snap target/geometry-video-low.png --at 2.0
+cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video -- --scene cutoff-full --snap target/geometry-video-full.png --at 2.0
+
 # List all registered named scenes (`sculpture`, `materials`, `raycast`, `postfx`, `studio`, `physics`, ...):
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
 

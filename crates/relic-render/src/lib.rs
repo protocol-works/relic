@@ -11,6 +11,7 @@
 //! | [`EmbeddedViewport`] | Turnkey zero-copy 3D viewport (`encode_frame` + `blit`) for UI compositors & windows |
 //! | [`ViewportPool`] | Multi-slot [`EmbeddedViewport`] pool with per-slot post-FX overrides, stats aggregation & idle eviction |
 //! | [`InstancedMeshPass`] | Low-level Cook-Torrance GGX + clearcoat/transmission/sheen instanced mesh pass ([`InstanceData`], [`StandardMaterial`]) |
+//! | [`VatMeshPass`] | Zero-compute hardware-instanced Catmull-Rom bicubic Vertex Animation Texture pass ([`VatCarrierKey`], [`VatUniforms`]) |
 //! | [`SkinnedMeshPass`] | 4-bone linear-blend GPU skeletal skinning + shadow pass ([`GpuSkinVertex`], [`SkinnedDrawUniforms`]) |
 //! | [`IblCache`] | GPU-convolved split-sum BRDF LUT, 6-mip specular & irradiance cubemaps ([`IblEnvironment`], [`SkyboxPass`], [`TransmissionGrabChain`]) |
 //! | [`EffectComposer`] | HDR post-processing pipeline: SSAO, dual-filter Bloom, ACES/AgX [`ToneMapping`], FXAA, and [`OutlineConfig`] |
@@ -66,6 +67,7 @@ pub mod skinned;
 pub mod sprite;
 pub mod target;
 pub mod texture;
+pub mod vat;
 
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
@@ -112,6 +114,7 @@ pub use target::OffscreenTarget;
 pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, MaterialBindGroup,
 };
+pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
 
 /// Re-export of the `wgpu` version Relic is built against.
 pub use wgpu;

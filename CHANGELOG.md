@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
 
+- `relic-core`, `relic-render` & `examples/rune-embed` (2D-DCT Geometry Videos & Zero-Compute
+  Bicubic `VatMesh`): GPU-free 2D Type-II Orthonormal DCT + closed-loop temporal DPCM
+  `GeometryVideo` codec (`GeometryVideoConfig`, `GeometryVideoError`, zig-zag RLE `.rgv`
+  `to_bytes`/`from_bytes`, live `frequency_cutoff` spatial mode scrubbing, dual-tile 16-bit
+  `(2 * cols) × rows` `Rgba8Unorm` VAT packing `decode_vat_texture`, plus `decode_rgb_preview_texture`,
+  `decode_spectrum_texture`, and `vat_carrier_mesh`), declarative `VatSource` / `VatMesh` /
+  `vat_mesh3d` & `Cx3d::dynamic_texture`, zero-compute hardware-instanced Catmull-Rom bicubic
+  `VatMeshPass` (`wgpu::Features::empty()`, analytical `∂P/∂v × ∂P/∂u` tangent normals, 128-light
+  Cook-Torrance + `PhysicalMaterial` + IBL + CSM shadow casting/receiving + selection outlines +
+  in-place `Renderer` video VAT texture caching), and the interactive
+  `examples/rune-embed/examples/geometry_video.rs` showcase.
+
 - `relic-core` & `relic-render` (Declarative 3D & Multi-Slot Viewports): Rune-style declarative 3D
   view tree (`SceneView`, `El3d` / `Node3d`, `Cx3d`, `Key3d`, `CameraView`, `OrbitSpec`,
   `EnvPreset`, `HitEvent`, `scene3d`, `group3d`, `mesh3d`, `shader_mesh3d`, `lod3d`, `sprite3d`,
