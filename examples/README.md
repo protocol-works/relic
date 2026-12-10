@@ -30,7 +30,7 @@ examples (`demo`, `geometry`, `hello`, `hero`) render directly through `GpuConte
 | [`hello`](hello/src/main.rs) | Minimal standalone headless `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF key-light shadows, and 3D `RibbonCurve` trails) written to PNG | `GpuContext::headless`, `OffscreenTarget`, `Scene`, `Mesh`, `StandardMaterial`, `RibbonCurve`, `PerspectiveCamera`, `Renderer::render` | `cargo run -p relic-example-hello --release -- --out target/hello.png` |
 | [`geometry`](geometry/src/main.rs) | Headless gallery of GPU-free procedural geometry: a beveled 5-point star, a chamfered gear plate with six bridged holes, a hollow lathed goblet, a seamless closed tube along a custom trefoil-knot `Curve`, a cubic-Bézier heart with an 8-segment rounded bevel, and a rounded rail swept along a Catmull-Rom spline on parallel-transport frames (`--yaw` orbits the camera). `--font Font.ttf [--text TITLE]` adds a beveled extruded title and a signed-distance-field caption per exhibit from any TrueType font | `Curve`, `CatmullRomCurve3`, `QuadraticBezierCurve2`, `Path2D`, `Shape2D`, `ShapeGeometry`, `ExtrudeGeometry`, `ExtrudeOptions`, `Bevel`, `TubeGeometry`, `LatheGeometry`, `Font`, `TextGeometry`, `TextOptions`, `SdfFontAtlas`, `SdfTextGeometry` | `cargo run -p relic-example-geometry --release -- --out target/geometry.png` |
 | [`hero`](hero/src/main.rs) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` triggers a 3D blast + underdamped `SpringValue` shockwave) | `RelicSculpture`, `Scene::pick_screen`, `Renderer`, `OffscreenTarget::read_rgba` | `cargo run -p relic-example-hero --release -- --pulse --out target/hero-pulse.png` |
-| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
+| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), the `FeatureScene` registry and scene catalog, raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
 | [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | Self-contained `--release` Retina (`2560×1440` 4× MSAA + HDR `EffectComposer`) GPU & CPU benchmark suite reporting median, mean, and p90 `ms/frame`, `us/step`, and `ns/ray` across PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, and 10k-ray SAH `Bvh` | `EffectComposer`, `Renderer`, `PointsPass`, `GpuParticleSystem`, `GpuSpringCloth`, `PhysicsWorld`, `Bvh` | `cargo run -p relic-render --example bench_engine --features compute --release` |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | Headless glTF export showcase: writes a textured, skinned, morphed, animated `Scene` to `.glb` with `GltfExporter`, loads it back with `parse_glb`, renders original and round trip side by side, and prints their pixel difference | `GltfExporter`, `write_glb`, `parse_glb`, `GltfAsset::instantiate_animated_into`, `AnimationMixer`, `encode_png` | `cargo run -p relic-render --example glb_round_trip --release -- --out target/glb_round_trip.png` |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | Headless `.ply` / `.splat` viewer: a `.ply` with faces renders as a lit mesh, one without as a colored point cloud, and a 3D Gaussian Splatting `.ply` or `.splat` as depth-sorted soft discs; with no file it writes one of each in a different encoding, reads them back, and renders them side by side | `parse_ply`, `PlyAsset::to_meshes` / `to_points`, `parse_ply_splats`, `parse_splat`, `GaussianSplatCloud::to_points`, `SplatDepthSorter` | `cargo run -p relic-render --example ply_viewer --release -- [FILE] --out target/ply_viewer.png` |
@@ -87,3 +87,27 @@ is Rune's native full-window snapshot flag directly.
   (`Studio`); **`[` / `]`** steps dynamic lights (`Raycast`), exposure (`PostFX`), skybox blur
   (`Studio`), or wind (`Physics`); **`-` / `=`** steps particle counts; **`F3`** toggles live
   `RenderStats` telemetry.
+
+## Adding a feature scene
+
+Feature scenes are single-topic demos listed under **Features** in the `rune-embed` scene menu.
+Adding one touches the scene crate only; neither host needs a change.
+
+1. Create `scenes/src/feature/<name>.rs` with a type that implements
+   [`FeatureScene`](scenes/src/feature.rs): return its `Scene`, and optionally `step(dt)`,
+   `is_animating()` (return `false` once at rest so the viewport idles), `controls()`, `apply()`,
+   and `readouts()`.
+2. Give it a `const INFO: FeatureInfo` — id (the `--scene` name), title, a two- or three-sentence
+   summary, background color, and home camera.
+3. Add one `FeatureEntry` line to `FEATURES` in [`scenes/src/feature.rs`](scenes/src/feature.rs).
+
+The menu entry, number key (`7`–`9` in registry order), `--scene <id>`, camera framing, and the
+right-hand panel are derived from that. Controls are declared as data (`Control::slider`,
+`toggle`, `choice`, `action`) and arrive back through `apply(id, ControlInput)`.
+[`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
+tests exercise every registered scene and every control it declares, so a new scene is covered
+without new host tests.
+
+Not yet part of the trait: custom cameras, pointer gestures inside the viewport, and scene-owned
+GPU passes. The `winit` `demo` renders feature scenes and binds their number keys but has no
+control panel.

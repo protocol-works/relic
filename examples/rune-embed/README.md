@@ -95,3 +95,9 @@ cargo test --offline --manifest-path examples/rune-embed/Cargo.toml -p relic-run
 See [`examples/README.md`](../README.md) for the complete scene table and interactive keyboard
 controls across **`Sculpture`** (`[1]`), **`Materials`** (`[2]`), **`Raycast`** (`[3]`),
 **`PostFX`** (`[4]`), **`Studio`** (`[5]`), and **`Physics`** (`[6]`).
+
+The scene menu on the left lists those six under **Engine** and every registered feature scene
+under **Features** (`[7]`–`[9]`, or `--scene <id>` such as `--scene primitives`). A feature scene's
+right-hand panel — title, explanation, readouts, and controls — is generated from what the scene
+declares; see [Adding a feature scene](../README.md#adding-a-feature-scene). `--list-scenes` is
+Rune's own list and names the six engine scenes only.

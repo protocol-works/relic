@@ -124,7 +124,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a
   normalized `emissiveFactor` plus that extension, declares every material extension in
   `extensionsUsed`, and exports additive materials as `BLEND` instead of `OPAQUE`.
+- `examples/rune-embed`: the top scene tab bar is replaced by a grouped scene menu on the left
+  (**Engine** / **Features**). Scene menu element keys now follow `--scene` names
+  (`tab-raycast`, `tab-postfx`, `tab-studio`, `tab-physics`).
+- `examples/scenes`: `SceneKind` gains `Feature(FeatureId)`; `SceneKind::home_camera` and
+  `home_camera_with_hud` are no longer `const fn`.
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
+
+### Added — Example scene registry
+
+- `examples/scenes`: `feature` registry of single-topic scenes (`FeatureScene`, `FeatureInfo`,
+  `FEATURES`, `FeatureDeck`) whose controls are declared as data (`Control`, `ControlInput`,
+  `Readout`), a scene `catalog` (`SceneKind::all`, `group`, `name`, `digit`, `from_digit`,
+  `SceneGroup`), `CameraPreset::beside_hud`, and a first registry scene, **Primitives**
+  (`--scene primitives`, `[7]`).
+- `examples/rune-embed`: right-hand panel generated from a feature scene's explanation, readouts,
+  and controls. `examples/demo` renders feature scenes on `[7]`–`[9]`.
 
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
 

@@ -4,6 +4,8 @@
 use relic_core::glam::{Mat4, Vec2, Vec3};
 use relic_core::{Camera, Frustum, Geometry, Scene, transform_aabb};
 
+use crate::catalog::SceneGroup;
+use crate::feature::FeatureId;
 use crate::materials::MATERIALS_BG_HEX;
 use crate::sculpture::RELIC_BG_HEX;
 use crate::tier1_lab::TIER1_BG_HEX;
@@ -32,6 +34,35 @@ pub struct CameraPreset {
     pub fov_y: f32,
 }
 
+impl CameraPreset {
+    /// This framing moved aside for a host with a scene menu on the left and a wider control
+    /// panel on the right: the subject shifts left of center and the camera backs off so it
+    /// still fits between them.
+    #[must_use]
+    pub fn beside_hud(self) -> Self {
+        self.shifted(1.2, 0.055)
+    }
+
+    /// This framing moved aside for a host with a scene menu on the left: the subject shifts a
+    /// little right and the camera backs off so nothing at the left edge sits under the menu.
+    #[must_use]
+    pub fn beside_menu(self) -> Self {
+        self.shifted(1.07, -0.034)
+    }
+
+    /// Scales the distance and slides the focus along camera right by `slide × distance`
+    /// (positive moves the subject left on screen).
+    fn shifted(self, distance_scale: f32, slide: f32) -> Self {
+        let distance = self.distance * distance_scale;
+        let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        Self {
+            focus: self.focus + right * (distance * slide),
+            distance,
+            ..self
+        }
+    }
+}
+
 /// Active interactive showcase scene shared across `examples/demo` and `examples/rune-embed`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SceneKind {
@@ -48,6 +79,8 @@ pub enum SceneKind {
     Tier3Studio,
     /// Scene 6 (`Physics`): deterministic `PhysicsWorld` rigid bodies & joints plus opt-in 1,048,576 zero-copy WebGPU compute particles & PBD spring cloth.
     Tier4Arena,
+    /// A single-topic scene from the [feature registry](crate::feature::FEATURES).
+    Feature(FeatureId),
 }
 
 impl SceneKind {
@@ -62,7 +95,12 @@ impl SceneKind {
             "4" | "postfx" | "animation" | "tier2" | "tier-2" => Some(Self::Tier2Lab),
             "5" | "studio" | "ibl" | "tier3" | "tier-3" => Some(Self::Tier3Studio),
             "6" | "physics" | "arena" | "compute" | "tier4" | "tier-4" => Some(Self::Tier4Arena),
-            _ => None,
+            // Feature scenes: `7`–`9` by position, or their registry id.
+            other => other
+                .parse::<u32>()
+                .ok()
+                .and_then(Self::from_digit)
+                .or_else(|| FeatureId::parse(other).map(Self::Feature)),
         }
     }
 
@@ -75,6 +113,7 @@ impl SceneKind {
             Self::Tier2Lab => "PostFX",
             Self::Tier3Studio => "Studio",
             Self::Tier4Arena => "Physics",
+            Self::Feature(id) => id.info().title,
         }
     }
 
@@ -87,18 +126,29 @@ impl SceneKind {
             Self::Tier2Lab => TIER2_BG_HEX,
             Self::Tier3Studio => TIER3_BG_HEX,
             Self::Tier4Arena => TIER4_BG_HEX,
+            Self::Feature(id) => id.info().background_hex,
         }
     }
 
     /// Default home camera preset (unified 1:1 for [`Self::Sculpture`] and [`Self::Tier1Lab`]).
-    pub const fn home_camera(self) -> CameraPreset {
+    pub fn home_camera(self) -> CameraPreset {
         self.home_camera_with_hud(false)
     }
 
-    /// Home camera preset, optionally leaving right-hand gutter space for `rune-embed`'s floating
-    /// Material Studio card in [`Self::Materials`] while keeping [`Self::Sculpture`] and
-    /// [`Self::Tier1Lab`] 1:1 identical across full-bleed `demo` and `rune-embed`.
-    pub const fn home_camera_with_hud(self, right_hud_card: bool) -> CameraPreset {
+    /// Home camera preset. With `hud` set it leaves room for `rune-embed`'s floating panels: the
+    /// scene menu on the left ([`CameraPreset::beside_menu`]) and the scene's card on the right.
+    pub fn home_camera_with_hud(self, hud: bool) -> CameraPreset {
+        let preset = self.full_bleed_or_card_home(hud);
+        if hud && self.group() == SceneGroup::Engine {
+            preset.beside_menu()
+        } else {
+            preset
+        }
+    }
+
+    /// The framing before the scene menu is accounted for: full-bleed, or shifted for the scene's
+    /// right-hand card. Feature scenes apply both panels at once via [`CameraPreset::beside_hud`].
+    fn full_bleed_or_card_home(self, right_hud_card: bool) -> CameraPreset {
         match self {
             Self::Sculpture => CameraPreset {
                 focus: Vec3::new(0.0, -0.26, -0.35),
@@ -162,6 +212,8 @@ impl SceneKind {
                 distance: 13.8,
                 fov_y: 0.55,
             },
+            Self::Feature(id) if right_hud_card => id.info().home.beside_hud(),
+            Self::Feature(id) => id.info().home,
         }
     }
 }
