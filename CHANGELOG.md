@@ -11,11 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `relic-core` & `relic-render` (automatic mipmaps, opt-in anisotropy): `TextureFilter::Linear`
   textures are now uploaded with a full mip chain and sampled trilinearly, removing Moiré aliasing
-  on minified and grazing-angle surfaces (about `33%` more GPU memory per texture). A blit-based
+  on minified and grazing-angle surfaces (about a third more GPU memory for a square texture). SDF font atlases opt out. A render-pass
   `MipGenerator` builds missing levels on upload with render passes only (`wgpu::Features::empty()`,
-  no compute or storage textures) and averages sRGB color in linear light. `Texture2D` gains
+  no compute or storage textures) and averages sRGB color in linear light with an area-weighted box filter, exact for odd sizes too. `Texture2D` gains
   `with_mip_levels` / `try_with_mip_levels` (precomputed chains, uploaded as-is),
-  `with_cpu_mipmaps` (deterministic CPU box filter), `with_generate_mipmaps(false)` (opt out), and
+  `with_cpu_mipmaps` (the same filter on the CPU, rebuilt when `with_srgb` changes), `with_generate_mipmaps(false)` (opt out), and
   `with_anisotropy(1..=16)` (default `1`, off; limited to adapter support). `GpuTextureDesc` gains
   `with_mip_level_count` / `with_full_mip_chain` / `with_anisotropy`, and `GpuTexture2D` gains
   `write_mip_level`. `TextureFilter::Nearest` textures and directly constructed `GpuTexture2D`s keep

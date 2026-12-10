@@ -13,7 +13,9 @@ use crate::texture::{GpuTexture2D, MipGenerator};
 ///
 /// Each texture is uploaded once, on first use, together with its mip chain: stored levels are
 /// copied as-is and missing ones are rendered by the shared [`MipGenerator`], whose pipelines are
-/// compiled the first time a mipmapped texture is uploaded.
+/// compiled the first time a mipmapped texture is uploaded. Like the renderer's other lazily
+/// created passes, the generator belongs to one renderer, so each viewport of a pool compiles its
+/// own on first use.
 #[derive(Debug, Default)]
 pub(super) struct TextureCache {
     pub(super) map: HashMap<u64, Cached<GpuTexture2D>>,
