@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Curves, 2D Shapes & Swept / Extruded Geometry
+
+- `relic-core` (GPU-free, `glam`-only): parametric `Curve<V>` trait (`Curve2` / `Curve3`) with
+  `LineCurve`, `QuadraticBezierCurve`, `CubicBezierCurve`, `CatmullRomCurve` (centripetal / chordal
+  / uniform, open or closed), `EllipseCurve`, composite `CurvePath`, `ArcLengthTable` arc-length
+  parameterization (`point_at`, `spaced_points`), and twist-free parallel-transport `CurveFrames`.
+- `Path2D` pen commands (`move_to`, `line_to`, `quadratic_to`, `cubic_to`, `arc`, `ellipse`,
+  `spline_through`, `close`) and `Shape2D` outlines with holes (`rect`, `rounded_rect`, `circle`,
+  `ellipse`, `regular_polygon`, `star`), triangulated by a boundary-conforming, spatially indexed
+  ear-clipping `triangulate_polygon` (`ShapePoints`, `ShapeGeometry`, `shape_mesh`).
+- `ExtrudeGeometry` / `extrude_mesh` (depth extrusion with `ExtrudeOptions`: `Bevel` chamfers or
+  rounded rims and crease-angle smooth/hard normals), `ExtrudeGeometry::along` /
+  `extrude_along_mesh` (`SweepOptions`: sweep along any `Curve3`, open-capped or closed),
+  `TubeGeometry` / `tube_mesh` (`TubeOptions`), and `LatheGeometry` / `lathe_mesh`
+  (`LatheOptions`) — `MeshData` with `0..=1` UVs, outward winding, and `Bvh` picking; closed solids
+  are watertight for well-formed shapes (holes inside the outline, touching nothing).
+- Builders fit `MeshData`'s `u16` index budget by lowering their own resolution (steps, bevel
+  segments, then outline detail, or hole detail and the smallest holes when the holes are what
+  fills the budget) instead of failing, and clamp oversized segment counts
+  (`MAX_CURVE_SEGMENTS`). `triangulate_polygon` does not bound its work on outlines that cross
+  or touch themselves: see its module docs for measured costs and limits.
+- `examples/geometry` (`just geometry`): headless gallery of the new shapes rendered to PNG.
+
 ### Changed
 
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
