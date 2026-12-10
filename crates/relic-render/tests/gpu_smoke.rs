@@ -881,6 +881,95 @@ fn texture_maps_drive_albedo_normal_roughness_and_emissive_at_1x_and_4x_msaa() {
 
 // --- 4b. Sprites ------------------------------------------------------------------------------
 
+const GRAZING_FRAME: (u32, u32) = (256, 144);
+
+/// Renders a large floor tiled with a fine black-and-white checker, seen from just above it so the
+/// far half of the frame minifies the texture heavily.
+fn grazing_checker_floor(gpu: &GpuContext, checker: Texture2D) -> Frame {
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let id = scene.add_texture(checker);
+    scene.add(Mesh::new(
+        PlaneGeometry::new(60.0, 60.0),
+        StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 1.0)
+            .with_map(id)
+            .with_uv_scale(24.0, 24.0),
+    ));
+    let (w, h) = GRAZING_FRAME;
+    let cam = PerspectiveCamera::new(0.9, w as f32 / h as f32, 0.1, 200.0)
+        .look_at(Vec3::new(0.0, 1.2, 6.0), Vec3::new(0.0, 0.0, -6.0))
+        .into_camera();
+    render_frame(gpu, &scene, &cam, GRAZING_FRAME, 1)
+}
+
+#[test]
+fn mipmaps_remove_grazing_angle_moire_and_anisotropy_keeps_the_floor_sharp() {
+    let Some(gpu) = gpu() else { return };
+    let checker = || Texture2D::checkerboard(256, 16, 0xffffff, 0x000000);
+    // Luma contrast of three floor bands: far (just below the horizon, where one pixel covers many
+    // checker cells), middle, and near (where a cell is several pixels wide).
+    let far = |f: &Frame| luma_std_dev(&f.region(0, 64, 256, 80));
+    let mid = |f: &Frame| luma_std_dev(&f.region(0, 84, 256, 100));
+    let near = |f: &Frame| luma_std_dev(&f.region(0, 128, 256, 144));
+
+    let single = grazing_checker_floor(&gpu, checker().with_generate_mipmaps(false));
+    let mipped = grazing_checker_floor(&gpu, checker());
+    let cpu_mipped = grazing_checker_floor(&gpu, checker().with_cpu_mipmaps());
+    let anisotropic = grazing_checker_floor(&gpu, checker().with_anisotropy(16));
+
+    // One mip level: undersampled cells flicker between black and white all the way to the horizon.
+    assert!(
+        far(&single) > 60.0,
+        "a single-level checker should alias in the distance (std dev {})",
+        far(&single)
+    );
+    // Default upload: the distant floor settles to flat gray while the near floor stays crisp.
+    assert!(
+        far(&mipped) < 6.0,
+        "generated mipmaps must remove distant Moiré (std dev {} vs {} with one level)",
+        far(&mipped),
+        far(&single)
+    );
+    assert!(
+        near(&mipped) > 70.0,
+        "mipmaps must not blur the near floor (std dev {})",
+        near(&mipped)
+    );
+    // A CPU-built chain is uploaded as-is and renders the same as the GPU-generated one.
+    assert!(
+        (far(&cpu_mipped) - far(&mipped)).abs() < 2.0
+            && (mid(&cpu_mipped) - mid(&mipped)).abs() < 4.0,
+        "precomputed and generated chains should agree ({} vs {} mid-floor)",
+        mid(&cpu_mipped),
+        mid(&mipped)
+    );
+
+    // Anisotropic filtering keeps more checker detail than trilinear filtering at grazing angles
+    // without bringing the aliasing back. Adapters without support fall back to trilinear.
+    let supported = gpu
+        .adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+    assert!(
+        far(&anisotropic) < far(&single) * 0.5,
+        "anisotropic filtering must stay alias-free (std dev {} vs {})",
+        far(&anisotropic),
+        far(&single)
+    );
+    if supported {
+        assert!(
+            mid(&anisotropic) > mid(&mipped) * 1.3,
+            "16x anisotropy should resolve more mid-floor detail ({} vs {} trilinear)",
+            mid(&anisotropic),
+            mid(&mipped)
+        );
+    } else {
+        assert!((mid(&anisotropic) - mid(&mipped)).abs() < 2.0);
+    }
+}
+
 #[test]
 fn sprites_render_textured_glow_and_solid_billboards_at_1x_and_4x_msaa() {
     let Some(gpu) = gpu() else { return };
