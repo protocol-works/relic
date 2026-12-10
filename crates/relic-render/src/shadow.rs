@@ -314,8 +314,7 @@ pub(crate) fn record_depth_clear_pass(
 #[derive(Debug)]
 pub struct ShadowAtlas {
     size: u32,
-    _atlas_texture: wgpu::Texture,
-    atlas_view: wgpu::TextureView,
+    atlas: Option<(wgpu::Texture, wgpu::TextureView)>,
     _dummy_texture: wgpu::Texture,
     dummy_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -327,23 +326,39 @@ impl ShadowAtlas {
     /// `device.limits().max_texture_dimension_2d.min(SHADOW_ATLAS_SIZE).max(1024)`), its `1 × 1`
     /// dummy depth texture, and its hardware PCF comparison sampler.
     pub fn new(device: &wgpu::Device) -> Self {
+        let dim = Self::default_dim(device);
+        Self::with_size(device, dim)
+    }
+
+    /// Creates a [`ShadowAtlas`] that defers allocating the `4096 × 4096` (`64 MiB`) depth atlas
+    /// texture until [`Self::ensure_atlas`] is called (allocating only the `1 × 1` dummy depth
+    /// texture and PCF sampler upfront).
+    pub fn new_lazy(device: &wgpu::Device) -> Self {
+        let dim = Self::default_dim(device);
+        Self::with_size_inner(device, dim, false)
+    }
+
+    fn default_dim(device: &wgpu::Device) -> u32 {
         let max_dim = device.limits().max_texture_dimension_2d;
-        let dim = if max_dim <= 1024 {
+        if max_dim <= 1024 {
             max_dim
         } else {
             max_dim.min(SHADOW_ATLAS_SIZE)
-        };
-        Self::with_size(device, dim)
+        }
     }
 
     /// Allocates a square `size × size` [`ShadowAtlas`] (`size` is clamped to `>= 2` and
     /// `<= device.limits().max_texture_dimension_2d`, rounded up to an even pixel count).
     pub fn with_size(device: &wgpu::Device, size: u32) -> Self {
+        Self::with_size_inner(device, size, true)
+    }
+
+    fn with_size_inner(device: &wgpu::Device, size: u32, allocate_atlas: bool) -> Self {
         let max_dim = device.limits().max_texture_dimension_2d.max(2);
         let clamped = size.clamp(2, max_dim);
         let even_size = (clamped + (clamped & 1)).min(max_dim);
-        let (atlas_texture, atlas_view) =
-            create_depth_texture(device, "relic-shadow-atlas", even_size);
+        let atlas =
+            allocate_atlas.then(|| create_depth_texture(device, "relic-shadow-atlas", even_size));
         let (dummy_texture, dummy_view) = create_depth_texture(device, "relic-shadow-dummy", 1);
         let sampler = create_shadow_comparison_sampler(device);
 
@@ -355,13 +370,35 @@ impl ShadowAtlas {
 
         Self {
             size: even_size,
-            _atlas_texture: atlas_texture,
-            atlas_view,
+            atlas,
             _dummy_texture: dummy_texture,
             dummy_view,
             sampler,
             dummy_init_cmd,
         }
+    }
+
+    /// Allocates the full `size × size` depth atlas texture if it is not currently resident.
+    pub fn ensure_atlas(&mut self, device: &wgpu::Device) {
+        if self.atlas.is_none() {
+            self.atlas = Some(create_depth_texture(
+                device,
+                "relic-shadow-atlas",
+                self.size,
+            ));
+        }
+    }
+
+    /// Releases the `size × size` depth atlas texture (e.g. `64 MiB` at `4096 × 4096`) while
+    /// preserving the `1 × 1` dummy depth texture and PCF comparison sampler.
+    pub fn release_atlas(&mut self) {
+        self.atlas = None;
+    }
+
+    /// Returns `true` if the full `size × size` depth atlas texture is currently allocated on GPU.
+    #[inline]
+    pub fn has_atlas(&self) -> bool {
+        self.atlas.is_some()
     }
 
     /// Submits the one-time `1.0` depth clear for [`Self::dummy_view`] if not yet flushed.
@@ -385,10 +422,10 @@ impl ShadowAtlas {
         self.size
     }
 
-    /// 2D view of the full shadow atlas texture.
+    /// 2D view of the full shadow atlas texture (or [`Self::dummy_view`] when lazy-unallocated).
     #[inline]
     pub fn view(&self) -> &wgpu::TextureView {
-        &self.atlas_view
+        self.atlas.as_ref().map_or(&self.dummy_view, |(_, v)| v)
     }
 
     /// 2D view of the `1 × 1` `1.0`-cleared dummy depth texture for zero-shadow scenes.
@@ -397,13 +434,14 @@ impl ShadowAtlas {
         &self.dummy_view
     }
 
-    /// Returns [`Self::dummy_view`] when `active_count == 0`, otherwise [`Self::view`].
+    /// Returns [`Self::dummy_view`] when `active_count == 0` (or atlas is unallocated), otherwise
+    /// [`Self::view`].
     #[inline]
     pub fn view_for_count(&self, active_count: usize) -> &wgpu::TextureView {
         if active_count == 0 {
             &self.dummy_view
         } else {
-            &self.atlas_view
+            self.view()
         }
     }
 
@@ -467,7 +505,7 @@ impl ShadowAtlas {
             label: Some("relic-shadow-atlas-pass"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.atlas_view,
+                view: self.view(),
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,

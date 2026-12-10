@@ -2346,7 +2346,7 @@ fn tier34_decal_projection_and_rigid_body_physics_sync_render() {
 
 #[test]
 fn viewport_pool_renders_and_blits_two_declarative_slots_side_by_side() {
-    use relic_core::{SceneReconciler, mesh3d, scene3d};
+    use relic_core::SceneHost;
     use relic_render::{PostProcessConfig, RenderStats, ViewportPool};
 
     let Some(gpu) = gpu() else { return };
@@ -2359,39 +2359,35 @@ fn viewport_pool_renders_and_blits_two_declarative_slots_side_by_side() {
     let (slot_w, slot_h) = (96_u32, 96_u32);
     let (surf_w, surf_h) = (slot_w * 2, slot_h);
 
-    let mut left_rec = SceneReconciler::<()>::new();
-    left_rec.set_viewport_size(slot_w as f32, slot_h as f32);
-    let (left_scene, left_cam) = left_rec.reconcile(
-        scene3d()
-            .background(0x000000)
-            .perspective_look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 0.75)
-            .child(mesh3d(
-                "crimson-orb",
-                SphereGeometry::new(0.95, 32),
-                StandardMaterial::emissive_hex(0xff2020, 2.0),
-            )),
-    );
+    let mut left_host = SceneHost::<()>::new();
+    left_host.set_viewport_size(slot_w as f32, slot_h as f32);
+    let (left_scene, left_cam) = left_host.init_with(|cx| {
+        cx.set_background(0x000000);
+        cx.perspective_look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 0.75);
+        cx.upsert_mesh(
+            "crimson-orb",
+            SphereGeometry::new(0.95, 32),
+            StandardMaterial::emissive_hex(0xff2020, 2.0),
+        );
+    });
 
-    let mut right_rec = SceneReconciler::<()>::new();
-    right_rec.set_viewport_size(slot_w as f32, slot_h as f32);
-    let (right_scene, right_cam) = right_rec.reconcile(
-        scene3d()
-            .background(0x000000)
-            .perspective_look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 0.75)
-            .child(mesh3d(
-                "cobalt-cube",
-                BoxGeometry::cube(1.5),
-                StandardMaterial::emissive_hex(0x0828ff, 1.4),
-            ))
-            .child(
-                mesh3d(
-                    "cyan-pedestal",
-                    BoxGeometry::new(1.8, 0.25, 1.8),
-                    StandardMaterial::obsidian(),
-                )
-                .xyz(0.0, -1.0, 0.0),
-            ),
-    );
+    let mut right_host = SceneHost::<()>::new();
+    right_host.set_viewport_size(slot_w as f32, slot_h as f32);
+    let (right_scene, right_cam) = right_host.init_with(|cx| {
+        cx.set_background(0x000000);
+        cx.perspective_look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 0.75);
+        cx.upsert_mesh(
+            "cobalt-cube",
+            BoxGeometry::cube(1.5),
+            StandardMaterial::emissive_hex(0x0828ff, 1.4),
+        );
+        cx.upsert_mesh(
+            "cyan-pedestal",
+            BoxGeometry::new(1.8, 0.25, 1.8),
+            StandardMaterial::obsidian(),
+        )
+        .set_xyz(0.0, -1.0, 0.0);
+    });
 
     let dst = OffscreenTarget::new(
         &gpu.device,
@@ -2518,13 +2514,39 @@ fn viewport_pool_renders_and_blits_two_declarative_slots_side_by_side() {
     );
     gpu.queue.submit([enc2.finish()]);
     assert_eq!(pool.total_stats().instances, 1);
+    assert_eq!(pool.active_target_count(), 2);
     pool.evict_unused(0);
-    assert_eq!(pool.slot_count(), 1);
-    assert!(pool.has_slot(1) && !pool.has_slot(2));
+    // Idle eviction releases slot 2's screen-sized offscreen targets while keeping both slots'
+    // compiled pipelines warm in the pool.
+    assert_eq!(pool.slot_count(), 2);
+    assert_eq!(pool.active_target_count(), 1);
+    assert!(pool.has_slot(1) && pool.has_slot(2));
+    assert!(pool.has_slot_targets(1) && !pool.has_slot_targets(2));
+    assert!(
+        pool.viewport(2)
+            .is_some_and(|vp| vp.target().is_none() && !vp.has_targets())
+    );
+
+    // Re-encoding evicted slot 2 reallocates its targets cleanly using the warm pipelines.
+    let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+    pool.encode_slot(
+        2,
+        &gpu.device,
+        &gpu.queue,
+        &mut enc3,
+        right_scene,
+        &right_cam,
+        (slot_w, slot_h),
+        dst_format,
+    );
+    gpu.queue.submit([enc3.finish()]);
+    assert_eq!(pool.active_target_count(), 2);
+    assert!(pool.has_slot_targets(2));
 
     // release_gpu drops all GPU viewports cleanly.
     pool.release_gpu();
     assert_eq!(pool.slot_count(), 0);
+    assert_eq!(pool.active_target_count(), 0);
     assert_eq!(pool.slot_stats(1), None);
     assert_eq!(pool.total_stats(), RenderStats::default());
 }
