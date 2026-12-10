@@ -15,7 +15,7 @@
 //! |--------|-------|------|
 //! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
+//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -362,7 +362,8 @@ pub mod prelude {
         Renderer, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADOW_ATLAS_SIZE, SceneLighting,
         SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass,
         ShadowTile, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass, SkyboxParams,
-        SkyboxPass, SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, TRANSMISSION_GRAB_MIPS,
+        SkyboxPass, SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, SplatUniforms,
+        SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, TRANSMISSION_GRAB_MIPS,
         TargetFormats, ToneMapping, TransmissionGrabChain, VatCarrierKey, VatMeshPass, VatUniforms,
         ViewportPool, csm_directional_matrices, directional_shadow_matrix,
         point_light_shadow_matrices, push_polyline_ribbon, push_ribbon, push_transformed_segments,
