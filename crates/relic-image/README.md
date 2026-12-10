@@ -30,10 +30,16 @@ let normal = Texture2D::from_image_bytes(&std::fs::read("normal.jpg")?)?.with_sr
 * `#![forbid(unsafe_code)]`. PNG uses the [`png`](https://crates.io/crates/png) crate and JPEG uses
   [`zune-jpeg`](https://crates.io/crates/zune-jpeg) with its SIMD features disabled, the
   configuration in which both crates forbid `unsafe` in their own code.
-* Malformed, truncated, or unsupported files return `ImageError`. The test suite decodes every
-  prefix and every single-byte corruption of its fixtures to check that nothing panics.
+* Malformed, truncated, or unsupported files return `ImageError`. A JPEG without an end-of-image
+  marker counts as truncated. No input is known to make decoding panic: the test suite cuts its
+  fixtures short at every length and flips bytes throughout them, with PNG checksums repaired so
+  the damage reaches the chunk parsers.
 * `DecodeLimits` caps the decoded size before any pixel buffer is allocated (`8192 × 8192` pixels
-  by default); use the `*_with_limits` functions to change it.
+  by default); use the `*_with_limits` functions to change it. Within the cap, memory follows the
+  size a file declares, and a few kilobytes can validly declare the full cap. Peak memory while
+  decoding is two to three times the decoded RGBA8 size, up to about `700 MiB` at the default cap,
+  so lower the cap for untrusted files.
+* Gamma, color-profile and EXIF orientation metadata is ignored.
 
 The `relic` facade re-exports this crate as `relic::image` (and its main items in
 `relic::prelude`) behind its opt-in `image` feature.

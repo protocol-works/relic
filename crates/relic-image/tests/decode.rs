@@ -37,6 +37,70 @@ fn encode_png(
     out
 }
 
+/// CRC-32 of a PNG chunk's type and data.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0_u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+/// Rewrites every chunk CRC of a PNG, so that a deliberately damaged chunk still reaches the
+/// decoder's parsing code instead of being dropped at the checksum.
+fn repair_png_crcs(png: &mut [u8]) {
+    let mut at = 8;
+    while let Some(length) = png.get(at..at + 4) {
+        let length = u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize;
+        let end = at + 8 + length;
+        if end + 4 > png.len() {
+            break;
+        }
+        let crc = crc32(&png[at + 4..end]);
+        png[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        at = end + 4;
+    }
+}
+
+/// A PNG assembled from raw chunks, for layouts no encoder writes.
+fn png_from_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    for (kind, data) in chunks {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(*kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0; 4]);
+    }
+    repair_png_crcs(&mut out);
+    out
+}
+
+/// Every JPEG fixture. They were written by Pillow 11 (libjpeg-turbo) from the `16 × 16` gradient
+/// of [`gradient_pixel`] with `quality=95`: `baseline` and `progressive` with `subsampling=0`,
+/// `420` with `subsampling=2`, `gray` from the luma channel, and `cmyk` from the image converted
+/// to CMYK. `poster-progressive` is `demo/relic-poster.png` resized to `640 × 360`.
+const JPEG_FIXTURES: [(&str, &[u8]); 6] = [
+    ("baseline", include_bytes!("fixtures/gradient-baseline.jpg")),
+    (
+        "progressive",
+        include_bytes!("fixtures/gradient-progressive.jpg"),
+    ),
+    ("420", include_bytes!("fixtures/gradient-420.jpg")),
+    ("gray", include_bytes!("fixtures/gradient-gray.jpg")),
+    ("cmyk", include_bytes!("fixtures/gradient-cmyk.jpg")),
+    ("poster", include_bytes!("fixtures/poster-progressive.jpg")),
+];
+
+/// Offset of the first start-of-frame segment of a JPEG.
+fn frame_header(jpeg: &[u8]) -> usize {
+    jpeg.windows(2)
+        .position(|pair| pair[0] == 0xff && matches!(pair[1], 0xc0 | 0xc2))
+        .expect("frame header")
+}
+
 /// The `16 × 16` gradient the JPEG fixtures were encoded from.
 fn gradient_pixel(x: u32, y: u32) -> [u8; 3] {
     [(x * 16 + 8) as u8, (y * 16 + 8) as u8, 128]
@@ -255,6 +319,7 @@ fn format_is_sniffed_from_magic_bytes_and_unknown_data_is_rejected() {
         ImageFormat::from_mime(" Image/JPEG "),
         Some(ImageFormat::Jpeg)
     );
+    assert_eq!(ImageFormat::from_mime("IMAGE/Png"), Some(ImageFormat::Png));
     assert_eq!(ImageFormat::from_mime("image/webp"), None);
     assert_eq!(ImageFormat::Png.mime(), "image/png");
 
@@ -270,7 +335,7 @@ fn format_is_sniffed_from_magic_bytes_and_unknown_data_is_rejected() {
 }
 
 #[test]
-fn truncated_and_corrupt_files_return_errors_without_panicking() {
+fn truncated_files_are_rejected() {
     let png = encode_png(
         (8, 8),
         ColorType::Rgba,
@@ -278,32 +343,163 @@ fn truncated_and_corrupt_files_return_errors_without_panicking() {
         &[77; 8 * 8 * 4],
         None,
     );
-    let jpeg: &[u8] = include_bytes!("fixtures/gradient-progressive.jpg");
-
-    // Every prefix of a valid file is either rejected or, once all pixel data is present, decoded
-    // in full (JPEG also tolerates a missing tail); none may panic.
+    // A PNG is only complete once its last data chunk is in; from there on it decodes in full.
     for len in 0..png.len() {
         if let Ok(tex) = decode_png(&png[..len]) {
             assert_eq!(tex.rgba(), &[77; 8 * 8 * 4], "png prefix {len}");
+            assert!(len >= png.len() - 12, "png prefix {len} lacks pixel data");
         }
     }
-    assert!(decode_png(&png[..png.len() / 2]).is_err());
-    for len in 0..jpeg.len() {
-        if let Ok(tex) = decode_jpeg(&jpeg[..len]) {
-            assert_eq!((tex.width(), tex.height()), (16, 16), "jpeg prefix {len}");
-        }
+    for len in 0..INTERLACED_PNG.len() - 12 {
+        assert!(decode_png(&INTERLACED_PNG[..len]).is_err(), "prefix {len}");
     }
-    assert!(decode_jpeg(&jpeg[..40]).is_err());
 
-    // Flipping bytes anywhere in the file must not panic either.
-    for file in [png.as_slice(), jpeg, INTERLACED_PNG] {
-        for i in 0..file.len() {
-            let mut corrupt = file.to_vec();
-            corrupt[i] ^= 0xa5;
-            if let Ok(tex) = decode_image(&corrupt) {
-                assert_eq!(tex.rgba().len(), (tex.width() * tex.height() * 4) as usize);
+    // A JPEG cut anywhere would decode with gray in place of the missing part; it is refused.
+    for (name, jpeg) in JPEG_FIXTURES {
+        let step = if jpeg.len() > 2000 { 499 } else { 1 };
+        for len in (0..jpeg.len()).step_by(step) {
+            assert!(
+                matches!(
+                    decode_image(&jpeg[..len]),
+                    Err(ImageError::Jpeg(_) | ImageError::UnknownFormat)
+                ),
+                "{name} prefix {len} of {}",
+                jpeg.len()
+            );
+        }
+        decode_jpeg(jpeg).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn corrupt_files_never_panic_or_return_a_misshapen_texture() {
+    let palette_png = encode_png(
+        (5, 3),
+        ColorType::Indexed,
+        BitDepth::Two,
+        &[0b0001_1011, 0b0100_0000, 0b1110_0100, 0b1100_0000, 0, 0],
+        Some((&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &[9, 8])),
+    );
+    let rgba_png = encode_png(
+        (8, 8),
+        ColorType::Rgba,
+        BitDepth::Eight,
+        &[77; 8 * 8 * 4],
+        None,
+    );
+    let check = |bytes: &[u8]| {
+        if let Ok(tex) = decode_image(bytes) {
+            assert_eq!(tex.rgba().len(), (tex.width() * tex.height() * 4) as usize);
+        }
+    };
+    // PNG chunks carry checksums, so damage is tried both as it is (caught by the checksum) and
+    // with the checksums repaired (reaching the chunk parsers).
+    for png in [palette_png.as_slice(), &rgba_png, INTERLACED_PNG] {
+        for i in 0..png.len() {
+            for flip in [0x01, 0x80, 0xa5, 0xff] {
+                let mut corrupt = png.to_vec();
+                corrupt[i] ^= flip;
+                check(&corrupt);
+                repair_png_crcs(&mut corrupt);
+                check(&corrupt);
             }
         }
+    }
+    for (_, jpeg) in JPEG_FIXTURES {
+        let step = if jpeg.len() > 2000 { 499 } else { 1 };
+        for i in (0..jpeg.len()).step_by(step) {
+            for flip in [0x01, 0x80, 0xa5, 0xff] {
+                let mut corrupt = jpeg.to_vec();
+                corrupt[i] ^= flip;
+                check(&corrupt);
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_and_transparency_chunks_of_unexpected_length_decode_without_panicking() {
+    // 2 × 1, 8-bit palette indices 0 and 1, stored uncompressed.
+    let header = [0, 0, 0, 2, 0, 0, 0, 1, 8, 3, 0, 0, 0];
+    let data = [
+        0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02,
+    ];
+    let decode = |palette: &[u8], alpha: Option<&[u8]>| {
+        let mut chunks: Vec<(&[u8; 4], &[u8])> = vec![(b"IHDR", &header), (b"PLTE", palette)];
+        if let Some(alpha) = alpha {
+            chunks.push((b"tRNS", alpha));
+        }
+        chunks.push((b"IDAT", &data));
+        chunks.push((b"IEND", &[]));
+        decode_png(&png_from_chunks(&chunks))
+    };
+    let pixels = |tex: Texture2D| [pixel(&tex, 0, 0), pixel(&tex, 1, 0)];
+
+    let whole = decode(&[10, 20, 30, 40, 50, 60], Some(&[7])).expect("valid palette");
+    assert_eq!(pixels(whole), [[10, 20, 30, 7], [40, 50, 60, 255]]);
+
+    // A stray byte after the last whole entry is ignored; index 1 then has no entry and is
+    // opaque black. The `png` crate's own palette expansion panics on this file.
+    if let Ok(tex) = decode(&[10, 20, 30, 40], None) {
+        assert_eq!(pixels(tex), [[10, 20, 30, 255], [0, 0, 0, 255]]);
+    }
+    // More alpha values than palette entries: the extra ones are ignored.
+    if let Ok(tex) = decode(&[10, 20, 30], Some(&[1, 2, 3, 4])) {
+        assert_eq!(pixels(tex), [[10, 20, 30, 1], [0, 0, 0, 255]]);
+    }
+    for palette_len in [0, 1, 2, 5, 767, 768, 769, 771, 1024] {
+        for alpha_len in [0, 1, 255, 256, 257, 600] {
+            let _ = decode(&vec![9; palette_len], Some(&vec![5; alpha_len]));
+        }
+    }
+}
+
+#[test]
+fn a_jpeg_whose_first_component_is_sampled_more_coarsely_is_rejected() {
+    // Encoders give luma the finest sampling. The decoder behind this crate returns wrong pixels
+    // for the reverse and can panic on it, so such a frame is refused up front.
+    let jpeg: &[u8] = include_bytes!("fixtures/gradient-baseline.jpg");
+    let at = frame_header(jpeg);
+    let mut reversed = jpeg.to_vec();
+    // Three bytes per component from offset 10: id, sampling factors, quantization table.
+    assert_eq!(reversed[at + 11], 0x11, "luma is 1x1 in the fixture");
+    reversed[at + 14] = 0x22;
+    reversed[at + 17] = 0x22;
+    let error = decode_jpeg(&reversed).expect_err("coarser luma");
+    assert!(error.to_string().contains("sampling"), "{error}");
+    assert!(image_decoder(&reversed, None).is_none());
+
+    // Finer or equal luma is the normal case and still decodes.
+    decode_jpeg(include_bytes!("fixtures/gradient-420.jpg")).expect("4:2:0");
+}
+
+#[test]
+fn ycck_jpeg_decodes_like_the_reference_decoder() {
+    // The CMYK fixture with its Adobe transform flag switched from 0 (CMYK) to 2 (YCCK), which
+    // makes a decoder read the same data as luma, chroma and black. Expected values are Pillow's.
+    let mut ycck = include_bytes!("fixtures/gradient-cmyk.jpg").to_vec();
+    let adobe = ycck
+        .windows(5)
+        .position(|w| w == b"Adobe")
+        .expect("Adobe segment");
+    assert_eq!(ycck[adobe + 11], 0);
+    ycck[adobe + 11] = 2;
+    let tex = decode_jpeg(&ycck).expect("ycck");
+    for ((x, y), want) in [
+        ((0, 0), [247, 206, 255]),
+        ((15, 0), [7, 0, 220]),
+        ((0, 15), [247, 255, 34]),
+        ((15, 15), [7, 48, 0]),
+        ((8, 8), [119, 122, 105]),
+    ] {
+        let got = pixel(&tex, x, y);
+        for c in 0..3 {
+            assert!(
+                (i32::from(got[c]) - want[c]).abs() <= 6,
+                "({x}, {y}): {got:?} vs {want:?}"
+            );
+        }
+        assert_eq!(got[3], 255);
     }
 }
 
@@ -317,7 +513,8 @@ fn decode_limits_reject_oversized_images_before_decoding() {
         None,
     );
     let jpeg: &[u8] = include_bytes!("fixtures/gradient-baseline.jpg");
-    assert_eq!(DecodeLimits::default().max_pixels, DEFAULT_MAX_PIXELS);
+    assert_eq!(DecodeLimits::default().max_pixels, 8192 * 8192);
+    assert_eq!(DEFAULT_MAX_PIXELS, 67_108_864);
 
     let tight = DecodeLimits::new().with_max_pixels(31);
     assert_eq!(
@@ -342,11 +539,44 @@ fn decode_limits_reject_oversized_images_before_decoding() {
         Err(ImageError::TooLarge { .. })
     ));
 
-    // A header that claims a huge image is refused without allocating its pixels.
-    let mut huge = png.clone();
-    huge[16..20].copy_from_slice(&60_000_u32.to_be_bytes());
-    huge[20..24].copy_from_slice(&60_000_u32.to_be_bytes());
-    assert!(decode_png(&huge).is_err());
+    // A header that claims more pixels than the limit is refused by the limit, and one that
+    // claims more than the file could possibly inflate to is refused as too short; neither
+    // allocates the claimed size.
+    let resized = |side: u32| {
+        let mut forged = png.clone();
+        forged[16..20].copy_from_slice(&side.to_be_bytes());
+        forged[20..24].copy_from_slice(&side.to_be_bytes());
+        repair_png_crcs(&mut forged);
+        decode_png(&forged)
+    };
+    assert_eq!(
+        resized(60_000),
+        Err(ImageError::TooLarge {
+            width: 60_000,
+            height: 60_000,
+            max_pixels: DEFAULT_MAX_PIXELS
+        })
+    );
+    let too_short = resized(8192).expect_err("forged size").to_string();
+    assert!(too_short.contains("too short"), "{too_short}");
+
+    // The pixel limit is the only size limit: a JPEG wider than the decoder's own default cap
+    // of 16384 is judged by its pixel count.
+    let mut wide = jpeg.to_vec();
+    let at = frame_header(&wide);
+    wide[at + 7..at + 9].copy_from_slice(&17_000_u16.to_be_bytes());
+    assert_eq!(
+        decode_jpeg_with_limits(&wide, DecodeLimits::new().with_max_pixels(17_000 * 16 - 1)),
+        Err(ImageError::TooLarge {
+            width: 17_000,
+            height: 16,
+            max_pixels: 17_000 * 16 - 1
+        })
+    );
+    assert!(!matches!(
+        decode_jpeg(&wide),
+        Err(ImageError::TooLarge { .. })
+    ));
 
     let message = decode_png_with_limits(&png, tight)
         .expect_err("limit")
@@ -384,9 +614,23 @@ fn image_decoder_plugs_into_the_gltf_loader_for_embedded_png_and_jpeg() {
         TextureWrap::Repeat,
         TextureFilter::Linear,
     );
+    let normal_tex = builder.add_raw_texture(
+        "Normal",
+        "image/png",
+        encode_png(
+            (1, 1),
+            ColorType::Rgb,
+            BitDepth::Eight,
+            &[128, 128, 255],
+            None,
+        ),
+        TextureWrap::Repeat,
+        TextureFilter::Linear,
+    );
     let material = builder.add_material(
         ImportedMaterial::new("Textured")
             .with_base_color_texture(png_tex)
+            .with_normal_texture(normal_tex, 1.0)
             .with_emissive([1.0, 1.0, 1.0], Some(jpeg_tex)),
     );
     let mesh = builder.add_mesh("Quad", MeshData::unit_plane(), Some(material));
@@ -408,8 +652,15 @@ fn image_decoder_plugs_into_the_gltf_loader_for_embedded_png_and_jpeg() {
     assert_eq!(albedo.filter(), TextureFilter::Nearest);
     let emissive = asset.textures[1].texture.as_ref().expect("jpeg texture");
     assert_eq!((emissive.width(), emissive.height()), (16, 16));
+    // Decoded images start out as sRGB color; the loader marks data maps as linear.
+    assert!(albedo.srgb() && emissive.srgb());
+    let normal = asset.textures[2].texture.as_ref().expect("normal map");
+    assert!(!normal.srgb(), "a normal map must not be gamma-decoded");
+    assert_eq!(pixel(normal, 0, 0), [128, 128, 255, 255]);
 
-    // Anything else is declined so the loader's built-in formats still get their turn.
+    // Anything else is declined so the loader's built-in formats still get their turn; the
+    // declared MIME type never makes non-image bytes decode.
     assert!(image_decoder(b"RGBA....", Some("image/x-rgba8")).is_none());
     assert!(image_decoder(b"not a png", Some("image/png")).is_none());
+    assert!(image_decoder(jpeg, Some("text/plain")).is_some());
 }

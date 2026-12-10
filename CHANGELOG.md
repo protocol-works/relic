@@ -93,15 +93,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - New GPU-free `relic-image` crate decoding **PNG** (every color type and bit depth, palette,
   `tRNS`, Adam7 interlacing) and **JPEG** (baseline and progressive; grayscale, YCbCr, CMYK / YCCK)
-  files into sRGB RGBA8 `Texture2D`s: `decode_png`, `decode_jpeg`, `decode_image` (format from
-  magic bytes), the `Texture2DImageExt` trait (`Texture2D::from_png_bytes` / `from_jpeg_bytes` /
+  files into sRGB RGBA8 `Texture2D`s: `decode_png`, `decode_jpeg`, `decode_image` (format from magic
+  bytes), the `Texture2DImageExt` trait (`Texture2D::from_png_bytes` / `from_jpeg_bytes` /
   `from_image_bytes`), and `image_decoder`, a drop-in `ImageDecoder` for
   `GltfLoadOptions::with_image_decoder` so glTF / GLB files with PNG or JPEG textures load without
   custom code. `#![forbid(unsafe_code)]`, built on `png` and `zune-jpeg` (SIMD features off);
   malformed input returns `ImageError` and `DecodeLimits` caps the decoded size (`8192 × 8192`
   pixels by default) before allocation. `relic-core` stays `glam`-only. Re-exported as
   `relic::image` and in the prelude behind the opt-in `image` feature of `relic`. New
-  `image_textures` example in `relic-render`.
+  `image_textures` example in `relic-render`. Truncated JPEGs (no end-of-image marker) and JPEGs
+  whose first component is sampled more coarsely than another are rejected; palette PNGs with
+  malformed `PLTE` / `tRNS` chunks decode without panicking; `ImageFormat`, `ImageError` and
+  `DecodeLimits` are `#[non_exhaustive]`. Peak memory while decoding is two to three times the
+  decoded RGBA8 size.
 
 ### Changed
 

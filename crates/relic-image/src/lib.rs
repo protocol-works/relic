@@ -24,16 +24,29 @@
 //! ```
 //!
 //! Every decoder returns tightly packed 8-bit RGBA flagged as sRGB color; call
-//! [`relic_core::Texture2D::with_srgb`]`(false)` for data maps such as normals or roughness.
+//! [`relic_core::Texture2D::with_srgb`]`(false)` for data maps such as normals or roughness (the
+//! glTF loaders do this for the maps that need it).
+//!
+//! Color-management and orientation metadata is ignored: PNG `gAMA`, `sRGB`, `cHRM` and `iCCP`
+//! chunks, embedded ICC profiles, and the EXIF orientation of a JPEG. Pixels come out as stored,
+//! in file order.
 //!
 //! ## Safety and untrusted input
 //!
 //! * `#![forbid(unsafe_code)]`, like every Relic crate. PNG uses the `png` crate and JPEG uses
 //!   `zune-jpeg` with its SIMD features disabled, the configuration in which both crates forbid
 //!   `unsafe` in their own code.
-//! * Malformed, truncated, or unsupported files return [`ImageError`]; decoding never panics.
+//! * Malformed, truncated, or unsupported files return [`ImageError`]. A JPEG counts as
+//!   truncated when it has no end-of-image marker; a PNG when its data ends early.
+//! * No input is known to make decoding panic. Two inputs that panic inside the underlying
+//!   crates are rejected up front: PNG palettes are expanded here, and a JPEG whose first
+//!   component is sampled more coarsely than another is refused.
 //! * [`DecodeLimits`] caps the decoded size before any pixel buffer is allocated
-//!   ([`DEFAULT_MAX_PIXELS`] by default), so a small file cannot demand an enormous allocation.
+//!   ([`DEFAULT_MAX_PIXELS`] by default). Within the cap, memory follows the size a file
+//!   declares, not the size of the file: a few kilobytes of PNG or JPEG can validly describe an
+//!   `8192 × 8192` image. Peak memory while decoding is about two to three times the decoded
+//!   RGBA8 size (the decoder's buffer, the RGBA8 copy, and the texture's own storage), so up to
+//!   about `700 MiB` at the default cap. Lower the cap for untrusted files.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,11 +59,12 @@ mod jpeg;
 mod png;
 
 /// Default [`DecodeLimits::max_pixels`]: `67,108,864` pixels (an `8192 × 8192` image, `256 MiB` of
-/// RGBA8).
+/// decoded RGBA8; see the crate docs for the peak while decoding).
 pub const DEFAULT_MAX_PIXELS: u64 = 8192 * 8192;
 
 /// Encoded image container formats this crate decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ImageFormat {
     /// Portable Network Graphics (`image/png`).
     Png,
@@ -93,7 +107,10 @@ impl ImageFormat {
 }
 
 /// Resource limits applied before a decoder allocates its output.
+///
+/// Build one with [`Self::new`] and the `with_*` methods; more limits may be added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct DecodeLimits {
     /// Largest accepted `width * height`, in pixels.
     pub max_pixels: u64,
@@ -124,9 +141,6 @@ impl DecodeLimits {
 
     /// Checks `width × height` against the limit before a decoder allocates its output.
     pub(crate) fn check(self, width: u32, height: u32) -> Result<(), ImageError> {
-        if width == 0 || height == 0 {
-            return Err(ImageError::EmptyImage);
-        }
         if u64::from(width) * u64::from(height) > self.max_pixels {
             return Err(ImageError::TooLarge {
                 width,
@@ -140,15 +154,14 @@ impl DecodeLimits {
 
 /// Why an image could not be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImageError {
-    /// The bytes are not a PNG or JPEG file (unrecognized magic bytes).
+    /// The bytes are not in a format this crate decodes (unrecognized magic bytes).
     UnknownFormat,
     /// The PNG stream is malformed, truncated, or uses an unsupported feature.
     Png(String),
     /// The JPEG stream is malformed, truncated, or uses an unsupported feature.
     Jpeg(String),
-    /// The image declares a zero width or height.
-    EmptyImage,
     /// The image has more pixels than [`DecodeLimits::max_pixels`] allows.
     TooLarge {
         /// Declared width in pixels.
@@ -163,10 +176,9 @@ pub enum ImageError {
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownFormat => write!(f, "unrecognized image format (expected PNG or JPEG)"),
+            Self::UnknownFormat => write!(f, "unrecognized image format"),
             Self::Png(e) => write!(f, "invalid PNG: {e}"),
             Self::Jpeg(e) => write!(f, "invalid JPEG: {e}"),
-            Self::EmptyImage => write!(f, "image has zero width or height"),
             Self::TooLarge {
                 width,
                 height,
@@ -185,7 +197,8 @@ impl std::error::Error for ImageError {}
 ///
 /// Supports every color type and bit depth (palette, grayscale, 16-bit, `tRNS` transparency) and
 /// Adam7 interlacing; 16-bit samples keep their most significant byte. Animated PNGs decode their
-/// first frame.
+/// default image. A palette index past the end of the palette is opaque black. Gamma and color
+/// profile chunks are ignored.
 pub fn decode_png(bytes: &[u8]) -> Result<Texture2D, ImageError> {
     decode_png_with_limits(bytes, DecodeLimits::default())
 }
@@ -198,7 +211,10 @@ pub fn decode_png_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Text
 /// Decodes a baseline or progressive JPEG file into an opaque sRGB RGBA8 [`Texture2D`] with
 /// [`DecodeLimits::default`].
 ///
-/// Grayscale, YCbCr, and CMYK / YCCK sources are converted to RGB; alpha is always `255`.
+/// Grayscale, YCbCr, and CMYK / YCCK sources are converted to RGB; alpha is always `255`. The
+/// EXIF orientation and any ICC profile are ignored. Files without an end-of-image marker are
+/// rejected as truncated, as are 12-bit, lossless and arithmetic-coded files and frames whose
+/// first component is sampled more coarsely than another.
 pub fn decode_jpeg(bytes: &[u8]) -> Result<Texture2D, ImageError> {
     decode_jpeg_with_limits(bytes, DecodeLimits::default())
 }
@@ -231,18 +247,28 @@ pub fn decode_image_with_limits(
 /// [`relic_core::ImageDecoder`] callback for the glTF / GLB loaders
 /// ([`relic_core::GltfLoadOptions::with_image_decoder`]).
 ///
-/// The format is taken from the file's magic bytes; `mime_type` is only a fallback hint, since
-/// exporters frequently mislabel images. Returns `None` for anything that is not a decodable PNG
-/// or JPEG so the loader can fall back to its built-in formats.
-pub fn image_decoder(bytes: &[u8], mime_type: Option<&str>) -> Option<Texture2D> {
-    let format =
-        ImageFormat::sniff(bytes).or_else(|| mime_type.and_then(ImageFormat::from_mime))?;
-    let limits = DecodeLimits::default();
-    match format {
-        ImageFormat::Png => png::decode(bytes, limits),
-        ImageFormat::Jpeg => jpeg::decode(bytes, limits),
-    }
-    .ok()
+/// The format is taken from the file's magic bytes and `mime_type` is ignored, since exporters
+/// frequently mislabel images. Returns `None` for anything that is not a decodable PNG or JPEG so
+/// the loader can fall back to its built-in formats; a corrupt or over-limit file is `None` too,
+/// and the loader then substitutes its placeholder texture without reporting an error.
+///
+/// This callback uses [`DecodeLimits::default`] for each image and does not bound the total
+/// across the images of one file. The loader takes a plain function, so to use other limits pass
+/// your own:
+///
+/// ```
+/// use relic_core::{GltfLoadOptions, Texture2D};
+/// use relic_image::{DecodeLimits, decode_image_with_limits};
+///
+/// fn small_images_only(bytes: &[u8], _mime: Option<&str>) -> Option<Texture2D> {
+///     let limits = DecodeLimits::new().with_max_pixels(2048 * 2048);
+///     decode_image_with_limits(bytes, limits).ok()
+/// }
+/// let options = GltfLoadOptions::new().with_image_decoder(small_images_only);
+/// # let _ = options;
+/// ```
+pub fn image_decoder(bytes: &[u8], _mime_type: Option<&str>) -> Option<Texture2D> {
+    decode_image(bytes).ok()
 }
 
 /// Adds encoded-image constructors to [`Texture2D`].
