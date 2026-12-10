@@ -2,11 +2,15 @@
 
 use std::sync::mpsc;
 
-use crate::context::{RenderError, TargetFormats};
+use crate::context::{DEPTH_FORMAT, RenderError, TargetFormats};
 
-/// A color + depth target. With `samples > 1` it renders into a multisampled texture and
-/// resolves into [`Self::resolve_view`], which can be sampled (e.g. by [`crate::BlitPass`])
-/// or read back with [`Self::read_rgba`].
+/// A color (+ optional depth) render target.
+///
+/// With `samples > 1` it renders into a multisampled texture and resolves into
+/// [`Self::resolve_view`], which can be sampled (e.g. by [`crate::BlitPass`]) or read back with
+/// [`Self::read_rgba`]. When constructed via [`Self::new_color_only`], only the single-sample
+/// resolved color texture is allocated — eliminating redundant `4×` MSAA color and depth buffers
+/// when an HDR [`crate::EffectComposer`] renders into its own MSAA target first.
 #[derive(Debug)]
 pub struct OffscreenTarget {
     width: u32,
@@ -15,12 +19,11 @@ pub struct OffscreenTarget {
     msaa_view: Option<wgpu::TextureView>,
     resolve_texture: wgpu::Texture,
     resolve_view: wgpu::TextureView,
-    depth_texture: wgpu::Texture,
-    depth_view: wgpu::TextureView,
+    depth: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl OffscreenTarget {
-    /// Allocates a `width × height` target (each side clamped to at least 1).
+    /// Allocates a `width × height` color + depth target (each side clamped to at least 1).
     pub fn new(device: &wgpu::Device, width: u32, height: u32, formats: TargetFormats) -> Self {
         let (width, height) = (width.max(1), height.max(1));
         let size = wgpu::Extent3d {
@@ -73,8 +76,49 @@ impl OffscreenTarget {
             msaa_view,
             resolve_texture,
             resolve_view,
-            depth_texture,
-            depth_view,
+            depth: Some((depth_texture, depth_view)),
+        }
+    }
+
+    /// Allocates a lightweight `1×` color-only `width × height` target (no multisampled color
+    /// attachment and no depth attachment) suitable as the resolved LDR destination of
+    /// [`crate::EffectComposer`].
+    pub fn new_color_only(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        let resolve_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-target-color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let resolve_view = resolve_texture.create_view(&Default::default());
+        Self {
+            width,
+            height,
+            formats: TargetFormats {
+                color: color_format,
+                depth: DEPTH_FORMAT,
+                samples: 1,
+            },
+            msaa_view: None,
+            resolve_texture,
+            resolve_view,
+            depth: None,
         }
     }
 
@@ -94,14 +138,63 @@ impl OffscreenTarget {
     }
 
     /// Reallocates GPU attachments in place only when `(width, height)` (clamped to `>= 1`)
-    /// differs from the current dimensions. Returns `true` when reallocated (so callers holding a
-    /// [`crate::BlitSource`] over [`Self::resolve_view`] know to rebind).
+    /// differs from the current dimensions, preserving full vs. color-only mode. Returns `true`
+    /// when reallocated (so callers holding a [`crate::BlitSource`] over [`Self::resolve_view`]
+    /// know to rebind).
     pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
         let (w, h) = (width.max(1), height.max(1));
         if self.width == w && self.height == h {
             return false;
         }
-        *self = Self::new(device, w, h, self.formats);
+        *self = if self.depth.is_some() {
+            Self::new(device, w, h, self.formats)
+        } else {
+            Self::new_color_only(device, w, h, self.formats.color)
+        };
+        true
+    }
+
+    /// Ensures this target is a lightweight `1×` color-only surface at `(width, height)` with
+    /// `color_format`, reallocating only when dimensions, format, or attachment mode differ.
+    pub fn ensure_color_only(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> bool {
+        let (w, h) = (width.max(1), height.max(1));
+        if self.width == w
+            && self.height == h
+            && self.formats.color == color_format
+            && self.depth.is_none()
+            && self.msaa_view.is_none()
+        {
+            return false;
+        }
+        *self = Self::new_color_only(device, w, h, color_format);
+        true
+    }
+
+    /// Ensures this target is a full color + depth target matching `(width, height, formats)`,
+    /// reallocating only when dimensions, formats, or attachment mode differ.
+    pub fn ensure_full(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        formats: TargetFormats,
+    ) -> bool {
+        let (w, h) = (width.max(1), height.max(1));
+        let normalized = TargetFormats {
+            samples: formats.samples.max(1),
+            ..formats
+        };
+        if self.width == w && self.height == h && self.depth.is_some() && self.formats == normalized
+        {
+            return false;
+        }
+        *self = Self::new(device, w, h, normalized);
         true
     }
 
@@ -116,6 +209,42 @@ impl OffscreenTarget {
         self.formats.samples
     }
 
+    /// Returns `true` if this target allocates a multisampled color buffer (`samples > 1`).
+    #[inline]
+    pub fn has_msaa(&self) -> bool {
+        self.msaa_view.is_some()
+    }
+
+    /// Returns `true` if this target allocates a depth buffer (`false` for [`Self::new_color_only`]).
+    #[inline]
+    pub fn has_depth(&self) -> bool {
+        self.depth.is_some()
+    }
+
+    /// Estimated GPU texture memory in bytes allocated by this target's color, MSAA, and depth
+    /// attachments.
+    pub fn estimated_gpu_bytes(&self) -> u64 {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        let color_bpp = self
+            .formats
+            .color
+            .block_copy_size(None)
+            .map_or(4_u64, u64::from);
+        let mut total = pixels * color_bpp;
+        if self.msaa_view.is_some() {
+            total += pixels * color_bpp * u64::from(self.formats.samples);
+        }
+        if self.depth.is_some() {
+            let depth_bpp = self
+                .formats
+                .depth
+                .block_copy_size(Some(wgpu::TextureAspect::DepthOnly))
+                .map_or(4_u64, u64::from);
+            total += pixels * depth_bpp * u64::from(self.formats.samples);
+        }
+        total
+    }
+
     /// The single-sample color texture (the MSAA resolve destination).
     pub fn resolve_texture(&self) -> &wgpu::Texture {
         &self.resolve_texture
@@ -126,26 +255,28 @@ impl OffscreenTarget {
         &self.resolve_view
     }
 
-    /// The depth attachment texture (`1×` or multisampled matching [`Self::samples`]).
+    /// The depth attachment texture (`1×` or multisampled matching [`Self::samples`]), or `None`
+    /// on a [`Self::new_color_only`] target.
     #[inline]
-    pub fn depth_texture(&self) -> &wgpu::Texture {
-        &self.depth_texture
+    pub fn depth_texture(&self) -> Option<&wgpu::Texture> {
+        self.depth.as_ref().map(|(tex, _)| tex)
     }
 
-    /// A view of [`Self::depth_texture`] suitable for post-processing passes such as SSAO.
+    /// A view of [`Self::depth_texture`] suitable for post-processing passes such as SSAO, or
+    /// `None` on a [`Self::new_color_only`] target.
     #[inline]
-    pub fn depth_view(&self) -> &wgpu::TextureView {
-        &self.depth_view
+    pub fn depth_view(&self) -> Option<&wgpu::TextureView> {
+        self.depth.as_ref().map(|(_, view)| view)
     }
 
     /// Begins a render pass that clears color to `clear` (in the target's encoding) and
-    /// depth to `1.0`, resolving MSAA on completion.
+    /// depth to `1.0`, resolving MSAA on completion and preserving depth for subsequent passes.
     pub fn begin<'e>(
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
         clear: wgpu::Color,
     ) -> wgpu::RenderPass<'e> {
-        self.begin_with_msaa_store(encoder, clear, false)
+        self.begin_with_msaa_and_depth_store(encoder, clear, false, true)
     }
 
     /// Begins a render pass that clears color to `clear` and depth to `1.0`, resolving MSAA on
@@ -158,14 +289,36 @@ impl OffscreenTarget {
         clear: wgpu::Color,
         preserve_msaa: bool,
     ) -> wgpu::RenderPass<'e> {
+        self.begin_with_msaa_and_depth_store(encoder, clear, preserve_msaa, true)
+    }
+
+    /// Begins a render pass that clears color to `clear` and depth to `1.0`, resolving MSAA on
+    /// completion with explicit tile-memory [`wgpu::StoreOp`] control for both transient MSAA
+    /// color (`preserve_msaa`) and depth (`store_depth`).
+    ///
+    /// Passing `preserve_msaa = false, store_depth = false` lets TBDR GPUs (such as Apple Silicon)
+    /// discard both transient `4×` MSAA color and `4×` MSAA depth on-chip without writing them to
+    /// DRAM.
+    pub fn begin_with_msaa_and_depth_store<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        clear: wgpu::Color,
+        preserve_msaa: bool,
+        store_depth: bool,
+    ) -> wgpu::RenderPass<'e> {
         let (view, resolve_target) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&self.resolve_view)),
             None => (&self.resolve_view, None),
         };
-        let store = if self.msaa_view.is_some() && !preserve_msaa {
+        let color_store = if self.msaa_view.is_some() && !preserve_msaa {
             wgpu::StoreOp::Discard
         } else {
             wgpu::StoreOp::Store
+        };
+        let depth_store = if store_depth {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
         };
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-offscreen-pass"),
@@ -175,16 +328,18 @@ impl OffscreenTarget {
                 resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear),
-                    store,
+                    store: color_store,
                 },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
+            depth_stencil_attachment: self.depth.as_ref().map(|(_, view)| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: depth_store,
+                    }),
+                    stencil_ops: None,
+                }
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -193,14 +348,36 @@ impl OffscreenTarget {
     }
 
     /// Begins a continuation render pass loading existing color (both `1×` and `4×` MSAA) and
-    /// depth (`LoadOp::Load`), resolving MSAA into [`Self::resolve_view`] on completion.
+    /// depth (`LoadOp::Load`), resolving MSAA into [`Self::resolve_view`] and discarding the
+    /// transient multisampled color attachment on completion while preserving depth.
     ///
     /// Pair with [`Self::begin_with_msaa_store`]`(..., true)` on the preceding pass when
     /// [`Self::samples`]`() > 1`.
     pub fn begin_load<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        self.begin_load_with_depth_store(encoder, true)
+    }
+
+    /// Begins a continuation render pass loading existing color and depth (`LoadOp::Load`),
+    /// resolving MSAA into [`Self::resolve_view`], discarding transient multisampled color
+    /// whenever `samples > 1`, and storing or discarding depth according to `store_depth`.
+    pub fn begin_load_with_depth_store<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        store_depth: bool,
+    ) -> wgpu::RenderPass<'e> {
         let (view, resolve_target) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&self.resolve_view)),
             None => (&self.resolve_view, None),
+        };
+        let color_store = if self.msaa_view.is_some() {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
+        let depth_store = if store_depth {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
         };
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-offscreen-load-pass"),
@@ -210,16 +387,18 @@ impl OffscreenTarget {
                 resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+                    store: color_store,
                 },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
+            depth_stencil_attachment: self.depth.as_ref().map(|(_, view)| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: depth_store,
+                    }),
+                    stencil_ops: None,
+                }
             }),
             timestamp_writes: None,
             occlusion_query_set: None,

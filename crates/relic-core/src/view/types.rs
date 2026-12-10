@@ -1,4 +1,5 @@
-//! Core identity, event, camera, and orbit framing types for declarative [`crate::SceneView`]s.
+//! Core identity, event, camera, and orbit framing types for keyed [`crate::Scene`]s and
+//! [`crate::SceneHost`] controllers.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -28,7 +29,7 @@ pub enum Key3d {
 }
 
 impl Key3d {
-    pub(super) fn default_label(&self) -> Cow<'_, str> {
+    pub(crate) fn default_label(&self) -> Cow<'_, str> {
         match self {
             Self::Static(s) => Cow::Borrowed(s),
             Self::Index(i) => Cow::Owned(i.to_string()),
@@ -133,13 +134,17 @@ impl From<&Key3d> for Key3d {
     }
 }
 
-/// Pointer raycast hit payload passed to [`crate::Node3d`] interaction handlers
-/// ([`crate::Node3d::on_click`], [`crate::Node3d::on_hover`], and [`crate::Node3d::on_hover_enter`]).
+/// Pointer raycast hit payload passed to key-delegated 3D interaction handlers
+/// ([`crate::SceneHost::on_click`], [`crate::SceneHost::on_hover`], and
+/// [`crate::SceneHost::on_hover_change`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HitEvent {
-    /// Declarative key of the intersected 3D node.
-    pub key: Key3d,
-    /// Underlying [`NodeId`] of the intersected 3D node inside [`crate::SceneReconciler::scene`].
+    /// Key bound to the intersected leaf 3D node inside [`crate::Scene`], if any.
+    pub key: Option<Key3d>,
+    /// Leaf-to-root chain of bound [`Key3d`]s along the intersected node's ancestor path
+    /// (starting with [`Self::key`] when present, followed by keyed ancestor groups).
+    pub ancestor_keys: Vec<Key3d>,
+    /// Underlying [`NodeId`] of the intersected 3D node inside [`crate::Scene`].
     pub node: NodeId,
     /// Exact world-space raycast hit (`distance`, `point`, `normal`, `uv`, `face_index`).
     pub hit: RayHit,
@@ -149,10 +154,43 @@ pub struct HitEvent {
     pub viewport_size: Vec2,
 }
 
-/// Viewport-aspect-aware camera descriptor for a declarative [`crate::SceneView`].
+impl HitEvent {
+    /// Returns `true` if the intersected leaf node is directly bound to `key`.
+    #[inline]
+    pub fn is_key(&self, key: impl Into<Key3d>) -> bool {
+        let target = key.into();
+        self.key.as_ref() == Some(&target)
+    }
+
+    /// Returns `true` if `key` appears anywhere on the intersected node's leaf-to-root
+    /// [`Self::ancestor_keys`] chain (either the leaf itself or an ancestor group).
+    #[inline]
+    pub fn has_ancestor(&self, key: impl Into<Key3d>) -> bool {
+        let target = key.into();
+        self.ancestor_keys.contains(&target)
+    }
+
+    /// Finds the first [`Key3d::Indexed`] matching `tag` along [`Self::ancestor_keys`] (leaf-first)
+    /// and returns its `u64` index.
+    #[inline]
+    pub fn indexed(&self, tag: &'static str) -> Option<u64> {
+        self.ancestor_keys.iter().find_map(|k| match k {
+            Key3d::Indexed(t, idx) if *t == tag => Some(*idx),
+            _ => None,
+        })
+    }
+
+    /// Convenience wrapper over [`Self::indexed`] converting the matched index to `usize`.
+    #[inline]
+    pub fn indexed_usize(&self, tag: &'static str) -> Option<usize> {
+        self.indexed(tag).and_then(|i| usize::try_from(i).ok())
+    }
+}
+
+/// Viewport-aspect-aware camera descriptor for a retained [`crate::SceneHost`].
 ///
 /// [`Self::Perspective`] and [`Self::Orthographic`] resolve their projection aspect ratio
-/// automatically against the active [`crate::Cx3d::aspect`] during [`crate::SceneReconciler::reconcile`].
+/// automatically against the active [`crate::Cx3d::aspect`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CameraView {
     /// Explicit pre-configured [`Camera`] used verbatim.
@@ -352,10 +390,11 @@ impl From<OrthographicCamera> for CameraView {
     }
 }
 
-/// Declarative orbit camera framing (`target`, `distance`, `yaw`, `pitch`, `fov_y`).
+/// Orbit camera framing (`target`, `distance`, `yaw`, `pitch`, `fov_y`).
 ///
-/// Used by [`crate::SceneView::orbit`] (and UI host integrations such as `relic-rune`) to frame a
-/// 3D focus point with sensible studio defaults while driving damped interactive orbit/pan/zoom rigs.
+/// Used by [`crate::Cx3d::orbit`] / [`crate::Cx3d::set_orbit`] (and UI host integrations such as
+/// `relic-rune`) to frame a 3D focus point with sensible studio defaults while driving damped
+/// interactive orbit/pan/zoom rigs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrbitSpec {
     /// World-space focus point orbited by the camera.

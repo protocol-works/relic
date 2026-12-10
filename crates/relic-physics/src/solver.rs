@@ -2,8 +2,6 @@
 //! warm-starting, Coulomb friction cone solver, split-impulse / Baumgarte position projection, and
 //! connected-island sleeping.
 
-use std::collections::BTreeMap;
-
 use glam::{Mat3, Vec3};
 
 use crate::body::{BodyType, RigidBody, RigidBodyId};
@@ -30,6 +28,10 @@ pub(crate) const SLEEP_ANGULAR_VEL_SQ: f32 = 0.06 * 0.06;
 /// Continuous rest duration (`0.5 s`) required before a connected dynamic island enters sleep.
 pub(crate) const SLEEP_TIME_REQUIRED: f32 = 0.5;
 
+/// Maximum cached warm-start contact points retained per `(body_a, body_b)` pair
+/// (allows up to 4 manifolds × 4 points on multi-cluster concave `TriMesh` contacts).
+const MAX_WARM_POINTS_PER_PAIR: usize = MAX_MANIFOLD_POINTS * 4;
+
 /// Cached world-space warm-start impulses for one persistent contact point.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WarmContactEntry {
@@ -40,8 +42,70 @@ pub(crate) struct WarmContactEntry {
     pub(crate) tangent_world_impulse: Vec3,
 }
 
-/// Deterministic ordered map of cached contact impulses keyed by `(body_a, body_b)`.
-pub(crate) type WarmStartCache = BTreeMap<(RigidBodyId, RigidBodyId), Vec<WarmContactEntry>>;
+#[derive(Clone, Copy, Debug)]
+struct WarmPairSpan {
+    key: (RigidBodyId, RigidBodyId),
+    start: u32,
+    len: u8,
+}
+
+/// Deterministic flat sorted warm-start cache keyed by `(body_a, body_b)` with zero steady-state
+/// heap allocations across substeps.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WarmStartCache {
+    pairs: Vec<WarmPairSpan>,
+    entries: Vec<WarmContactEntry>,
+    next_pairs: Vec<WarmPairSpan>,
+    next_entries: Vec<WarmContactEntry>,
+}
+
+impl WarmStartCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &(RigidBodyId, RigidBodyId)> + '_ {
+        self.pairs.iter().map(|p| &p.key)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &(RigidBodyId, RigidBodyId)) -> Option<&[WarmContactEntry]> {
+        let idx = self.pairs.binary_search_by_key(key, |p| p.key).ok()?;
+        let span = self.pairs[idx];
+        let start = span.start as usize;
+        let end = start + span.len as usize;
+        self.entries.get(start..end)
+    }
+
+    /// Cursor-accelerated lookup when callers query keys in non-decreasing `(body_a, body_b)` order.
+    #[inline]
+    fn get_with_cursor(
+        &self,
+        key: (RigidBodyId, RigidBodyId),
+        cursor: &mut usize,
+    ) -> Option<&[WarmContactEntry]> {
+        let pairs = &self.pairs;
+        let mut i = *cursor;
+        if i < pairs.len() && pairs[i].key <= key {
+            while i < pairs.len() && pairs[i].key < key {
+                i += 1;
+            }
+            *cursor = i;
+            if i < pairs.len() && pairs[i].key == key {
+                let span = pairs[i];
+                let start = span.start as usize;
+                return self.entries.get(start..start + span.len as usize);
+            }
+            return None;
+        }
+        self.get(&key)
+    }
+
+    pub(crate) fn retain_without_body(&mut self, id: RigidBodyId) {
+        self.pairs.retain(|p| p.key.0 != id && p.key.1 != id);
+    }
+}
 
 /// Per-body flat velocity & precomputed world inverse-inertia state for the PGS velocity solver.
 #[derive(Clone, Copy, Debug, Default)]
@@ -138,7 +202,8 @@ fn eff_mass_along(
 /// Safe arena accessor allowing simultaneous mutable borrows of distinct rigid bodies.
 pub(crate) trait BodyArenaAccess {
     fn get_body(&self, id: RigidBodyId) -> Option<&RigidBody>;
-    fn get_body_mut(&mut self, id: RigidBodyId) -> Option<&mut RigidBody>;
+    fn get_slot_body(&self, index: usize) -> Option<&RigidBody>;
+    fn get_slot_body_mut(&mut self, index: usize) -> Option<&mut RigidBody>;
     fn get_pair_mut(
         &mut self,
         a: RigidBodyId,
@@ -158,6 +223,7 @@ pub(crate) fn pre_step_contacts_into(
     prepared.clear();
     prepared.reserve(manifolds.len());
 
+    let mut warm_cursor = 0_usize;
     for m in manifolds {
         let ia = m.body_a.index();
         let ib = m.body_b.index();
@@ -181,7 +247,7 @@ pub(crate) fn pre_step_contacts_into(
         let tangent1 = any_perpendicular_unit(normal);
         let tangent2 = normal.cross(tangent1).normalize_or(Vec3::Z);
 
-        let cached_list = warm_cache.get(&(m.body_a, m.body_b));
+        let cached_list = warm_cache.get_with_cursor((m.body_a, m.body_b), &mut warm_cursor);
         let mut pts = [PreparedContactPoint::default(); MAX_MANIFOLD_POINTS];
         let mut point_count = 0_usize;
 
@@ -360,39 +426,182 @@ pub(crate) fn solve_contacts_velocity_iteration(
 }
 
 /// Updates `warm_cache` in place from solved `prepared` impulses while preserving sleeping pairs
-/// and reusing existing `Vec` capacities without steady-state heap allocations.
+/// via a single sorted merge with zero steady-state heap allocations.
 pub(crate) fn refresh_warm_cache(
     prepared: &[PreparedManifold],
     warm_cache: &mut WarmStartCache,
     arena: &impl BodyArenaAccess,
 ) {
-    for (&(a, b), entries) in warm_cache.iter_mut() {
+    warm_cache.next_pairs.clear();
+    warm_cache.next_entries.clear();
+
+    let mut old_idx = 0_usize;
+    let old_len = warm_cache.pairs.len();
+    let mut prep_idx = 0_usize;
+    let prep_len = prepared.len();
+
+    let is_sleeping_pair = |a: RigidBodyId, b: RigidBodyId| -> bool {
         let a_asleep_or_static = arena
             .get_body(a)
             .is_some_and(|ba| ba.sleeping || ba.body_type != BodyType::Dynamic);
         let b_asleep_or_static = arena
             .get_body(b)
             .is_some_and(|bb| bb.sleeping || bb.body_type != BodyType::Dynamic);
-        if !(a_asleep_or_static && b_asleep_or_static) {
-            entries.clear();
+        a_asleep_or_static && b_asleep_or_static
+    };
+
+    let push_old_span = |span: WarmPairSpan,
+                         old_entries: &[WarmContactEntry],
+                         next_pairs: &mut Vec<WarmPairSpan>,
+                         next_entries: &mut Vec<WarmContactEntry>| {
+        if span.len == 0 {
+            return;
         }
-    }
-    for m in prepared {
-        let entry = warm_cache.entry((m.body_a, m.body_b)).or_default();
-        for pt in &m.points[..m.point_count] {
-            if entry.len() < 16 {
-                entry.push(WarmContactEntry {
-                    local_a: pt.source.local_a,
-                    local_b: pt.source.local_b,
-                    normal: m.normal,
-                    normal_impulse: pt.normal_impulse,
-                    tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
-                        + m.tangent2 * pt.tangent_impulse_2,
+        let s = span.start as usize;
+        let e = s + span.len as usize;
+        if let Some(slice) = old_entries.get(s..e) {
+            let new_start = next_entries.len() as u32;
+            next_entries.extend_from_slice(slice);
+            next_pairs.push(WarmPairSpan {
+                key: span.key,
+                start: new_start,
+                len: span.len,
+            });
+        }
+    };
+
+    let push_prepared_group =
+        |key: (RigidBodyId, RigidBodyId),
+         group: &[PreparedManifold],
+         next_pairs: &mut Vec<WarmPairSpan>,
+         next_entries: &mut Vec<WarmContactEntry>| {
+            let start = next_entries.len() as u32;
+            let mut count = 0_usize;
+            for m in group {
+                for pt in &m.points[..m.point_count] {
+                    if count < MAX_WARM_POINTS_PER_PAIR {
+                        next_entries.push(WarmContactEntry {
+                            local_a: pt.source.local_a,
+                            local_b: pt.source.local_b,
+                            normal: m.normal,
+                            normal_impulse: pt.normal_impulse,
+                            tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
+                                + m.tangent2 * pt.tangent_impulse_2,
+                        });
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                next_pairs.push(WarmPairSpan {
+                    key,
+                    start,
+                    len: count as u8,
                 });
             }
+        };
+
+    while old_idx < old_len || prep_idx < prep_len {
+        while old_idx < old_len {
+            let k = warm_cache.pairs[old_idx].key;
+            if is_sleeping_pair(k.0, k.1) {
+                break;
+            }
+            old_idx += 1;
+        }
+        if old_idx >= old_len && prep_idx >= prep_len {
+            break;
+        }
+
+        if old_idx < old_len && prep_idx < prep_len {
+            let old_span = warm_cache.pairs[old_idx];
+            let prep_key = (prepared[prep_idx].body_a, prepared[prep_idx].body_b);
+            if old_span.key < prep_key {
+                push_old_span(
+                    old_span,
+                    &warm_cache.entries,
+                    &mut warm_cache.next_pairs,
+                    &mut warm_cache.next_entries,
+                );
+                old_idx += 1;
+            } else {
+                let group_start = prep_idx;
+                while prep_idx < prep_len
+                    && (prepared[prep_idx].body_a, prepared[prep_idx].body_b) == prep_key
+                {
+                    prep_idx += 1;
+                }
+                if old_span.key == prep_key {
+                    // Sleeping pairs never have positive solver inverse mass, so this branch is
+                    // unreachable in normal stepping, but preserve old entries first if ever hit.
+                    let start = warm_cache.next_entries.len() as u32;
+                    let s = old_span.start as usize;
+                    let e = s + old_span.len as usize;
+                    let mut count = 0_usize;
+                    if let Some(slice) = warm_cache.entries.get(s..e) {
+                        warm_cache.next_entries.extend_from_slice(slice);
+                        count = slice.len();
+                    }
+                    for m in &prepared[group_start..prep_idx] {
+                        for pt in &m.points[..m.point_count] {
+                            if count < MAX_WARM_POINTS_PER_PAIR {
+                                warm_cache.next_entries.push(WarmContactEntry {
+                                    local_a: pt.source.local_a,
+                                    local_b: pt.source.local_b,
+                                    normal: m.normal,
+                                    normal_impulse: pt.normal_impulse,
+                                    tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
+                                        + m.tangent2 * pt.tangent_impulse_2,
+                                });
+                                count += 1;
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        warm_cache.next_pairs.push(WarmPairSpan {
+                            key: prep_key,
+                            start,
+                            len: count as u8,
+                        });
+                    }
+                    old_idx += 1;
+                } else {
+                    push_prepared_group(
+                        prep_key,
+                        &prepared[group_start..prep_idx],
+                        &mut warm_cache.next_pairs,
+                        &mut warm_cache.next_entries,
+                    );
+                }
+            }
+        } else if old_idx < old_len {
+            let old_span = warm_cache.pairs[old_idx];
+            push_old_span(
+                old_span,
+                &warm_cache.entries,
+                &mut warm_cache.next_pairs,
+                &mut warm_cache.next_entries,
+            );
+            old_idx += 1;
+        } else {
+            let prep_key = (prepared[prep_idx].body_a, prepared[prep_idx].body_b);
+            let group_start = prep_idx;
+            while prep_idx < prep_len
+                && (prepared[prep_idx].body_a, prepared[prep_idx].body_b) == prep_key
+            {
+                prep_idx += 1;
+            }
+            push_prepared_group(
+                prep_key,
+                &prepared[group_start..prep_idx],
+                &mut warm_cache.next_pairs,
+                &mut warm_cache.next_entries,
+            );
         }
     }
-    warm_cache.retain(|_, entries| !entries.is_empty());
+
+    std::mem::swap(&mut warm_cache.pairs, &mut warm_cache.next_pairs);
+    std::mem::swap(&mut warm_cache.entries, &mut warm_cache.next_entries);
 }
 
 /// Executes one nonlinear position-projection iteration (`slop = 0.005`, `beta = 0.22`) without
@@ -455,51 +664,92 @@ pub(crate) fn solve_contacts_position_iteration(
     }
 }
 
-/// Wakes any sleeping dynamic body that is linked via active contact or joint to an awake dynamic
-/// body (with non-negligible energy or penetration) or a moving kinematic body.
-pub(crate) fn propagate_wake_across_links(
-    body_len: usize,
+/// Wakes any sleeping dynamic body reachable via active contacts or joints from an awake dynamic
+/// body or a moving kinematic body in a single Union-Find pass reusing scratch storage.
+pub(crate) fn propagate_wake_across_links_with_scratch(
+    slot_count: usize,
     contact_pairs: &[(RigidBodyId, RigidBodyId)],
     joint_pairs: &[(RigidBodyId, RigidBodyId)],
     arena: &mut impl BodyArenaAccess,
+    parent: &mut Vec<usize>,
+    is_dynamic: &mut Vec<bool>,
+    component_awake: &mut Vec<bool>,
 ) {
-    if body_len == 0 {
+    if slot_count == 0 || (contact_pairs.is_empty() && joint_pairs.is_empty()) {
         return;
     }
-    // Repeat until fixed point so wake propagates through chains/stacks deterministically.
-    loop {
-        let mut woke_any = false;
-        for &(a, b) in contact_pairs.iter().chain(joint_pairs.iter()) {
-            let (Some(ba), Some(bb)) = (arena.get_body(a), arena.get_body(b)) else {
-                continue;
-            };
-            let a_active_source = (ba.body_type == BodyType::Dynamic && !ba.sleeping)
-                || (ba.body_type == BodyType::Kinematic
-                    && (ba.linear_velocity.length_squared() > 1e-10
-                        || ba.angular_velocity.length_squared() > 1e-10));
-            let b_active_source = (bb.body_type == BodyType::Dynamic && !bb.sleeping)
-                || (bb.body_type == BodyType::Kinematic
-                    && (bb.linear_velocity.length_squared() > 1e-10
-                        || bb.angular_velocity.length_squared() > 1e-10));
 
-            let wake_b = a_active_source && bb.body_type == BodyType::Dynamic && bb.sleeping;
-            let wake_a = b_active_source && ba.body_type == BodyType::Dynamic && ba.sleeping;
+    is_dynamic.clear();
+    is_dynamic.resize(slot_count, false);
+    component_awake.clear();
+    component_awake.resize(slot_count, false);
 
-            if (wake_a || wake_b)
-                && let Some((ma, mb)) = arena.get_pair_mut(a, b)
-            {
-                if wake_a {
-                    ma.wake_up();
-                    woke_any = true;
+    let mut any_sleeping_dynamic = false;
+    for i in 0..slot_count {
+        if let Some(b) = arena.get_slot_body(i) {
+            match b.body_type {
+                BodyType::Dynamic => {
+                    is_dynamic[i] = true;
+                    if b.sleeping {
+                        any_sleeping_dynamic = true;
+                    } else {
+                        component_awake[i] = true;
+                    }
                 }
-                if wake_b {
-                    mb.wake_up();
-                    woke_any = true;
+                BodyType::Kinematic => {
+                    if b.linear_velocity.length_squared() > 1e-10
+                        || b.angular_velocity.length_squared() > 1e-10
+                    {
+                        component_awake[i] = true;
+                    }
                 }
+                BodyType::Static => {}
             }
         }
-        if !woke_any {
-            break;
+    }
+    if !any_sleeping_dynamic {
+        return;
+    }
+
+    parent.clear();
+    parent.extend(0..slot_count);
+
+    for &(a, b) in contact_pairs.iter().chain(joint_pairs.iter()) {
+        if arena.get_body(a).is_none() || arena.get_body(b).is_none() {
+            continue;
+        }
+        let ia = a.index();
+        let ib = b.index();
+        if ia >= slot_count || ib >= slot_count {
+            continue;
+        }
+        if is_dynamic[ia] && is_dynamic[ib] {
+            let ra = uf_find(parent, ia);
+            let rb = uf_find(parent, ib);
+            if ra != rb {
+                let root = ra.min(rb);
+                let child = ra.max(rb);
+                parent[child] = root;
+                component_awake[root] = component_awake[root] || component_awake[child];
+            }
+        } else if is_dynamic[ia] && component_awake[ib] {
+            let ra = uf_find(parent, ia);
+            component_awake[ra] = true;
+        } else if is_dynamic[ib] && component_awake[ia] {
+            let rb = uf_find(parent, ib);
+            component_awake[rb] = true;
+        }
+    }
+
+    for (i, &dyn_body) in is_dynamic.iter().enumerate() {
+        if dyn_body {
+            let root = uf_find(parent, i);
+            if component_awake[root]
+                && let Some(b) = arena.get_slot_body_mut(i)
+                && b.sleeping
+            {
+                b.wake_up();
+            }
         }
     }
 }
@@ -527,7 +777,7 @@ pub(crate) fn update_island_sleeping_with_scratch(
     island_can_sleep.resize(slot_count, true);
 
     for i in 0..slot_count {
-        if let Some(b) = arena.get_body_mut(RigidBodyId(i as u32))
+        if let Some(b) = arena.get_slot_body_mut(i)
             && b.body_type == BodyType::Dynamic
             && !b.sleeping
         {
@@ -547,6 +797,9 @@ pub(crate) fn update_island_sleeping_with_scratch(
     }
 
     for &(a, b) in contact_pairs.iter().chain(joint_pairs.iter()) {
+        if arena.get_body(a).is_none() || arena.get_body(b).is_none() {
+            continue;
+        }
         let ia = a.index();
         let ib = b.index();
         if ia < slot_count && ib < slot_count && is_awake_dynamic[ia] && is_awake_dynamic[ib] {
@@ -574,7 +827,7 @@ pub(crate) fn update_island_sleeping_with_scratch(
         if awake {
             let root = uf_find(parent, i);
             if island_can_sleep[root]
-                && let Some(b) = arena.get_body_mut(RigidBodyId(i as u32))
+                && let Some(b) = arena.get_slot_body_mut(i)
             {
                 b.sleeping = true;
                 b.linear_velocity = Vec3::ZERO;
@@ -591,4 +844,70 @@ fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
         x = parent[x];
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+
+    use crate::{PhysicsShape, PhysicsWorld, RigidBody};
+
+    #[test]
+    fn single_pass_wake_propagates_across_chains_and_kinematics_without_bridging_static() {
+        let mut world = PhysicsWorld::new();
+        // Static floor.
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(20.0, 0.5, 20.0)))
+                .with_xyz(0.0, -0.5, 0.0)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        // 3-box vertical stack on left, and an isolated sleeping box on right (only linked via static floor).
+        let b0 = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(0.0, 0.5, 0.0)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        let b1 = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(0.0, 1.5, 0.0)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        let b2 = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(0.0, 2.5, 0.0)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+        let isolated = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(8.0, 0.5, 0.0)
+                .with_restitution(0.0)
+                .with_friction(0.8),
+        );
+
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.body(b0).expect("b0").sleeping);
+        assert!(world.body(b1).expect("b1").sleeping);
+        assert!(world.body(b2).expect("b2").sleeping);
+        assert!(world.body(isolated).expect("isolated").sleeping);
+
+        // A moving kinematic pusher touching `b0` must wake the entire chain `b0 -> b1 -> b2`,
+        // while `isolated` (connected only through the static floor) stays asleep.
+        world.add_body(
+            RigidBody::kinematic(PhysicsShape::cube(0.5))
+                .with_xyz(-0.98, 0.5, 0.0)
+                .with_velocity(Vec3::new(1.5, 0.0, 0.0)),
+        );
+        world.step(1.0 / 60.0);
+
+        assert!(!world.body(b0).expect("b0").sleeping);
+        assert!(!world.body(b1).expect("b1").sleeping);
+        assert!(!world.body(b2).expect("b2").sleeping);
+        assert!(world.body(isolated).expect("isolated").sleeping);
+    }
 }

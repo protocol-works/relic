@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
+use crate::camera::Ray;
+use crate::cull::transform_aabb;
 use crate::geometry::{MeshData, Vertex};
 use crate::material::StandardMaterial;
-use crate::raycast::Aabb;
+use crate::raycast::{Aabb, raycast_aabb, raycast_triangle};
 use crate::scene::{NodeId, Transform};
 
 /// Maximum number of joints supported per [`Skeleton`] (matching WebGPU uniform-buffer limits).
@@ -84,6 +86,110 @@ pub fn evaluate_morph_vertices(
             v.normal = Vec3::from(v.normal).normalize_or(Vec3::Y).to_array();
         }
     }
+}
+
+/// Computes the component-wise maximum `|delta|` across all vertices for each [`MorphTarget`].
+///
+/// Used to conservatively pad local or per-joint bounding boxes in `O(targets)` without running
+/// full per-vertex morph evaluation.
+pub(crate) fn compute_morph_max_deltas(targets: &[MorphTarget]) -> Arc<[Vec3]> {
+    if targets.is_empty() {
+        return Arc::from([]);
+    }
+    let deltas: Vec<Vec3> = targets
+        .iter()
+        .map(|target| {
+            let mut max_abs = Vec3::ZERO;
+            for &d in &target.position_deltas {
+                let v = Vec3::new(
+                    if d[0].is_finite() { d[0].abs() } else { 0.0 },
+                    if d[1].is_finite() { d[1].abs() } else { 0.0 },
+                    if d[2].is_finite() { d[2].abs() } else { 0.0 },
+                );
+                max_abs = max_abs.max(v);
+            }
+            max_abs
+        })
+        .collect();
+    Arc::from(deltas)
+}
+
+/// Computes the conservative bind-space half-extent padding induced by `weights` over
+/// `morph_max_deltas` in `O(targets)` with zero allocations.
+#[inline]
+pub(crate) fn morph_padding(morph_max_deltas: &[Vec3], weights: &[f32]) -> Vec3 {
+    let mut pad = Vec3::ZERO;
+    for (&max_delta, &w) in morph_max_deltas.iter().zip(weights.iter()) {
+        if w.is_finite() && w.abs() > 1e-6 {
+            pad += max_delta * w.abs();
+        }
+    }
+    pad
+}
+
+#[inline]
+fn abs_mat3_mul_vec3(m: Mat4, v: Vec3) -> Vec3 {
+    m.x_axis.truncate().abs() * v.x
+        + m.y_axis.truncate().abs() * v.y
+        + m.z_axis.truncate().abs() * v.z
+}
+
+#[inline]
+fn expand_aabb(acc: &mut Option<Aabb>, p: Vec3) {
+    *acc = Some(match *acc {
+        None => Aabb::new(p, p),
+        Some(aabb) => Aabb::new(aabb.min.min(p), aabb.max.max(p)),
+    });
+}
+
+/// Precomputes per-joint local bind-pose [`Aabb`]s by transforming every vertex into the local
+/// space of each influencing joint via [`Skeleton::inverse_bind_matrices`].
+///
+/// Because linear-blend skinning outputs a convex combination of per-joint transformed vertices
+/// (`sum_k w_k * W_{j_k} * (IBM_{j_k} * p)`), the union of the `O(bones)` world-transformed joint
+/// AABBs conservatively bounds the deformed mesh in `O(bones)` with zero heap allocations.
+pub(crate) fn compute_joint_local_aabbs(
+    base_mesh: &MeshData,
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skeleton: &Skeleton,
+) -> Arc<[Option<Aabb>]> {
+    let joint_count = skeleton.joint_count();
+    if joint_count == 0 || base_mesh.vertices.is_empty() {
+        return Arc::from([]);
+    }
+    let mut bounds: Vec<Option<Aabb>> = vec![None; joint_count];
+    for (i, v) in base_mesh.vertices.iter().enumerate() {
+        let p = Vec3::from(v.pos);
+        let vj = joints.get(i).copied().unwrap_or([0; 4]);
+        let vw = weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        let mut any = false;
+        for k in 0..4 {
+            let w = vw[k];
+            if !w.is_finite() || w.abs() <= 1e-8 {
+                continue;
+            }
+            any = true;
+            let j_idx = (vj[k] as usize).min(MAX_SKIN_JOINTS - 1);
+            if j_idx < joint_count {
+                let ibm = skeleton
+                    .inverse_bind_matrices
+                    .get(j_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                expand_aabb(&mut bounds[j_idx], ibm.transform_point3(p));
+            }
+        }
+        if !any {
+            let ibm = skeleton
+                .inverse_bind_matrices
+                .first()
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            expand_aabb(&mut bounds[0], ibm.transform_point3(p));
+        }
+    }
+    Arc::from(bounds)
 }
 
 /// Normalizes four per-vertex bone weights so non-negative finite weights sum to `1.0`
@@ -226,11 +332,16 @@ pub struct SkinnedMesh {
     pub pickable: bool,
     /// Whether camera frustum culling may skip this skinned mesh when offscreen (default `true`).
     pub frustum_culled: bool,
+    pub(crate) base_local_aabb: Option<Aabb>,
+    pub(crate) joint_local_aabbs: Arc<[Option<Aabb>]>,
+    pub(crate) morph_max_deltas: Arc<[Vec3]>,
 }
 
 impl SkinnedMesh {
     /// Creates a skinned mesh, normalizing each vertex's 4 weights to sum to `1.0`
-    /// (or `[1.0, 0.0, 0.0, 0.0]` when the weight sum is `<= 1e-6`).
+    /// (or `[1.0, 0.0, 0.0, 0.0]` when the weight sum is `<= 1e-6`), and precomputing per-joint
+    /// local bind-pose [`Aabb`]s so [`SkinnedMeshEntry::world_aabb`] runs in `O(bones)` with zero
+    /// heap allocations.
     pub fn new(
         base_mesh: MeshData,
         joints: Vec<[u16; 4]>,
@@ -241,6 +352,8 @@ impl SkinnedMesh {
         for w in &mut weights {
             *w = normalize_skin_weights(*w);
         }
+        let base_local_aabb = base_mesh.local_aabb();
+        let joint_local_aabbs = compute_joint_local_aabbs(&base_mesh, &joints, &weights, &skeleton);
         Self {
             name: String::from("skinned_mesh"),
             base_mesh: Arc::new(base_mesh),
@@ -255,6 +368,9 @@ impl SkinnedMesh {
             receive_shadow: true,
             pickable: true,
             frustum_culled: true,
+            base_local_aabb,
+            joint_local_aabbs,
+            morph_max_deltas: Arc::from([]),
         }
     }
 
@@ -273,6 +389,7 @@ impl SkinnedMesh {
         mut initial_weights: Vec<f32>,
     ) -> Self {
         initial_weights.resize(targets.len(), 0.0);
+        self.morph_max_deltas = compute_morph_max_deltas(&targets);
         self.morph_targets = Arc::from(targets);
         self.morph_weights = initial_weights;
         self
@@ -378,9 +495,36 @@ pub struct SkinnedMeshEntry {
     pub pickable: bool,
     /// Whether camera frustum culling applies to this skinned mesh.
     pub frustum_culled: bool,
+    pub(crate) base_local_aabb: Option<Aabb>,
+    pub(crate) joint_local_aabbs: Arc<[Option<Aabb>]>,
+    pub(crate) morph_max_deltas: Arc<[Vec3]>,
 }
 
 impl SkinnedMeshEntry {
+    pub(crate) fn from_skinned(node: NodeId, mut mesh: SkinnedMesh) -> Self {
+        if !mesh.morph_targets.is_empty() {
+            mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
+        }
+        Self {
+            node,
+            base_mesh: mesh.base_mesh,
+            joints: mesh.joints,
+            weights: mesh.weights,
+            morph_targets: mesh.morph_targets,
+            morph_weights: mesh.morph_weights,
+            morph_generation: 0,
+            skeleton: mesh.skeleton,
+            material: mesh.material,
+            cast_shadow: mesh.cast_shadow,
+            receive_shadow: mesh.receive_shadow,
+            pickable: mesh.pickable,
+            frustum_culled: mesh.frustum_culled,
+            base_local_aabb: mesh.base_local_aabb,
+            joint_local_aabbs: mesh.joint_local_aabbs,
+            morph_max_deltas: mesh.morph_max_deltas,
+        }
+    }
+
     /// Whether [`Self::morph_targets`] is non-empty and at least one weight has `|w| > 1e-6`.
     #[inline]
     pub fn has_active_morphs(&self) -> bool {
@@ -468,19 +612,185 @@ impl SkinnedMeshEntry {
         MeshData::new(vertices, self.base_mesh.indices.clone())
     }
 
-    /// Computes the exact world-space [`Aabb`] of the deformed vertices (`None` if empty).
+    /// Computes a conservative world-space [`Aabb`] of the deformed mesh in `O(bones)` with zero
+    /// heap allocations by unioning the world-transformed per-joint local bind-pose AABBs (padded
+    /// by active morph target displacements). Returns `None` if the base mesh has no vertices.
     pub fn world_aabb(&self, world_matrices: &[Mat4]) -> Option<Aabb> {
-        let mut vertices = Vec::with_capacity(self.base_mesh.vertices.len());
-        self.evaluate_deformed_world_vertices(world_matrices, &mut vertices);
-        let first = vertices.first()?;
-        let mut lo = Vec3::from(first.pos);
-        let mut hi = lo;
-        for v in &vertices[1..] {
-            let p = Vec3::from(v.pos);
-            lo = lo.min(p);
-            hi = hi.max(p);
+        if self.base_mesh.vertices.is_empty() {
+            return None;
         }
-        Some(Aabb::new(lo, hi))
+        let morph_pad = morph_padding(&self.morph_max_deltas, &self.morph_weights);
+        let has_morph_pad = morph_pad != Vec3::ZERO;
+
+        if self.joint_local_aabbs.is_empty() {
+            let mut local = self.base_local_aabb?;
+            if has_morph_pad {
+                local = Aabb::new(local.min - morph_pad, local.max + morph_pad);
+            }
+            let world = world_matrices
+                .get(self.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            return Some(transform_aabb(local, world));
+        }
+
+        let mut acc: Option<Aabb> = None;
+        for (j, maybe_local) in self.joint_local_aabbs.iter().enumerate() {
+            let Some(mut local) = *maybe_local else {
+                continue;
+            };
+            if has_morph_pad {
+                let ibm = self
+                    .skeleton
+                    .inverse_bind_matrices
+                    .get(j)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let j_pad = abs_mat3_mul_vec3(ibm, morph_pad);
+                local = Aabb::new(local.min - j_pad, local.max + j_pad);
+            }
+            let joint_world = self
+                .skeleton
+                .joints
+                .get(j)
+                .and_then(|nid| world_matrices.get(nid.index()).copied())
+                .unwrap_or(Mat4::IDENTITY);
+            let wb = transform_aabb(local, joint_world);
+            acc = Some(match acc {
+                None => wb,
+                Some(cur) => Aabb::new(cur.min.min(wb.min), cur.max.max(wb.max)),
+            });
+        }
+        acc
+    }
+
+    /// Evaluates morph targets and 4-bone linear-blend skinning for positions only (skipping
+    /// per-vertex `Mat3::inverse().transpose()` normal transforms) into `out`.
+    pub(crate) fn evaluate_deformed_world_positions(
+        &self,
+        joint_matrices: &[Mat4],
+        fallback_world: Mat4,
+        out: &mut Vec<Vec3>,
+    ) {
+        let base_verts = &self.base_mesh.vertices;
+        out.clear();
+        out.reserve(base_verts.len());
+        if base_verts.is_empty() {
+            return;
+        }
+        let active_morphs = self.has_active_morphs();
+        for (i, v) in base_verts.iter().enumerate() {
+            let mut pos = Vec3::from(v.pos);
+            if active_morphs {
+                for (target, &w) in self.morph_targets.iter().zip(self.morph_weights.iter()) {
+                    if !w.is_finite() || w.abs() <= 1e-6 {
+                        continue;
+                    }
+                    if let Some(&delta) = target.position_deltas.get(i) {
+                        pos += Vec3::from(delta) * w;
+                    }
+                }
+            }
+            let skin_mat = self.vertex_skin_matrix(i, joint_matrices, fallback_world);
+            out.push((skin_mat * pos.extend(1.0)).truncate());
+        }
+    }
+
+    #[inline]
+    fn vertex_skin_matrix(
+        &self,
+        vertex_index: usize,
+        joint_matrices: &[Mat4],
+        fallback_world: Mat4,
+    ) -> Mat4 {
+        let vj = self.joints.get(vertex_index).copied().unwrap_or([0; 4]);
+        let vw = self
+            .weights
+            .get(vertex_index)
+            .copied()
+            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        let mut skin_mat = Mat4::ZERO;
+        let mut weight_sum = 0.0_f32;
+        for k in 0..4 {
+            let w = vw[k];
+            if !w.is_finite() || w.abs() <= 1e-8 {
+                continue;
+            }
+            let j_idx = (vj[k] as usize).min(MAX_SKIN_JOINTS - 1);
+            let m = joint_matrices.get(j_idx).copied().unwrap_or(fallback_world);
+            skin_mat += m * w;
+            weight_sum += w;
+        }
+        if weight_sum.abs() <= 1e-8 {
+            fallback_world
+        } else {
+            skin_mat
+        }
+    }
+
+    /// Raycasts this skinned mesh in world space, first gating on the `O(bones)` zero-allocation
+    /// [`Self::world_aabb`] before evaluating deformed vertex positions (skipping per-vertex
+    /// `Mat3::inverse().transpose()` normal transforms entirely).
+    pub(crate) fn raycast_deformed_world(
+        &self,
+        world_matrices: &[Mat4],
+        ray: &Ray,
+        double_sided: bool,
+        max_dist: f32,
+        compute_normal_and_uv: bool,
+    ) -> Option<(f32, Vec3, Vec2, usize)> {
+        let coarse = self.world_aabb(world_matrices)?;
+        let aabb_hit = raycast_aabb(ray, &coarse)?;
+        if aabb_hit.t >= max_dist {
+            return None;
+        }
+
+        let joint_matrices = self.skeleton.compute_joint_matrices(world_matrices);
+        let fallback_world = if joint_matrices.is_empty() {
+            world_matrices
+                .get(self.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY)
+        } else {
+            Mat4::IDENTITY
+        };
+        let mut positions = Vec::new();
+        self.evaluate_deformed_world_positions(&joint_matrices, fallback_world, &mut positions);
+
+        let cull_backfaces = !double_sided;
+        let mut best: Option<(f32, f32, f32, usize, [usize; 3])> = None;
+        for (face_index, tri) in self.base_mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (Some(&a), Some(&b), Some(&c)) =
+                (positions.get(i0), positions.get(i1), positions.get(i2))
+            else {
+                continue;
+            };
+            if let Some((t, u, v)) = raycast_triangle(ray, a, b, c, cull_backfaces)
+                && t < max_dist
+                && best.is_none_or(|(bt, ..)| t < bt)
+            {
+                best = Some((t, u, v, face_index, [i0, i1, i2]));
+            }
+        }
+
+        let (distance, u, v, face_index, [i0, i1, i2]) = best?;
+        if !compute_normal_and_uv {
+            return Some((distance, Vec3::Y, Vec2::ZERO, face_index));
+        }
+
+        let w = (1.0 - u - v).max(0.0);
+        let a = positions[i0];
+        let b = positions[i1];
+        let c = positions[i2];
+        let mut normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+        if normal.dot(ray.dir) > 0.0 {
+            normal = -normal;
+        }
+        let uv = Vec2::from(self.base_mesh.vertices[i0].uv) * w
+            + Vec2::from(self.base_mesh.vertices[i1].uv) * u
+            + Vec2::from(self.base_mesh.vertices[i2].uv) * v;
+        Some((distance, normal, uv, face_index))
     }
 }
 
@@ -573,21 +883,7 @@ mod tests {
         // so after -90 deg Z rotation around elbow it lands at (1, 1, 0)!
         graph.transform_mut(elbow).expect("elbow").rotation = Quat::from_rotation_z(-FRAC_PI_2);
         let posed_worlds = graph.world_matrices();
-        let entry = SkinnedMeshEntry {
-            node: root,
-            base_mesh: Arc::clone(&skinned.base_mesh),
-            joints: Arc::clone(&skinned.joints),
-            weights: Arc::clone(&skinned.weights),
-            morph_targets: Arc::from([]),
-            morph_weights: Vec::new(),
-            morph_generation: 0,
-            skeleton: skinned.skeleton,
-            material: skinned.material,
-            cast_shadow: true,
-            receive_shadow: true,
-            pickable: true,
-            frustum_culled: true,
-        };
+        let entry = SkinnedMeshEntry::from_skinned(root, skinned);
         let deformed = entry.deformed_world_mesh(&posed_worlds);
         assert!(Vec3::from(deformed.vertices[0].pos).length() < 1e-5);
         assert!(
@@ -599,9 +895,64 @@ mod tests {
         assert!((Vec3::from(deformed.vertices[1].normal) - Vec3::X).length() < 1e-5);
 
         let aabb = entry.world_aabb(&posed_worlds).expect("aabb");
-        assert!((aabb.min - Vec3::ZERO).length() < 1e-5);
-        assert!((aabb.max - Vec3::new(1.0, 1.45, 0.0)).length() < 1e-5);
+        for v in &deformed.vertices {
+            let p = Vec3::from(v.pos);
+            assert!(
+                aabb.min.x <= p.x + 1e-5
+                    && aabb.min.y <= p.y + 1e-5
+                    && aabb.min.z <= p.z + 1e-5
+                    && aabb.max.x >= p.x - 1e-5
+                    && aabb.max.y >= p.y - 1e-5
+                    && aabb.max.z >= p.z - 1e-5,
+                "O(bones) AABB {aabb:?} must enclose deformed vertex {p}"
+            );
+        }
         assert!(aabb.contains(Vec3::new(0.95, 1.0, 0.0)));
+        assert!(aabb.max.x >= 1.0 - 1e-5 && aabb.max.x <= 1.05);
         let _ = box_mesh(Vec3::ONE);
+    }
+
+    #[test]
+    fn obones_world_aabb_encloses_morphed_and_posed_skinned_vertices() {
+        let mut graph = SceneGraph::new();
+        let root = graph.add_root("root", Transform::IDENTITY);
+        let tip = graph.add_child(root, "tip", Transform::from_xyz(0.0, 1.0, 0.0));
+        let bind_worlds = graph.world_matrices();
+        let skel = Skeleton::from_bind_world_matrices(vec![root, tip], &bind_worlds);
+
+        let mesh = box_mesh(Vec3::new(0.4, 2.0, 0.4));
+        let vc = mesh.vertices.len();
+        let joints: Vec<[u16; 4]> = (0..vc).map(|_| [0, 1, 0, 0]).collect();
+        let weights: Vec<[f32; 4]> = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let t = ((v.pos[1] + 1.0) * 0.5).clamp(0.0, 1.0);
+                [1.0 - t, t, 0.0, 0.0]
+            })
+            .collect();
+        let deltas: Vec<[f32; 3]> = (0..vc).map(|_| [0.3, 0.5, -0.25]).collect();
+        let skinned = SkinnedMesh::new(mesh, joints, weights, skel, StandardMaterial::gold())
+            .with_morph_targets(vec![MorphTarget::new("swell", deltas)], vec![0.75]);
+
+        graph.transform_mut(tip).expect("tip").rotation = Quat::from_rotation_x(0.8);
+        graph.transform_mut(root).expect("root").position = Vec3::new(2.0, -1.0, 0.5);
+        let posed = graph.world_matrices();
+
+        let entry = SkinnedMeshEntry::from_skinned(root, skinned);
+        let aabb = entry.world_aabb(&posed).expect("world aabb");
+        let deformed = entry.deformed_world_mesh(&posed);
+        for v in &deformed.vertices {
+            let p = Vec3::from(v.pos);
+            assert!(
+                aabb.min.x <= p.x + 1e-4
+                    && aabb.min.y <= p.y + 1e-4
+                    && aabb.min.z <= p.z + 1e-4
+                    && aabb.max.x >= p.x - 1e-4
+                    && aabb.max.y >= p.y - 1e-4
+                    && aabb.max.z >= p.z - 1e-4,
+                "O(bones)+morph AABB {aabb:?} missed vertex {p}"
+            );
+        }
     }
 }

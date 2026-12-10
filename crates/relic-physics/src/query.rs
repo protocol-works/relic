@@ -198,12 +198,14 @@ pub(crate) fn raycast_shape(
     pos: Vec3,
     rot: Quat,
     cached_bvh: Option<&TriMeshBvh>,
+    cached_world_aabb: Option<Aabb>,
 ) -> Option<(f32, Vec3, Vec3)> {
     if ray.dir.length_squared() < 1e-12 || max_distance < 0.0 {
         return None;
     }
     let q = normalize_quat_safe(rot);
-    let world_aabb = shape.world_aabb(pos, q);
+    let world_aabb =
+        cached_world_aabb.unwrap_or_else(|| shape.world_aabb_with_bvh(pos, q, cached_bvh));
     raycast_aabb_distance(ray, &world_aabb, max_distance + 1e-4)?;
 
     match shape {
@@ -319,6 +321,7 @@ pub(crate) fn sweep_sphere_shape(
     pos: Vec3,
     rot: Quat,
     cached_bvh: Option<&TriMeshBvh>,
+    cached_world_aabb: Option<Aabb>,
 ) -> Option<(f32, Vec3, Vec3)> {
     let r_sweep = sweep_radius.abs();
     if max_distance < 0.0 {
@@ -327,7 +330,8 @@ pub(crate) fn sweep_sphere_shape(
     let q = normalize_quat_safe(rot);
 
     // Broad AABB slab early-out on Minkowski-expanded shape AABB.
-    let mut expanded_aabb = shape.world_aabb(pos, q);
+    let mut expanded_aabb =
+        cached_world_aabb.unwrap_or_else(|| shape.world_aabb_with_bvh(pos, q, cached_bvh));
     expanded_aabb.min -= Vec3::splat(r_sweep + 1e-4);
     expanded_aabb.max += Vec3::splat(r_sweep + 1e-4);
     let ray = Ray {

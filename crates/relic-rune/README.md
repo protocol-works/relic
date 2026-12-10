@@ -4,11 +4,12 @@ First-class, zero-copy integration between [Relic](https://github.com/protocol-w
 scenes and [Rune](https://github.com/anomalyco/rune) desktop UIs.
 
 `relic-rune` upgrades any standard Rune application to `4×` MSAA + HDR 3D with two modifiers —
-[`App::with_relic()`](src/compositor.rs) and [`.with_scene3d(key, |s, cx| ...)`](src/elements.rs)
+[`App::with_relic()`](src/compositor.rs) and [`.with_scene3d(key, |v: Scene3d<S>| ...)`](src/elements.rs)
 (or [`canvas3d`](src/elements.rs)) inside your normal `view()` function — with zero CPU pixel
-readback, automatic multi-slot HiDPI [`ViewportPool`](../relic-render) management, damped
-[`SpringCamera`](../relic-physics) orbit controls, 3D raycast hover/click bubbling, and projected 2D
-HUD anchor pins.
+readback, zero per-frame scene-tree allocations (`.init` once + `O(k)` `.sync`), automatic
+multi-slot HiDPI [`ViewportPool`](../relic-render) management, damped
+[`SpringCamera`](../relic-physics) orbit controls, key-delegated 3D raycast hover/click dispatch,
+and projected 2D HUD anchor pins.
 
 ## Quickstart
 
@@ -28,33 +29,37 @@ fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut stage = el()
         .w_full()
         .h_full()
-        .with_scene3d("main", |s: &AppState, cx| {
-            let t = cx.time();
-            let checker = cx.texture_with("floor-tex", || {
-                Texture2D::checkerboard(128, 8, 0x2a2f3a, 0x14171d)
-            });
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .directional_light(
-                    DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
-                        .with_cast_shadow(true),
-                )
-                .child(
-                    mesh3d(
+        .with_scene3d("main", |v: Scene3d<AppState>| {
+            v.orbit(Vec3::ZERO, 5.2)
+                .init(|cx| {
+                    let checker = cx.texture_with("floor-tex", || {
+                        Texture2D::checkerboard(128, 8, 0x2a2f3a, 0x14171d)
+                    });
+                    cx.set_environment_preset(EnvPreset::StudioSoftbox)
+                        .set_directional_light(
+                            DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
+                                .with_cast_shadow(true),
+                        );
+                    cx.upsert_mesh(
                         "floor",
                         PlaneGeometry::new(10.0, 10.0),
                         StandardMaterial::obsidian().with_albedo_map(checker),
                     )
-                    .xyz(0.0, -0.8, 0.0),
-                )
-                .child(
-                    mesh3d("orb", SphereGeometry::new(0.75, 48), StandardMaterial::gold())
-                        .rotation_y(t)
-                        .outlined(s.selected)
-                        .on_click(|s: &mut AppState, _| s.selected = !s.selected),
-                )
-        })
-        .orbit(Vec3::ZERO, 5.2);
+                    .set_xyz(0.0, -0.8, 0.0);
+                    cx.upsert_mesh("orb", SphereGeometry::new(0.75, 48), StandardMaterial::gold());
+                })
+                .sync(|s, cx| {
+                    let t = cx.time();
+                    if let Some(mut orb) = cx.node("orb") {
+                        orb.set_rotation_y(t).set_outlined(s.selected);
+                    }
+                })
+                .on_click(|s, hit| {
+                    if hit.is_key("orb") {
+                        s.selected = !s.selected;
+                    }
+                })
+        });
 
     // Pin a 2D Rune badge onto the projected 3D orb (depth-tested for occlusion).
     if let Some(pin) = anchor_pin(
@@ -95,29 +100,30 @@ fn main() {
 
 ## Core API surface
 
-- **`use relic_rune::prelude::*;`** — re-exports `relic::prelude::*` (`scene3d`, `group3d`,
-  `mesh3d`, `lod3d`, `lines3d`, `points3d`, `sprite3d`, `point_light3d`, `spot_light3d`,
-  `StandardMaterial`, `PhysicalMaterial`, `EnvPreset`, `Vec3`, `Quat`, ...), core Rune UI primitives
-  (`App`, `AppSpec`, `Cx`, `El`, `Env`, `Runtime`, `col`, `row`, `el`, `text`, `Color`, `Cursor`),
-  and `relic-rune` modifiers.
+- **`use relic_rune::prelude::*;`** — re-exports `relic::prelude::*` (`Scene`, `SceneHost`,
+  `Cx3d`, `NodeMut`, `Key3d`, `HitEvent`, `StandardMaterial`, `PhysicalMaterial`, `EnvPreset`,
+  `Vec3`, `Quat`, ...), core Rune UI primitives (`App`, `AppSpec`, `Cx`, `El`, `Env`, `Runtime`,
+  `col`, `row`, `el`, `text`, `Color`, `Cursor`), and `relic-rune` modifiers (`Scene3d`,
+  `Canvas3d`, `canvas3d`).
 - **`App::with_relic()` / `App::with_relic_config(RelicConfig)`** — attaches `RelicCompositor<S>`
   (`4×` MSAA + HDR Bloom, SSAO, ACES Tone Mapping, FXAA, and gold selection outlines for
-  `.outlined(true)` nodes). Use `RelicConfig::new().on_tick(...).is_animating(...).on_frame(...)`
+  `.set_outlined(true)` nodes). Use `RelicConfig::new().on_tick(...).is_animating(...).on_frame(...)`
   for simulation hooks or hybrid retained/compute passes (`viewport_slot(slot)`).
-- **`.with_scene3d(key, |s, cx| ...)` & `canvas3d(key, |s, cx| ...)`** — mounts one or many
-  independent 3D viewports inside any Rune flex/grid/split-pane layout with automatic slot allocation
-  and HiDPI scaling.
+- **`.with_scene3d(key, |v: Scene3d<S>| ...)` & `canvas3d::<S>(key)`** — mounts one or many
+  independent retained 3D viewports inside any Rune flex/grid/split-pane layout with `.init` (runs
+  once on mount), `.sync` (`O(k)` delta updates, skipped completely on pure `.orbit` camera
+  drag/inertia frames), and key-delegated `.on_click` / `.on_background_click` / `.on_hover` /
+  `.on_hover_change` (skipping `PointerMove` raycasts completely when no hover observer is active).
 - **`.orbit(target, distance)`** — attaches a damped interactive `SpringCamera` rig (left-drag
   orbits, right/middle/Shift-drag pans, scroll wheel zooms). Updating `target` or `distance` from
   `AppState` triggers a smooth damped `SpringCamera::fly_to` automatically.
-- **`.environment_preset(EnvPreset)`** — configures split-sum GPU cubemap IBL and an optional
+- **`cx.set_environment_preset(EnvPreset)`** — configures split-sum GPU cubemap IBL and an optional
   blurred HDR skybox (`EnvPreset::StudioSoftbox`, `Sunset`, `Nebula`, or custom `.hdr` maps
   via `cx.environment_with`).
-- **`cx.time()`** — returns elapsed seconds for the slot and marks the view as actively animated for
-  that frame. Scenes that do not call `cx.time()` automatically rest at `0%` GPU once camera springs
-  settle.
+- **`cx.time()`** — returns elapsed seconds for the slot and marks the slot as actively animated.
+  Scenes that do not call `cx.time()` automatically rest at `0%` GPU once camera springs settle.
 - **`cx.anchor(node_key, local_offset)` & `scene_anchor` + `anchor_pin`** — projects a 3D node point
-  into logical `[x, y]` coordinates with line-of-sight `occluded` detection. Inside a 3D builder,
+  into logical `[x, y]` coordinates with line-of-sight `occluded` detection. Inside `.init`/`.sync`,
   call `cx.anchor(node_key, offset)`; in your 2D Rune `view()`, pair
   `scene_anchor(viewport_key, node_key, offset)` (or `scene_window_anchor` for offset split panes)
   with `anchor_pin(anchor, [dx, dy], |proj| ...)`.
@@ -129,14 +135,14 @@ fn main() {
 
 | Three.js / React Three Fiber | Relic + `relic-rune` |
 | --- | --- |
-| `<Canvas shadows camera={...}>` | `el().w_full().h_full().with_scene3d("main", \|s, cx\| ...)` or `canvas3d("main", ...)` |
-| `<OrbitControls target={...} />` | `.orbit(target, distance)` on the element, `Canvas3d`, or `scene3d()` |
-| `<Environment preset="studio" />` | `scene3d().environment_preset(EnvPreset::StudioSoftbox).skybox_blur(0.25)` |
-| `<group position={[x, y, z]}>` | `group3d("key").xyz(x, y, z).children(...)` |
-| `<mesh onClick={...} onPointerOver={...}>` | `mesh3d("key", geom, mat).on_click(...).on_hover_enter(...).on_hover_leave(...)` |
+| `<Canvas shadows camera={...}>` | `el().w_full().h_full().with_scene3d("main", \|v\| ...)` or `canvas3d("main")` |
+| `<OrbitControls target={...} />` | `v.orbit(target, distance)` / `v.orbit_angles(yaw, pitch)` / `v.orbit_with(spec)` |
+| `<Environment preset="studio" />` | `cx.set_environment_preset(EnvPreset::StudioSoftbox).set_skybox_blur(0.25)` in `.init` |
+| `<group position={[x, y, z]}>` | `cx.upsert_group("key", Transform::from_xyz(x, y, z))` + `cx.upsert_mesh_in("key", ...)` |
+| `<mesh onClick={...} onPointerOver={...}>` | `cx.upsert_mesh("key", geom, mat)` + slot `.on_click(\|s, hit\| ...)` / `.on_hover_change(...)` |
 | `new THREE.MeshStandardMaterial({ color: 0xffcb52 })` | `StandardMaterial::from_hex(0xffcb52).with_metallic(1.0).with_roughness(0.15)` |
 | `new THREE.MeshPhysicalMaterial({ transmission: 1, ior: 1.52 })` | `PhysicalMaterial::refractive_glass(0xe0f2fe, 1.52, 0.05)` |
-| `useFrame((state) => state.clock.elapsedTime)` | `let t = cx.time();` inside `with_scene3d` (or `RelicConfig::on_tick`) |
+| `useFrame((state) => state.clock.elapsedTime)` | `let t = cx.time();` inside `.sync` (or `RelicConfig::on_tick`) |
 | `useMemo(() => buildGeometry(), [])` | `Geometry::from_shared(cx.mesh_with("terrain", \|\| build_mesh_data()))` |
 | `useLoader(TextureLoader, ...)` / procedural texture | `cx.texture_with("albedo", \|\| Texture2D::from_rgba8(w, h, bytes))` |
 | `<Html position={[0, 1, 0]}>` | `anchor_pin(scene_anchor("main", "node", Vec3::Y), [dx, dy], \|proj\| ...)` |
@@ -164,10 +170,11 @@ fn main() {
    `Texture2D` maps, always wrap construction in `cx.mesh_with("key", || ...)` and
    `cx.texture_with("key", || ...)` (and `cx.environment_with` for custom HDR maps) so `init` runs
    once instead of rebuilding and re-uploading GPU buffers on every `view` commit.
-2. **Use stable keys (`("tag", i)` or `Key3d::Indexed("tag", i)`) in loops:**
-   `SceneReconciler` tracks hover chains, click targets, and scene-graph nodes by `Key3d`. Pass
-   zero-allocation tuple keys like `mesh3d(("orb", i), ...)` (or domain IDs `("entity", item.id)`)
-   rather than positional counters that shift when items are inserted or filtered.
+2. **Use stable keys (`("tag", i)` or `Key3d::Indexed("tag", i)`) and `cx.prune_scope` for dynamic lists:**
+   `Scene` natively indexes `Key3d ↔ NodeId` in `O(1)`. Pass zero-allocation tuple keys like
+   `cx.upsert_mesh(("orb", i), ...)` (or domain IDs `("entity", item.id)`) inside
+   `cx.prune_scope("items", |cx| ...)` so dynamic additions/removals prune cleanly without rebuilding
+   static nodes.
 3. **Copy Rune's exact `[patch.crates-io]` block at one matching `(git URL, rev)` into your root `Cargo.toml`:**
    Cargo ignores `[patch.crates-io]` sections declared inside dependencies, and treats any differing
    `(git URL, rev)` pair as a separate crate graph (either compiling two incompatible copies of Rune
