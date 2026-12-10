@@ -70,7 +70,7 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_vide
 # List all registered named scenes (`sculpture`, `materials`, `raycast`, `postfx`, `studio`, `physics`, ...):
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
 
-# Full 7-scene Relic × Rune 3D Studio (interactive 60–120fps native window, or `just rune-embed`):
+# Full 6-scene Relic × Rune 3D Studio (interactive 60–120fps native window, or `just rune-embed`):
 cargo run --manifest-path examples/rune-embed/Cargo.toml
 
 # Headless full-window Rune snapshots (2D glass HUD + composited 3D) across all 6 canonical scenes:
