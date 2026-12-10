@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `relic-render`: a wireframe mesh whose `Geometry::Custom` data was replaced could be drawn with
+  the edges of a mesh that had been freed. The wireframe edge cache keys custom geometry by
+  address and now keeps the mesh alive while its entry exists.
+
 ### Changed
 
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
