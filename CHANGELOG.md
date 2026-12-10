@@ -36,6 +36,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.
 
 
+### Added — Texture Mipmaps & Anisotropic Filtering
+
+- `relic-core` & `relic-render` (automatic mipmaps, opt-in anisotropy): `TextureFilter::Linear`
+  textures are now uploaded with a full mip chain and sampled trilinearly, removing Moiré aliasing
+  on minified and grazing-angle surfaces (about a third more GPU memory for a square texture). SDF
+  font atlases opt out. A render-pass `MipGenerator` builds missing levels on upload with render
+  passes only (`wgpu::Features::empty()`, no compute or storage textures) and averages sRGB color in
+  linear light with an area-weighted box filter, exact for odd sizes too. `Texture2D` gains
+  `with_mip_levels` / `try_with_mip_levels` (precomputed chains, uploaded as-is), `with_cpu_mipmaps`
+  (the same filter on the CPU, rebuilt when `with_srgb` changes), `with_generate_mipmaps(false)`
+  (opt out), and `with_anisotropy(1..=16)` (default `1`, off; limited to adapter support).
+  `GpuTextureDesc` gains `with_mip_level_count` / `with_full_mip_chain` / `with_anisotropy`, and
+  `GpuTexture2D` gains `write_mip_level`. `TextureFilter::Nearest` textures and directly constructed
+  `GpuTexture2D`s keep a single level. New `texture_filtering` example renders the comparison.
+
+### Added — `.ply` & Gaussian Splat Loaders
+
+- `relic-core` (`parse_ply` / `PlyAsset`): zero-dependency, zero-`unsafe` Stanford `.ply` reader
+  and writer for `ascii`, `binary_little_endian`, and `binary_big_endian` files — positions,
+  normals, sRGB or linear vertex colors, texture coordinates, and polygon faces (fan-triangulated),
+  with every scalar type under its classic and sized names and unknown elements skipped.
+  `PlyAsset::to_points` builds a colored `Points` cloud, `to_meshes` builds `MeshData` (computing
+  normals when the file has none and splitting above 65 535 vertices), and `to_bytes` writes any
+  of the three encodings. Header counts never drive allocation beyond what the file can hold.
+- `relic-core` (`GaussianSplatCloud`): `parse_ply_splats` reads 3D Gaussian Splatting `.ply`
+  captures (log-scale, opacity logit, and band-0 color decoded to scale, `0..=1` opacity, and
+  linear RGB) and `parse_splat` reads 32-byte `.splat` records; `to_splat_bytes` / `to_ply_bytes`
+  write both. `GaussianSplat::covariance`, a reusable back-to-front radix `SplatDepthSorter`, and
+  `GaussianSplatCloud::to_points` (an isotropic soft-disc preview through the existing points
+  pass) cover the CPU side of splat rendering; an anisotropic splat pass is not included yet.
+- `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
+
 ### Added — Curves, 2D Shapes & Swept / Extruded Geometry
 
 - `relic-core` (GPU-free, `glam`-only): parametric `Curve<V>` trait (`Curve2` / `Curve3`) with

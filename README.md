@@ -165,7 +165,8 @@ viewports, the Three.js / R3F → Relic cheat sheet, `[patch.crates-io]` setup, 
   glass & additive draws, fragment-only or full custom `ShaderMaterial`, `Sprite`, `LineSegments`,
   `Points`, and `RibbonCurve`.
 - **Assets, skeletal animation, LOD & HDR PostFX:** zero-dependency `.glb` / glTF 2.0, `.obj`/`.mtl`,
-  and Radiance `.hdr` (`RGBE`) loaders, `GltfExporter` / `write_glb(&Scene)` `.glb` export with
+  Stanford `.ply` (ASCII / binary meshes & point clouds), 3D Gaussian Splatting `.ply` / `.splat`
+  (`GaussianSplatCloud`, `SplatDepthSorter`), and Radiance `.hdr` (`RGBE`) loaders, `GltfExporter` / `write_glb(&Scene)` `.glb` export with
   embedded PNG textures (`encode_png` / `decode_png`), 64-joint GPU `SkinnedMeshPass` & `MorphTarget`s,
   `AnimationMixer` crossfades, distance-switched `Lod` instancing, `Frustum` culling, and
   `EffectComposer` (SSAO, 5-mip Jimenez Bloom, ACES / AgX / Reinhard tone mapping, FXAA 3.11, and
@@ -223,6 +224,7 @@ scenes from [`examples/scenes`](examples/scenes):
 | [`scenes`](examples/scenes) | Shared GPU/UI-free showcase scene suite (`1..=6`), gizmo/anchor controllers, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
 | [`bench_engine`](crates/relic-render/examples/bench_engine.rs) | Repeatable `--release` Retina (`2560×1440` 4× MSAA + HDR PostFX) GPU & CPU benchmark suite (PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, 10k-ray SAH `Bvh`) | `cargo run -p relic-render --example bench_engine --features compute --release` |
 | [`glb_round_trip`](crates/relic-render/examples/glb_round_trip.rs) | Headless `GltfExporter` showcase: exports a textured, skinned, morphed, animated `Scene` to `.glb`, re-imports it with `parse_glb`, and renders original and round trip side by side → PNG | `cargo run -p relic-render --example glb_round_trip --release -- --out target/glb_round_trip.png` |
+| [`ply_viewer`](crates/relic-render/examples/ply_viewer.rs) | Headless `.ply` / `.splat` viewer: renders a file as a lit mesh, a colored point cloud, or depth-sorted Gaussian splat discs; without a file it round-trips one of each through its format → PNG | `cargo run -p relic-render --example ply_viewer --release -- [FILE] --out target/ply_viewer.png` |
 
 See [`examples/README.md`](examples/README.md) for every scene's headless `--snap` command and
 keyboard controls.

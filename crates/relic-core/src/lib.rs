@@ -9,6 +9,7 @@
 //! * [`Scene`] / [`Group`] / [`Mesh`] / [`SkinnedMesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
 //! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
 //! * [`parse_glb`] / [`GltfExporter`] / [`write_glb`] / [`encode_png`] / [`decode_png`] — zero-dependency glTF 2.0 / `.glb` import and export with embedded PNG textures.
+//! * [`parse_ply`] / [`PlyAsset`] / [`parse_splat`] / [`GaussianSplatCloud`] / [`SplatDepthSorter`] — Stanford `.ply` meshes and point clouds, 3D Gaussian Splatting `.ply` / `.splat` captures, and back-to-front splat sorting.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
 //! * [`Curve`] / [`CurvePath`] / [`CurveFrames`] / [`Path2D`] / [`Shape2D`] / [`ShapeGeometry`] / [`ExtrudeGeometry`] / [`TubeGeometry`] / [`LatheGeometry`] — Bézier, Catmull-Rom & elliptical curves with arc-length sampling and parallel-transport frames, hole-aware triangulated 2D shapes, and beveled extrusions, tubes & lathes.
@@ -74,11 +75,13 @@ pub mod material;
 pub mod math;
 #[cfg(test)]
 pub(crate) mod mesh_tests;
+pub mod ply;
 pub mod png;
 pub mod raycast;
 pub mod scene;
 pub mod shape;
 pub mod skin;
+pub mod splat;
 pub mod sweep;
 pub mod text;
 pub mod texture;
@@ -140,6 +143,11 @@ pub use material::{
     MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
 };
+pub use ply::{
+    PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,
+    PlyPropertyType, PlyScalarType, load_ply_from_path, parse_ply, parse_ply_header,
+    parse_ply_with_options,
+};
 pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
@@ -154,13 +162,20 @@ pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
     normalize_skin_weights,
 };
+pub use splat::{
+    GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
+    load_splats_from_path, parse_ply_splats, parse_splat,
+};
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
     SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,
     sdf_text_mesh, text_mesh,
 };
-pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
+pub use texture::{
+    MAX_ANISOTROPY, Texture2D, TextureFilter, TextureId, TextureWrap, full_mip_level_count,
+    mip_extent,
+};
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
