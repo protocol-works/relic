@@ -30,6 +30,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or touch themselves: see its module docs for measured costs and limits.
 - `examples/geometry` (`just geometry`): headless gallery of the new shapes rendered to PNG.
 
+### Added — TrueType Fonts, Extruded 3D Text & SDF Labels
+
+- `relic-core` (still `glam`-only, zero new dependencies): bounds-checked TrueType parser `Font`
+  (`Font::from_bytes`, `load_font_from_path`; `.ttf` and the first face of a `.ttc`) covering
+  simple and composite `glyf` outlines, Unicode `cmap` formats 0 / 4 / 6 / 12, `hmtx` advances, and
+  legacy `kern` pairs, with glyphs addressed by a `GlyphId` newtype. Truncated or corrupt data
+  returns a `FontError`; `CFF` and `WOFF` fonts are reported as `FontError::UnsupportedOutlines`.
+  Parsing and decoding are budgeted for untrusted fonts: one glyph holds at most 8 192 points,
+  1 024 contours, and 512 components; `Font::try_outline` reports a glyph the font cannot supply,
+  and `Font::outline` draws it as nothing.
+- `GlyphOutline` → `Path2D` / `Shape2D` conversion, and `Shape2D::from_contours` with `FillRule`
+  (`EvenOdd` nesting or winding-directed `NonZero`) for grouping loose contours — glyphs or
+  imported vector art — into solids with holes.
+- `TextLayout` (kerning, letter spacing, line height, `TextAlign`, multi-line), `TextGeometry` /
+  `text_mesh` (beveled `ExtrudeGeometry` lettering merged into one `u16`-budgeted mesh, or flat at
+  zero depth) and `TextGeometry::glyphs` (one shared mesh per letter for per-letter animation).
+  `text_mesh` returns a `TextMesh` whose `omitted` counts the letters that did not fit.
+- `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D` that keeps its
+  `Font`), `SdfTextGeometry` / `sdf_text_mesh` label quads laid out from the atlas alone, and
+  `SdfFontAtlas::material` (alpha-tested at the outline, so labels stay crisp at any magnification
+  and cast glyph-shaped shadows). Only glyphs that found room in the atlas are rasterized, so
+  rasterizing is bounded by the atlas size whatever character set is requested (up to about a
+  minute for a default-size atlas of glyphs built to be as costly as allowed); sizing the cells
+  still decodes every requested glyph once. `SdfFontAtlas::omitted`
+  and `TextMesh::omitted` report glyphs and letters that were left out.
+- `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
+
 ### Changed
 
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.

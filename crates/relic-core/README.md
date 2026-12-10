@@ -11,7 +11,8 @@ SAH `Bvh` picking (`Scene::pick_screen`), and depth-tested 3D-to-2D `AnchorProje
 `LightHelper` / `BvhHelper`, BVH `DecalGeometry`, CSM `DirectionalLight` & shadow-casting
 `PointLight` / `SpotLight`, procedural `Geometry` & `Texture2D`, 2D/3D `Curve`s (`CurvePath`,
 `CatmullRomCurve3`, arc-length sampling, parallel-transport `CurveFrames`), hole-aware `Shape2D`
-triangulation, beveled `ExtrudeGeometry`, `TubeGeometry` & `LatheGeometry`, and sRGB/math
+triangulation, beveled `ExtrudeGeometry`, `TubeGeometry` & `LatheGeometry`, a dependency-free
+TrueType `Font` parser with extruded `TextGeometry` and `SdfFontAtlas` label quads, and sRGB/math
 utilities. Depends only on `glam` with `#![forbid(unsafe_code)]`.
 
 See the [crate docs](https://docs.rs/relic-core) and [ARCHITECTURE.md](../../ARCHITECTURE.md).
