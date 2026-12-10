@@ -455,6 +455,51 @@ fn palette_and_transparency_chunks_of_unexpected_length_decode_without_panicking
 }
 
 #[test]
+fn packed_palette_indices_are_read_from_the_high_bits_first() {
+    // Four palette entries whose red channel is ten times their index.
+    let palette = [0, 0, 0, 10, 0, 0, 20, 0, 0, 30, 0, 0];
+    let reds = |depth: BitDepth, width: u32, rows: &[u8]| -> Vec<u8> {
+        let height = 2;
+        let png = encode_png(
+            (width, height),
+            ColorType::Indexed,
+            depth,
+            rows,
+            Some((&palette, &[])),
+        );
+        let tex = decode_png(&png).expect("palette png");
+        assert_eq!((tex.width(), tex.height()), (width, height));
+        tex.rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .collect()
+    };
+    // The leftmost pixel sits in the most significant bits, and each row starts a new byte.
+    assert_eq!(
+        reds(
+            BitDepth::One,
+            9,
+            &[0b0110_0001, 0b1000_0000, 0b1000_0000, 0b0000_0000]
+        ),
+        [0, 10, 10, 0, 0, 0, 0, 10, 10, 10, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        reds(
+            BitDepth::Two,
+            5,
+            &[0b0001_1011, 0b0100_0000, 0b1110_0100, 0b1100_0000]
+        ),
+        [0, 10, 20, 30, 10, 30, 20, 10, 0, 30]
+    );
+    assert_eq!(
+        reds(BitDepth::Four, 3, &[0x01, 0x20, 0x32, 0x10]),
+        [0, 10, 20, 30, 20, 10]
+    );
+}
+
+#[test]
 fn a_jpeg_whose_first_component_is_sampled_more_coarsely_is_rejected() {
     // Encoders give luma the finest sampling. The decoder behind this crate returns wrong pixels
     // for the reverse and can panic on it, so such a frame is refused up front.
