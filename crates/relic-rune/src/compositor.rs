@@ -176,6 +176,7 @@ pub struct RelicFrame<'a> {
     queue: &'a wgpu::Queue,
     encoder: &'a mut wgpu::CommandEncoder,
     surface_format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
     pool: &'a mut ViewportPool,
     mounted_slots: &'a [MountedSlotInfo],
     animating: bool,
@@ -316,6 +317,10 @@ impl<'a> RelicFrame<'a> {
             self.surface_format,
             custom_draws,
         );
+        if self.layer_format != self.surface_format {
+            self.pool
+                .prepare_slot_blit(slot, self.device, self.layer_format);
+        }
         self.pool.slot_stats(slot)
     }
 }
@@ -330,6 +335,8 @@ struct RetainedSlotState<S: 'static> {
     postfx_override: Option<Option<PostProcessConfig>>,
     ui_observes_hover: bool,
     ui_queries_3d_projection: bool,
+    last_published_vp: Option<[f32; 16]>,
+    last_published_rect: Option<[f32; 4]>,
     initialized: bool,
     last_seen_epoch: u64,
 }
@@ -346,6 +353,8 @@ impl<S: 'static> Default for RetainedSlotState<S> {
             postfx_override: None,
             ui_observes_hover: false,
             ui_queries_3d_projection: false,
+            last_published_vp: None,
+            last_published_rect: None,
             initialized: false,
             last_seen_epoch: 0,
         }
@@ -451,6 +460,7 @@ struct GpuEncodeCtx<'a> {
     queue: &'a wgpu::Queue,
     encoder: &'a mut wgpu::CommandEncoder,
     surface_format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
 }
 
 impl<S: 'static> RelicCompositor<S> {
@@ -797,11 +807,42 @@ impl<S: 'static> RelicCompositor<S> {
                     info.pixel_size,
                     gpu.surface_format,
                 );
+                if gpu.layer_format != gpu.surface_format {
+                    self.pool
+                        .prepare_slot_blit(info.mark, gpu.device, gpu.layer_format);
+                }
                 recorded_stats = self.pool.slot_stats(info.mark);
             }
 
             // 7. Zero-copy publish of lent `Scene` (including native `Key3d <-> NodeId` table!).
             let camera = slot_state.host.camera();
+            let vp_cols = camera.view_proj().to_cols_array();
+            let rect_now = [ox, oy, lw, lh];
+            let projection_changed = slot_state.last_published_vp.is_none_or(|prev| {
+                prev.iter()
+                    .zip(vp_cols.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-6)
+            }) || slot_state.last_published_rect.is_none_or(|prev| {
+                prev.iter()
+                    .zip(rect_now.iter())
+                    .any(|(a, b)| (a - b).abs() > 0.25)
+            });
+            slot_state.last_published_vp = Some(vp_cols);
+            slot_state.last_published_rect = Some(rect_now);
+
+            let on_tick_moved = should_sync
+                && on_tick_ran
+                && self
+                    .config
+                    .is_animating
+                    .as_ref()
+                    .is_none_or(|pred| pred(state));
+            if slot_state.ui_queries_3d_projection
+                && (projection_changed || slot_moving || on_tick_moved)
+            {
+                needs_ui_sync = true;
+            }
+
             let hovered_any = slot_state.host.hovered_node().is_some();
             let host_observes_hover = slot_state.host.observes_hover();
             let hovered_chain = slot_state.host.hovered_chain().to_vec();
@@ -837,14 +878,14 @@ impl<S: 'static> RelicCompositor<S> {
             any_ui_tracks_3d,
         }
     }
-}
-
-impl<S: 'static> Compositor<S> for RelicCompositor<S> {
-    fn features(&self) -> wgpu::Features {
-        self.config.features
-    }
-
-    fn render(&mut self, f: &mut Frame<'_, S>) {
+    /// Reconciles mounted retained 3D slots, encodes their offscreen GPU passes (preparing both
+    /// `f.format` and `f.ui.layer_format()` for blitting), runs [`RelicConfig::on_frame`], evicts
+    /// idle slot targets, and performs any required Frame-0 UI sync without running Rune's final
+    /// `f.ui.prepare` / `f.ui.draw_with` pass.
+    ///
+    /// Use this when composing `RelicCompositor` alongside another custom compositor inside a
+    /// single shared `f.ui.draw_with` pass (blitting retained slots via [`Self::pool`]).
+    pub fn prepare_frame(&mut self, f: &mut Frame<'_, S>) {
         if self.device_key != Some(f.device_key()) {
             self.device_key = Some(f.device_key());
             self.pool.release_gpu();
@@ -866,6 +907,7 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
             false
         };
 
+        let layer_format = f.ui.layer_format();
         let mut mounted = std::mem::take(&mut self.mounted_scratch);
         collect_mounted_slots_into(f.rt, &mut mounted);
         let outcome = self.reconcile_mounted_slots(
@@ -878,6 +920,7 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
                 queue: f.queue,
                 encoder: f.encoder,
                 surface_format: f.format,
+                layer_format,
             }),
         );
 
@@ -890,6 +933,7 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
                 queue: f.queue,
                 encoder: f.encoder,
                 surface_format: f.format,
+                layer_format,
                 pool: &mut self.pool,
                 mounted_slots: &mounted,
                 animating: false,
@@ -917,6 +961,16 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
             f.rt.invalidate();
         }
         self.mounted_scratch = mounted;
+    }
+}
+
+impl<S: 'static> Compositor<S> for RelicCompositor<S> {
+    fn features(&self) -> wgpu::Features {
+        self.config.features
+    }
+
+    fn render(&mut self, f: &mut Frame<'_, S>) {
+        self.prepare_frame(f);
 
         let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
         f.ui.set_fade_stops(f.rt.fade_stops());

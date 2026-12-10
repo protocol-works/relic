@@ -1034,7 +1034,11 @@ pub fn anchor_pin(
     build: impl FnOnce(AnchorProjection) -> El,
 ) -> Option<El> {
     let proj = anchor?;
-    Some(build(proj).absolute(proj.screen[0] + offset[0], proj.screen[1] + offset[1]))
+    Some(
+        build(proj)
+            .motion(rune::Spring::NONE)
+            .absolute(proj.screen[0] + offset[0], proj.screen[1] + offset[1]),
+    )
 }
 
 /// Converts an sRGB `0xRRGGBB` hex literal and `alpha` (`0.0..=1.0`) into a linearized

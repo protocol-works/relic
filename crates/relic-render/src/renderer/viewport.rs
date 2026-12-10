@@ -162,6 +162,12 @@ impl EmbeddedViewport {
         self.renderer.release_transient_targets();
     }
 
+    /// Ensures a [`BlitPass`] pipeline is compiled for `destination_format` so subsequent
+    /// [`Self::blit`] calls into surfaces or offscreen UI layers of that format never drop.
+    pub fn prepare_blit(&mut self, device: &wgpu::Device, destination_format: wgpu::TextureFormat) {
+        self.blit.prepare(device, destination_format);
+    }
+
     /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`) in the optimal mode
     /// for [`Self::post_processing`] — a lightweight `1×` color-only surface when HDR
     /// post-processing is active (avoiding redundant outer `4×` MSAA color + depth buffers) or a
@@ -551,6 +557,18 @@ impl ViewportPool {
                 custom_draws,
             );
         }
+    }
+
+    /// Ensures `slot`'s [`BlitPass`] has a pipeline compiled for `destination_format` (for
+    /// example a UI compositor's offscreen layer format in addition to the main swapchain format).
+    pub fn prepare_slot_blit(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        destination_format: wgpu::TextureFormat,
+    ) {
+        self.viewport_mut(device, slot)
+            .prepare_blit(device, destination_format);
     }
 
     /// Composites `slot`'s most recently encoded 3D texture into `rect = [x, y, w, h]` (physical

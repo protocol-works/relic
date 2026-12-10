@@ -620,4 +620,280 @@ mod tests {
         assert_eq!(rt.state.orbit_dx, 0.0);
         assert_eq!(rt.state.clicks, 0);
     }
+
+    #[test]
+    fn bgra_swapchain_offscreen_layer_renders_non_black_frame0() {
+        use rune::compose::Frame;
+        use rune::render::{Gpu, Renderer};
+        use rune::wgpu;
+
+        #[derive(Default)]
+        struct LayerApp;
+
+        fn layer_view(_s: &LayerApp, _cx: &mut Cx<LayerApp>) -> El {
+            // `opacity(0.95)` forces Rune to composite the subtree through `ui.layer_format()`
+            // (`Rgba8UnormSrgb`), which differs from macOS Metal's `Bgra8UnormSrgb` swapchain.
+            el().w_full().h_full().opacity(0.95).with_scene3d(
+                "layer-orb",
+                |v: Scene3d<LayerApp>| {
+                    v.orbit(Vec3::ZERO, 3.6).init(|cx| {
+                        cx.set_background(0x050608);
+                        cx.set_ambient_light(AmbientLight::new(0xffffff, 1.2));
+                        cx.set_directional_light(DirectionalLight::new(
+                            Vec3::new(0.4, 0.7, 1.0),
+                            2.5,
+                        ));
+                        cx.upsert_mesh(
+                            "orb",
+                            SphereGeometry::new(1.1, 32),
+                            StandardMaterial::dielectric([0.95, 0.85, 0.6], 0.35),
+                        );
+                    })
+                },
+            )
+        }
+
+        let mut comp = RelicCompositor::<LayerApp>::new();
+        let Ok(gpu) = Gpu::try_with_features(Gpu::instance(), None, comp.features()) else {
+            return;
+        };
+
+        let swapchain_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let (w, h) = (320_u32, 240_u32);
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-rune-bgra-layer-test"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: swapchain_fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view_tex = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let row_bytes = (w * 4).div_ceil(256) * 256;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-rune-bgra-layer-readback"),
+            size: u64::from(row_bytes * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut rt = Runtime::new(
+            LayerApp,
+            layer_view,
+            (w as f32, h as f32),
+            Env::new(true, 1.0),
+        );
+        let mut ui = Renderer::new(&gpu.device, swapchain_fmt);
+        assert_ne!(
+            swapchain_fmt,
+            ui.layer_format(),
+            "test relies on swapchain format differing from Rune's offscreen layer format"
+        );
+        ui.attach_text(&mut rt.text.atlas);
+
+        rt.frame(1.0 / 60.0);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut frame = Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &view_tex,
+            format: swapchain_fmt,
+            size: (w, h),
+            dt: 1.0 / 60.0,
+            update_ms: 0.0,
+            rt: &mut rt,
+            ui: &mut ui,
+        };
+        comp.render(&mut frame);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ui.submit(&gpu.queue, encoder);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("readback channel").expect("readback map");
+        let mapped = slice.get_mapped_range().expect("mapped view");
+        let mut lit = 0usize;
+        for y in 0..h {
+            let row = (y * row_bytes) as usize;
+            for x in 0..w {
+                let off = row + (x * 4) as usize;
+                let (b, g, r) = (mapped[off], mapped[off + 1], mapped[off + 2]);
+                if r > 40 || g > 40 || b > 40 {
+                    lit += 1;
+                }
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        assert!(
+            lit > 1_000,
+            "3D viewport inside an offscreen layer on Bgra8UnormSrgb must render non-black on frame 0 (lit={lit})"
+        );
+    }
+
+    #[test]
+    fn orbit_and_on_tick_camera_changes_sync_anchor_pin_with_zero_frame_lag() {
+        #[derive(Default)]
+        struct AnchorSyncApp {
+            cam_x: f32,
+            tick_cam_x: Option<f32>,
+        }
+
+        fn anchor_view(s: &AnchorSyncApp, _cx: &mut Cx<AnchorSyncApp>) -> El {
+            let mut root = el()
+                .w_full()
+                .h_full()
+                .with_scene3d("sync-vp", |v: Scene3d<AnchorSyncApp>| {
+                    let v = v.init(|cx| {
+                        cx.upsert_mesh(
+                            "beacon",
+                            SphereGeometry::new(0.5, 16),
+                            StandardMaterial::gold(),
+                        )
+                        .set_xyz(0.0, 0.4, 1.5);
+                    });
+                    if s.tick_cam_x.is_some() {
+                        v.sync(|st, cx| {
+                            let aspect = cx.aspect();
+                            cx.set_camera(Camera::perspective(
+                                Vec3::new(st.cam_x, 0.5, 5.0),
+                                Vec3::ZERO,
+                                Vec3::Y,
+                                45.0_f32.to_radians(),
+                                aspect,
+                                0.1,
+                                100.0,
+                            ));
+                        })
+                    } else {
+                        v.orbit(Vec3::ZERO, 5.0)
+                    }
+                });
+
+            if let Some(pin) = anchor_pin(
+                scene_anchor("sync-vp", "beacon", Vec3::ZERO),
+                [-20.0, -10.0],
+                |_| el().key("beacon-label").size(40.0, 20.0),
+            ) {
+                root = root.child(pin);
+            }
+            root
+        }
+
+        // 1. Orbit drag must move the 2D `anchor_pin` on the EXACT same frame (0-frame lag).
+        let (mut rt, mut comp) = App::new(AppSpec::new(
+            "Anchor Zero-Lag Orbit",
+            (800.0, 600.0),
+            AnchorSyncApp::default,
+            anchor_view,
+        ))
+        .headless_relic_runtime((800.0, 600.0), Env::new(true, 1.0));
+
+        comp.step_headless(&mut rt, 0.0);
+        let initial_anchor = scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("frame 0 anchor");
+        let (initial_rect, _) = rt
+            .presented("beacon-label")
+            .expect("frame 0 beacon-label");
+        assert!((initial_rect[0] - (initial_anchor.screen[0] - 20.0)).abs() < 0.75);
+        assert!((initial_rect[1] - (initial_anchor.screen[1] - 10.0)).abs() < 0.75);
+
+        // Orbit drag horizontally: first move crosses drag threshold, second orbits significantly;
+        // on EVERY frame the 2D `anchor_pin` must match Frame N's projection with 0-frame lag.
+        rt.pointer_down(400.0, 300.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_move(440.0, 300.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_move(660.0, 300.0);
+        comp.step_headless(&mut rt, 1.0 / 30.0);
+
+        let moved_anchor =
+            scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("orbit frame anchor");
+        assert!(
+            (moved_anchor.screen[0] - initial_anchor.screen[0]).abs() > 5.0,
+            "orbit drag must visibly shift projected 2D anchor (before={}, after={})",
+            initial_anchor.screen[0],
+            moved_anchor.screen[0]
+        );
+        let (moved_rect, _) = rt
+            .presented("beacon-label")
+            .expect("orbit frame beacon-label");
+        assert!(
+            (moved_rect[0] - (moved_anchor.screen[0] - 20.0)).abs() < 0.75
+                && (moved_rect[1] - (moved_anchor.screen[1] - 10.0)).abs() < 0.75,
+            "2D anchor_pin lagged behind Frame-N orbit projection: rect={moved_rect:?}, expected=[{}, {}]",
+            moved_anchor.screen[0] - 20.0,
+            moved_anchor.screen[1] - 10.0
+        );
+        drop((rt, comp));
+
+        // 2. `on_tick` camera change must also update `anchor_pin` on that exact frame (0-frame lag).
+        let cfg = RelicConfig::<AnchorSyncApp>::new().on_tick(|st, _dt| {
+            if let Some(target_x) = st.tick_cam_x {
+                st.cam_x = target_x;
+            }
+        });
+        let mut rt2 = Runtime::new(
+            AnchorSyncApp {
+                cam_x: 0.0,
+                tick_cam_x: Some(0.0),
+            },
+            anchor_view,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        let mut comp2 = RelicCompositor::with_config(cfg);
+        comp2.step_headless(&mut rt2, 0.0);
+        let before_anchor =
+            scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("initial tick anchor");
+
+        rt2.state.tick_cam_x = Some(2.0);
+        comp2.step_headless(&mut rt2, 1.0 / 60.0);
+        let after_anchor =
+            scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("moved tick anchor");
+        assert!(
+            (after_anchor.screen[0] - before_anchor.screen[0]).abs() > 20.0,
+            "camera shift must visibly move projected 2D anchor"
+        );
+        let (after_rect, _) = rt2
+            .presented("beacon-label")
+            .expect("moved tick beacon-label");
+        assert!(
+            (after_rect[0] - (after_anchor.screen[0] - 20.0)).abs() < 0.75
+                && (after_rect[1] - (after_anchor.screen[1] - 10.0)).abs() < 0.75,
+            "2D anchor_pin lagged behind Frame-N on_tick camera shift: rect={after_rect:?}, expected=[{}, {}]",
+            after_anchor.screen[0] - 20.0,
+            after_anchor.screen[1] - 10.0
+        );
+    }
 }
