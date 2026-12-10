@@ -32,6 +32,7 @@
 pub mod materials;
 pub mod perf;
 pub mod sculpture;
+pub mod showcase;
 pub mod tier1_lab;
 pub mod tier2_lab;
 pub mod tier3_studio;
@@ -50,6 +51,9 @@ pub use sculpture::{
     AUTO_REBUILD_AFTER, DEPTH_LAYERS, GoldTile, LETTER_GAP_COLS, POSTER_GLYPHS,
     REBUILD_FLIGHT_SECS, REBUILD_SWEEP_SECS, RELIC_BG_HEX, RELIC_CELL, RelicSculpture,
     SHATTER_BITE, TILE_FILL, liquid_gold_cube_geometry,
+};
+pub use showcase::{
+    Exhibit, GlbRoundTrip, RigKind, SHOWCASE_BG_HEX, Showcase, ShowcaseRigs, SplatMode,
 };
 pub use tier1_lab::{
     DEFAULT_LAB_LIGHTS, DEFAULT_LAB_PARTICLES, LAB_TORUS_RADIUS, LAB_TORUS_TUBE, LabPickInfo,

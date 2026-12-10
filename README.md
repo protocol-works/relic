@@ -209,8 +209,8 @@ scenes from [`examples/scenes`](examples/scenes):
 | Example | What it shows | Run |
 | --- | --- | --- |
 | [`minimal_view`](examples/rune-embed/examples/minimal_view.rs) | ~50-line declarative `relic_rune::prelude::*` starter (`App::with_relic`, `.with_scene3d`, `.orbit`, `cx.time()`, `EnvPreset`, `.outlined`, `scene_anchor` + `anchor_pin`, `occlude_orbit`, headless `--snap`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
-| [`rune-embed`](examples/rune-embed) | Full 6-scene Relic × Rune 3D studio (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) with floating glass HUDs, `--list-scenes`, `--ui-snap`, and `--tree` | `just rune-embed` |
-| [`demo`](examples/demo) | Native `winit` + `wgpu` 60–120fps viewer across all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) + `--snap PATH` | `just demo` |
+| [`rune-embed`](examples/rune-embed) | Full 7-scene Relic × Rune 3D studio (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`, `Showcase`) with floating glass HUDs, `--list-scenes`, `--ui-snap`, and `--tree` | `just rune-embed` |
+| [`demo`](examples/demo) | Native `winit` + `wgpu` 60–120fps viewer across all 7 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`, `Showcase`) + `--snap PATH` | `just demo` |
 | [`hello`](examples/hello) | Headless 6-material `Scene` + `Renderer` studio showcase (`StandardMaterial` presets, PCF shadows + `RibbonCurve`) → PNG | `just hello` |
 | [`geometry`](examples/geometry) | Headless gallery of procedural curve, shape & sweep geometry (beveled `ExtrudeGeometry` star, gear & Bézier heart, `LatheGeometry` goblet, closed `TubeGeometry` trefoil knot, spline-swept rail; `--font Font.ttf` adds an extruded `TextGeometry` title and SDF captions) → PNG | `just geometry` |
 | [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot liquid-gold **`RELIC`** sculpture (`--pulse` blasts a 3D cluster) → PNG | `just hero` |

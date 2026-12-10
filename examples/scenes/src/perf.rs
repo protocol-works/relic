@@ -6,6 +6,7 @@ use relic_core::{Camera, Frustum, Geometry, Scene, transform_aabb};
 
 use crate::materials::MATERIALS_BG_HEX;
 use crate::sculpture::RELIC_BG_HEX;
+use crate::showcase::SHOWCASE_BG_HEX;
 use crate::tier1_lab::TIER1_BG_HEX;
 use crate::tier2_lab::TIER2_BG_HEX;
 use crate::tier3_studio::TIER3_BG_HEX;
@@ -48,11 +49,14 @@ pub enum SceneKind {
     Tier3Studio,
     /// Scene 6 (`Physics`): deterministic `PhysicsWorld` rigid bodies & joints plus opt-in 1,048,576 zero-copy WebGPU compute particles & PBD spring cloth.
     Tier4Arena,
+    /// Scene 7 (`Showcase`): procedural curve / extrude / lathe / tube geometry, TrueType text, a `.glb` round trip, Gaussian splats, and switchable camera rigs.
+    Showcase,
 }
 
 impl SceneKind {
     /// Parses CLI scene names (`1`/`relic`/`sculpture`, `2`/`materials`, `3`/`raycast`/`lighting`,
-    /// `4`/`postfx`/`animation`, `5`/`studio`/`ibl`, `6`/`physics`/`arena`/`compute`, plus legacy
+    /// `4`/`postfx`/`animation`, `5`/`studio`/`ibl`, `6`/`physics`/`arena`/`compute`,
+    /// `7`/`showcase`/`gallery`, plus legacy
     /// `tier1..tier4` and `tier-1..tier-4` aliases).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -62,6 +66,7 @@ impl SceneKind {
             "4" | "postfx" | "animation" | "tier2" | "tier-2" => Some(Self::Tier2Lab),
             "5" | "studio" | "ibl" | "tier3" | "tier-3" => Some(Self::Tier3Studio),
             "6" | "physics" | "arena" | "compute" | "tier4" | "tier-4" => Some(Self::Tier4Arena),
+            "7" | "showcase" | "gallery" => Some(Self::Showcase),
             _ => None,
         }
     }
@@ -75,6 +80,7 @@ impl SceneKind {
             Self::Tier2Lab => "PostFX",
             Self::Tier3Studio => "Studio",
             Self::Tier4Arena => "Physics",
+            Self::Showcase => "Showcase",
         }
     }
 
@@ -87,6 +93,7 @@ impl SceneKind {
             Self::Tier2Lab => TIER2_BG_HEX,
             Self::Tier3Studio => TIER3_BG_HEX,
             Self::Tier4Arena => TIER4_BG_HEX,
+            Self::Showcase => SHOWCASE_BG_HEX,
         }
     }
 
@@ -161,6 +168,21 @@ impl SceneKind {
                 pitch: 0.25,
                 distance: 13.8,
                 fov_y: 0.55,
+            },
+            // `Showcase`: the runway, both plinths, and the title, shifted left of a HUD card.
+            Self::Showcase if right_hud_card => CameraPreset {
+                focus: Vec3::new(1.6, 1.75, -1.0),
+                yaw: 0.0,
+                pitch: 0.2,
+                distance: 18.4,
+                fov_y: 0.56,
+            },
+            Self::Showcase => CameraPreset {
+                focus: Vec3::new(0.0, 1.75, -1.0),
+                yaw: 0.0,
+                pitch: 0.2,
+                distance: 16.4,
+                fov_y: 0.56,
             },
         }
     }
@@ -709,6 +731,10 @@ mod tests {
         assert_eq!(SceneKind::Tier2Lab.label(), "PostFX");
         assert_eq!(SceneKind::Tier3Studio.label(), "Studio");
         assert_eq!(SceneKind::Tier4Arena.label(), "Physics");
+        assert_eq!(SceneKind::Showcase.label(), "Showcase");
+        for alias in ["7", "showcase", "Gallery"] {
+            assert_eq!(SceneKind::parse(alias), Some(SceneKind::Showcase));
+        }
 
         for alias in ["1", "relic", "sculpture", "SCULPTURE"] {
             assert_eq!(SceneKind::parse(alias), Some(SceneKind::Sculpture));

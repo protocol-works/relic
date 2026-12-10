@@ -31,6 +31,10 @@
 //!   wrecking-ball pendulum, `HingeJoint` swinging gate, click-to-fire ballistic cannonballs, plus
 //!   zero-copy **`1,048,576` (`1.05M`) WebGPU compute curl-noise particles** & **`48×32` PBD
 //!   `GpuSpringCloth` flagpole banner** composited directly inside the HDR `EffectComposer` pass!
+//! * **Scene 7 (`[7] Showcase`)** — Procedural curve / extrude / lathe / tube / sweep geometry,
+//!   TrueType lettering with SDF captions, a `.glb` export → import miniature, a `.ply` Gaussian
+//!   splat cloud drawn by `SplatPass` inside the scene pass (`[G]` swaps to the point preview),
+//!   and a live `Orbit` / `Map` / `Arcball` / `Fly` camera rig switcher (`[N]`).
 //! * **Performance Overlay (`F3` / top-right pill / `--perf`)** — Toggleable obsidian-glass
 //!   telemetry card with smoothed FPS, avg/max `ms/frame`, a 60-frame color-graded frame-time bar
 //!   sparkline, and 1:1 GPU `EmbeddedViewport::stats()` counters.
@@ -44,18 +48,23 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    ALBEDO_TINTS, ARENA_FLOOR_Y, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats,
-    LabPickInfo, LabToggle, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
-    MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, PbrParam, RelicSculpture,
-    RenderStatsSnapshot, SHATTER_BITE, SceneKind, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE, Tier1Lab,
-    Tier2Lab, Tier3EnvPreset, Tier3Studio, Tier4Arena, compute_particles_from_slider_frac,
-    estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
-    particles_from_slider_frac, slider_frac_from_compute_particles, slider_frac_from_particles,
-    step_compute_particle_count, step_light_count, step_particle_count,
+    ALBEDO_TINTS, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats, LabPickInfo, LabToggle,
+    MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio,
+    PbrParam, RelicSculpture, RenderStatsSnapshot, SHATTER_BITE, SceneKind, Showcase, SplatMode,
+    TIER4_CLOTH_GRID, Tier1Lab, Tier2Lab, Tier3EnvPreset, Tier3Studio, Tier4Arena,
+    compute_particles_from_slider_frac, estimate_scene_shadow_tiles, format_compact_u64,
+    format_particle_count, particles_from_slider_frac, slider_frac_from_compute_particles,
+    slider_frac_from_particles, step_compute_particle_count, step_light_count, step_particle_count,
 };
 use relic_rune::prelude::*;
 use rune::tok::TextStyle;
 use rune::{Drag, Phase, Tx};
+
+mod compute_gpu;
+mod showcase;
+
+use compute_gpu::Tier4ComputeGpu;
+use showcase::ShowcaseGpu;
 
 const RELIC_SLOT: u32 = 1;
 const VIEWPORT_KEY: &str = "relic-3d-viewport";
@@ -137,6 +146,14 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
             )
             .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
             .with_fxaa(true),
+        SceneKind::Showcase => PostProcessConfig::new()
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.2),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.45).with_intensity(0.9))
+            .with_fxaa(true),
     }
 }
 
@@ -187,167 +204,6 @@ fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
     }
 }
 
-/// Zero-copy WebGPU compute simulator & drawer (`1,048,576` curl-noise particles + `48×32`
-/// flagpole `GpuSpringCloth`) driven inside `RelicCompositor` for Scene 6 (`Tier4Arena`).
-#[derive(Default)]
-struct Tier4ComputeGpu {
-    formats: Option<TargetFormats>,
-    particles: Option<GpuParticleSystem>,
-    cloth: Option<GpuSpringCloth>,
-    sim_clock: f32,
-}
-
-impl Tier4ComputeGpu {
-    fn reset(&mut self) {
-        self.formats = None;
-        self.particles = None;
-        self.cloth = None;
-        self.sim_clock = 0.0;
-    }
-
-    fn prepare_and_step(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        formats: TargetFormats,
-        arena: &Tier4Arena,
-        dt: f32,
-    ) {
-        if self.formats != Some(formats) {
-            self.formats = Some(formats);
-            let particle_params = GpuParticleParams::new()
-                .with_emitter(Vec3::new(0.55, 0.95, -1.55), 5.20)
-                .with_attractor(Vec3::new(0.85, 0.65, -0.85), 4.20)
-                .with_curl(5.20, 0.50)
-                .with_drag(0.74)
-                .with_gravity(Vec3::new(0.0, -0.22, 0.0))
-                .with_point_size(0.0042)
-                .with_floor_y(Some(ARENA_FLOOR_Y + 0.02))
-                .with_additive(true);
-            self.particles =
-                GpuParticleSystem::try_new(device, formats, MAX_COMPUTE_PARTICLES, particle_params);
-
-            let cloth_params = ClothParams::new()
-                .with_wind(arena.cloth_wind_vector(), 1.45)
-                .with_springs(420.0, 2.55)
-                .with_material([0.86, 0.14, 0.22], 0.14, 0.35);
-            self.cloth = GpuSpringCloth::try_new(
-                device,
-                formats,
-                TIER4_CLOTH_GRID.0,
-                TIER4_CLOTH_GRID.1,
-                TIER4_CLOTH_SIZE,
-                ClothPins::LeftFlagpole,
-                cloth_params,
-            );
-
-            if let Some(ps) = &mut self.particles {
-                ps.sync_physics_world(device, queue, &arena.physics);
-            }
-            if let Some(cl) = &mut self.cloth {
-                cl.sync_physics_world(device, queue, &arena.physics);
-            }
-
-            self.sync_controls(arena);
-            // Warm up 64 particle steps + 22 cloth steps (each within its own 256-slot uniform
-            // ring) so 1.05M curl-noise filaments are braided and the banner billows on frame 1!
-            for i in 0..64_u32 {
-                let p_dt = 1.0 / 45.0;
-                let t = (i as f32) * p_dt;
-                if let Some(ps) = &mut self.particles
-                    && ps.active_count() > 0
-                {
-                    ps.step(queue, encoder, p_dt, t, None);
-                }
-                self.sim_clock = t + p_dt;
-            }
-            if arena.compute_cloth_enabled()
-                && let Some(cl) = &mut self.cloth
-            {
-                for i in 0..22_u32 {
-                    let c_dt = 1.0 / 60.0;
-                    cl.step_substeps(queue, encoder, c_dt, (i as f32) * c_dt, 6);
-                }
-            }
-            return;
-        }
-
-        self.sync_controls(arena);
-        if let Some(ps) = &mut self.particles {
-            ps.sync_physics_world(device, queue, &arena.physics);
-        }
-        if let Some(cl) = &mut self.cloth {
-            cl.sync_physics_world(device, queue, &arena.physics);
-        }
-        if dt > 0.0 {
-            let step_dt = dt.clamp(0.0, 0.05);
-            self.sim_clock += step_dt;
-            if let Some(ps) = &mut self.particles
-                && ps.active_count() > 0
-            {
-                ps.step(queue, encoder, step_dt, self.sim_clock, None);
-            }
-            if arena.compute_cloth_enabled()
-                && let Some(cl) = &mut self.cloth
-            {
-                cl.step(queue, encoder, step_dt, self.sim_clock);
-            }
-        }
-    }
-
-    fn sync_controls(&mut self, arena: &Tier4Arena) {
-        if let Some(ps) = &mut self.particles {
-            ps.set_active_count(arena.effective_compute_particles());
-        }
-        if let Some(cl) = &mut self.cloth {
-            cl.params_mut().wind = arena.cloth_wind_vector();
-        }
-    }
-
-    fn draw_into(
-        &self,
-        queue: &wgpu::Queue,
-        renderer: &mut Renderer,
-        pass: &mut wgpu::RenderPass<'_>,
-        camera: &Camera,
-        arena: &Tier4Arena,
-    ) {
-        let mut ext_draws = 0_u32;
-        let mut ext_tris = 0_u64;
-        let mut ext_particles = 0_u32;
-
-        if arena.compute_cloth_enabled()
-            && let Some(cloth) = &self.cloth
-        {
-            let cloth_lighting = Lighting {
-                sun_dir: arena.scene.directional_light.direction,
-                sun_color: arena.scene.directional_light.color,
-                ambient: 0.24,
-                diffuse: 1.15,
-                specular: 0.70,
-                rim_light: 0.35,
-                ..Lighting::default()
-            };
-            cloth.draw_with_lighting(queue, pass, camera, &cloth_lighting);
-            ext_draws += 1;
-            ext_tris += u64::from(cloth.index_count() / 3);
-        }
-
-        if let Some(ps) = &self.particles {
-            let count = ps.active_count();
-            if count > 0 {
-                ps.draw(queue, pass, camera);
-                ext_draws += 1;
-                ext_tris += u64::from(count) * 2;
-                ext_particles += count;
-            }
-        }
-
-        renderer.add_external_stats(ext_draws, ext_tris, ext_particles);
-    }
-}
-
 pub struct AppState {
     scene: SceneKind,
     rig: SpringCamera,
@@ -367,6 +223,7 @@ pub struct AppState {
     tier3: Tier3Studio,
     tier4: Tier4Arena,
     tier4_needs_gpu_reset: bool,
+    showcase: Showcase,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
 }
@@ -397,10 +254,13 @@ impl Default for AppState {
             tier3: Tier3Studio::new(),
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
+            showcase: Showcase::new()
+                .with_home_camera(SceneKind::Showcase.home_camera_with_hud(true))
+                .with_splat_mode(SplatMode::Gaussians),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
-        let cam = s.rig.camera(1408.0 / 768.0);
+        let cam = s.camera(1408.0 / 768.0);
         s.relic.step(0.0, None, s.time);
         s.gallery.step(0.0, None, true, s.time);
         s.lab.step(0.0, s.time);
@@ -423,6 +283,7 @@ impl AppState {
         if cfg.perf {
             self.show_perf_overlay = true;
         }
+        showcase::apply_font(&mut self.showcase);
         if let Some(scene) = cfg.scene {
             self.set_scene(scene);
             let home = scene.home_camera_with_hud(true);
@@ -435,7 +296,7 @@ impl AppState {
         if cfg.fire_cannon {
             self.fire_tier4_cannon();
         }
-        let cam = self.rig.camera(self.aspect());
+        let cam = self.camera(self.aspect());
         self.lab.step(0.0, self.time);
         self.tier2.step(0.0, self.time);
         self.tier3.step(0.0, self.time, &cam);
@@ -472,11 +333,12 @@ impl AppState {
             SceneKind::Tier2Lab => &self.tier2.scene,
             SceneKind::Tier3Studio => &self.tier3.scene,
             SceneKind::Tier4Arena => &self.tier4.scene,
+            SceneKind::Showcase => &self.showcase.scene,
         }
     }
 
     fn refresh_cpu_render_stats(&mut self) {
-        let cam = self.rig.camera(self.aspect());
+        let cam = self.camera(self.aspect());
         let active = self.active_scene();
         let shadow_tiles = estimate_scene_shadow_tiles(active);
         let batches = self.render_stats.cached_batches.max(3) as usize;
@@ -534,6 +396,7 @@ impl AppState {
     fn reset_camera(&mut self) {
         self.gallery.focused = None;
         self.auto_orbit = false;
+        self.showcase.rigs.reset();
         let home = self.scene.home_camera_with_hud(true);
         self.rig.fov_y = home.fov_y;
         self.rig
@@ -570,12 +433,13 @@ impl AppState {
             SceneKind::Tier4Arena => {
                 self.reset_tier4_arena();
             }
+            SceneKind::Showcase => self.select_rig(self.showcase.rigs.kind().next()),
         }
     }
 
     fn select_tier3_hero(&mut self, idx: usize) {
         self.tier3.select_hero(Some(idx));
-        let cam = self.rig.camera(self.aspect());
+        let cam = self.camera(self.aspect());
         self.tier3.sync_overlays(&cam);
     }
 
@@ -670,22 +534,6 @@ impl AppState {
         self.refresh_cpu_render_stats();
     }
 
-    fn orbit_drag(&mut self, dx: f32, dy: f32) {
-        if self.tier3.is_dragging_gizmo() {
-            return;
-        }
-        self.rig
-            .orbit_by(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
-    }
-
-    fn pan_drag(&mut self, dx: f32, dy: f32, _viewport_w: f32, viewport_h: f32) {
-        self.rig.pan_pixels(dx, dy, viewport_h);
-    }
-
-    fn zoom_wheel(&mut self, factor: f32) {
-        self.rig.zoom_by(factor);
-    }
-
     fn clear_hover(&mut self) {
         self.hovered_node = None;
         self.hovered_swatch = None;
@@ -700,7 +548,7 @@ impl AppState {
             return;
         }
         self.viewport_size = [width, height];
-        let cam = self.rig.camera(width / height);
+        let cam = self.camera(width / height);
         match self.scene {
             SceneKind::Sculpture => {
                 let ray = cam.screen_ray(x, y, width, height);
@@ -737,6 +585,7 @@ impl AppState {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
+            SceneKind::Showcase => self.clear_hover(),
         }
     }
 
@@ -745,7 +594,7 @@ impl AppState {
             return 0;
         }
         self.viewport_size = [width, height];
-        let cam = self.rig.camera(width / height);
+        let cam = self.camera(width / height);
         match self.scene {
             SceneKind::Sculpture => {
                 let ray = cam.screen_ray(x, y, width, height);
@@ -791,6 +640,7 @@ impl AppState {
                 self.refresh_cpu_render_stats();
                 1
             }
+            SceneKind::Showcase => 0,
         }
     }
 
@@ -798,18 +648,21 @@ impl AppState {
         self.frame_stats.record_frame(raw_dt);
         let dt = raw_dt.clamp(0.0, 0.1);
         self.time += dt;
-        if self.auto_orbit && !self.tier3.is_dragging_gizmo() {
-            self.rig.orbit_by(dt * 0.36, 0.0);
+        if self.auto_orbit {
+            // A steady drag, so the turntable also turns whichever showcase rig is selected.
+            self.orbit_drag(-dt * 0.36 / ORBIT_SENSITIVITY, 0.0);
         }
         self.rig.step(dt);
-        let cam = self.rig.camera(self.aspect());
+        let cam = self.camera(self.aspect());
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, true, self.time);
         self.lab.step(dt, self.time);
         self.tier2.step(dt, self.time);
         self.tier3.step(dt, self.time, &cam);
-        if self.scene == SceneKind::Tier4Arena {
-            self.tier4.step(dt);
+        match self.scene {
+            SceneKind::Tier4Arena => self.tier4.step(dt),
+            SceneKind::Showcase => self.showcase.step(dt),
+            _ => {}
         }
     }
 
@@ -837,6 +690,11 @@ impl AppState {
                 "{fps:.0} FPS · {ms:.2} ms · {} bodies · {} pts",
                 self.tier4.body_count(),
                 format_particle_count(self.render_stats.particles as usize),
+            ),
+            SceneKind::Showcase => format!(
+                "{fps:.0} FPS · {ms:.2} ms · {} rig · {} splats",
+                self.showcase.rigs.kind().label(),
+                format_compact_u64(self.showcase.splat_cloud().len() as u64),
             ),
             _ => {
                 let (lights, particles) = match self.scene {
@@ -871,6 +729,7 @@ impl AppState {
                     | SceneKind::Tier4Arena
             )
             || self.relic.is_animating()
+            || (self.scene == SceneKind::Showcase && !self.showcase.is_settled(1e-4))
     }
 }
 
@@ -2063,7 +1922,7 @@ fn build_tier3_studio_card(s: &AppState) -> El {
             gmode == GizmoMode::Translate,
             |s: &mut AppState| {
                 s.tier3.set_gizmo_mode(GizmoMode::Translate);
-                let cam = s.rig.camera(s.aspect());
+                let cam = s.camera(s.aspect());
                 s.tier3.sync_overlays(&cam);
             },
         ))
@@ -2073,7 +1932,7 @@ fn build_tier3_studio_card(s: &AppState) -> El {
             gmode == GizmoMode::Rotate,
             |s: &mut AppState| {
                 s.tier3.set_gizmo_mode(GizmoMode::Rotate);
-                let cam = s.rig.camera(s.aspect());
+                let cam = s.camera(s.aspect());
                 s.tier3.sync_overlays(&cam);
             },
         ))
@@ -2083,7 +1942,7 @@ fn build_tier3_studio_card(s: &AppState) -> El {
             gmode == GizmoMode::Scale,
             |s: &mut AppState| {
                 s.tier3.set_gizmo_mode(GizmoMode::Scale);
-                let cam = s.rig.camera(s.aspect());
+                let cam = s.camera(s.aspect());
                 s.tier3.sync_overlays(&cam);
             },
         ))
@@ -2093,7 +1952,7 @@ fn build_tier3_studio_card(s: &AppState) -> El {
             gspace == GizmoSpace::Local,
             |s: &mut AppState| {
                 let _ = s.tier3.toggle_gizmo_space();
-                let cam = s.rig.camera(s.aspect());
+                let cam = s.camera(s.aspect());
                 s.tier3.sync_overlays(&cam);
             },
         ));
@@ -2256,7 +2115,7 @@ fn build_tier3_studio_card(s: &AppState) -> El {
                         |s: &mut AppState| {
                             let next = !s.tier3.show_helpers();
                             s.tier3.set_show_helpers(next);
-                            let cam = s.rig.camera(s.aspect());
+                            let cam = s.camera(s.aspect());
                             s.tier3.sync_overlays(&cam);
                         },
                     )),
@@ -2268,7 +2127,7 @@ fn build_tier3_studio_card(s: &AppState) -> El {
 
 fn build_tier3_anchor_overlay(s: &AppState) -> El {
     let [vw, vh] = s.viewport_size;
-    let cam = s.rig.camera(s.aspect());
+    let cam = s.camera(s.aspect());
     let pins = s.tier3.project_anchors(&cam, vw, vh);
 
     // Keep pins clear of the top bar (`y < 58`), bottom dock (`y > vh - 64`), and right-hand
@@ -2763,7 +2622,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             |s, x, y, w, h| {
                 s.viewport_size = [w, h];
                 if s.scene == SceneKind::Tier3Studio {
-                    let cam = s.rig.camera(w / h);
+                    let cam = s.camera(w / h);
                     let ray = cam.screen_ray(x, y, w, h);
                     s.tier3.begin_gizmo_drag(&ray, &cam)
                 } else {
@@ -2771,7 +2630,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 }
             },
             |s, x, y, w, h| {
-                let cam = s.rig.camera(w / h);
+                let cam = s.camera(w / h);
                 let ray = cam.screen_ray(x, y, w, h);
                 let _ = s.tier3.update_gizmo_drag(&ray, &cam);
             },
@@ -2861,6 +2720,13 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             "6",
             s.scene == SceneKind::Tier4Arena,
             |s: &mut AppState| s.set_scene(SceneKind::Tier4Arena),
+        ))
+        .child(scene_segment(
+            "tab-showcase",
+            "Showcase",
+            "7",
+            s.scene == SceneKind::Showcase,
+            |s: &mut AppState| s.set_scene(SceneKind::Showcase),
         ));
 
     let status_dot_color = if s.show_perf_overlay {
@@ -2929,6 +2795,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         SceneKind::Tier2Lab => Some(build_tier2_lab_card(s)),
         SceneKind::Tier3Studio => Some(build_tier3_studio_card(s)),
         SceneKind::Tier4Arena => Some(build_tier4_arena_card(s)),
+        SceneKind::Showcase => Some(showcase::build_showcase_card(s)),
         SceneKind::Sculpture => None,
     };
     let middle_area = match (s.show_perf_overlay, scene_card) {
@@ -3019,6 +2886,17 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 ))
                 .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
         }
+        SceneKind::Showcase => {
+            dock = dock
+                .child(dock_action(
+                    "btn-rebuild",
+                    "Next Rig",
+                    "N",
+                    false,
+                    |s: &mut AppState| s.select_rig(s.showcase.rigs.kind().next()),
+                ))
+                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
+        }
         SceneKind::Materials | SceneKind::Tier1Lab => {
             dock = dock
                 .child(dock_action(
@@ -3094,6 +2972,9 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     let fine = ev.mods.shift;
+    if showcase::on_key(s, ev) {
+        return true;
+    }
     match &ev.key {
         Key::Function(3) => {
             s.show_perf_overlay = !s.show_perf_overlay;
@@ -3121,6 +3002,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Text(k) if k == "6" => {
             s.set_scene(SceneKind::Tier4Arena);
+            true
+        }
+        Key::Text(k) if k == "7" => {
+            s.set_scene(SceneKind::Showcase);
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("b") => {
@@ -3160,20 +3045,20 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         Key::Text(k) if k.eq_ignore_ascii_case("m") && s.scene == SceneKind::Tier3Studio => {
             let next = next_gizmo_mode(s.tier3.gizmo_mode());
             s.tier3.set_gizmo_mode(next);
-            let cam = s.rig.camera(s.aspect());
+            let cam = s.camera(s.aspect());
             s.tier3.sync_overlays(&cam);
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("l") && s.scene == SceneKind::Tier3Studio => {
             let _ = s.tier3.toggle_gizmo_space();
-            let cam = s.rig.camera(s.aspect());
+            let cam = s.camera(s.aspect());
             s.tier3.sync_overlays(&cam);
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("h") && s.scene == SceneKind::Tier3Studio => {
             let next = !s.tier3.show_helpers();
             s.tier3.set_show_helpers(next);
-            let cam = s.rig.camera(s.aspect());
+            let cam = s.camera(s.aspect());
             s.tier3.sync_overlays(&cam);
             true
         }
@@ -3200,7 +3085,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         Key::Text(k) if k.eq_ignore_ascii_case("w") => {
             if s.scene == SceneKind::Tier3Studio {
                 s.tier3.set_gizmo_mode(GizmoMode::Translate);
-                let cam = s.rig.camera(s.aspect());
+                let cam = s.camera(s.aspect());
                 s.tier3.sync_overlays(&cam);
                 true
             } else if s.scene == SceneKind::Tier1Lab {
@@ -3212,13 +3097,13 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Text(k) if k.eq_ignore_ascii_case("e") && s.scene == SceneKind::Tier3Studio => {
             s.tier3.set_gizmo_mode(GizmoMode::Rotate);
-            let cam = s.rig.camera(s.aspect());
+            let cam = s.camera(s.aspect());
             s.tier3.sync_overlays(&cam);
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("s") && s.scene == SceneKind::Tier3Studio => {
             s.tier3.set_gizmo_mode(GizmoMode::Scale);
-            let cam = s.rig.camera(s.aspect());
+            let cam = s.camera(s.aspect());
             s.tier3.sync_overlays(&cam);
             true
         }
@@ -3309,10 +3194,13 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 fn build_relic_config() -> RelicConfig<AppState> {
     let compute = Rc::new(RefCell::new(Tier4ComputeGpu::default()));
     let compute_release = Rc::clone(&compute);
+    let splats = Rc::new(RefCell::new(ShowcaseGpu::default()));
+    let splats_release = Rc::clone(&splats);
 
     RelicConfig::<AppState>::new()
         .on_release_gpu(move || {
             compute_release.borrow_mut().reset();
+            splats_release.borrow_mut().reset();
         })
         .on_frame(move |state: &mut AppState, frame| {
             if let Some(rect) = frame.slot_rect(RELIC_SLOT) {
@@ -3332,7 +3220,7 @@ fn build_relic_config() -> RelicConfig<AppState> {
                 return;
             };
             let aspect = px_w.clamp(64, 3840) as f32 / px_h.clamp(64, 2160).max(1) as f32;
-            let camera = state.rig.camera(aspect);
+            let camera = state.camera(aspect);
             if state.scene == SceneKind::Tier3Studio {
                 state.tier3.sync_overlays(&camera);
             }
@@ -3351,10 +3239,26 @@ fn build_relic_config() -> RelicConfig<AppState> {
                     dt,
                 );
             }
+            let is_showcase = state.scene == SceneKind::Showcase;
+            if is_showcase {
+                let scene_formats = frame.active_scene_formats(RELIC_SLOT, postfx);
+                let viewport = [px_w.clamp(64, 3840) as f32, px_h.clamp(64, 2160) as f32];
+                let (device, queue, encoder) = frame.gpu_parts();
+                splats.borrow_mut().prepare(
+                    device,
+                    queue,
+                    encoder,
+                    scene_formats,
+                    &mut state.showcase,
+                    &camera,
+                    viewport,
+                );
+            }
 
             let queue_ref = frame.queue();
             let compute_ref = compute.borrow();
-            let tier4_ref = &state.tier4;
+            let splats_ref = splats.borrow();
+            let (tier4_ref, showcase_ref) = (&state.tier4, &state.showcase);
             let active_scene = state.active_scene();
             if let Some(stats) = frame.present_scene_with_custom_draws(
                 RELIC_SLOT,
@@ -3364,6 +3268,8 @@ fn build_relic_config() -> RelicConfig<AppState> {
                 |renderer, pass| {
                     if is_tier4 {
                         compute_ref.draw_into(queue_ref, renderer, pass, &camera, tier4_ref);
+                    } else if is_showcase {
+                        splats_ref.draw_into(renderer, pass, showcase_ref);
                     }
                 },
             ) {
@@ -3481,7 +3387,7 @@ fn scene_tier3(s: &mut AppState) {
         }
     }
     s.step(1.0 / 120.0);
-    let cam = s.rig.camera(s.aspect());
+    let cam = s.camera(s.aspect());
     s.tier3.sync_overlays(&cam);
     s.refresh_cpu_render_stats();
 }
@@ -3524,6 +3430,7 @@ struct CliArgs {
     postfx: Option<bool>,
     perf: bool,
     fire_cannon: bool,
+    font: Option<PathBuf>,
     frames: Option<u32>,
     at_secs: Option<f32>,
     size: (u32, u32),
@@ -3557,6 +3464,7 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
         postfx: None,
         perf: false,
         fire_cannon: false,
+        font: None,
         frames: None,
         at_secs: None,
         size: (1408, 768),
@@ -3614,6 +3522,8 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
                 }
                 cli.passthrough.extend([arg, value]);
             }
+            "--showcase" | "--gallery" => cli.scene = Some(SceneKind::Showcase),
+            "--font" => cli.font = Some(PathBuf::from(it.next().ok_or("--font needs a PATH")?)),
             "--scene" => {
                 let value = it.next().ok_or("--scene needs a value")?;
                 match SceneKind::parse(&value) {
@@ -3725,6 +3635,7 @@ fn run_headless_snap(
     let target = OffscreenTarget::new(&gpu.device, size.0, size.1, TargetFormats::default());
     let mut renderer = Renderer::new(&gpu.device, target.formats());
     let mut compute = Tier4ComputeGpu::default();
+    let mut splats = ShowcaseGpu::default();
 
     let scene = cfg.scene.unwrap_or(SceneKind::Sculpture);
     let mut state = AppState {
@@ -3783,7 +3694,7 @@ fn run_headless_snap(
         }
     }
 
-    let camera = state.rig.camera(target.aspect());
+    let camera = state.camera(target.aspect());
     if state.scene == SceneKind::Tier3Studio {
         state.tier3.sync_overlays(&camera);
     }
@@ -3803,6 +3714,17 @@ fn run_headless_snap(
             0.0,
         );
     }
+    if state.scene == SceneKind::Showcase {
+        splats.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            scene_formats,
+            &mut state.showcase,
+            &camera,
+            [target.width() as f32, target.height() as f32],
+        );
+    }
 
     if let Some(composer) = &mut composer {
         renderer.encode_with_composer_and_custom_draws(
@@ -3817,6 +3739,7 @@ fn run_headless_snap(
                 if state.scene == SceneKind::Tier4Arena {
                     compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
                 }
+                splats.draw_into(r, pass, &state.showcase);
             },
         );
     } else {
@@ -3831,6 +3754,7 @@ fn run_headless_snap(
                 if state.scene == SceneKind::Tier4Arena {
                     compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
                 }
+                splats.draw_into(r, pass, &state.showcase);
             },
         );
     }
@@ -3864,6 +3788,7 @@ fn build_rune_args(cli: &CliArgs) -> Vec<String> {
             SceneKind::Tier2Lab => "postfx",
             SceneKind::Tier3Studio => "studio",
             SceneKind::Tier4Arena => "physics",
+            SceneKind::Showcase => "showcase",
         };
         rune_args.extend(["--scene".to_string(), name.to_string()]);
     }
@@ -3878,7 +3803,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [RUNE_TOOLING_FLAGS...]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|showcase] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--showcase] [--font FONT.ttf] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [RUNE_TOOLING_FLAGS...]"
             );
             std::process::exit(2);
         }
@@ -3893,6 +3818,7 @@ fn main() {
         fire_cannon: cli.fire_cannon,
     };
 
+    showcase::install_font(cli.font.as_deref());
     if let Some(out) = &cli.snap {
         let sim_steps = cli
             .frames
@@ -3917,6 +3843,9 @@ fn main() {
             ("postfx", scene_tier2),
             ("studio", scene_tier3),
             ("physics", scene_tier4),
+            ("showcase", showcase::scene_showcase),
+            ("showcase-points", showcase::scene_showcase_points),
+            ("showcase-fly", showcase::scene_showcase_fly),
             ("shattered", scene_shattered),
             ("materials-custom", scene_materials_custom),
             ("raycast-wireframe", scene_tier1_wireframe),
@@ -3982,7 +3911,7 @@ mod tests {
         let (rect, _) = rt.presented(VIEWPORT_KEY).expect("3D viewport laid out");
         let [rx, ry, rw, rh] = rect;
         assert!((rw - 1408.0).abs() < 1e-3 && (rh - 768.0).abs() < 1e-3);
-        let cam = rt.state.rig.camera(rw / rh);
+        let cam = rt.state.camera(rw / rh);
         let [lx, ly] = cam
             .project_to_screen(rt.state.relic.tiles()[0].home_pos, rw, rh)
             .expect("first gold ingot projects into 3D viewport");
@@ -4055,7 +3984,7 @@ mod tests {
 
         let (rect, _) = rt.presented(VIEWPORT_KEY).expect("3D viewport laid out");
         let [rx, ry, rw, rh] = rect;
-        let cam = rt.state.rig.camera(rw / rh);
+        let cam = rt.state.camera(rw / rh);
         let orb_world = rt.state.gallery.swatches[2].sphere_home;
         let [sx, sy] = cam
             .project_to_screen(orb_world, rw, rh)
@@ -4166,7 +4095,7 @@ mod tests {
         let torus = rt.state.lab.torus_node();
         let (rect, _) = rt.presented(VIEWPORT_KEY).expect("3D viewport laid out");
         let [rx, ry, rw, rh] = rect;
-        let cam = rt.state.rig.camera(rw / rh);
+        let cam = rt.state.camera(rw / rh);
 
         let hole = rt.state.lab.torus_hole_center();
         let axial = Ray {
@@ -4866,7 +4795,7 @@ mod tests {
         //    sphere AND suppresses camera orbit!
         let (vrect, _) = rt.presented(VIEWPORT_KEY).expect("viewport presented");
         let [rx, ry, rw, rh] = vrect;
-        let cam = rt.state.rig.camera(rw / rh);
+        let cam = rt.state.camera(rw / rh);
         let glass_node = rt.state.tier3.heroes()[1].node;
         let start_pos = rt.state.tier3.scene.world_position(glass_node);
         let handle_len = rt.state.tier3.gizmo.gizmo_scale(start_pos, &cam);

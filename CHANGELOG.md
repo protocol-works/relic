@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Showcase Scene (`[7]`) in `rune-embed` and `demo`
+
+- `examples/scenes` (`Showcase`): one static gallery of the curve / shape / extrude / lathe / tube
+  solids, an extruded title and SDF captions, a `.glb` export → import miniature of the runway,
+  and a Gaussian splat knot decoded from its own `.ply` encoding, plus `ShowcaseRigs`, which
+  routes orbit / pan / zoom gestures to `MapControls`, `ArcballControls`, or `FlyControls`.
+- `rune-embed`: scene tab `[7] Showcase` (`--scene showcase`, snapshot scenes `showcase`,
+  `showcase-points`, `showcase-fly`) draws the splats with `SplatPass` inside the scene pass
+  (`[G]` swaps to the point preview), switches camera rigs live (`[N]` or the HUD pills), and
+  rests at `0%` GPU once the selected rig settles. Lettering uses `--font FONT.ttf` or the first
+  system font found, and is skipped when there is none.
+- `demo`: `[7]` shows the same scene with the point preview and the orbit camera.
+
 ### Added — Curves, 2D Shapes & Swept / Extruded Geometry
 
 - `relic-core` (GPU-free, `glam`-only): parametric `Curve<V>` trait (`Curve2` / `Curve3`) with

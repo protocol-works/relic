@@ -40,7 +40,7 @@ use relic_example_scenes::{ARENA_FLOOR_Y, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE};
 use relic_example_scenes::{
     DEFAULT_TIER2_EXPOSURE, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
     MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture, RenderStatsSnapshot,
-    SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
+    SHATTER_BITE, SceneKind, Showcase, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
     estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
     step_compute_particle_count, step_light_count, step_particle_count,
 };
@@ -51,8 +51,11 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+mod stats;
+use stats::snapshot_from_gpu_stats;
+
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
-const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Studio) · [1..6] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Physics) · [Space] turntable / cannon (Physics) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
+const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Studio) · [1..7] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Physics) · [Space] turntable / cannon (Physics) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
 
 const ORBIT_SENSITIVITY: f32 = 0.0072;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -130,7 +133,7 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
             .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
             .with_outline(OutlineConfig::gold(2.5))
             .with_fxaa(true),
-        SceneKind::Tier4Arena => PostProcessConfig::new()
+        SceneKind::Tier4Arena | SceneKind::Showcase => PostProcessConfig::new()
             .with_exposure(1.04)
             .with_bloom(
                 BloomConfig::default()
@@ -169,23 +172,6 @@ const fn next_gizmo_mode(mode: GizmoMode) -> GizmoMode {
         GizmoMode::Translate => GizmoMode::Rotate,
         GizmoMode::Rotate => GizmoMode::Scale,
         GizmoMode::Scale => GizmoMode::Translate,
-    }
-}
-
-fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
-    RenderStatsSnapshot {
-        draw_calls: s.draw_calls,
-        instances: s.instances,
-        culled_meshes: s.culled_meshes,
-        active_lods: s.active_lods,
-        triangles: s.triangles,
-        active_lights: s.active_lights,
-        shadow_tiles: s.shadow_tiles,
-        particles: s.particles,
-        sprites: s.sprites,
-        lines: s.lines,
-        cached_batches: s.cached_batches,
-        cached_textures: s.cached_textures,
     }
 }
 
@@ -495,6 +481,8 @@ struct DemoWorld {
     tier3: Tier3Studio,
     tier4: Tier4Arena,
     tier4_needs_gpu_reset: bool,
+    /// Scene 7 with its point-preview splats and the orbit camera (rigs and `SplatPass` are wired in `rune-embed`).
+    showcase: Showcase,
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
     frame_stats: FrameStats,
@@ -521,6 +509,7 @@ impl DemoWorld {
             tier3: Tier3Studio::new(),
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
+            showcase: Showcase::new(),
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
             frame_stats: FrameStats::new(),
@@ -614,6 +603,7 @@ impl DemoWorld {
             SceneKind::Tier2Lab => &self.tier2.scene,
             SceneKind::Tier3Studio => &self.tier3.scene,
             SceneKind::Tier4Arena => &self.tier4.scene,
+            SceneKind::Showcase => &self.showcase.scene,
         }
     }
 
@@ -712,6 +702,7 @@ impl DemoWorld {
                 self.refresh_cpu_render_stats();
                 println!("physics: Arena reset");
             }
+            SceneKind::Showcase => {}
         }
     }
 
@@ -874,6 +865,7 @@ impl DemoWorld {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
+            SceneKind::Showcase => self.hovered_node = None,
         }
     }
 
@@ -973,6 +965,7 @@ impl DemoWorld {
                 self.refresh_cpu_render_stats();
                 1
             }
+            SceneKind::Showcase => 0,
         }
     }
 
@@ -1765,6 +1758,10 @@ impl ApplicationHandler for DemoApp {
                     }
                     PhysicalKey::Code(KeyCode::Digit6) => {
                         self.world.set_scene(SceneKind::Tier4Arena);
+                        self.refresh_window_title_now();
+                    }
+                    PhysicalKey::Code(KeyCode::Digit7) => {
+                        self.world.set_scene(SceneKind::Showcase);
                         self.refresh_window_title_now();
                     }
                     PhysicalKey::Code(KeyCode::KeyB) => {
