@@ -359,6 +359,65 @@ fn densely_drawn_glyphs_are_flattened_with_fewer_chords() {
 }
 
 #[test]
+fn a_letter_too_detailed_for_one_mesh_is_coarsened_not_dropped() {
+    // Four discs of 500 curves each. Every disc fits a mesh on its own at the requested
+    // detail, but the letter is all four, and together they need more vertices than one mesh
+    // can index.
+    let disc = |cx: f32, cy: f32| -> Vec<(i16, i16, bool)> {
+        (0..1000)
+            .map(|i| {
+                // Clockwise, as TrueType winds solid contours.
+                let (sin, cos) = (-(i as f32) / 1000.0 * std::f32::consts::TAU).sin_cos();
+                let (x, y) = (cx + cos * 7_000.0, cy + sin * 7_000.0);
+                (x as i16, y as i16, i % 2 == 0)
+            })
+            .collect()
+    };
+    let mut builder = FontBuilder {
+        long_loca: true,
+        ..fixture_builder()
+    };
+    let discs = [
+        (-8_000.0, -8_000.0),
+        (8_000.0, -8_000.0),
+        (-8_000.0, 8_000.0),
+        (8_000.0, 8_000.0),
+    ];
+    let contours = discs.iter().map(|&(x, y)| disc(x, y)).collect();
+    builder.glyphs.push((TestGlyph::Simple(contours), 900));
+    builder.chars.push(('#', 8));
+    let font = Font::from_bytes(builder.build()).expect("font parses");
+    // Enough bevel that halving it once is not enough.
+    let options = TextOptions::default()
+        .with_bevel(Bevel::new(0.02, 0.02).with_segments(8))
+        .with_curve_segments(12);
+    let shapes = GlyphShapes::new(&font, font.glyph_id('#'), options.em());
+    let requested = glyph_mesh(&shapes, &options.extrude).0.len();
+    assert!(
+        requested > 2 * MAX_MESH_VERTICES,
+        "{requested} vertices as requested"
+    );
+
+    let letters = TextGeometry::glyphs("I#O", &font, &options);
+    assert_eq!(letters.iter().map(|g| g.ch).collect::<String>(), "I#O");
+    let mesh = |glyph: &TextGlyph| match &glyph.geometry {
+        Geometry::Custom(mesh) => Arc::clone(mesh),
+        other => panic!("expected a custom mesh, got {other:?}"),
+    };
+    // On its own the letter is fitted like a whole string is in `text_mesh`: four discs.
+    let merged = whole_text_mesh("#", &font, &options);
+    assert_eq!(mesh(&letters[1]).vertices.len(), merged.vertices.len());
+    // Front and back of all four discs are there, plus their walls.
+    let discs = 4.0 * std::f32::consts::PI * 7.0 * 7.0;
+    assert!(surface_area(&mesh(&letters[1])) > 2.0 * discs);
+    // The plain letters before and after it keep the detail that was asked for.
+    for (letter, alone) in [(&letters[0], "I"), (&letters[2], "O")] {
+        let alone = whole_text_mesh(alone, &font, &options);
+        assert_eq!(mesh(letter).vertices.len(), alone.vertices.len());
+    }
+}
+
+#[test]
 fn per_letter_geometry_shares_meshes_between_repeated_letters() {
     let font = fixture_font();
     let options = TextOptions::default().with_align(TextAlign::Center);
@@ -459,14 +518,24 @@ fn atlas_packs_glyphs_without_overlap_inside_the_size_limit() {
         .chars()
         .filter_map(|ch| atlas.glyph(font.glyph_id(ch)).copied())
         .collect();
+    // Cells keep a texel between them, so bilinear sampling at the rim of one glyph never
+    // blends in its neighbor.
+    let texture = atlas.texture();
+    let texel = Vec2::new(texture.width() as f32, texture.height() as f32).recip();
     for (i, a) in glyphs.iter().enumerate() {
         assert!(a.uv_min.cmpge(Vec2::ZERO).all() && a.uv_max.cmple(Vec2::ONE).all());
         assert!(a.uv_min.cmplt(a.uv_max).all());
         for b in &glyphs[i + 1..] {
-            let disjoint = a.uv_max.cmple(b.uv_min).any() || b.uv_max.cmple(a.uv_min).any();
-            assert!(disjoint, "{a:?} overlaps {b:?}");
+            let apart = (a.uv_max + texel * 0.99).cmple(b.uv_min).any()
+                || (b.uv_max + texel * 0.99).cmple(a.uv_min).any();
+            assert!(apart, "{a:?} touches {b:?}");
         }
     }
+    let rows: std::collections::BTreeSet<u32> = glyphs
+        .iter()
+        .map(|glyph| (glyph.uv_min.y * texture.height() as f32).round() as u32)
+        .collect();
+    assert!(rows.len() > 1, "the glyphs fill more than one row");
 
     // A limit too small for a glyph leaves it out instead of failing the whole atlas.
     let tight = SdfAtlasConfig::default().with_em_px(128).with_max_size(64);
@@ -614,6 +683,12 @@ fn densely_drawn_glyphs_are_rasterized_from_fewer_edges() {
         })
         .collect();
     let font = font_with_glyph(snake);
+    let edges = sdf::glyph_edges(&font, font.glyph_id('#')).expect("the glyph decodes");
+    assert!(
+        edges.len() > 8192 && edges.len() <= sdf::MAX_SDF_GLYPH_EDGES,
+        "{} edges",
+        edges.len()
+    );
     let atlas = SdfFontAtlas::build(&font, ['#'], &SdfAtlasConfig::default());
     assert_eq!((atlas.len(), atlas.omitted()), (1, 0));
 }

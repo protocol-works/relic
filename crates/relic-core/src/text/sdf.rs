@@ -17,7 +17,7 @@ const SDF_CURVE_SEGMENTS: u32 = 8;
 /// Most edges one glyph is rasterized from. Only the most densely drawn display glyphs flatten
 /// into more (their curves are tiny, so they lose nothing visible at fewer chords each), and a
 /// glyph of on-curve points alone can never exceed it.
-const MAX_SDF_GLYPH_EDGES: usize = 1 << 14;
+pub(super) const MAX_SDF_GLYPH_EDGES: usize = 1 << 14;
 
 /// Resolution and extent of a [`SdfFontAtlas`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +89,18 @@ pub struct SdfGlyph {
 ///
 /// Baking is CPU work proportional to the atlas area times the complexity of its glyphs: build
 /// an atlas once at load time (or memoize it through `Cx3d::texture_with`), never per frame.
-/// Only glyphs that found room are rasterized, each from at most `16 384` edges, so whatever
-/// font and character set are passed in, a bake costs no more than an atlas of the configured
-/// size filled with the most elaborate real glyphs, and needs no memory beyond the atlas.
+/// Only glyphs that found room are rasterized, each from at most `16 384` edges, so
+/// rasterizing costs at most every texel measured against that many edges, whatever character
+/// set is requested. Sizing the cells does follow the character set: every requested glyph is
+/// decoded once, which takes microseconds for a real glyph and several milliseconds for one
+/// built to reach the per-glyph limits.
+///
+/// For real fonts an ASCII atlas bakes in tens of milliseconds, and in a second or two for the
+/// most densely drawn display faces. A font built to reach the limits takes about a minute (in
+/// a release build) to fill the default `2048`-texel atlas, growing with the atlas area, plus
+/// several minutes if tens of thousands of its glyphs are requested, however small the atlas.
+/// Bake untrusted fonts off the main thread and limit the character set you pass. Memory peaks
+/// at twice the atlas image, while it is copied into the texture.
 ///
 /// The atlas keeps a handle to its font, because glyph ids only mean something within the font
 /// they came from.
@@ -350,7 +359,7 @@ fn outline_edges(paths: &[Path2D], chords: u32) -> Vec<(Vec2, Vec2)> {
 /// [`SDF_CURVE_SEGMENTS`] chords per curve, or fewer for the rare glyph that would otherwise
 /// exceed [`MAX_SDF_GLYPH_EDGES`]. Empty for blank glyphs, `None` when the font could not supply
 /// the glyph.
-fn glyph_edges(font: &Font, glyph: GlyphId) -> Option<Vec<(Vec2, Vec2)>> {
+pub(super) fn glyph_edges(font: &Font, glyph: GlyphId) -> Option<Vec<(Vec2, Vec2)>> {
     let paths = font.try_outline(glyph).ok()?.paths(1.0);
     let mut chords = SDF_CURVE_SEGMENTS;
     let mut edges = outline_edges(&paths, chords);

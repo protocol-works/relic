@@ -340,6 +340,9 @@ impl TextGeometry {
     /// One geometry per visible letter, each modeled around its own glyph origin so letters can
     /// be transformed independently. Whitespace is skipped, as are letters whose glyph the font
     /// cannot supply, and repeated letters share a mesh.
+    ///
+    /// A letter too detailed for one mesh at the requested resolution loses bevel, wall, and
+    /// curve resolution until it fits; the other letters keep theirs.
     pub fn glyphs(text: &str, font: &Font, options: &TextOptions) -> Vec<TextGlyph> {
         let layout = TextLayout::new(text, font, options);
         let mut cache: BTreeMap<GlyphId, Option<Arc<MeshData>>> = BTreeMap::new();
@@ -351,9 +354,17 @@ impl TextGeometry {
                     .entry(placed.glyph)
                     .or_insert_with(|| {
                         let shapes = GlyphShapes::new(font, placed.glyph, options.em());
-                        let (vertices, indices) = glyph_mesh(&shapes, &options.extrude);
-                        (!indices.is_empty() && vertices.len() <= MAX_MESH_VERTICES)
-                            .then(|| Arc::new(finish_mesh(vertices, &indices)))
+                        let mut extrude = options.extrude;
+                        loop {
+                            let (vertices, indices) = glyph_mesh(&shapes, &extrude);
+                            if vertices.len() <= MAX_MESH_VERTICES {
+                                break (!indices.is_empty())
+                                    .then(|| Arc::new(finish_mesh(vertices, &indices)));
+                            }
+                            if !reduce_detail(&mut extrude) {
+                                break None;
+                            }
+                        }
                     })
                     .clone()?;
                 Some(TextGlyph {

@@ -51,8 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D` that keeps its
   `Font`), `SdfTextGeometry` / `sdf_text_mesh` label quads laid out from the atlas alone, and
   `SdfFontAtlas::material` (alpha-tested at the outline, so labels stay crisp at any magnification
-  and cast glyph-shaped shadows). Only glyphs that found room in the atlas are rasterized, so a
-  bake is bounded by the atlas size whatever character set is requested. `SdfFontAtlas::omitted`
+  and cast glyph-shaped shadows). Only glyphs that found room in the atlas are rasterized, so
+  rasterizing is bounded by the atlas size whatever character set is requested (up to about a
+  minute for a default-size atlas of glyphs built to be as costly as allowed); sizing the cells
+  still decodes every requested glyph once. `SdfFontAtlas::omitted`
   and `TextMesh::omitted` report glyphs and letters that were left out.
 - `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
 
