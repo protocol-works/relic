@@ -287,7 +287,26 @@ fn stored_values_outside_their_range_still_give_a_drawable_splat() {
     assert!(diagonal.abs_diff_eq(Quat::from_rotation_x(PI / 2.0), 1e-6));
     // No direction at all: the identity.
     assert_eq!(stored_splat("0", "0 0 0 0").rotation, Quat::IDENTITY);
-    assert_eq!(stored_splat("0", "nan 1 0 0").rotation, Quat::IDENTITY);
+    for rotation in [
+        "nan 1 0 0",
+        "1 nan 0 0",
+        "1 0 0 nan",
+        "inf 0 0 0",
+        "1 -inf 0 0",
+    ] {
+        assert_eq!(
+            stored_splat("0", rotation).rotation,
+            Quat::IDENTITY,
+            "{rotation}"
+        );
+    }
+    // The largest component is found by magnitude: a quaternion with no positive component is
+    // as valid as any other.
+    assert!(
+        stored_splat("0", "0 -1 0 0")
+            .rotation
+            .abs_diff_eq(-half_turn_x, 1e-6)
+    );
 }
 
 #[test]
@@ -315,9 +334,18 @@ fn a_splat_file_whose_first_bytes_spell_ply_is_still_read_as_splat_records() {
     let bytes = cloud.to_splat_bytes();
     assert!(bytes.starts_with(b"ply"));
     assert_eq!(super::parse_splats_by_content(&bytes).unwrap().len(), 1);
-    // A real PLY magic line still selects the PLY reader, with either line ending.
+    // Every magic line the PLY parser accepts still selects the PLY reader.
     let ply = sample_cloud().to_ply_bytes();
-    assert_eq!(super::parse_splats_by_content(&ply).unwrap().len(), 3);
+    assert!(ply.starts_with(b"ply\n"));
+    for magic in ["ply\n", "ply\r\n", "ply \n", "ply\t\r\n"] {
+        let file = [magic.as_bytes(), &ply[4..]].concat();
+        assert_eq!(parse_ply_splats(&file).unwrap().len(), 3, "{magic:?}");
+        assert_eq!(
+            super::parse_splats_by_content(&file).unwrap().len(),
+            3,
+            "{magic:?}"
+        );
+    }
 }
 
 #[test]

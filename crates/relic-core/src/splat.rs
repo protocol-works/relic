@@ -7,7 +7,7 @@
 //! band 0) becomes **linear** RGB. Higher spherical-harmonics bands (`f_rest_*`, view-dependent
 //! color) are skipped.
 //!
-//! Positions and rotations are kept exactly as stored. Relic's world is `+Y` up, while trainers
+//! Positions and rotations stay in the file's coordinate frame. Relic's world is `+Y` up, while trainers
 //! usually write the COLMAP frame of their input (`+Y` down), so a real capture tends to load
 //! upside down: rotate the node it is attached to (half a turn about `X`) to stand it up.
 //!
@@ -41,8 +41,8 @@ use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::color::{linear_channel_to_srgb, srgb_channel_to_linear};
 use crate::ply::{
-    BodyReader, PlyError, PlyFormat, RowWriter, bind_slots, bounds, parse_header, read_file,
-    saturate, unit_to_byte,
+    BodyReader, PlyError, PlyFormat, RowWriter, bind_slots, bounds, has_magic, parse_header,
+    read_file, saturate, unit_to_byte,
 };
 use crate::raycast::Aabb;
 use crate::world::{Points, PointsMaterial};
@@ -371,9 +371,9 @@ pub fn load_splats_from_path(path: impl AsRef<Path>) -> Result<GaussianSplatClou
 }
 
 /// A `.splat` record starts with a float, and three of its bytes can spell `ply`; the PLY magic
-/// is the whole line.
+/// is the whole first line, judged the way the header parser judges it.
 fn parse_splats_by_content(bytes: &[u8]) -> Result<GaussianSplatCloud, PlyError> {
-    if bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r") {
+    if has_magic(bytes) {
         parse_ply_splats(bytes)
     } else {
         parse_splat(bytes)
