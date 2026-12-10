@@ -1353,8 +1353,8 @@ impl Default for GltfLoadOptions {
 }
 
 impl GltfLoadOptions {
-    /// Default [`Self::max_image_pixels`]: `2^27` pixels, 512 MiB of RGBA8 (for example
-    /// thirty-two `2048 × 2048` textures).
+    /// Default [`Self::max_image_pixels`]: `2^27` pixels, 512 MiB of decoded RGBA8 kept (for
+    /// example thirty-two `2048 × 2048` textures); loading peaks above that while decoding.
     pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 1 << 27;
 
     /// Default options (`image_decoder = None`, `fallback_white_texture = true`,
@@ -1368,8 +1368,8 @@ impl GltfLoadOptions {
         }
     }
 
-    /// Sets [`Self::max_image_pixels`]: lower it for files from untrusted sources, raise it for
-    /// assets with more embedded PNG pixels than the default allows.
+    /// Sets [`Self::max_image_pixels`], which limits PNG decoding only: lower it for untrusted
+    /// files, raise it for assets with more embedded PNG pixels than the default allows.
     #[inline]
     #[must_use]
     pub const fn with_max_image_pixels(mut self, pixels: usize) -> Self {

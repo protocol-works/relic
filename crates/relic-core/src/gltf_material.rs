@@ -135,7 +135,7 @@ impl ImportedMaterial {
         imported.normal_scale = mat.normal_scale;
         imported.occlusion_strength = unit(mat.ao_intensity);
         if alpha_mode == ImportedAlphaMode::Mask {
-            imported = imported.with_alpha_cutoff(mat.alpha_cutoff.max(0.0));
+            imported = imported.with_alpha_cutoff(mat.alpha_cutoff);
         }
         imported
     }
@@ -185,6 +185,9 @@ mod tests {
         material.transmission = -0.5;
         material.sheen = 9.0;
         material.sheen_color = [3.0, 0.25, -2.0];
+        material.clearcoat_roughness = 1.5;
+        material.sheen_roughness = -0.5;
+        material.thickness = -2.0;
         let gltf = ImportedMaterial::from_standard_material("hot", &material);
         assert_eq!(gltf.base_color_factor, [1.0, 0.5, 0.0, 1.0]);
         assert_eq!((gltf.metallic_factor, gltf.roughness_factor), (1.0, 1.0));
@@ -195,6 +198,9 @@ mod tests {
         );
         assert_eq!(gltf.sheen_factor, 1.0);
         assert_eq!(gltf.sheen_color_factor, [1.0, 0.25, 0.0]);
+        assert_eq!(gltf.clearcoat_roughness_factor, 1.0);
+        assert_eq!(gltf.sheen_roughness_factor, 0.0);
+        assert_eq!(gltf.thickness_factor, 0.0);
         // Emission comes from the unclamped color: 2.0 × 1.5 on red, and never negative.
         assert_eq!(gltf.emissive_factor, [3.0, 0.75, 0.0]);
         // The peak emitted brightness is what an import has to reproduce.

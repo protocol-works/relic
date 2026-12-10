@@ -631,28 +631,29 @@ impl ExportState<'_> {
         let node_count = self.nodes.order.len();
         let mut children: Vec<Vec<usize>> = vec![Vec::new(); node_count];
         let mut roots = Vec::new();
-        // Scene root above each exported node; parents precede their children in `order`.
-        let mut root_of = vec![0; node_count];
+        let mut parent_of = vec![None; node_count];
         for (index, &id) in self.nodes.order.iter().enumerate() {
             let parent = graph.node(id).and_then(|n| n.parent);
-            match parent.and_then(|p| self.nodes.get(p)) {
-                Some(parent_index) => {
-                    children[parent_index].push(index);
-                    root_of[index] = root_of[parent_index];
-                }
-                None => {
-                    roots.push(index);
-                    root_of[index] = index;
-                }
+            parent_of[index] = parent.and_then(|p| self.nodes.get(p));
+            match parent_of[index] {
+                Some(parent_index) => children[parent_index].push(index),
+                None => roots.push(index),
             }
         }
-        // glTF requires the joints of a skin to share a root node.
+        // glTF requires the joints of a skin to share a root node. Joint ancestors are appended
+        // after the nodes they parent, so each root is found by walking up, not in `order`.
+        let root_of = |mut index: usize| {
+            while let Some(parent) = parent_of[index] {
+                index = parent;
+            }
+            index
+        };
         let split_skin = self.skins.iter().any(|(skeleton, _)| {
             let mut joint_roots = skeleton
                 .joints
                 .iter()
                 .filter_map(|&joint| self.nodes.get(joint))
-                .map(|index| root_of[index]);
+                .map(root_of);
             let first = joint_roots.next();
             joint_roots.any(|root| Some(root) != first)
         });

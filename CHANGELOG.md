@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MAX_PNG_PIXELS` pixels. Exported `.glb` textures are standard `image/png`
   (`GltfImageFormat::Png`), and the glTF loader now decodes embedded PNG images without an
   external `ImageDecoder`, up to `GltfLoadOptions::max_image_pixels` per asset (default `2^27`
-  pixels, 512 MiB of RGBA8; `with_max_image_pixels`). PNGs past that budget are handled like
-  undecodable images.
+  pixels, 512 MiB of RGBA8 kept; `with_max_image_pixels`). PNGs past that budget are handled
+  like undecodable images. The budget covers PNG only.
 - `ImportedMaterial::from_standard_material`, the inverse of `to_standard_material` up to
   rounding; values outside the ranges glTF allows are clamped.
 - `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.

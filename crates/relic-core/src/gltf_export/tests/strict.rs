@@ -15,6 +15,13 @@ fn strip(skeleton: Skeleton) -> SkinnedMesh {
     SkinnedMesh::new(mesh, joints, weights, skeleton, StandardMaterial::copper()).with_name("strip")
 }
 
+/// [`strip`] for a one-joint skeleton.
+fn strip_on(skeleton: Skeleton) -> SkinnedMesh {
+    let mut mesh = strip(skeleton);
+    mesh.joints = vec![[0u16; 4]; 4].into();
+    mesh
+}
+
 fn cube(name: &str) -> Mesh {
     Mesh::new(BoxGeometry::new(1.0, 1.0, 1.0), StandardMaterial::gold()).with_name(name)
 }
@@ -73,6 +80,86 @@ fn nodes_exported_only_as_joints_do_not_bring_their_meshes_into_a_subtree_export
 }
 
 #[test]
+fn joint_only_nodes_leave_their_skinned_meshes_and_lods_behind_too() {
+    // `armature` is a LOD and `lower` carries a second skinned mesh; `strip` needs both only as
+    // ancestors and joints.
+    let mut scene = Scene::new();
+    let armature = scene.add_lod(
+        Lod::new(StandardMaterial::ceramic())
+            .with_name("armature")
+            .with_level(0.0, SphereGeometry::new(1.0, 8)),
+    );
+    let far = scene.add_group("far", Transform::from_xyz(5.0, 0.0, 0.0));
+    let world = scene.graph().world_matrices();
+    let inner = Skeleton::from_bind_world_matrices(vec![far], &world);
+    // The strip comes first in the scene's list of skinned meshes, so `lower` is already pulled
+    // in as its joint by the time `lower`'s own mesh is looked at.
+    let skinned = scene.add_skinned_mesh(strip_on(inner.clone()));
+    let lower = scene.add_skinned_mesh_to(armature, strip_on(inner).with_name("lower"));
+    let world = scene.graph().world_matrices();
+    scene.skinned_mesh_mut(skinned).expect("strip").skeleton =
+        Skeleton::from_bind_world_matrices(vec![lower], &world);
+
+    let exporter = GltfExporter::new().with_root(skinned);
+    let asset = parse_glb(&exporter.write_glb(&scene)).expect("glb");
+    // `far` is a joint of `lower`'s own mesh only, which is not exported, so it stays out.
+    assert_eq!(node_names(&asset), ["strip", "armature", "lower"]);
+    assert_eq!(asset.meshes.len(), 1, "only the strip");
+    assert_eq!(node(&asset, "armature").mesh, None);
+    assert_eq!(node(&asset, "lower").mesh, None);
+    assert_eq!(asset.skins.len(), 1);
+}
+
+#[test]
+fn a_selected_root_below_a_joint_ancestor_does_not_confuse_the_common_root_check() {
+    // root -> [hips -> spine, ik]: one skeleton under one parent. Selecting `hips` puts it ahead
+    // of `root` in the file's node order, since `root` is only pulled in afterwards for `ik`.
+    let mut scene = Scene::new();
+    let root = scene.add_group("root", Transform::IDENTITY);
+    let hips = scene.add_group_to(root, "hips", Transform::from_xyz(0.0, 1.0, 0.0));
+    let spine = scene.add_group_to(hips, "spine", Transform::from_xyz(0.0, 0.5, 0.0));
+    let ik = scene.add_group_to(root, "ik", Transform::from_xyz(1.0, 0.0, 0.0));
+    let world = scene.graph().world_matrices();
+    let skeleton = Skeleton::from_bind_world_matrices(vec![hips, spine, ik], &world);
+    let body = scene.add_skinned_mesh(strip(skeleton));
+
+    let exporter = GltfExporter::new().with_roots([body, hips]);
+    let asset = parse_glb(&exporter.write_glb(&scene)).expect("glb");
+    assert!(asset.nodes.iter().all(|n| n.name != "skeleton_root"));
+    let tops: Vec<&str> = asset.scenes[0]
+        .nodes
+        .iter()
+        .map(|&n| asset.nodes[n].name.as_str())
+        .collect();
+    assert_eq!(tops, ["strip", "root"]);
+}
+
+#[test]
+fn a_split_skeleton_is_detected_when_a_selected_root_precedes_its_parent() {
+    // Skin one spans top-level `a` and `x` under top-level `p`; skin two pulls `p` in for `q`
+    // after `x` was selected, so `x` precedes its parent in the file's node order.
+    let mut scene = Scene::new();
+    let a = scene.add_group("a", Transform::from_xyz(-1.0, 0.0, 0.0));
+    let p = scene.add_group("p", Transform::from_xyz(1.0, 0.0, 0.0));
+    let x = scene.add_group_to(p, "x", Transform::from_xyz(0.0, 1.0, 0.0));
+    let q = scene.add_group_to(p, "q", Transform::from_xyz(0.0, 2.0, 0.0));
+    let world = scene.graph().world_matrices();
+    let first = scene.add_skinned_mesh(
+        strip(Skeleton::from_bind_world_matrices(vec![a, x], &world)).with_name("first"),
+    );
+    let second = scene.add_skinned_mesh(
+        strip_on(Skeleton::from_bind_world_matrices(vec![q], &world)).with_name("second"),
+    );
+
+    let exporter = GltfExporter::new().with_roots([a, x, first, second]);
+    let asset = parse_glb(&exporter.write_glb(&scene)).expect("glb");
+    let [root] = asset.scenes[0].nodes[..] else {
+        panic!("one scene root expected, got {:?}", asset.scenes[0].nodes);
+    };
+    assert_eq!(asset.nodes[root].name, "skeleton_root");
+}
+
+#[test]
 fn hidden_joints_are_exported_without_the_meshes_they_hide() {
     let (mut scene, [_, armature, _]) = character();
     scene.set_visible(armature, false);
@@ -88,9 +175,11 @@ fn hidden_joints_are_exported_without_the_meshes_they_hide() {
 fn a_skeleton_without_a_common_parent_gets_one_added_root() {
     let mut scene = Scene::new();
     let left = scene.add_group("left", Transform::from_xyz(-1.0, 0.0, 0.0));
+    let tip = scene.add_group_to(left, "tip", Transform::from_xyz(0.0, 1.0, 0.0));
     let right = scene.add_group("right", Transform::from_xyz(1.0, 0.0, 0.0));
     let world = scene.graph().world_matrices();
-    let skeleton = Skeleton::from_bind_world_matrices(vec![left, right], &world);
+    // The first two joints share `left`; only the third lies under another root.
+    let skeleton = Skeleton::from_bind_world_matrices(vec![left, tip, right], &world);
     let skinned = scene.add_skinned_mesh(strip(skeleton));
     scene.transform_mut(right).expect("right").position.y = 2.0;
 
