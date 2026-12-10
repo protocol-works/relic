@@ -287,7 +287,7 @@ fn file_scene(
     aspect: f32,
 ) -> Result<(Scene, PerspectiveCamera), Box<dyn Error>> {
     let bytes = std::fs::read(path)?;
-    let is_ply = bytes.starts_with(b"ply");
+    let is_ply = bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r");
     let is_splat = !is_ply || parse_ply_header(&bytes)?.is_gaussian_splat();
     let mut scene = studio();
 

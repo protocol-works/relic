@@ -199,6 +199,27 @@ fn colors_are_normalized_by_type_and_decoded_from_srgb() {
     let words = parse_ply(file("ushort", "65535 0 65535 65535").as_bytes()).unwrap();
     assert_eq!(words.colors, [[1.0, 0.0, 1.0, 1.0]]);
 
+    // Every integer type is normalized by its own maximum: half of it is half brightness. End
+    // values alone would not show a wrong divisor, since they clamp to the same result.
+    for (ty, half, max) in [
+        ("char", "64", 127.0),
+        ("short", "16384", 32767.0),
+        ("ushort", "32768", 65535.0),
+        ("int", "1073741824", 2_147_483_647.0),
+        ("uint", "2147483648", 4_294_967_295.0),
+    ] {
+        let row = format!("{half} {half} {half} {half}");
+        let parsed = parse_ply(file(ty, &row).as_bytes()).unwrap();
+        let value: f64 = half.parse().unwrap();
+        let expected = (value / max) as f32;
+        let [red, .., alpha] = parsed.colors[0];
+        assert!((alpha - expected).abs() < 1e-6, "{ty} alpha {alpha}");
+        assert!(
+            (red - srgb_channel_to_linear(expected)).abs() < 1e-6,
+            "{ty} red {red}"
+        );
+    }
+
     // Floats are already 0..1, still sRGB-encoded unless the caller says otherwise; alpha is
     // never gamma-decoded, and out-of-range values are clamped.
     let floats = file("float", "0.5 2.0 -1.0 0.5");

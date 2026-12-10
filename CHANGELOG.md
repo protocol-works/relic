@@ -24,7 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pass) cover the CPU side of splat rendering; an anisotropic splat pass is not included yet.
 - `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
 
-
 ### Added — Curves, 2D Shapes & Swept / Extruded Geometry
 
 - `relic-core` (GPU-free, `glam`-only): parametric `Curve<V>` trait (`Curve2` / `Curve3`) with
