@@ -6,13 +6,25 @@
 //! its camera framing) and declares its controls as data ([`Control`]), so a host can render a
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
+mod camera_rigs;
+mod geometry;
+mod gltf_export;
 mod primitives;
+mod splats;
+mod stage;
+mod text;
 
-use relic_core::Scene;
+use relic_core::glam::Mat4;
+use relic_core::{Camera, Font, GaussianSplatCloud, Scene};
 
 use crate::perf::CameraPreset;
 
+pub use camera_rigs::{CameraRigs, RigKind};
+pub use geometry::ProceduralGeometry;
+pub use gltf_export::GltfRoundTrip;
 pub use primitives::Primitives;
+pub use splats::GaussianSplats;
+pub use text::Typography;
 
 /// Static description of a feature scene, shown in menus and the info panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,10 +51,32 @@ pub struct FeatureEntry {
 }
 
 /// Every feature scene, in menu order. Add a scene by appending its entry here.
-pub const FEATURES: &[FeatureEntry] = &[FeatureEntry {
-    info: Primitives::INFO,
-    build: || Box::new(Primitives::new()),
-}];
+pub const FEATURES: &[FeatureEntry] = &[
+    FeatureEntry {
+        info: Primitives::INFO,
+        build: || Box::new(Primitives::new()),
+    },
+    FeatureEntry {
+        info: ProceduralGeometry::INFO,
+        build: || Box::new(ProceduralGeometry::new()),
+    },
+    FeatureEntry {
+        info: Typography::INFO,
+        build: || Box::new(Typography::new()),
+    },
+    FeatureEntry {
+        info: GltfRoundTrip::INFO,
+        build: || Box::new(GltfRoundTrip::new()),
+    },
+    FeatureEntry {
+        info: GaussianSplats::INFO,
+        build: || Box::new(GaussianSplats::new()),
+    },
+    FeatureEntry {
+        info: CameraRigs::INFO,
+        build: || Box::new(CameraRigs::new()),
+    },
+];
 
 /// Index of a feature scene in [`FEATURES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -213,6 +247,88 @@ impl Readout {
     }
 }
 
+/// What the host running a feature scene provides, passed once to [`FeatureScene::configure`].
+#[derive(Clone, Copy, Default)]
+pub struct HostSetup<'a> {
+    /// The host shows a scene menu and control panel, so scenes that own their camera should
+    /// frame themselves with [`CameraPreset::beside_hud`].
+    pub hud: bool,
+    /// The host draws [`FeatureScene::splats`] with a Gaussian splat pass. When `false`, scenes
+    /// fall back to something the plain scene renderer can show.
+    pub draws_splats: bool,
+    /// A font for lettering, if the host found one (the repository ships none).
+    pub font: Option<&'a Font>,
+}
+
+impl std::fmt::Debug for HostSetup<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSetup")
+            .field("hud", &self.hud)
+            .field("draws_splats", &self.draws_splats)
+            .field("font", &self.font.is_some())
+            .finish()
+    }
+}
+
+/// Font files tried by [`find_system_font`], in order.
+const SYSTEM_FONTS: [&str; 8] = [
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/Library/Fonts/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "C:\\Windows\\Fonts\\arialbd.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+];
+
+/// Loads the first of a few common system fonts that exists, for hosts that were not given one.
+/// Reads a file, so call it at startup. Returns `None` on machines with none of the candidates.
+pub fn find_system_font() -> Option<Font> {
+    SYSTEM_FONTS
+        .iter()
+        .find_map(|path| relic_core::load_font_from_path(path).ok())
+}
+
+/// A viewport gesture, offered to the scene before the host applies it to its own orbit camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gesture {
+    /// A rotate drag of `(dx, dy)` pixels.
+    Orbit {
+        /// Horizontal pixels, positive to the right.
+        dx: f32,
+        /// Vertical pixels, positive downward.
+        dy: f32,
+    },
+    /// A pan drag of `(dx, dy)` pixels.
+    Pan {
+        /// Horizontal pixels, positive to the right.
+        dx: f32,
+        /// Vertical pixels, positive downward.
+        dy: f32,
+        /// Viewport height in pixels, for converting the drag to world units.
+        viewport_height: f32,
+    },
+    /// A wheel zoom by `factor` (`< 1` moves in).
+    Zoom {
+        /// Distance multiplier.
+        factor: f32,
+    },
+    /// Return to the home framing. The host always resets its own camera as well.
+    Home,
+}
+
+/// A Gaussian splat cloud the host should draw on top of [`FeatureScene::scene`].
+#[derive(Clone, Copy, Debug)]
+pub struct SplatLayer<'a> {
+    /// The splats, in the layer's local space.
+    pub cloud: &'a GaussianSplatCloud,
+    /// Local-to-world transform.
+    pub transform: Mat4,
+    /// Changes whenever `cloud` does, so the host knows to upload it again.
+    pub revision: u64,
+}
+
 /// A single-topic showcase scene a host can run generically.
 ///
 /// Implementations are GPU- and UI-free and deterministic: all motion comes from the `dt` passed
@@ -247,6 +363,31 @@ pub trait FeatureScene {
     fn readouts(&self) -> Vec<Readout> {
         Vec::new()
     }
+
+    /// Tells the scene what its host provides. Called once after construction; may build meshes
+    /// and textures, so hosts call it at startup rather than per frame.
+    fn configure(&mut self, host: &HostSetup<'_>) {
+        let _ = host;
+    }
+
+    /// The scene's own camera for a viewport of `aspect`, or `None` to use the host's orbit
+    /// camera framed by [`FeatureInfo::home`].
+    fn camera(&self, aspect: f32) -> Option<Camera> {
+        let _ = aspect;
+        None
+    }
+
+    /// Offers a viewport gesture to the scene. Returns `true` if the scene consumed it; on
+    /// `false` the host applies it to its own camera.
+    fn gesture(&mut self, gesture: Gesture) -> bool {
+        let _ = gesture;
+        false
+    }
+
+    /// A splat cloud for the host to draw over the scene, if there is one right now.
+    fn splats(&self) -> Option<SplatLayer<'_>> {
+        None
+    }
 }
 
 /// Every registered feature scene, built once and indexed by [`FeatureId`].
@@ -269,10 +410,32 @@ impl std::fmt::Debug for FeatureDeck {
 }
 
 impl FeatureDeck {
-    /// Builds every scene in [`FEATURES`].
+    /// Builds every scene in [`FEATURES`] for a host that provides nothing beyond rendering
+    /// [`FeatureScene::scene`].
     pub fn new() -> Self {
+        Self::for_host(&HostSetup::default())
+    }
+
+    /// Like [`Self::new`], with lettering set in [`find_system_font`]'s font when there is one.
+    pub fn with_system_font() -> Self {
+        let font = find_system_font();
+        Self::for_host(&HostSetup {
+            font: font.as_ref(),
+            ..HostSetup::default()
+        })
+    }
+
+    /// Builds every scene in [`FEATURES`] and configures each for `host`.
+    pub fn for_host(host: &HostSetup<'_>) -> Self {
         Self {
-            scenes: FEATURES.iter().map(|entry| (entry.build)()).collect(),
+            scenes: FEATURES
+                .iter()
+                .map(|entry| {
+                    let mut scene = (entry.build)();
+                    scene.configure(host);
+                    scene
+                })
+                .collect(),
         }
     }
 

@@ -99,5 +99,10 @@ controls across **`Sculpture`** (`[1]`), **`Materials`** (`[2]`), **`Raycast`** 
 The scene menu on the left lists those six under **Engine** and every registered feature scene
 under **Features** (`[7]`–`[9]`, or `--scene <id>` such as `--scene primitives`). A feature scene's
 right-hand panel — title, explanation, readouts, and controls — is generated from what the scene
-declares; see [Adding a feature scene](../README.md#adding-a-feature-scene). `--list-scenes` is
-Rune's own list and names the six engine scenes only.
+declares; see [Adding a feature scene](../README.md#adding-a-feature-scene). The registered
+scenes are `primitives`, `geometry`, `text`, `gltf-export`, `splats`, and `camera-rigs`.
+`--list-scenes` is Rune's own list and names the six engine scenes only.
+
+Lettering (the Text scene and the glTF Export captions) needs a TrueType font, and the repository
+ships none: pass `--font FONT.ttf`, or the first common system font found is used. Without one
+those scenes show no lettering.

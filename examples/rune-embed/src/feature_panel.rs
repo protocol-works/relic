@@ -11,7 +11,7 @@ use super::{
 };
 
 const TRACK_W: f32 = 264.0;
-/// Choice options per row before the pills wrap onto another row.
+/// Choice options per row once a list is too long for a single row.
 const CHOICE_COLUMNS: usize = 3;
 
 /// Element key of `control` in the panel of `id` (`feature-<scene>-<control>`).
@@ -67,10 +67,16 @@ fn control_widget(id: FeatureId, control: &Control) -> El {
         ),
         ControlKind::Choice { options, selected } => {
             let mut group = col().w_full().gap(3.0).child(control_label(control.label));
-            for (row_index, chunk) in options.chunks(CHOICE_COLUMNS).enumerate() {
+            // Up to four options share one row; longer lists wrap.
+            let columns = if options.len() <= 4 {
+                options.len().max(1)
+            } else {
+                CHOICE_COLUMNS
+            };
+            for (row_index, chunk) in options.chunks(columns).enumerate() {
                 let mut pills = row().w_full().gap(4.0);
                 for (column, option) in chunk.iter().enumerate() {
-                    let index = row_index * CHOICE_COLUMNS + column;
+                    let index = row_index * columns + column;
                     pills = pills.child(seg_pill(
                         &format!("{key}-{index}"),
                         option,
@@ -81,6 +87,15 @@ fn control_widget(id: FeatureId, control: &Control) -> El {
                     ));
                 }
                 group = group.child(pills);
+            }
+            if !control.hint.is_empty() {
+                group = group.child(
+                    text(control.hint)
+                        .key(format!("{key}-hint"))
+                        .wrap()
+                        .font(font_style(9.0, 440.0))
+                        .color(ui_color(0x98a1b2, 0.90)),
+                );
             }
             group
         }

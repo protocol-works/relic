@@ -519,7 +519,7 @@ impl DemoWorld {
             tier3: Tier3Studio::new(),
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
-            features: FeatureDeck::new(),
+            features: FeatureDeck::with_system_font(),
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
             frame_stats: FrameStats::new(),

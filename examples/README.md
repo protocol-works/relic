@@ -108,6 +108,16 @@ right-hand panel are derived from that. Controls are declared as data (`Control:
 tests exercise every registered scene and every control it declares, so a new scene is covered
 without new host tests.
 
-Not yet part of the trait: custom cameras, pointer gestures inside the viewport, and scene-owned
-GPU passes. The `winit` `demo` renders feature scenes and binds their number keys but has no
-control panel.
+Optional hooks, all with do-nothing defaults:
+
+- `configure(&HostSetup)` — called once at startup with what the host provides: whether it has a
+  HUD (frame with `CameraPreset::beside_hud`), whether it draws splat layers, and a lettering
+  font if one was found.
+- `camera(aspect)` and `gesture(Gesture)` — a scene that owns its camera returns it and consumes
+  the viewport's orbit / pan / zoom gestures; otherwise the host's orbit camera is used.
+- `splats()` — a `SplatLayer` (cloud, transform, revision) for the host to draw with a
+  `SplatPass` inside the scene pass. The scene stays GPU-free.
+
+`rune-embed` implements all of these. The `winit` `demo` renders feature scenes and binds their
+number keys, with lettering in a system font, but has no control panel, always uses its orbit
+camera, and shows splats as their point preview.

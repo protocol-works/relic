@@ -10,4 +10,4 @@ crates/relic-render/src/post.rs 2906
 crates/relic-render/src/renderer.rs 3273
 crates/relic-render/src/skinned.rs 2124
 examples/demo/src/main.rs 2012
-examples/rune-embed/src/main.rs 3706
+examples/rune-embed/src/main.rs 3596

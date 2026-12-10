@@ -141,6 +141,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/rune-embed`: right-hand panel generated from a feature scene's explanation, readouts,
   and controls. `examples/demo` renders feature scenes on `[7]`–`[9]`.
 
+### Added — Feature scenes for geometry, text, glTF export, splats & camera rigs
+
+- `examples/scenes`: five registry scenes with their own controls — **Geometry** (`geometry`:
+  bevel style, extrusion depth, tessellation detail), **Text** (`text`: word, depth, letter
+  spacing, bevel, SDF captions, per-letter wave), **glTF Export** (`gltf-export`: `.glb` or
+  `.gltf`, whole scene or one subtree, decoded copy beside the source), **Splats** (`splats`:
+  Gaussians or points, density, `.ply` or `.splat` codec, spin), and **Camera Rigs**
+  (`camera-rigs`: Orbit, Map, Arcball, Fly).
+- `FeatureScene` gains optional hooks: `configure(&HostSetup)` (HUD framing, splat support,
+  lettering font), `camera` + `gesture(Gesture)` for scene-owned cameras, and `splats()`
+  returning a `SplatLayer` for the host to draw. `FeatureDeck::for_host`, `with_system_font`,
+  and `find_system_font`.
+- `examples/rune-embed`: draws feature scenes' splat layers with `SplatPass` inside the scene
+  pass, routes viewport gestures and the turntable to scene-owned cameras, and takes
+  `--font FONT.ttf` for lettering. Choice controls show their hint line.
+
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
 
 - `relic-render` (opt-in `compute`, Geometry-Image Bicubic `GpuSpringCloth` & Anti-Kink Bending):
