@@ -15,7 +15,7 @@
 //! |--------|-------|------|
 //! | [`core`] | `relic-core` — `Scene`, declarative `SceneView` / `SceneReconciler` (`scene3d`, `group3d`, `mesh3d`, `vat_mesh3d`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
+//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -160,6 +160,8 @@
 //!
 //! Tier-2 scenes add Wavefront `.obj`/`.mtl` and glTF 2.0 / `.glb` loaders, `GltfExporter` /
 //! `write_glb` export, skeletal skinning,
+//! Tier-2 scenes add Wavefront `.obj`/`.mtl`, glTF 2.0 / `.glb`, and Stanford `.ply` / Gaussian
+//! `.splat` loaders, skeletal skinning,
 //! morph targets, `AnimationMixer`, 3-tier `Lod`, `Frustum` culling, SAH `Bvh` picking, and HDR
 //! `EffectComposer` post-processing:
 //!
@@ -289,37 +291,40 @@ pub mod prelude {
         EllipseCurve, EnvPreset, EnvironmentConfig, EnvironmentMap, ExtrudeGeometry,
         ExtrudeOptions, FillRule, Fog, Font, FontError, Frustum, FrustumPlane,
         GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z,
-        Geometry, GeometryVideo, GeometryVideoConfig, GeometryVideoError, GizmoAxis, GizmoMode,
-        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
-        GltfLoadOptions, GltfSceneInstance, GlyphOutline, GlyphPoint, Group, HemisphereLight,
-        HitEvent, ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,
-        ImportedChannelProperty, ImportedImage, ImportedInterpolation, ImportedMaterial,
-        ImportedMesh, ImportedMorphTarget, ImportedNode, ImportedPrimitive, ImportedScene,
-        ImportedSkin, ImportedTexture, Interpolation, Key3d, KeyframeTrack, LatheGeometry,
-        LayoutGlyph, LightHelper, LineCurve, LineCurve2, LineCurve3, LineEntry, LineSegments,
-        LineVertexData, Lod, LodEntry, LodLevel, LoopMode, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
-        Material, Mesh, MeshData, MeshEntry, MeshPhysicalMaterial, MorphTarget, Node3d, NodeId,
-        ObjAsset, ObjObject, ObjSubmesh, OrbitSpec, OrthographicCamera, Path2D, PerspectiveCamera,
-        PhysicalMaterial, PlaneGeometry, PointLight, Points, PointsEntry, PointsMaterial,
-        Projection, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray,
-        RayHit, Raycaster, RibbonCurve, Scene, SceneGraph, SceneNode, SceneReconciler, SceneView,
-        SdfAtlasConfig, SdfFontAtlas, SdfGlyph, SdfTextGeometry, ShaderMaterial, Shape2D,
-        ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry,
-        SphereGeometry, SpotLight, Sprite, SpriteEntry, StandardMaterial, TextAlign, TextGeometry,
-        TextGlyph, TextLayout, TextOptions, Texture2D, TextureFilter, TextureId, TextureWrap,
-        TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls, TriangleHit,
-        TubeGeometry, VatMesh, VatMeshEntry, VatSource, Vertex, bounding_sphere_of_aabb, box_mesh,
-        capsule_mesh, cone_mesh, cubemap_face_direction, cylinder_mesh, dct2_orthonormal,
-        decal_mesh, decode_png, encode_png, evaluate_morph_vertices, extrude_along_mesh,
-        extrude_mesh, group3d, idct2_orthonormal, lathe_mesh, lines3d, load_font_from_path,
-        load_glb_from_path, load_glb_from_path_with_options, load_gltf_from_path,
-        load_gltf_from_path_with_options, load_hdr_from_path, load_obj_from_path, lod3d, mesh3d,
-        normalize_skin_weights, pack_vat_position_texture, parse_glb, parse_glb_with_options,
-        parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl,
-        parse_obj, parse_obj_with_mtl, plane_mesh, point_light3d, points3d, raycast_aabb,
-        raycast_aabb_distance, raycast_sphere, raycast_triangle, scene3d, sdf_text_mesh,
-        shader_mesh3d, shape_mesh, sphere_mesh, spot_light3d, sprite3d, text_mesh, torus_mesh,
-        transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
+        GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo, GeometryVideoConfig,
+        GeometryVideoError, GizmoAxis, GizmoMode, GizmoSpace, GlbBuilder, GltfAnimatedInstance,
+        GltfAsset, GltfExporter, GltfImageFormat, GltfLoadOptions, GltfSceneInstance, GlyphOutline,
+        GlyphPoint, Group, HemisphereLight, HitEvent, ImageDecoder, ImportedAlphaMode,
+        ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
+        ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
+        ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, Interpolation, Key3d,
+        KeyframeTrack, LatheGeometry, LayoutGlyph, LightHelper, LineCurve, LineCurve2, LineCurve3,
+        LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel, LoopMode,
+        MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, Material, Mesh, MeshData, MeshEntry,
+        MeshPhysicalMaterial, MorphTarget, Node3d, NodeId, ObjAsset, ObjObject, ObjSubmesh,
+        OrbitSpec, OrthographicCamera, Path2D, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
+        PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PointLight, Points, PointsEntry,
+        PointsMaterial, Projection, QuadraticBezierCurve, QuadraticBezierCurve2,
+        QuadraticBezierCurve3, Ray, RayHit, Raycaster, RibbonCurve, Scene, SceneGraph, SceneNode,
+        SceneReconciler, SceneView, SdfAtlasConfig, SdfFontAtlas, SdfGlyph, SdfTextGeometry,
+        ShaderMaterial, Shape2D, ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh,
+        SkinnedMeshEntry, SphereGeometry, SplatDepthSorter, SpotLight, Sprite, SpriteEntry,
+        StandardMaterial, TextAlign, TextGeometry, TextGlyph, TextLayout, TextOptions, Texture2D,
+        TextureFilter, TextureId, TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform,
+        TransformControls, TriangleHit, TubeGeometry, VatMesh, VatMeshEntry, VatSource, Vertex,
+        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cone_mesh, cubemap_face_direction,
+        cylinder_mesh, dct2_orthonormal, decal_mesh, decode_png, encode_png,
+        evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, group3d, idct2_orthonormal,
+        lathe_mesh, lines3d, load_font_from_path, load_glb_from_path,
+        load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
+        load_hdr_from_path, load_obj_from_path, load_ply_from_path, load_splats_from_path, lod3d,
+        mesh3d, normalize_skin_weights, pack_vat_position_texture, parse_glb,
+        parse_glb_with_options, parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver,
+        parse_hdr, parse_mtl, parse_obj, parse_obj_with_mtl, parse_ply, parse_ply_header,
+        parse_ply_splats, parse_ply_with_options, parse_splat, plane_mesh, point_light3d, points3d,
+        raycast_aabb, raycast_aabb_distance, raycast_sphere, raycast_triangle, scene3d,
+        sdf_text_mesh, shader_mesh3d, shape_mesh, sphere_mesh, spot_light3d, sprite3d, text_mesh,
+        torus_mesh, transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
         vat_carrier_mesh, vat_mesh3d, write_glb, write_hdr, write_obj,
     };
     pub use relic_physics::{
@@ -345,6 +350,7 @@ pub mod prelude {
         RibbonVertex, SHADER_PRELUDE_WGSL, SHADOW_ATLAS_SIZE, SceneLighting, SceneRenderer,
         SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass, ShadowTile,
         SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass, SkyboxParams, SkyboxPass,
+        SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, SplatUniforms,
         SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, TRANSMISSION_GRAB_MIPS,
         TargetFormats, ToneMapping, TransmissionGrabChain, VatCarrierKey, VatMeshPass, VatUniforms,
         ViewportPool, csm_directional_matrices, directional_shadow_matrix,

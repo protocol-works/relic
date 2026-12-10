@@ -7,7 +7,8 @@ SAH `Bvh` picking (`Scene::pick_screen`), and depth-tested 3D-to-2D `AnchorProje
 `StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`,
 `ao_map`, `alpha_cutoff`), custom WGSL `ShaderMaterial`, HDR `EnvironmentMap` & Radiance `.hdr`
 (`RGBE`) `parse_hdr` / `write_hdr`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `GltfExporter` / `write_glb` `.glb` export, a
-zero-dependency PNG codec (`encode_png` / `decode_png`), `AnimationMixer` /
+zero-dependency PNG codec (`encode_png` / `decode_png`), Stanford `.ply` (`parse_ply`) and 3D Gaussian
+Splatting `.ply` / `.splat` readers (`GaussianSplatCloud`, `SplatDepthSorter`), `AnimationMixer` /
 `MorphTarget` / 64-joint `Skeleton`, `TransformControls` 3D gizmos, `BoxHelper` / `SkeletonHelper` /
 `LightHelper` / `BvhHelper`, BVH `DecalGeometry`, CSM `DirectionalLight` & shadow-casting
 `PointLight` / `SpotLight`, procedural `Geometry` & `Texture2D`, 2D/3D `Curve`s (`CurvePath`,
