@@ -175,8 +175,8 @@ fn downsample_rgba8(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), srgb
 /// uploaded as-is instead. [`TextureFilter::Nearest`] textures always sample the base level.
 /// Anisotropic filtering is opt-in per texture via [`Self::with_anisotropy`].
 ///
-/// A chain costs about a third more GPU memory for a square texture, and up to twice the base
-/// level for a one-texel-wide strip. A texture that is replaced every frame has its chain rebuilt
+/// A chain adds about a third to the GPU memory of a square texture, and up to as much again as
+/// the base level for a one-texel-wide strip. A texture that is replaced every frame has its chain rebuilt
 /// every frame; opt out with [`Self::with_generate_mipmaps`] for such textures.
 ///
 /// Color and alpha are averaged separately (straight alpha). Where transparent texels border
@@ -211,6 +211,7 @@ impl PartialEq for Texture2D {
             && self.wrap == other.wrap
             && self.filter == other.filter
             && self.generate_mipmaps == other.generate_mipmaps
+            && self.mips_from_cpu_filter == other.mips_from_cpu_filter
             && self.anisotropy == other.anisotropy
             && (self.content_id == other.content_id
                 || ((Arc::ptr_eq(&self.rgba, &other.rgba) || self.rgba[..] == other.rgba[..])
@@ -718,7 +719,10 @@ mod tests {
         for changed in [
             tex.clone().with_anisotropy(16),
             tex.clone().with_cpu_mipmaps(),
-            tex.clone().with_mip_levels([vec![0_u8; 2 * 2 * 4]]),
+            tex.clone().with_mip_levels([vec![
+                0_u8;
+                (tex.width() / 2 * (tex.height() / 2) * 4) as usize
+            ]]),
             tex.clone().with_srgb(false),
         ] {
             assert_ne!(changed.content_id(), id);
