@@ -37,10 +37,13 @@
 //!   `zune-jpeg` with its SIMD features disabled, the configuration in which both crates forbid
 //!   `unsafe` in their own code.
 //! * Malformed, truncated, or unsupported files return [`ImageError`]. A JPEG counts as
-//!   truncated when it has no end-of-image marker; a PNG when its data ends early.
-//! * No input is known to make decoding panic. Two inputs that panic inside the underlying
-//!   crates are rejected up front: PNG palettes are expanded here, and a JPEG whose first
-//!   component is sampled more coarsely than another is refused.
+//!   truncated when its scans are not followed by an end-of-image marker; a PNG when its data
+//!   ends early.
+//! * Decoding is meant never to panic, and fuzzing tens of millions of damaged files found no
+//!   input that does. The two panics found inside the underlying crates are avoided: PNG
+//!   palettes are expanded here, and the JPEG layouts that `zune-jpeg` mishandles are refused
+//!   before it runs (see [`decode_jpeg`]). That guard reads the file's segments itself, so a
+//!   future difference between its reading and the decoder's could reopen one.
 //! * [`DecodeLimits`] caps the decoded size before any pixel buffer is allocated
 //!   ([`DEFAULT_MAX_PIXELS`] by default). Within the cap, memory follows the size a file
 //!   declares, not the size of the file: a few kilobytes of PNG or JPEG can validly describe an
@@ -212,9 +215,17 @@ pub fn decode_png_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Text
 /// [`DecodeLimits::default`].
 ///
 /// Grayscale, YCbCr, and CMYK / YCCK sources are converted to RGB; alpha is always `255`. The
-/// EXIF orientation and any ICC profile are ignored. Files without an end-of-image marker are
-/// rejected as truncated, as are 12-bit, lossless and arithmetic-coded files and frames whose
-/// first component is sampled more coarsely than another.
+/// EXIF orientation and any ICC profile are ignored.
+///
+/// Rejected with [`ImageError::Jpeg`]:
+///
+/// * 12-bit, lossless and arithmetic-coded files.
+/// * Files whose scans are not followed by an end-of-image marker (truncated files).
+/// * Frames whose first component is sampled more coarsely, across or down, than a later one.
+/// * Baseline frames stored one component per scan with vertically subsampled components.
+///
+/// Encoders do not write the last two layouts by default; the underlying decoder returns wrong
+/// pixels for them, or for enough of them that the whole class is refused.
 pub fn decode_jpeg(bytes: &[u8]) -> Result<Texture2D, ImageError> {
     decode_jpeg_with_limits(bytes, DecodeLimits::default())
 }
@@ -267,7 +278,8 @@ pub fn decode_image_with_limits(
 /// let options = GltfLoadOptions::new().with_image_decoder(small_images_only);
 /// # let _ = options;
 /// ```
-pub fn image_decoder(bytes: &[u8], _mime_type: Option<&str>) -> Option<Texture2D> {
+pub fn image_decoder(bytes: &[u8], mime_type: Option<&str>) -> Option<Texture2D> {
+    let _ = mime_type;
     decode_image(bytes).ok()
 }
 

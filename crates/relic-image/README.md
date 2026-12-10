@@ -20,7 +20,10 @@ let normal = Texture2D::from_image_bytes(&std::fs::read("normal.jpg")?)?.with_sr
 ```
 
 * **PNG** — every color type and bit depth (palette, grayscale, 16-bit, `tRNS`), Adam7 interlacing.
-* **JPEG** — baseline and progressive; grayscale, YCbCr, and CMYK / YCCK sources.
+* **JPEG** — baseline and progressive; grayscale, YCbCr, and CMYK / YCCK sources. Two layouts
+  that encoders do not write by default are refused, because the underlying decoder gets them
+  wrong: a first component sampled more coarsely than another, and a baseline frame stored
+  one component per scan with vertical subsampling.
 * Output is tightly packed 8-bit RGBA flagged as sRGB color. Call `.with_srgb(false)` for data maps
   such as normals and roughness.
 * `decode_image` / `Texture2D::from_image_bytes` pick the format from the file's magic bytes.
@@ -31,9 +34,9 @@ let normal = Texture2D::from_image_bytes(&std::fs::read("normal.jpg")?)?.with_sr
   [`zune-jpeg`](https://crates.io/crates/zune-jpeg) with its SIMD features disabled, the
   configuration in which both crates forbid `unsafe` in their own code.
 * Malformed, truncated, or unsupported files return `ImageError`. A JPEG without an end-of-image
-  marker counts as truncated. No input is known to make decoding panic: the test suite cuts its
-  fixtures short at every length and flips bytes throughout them, with PNG checksums repaired so
-  the damage reaches the chunk parsers.
+  marker counts as truncated. Decoding is meant never to panic: the test suite cuts its small
+  fixtures short at every length (the large one at intervals) and flips bytes throughout them,
+  with PNG checksums repaired so the damage reaches the chunk parsers.
 * `DecodeLimits` caps the decoded size before any pixel buffer is allocated (`8192 × 8192` pixels
   by default); use the `*_with_limits` functions to change it. Within the cap, memory follows the
   size a file declares, and a few kilobytes can validly declare the full cap. Peak memory while

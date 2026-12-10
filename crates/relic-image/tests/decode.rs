@@ -82,7 +82,16 @@ fn png_from_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 /// of [`gradient_pixel`] with `quality=95`: `baseline` and `progressive` with `subsampling=0`,
 /// `420` with `subsampling=2`, `gray` from the luma channel, and `cmyk` from the image converted
 /// to CMYK. `poster-progressive` is `demo/relic-poster.png` resized to `640 × 360`.
-const JPEG_FIXTURES: [(&str, &[u8]); 6] = [
+///
+/// `422-three-scans` was written by libjpeg-turbo's `cjpeg -quality 95 -sample 2x1` with a scan
+/// script of `0; 1; 2;` (one component per scan). The two fixtures outside this list were written
+/// the same way: `gradient-420-three-scans.jpg` with `-sample 2x2` and that script, and
+/// `gradient-chroma-taller.jpg` with `-sample 1x1,1x1,1x2` and no script.
+const JPEG_FIXTURES: [(&str, &[u8]); 7] = [
+    (
+        "422-three-scans",
+        include_bytes!("fixtures/gradient-422-three-scans.jpg"),
+    ),
     ("baseline", include_bytes!("fixtures/gradient-baseline.jpg")),
     (
         "progressive",
@@ -440,13 +449,26 @@ fn palette_and_transparency_chunks_of_unexpected_length_decode_without_panicking
 
     // A stray byte after the last whole entry is ignored; index 1 then has no entry and is
     // opaque black. The `png` crate's own palette expansion panics on this file.
-    if let Ok(tex) = decode(&[10, 20, 30, 40], None) {
-        assert_eq!(pixels(tex), [[10, 20, 30, 255], [0, 0, 0, 255]]);
-    }
+    let stray = decode(&[10, 20, 30, 40], None).expect("stray palette byte");
+    assert_eq!(pixels(stray), [[10, 20, 30, 255], [0, 0, 0, 255]]);
     // More alpha values than palette entries: the extra ones are ignored.
-    if let Ok(tex) = decode(&[10, 20, 30], Some(&[1, 2, 3, 4])) {
-        assert_eq!(pixels(tex), [[10, 20, 30, 1], [0, 0, 0, 255]]);
-    }
+    let long_alpha = decode(&[10, 20, 30], Some(&[1, 2, 3, 4])).expect("long tRNS");
+    assert_eq!(pixels(long_alpha), [[10, 20, 30, 1], [0, 0, 0, 255]]);
+
+    // The same stray byte in an Adam7-interlaced file, where each pixel is its own pass row.
+    let mut interlaced_header = header;
+    interlaced_header[12] = 1;
+    let interlaced_data = [
+        0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x05, 0x00, 0x02,
+    ];
+    let interlaced = decode_png(&png_from_chunks(&[
+        (b"IHDR", &interlaced_header),
+        (b"PLTE", &[10, 20, 30, 40]),
+        (b"IDAT", &interlaced_data),
+        (b"IEND", &[]),
+    ]))
+    .expect("interlaced palette png");
+    assert_eq!(pixels(interlaced), [[10, 20, 30, 255], [0, 0, 0, 255]]);
     for palette_len in [0, 1, 2, 5, 767, 768, 769, 771, 1024] {
         for alpha_len in [0, 1, 255, 256, 257, 600] {
             let _ = decode(&vec![9; palette_len], Some(&vec![5; alpha_len]));
@@ -503,19 +525,97 @@ fn packed_palette_indices_are_read_from_the_high_bits_first() {
 fn a_jpeg_whose_first_component_is_sampled_more_coarsely_is_rejected() {
     // Encoders give luma the finest sampling. The decoder behind this crate returns wrong pixels
     // for the reverse and can panic on it, so such a frame is refused up front.
-    let jpeg: &[u8] = include_bytes!("fixtures/gradient-baseline.jpg");
-    let at = frame_header(jpeg);
-    let mut reversed = jpeg.to_vec();
-    // Three bytes per component from offset 10: id, sampling factors, quantization table.
-    assert_eq!(reversed[at + 11], 0x11, "luma is 1x1 in the fixture");
-    reversed[at + 14] = 0x22;
-    reversed[at + 17] = 0x22;
-    let error = decode_jpeg(&reversed).expect_err("coarser luma");
-    assert!(error.to_string().contains("sampling"), "{error}");
-    assert!(image_decoder(&reversed, None).is_none());
+    let rejected = |jpeg: &[u8], what: &str| {
+        let error = decode_jpeg(jpeg).expect_err(what);
+        assert!(error.to_string().contains("sampling"), "{what}: {error}");
+        assert!(image_decoder(jpeg, None).is_none(), "{what}");
+    };
+    for (name, jpeg) in [
+        (
+            "baseline",
+            &include_bytes!("fixtures/gradient-baseline.jpg")[..],
+        ),
+        (
+            "progressive",
+            include_bytes!("fixtures/gradient-progressive.jpg"),
+        ),
+    ] {
+        let at = frame_header(jpeg);
+        // Three bytes per component from offset 10: id, sampling factors, quantization table.
+        assert_eq!(jpeg[at + 11], 0x11, "luma is 1x1 in the {name} fixture");
+        for (component, factors) in [(1, 0x21), (1, 0x12), (2, 0x21), (2, 0x12), (2, 0x22)] {
+            let mut reversed = jpeg.to_vec();
+            reversed[at + 11 + component * 3] = factors;
+            rejected(
+                &reversed,
+                &format!("{name}, component {component} at {factors:#x}"),
+            );
+
+            // A marker before the frame header that the decoder skips by its length must not
+            // hide the header from the check. Read as a bare marker, each of these would be
+            // followed by a made-up segment that swallows the rest of the headers.
+            for marker in [0x01, 0xd0, 0xd7, 0xd8] {
+                let mut hidden = reversed[..2].to_vec();
+                hidden.extend_from_slice(&[0xff, marker, 0x00, 0x06, 0xff, 0xe0, 0x7f, 0xff]);
+                hidden.extend_from_slice(&reversed[2..]);
+                rejected(&hidden, &format!("{name} behind marker {marker:#x}"));
+            }
+        }
+    }
+    // A real file of this kind, with the last component twice as tall as luma.
+    rejected(
+        include_bytes!("fixtures/gradient-chroma-taller.jpg"),
+        "taller chroma",
+    );
 
     // Finer or equal luma is the normal case and still decodes.
     decode_jpeg(include_bytes!("fixtures/gradient-420.jpg")).expect("4:2:0");
+}
+
+#[test]
+fn a_baseline_jpeg_stored_one_component_per_scan_decodes_unless_subsampled_down() {
+    // One component per scan with 4:2:2 sampling is decoded correctly.
+    let tex = decode_jpeg(include_bytes!("fixtures/gradient-422-three-scans.jpg")).expect("4:2:2");
+    for y in 0..16 {
+        for x in 0..16 {
+            let (got, want) = (pixel(&tex, x, y), gradient_pixel(x, y));
+            for c in 0..3 {
+                assert!(
+                    (i32::from(got[c]) - i32::from(want[c])).abs() <= 14,
+                    "({x}, {y}): {got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+    // With 4:2:0 sampling the decoder returns wrong pixels for that layout, so it is refused.
+    let error = decode_jpeg(include_bytes!("fixtures/gradient-420-three-scans.jpg"))
+        .expect_err("4:2:0 in three scans");
+    assert!(error.to_string().contains("layout"), "{error}");
+}
+
+#[test]
+fn end_of_image_bytes_inside_a_segment_do_not_make_a_truncated_jpeg_complete() {
+    let jpeg: &[u8] = include_bytes!("fixtures/gradient-progressive.jpg");
+    let scans: Vec<usize> = jpeg
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| *pair == [0xff, 0xda])
+        .map(|(i, _)| i)
+        .collect();
+    assert!(scans.len() > 2, "the progressive fixture has several scans");
+    // A comment holding the end-of-image marker's bytes, before the first scan or between scans.
+    for at in [scans[0], scans[1], scans[2]] {
+        let mut with_comment = jpeg[..at].to_vec();
+        with_comment.extend_from_slice(&[0xff, 0xfe, 0x00, 0x04, 0xff, 0xd9]);
+        with_comment.extend_from_slice(&jpeg[at..]);
+        decode_jpeg(&with_comment).expect("a comment does not invalidate the file");
+        for cut in [at + 6, at + 20, with_comment.len() - 2] {
+            assert!(
+                decode_jpeg(&with_comment[..cut]).is_err(),
+                "comment at {at}, cut at {cut}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -604,6 +704,34 @@ fn decode_limits_reject_oversized_images_before_decoding() {
     );
     let too_short = resized(8192).expect_err("forged size").to_string();
     assert!(too_short.contains("too short"), "{too_short}");
+    // A blank image is as compressible as a PNG gets, and it is not mistaken for a forged one.
+    let blank = encode_png(
+        (1024, 1024),
+        ColorType::Rgba,
+        BitDepth::Sixteen,
+        &vec![0; 1024 * 1024 * 8],
+        None,
+    );
+    assert!(blank.len() < 1024 * 1024 * 8 / 256, "{} bytes", blank.len());
+    assert_eq!(
+        decode_png(&blank).expect("blank png").rgba().len(),
+        1024 * 1024 * 4
+    );
+    // Dimensions whose stored size overflows 64 bits are refused by the limit like any other.
+    let enormous = png_from_chunks(&[
+        (
+            b"IHDR",
+            &[
+                0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 16, 6, 0, 0, 0,
+            ],
+        ),
+        (b"IDAT", &[]),
+        (b"IEND", &[]),
+    ]);
+    assert!(matches!(
+        decode_png(&enormous),
+        Err(ImageError::TooLarge { .. })
+    ));
 
     // The pixel limit is the only size limit: a JPEG wider than the decoder's own default cap
     // of 16384 is judged by its pixel count.
@@ -622,6 +750,16 @@ fn decode_limits_reject_oversized_images_before_decoding() {
         decode_jpeg(&wide),
         Err(ImageError::TooLarge { .. })
     ));
+    let mut tall = jpeg.to_vec();
+    tall[at + 5..at + 7].copy_from_slice(&17_000_u16.to_be_bytes());
+    assert_eq!(
+        decode_jpeg_with_limits(&tall, DecodeLimits::new().with_max_pixels(1000)),
+        Err(ImageError::TooLarge {
+            width: 16,
+            height: 17_000,
+            max_pixels: 1000
+        })
+    );
 
     let message = decode_png_with_limits(&png, tight)
         .expect_err("limit")

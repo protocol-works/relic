@@ -22,8 +22,9 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
     let header = decoder.read_header_info().map_err(err)?;
     let (width, height) = (header.width, header.height);
     let indexed = header.color_type == ColorType::Indexed;
-    let stored_bytes =
-        (u64::from(width) * header.bits_per_pixel() as u64).div_ceil(8) * u64::from(height);
+    let stored_bytes = (u64::from(width) * header.bits_per_pixel() as u64)
+        .div_ceil(8)
+        .saturating_mul(u64::from(height));
     limits.check(width, height)?;
     // A file too short to inflate to its declared size is truncated or forged; reject it before
     // allocating that size.
