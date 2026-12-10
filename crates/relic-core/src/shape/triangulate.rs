@@ -6,37 +6,27 @@
 //! locally self-intersecting rings) is handled by progressively more tolerant fallback passes
 //! rather than by failing, so the result is always a best-effort triangulation.
 //!
-//! Cost: compact outlines clip in close to linear time, and every hole adds one pass over the
-//! outer ring for its bridge. Outlines that wind around themselves cost more the tighter they
-//! are wound, because few of their corners are ears at any one time: in a release build a
-//! spiral band of 20 000 points takes well under a second with up to 50 turns but over half a
-//! minute with 200. Triangulate outlines like that off the frame loop.
-//!
-//! The last fallback ([`split`]) handles a ring no ear can be clipped from. Outlines and holes
-//! that keep clear of each other do not get there: a plate with thousands of separate holes is
-//! clipped by ears alone. A ring that touches itself at vertices without crossing (shapes joined
-//! corner to corner) is separated at those vertices in `O(n log n)`. Anything else (holes that
-//! touch the outline or each other in ways the separation cannot settle, forced points and
-//! edges in awkward places, self-crossing rings) needs a hunt for a diagonal to split along,
-//! which would be cubic, so it runs on a work budget linear in the point count
-//! ([`split_work_limit`]). A ring that still cannot be resolved when the budget runs out is left
-//! partly untriangulated; that takes input of that kind with well over a thousand points. The
-//! budget covers the hunt only. The ear-clipping passes before it stay quadratic on input that
-//! has no ears, so a self-crossing zig-zag of 20 000 points still takes about a second and one
-//! of 100 000 points half a minute.
-//!
 //! Unlike the reference algorithm, collinear boundary points are kept as triangle corners: every
 //! input edge then appears as exactly one triangle edge, so extruded walls weld to their caps
 //! without T-junctions.
 //!
+//! Cost: compact outlines clip in close to linear time, and every hole adds one pass over the
+//! outer ring for its bridge (a square plate with 3 600 triangular holes takes about a second
+//! in a release build). Outlines that wind around themselves cost more the tighter they are
+//! wound, because few of their corners are ears at any one time: a spiral band of 20 000 points
+//! takes well under a second with up to 50 turns but over half a minute with 200.
+//!
+//! A ring no ear can be clipped from is split along a diagonal, found by trying pairs of its
+//! vertices, and each half is clipped in turn. Nothing bounds that search. On a ring that
+//! crosses itself all over it is cubic: about a third of a second for 1 200 points, 18 seconds
+//! for 5 000, over a minute for 8 000. A ring that touches itself at many vertices (shapes
+//! joined corner to corner and drawn as one outline) is split once per shared vertex, each
+//! split one call deeper than the last: 1 000 unit squares take about 3 seconds, 2 000 half a
+//! minute, and 3 000 overflow a 2 MB thread stack.
+//!
 //! All predicates run in `f64` over a doubly linked ring of nodes stored in one arena `Vec`.
 
-mod grid;
-mod split;
-
 use glam::Vec2;
-
-use grid::Grid;
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -64,47 +54,64 @@ const SPATIAL_INDEX_THRESHOLD: usize = 80;
 /// zero-area slivers and orphan the point from the boundary edge it sits on.
 const MIN_EAR_SINE: f64 = 1e-5;
 
-/// Ring-node visits the splitting fallback may always spend: enough to search a ring of some
-/// 150 points exhaustively, and about 20 ms of work, so that an outline made of many hostile
-/// rings stays cheap as well.
-const SPLIT_WORK_BASE: u64 = 1 << 22;
+/// Quantization of the polygon's bounding box onto a `32768 x 32768` Morton grid.
+#[derive(Clone, Copy, Debug)]
+struct Grid {
+    min_x: f64,
+    min_y: f64,
+    /// Grid cells per unit length.
+    scale: f64,
+}
 
-/// Additional ring-node visits granted to the splitting fallback per input point.
-const SPLIT_WORK_PER_POINT: u64 = 4096;
+impl Grid {
+    fn covering<'a>(rings: impl Iterator<Item = &'a [Vec2]>) -> Option<Self> {
+        let (mut lo, mut hi) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+        for &p in rings.flatten() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let extent = f64::from((hi - lo).max_element());
+        (extent.is_finite() && extent > 0.0).then(|| Self {
+            min_x: f64::from(lo.x),
+            min_y: f64::from(lo.y),
+            scale: 32767.0 / extent,
+        })
+    }
 
-/// Ring-node visits [`Earcut::split_and_clip`] may spend on a polygon of `point_count` points
-/// before it stops looking for further diagonals.
-pub(super) fn split_work_limit(point_count: usize) -> u64 {
-    SPLIT_WORK_BASE.saturating_add((point_count as u64).saturating_mul(SPLIT_WORK_PER_POINT))
+    /// Interleaves the 15-bit cell coordinates of `(x, y)` into one Morton code. Monotonic in
+    /// both axes, so every point inside a box has a code between those of the box's corners.
+    fn z_order(&self, x: f64, y: f64) -> u32 {
+        let spread = |value: f64| -> u32 {
+            let mut v = value.clamp(0.0, 32767.0) as u32;
+            v = (v | (v << 8)) & 0x00FF_00FF;
+            v = (v | (v << 4)) & 0x0F0F_0F0F;
+            v = (v | (v << 2)) & 0x3333_3333;
+            (v | (v << 1)) & 0x5555_5555
+        };
+        spread((x - self.min_x) * self.scale) | (spread((y - self.min_y) * self.scale) << 1)
+    }
 }
 
 /// Triangulates the polygon bounded by `contour` minus the regions enclosed by `holes`.
 ///
 /// Returns counter-clockwise triangles (in a `+Y`-up plane) indexing the flattened point list
 /// `contour ++ holes[0] ++ holes[1] ++ …`. Ring winding is detected automatically, so rings may
-/// be supplied in either orientation. A contour with fewer than three points yields nothing; a
-/// one-point hole is kept as a forced interior vertex and a two-point hole as a forced edge.
+/// be supplied in either orientation. A contour with fewer than three points yields nothing. A
+/// hole with fewer than three points encloses nothing and is not supported: its points may or
+/// may not come out as triangle corners.
 ///
-/// Rings are expected not to cross themselves or each other. Such input is still triangulated
-/// best-effort, but without a guarantee that every part is covered or that triangles do not
-/// overlap.
+/// Rings are expected not to cross or touch themselves or each other. Such input is still
+/// triangulated best-effort, but without a guarantee that every part is covered or that
+/// triangles do not overlap, and nothing bounds the work it takes. In a release build a ring
+/// that crosses itself all over takes about a third of a second at 1 200 points and over a
+/// minute at 8 000. Shapes joined corner to corner and drawn as one ring take about 3 seconds
+/// for 1 000 unit squares, half a minute for 2 000, and recurse once per shared corner, so
+/// 3 000 overflow a 2 MB thread stack: draw them as separate outlines.
 ///
-/// Compact outlines take close to linear time. Tightly wound ones take far longer (a spiral
-/// band of 20 000 points and 200 turns needs over half a minute in a release build), and so
-/// does self-crossing input, which is quadratic: about a second for a zig-zag of 20 000 points.
-/// Triangulate outlines like those off the frame loop.
+/// Well-formed outlines take close to linear time unless they wind tightly around themselves
+/// (a spiral band of 20 000 points and 200 turns needs over half a minute). Triangulate large
+/// or untrusted outlines off the frame loop.
 pub fn triangulate_polygon(contour: &[Vec2], holes: &[Vec<Vec2>]) -> Vec<[u32; 3]> {
-    let point_count = contour.len() + holes.iter().map(Vec::len).sum::<usize>();
-    triangulate_within(contour, holes, split_work_limit(point_count)).0
-}
-
-/// [`triangulate_polygon`] with an explicit budget for the splitting fallback (see
-/// [`split_work_limit`]); also reports the ring-node visits the fallback spent.
-pub(super) fn triangulate_within(
-    contour: &[Vec2],
-    holes: &[Vec<Vec2>],
-    split_work_limit: u64,
-) -> (Vec<[u32; 3]>, u64) {
     let point_count = contour.len() + holes.iter().map(Vec::len).sum::<usize>();
     let mut earcut = Earcut {
         nodes: Vec::with_capacity(point_count + holes.len() * 2),
@@ -116,23 +123,19 @@ pub(super) fn triangulate_within(
             })
             .flatten(),
         order: Vec::new(),
-        split_work: 0,
-        split_work_limit,
-        separated: false,
-        forced_points: Vec::new(),
     };
 
     let Some(mut outer) = earcut.linked_ring(contour, 0, true) else {
-        return (Vec::new(), 0);
+        return Vec::new();
     };
     if earcut.nodes[outer].next == earcut.nodes[outer].prev {
-        return (Vec::new(), 0);
+        return Vec::new();
     }
     if !holes.is_empty() {
         outer = earcut.eliminate_holes(holes, contour.len() as u32, outer);
     }
     earcut.clip(Some(outer), Pass::Strict);
-    (earcut.triangles, earcut.split_work)
+    earcut.triangles
 }
 
 /// Escalating tolerance of the ear-clipping loop when no further ear can be found.
@@ -158,15 +161,6 @@ struct Earcut {
     grid: Option<Grid>,
     /// Scratch buffer for sorting a ring into Morton order.
     order: Vec<usize>,
-    /// Ring-node visits spent so far by [`Self::split_and_clip`].
-    split_work: u64,
-    /// Budget for [`Self::split_work`]; see [`split_work_limit`].
-    split_work_limit: u64,
-    /// Set while clipping rings that were separated at the points they pass more than once, so
-    /// that no ring goes through that separation twice.
-    separated: bool,
-    /// Source indices of the one-point holes, ascending.
-    forced_points: Vec<u32>,
 }
 
 /// Exact floating-point equality, intended: bridge and ring logic depends on coincident points.
@@ -453,14 +447,8 @@ impl Earcut {
         let (x0, x1) = (ax.min(bx).min(cx), ax.max(bx).max(cx));
         let (y0, y1) = (ay.min(by).min(cy), ay.max(by).max(cy));
 
-        // A reflex vertex inside (or on) the candidate triangle blocks the ear. The exception is
-        // another copy of one of the triangle's own corners: the far side of a cut through that
-        // vertex (a hole bridge, or a split). It blocks only if the ring enters the triangle
-        // from there (see `enters_corner`); if it blocked always, a plate with many holes would
-        // run out of ears and fall back on the far slower search for a diagonal. One-point
-        // holes are left out of the exception: their two copies sit next to each other in the
-        // ring, with no edge between them to judge by.
-        let inside = |p: usize| -> bool {
+        // A reflex vertex inside (or on) the candidate triangle blocks the ear.
+        let blocks = |p: usize| -> bool {
             let (px, py) = self.xy(p);
             p != a
                 && p != c
@@ -469,12 +457,13 @@ impl Earcut {
                 && py >= y0
                 && py <= y1
                 && point_in_triangle(ax, ay, bx, by, cx, cy, px, py)
+                && self.area(self.prev(p), p, self.next(p)) >= 0.0
         };
 
         let Some(grid) = self.grid else {
             let mut p = self.next(c);
             while p != a {
-                if inside(p) && self.blocks_ear(p, a, ear, c) {
+                if blocks(p) {
                     return false;
                 }
                 p = self.next(p);
@@ -486,57 +475,19 @@ impl Earcut {
         let (min_z, max_z) = (grid.z_order(x0, y0), grid.z_order(x1, y1));
         let mut cursor = self.nodes[ear].prev_z;
         while let Some(p) = cursor.filter(|&p| self.nodes[p].z >= min_z) {
-            if inside(p) && self.blocks_ear(p, a, ear, c) {
+            if blocks(p) {
                 return false;
             }
             cursor = self.nodes[p].prev_z;
         }
         let mut cursor = self.nodes[ear].next_z;
         while let Some(p) = cursor.filter(|&p| self.nodes[p].z <= max_z) {
-            if inside(p) && self.blocks_ear(p, a, ear, c) {
+            if blocks(p) {
                 return false;
             }
             cursor = self.nodes[p].next_z;
         }
         true
-    }
-
-    /// Whether `p`, a point inside or on the triangle `a`, `ear`, `c`, rules that ear out (see
-    /// [`Self::is_ear`]). Kept out of line: the test before it runs for every point near every
-    /// candidate ear, and this one only for the few that lie in the triangle.
-    #[inline(never)]
-    fn blocks_ear(&self, p: usize, a: usize, ear: usize, c: usize) -> bool {
-        let index = self.nodes[p].index;
-        let copy_of = [(a, ear, c), (ear, c, a), (c, a, ear)]
-            .into_iter()
-            .find(|&(at, _, _)| self.nodes[at].index == index && self.same_position(at, p))
-            .filter(|_| self.forced_points.binary_search(&index).is_err());
-        match copy_of {
-            Some((at, from, to)) => self.enters_corner(p, at, from, to),
-            None => self.area(self.prev(p), p, self.next(p)) >= 0.0,
-        }
-    }
-
-    /// Whether the ring's pass through `p` blocks an ear whose triangle has a corner `at` at the
-    /// same position, with `from` and `to` the triangle's other corners in ring order.
-    ///
-    /// It does if one of the edges at `p` points strictly into the triangle. It also does if
-    /// the two edges run along the triangle's two sides: the triangle then fills everything the
-    /// pass leaves out, which is what the ear of a zero-area leftover (a path walked there and
-    /// back) looks like. An edge along one side only is the other face of a cut, such as a hole
-    /// bridge, and leaves the ear alone.
-    fn enters_corner(&self, p: usize, at: usize, from: usize, to: usize) -> bool {
-        let (x, y) = self.xy(at);
-        let along = |side: usize, towards: usize| -> bool {
-            let ((sx, sy), (tx, ty)) = (self.xy(side), self.xy(towards));
-            self.area(at, side, towards) == 0.0 && (sx - x) * (tx - x) + (sy - y) * (ty - y) > 0.0
-        };
-        let inside = |towards: usize| -> bool {
-            self.area(at, from, towards) < 0.0 && self.area(at, towards, to) < 0.0
-        };
-        let on_a_side = |towards: usize| along(from, towards) || along(to, towards);
-        let (prev, next) = (self.prev(p), self.next(p));
-        inside(prev) || inside(next) || (on_a_side(prev) && on_a_side(next))
     }
 
     /// Cuts off small local self-intersections by emitting the triangle across them.
@@ -570,6 +521,31 @@ impl Earcut {
         self.filter_points(p, None)
     }
 
+    /// Splits the remaining ring along a valid diagonal and clips both halves. Returns `false`
+    /// when no valid diagonal exists.
+    fn split_and_clip(&mut self, start: usize) -> bool {
+        let mut a = start;
+        loop {
+            let mut b = self.next(self.next(a));
+            while b != self.prev(a) {
+                if self.nodes[a].index != self.nodes[b].index && self.is_valid_diagonal(a, b) {
+                    let c = self.split_polygon(a, b);
+                    let a = self.filter_points(a, Some(self.next(a)));
+                    let c = self.filter_points(c, Some(self.next(c)));
+                    self.clip(Some(a), Pass::Strict);
+                    self.clip(Some(c), Pass::Strict);
+                    return true;
+                }
+                b = self.next(b);
+            }
+            a = self.next(a);
+            if a == start {
+                break;
+            }
+        }
+        false
+    }
+
     /// Stitches every hole into the outer ring, leftmost hole first.
     fn eliminate_holes(&mut self, holes: &[Vec<Vec2>], first_offset: u32, outer: usize) -> usize {
         let mut queue = Vec::with_capacity(holes.len());
@@ -578,7 +554,6 @@ impl Earcut {
             if let Some(list) = self.linked_ring(hole, offset, false) {
                 if list == self.next(list) {
                     self.nodes[list].steiner = true;
-                    self.forced_points.push(offset);
                 }
                 queue.push(self.leftmost(list));
             }
@@ -691,6 +666,26 @@ impl Earcut {
         leftmost
     }
 
+    /// Whether the diagonal `a → b` lies inside the polygon without crossing any edge.
+    fn is_valid_diagonal(&self, a: usize, b: usize) -> bool {
+        let (a_prev, a_next) = (self.prev(a), self.next(a));
+        let (b_prev, b_next) = (self.prev(b), self.next(b));
+        if self.nodes[a_next].index == self.nodes[b].index
+            || self.nodes[a_prev].index == self.nodes[b].index
+            || self.intersects_polygon(a, b)
+        {
+            return false;
+        }
+        let visible = self.locally_inside(a, b)
+            && self.locally_inside(b, a)
+            && self.middle_inside(a, b)
+            && (self.area(a_prev, a, b_prev) != 0.0 || self.area(a, b_prev, b) != 0.0);
+        let zero_length = self.same_position(a, b)
+            && self.area(a_prev, a, a_next) > 0.0
+            && self.area(b_prev, b, b_next) > 0.0;
+        visible || zero_length
+    }
+
     /// Whether segments `p1 → q1` and `p2 → q2` intersect (including collinear overlap).
     fn intersects(&self, p1: usize, q1: usize, p2: usize, q2: usize) -> bool {
         let o1 = sign(self.area(p1, q1, p2));
@@ -712,6 +707,24 @@ impl Earcut {
         qx <= px.max(rx) && qx >= px.min(rx) && qy <= py.max(ry) && qy >= py.min(ry)
     }
 
+    /// Whether the diagonal `a → b` crosses any edge of the ring containing `a`.
+    fn intersects_polygon(&self, a: usize, b: usize) -> bool {
+        let (ai, bi) = (self.nodes[a].index, self.nodes[b].index);
+        let mut p = a;
+        loop {
+            let next = self.next(p);
+            let (pi, ni) = (self.nodes[p].index, self.nodes[next].index);
+            if pi != ai && ni != ai && pi != bi && ni != bi && self.intersects(p, next, a, b) {
+                return true;
+            }
+            p = next;
+            if p == a {
+                break;
+            }
+        }
+        false
+    }
+
     /// Whether the diagonal `a → b` starts out inside the polygon at vertex `a`.
     fn locally_inside(&self, a: usize, b: usize) -> bool {
         let (prev, next) = (self.prev(a), self.next(a));
@@ -720,6 +733,31 @@ impl Earcut {
         } else {
             self.area(a, b, prev) < 0.0 || self.area(a, next, b) < 0.0
         }
+    }
+
+    /// Whether the midpoint of the diagonal `a → b` lies inside the polygon (even-odd rule).
+    fn middle_inside(&self, a: usize, b: usize) -> bool {
+        let (ax, ay) = self.xy(a);
+        let (bx, by) = self.xy(b);
+        let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+        let mut inside = false;
+        let mut p = a;
+        loop {
+            let next = self.next(p);
+            let (px, py) = self.xy(p);
+            let (nx, ny) = self.xy(next);
+            if (py > my) != (ny > my)
+                && !exactly_eq(ny, py)
+                && mx < (nx - px) * (my - py) / (ny - py) + px
+            {
+                inside = !inside;
+            }
+            p = next;
+            if p == a {
+                break;
+            }
+        }
+        inside
     }
 
     /// Links `a → b` with a pair of bridge edges, splitting one ring in two or merging a hole

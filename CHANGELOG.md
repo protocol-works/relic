@@ -26,10 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Builders fit `MeshData`'s `u16` index budget by lowering their own resolution (steps, bevel
   segments, then outline detail, or hole detail and the smallest holes when the holes are what
   fills the budget) instead of failing, and clamp oversized segment counts
-  (`MAX_CURVE_SEGMENTS`). The triangulator clips plates with thousands of separate holes by
-  ears alone, separates rings that touch themselves at vertices directly, and bounds its
-  last-resort search for a splitting diagonal with a linear work budget (ear clipping itself
-  stays quadratic on self-crossing input).
+  (`MAX_CURVE_SEGMENTS`). `triangulate_polygon` does not bound its work on outlines that cross
+  or touch themselves: see its module docs for measured costs and limits.
 - `examples/geometry` (`just geometry`): headless gallery of the new shapes rendered to PNG.
 
 ### Added — TrueType Fonts, Extruded 3D Text & SDF Labels
