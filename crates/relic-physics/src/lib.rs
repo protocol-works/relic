@@ -13,6 +13,8 @@
 //! * [`SpringValue`] and [`SpringVec3`] — 1D and 3D damped springs integrated with fixed
 //!   sub-steps (≤ 1/240 s) so stiff and elastic springs stay stable at any framerate.
 //! * [`SpringCamera`] — smooth damped orbit, pan, and zoom camera controller.
+//! * [`MapControls`] / [`ArcballControls`] / [`FlyControls`] — ground-plane map, free-rotation
+//!   arcball, and free-flight camera rigs ([`controls`]).
 //!
 //! Everything here is a pure function of the `dt` inputs you feed it: no clocks, no global RNG.
 //!
@@ -50,6 +52,7 @@
 pub mod body;
 pub mod bvh;
 pub mod collide;
+pub mod controls;
 pub mod joints;
 pub mod query;
 pub mod solver;
@@ -61,6 +64,10 @@ pub use bvh::{CachedTriangle, TriBvhNode, TriMeshBvh};
 pub use collide::{
     ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, closest_point_on_triangle,
     closest_points_segment_segment, collide_bodies, collide_shapes,
+};
+pub use controls::{
+    ArcballControls, ArcballDrag, FlyControls, FlyInput, MapControls, MapDrag, PointerButton,
+    PointerEvent, arcball_point,
 };
 pub use joints::{DistanceJoint, HingeJoint, JointId};
 pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
