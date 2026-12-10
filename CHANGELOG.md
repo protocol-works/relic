@@ -39,7 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D`), `SdfTextGeometry`
   / `sdf_text_mesh` label quads, and `SdfFontAtlas::material` (alpha-tested at the outline, so
   labels stay crisp at any magnification and cast glyph-shaped shadows).
-- `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.### Added — glTF 2.0 Export & PNG Codec
+- `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
+
+### Added — glTF 2.0 Export & PNG Codec
 
 - `relic-core` (`GltfExporter` / `write_glb`): serializes a `Scene`, or the subtrees selected with
   `GltfExporter::with_root`, into binary `.glb` (`write_glb`) or base64-embedded `.gltf`
@@ -57,7 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Exported `.glb` textures are standard `image/png` (`GltfImageFormat::Png`), and the glTF loader
   now decodes embedded PNG images without an external `ImageDecoder`.
 - `ImportedMaterial::from_standard_material`, the inverse of `to_standard_material`.
-- `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.### Added — Gaussian Splat Rendering
+- `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.
+
+### Added — Gaussian Splat Rendering
 
 - `relic-render` (`SplatPass` / `SplatMesh`): anisotropic 3D Gaussian splat rendering. Each splat
   is one instanced quad stretched over the ellipse its 3D covariance projects to (perspective or
@@ -89,7 +93,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write both. `GaussianSplat::covariance`, a reusable back-to-front radix `SplatDepthSorter`, and
   `GaussianSplatCloud::to_points` (an isotropic soft-disc preview through the existing points
   pass) cover the CPU side of splat rendering.
-- `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.### Added — Camera Rigs
+- `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
+
+### Added — Camera Rigs
 
 - `relic-physics` (`MapControls`): ground-plane map camera. Primary drag pans with the grabbed
   ground point pinned under the cursor, `zoom_at` zooms toward the ground point under the cursor,
