@@ -171,7 +171,8 @@
 //! ```
 //!
 //! Tier-2 scenes add Wavefront `.obj`/`.mtl`, glTF 2.0 / `.glb`, and Stanford `.ply` / Gaussian
-//! `.splat` loaders, skeletal skinning,
+//! `.splat` loaders, `GltfExporter` /
+//! `write_glb` export, skeletal skinning,
 //! morph targets, `AnimationMixer`, 3-tier `Lod`, `Frustum` culling, SAH `Bvh` picking, and HDR
 //! `EffectComposer` post-processing:
 //!
@@ -194,6 +195,10 @@
 //!     mixer.play(clip);
 //! }
 //! mixer.update(1.0 / 60.0, &mut scene);
+//!
+//! // Any scene (or subtree) serializes back out to a self-contained `.glb` with PNG textures.
+//! let exported = GltfExporter::new().with_clips(mixer.clips()).write_glb(&scene);
+//! std::fs::write("scene.glb", exported)?;
 //!
 //! scene.add_lod(
 //!     Lod::new(StandardMaterial::gold())
@@ -299,28 +304,29 @@ pub mod prelude {
         GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z,
         GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo, GeometryVideoConfig,
         GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode, GizmoSpace,
-        GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions, GltfSceneInstance, GlyphId,
-        GlyphOutline, GlyphPoint, Group, HemisphereLight, HitEvent, HitHandler, HoverChangeHandler,
-        ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,
-        ImportedChannelProperty, ImportedImage, ImportedInterpolation, ImportedMaterial,
-        ImportedMesh, ImportedMorphTarget, ImportedNode, ImportedPrimitive, ImportedScene,
-        ImportedSkin, ImportedTexture, Interpolation, Key3d, KeyframeTrack, LatheGeometry,
-        LatheOptions, LayoutGlyph, LightHelper, LineCurve, LineCurve2, LineCurve3, LineEntry,
-        LineSegments, LineVertexData, Lod, LodEntry, LodLevel, LoopMode, MAX_ANISOTROPY,
-        MAX_CURVE_SEGMENTS, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, Material, Mesh, MeshData,
-        MeshEntry, MeshPhysicalMaterial, MorphTarget, NodeId, NodeMut, ObjAsset, ObjObject,
-        ObjSubmesh, OrbitSpec, OrthographicCamera, Path2D, PerspectiveCamera, PhysicalMaterial,
-        PlaneGeometry, PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PointLight,
-        PointerOutcome, Points, PointsEntry, PointsMaterial, Projection, QuadraticBezierCurve,
-        QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster, RibbonCurve, Scene,
-        SceneGraph, SceneHost, SceneNode, SdfAtlasConfig, SdfFontAtlas, SdfGlyph, SdfTextGeometry,
-        ShaderMaterial, Shape2D, ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh,
-        SkinnedMeshEntry, SphereGeometry, SplatDepthSorter, SpotLight, Sprite, SpriteEntry,
-        StandardMaterial, SweepOptions, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh,
-        TextOptions, Texture2D, TextureFilter, TextureId, TextureWrap, TorusGeometry, TrackTarget,
-        TrackValues, Transform, TransformControls, TriangleHit, TubeGeometry, TubeOptions, VatMesh,
-        VatMeshEntry, VatSource, Vertex, bounding_sphere_of_aabb, box_mesh, capsule_mesh,
-        cone_mesh, cubemap_face_direction, cylinder_mesh, dct2_orthonormal, decal_mesh,
+        GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
+        GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline, GlyphPoint, Group,
+        HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder, ImportedAlphaMode,
+        ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
+        ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
+        ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, Interpolation, Key3d,
+        KeyframeTrack, LatheGeometry, LatheOptions, LayoutGlyph, LightHelper, LineCurve,
+        LineCurve2, LineCurve3, LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel,
+        LoopMode, MAX_ANISOTROPY, MAX_CURVE_SEGMENTS, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
+        Material, Mesh, MeshData, MeshEntry, MeshPhysicalMaterial, MorphTarget, NodeId, NodeMut,
+        ObjAsset, ObjObject, ObjSubmesh, OrbitSpec, OrthographicCamera, Path2D, PerspectiveCamera,
+        PhysicalMaterial, PlaneGeometry, PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions,
+        PointLight, PointerOutcome, Points, PointsEntry, PointsMaterial, Projection,
+        QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster,
+        RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig, SdfFontAtlas,
+        SdfGlyph, SdfTextGeometry, ShaderMaterial, Shape2D, ShapeGeometry, ShapePoints, Skeleton,
+        SkeletonHelper, SkinnedMesh, SkinnedMeshEntry, SphereGeometry, SplatDepthSorter, SpotLight,
+        Sprite, SpriteEntry, StandardMaterial, SweepOptions, TextAlign, TextGeometry, TextGlyph,
+        TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId, TextureWrap,
+        TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls, TriangleHit,
+        TubeGeometry, TubeOptions, VatMesh, VatMeshEntry, VatSource, Vertex,
+        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cone_mesh, cubemap_face_direction,
+        cylinder_mesh, dct2_orthonormal, decal_mesh, decode_png, encode_png,
         evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, full_mip_level_count,
         idct2_orthonormal, lathe_mesh, load_font_from_path, load_glb_from_path,
         load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
@@ -331,7 +337,7 @@ pub mod prelude {
         parse_ply_splats, parse_ply_with_options, parse_splat, plane_mesh, raycast_aabb,
         raycast_aabb_distance, raycast_sphere, raycast_triangle, sdf_text_mesh, shape_mesh,
         sphere_mesh, text_mesh, torus_mesh, transform_aabb, triangulate_polygon, tube_mesh,
-        unpack_vat_position_texture, vat_carrier_mesh, write_hdr, write_obj,
+        unpack_vat_position_texture, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
     pub use relic_physics::{
         BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,
