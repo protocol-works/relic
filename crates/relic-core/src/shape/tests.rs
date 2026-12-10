@@ -507,6 +507,31 @@ fn decimation_drops_the_smallest_holes_once_no_ring_can_spare_a_point() {
 }
 
 #[test]
+fn decimation_drops_small_holes_rather_than_coarsen_the_few_detailed_ones() {
+    // Ten small square holes and one large round one. Most hole points are in the squares,
+    // which cannot be thinned, so the points have to come from dropping squares: grinding the
+    // one round hole down would change its shape for the sake of a handful of points.
+    let mut plate = Shape2D::rect(30.0, 4.0);
+    plate.add_hole(Path2D::circle(Vec2::new(-13.0, 0.0), 1.0));
+    for i in 0..10 {
+        let center = Vec2::new(-9.0 + 2.0 * i as f32, 0.0);
+        plate.add_hole(Path2D::rect(center, Vec2::splat(0.5)));
+    }
+    let mut points = plate.extract_points(3);
+    let round = points.holes().iter().map(Vec::len).max().expect("holes");
+    assert!(
+        (6..40).contains(&round),
+        "the round hole has {round} points"
+    );
+
+    points.decimate_to(points.point_count() - 8);
+    assert_eq!(points.holes().len(), 9, "two squares are dropped");
+    assert_eq!(points.holes().iter().map(Vec::len).max(), Some(round));
+    assert_eq!(points.contour().len(), 4);
+    assert_exact_cover(&points);
+}
+
+#[test]
 fn columns_split_hard_corners_and_share_smooth_ones() {
     let crease = 30.0_f32.to_radians().cos();
 
