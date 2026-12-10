@@ -1,5 +1,5 @@
 //! `geometry_video` — Zero-Compute 2D-DCT + Closed-Loop DPCM Geometry Video & Bicubic `VatMesh`
-//! showcase (`wgpu::Features::empty()`, instanced `vat_mesh3d`, CSM shadows, live DCT cutoff, & 3D PiP).
+//! showcase (`wgpu::Features::empty()`, retained keyed `Scene`, CSM shadows, live DCT cutoff, & 3D PiP).
 //!
 //! Run interactively:
 //!   `cargo run --manifest-path examples/rune-embed/Cargo.toml --example geometry_video`
@@ -98,76 +98,68 @@ fn scene_cutoff_full(s: &mut AppState) {
     s.cutoff = 1.0;
 }
 
-fn build_3d_scene(s: &AppState, cx: &mut Cx3d<'_>) -> SceneView<AppState> {
-    let t = cx.time();
-    let asset = codec_asset();
-    let video = &asset.video;
-    let frame_idx = ((t * video.fps()).rem_euclid(video.frame_count() as f32)) as usize;
-
+fn init_3d_scene(cx: &mut Cx3d<'_>) {
+    let video = &codec_asset().video;
     let floor_tex = cx.texture_with("floor-checker", || {
         Texture2D::checkerboard(256, 16, 0x222733, 0x12151c)
     });
-    let rgb_tex = cx.dynamic_texture("pip-rgb", video.decode_rgb_preview_texture(t, s.cutoff));
-    let spec_tex = cx.dynamic_texture(
-        "pip-spectrum",
-        video.decode_spectrum_texture(frame_idx, s.cutoff),
-    );
+    let rgb_tex = cx.dynamic_texture("pip-rgb", video.decode_rgb_preview_texture(0.0, 1.0));
+    let spec_tex = cx.dynamic_texture("pip-spectrum", video.decode_spectrum_texture(0, 1.0));
 
     let shared_velvet = PhysicalMaterial::velvet(0xb91c4a, 0xffd1dc, 0.34).with_roughness(0.52);
     let pole_gold = StandardMaterial::gold().with_roughness(0.20);
     let plinth_mat = StandardMaterial::obsidian().with_roughness(0.28);
 
-    let mut root = scene3d()
-        .background(0x07090e)
-        .environment_preset(EnvPreset::StudioSoftbox)
-        .skybox_blur(0.30)
-        .directional_light(
+    cx.set_background(0x07090e)
+        .set_environment_preset(EnvPreset::StudioSoftbox)
+        .set_skybox_blur(0.30)
+        .set_directional_light(
             DirectionalLight::new(Vec3::new(-0.52, 0.84, 0.48), 1.55)
                 .with_cast_shadow(true)
                 .with_csm(3, 28.0),
-        )
-        .child(
-            point_light3d("cyan-rim", PointLight::new(Vec3::ZERO, 0x38bdf8, 5.5, 16.0))
-                .xyz(4.4, 2.8, -2.5),
-        )
-        .child(
-            mesh3d(
-                "floor",
-                PlaneGeometry::new(18.0, 14.0),
-                StandardMaterial::from_hex(0xd8dee9)
-                    .with_roughness(0.76)
-                    .with_metallic(0.08)
-                    .with_albedo_map(floor_tex)
-                    .with_uv_scale(5.0, 4.0),
-            )
-            .xyz(0.5, -0.92, -0.4),
         );
+    cx.add_point_light(PointLight::new(
+        Vec3::new(4.4, 2.8, -2.5),
+        0x38bdf8,
+        5.5,
+        16.0,
+    ));
+
+    cx.upsert_mesh(
+        "floor",
+        PlaneGeometry::new(18.0, 14.0),
+        StandardMaterial::from_hex(0xd8dee9)
+            .with_roughness(0.76)
+            .with_metallic(0.08)
+            .with_albedo_map(floor_tex)
+            .with_uv_scale(5.0, 4.0),
+    )
+    .set_xyz(0.5, -0.92, -0.4);
 
     for (i, &(_, pos, yaw)) in BANNERS.iter().enumerate() {
-        root = root.child(
-            group3d(("banner-rig", i))
-                .xyz(pos[0], pos[1], pos[2])
-                .rotation_y(yaw)
-                .child(
-                    mesh3d(
-                        ("pole", i),
-                        CylinderGeometry::uniform(0.045, 2.85, 20),
-                        pole_gold,
-                    )
-                    .xyz(-0.04, -0.68, 0.0),
-                )
-                .child(
-                    mesh3d(("finial", i), SphereGeometry::new(0.095, 20), pole_gold)
-                        .xyz(-0.04, 0.78, 0.0),
-                )
-                .child(
-                    vat_mesh3d(("cloth", i), Arc::clone(video), shared_velvet)
-                        .time(t)
-                        .frequency_cutoff(s.cutoff)
-                        .subdivision(s.subdivision)
-                        .outlined(s.selected == i)
-                        .on_click(move |st: &mut AppState, _| st.selected = i),
-                ),
+        cx.upsert_group(
+            ("banner-rig", i),
+            Transform::from_xyz(pos[0], pos[1], pos[2]).with_rotation(Quat::from_rotation_y(yaw)),
+        );
+        cx.upsert_mesh_in(
+            ("banner-rig", i),
+            ("pole", i),
+            CylinderGeometry::uniform(0.045, 2.85, 20),
+            pole_gold,
+        )
+        .set_xyz(-0.04, -0.68, 0.0);
+        cx.upsert_mesh_in(
+            ("banner-rig", i),
+            ("finial", i),
+            SphereGeometry::new(0.095, 20),
+            pole_gold,
+        )
+        .set_xyz(-0.04, 0.78, 0.0);
+        cx.upsert_vat_mesh_in(
+            ("banner-rig", i),
+            ("cloth", i),
+            Arc::clone(video),
+            shared_velvet,
         );
     }
 
@@ -179,34 +171,56 @@ fn build_3d_scene(s: &AppState, cx: &mut Cx3d<'_>) -> SceneView<AppState> {
             .with_emissive_map(tex)
             .with_roughness(0.35)
     };
-    root.child(
-        group3d("pip-console")
-            .xyz(2.05, 0.04, 1.85)
-            .rotation_y(-0.44)
-            .child(mesh3d(
-                "pip-frame",
-                BoxGeometry::new(2.42, 0.92, 0.09),
-                plinth_mat,
-            ))
-            .child(
-                mesh3d(
-                    "pip-rgb-quad",
-                    PlaneGeometry::new(1.04, 0.69),
-                    pip_mat(rgb_tex),
-                )
-                .xyz(-0.56, 0.03, 0.055)
-                .rotation(Quat::from_rotation_x(FRAC_PI_2)),
-            )
-            .child(
-                mesh3d(
-                    "pip-spec-quad",
-                    PlaneGeometry::new(1.04, 0.69),
-                    pip_mat(spec_tex),
-                )
-                .xyz(0.56, 0.03, 0.055)
-                .rotation(Quat::from_rotation_x(FRAC_PI_2)),
-            ),
+    cx.upsert_group(
+        "pip-console",
+        Transform::from_xyz(2.05, 0.04, 1.85).with_rotation(Quat::from_rotation_y(-0.44)),
+    );
+    cx.upsert_mesh_in(
+        "pip-console",
+        "pip-frame",
+        BoxGeometry::new(2.42, 0.92, 0.09),
+        plinth_mat,
+    );
+    cx.upsert_mesh_in(
+        "pip-console",
+        "pip-rgb-quad",
+        PlaneGeometry::new(1.04, 0.69),
+        pip_mat(rgb_tex),
     )
+    .set_xyz(-0.56, 0.03, 0.055)
+    .set_rotation(Quat::from_rotation_x(FRAC_PI_2));
+    cx.upsert_mesh_in(
+        "pip-console",
+        "pip-spec-quad",
+        PlaneGeometry::new(1.04, 0.69),
+        pip_mat(spec_tex),
+    )
+    .set_xyz(0.56, 0.03, 0.055)
+    .set_rotation(Quat::from_rotation_x(FRAC_PI_2));
+}
+
+fn sync_3d_scene(s: &AppState, cx: &mut Cx3d<'_>) {
+    let t = cx.time();
+    let video = &codec_asset().video;
+    let frame_idx = ((t * video.fps()).rem_euclid(video.frame_count() as f32)) as usize;
+
+    // Replace both PiP monitor textures in place (reusing the TextureIds bound during `init_3d_scene`).
+    let _ = cx.dynamic_texture("pip-rgb", video.decode_rgb_preview_texture(t, s.cutoff));
+    let _ = cx.dynamic_texture(
+        "pip-spectrum",
+        video.decode_spectrum_texture(frame_idx, s.cutoff),
+    );
+
+    // Update only the 5 cloth banners in place (floor, poles, finials, console stay untouched!).
+    for i in 0..BANNERS.len() {
+        if let Some(mut cloth) = cx.node(("cloth", i)) {
+            cloth
+                .set_vat_time(t)
+                .set_vat_frequency_cutoff(s.cutoff)
+                .set_vat_subdivision(s.subdivision)
+                .set_outlined(s.selected == i);
+        }
+    }
 }
 
 fn stat_row(label: &str, value: String, accent: bool) -> El {
@@ -271,11 +285,19 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut stage = el()
         .w_full()
         .h_full()
-        .with_scene3d("main", build_3d_scene)
-        .orbit(Vec3::new(0.45, 0.35, -0.20), 7.6)
-        .post_processing(Some(
-            PostProcessConfig::default().with_outline(OutlineConfig::gold(2.6)),
-        ));
+        .with_scene3d("main", |v: Scene3d<AppState>| {
+            v.orbit(Vec3::new(0.45, 0.35, -0.20), 7.6)
+                .post_processing(Some(
+                    PostProcessConfig::default().with_outline(OutlineConfig::gold(2.6)),
+                ))
+                .init(init_3d_scene)
+                .sync(sync_3d_scene)
+                .on_click(|st, hit| {
+                    if let Some(i) = hit.indexed_usize("cloth") {
+                        st.selected = i;
+                    }
+                })
+        });
 
     if let Some(pin) = anchor_pin(
         scene_anchor("main", ("finial", s.selected), Vec3::new(0.0, 0.22, 0.0)),
