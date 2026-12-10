@@ -984,7 +984,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 sort.median, sort.mean, sort.p90
             ),
             None => println!(
-                "   └─ Re-sort on the GPU                           : skipped (enable --features compute)"
+                "   └─ Re-sort on the GPU                           : skipped (needs --features compute and a device that supports it)"
             ),
         }
     }

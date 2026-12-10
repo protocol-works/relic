@@ -84,14 +84,21 @@ impl SortUniforms {
 }
 
 /// Distances in front of the camera at which `proj` places its near and far planes (clip depth
-/// 0 and 1), or `None` for a matrix that has no such pair.
+/// 0 and 1), or `None` for a matrix without a near plane. The far distance is infinite when the
+/// matrix cannot express it: from a far/near ratio of about 2·10⁷ a perspective matrix rounds
+/// to the one for an infinite far plane.
 fn visible_distances(proj: &Mat4) -> Option<(f32, f32)> {
     // clip.z = a·z + b and clip.w = c·z + d for a view-space point at depth z.
     let (a, b) = (proj.z_axis.z, proj.w_axis.z);
     let (c, d) = (proj.z_axis.w, proj.w_axis.w);
     let near = b / a;
     let far = -(d - b) / (a - c);
-    (near.is_finite() && far.is_finite() && near < far).then_some((near, far))
+    let far = if far.is_finite() && far > near {
+        far
+    } else {
+        f32::INFINITY
+    };
+    near.is_finite().then_some((near, far))
 }
 
 /// Per-mesh buffers and bindings for the sort.

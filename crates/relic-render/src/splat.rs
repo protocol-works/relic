@@ -11,7 +11,8 @@
 //!   [`SplatPass::prepare`] rebuilds it only when it can have changed, so a still camera costs
 //!   nothing: the CPU sort runs again when the view direction or the rotation or scale of the
 //!   mesh transform changes, and the GPU sort also when the camera moves along its view axis
-//!   or its depth range changes.
+//!   or its depth range changes. The comparison is exact, so a camera aimed anew at the same
+//!   direction sorts again if rounding lands it one bit away.
 //! * By default the order comes from the CPU radix sort ([`SplatDepthSorter`]). With
 //!   `--features compute` on a device that supports it, a compute pass sorts on the GPU and
 //!   writes straight into the instance buffer, with no upload and no readback.
@@ -144,8 +145,7 @@ impl SplatFootprint {
     /// `proj` onto a `viewport` (in pixels).
     ///
     /// Returns `None` when the center is outside the near/far range. The footprint includes the
-    /// same sub-pixel blur the renderer adds. It is not capped: the renderer crops a splat whose
-    /// three-sigma half-axis exceeds 1024 pixels to that length.
+    /// same sub-pixel blur the renderer adds. The renderer draws each splat out to three sigma.
     pub fn project(
         view_model: &Mat4,
         proj: &Mat4,
@@ -421,8 +421,9 @@ impl SplatPass {
         }
     }
 
-    /// Most splats a single [`SplatMesh`] can hold on this device: 1,048,576 with downlevel
-    /// limits (2048-texel textures), 16,777,216 from 8192-texel textures up.
+    /// Most splats a single [`SplatMesh`] can hold on this device. It grows with the texture
+    /// size limit: 1,048,576 with downlevel limits (2048 texels), 8,388,608 at 8192 texels,
+    /// 16,777,216 at 16384.
     pub fn capacity(&self) -> usize {
         capacity_for(self.max_texture_dimension)
     }

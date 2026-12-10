@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is one instanced quad stretched over the ellipse its 3D covariance projects to (perspective or
   orthographic), blended back to front, depth-tested against geometry already in the target, and
   never writing depth. `SplatPass::upload` packs a `GaussianSplatCloud` into a float texture once;
-  the only per-view data is a `u32` draw order, rebuilt only when it can have changed (a still,
-  sliding, or dollying camera costs no CPU sort). A splat wider than 1024 px at three sigma is
-  cropped to that. Runs on `wgpu::Features::empty()` with downlevel limits.
+  the only per-view data is a `u32` draw order, which the CPU sort rebuilds only when the view
+  direction or the mesh's rotation or scale changes. Runs on `wgpu::Features::empty()` with
+  downlevel limits.
 - Draw order comes from the CPU radix sort by default. With `--features compute` on a capable
   device, `SplatSortMode::Auto` sorts on the GPU (a 16-bit counting sort over the visible depth
   range, logarithmic in distance, written straight into the instance buffer with no upload or

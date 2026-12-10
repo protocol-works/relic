@@ -18,12 +18,10 @@ struct SplatUniforms {
 @group(0) @binding(0) var<uniform> u: SplatUniforms;
 @group(0) @binding(1) var splat_data: texture_2d<f32>;
 
-// Quad half-extent in standard deviations, the low-pass added to the screen covariance in
-// square pixels, and the longest half-axis drawn, in pixels. A splat that projects larger than
-// that is cropped to the cap, not shrunk into it.
+// Quad half-extent in standard deviations, and the low-pass added to the screen covariance in
+// square pixels.
 const EXTENT_SIGMA: f32 = 3.0;
 const LOW_PASS: f32 = 0.3;
-const MAX_HALF_AXIS: f32 = 1024.0;
 
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -89,8 +87,10 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     }
     axis = normalize(axis);
     let full_axes = EXTENT_SIGMA * sqrt(vec2<f32>(lambda_major, lambda_minor));
-    // 1 for a splat within the cap, the kept fraction of each half-axis otherwise.
-    let kept = min(vec2<f32>(1.0), vec2<f32>(MAX_HALF_AXIS) / full_axes);
+    // A half-axis longer than the distance from the center to the farthest corner of the
+    // viewport is cut there: the rest could not reach a pixel. `kept` is the fraction left.
+    let reach = length((abs(clip.xy / clip.w) + vec2<f32>(1.0)) * half_viewport);
+    let kept = min(vec2<f32>(1.0), vec2<f32>(reach) / full_axes);
     let half_axes = full_axes * kept;
     let major = axis * half_axes.x;
     let minor = vec2<f32>(-axis.y, axis.x) * half_axes.y;
@@ -98,7 +98,7 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     let offset_px = corner.x * major + corner.y * minor;
     let offset_clip = offset_px / half_viewport * clip.w;
     out.clip_pos = vec4<f32>(clip.xy + offset_clip, clip.z, clip.w);
-    // In standard deviations; less than EXTENT_SIGMA at the corners of a capped quad.
+    // In standard deviations; less than EXTENT_SIGMA at the corners of a cut quad.
     out.local = corner * EXTENT_SIGMA * kept;
     out.color = vec4<f32>(rgb, center_opacity.w);
     return out;
