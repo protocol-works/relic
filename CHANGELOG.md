@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `relic-render`: a wireframe mesh whose `Geometry::Custom` data was replaced could be drawn with
+  the edges of a mesh that had been freed. The wireframe edge cache keys custom geometry by
+  address and now keeps the mesh alive while its entry exists.
+
 ### Added — Curves, 2D Shapes & Swept / Extruded Geometry
 
 - `relic-core` (GPU-free, `glam`-only): parametric `Curve<V>` trait (`Curve2` / `Curve3`) with

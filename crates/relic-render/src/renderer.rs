@@ -54,6 +54,7 @@ use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
 use crate::texture::{DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
 use crate::vat::VatMeshPass;
+use edge_cache::EdgeCache;
 use vat_encode::{
     AssignedVatCaster, DecodedVideoVatCache, VatDraw, VatFrameState, VatItem, push_outline_vat_draw,
 };
@@ -563,7 +564,7 @@ pub struct Renderer {
     material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
     sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
     points_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
-    edge_cache: HashMap<GeoKey, Cached<Arc<[[Vec3; 2]]>>>,
+    edge_cache: EdgeCache,
     shader_meshes: HashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
     next_shader_mesh_id: u64,
     shadow_atlas: ShadowAtlas,
@@ -666,7 +667,7 @@ impl Renderer {
             material_bgs: HashMap::new(),
             sprite_bgs: HashMap::new(),
             points_bgs: HashMap::new(),
-            edge_cache: HashMap::new(),
+            edge_cache: EdgeCache::default(),
             shader_meshes: HashMap::new(),
             next_shader_mesh_id: 1,
             shadow_atlas: ShadowAtlas::new(device),
@@ -2508,12 +2509,7 @@ impl Renderer {
         world: Mat4,
         frame: u64,
     ) {
-        let cached = self
-            .edge_cache
-            .entry(key)
-            .or_insert_with(|| Cached::new(Arc::from(base_mesh(geometry).unique_edges()), frame));
-        cached.last_used = frame;
-        let edges = Arc::clone(&cached.value);
+        let edges = self.edge_cache.edges(key, geometry, frame);
         self.emit_wireframe_edges(
             &edges,
             material,
@@ -2829,7 +2825,7 @@ impl Renderer {
         self.material_bgs.retain(|_, b| fresh(b.last_used));
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));
         self.points_bgs.retain(|_, b| fresh(b.last_used));
-        self.edge_cache.retain(|_, e| fresh(e.last_used));
+        self.edge_cache.retain_fresh(fresh);
         let shader_pass = &mut self.shader_pass;
         self.shader_meshes.retain(|_, m| {
             let keep = fresh(m.last_used);
@@ -3266,6 +3262,7 @@ impl PrimTextureBinder for PointsPass {
     }
 }
 
+mod edge_cache;
 mod vat_encode;
 mod viewport;
 

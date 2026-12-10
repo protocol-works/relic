@@ -1,0 +1,123 @@
+//! Wireframe edge lists, cached per geometry so a wireframe mesh is not re-walked every frame.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::Vec3;
+use relic_core::{Geometry, MeshData};
+
+use super::{GeoKey, base_mesh};
+
+/// Unique edges of one geometry, tagged with the frame they were last drawn in.
+#[derive(Debug)]
+struct Edges {
+    segments: Arc<[[Vec3; 2]]>,
+    /// The custom mesh the edges were read from. [`GeoKey::Custom`] is the mesh's address, so
+    /// the mesh has to outlive the entry: once freed, a different mesh allocated at the same
+    /// address would be drawn with these edges.
+    _source: Option<Arc<MeshData>>,
+    last_used: u64,
+}
+
+/// Cache of [`MeshData::unique_edges`] keyed by [`GeoKey`].
+#[derive(Debug, Default)]
+pub(super) struct EdgeCache {
+    entries: HashMap<GeoKey, Edges>,
+}
+
+impl EdgeCache {
+    /// The edges of `geometry`, computed on first use and marked as drawn in `frame`.
+    pub(super) fn edges(
+        &mut self,
+        key: GeoKey,
+        geometry: &Geometry,
+        frame: u64,
+    ) -> Arc<[[Vec3; 2]]> {
+        let entry = self.entries.entry(key).or_insert_with(|| {
+            let mesh = base_mesh(geometry);
+            Edges {
+                segments: Arc::from(mesh.unique_edges()),
+                _source: matches!(geometry, Geometry::Custom(_)).then_some(mesh),
+                last_used: frame,
+            }
+        });
+        entry.last_used = frame;
+        Arc::clone(&entry.segments)
+    }
+
+    /// Drops every entry whose last-drawn frame fails `fresh`.
+    pub(super) fn retain_fresh(&mut self, fresh: impl Fn(u64) -> bool) {
+        self.entries.retain(|_, edges| fresh(edges.last_used));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relic_core::Vertex;
+
+    use super::*;
+
+    /// A fan of `triangles` triangles around the origin: `2 * triangles + 1` unique edges.
+    fn fan(triangles: u16) -> Arc<MeshData> {
+        let vertex = |x: f32, y: f32| Vertex {
+            pos: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        let mut vertices = vec![vertex(0.0, 0.0)];
+        let mut indices = Vec::new();
+        for i in 0..=triangles {
+            let angle = f32::from(i) / f32::from(triangles + 1) * std::f32::consts::PI;
+            vertices.push(vertex(angle.cos(), angle.sin()));
+            if i > 0 {
+                indices.extend([0, i, i + 1]);
+            }
+        }
+        Arc::new(MeshData::new(vertices, indices))
+    }
+
+    #[test]
+    fn a_cached_custom_mesh_outlives_the_scene_that_dropped_it() {
+        let mut cache = EdgeCache::default();
+        let mesh = fan(3);
+        let alive = Arc::downgrade(&mesh);
+        let geometry = Geometry::Custom(mesh);
+        cache.edges(GeoKey::of(&geometry), &geometry, 0);
+
+        // The scene replaces its geometry. The address the key was made from must stay taken
+        // for as long as the entry can be hit.
+        drop(geometry);
+        assert!(alive.upgrade().is_some());
+
+        cache.retain_fresh(|_| false);
+        assert!(alive.upgrade().is_none(), "eviction releases the mesh");
+    }
+
+    #[test]
+    fn a_replaced_custom_mesh_is_never_drawn_with_its_predecessors_edges() {
+        let mut cache = EdgeCache::default();
+        for frame in 0..64 {
+            // Each mesh is dropped before the next is allocated, as when a scene swaps
+            // `MeshEntry::geometry` in place, so the allocator is free to reuse the address.
+            let triangles = 2 + (frame % 5) as u16;
+            let geometry = Geometry::Custom(fan(triangles));
+            let edges = cache.edges(GeoKey::of(&geometry), &geometry, frame);
+            assert_eq!(edges.len(), 2 * usize::from(triangles) + 1, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn parametric_geometry_shares_one_entry_and_keeps_no_mesh_alive() {
+        let mut cache = EdgeCache::default();
+        let torus = Geometry::Torus {
+            radius: 1.0,
+            tube: 0.3,
+            radial_segments: 8,
+            tubular_segments: 12,
+        };
+        let first = cache.edges(GeoKey::of(&torus), &torus, 0);
+        let again = cache.edges(GeoKey::of(&torus.clone()), &torus, 1);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(cache.entries.values().all(|edges| edges._source.is_none()));
+    }
+}
