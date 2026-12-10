@@ -53,7 +53,8 @@ use crate::shape::{MAX_MESH_VERTICES, finish_mesh};
 pub struct TubeOptions {
     /// Rings along the path, sampled at equal arc-length intervals.
     pub tubular_segments: u32,
-    /// Radius of the circular cross-section.
+    /// Radius of the circular cross-section (its sign is ignored; a non-finite radius falls
+    /// back to `1.0`).
     pub radius: f32,
     /// Sides around the tube.
     pub radial_segments: u32,
@@ -148,7 +149,11 @@ pub fn tube_mesh(path: &dyn Curve<Vec3>, options: &TubeOptions) -> MeshData {
         closed,
         capped,
     } = *options;
-    let radius = radius.abs().max(1e-5);
+    let radius = if radius.is_finite() {
+        radius.abs().max(1e-5)
+    } else {
+        1.0
+    };
     let radial = radial_segments.clamp(3, 250);
     let capped = capped && !closed;
     let cap_vertices = if capped { 2 * (radial + 2) } else { 0 };

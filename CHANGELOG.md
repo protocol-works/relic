@@ -24,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`LatheOptions`) — `MeshData` with `0..=1` UVs, outward winding, and `Bvh` picking; closed solids
   are watertight for well-formed shapes (holes inside the outline, touching nothing).
 - Builders fit `MeshData`'s `u16` index budget by lowering their own resolution (steps, bevel
-  segments, outline detail, then the smallest holes) instead of failing, clamp oversized segment
-  counts (`MAX_CURVE_SEGMENTS`), and bound the triangulator's worst-case fallback on
-  self-intersecting outlines with a linear work budget.
+  segments, then outline detail, or hole detail and the smallest holes when the holes are what
+  fills the budget) instead of failing, and clamp oversized segment counts
+  (`MAX_CURVE_SEGMENTS`). The triangulator separates rings that touch themselves at vertices
+  directly and bounds its last-resort search on self-crossing outlines with a linear work
+  budget (ear clipping itself stays quadratic on such input).
 - `examples/geometry` (`just geometry`): headless gallery of the new shapes rendered to PNG.
 
 ### Added — TrueType Fonts, Extruded 3D Text & SDF Labels

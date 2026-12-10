@@ -498,9 +498,10 @@ fn push_walls(
 /// perimeter and `v` from the back rim to the front rim.
 ///
 /// The vertex count has to fit `u16` indices, so an over-large request loses resolution in this
-/// order: wall steps, bevel segments, outline detail (every ring keeps every other point), and
-/// finally, once no ring can spare a point, the smallest holes. Only an empty shape yields an
-/// empty mesh.
+/// order: wall steps, bevel segments, and then the outline itself. There, every ring keeps every
+/// other point while the contour holds most of the points. Otherwise the contour is left alone
+/// and the holes lose detail and then, smallest first, are dropped, so a plate with thousands of
+/// holes loses holes, not the shape of its rim. Only an empty shape yields an empty mesh.
 pub fn extrude_mesh(shape: &Shape2D, options: &ExtrudeOptions) -> MeshData {
     let mut points = shape.extract_points(options.curve_segments);
     if points.is_empty() {
@@ -557,7 +558,7 @@ pub fn extrude_mesh(shape: &Shape2D, options: &ExtrudeOptions) -> MeshData {
 /// cross-sections do not run into each other.
 ///
 /// An over-large request loses resolution to fit `u16` indices: path steps first, then outline
-/// detail, then the smallest holes.
+/// detail or the smallest holes, as for [`extrude_mesh`].
 pub fn extrude_along_mesh(
     shape: &Shape2D,
     path: &dyn Curve<Vec3>,

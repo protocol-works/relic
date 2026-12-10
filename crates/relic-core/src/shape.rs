@@ -547,35 +547,63 @@ impl ShapePoints {
         triangulate_polygon(&self.contour, &self.holes)
     }
 
-    /// Thins the rings until at most `max_points` points remain.
+    /// Reduces the rings until at most `max_points` points remain.
     ///
-    /// Every ring of six or more points keeps every other point, as often as needed. Once no ring
-    /// can spare a point, the smallest holes are dropped. The contour itself always survives, so
-    /// only a `max_points` below its minimal form is missed.
+    /// Each step sheds points where they are. While the contour holds at least half of them,
+    /// every ring of six or more points keeps every other point: the outline is detailed, and
+    /// halving that detail barely moves it. Otherwise the points are in the holes, and the
+    /// contour is left alone so that no hole ends up outside a coarsened rim: the holes of six
+    /// or more points are thinned while they hold at least half of the hole points, and once
+    /// the holes are mostly too small to thin, the smallest one is dropped. The contour itself
+    /// always survives, so only a `max_points` below its minimal form is missed.
     pub(crate) fn decimate_to(&mut self, max_points: usize) {
-        while self.point_count() > max_points {
-            let mut reduced = false;
-            for ring in std::iter::once(&mut self.contour).chain(self.holes.iter_mut()) {
-                if ring.len() >= 6 {
-                    let mut keep = false;
-                    ring.retain(|_| {
-                        keep = !keep;
-                        keep
-                    });
-                    reduced = true;
-                }
+        fn halve(ring: &mut Vec<Vec2>) -> bool {
+            if ring.len() < 6 {
+                return false;
             }
-            if !reduced {
+            let mut keep = false;
+            ring.retain(|_| {
+                keep = !keep;
+                keep
+            });
+            true
+        }
+
+        let mut holes_sorted = false;
+        loop {
+            let total = self.point_count();
+            if total <= max_points {
                 break;
             }
-        }
-        if self.point_count() > max_points {
-            self.holes.sort_by(|a, b| {
-                ring_signed_area(b)
-                    .abs()
-                    .total_cmp(&ring_signed_area(a).abs())
-            });
-            while self.point_count() > max_points && self.holes.pop().is_some() {}
+            let in_holes = total - self.contour.len();
+            let in_thinnable_holes: usize = self
+                .holes
+                .iter()
+                .map(Vec::len)
+                .filter(|&len| len >= 6)
+                .sum();
+            if self.contour.len() >= in_holes && halve(&mut self.contour) {
+                self.holes.iter_mut().for_each(|hole| {
+                    halve(hole);
+                });
+            } else if in_thinnable_holes > 0 && in_thinnable_holes * 2 >= in_holes {
+                self.holes.iter_mut().for_each(|hole| {
+                    halve(hole);
+                });
+            } else {
+                if !holes_sorted {
+                    // Largest first, so the smallest is the cheapest to remove.
+                    self.holes.sort_by(|a, b| {
+                        ring_signed_area(b)
+                            .abs()
+                            .total_cmp(&ring_signed_area(a).abs())
+                    });
+                    holes_sorted = true;
+                }
+                if self.holes.pop().is_none() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -627,9 +655,10 @@ pub(crate) fn unit_uv(point: Vec2, min: Vec2, max: Vec2) -> [f32; 2] {
 /// Builds a flat, single-sided triangulated mesh of `shape` in the `XY` plane facing `+Z`, with
 /// UVs spanning the shape's bounding box.
 ///
-/// An outline of more than 65,535 points is thinned to fit `u16` indices: every ring keeps every
-/// other point, and once no ring can spare one the smallest holes are dropped. Only an empty
-/// shape yields an empty mesh.
+/// An outline of more than 65,535 points is reduced to fit `u16` indices: every ring keeps
+/// every other point while the contour holds most of the points; otherwise the contour is left
+/// alone and the holes lose detail and then, smallest first, are dropped. Only an empty shape
+/// yields an empty mesh.
 pub fn shape_mesh(shape: &Shape2D, curve_segments: u32) -> MeshData {
     let mut points = shape.extract_points(curve_segments);
     points.decimate_to(MAX_MESH_VERTICES);

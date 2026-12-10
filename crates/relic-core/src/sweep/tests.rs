@@ -396,6 +396,19 @@ fn lathe_sweeps_backward_for_a_negative_arc_and_ignores_non_finite_input() {
     );
     assert_eq!(sanitized, default);
     assert_eq!(default.vertices.len(), 2 * 33, "32 steps by default");
+    for arc in [f32::NAN, f32::NEG_INFINITY] {
+        let options = LatheOptions::default().with_arc(0.0, arc);
+        assert_eq!(lathe_mesh(&profile, &options), default);
+    }
+}
+
+#[test]
+fn tube_falls_back_to_a_unit_radius_for_a_non_finite_one() {
+    let path = LineCurve3::new(Vec3::ZERO, Vec3::Y);
+    let unit = tube_mesh(&path, &TubeOptions::new(1.0));
+    for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(tube_mesh(&path, &TubeOptions::new(radius)), unit);
+    }
 }
 
 #[test]

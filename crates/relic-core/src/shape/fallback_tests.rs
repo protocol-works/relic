@@ -2,7 +2,7 @@
 
 use glam::Vec2;
 
-use super::triangulate::{split_work_limit, triangulate_counting};
+use super::triangulate::{split_work_limit, triangulate_within};
 use super::*;
 use crate::math::hash;
 use crate::mesh_tests::assert_close;
@@ -247,7 +247,8 @@ fn crossing_rings_terminate_with_in_range_triangles() {
 #[test]
 fn splitting_fallback_stops_at_its_work_budget() {
     // A zig-zag whose every edge crosses its neighbors' neighbors: no ear and no valid diagonal
-    // exists, so an unbudgeted search would validate all ~n² candidate diagonals at O(n) each.
+    // exists, so an unbudgeted search would validate all ~n² candidate diagonals, walking the
+    // ring for each.
     let count = 1_200_usize;
     let zigzag: Vec<Vec2> = (0..count)
         .map(|i| {
@@ -255,14 +256,219 @@ fn splitting_fallback_stops_at_its_work_budget() {
             Vec2::new(i as f32 * 0.01 * side, (i % 7) as f32)
         })
         .collect();
-    let (triangles, work) = triangulate_counting(&zigzag, &[]);
-    let limit = split_work_limit(count);
-    assert!(work <= limit, "spent {work} of {limit}");
-    assert!(
-        work > limit / 2,
-        "the budget was meant to bind here ({work})"
-    );
+    let limit = 500_000_u64;
+    let (triangles, work) = triangulate_within(&zigzag, &[], limit);
+    // The check that finds the budget spent may itself walk the ring twice more.
+    assert!(work <= limit + 2 * count as u64, "spent {work} of {limit}");
+    assert!(work >= limit, "the budget was meant to bind here ({work})");
     assert!(triangles.iter().flatten().all(|&i| (i as usize) < count));
-    // The budget grows linearly, so doubling the input cannot more than double the allowance.
-    assert!(split_work_limit(count * 2) <= limit * 2);
+
+    // The default budget binds on this input too, and grows linearly: doubling the input
+    // cannot more than double it.
+    let default = split_work_limit(count);
+    let (_, work) = triangulate_within(&zigzag, &[], default);
+    assert!(work >= default && work <= default + 2 * count as u64);
+    assert!(split_work_limit(count * 2) <= default * 2);
+
+    // The budget counts the ring nodes a search walks, not the diagonals it tries: a full
+    // search of a short zig-zag walks many nodes for each of its fewer than n² candidates.
+    let short = &zigzag[..200];
+    let (_, work) = triangulate_within(short, &[], u64::MAX);
+    assert!(work > 10 * 200 * 200, "walked {work} nodes");
+}
+
+/// `count` unit squares joined corner to corner along a diagonal, drawn as one ring that passes
+/// through every shared corner twice without crossing itself.
+fn chain_of_squares(count: usize) -> Vec<Vec2> {
+    let mut ring = Vec::with_capacity(count * 4);
+    for i in 0..count {
+        let i = i as f32;
+        ring.extend([Vec2::splat(i), Vec2::new(i + 1.0, i)]);
+    }
+    ring.push(Vec2::splat(count as f32));
+    for i in (0..count).rev() {
+        let i = i as f32;
+        ring.push(Vec2::new(i, i + 1.0));
+        if i > 0.0 {
+            ring.push(Vec2::splat(i));
+        }
+    }
+    ring
+}
+
+#[test]
+fn a_ring_pinched_at_many_vertices_is_covered_completely() {
+    // Every square's free corners are blocked as ears by the copies of its shared corners, so
+    // the whole chain goes through the fallback. It touches itself but never crosses, so not a
+    // single square may be lost, however long the chain is.
+    for count in [2_usize, 30, 1_000] {
+        let ring = chain_of_squares(count);
+        assert_eq!(ring.len(), count * 4);
+        let (triangles, covered) = triangulate_valid(&ring, &[]);
+        assert_eq!(triangles.len(), count * 2, "{count} squares");
+        assert_close(covered, count as f32, 1e-3);
+    }
+
+    // The same chain started elsewhere, running the other way, and mirrored: whichever side of
+    // a shared corner is the shorter loop, both come out whole.
+    let chain = chain_of_squares(30);
+    let mut rotated = chain.clone();
+    rotated.rotate_left(47);
+    let reversed: Vec<Vec2> = chain.iter().rev().copied().collect();
+    let mirrored: Vec<Vec2> = chain.iter().map(|p| Vec2::new(-p.x, p.y)).collect();
+    for ring in [rotated, reversed, mirrored] {
+        let (triangles, covered) = triangulate_valid(&ring, &[]);
+        assert_eq!(triangles.len(), 60);
+        assert_close(covered, 30.0, 1e-3);
+    }
+}
+
+#[test]
+fn squares_pinched_into_a_closed_loop_leave_the_hole_between_them_open() {
+    // Four unit squares on the edge cells of a 3 x 3 board, touching corner to corner around
+    // the empty center cell, as one ring: around the outside, then from (1, 1) around the
+    // center the other way. Every corner of the center is a pinch, but at whichever of them
+    // the ring enters the center the loop behind it is the hole: cutting there would fill it.
+    let board = [
+        [1.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 1.0],
+        [3.0, 1.0],
+        [3.0, 2.0],
+        [2.0, 2.0],
+        [2.0, 3.0],
+        [1.0, 3.0],
+        [1.0, 2.0],
+        [0.0, 2.0],
+        [0.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 2.0],
+        [2.0, 2.0],
+        [2.0, 1.0],
+        [1.0, 1.0],
+    ]
+    .map(Vec2::from);
+    for start in 0..board.len() {
+        let mut ring = board.to_vec();
+        ring.rotate_left(start);
+        let (triangles, covered) = triangulate_valid(&ring, &[]);
+        assert_eq!(triangles.len(), 8, "started at point {start}");
+        assert_close(covered, 4.0, 1e-4);
+        for tri in triangles {
+            let center = tri.iter().map(|&i| ring[i as usize]).sum::<Vec2>() / 3.0;
+            let in_hole = (center - Vec2::splat(1.5)).abs().max_element() < 0.5;
+            assert!(!in_hole, "triangle {tri:?} covers the center");
+        }
+    }
+}
+
+/// A square hole of side 0.5 in the middle of the unit cell at `(x, y)`.
+fn cell_hole(x: f32, y: f32) -> Vec<Vec2> {
+    [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+        .map(|[dx, dy]| Vec2::new(x + dx, y + dy))
+        .to_vec()
+}
+
+#[test]
+fn pinched_squares_keep_the_holes_cut_into_them() {
+    // A hole is bridged to the nearest corner of its square, which here is a corner the next
+    // square shares. Three passes of the ring then meet in that point: the two sides of the
+    // bridge and the other square. Pulling them apart must keep the bridge with its own square,
+    // or the hole ends up attached to the neighbor and is filled in.
+    let two_squares = chain_of_squares(2);
+    let (triangles, covered) = triangulate_valid(&two_squares, &[cell_hole(1.0, 1.0)]);
+    assert_eq!(triangles.len(), 10);
+    assert_close(covered, 2.0 - 0.25, 1e-5);
+
+    for count in [3_usize, 100, 1_000] {
+        let ring = chain_of_squares(count);
+        let holes: Vec<Vec<Vec2>> = (0..count).map(|i| cell_hole(i as f32, i as f32)).collect();
+        let (triangles, covered) = triangulate_valid(&ring, &holes);
+        assert_eq!(triangles.len(), count * 8, "{count} squares");
+        assert_close(covered, count as f32 * 0.75, 1e-3);
+    }
+}
+
+#[test]
+fn holes_reaching_into_a_pinch_are_still_cut_out() {
+    // Each square has a triangular hole with one corner on the point it shares with the next
+    // square, so that point is passed by two squares and a hole at once.
+    for count in [1_usize, 2, 30] {
+        let ring = chain_of_squares(count);
+        let holes: Vec<Vec<Vec2>> = (0..count)
+            .map(|i| {
+                let corner = Vec2::splat(i as f32 + 1.0);
+                vec![
+                    corner,
+                    corner - Vec2::new(0.5, 0.25),
+                    corner - Vec2::new(0.25, 0.5),
+                ]
+            })
+            .collect();
+        let (_, covered) = triangulate_valid(&ring, &holes);
+        assert_close(covered, count as f32 * (1.0 - 0.09375), 1e-3);
+    }
+}
+
+#[test]
+fn a_ring_crossing_itself_in_a_shared_point_is_uncrossed_there() {
+    // A chain of three squares whose second junction is drawn straight through instead of
+    // around: the ring crosses itself in that point, which winds the third square backward.
+    // Uncrossed there, the two squares wound forward come out whole and nothing spans the
+    // crossing; left crossed, a triangle reaches from one side of it to the other.
+    let ring = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [2.0, 1.0],
+        [2.0, 2.0],
+        [2.0, 3.0],
+        [3.0, 3.0],
+        [3.0, 2.0],
+        [2.0, 2.0],
+        [1.0, 2.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ]
+    .map(Vec2::from);
+    let (triangles, covered) = triangulate_valid(&ring, &[]);
+    assert_eq!(triangles.len(), 4);
+    assert_close(covered, 2.0, 1e-5);
+    for tri in triangles {
+        let corners = tri.map(|i| ring[i as usize]);
+        assert!(
+            corners.iter().all(|p| p.max_element() <= 2.0),
+            "{corners:?} reaches into the backward square"
+        );
+    }
+}
+
+#[test]
+fn a_ring_running_twice_along_one_edge_terminates() {
+    // The edge (1, 1)-(2, 0) is drawn twice in the same direction, so at both of its ends two
+    // passes leave or arrive along the very same line and nothing says which belongs to which.
+    // Whatever comes out of such input, separating the passes must not keep undoing itself.
+    let ring = [
+        [1.0, 1.0],
+        [2.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [2.0, 0.0],
+        [1.0, 2.0],
+        [0.0, 2.0],
+        [0.0, 1.0],
+    ]
+    .map(Vec2::from);
+    let triangles = triangulate_polygon(&ring, &[]);
+    assert!(
+        triangles
+            .iter()
+            .flatten()
+            .all(|&i| (i as usize) < ring.len())
+    );
+    let covered: f32 = triangles.iter().map(|&t| area(&ring, t).abs()).sum();
+    assert!(
+        covered > 0.0 && covered <= 4.0,
+        "covered {covered} of a 2 x 2 box"
+    );
 }

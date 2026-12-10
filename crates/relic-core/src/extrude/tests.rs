@@ -475,6 +475,64 @@ fn a_plate_with_too_many_holes_keeps_as_many_as_fit() {
     assert_close(signed_volume(&mesh), 120.0 * 120.0 - holes as f32, 1.0);
 }
 
+/// A disc of radius 90 with 60 x 60 holes on a grid of pitch 2, each made by `hole(index, center)`.
+fn holed_disc(hole: impl Fn(usize, Vec2) -> Path2D) -> Shape2D {
+    let side = 60;
+    let mut plate = Shape2D::circle(90.0);
+    for i in 0..side {
+        for j in 0..side {
+            let center = Vec2::new(i as f32, j as f32) * 2.0 - Vec2::splat(side as f32 - 1.0);
+            plate.add_hole(hole(i * side + j, center));
+        }
+    }
+    plate
+}
+
+#[test]
+fn a_round_plate_with_too_many_holes_keeps_its_outline() {
+    // 3 600 holes in a disc need far more vertices than fit. The outline could be thinned, but
+    // that would save a dozen points where tens of thousands are over: ground down to a
+    // triangle it would leave most holes outside the plate. Whatever the holes are made of,
+    // the reduction has to come out of them, and the rim stays round.
+    let options = ExtrudeOptions::default();
+    let rim = extrude_mesh(&Shape2D::circle(90.0), &options);
+    let square = |center| Path2D::rect(center, Vec2::splat(1.0));
+    let round = |center| Path2D::circle(center, 0.5);
+    let plates = [
+        ("square holes", holed_disc(|_, center| square(center))),
+        ("round holes", holed_disc(|_, center| round(center))),
+        (
+            "mixed holes",
+            holed_disc(|i, center| {
+                if i % 2 == 0 {
+                    square(center)
+                } else {
+                    round(center)
+                }
+            }),
+        ),
+    ];
+    for (name, plate) in plates {
+        let mesh = extrude_mesh(&plate, &options);
+        assert!(
+            mesh.vertices.len() > 50_000,
+            "{name}: budget is used, not abandoned"
+        );
+        assert_closed_solid(&mesh);
+        assert_eq!(
+            mesh.local_aabb(),
+            rim.local_aabb(),
+            "{name}: the outline is the full disc"
+        );
+        // No hole is larger than a unit square, and thousands of them are kept.
+        let removed = (signed_volume(&rim) - signed_volume(&mesh)) / options.depth;
+        assert!(
+            removed > 700.0 && removed < 3_600.0,
+            "{name}: {removed} cut out"
+        );
+    }
+}
+
 #[test]
 fn back_cap_uvs_are_mirrored_so_textures_read_from_behind() {
     let mesh = extrude_mesh(&Shape2D::rect(2.0, 2.0), &ExtrudeOptions::default());
