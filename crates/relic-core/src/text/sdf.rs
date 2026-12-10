@@ -260,8 +260,11 @@ impl SdfFontAtlas {
         Self {
             font: font.clone(),
             // Distance lives in alpha, which is never gamma-encoded.
+            // A mip chain would average distances across neighboring glyphs and thin the
+            // outlines; the distance field is already smooth when minified.
             texture: Texture2D::from_linear_rgba8(atlas_width, atlas_height, rgba)
-                .with_wrap(TextureWrap::ClampToEdge),
+                .with_wrap(TextureWrap::ClampToEdge)
+                .with_generate_mipmaps(false),
             glyphs,
             spread_em: spread as f32 / em_px as f32,
             omitted,

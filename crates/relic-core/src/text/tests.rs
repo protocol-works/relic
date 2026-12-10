@@ -501,6 +501,10 @@ fn atlas_coverage_matches_the_glyph_area() {
     let font = fixture_font();
     let config = SdfAtlasConfig::default().with_em_px(64).with_spread_px(4);
     let atlas = SdfFontAtlas::build(&font, ['O'], &config);
+    assert!(
+        !atlas.texture().generate_mipmaps(),
+        "a mip chain would blend distances across glyphs"
+    );
     let texture = atlas.texture();
     let texels = texture.rgba().as_chunks::<4>().0;
     let covered = texels.iter().filter(|texel| texel[3] > 127).count();

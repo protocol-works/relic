@@ -1,8 +1,15 @@
-//! 2D RGBA8 GPU textures ([`GpuTexture2D`]), sampler modes, and the shared `@group(1)` PBR
-//! material bind-group layout with `1×1` fallback maps ([`DefaultTextures`], [`MaterialBindGroup`]).
+//! 2D RGBA8 GPU textures ([`GpuTexture2D`]), sampler modes, mip chains ([`MipGenerator`]), and the
+//! shared `@group(1)` PBR material bind-group layout with `1×1` fallback maps
+//! ([`DefaultTextures`], [`MaterialBindGroup`]).
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use relic_core::{MAX_ANISOTROPY, TextureFilter, TextureWrap, full_mip_level_count, mip_extent};
+
+mod mipgen;
+
+pub use mipgen::MipGenerator;
 
 /// Texture coordinate wrapping mode along the `U` and `V` axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -28,6 +35,17 @@ impl GpuWrapMode {
     }
 }
 
+impl From<TextureWrap> for GpuWrapMode {
+    #[inline]
+    fn from(wrap: TextureWrap) -> Self {
+        match wrap {
+            TextureWrap::Repeat => Self::Repeat,
+            TextureWrap::ClampToEdge => Self::ClampToEdge,
+            TextureWrap::MirrorRepeat => Self::MirrorRepeat,
+        }
+    }
+}
+
 /// Texture minification and magnification filter mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GpuFilterMode {
@@ -49,6 +67,16 @@ impl GpuFilterMode {
     }
 }
 
+impl From<TextureFilter> for GpuFilterMode {
+    #[inline]
+    fn from(filter: TextureFilter) -> Self {
+        match filter {
+            TextureFilter::Linear => Self::Linear,
+            TextureFilter::Nearest => Self::Nearest,
+        }
+    }
+}
+
 /// Descriptor for allocating and uploading a [`GpuTexture2D`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GpuTextureDesc<'a> {
@@ -66,6 +94,13 @@ pub struct GpuTextureDesc<'a> {
     pub wrap: GpuWrapMode,
     /// Minification and magnification filter mode.
     pub filter: GpuFilterMode,
+    /// Number of mip levels to allocate, clamped to `1..=` the full chain for the dimensions
+    /// (default `1`). Levels above `0` hold no data until [`MipGenerator::generate`] or
+    /// [`GpuTexture2D::write_mip_level`] fills them.
+    pub mip_level_count: u32,
+    /// Maximum anisotropic filtering ratio, clamped to `1..=16` (default `1`, disabled). Only
+    /// applied with [`GpuFilterMode::Linear`], and limited to what the adapter supports.
+    pub anisotropy: u8,
 }
 
 impl<'a> GpuTextureDesc<'a> {
@@ -79,6 +114,8 @@ impl<'a> GpuTextureDesc<'a> {
             srgb,
             wrap: GpuWrapMode::Repeat,
             filter: GpuFilterMode::Linear,
+            mip_level_count: 1,
+            anisotropy: 1,
         }
     }
 
@@ -125,6 +162,30 @@ impl<'a> GpuTextureDesc<'a> {
         self.filter = filter;
         self
     }
+
+    /// Sets the number of mip levels to allocate (clamped on allocation).
+    #[inline]
+    #[must_use]
+    pub const fn with_mip_level_count(mut self, mip_level_count: u32) -> Self {
+        self.mip_level_count = mip_level_count;
+        self
+    }
+
+    /// Allocates the full mip chain down to `1 × 1` for the descriptor's dimensions.
+    #[inline]
+    #[must_use]
+    pub const fn with_full_mip_chain(mut self) -> Self {
+        self.mip_level_count = full_mip_level_count(self.width, self.height);
+        self
+    }
+
+    /// Sets the maximum anisotropic filtering ratio (clamped to `1..=16` on allocation).
+    #[inline]
+    #[must_use]
+    pub const fn with_anisotropy(mut self, anisotropy: u8) -> Self {
+        self.anisotropy = anisotropy;
+        self
+    }
 }
 
 /// An RGBA8 2D GPU texture, default 2D view, and matching sampler.
@@ -135,6 +196,8 @@ pub struct GpuTexture2D {
     srgb: bool,
     wrap: GpuWrapMode,
     filter: GpuFilterMode,
+    mip_level_count: u32,
+    anisotropy: u8,
     format: wgpu::TextureFormat,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -152,6 +215,14 @@ impl GpuTexture2D {
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
+        let mip_level_count = desc
+            .mip_level_count
+            .clamp(1, full_mip_level_count(width, height));
+        // Mip levels are filled by rendering into them, so only mipmapped textures are attachments.
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if mip_level_count > 1 {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: desc.label,
             size: wgpu::Extent3d {
@@ -159,11 +230,11 @@ impl GpuTexture2D {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -172,6 +243,15 @@ impl GpuTexture2D {
         });
         let addr = desc.wrap.to_wgpu();
         let flt = desc.filter.to_wgpu();
+        // Anisotropic filtering is only valid when every filter is linear; `wgpu` further limits
+        // the ratio to what the adapter supports (down to `1` when it has no support at all).
+        let (mipmap_filter, anisotropy) = match desc.filter {
+            GpuFilterMode::Linear => (
+                wgpu::MipmapFilterMode::Linear,
+                desc.anisotropy.clamp(1, MAX_ANISOTROPY),
+            ),
+            GpuFilterMode::Nearest => (wgpu::MipmapFilterMode::Nearest, 1),
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: desc.label,
             address_mode_u: addr,
@@ -179,6 +259,8 @@ impl GpuTexture2D {
             address_mode_w: addr,
             mag_filter: flt,
             min_filter: flt,
+            mipmap_filter,
+            anisotropy_clamp: u16::from(anisotropy),
             ..Default::default()
         });
         Self {
@@ -187,6 +269,8 @@ impl GpuTexture2D {
             srgb: desc.srgb,
             wrap: desc.wrap,
             filter: desc.filter,
+            mip_level_count,
+            anisotropy,
             format,
             texture,
             view,
@@ -194,10 +278,14 @@ impl GpuTexture2D {
         }
     }
 
-    /// Creates a 2D RGBA8 texture on the GPU and uploads `rgba` via [`wgpu::Queue::write_texture`].
+    /// Creates a 2D RGBA8 texture on the GPU and uploads `rgba` to mip level `0` via
+    /// [`wgpu::Queue::write_texture`].
     ///
     /// If `rgba.len()` does not match `width * height * 4` (after clamping dimensions to `>= 1`),
     /// missing bytes are padded with `255` and excess bytes are ignored rather than panicking.
+    ///
+    /// When `desc` asks for more than one mip level, fill the remaining levels with
+    /// [`MipGenerator::generate`] or [`Self::write_mip_level`] before sampling.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -238,36 +326,55 @@ impl GpuTexture2D {
         Self::new(device, queue, GpuTextureDesc::new(1, 1, srgb), &rgba)
     }
 
-    /// Replaces the texture's RGBA8 texels when `rgba.len() == width * height * 4`.
+    /// Replaces the base level's RGBA8 texels when `rgba.len() == width * height * 4`.
     ///
     /// Returns `true` if the upload occurred, or `false` if `rgba` did not match the texture's
-    /// dimensions.
+    /// dimensions. Mipmapped textures keep their old higher levels until
+    /// [`MipGenerator::generate`] or [`Self::write_mip_level`] refreshes them.
     pub fn update_rgba8(&self, queue: &wgpu::Queue, rgba: &[u8]) -> bool {
-        let expected = (self.width as usize) * (self.height as usize) * 4;
-        if rgba.len() != expected {
+        self.write_mip_level(queue, 0, rgba)
+    }
+
+    /// Replaces the RGBA8 texels of mip `level` when the level exists and `rgba` holds exactly
+    /// its `width * height * 4` bytes (see [`Self::mip_size`]).
+    ///
+    /// Returns `true` if the upload occurred.
+    pub fn write_mip_level(&self, queue: &wgpu::Queue, level: u32, rgba: &[u8]) -> bool {
+        let (width, height) = self.mip_size(level);
+        if level >= self.mip_level_count || rgba.len() != (width as usize) * (height as usize) * 4 {
             return false;
         }
-        self.write_exact(queue, rgba);
+        self.write_level(queue, level, (width, height), rgba);
         true
     }
 
     fn write_exact(&self, queue: &wgpu::Queue, rgba: &[u8]) {
+        self.write_level(queue, 0, (self.width, self.height), rgba);
+    }
+
+    fn write_level(
+        &self,
+        queue: &wgpu::Queue,
+        level: u32,
+        (width, height): (u32, u32),
+        rgba: &[u8],
+    ) {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
-                mip_level: 0,
+                mip_level: level,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * self.width),
-                rows_per_image: Some(self.height),
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
@@ -303,6 +410,24 @@ impl GpuTexture2D {
         self.filter
     }
 
+    /// Number of allocated mip levels (`>= 1`).
+    #[inline]
+    pub fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    /// Dimensions of mip `level` (`0` is the base level).
+    #[inline]
+    pub fn mip_size(&self, level: u32) -> (u32, u32) {
+        mip_extent(self.width, self.height, level)
+    }
+
+    /// Maximum anisotropic filtering ratio requested for [`Self::sampler`] (`1` when disabled).
+    #[inline]
+    pub fn anisotropy(&self) -> u8 {
+        self.anisotropy
+    }
+
     /// Underlying [`wgpu::TextureFormat`].
     #[inline]
     pub fn format(&self) -> wgpu::TextureFormat {
@@ -315,13 +440,14 @@ impl GpuTexture2D {
         &self.texture
     }
 
-    /// Default 2D [`wgpu::TextureView`].
+    /// Default 2D [`wgpu::TextureView`] over every mip level.
     #[inline]
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
-    /// Matching [`wgpu::Sampler`] configured for `(wrap, filter)`.
+    /// Matching [`wgpu::Sampler`] configured for `(wrap, filter, anisotropy)`; linear samplers
+    /// also blend between mip levels.
     #[inline]
     pub fn sampler(&self) -> &wgpu::Sampler {
         &self.sampler
@@ -687,6 +813,23 @@ mod tests {
         assert!(!lin.srgb);
         assert_eq!(lin.wrap.to_wgpu(), wgpu::AddressMode::ClampToEdge);
         assert_eq!(lin.filter.to_wgpu(), wgpu::FilterMode::Linear);
+
+        // Existing callers keep a single level with anisotropic filtering off.
+        assert_eq!((lin.mip_level_count, lin.anisotropy), (1, 1));
+        let mipped = GpuTextureDesc::srgb(64, 32)
+            .with_full_mip_chain()
+            .with_anisotropy(8);
+        assert_eq!((mipped.mip_level_count, mipped.anisotropy), (7, 8));
+        assert_eq!(lin.with_mip_level_count(3).mip_level_count, 3);
+
+        assert_eq!(
+            GpuWrapMode::from(TextureWrap::MirrorRepeat),
+            GpuWrapMode::MirrorRepeat
+        );
+        assert_eq!(
+            GpuFilterMode::from(TextureFilter::Nearest),
+            GpuFilterMode::Nearest
+        );
     }
 
     #[test]

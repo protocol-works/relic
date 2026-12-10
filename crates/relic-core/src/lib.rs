@@ -165,7 +165,10 @@ pub use text::{
     SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,
     sdf_text_mesh, text_mesh,
 };
-pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
+pub use texture::{
+    MAX_ANISOTROPY, Texture2D, TextureFilter, TextureId, TextureWrap, full_mip_level_count,
+    mip_extent,
+};
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
