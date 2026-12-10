@@ -820,9 +820,12 @@ fn image_decoder_plugs_into_the_gltf_loader_for_embedded_png_and_jpeg() {
     builder.add_node(ImportedNode::new("QuadNode", Transform::IDENTITY).with_mesh(mesh));
     let glb = builder.build();
 
-    // Without a decoder the loader substitutes a 1×1 white placeholder.
+    // Without a decoder the loader reads the PNG with its own small decoder, and substitutes a
+    // 1×1 white placeholder for the JPEG.
     let plain = parse_glb_with_options(&glb, GltfLoadOptions::new()).expect("glb");
-    let placeholder = plain.textures[0].texture.as_ref().expect("placeholder");
+    let builtin = plain.textures[0].texture.as_ref().expect("built-in png");
+    assert_eq!((builtin.width(), builtin.height()), (2, 2));
+    let placeholder = plain.textures[1].texture.as_ref().expect("placeholder");
     assert_eq!((placeholder.width(), placeholder.height()), (1, 1));
 
     let options = GltfLoadOptions::new().with_image_decoder(image_decoder);

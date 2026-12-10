@@ -3,8 +3,9 @@
 //! GPU-free image decoding for [Relic](https://github.com/protocol-works/relic): turns encoded
 //! **PNG** and **JPEG** files into [`relic_core::Texture2D`] values.
 //!
-//! `relic-core` depends only on `glam` and leaves compressed image formats to a caller-supplied
-//! [`relic_core::ImageDecoder`]. This crate is that decoder:
+//! `relic-core` depends only on `glam`. It reads non-interlaced PNGs itself and leaves every
+//! other compressed image format to a caller-supplied [`relic_core::ImageDecoder`]. This crate is
+//! that decoder, for JPEG and for all of PNG (interlaced files, checksums verified):
 //!
 //! ```
 //! use relic_core::{GltfLoadOptions, Texture2D};
@@ -260,8 +261,10 @@ pub fn decode_image_with_limits(
 ///
 /// The format is taken from the file's magic bytes and `mime_type` is ignored, since exporters
 /// frequently mislabel images. Returns `None` for anything that is not a decodable PNG or JPEG so
-/// the loader can fall back to its built-in formats; a corrupt or over-limit file is `None` too,
-/// and the loader then substitutes its placeholder texture without reporting an error.
+/// the loader can fall back to its built-in formats. A corrupt or over-limit file is `None` too:
+/// the loader then tries its own decoders (which include a small non-interlaced PNG decoder with
+/// its own pixel budget, [`relic_core::GltfLoadOptions::with_max_image_pixels`]) and otherwise
+/// substitutes its placeholder texture without reporting an error.
 ///
 /// This callback uses [`DecodeLimits::default`] for each image and does not bound the total
 /// across the images of one file. The loader takes a plain function, so to use other limits pass
