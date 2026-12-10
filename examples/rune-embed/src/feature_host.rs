@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    FeatureDeck, FeatureId, Gesture, HostSetup, SceneKind, find_system_font,
+    ControlInput, ControlKind, FeatureDeck, FeatureId, FeatureScene, Gesture, HostSetup, SceneKind,
+    find_system_font,
 };
 use relic_rune::prelude::*;
 
@@ -29,6 +30,61 @@ pub(crate) fn install_font(path: Option<&Path>) {
     let _ = FONT.set(font);
 }
 
+static SETTINGS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Keeps the `--set CONTROL=VALUE` arguments for [`AppState::apply_startup_settings`].
+pub(crate) fn install_settings(settings: Vec<String>) {
+    let _ = SETTINGS.set(settings);
+}
+
+/// Applies one `CONTROL=VALUE` setting to `scene`, as if the user had operated that control:
+/// a number for a slider, `on` / `off` for a toggle, an option's label or index for a choice,
+/// the text for a text field, and a file path for a file button (an open-file control reads it,
+/// a save-file control writes it). An action takes no value.
+fn apply_setting(scene: &mut dyn FeatureScene, setting: &str) -> Result<(), String> {
+    let (name, value) = setting.split_once('=').unwrap_or((setting, ""));
+    let control = scene
+        .controls()
+        .into_iter()
+        .find(|control| control.id == name)
+        .ok_or_else(|| format!("this scene has no control '{name}'"))?;
+    match control.kind {
+        ControlKind::Slider { min, max, .. } => {
+            let number: f32 = value
+                .parse()
+                .map_err(|_| format!("'{name}' takes a number from {min} to {max}"))?;
+            scene.apply(name, ControlInput::Slider(number.clamp(min, max)));
+        }
+        ControlKind::Toggle { .. } => {
+            let on = match value.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => return Err(format!("'{name}' takes on or off")),
+            };
+            scene.apply(name, ControlInput::Toggle(on));
+        }
+        ControlKind::Choice { options, .. } => {
+            let index = options
+                .iter()
+                .position(|option| option.eq_ignore_ascii_case(value))
+                .or_else(|| value.parse().ok().filter(|index| *index < options.len()))
+                .ok_or_else(|| format!("'{name}' takes one of: {}", options.join(", ")))?;
+            scene.apply(name, ControlInput::Choice(index));
+        }
+        ControlKind::Action => scene.apply(name, ControlInput::Action),
+        ControlKind::Text { .. } => scene.apply(name, ControlInput::Text(value)),
+        ControlKind::OpenFile { .. } => scene.apply(name, ControlInput::File(Path::new(value))),
+        ControlKind::SaveFile => {
+            let export = scene
+                .export(name)
+                .ok_or_else(|| format!("'{name}' has nothing to save"))?;
+            std::fs::write(value, export.bytes)
+                .map_err(|error| format!("could not write {value}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// This host: a HUD around the viewport, the font from [`install_font`] if there is one, and a
 /// splat pass unless `draws_splats` is `false`.
 fn host_setup(draws_splats: bool) -> HostSetup<'static> {
@@ -45,6 +101,15 @@ pub(crate) fn feature_deck() -> FeatureDeck {
 }
 
 impl AppState {
+    /// Applies the `--set` arguments, in order, to the feature scene the app starts on.
+    pub(crate) fn apply_startup_settings(&mut self, id: FeatureId) {
+        for setting in SETTINGS.get().into_iter().flatten() {
+            if let Err(error) = apply_setting(self.features.get_mut(id), setting) {
+                eprintln!("rune-embed: --set {setting}: {error}");
+            }
+        }
+    }
+
     /// The active camera: the feature scene's own if it has one, else the orbit camera.
     pub(crate) fn camera(&self, aspect: f32) -> Camera {
         if let SceneKind::Feature(id) = self.scene
@@ -94,7 +159,7 @@ impl AppState {
     }
 }
 
-/// GPU side of [`FeatureScene::splats`](relic_example_scenes::FeatureScene::splats): one
+/// GPU side of [`FeatureScene::splats`]: one
 /// [`SplatPass`] per scene-pass format and the uploaded cloud of the scene last shown.
 #[derive(Default)]
 pub(crate) struct FeatureSplats {
@@ -289,5 +354,68 @@ mod tests {
 
         click(&mut rt, &format!("{}-1", control_key(id, "mode")));
         assert!(rt.state.features.get(id).splats().is_none());
+    }
+
+    #[test]
+    fn command_line_settings_operate_controls_of_every_kind_and_reject_bad_values() {
+        let mut deck = feature_deck();
+        let value = |deck: &FeatureDeck, id: FeatureId, name: &str| {
+            deck.get(id)
+                .controls()
+                .into_iter()
+                .find(|control| control.id == name)
+                .map(|control| control.kind)
+        };
+
+        let id = FeatureId::parse("geometry").expect("geometry");
+        let scene = deck.get_mut(id);
+        for setting in ["wireframe=on", "depth=0.5", "bevel=chamfer", "detail=2"] {
+            apply_setting(scene, setting).unwrap_or_else(|e| panic!("{setting}: {e}"));
+        }
+        assert_eq!(
+            value(&deck, id, "wireframe"),
+            Some(ControlKind::Toggle { on: true })
+        );
+        assert!(matches!(
+            value(&deck, id, "depth"),
+            Some(ControlKind::Slider { value, .. }) if (value - 0.5).abs() < 1e-6
+        ));
+        assert!(matches!(
+            value(&deck, id, "bevel"),
+            Some(ControlKind::Choice { selected: 1, .. })
+        ));
+        assert!(matches!(
+            value(&deck, id, "detail"),
+            Some(ControlKind::Choice { selected: 2, .. })
+        ));
+        let before = deck.get(id).controls();
+        let scene = deck.get_mut(id);
+        for setting in [
+            "nope=1",
+            "depth=deep",
+            "wireframe=maybe",
+            "bevel=9",
+            "bevel",
+        ] {
+            assert!(apply_setting(scene, setting).is_err(), "{setting}");
+        }
+        assert_eq!(deck.get(id).controls(), before);
+
+        let id = FeatureId::parse("text").expect("text");
+        apply_setting(deck.get_mut(id), "text=a=b").expect("text");
+        assert!(matches!(
+            value(&deck, id, "text"),
+            Some(ControlKind::Text { value, .. }) if value == "a=b"
+        ));
+
+        // A save-file control writes its export; an open-file control reads it back.
+        let id = FeatureId::parse("gltf-export").expect("gltf-export");
+        let file = std::env::temp_dir().join(format!("relic-set-{}.glb", std::process::id()));
+        let path = file.display();
+        apply_setting(deck.get_mut(id), &format!("export={path}")).expect("export");
+        apply_setting(deck.get_mut(id), &format!("import={path}")).expect("import");
+        let status = deck.get(id).status();
+        let _ = std::fs::remove_file(&file);
+        assert!(status.is_some_and(|status| status.starts_with("Showing ")));
     }
 }

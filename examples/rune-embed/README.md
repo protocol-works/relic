@@ -97,11 +97,20 @@ controls across **`Sculpture`** (`[1]`), **`Materials`** (`[2]`), **`Raycast`** 
 **`PostFX`** (`[4]`), **`Studio`** (`[5]`), and **`Physics`** (`[6]`).
 
 The scene menu on the left lists those six under **Engine** and every registered feature scene
-under **Features** (`[7]`–`[9]`, or `--scene <id>` such as `--scene primitives`). A feature scene's
+under **Features** (`[7]`–`[9]`, then `⌘A`, `⌘B`, `⌘C` — `Ctrl` off macOS — or `--scene <id>`
+such as `--scene primitives`). A feature scene's
 right-hand panel — title, explanation, readouts, and controls — is generated from what the scene
 declares; see [Adding a feature scene](../README.md#adding-a-feature-scene). The registered
 scenes are `primitives`, `geometry`, `text`, `gltf-export`, `splats`, and `camera-rigs`.
 `--list-scenes` is Rune's own list and names the six engine scenes only.
+
+`--set CONTROL=VALUE` (repeatable, with `--scene <feature>`) operates a control at startup, in
+order: a number for a slider, `on` / `off` for a toggle, an option's label or index for a choice,
+the text for a text field, and a path for a file button. For example
+`--scene text --set "text=Hello" --set depth=0.5`, or
+`--scene gltf-export --set export=scene.glb` to write the export without a dialog. The glTF Export
+scene's **Export file…** and **Import .glb / .gltf…** buttons use the system file dialogs (Rune's
+`native-file-dialog` feature).
 
 Lettering (the Text scene and the glTF Export captions) needs a TrueType font, and the repository
 ships none: pass `--font FONT.ttf`, or the first common system font found is used. Without one

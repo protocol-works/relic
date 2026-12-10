@@ -14,6 +14,8 @@ mod splats;
 mod stage;
 mod text;
 
+use std::path::Path;
+
 use relic_core::glam::Mat4;
 use relic_core::{Camera, Font, GaussianSplatCloud, Scene};
 
@@ -140,6 +142,20 @@ pub enum ControlKind {
     },
     /// A momentary button.
     Action,
+    /// A single line of text the user can edit.
+    Text {
+        /// Current text.
+        value: String,
+        /// Most characters the field accepts.
+        max_len: usize,
+    },
+    /// A button that asks the user for a file and sends it back as [`ControlInput::File`].
+    OpenFile {
+        /// Accepted file extensions, without the dot.
+        extensions: &'static [&'static str],
+    },
+    /// A button that saves the file from [`FeatureScene::export`] wherever the user chooses.
+    SaveFile,
 }
 
 /// One control a feature scene exposes, declared as data for the host to render.
@@ -213,11 +229,53 @@ impl Control {
             kind: ControlKind::Action,
         }
     }
+
+    /// A one-line text field holding `value`, taking at most `max_len` characters.
+    pub fn text(
+        id: &'static str,
+        label: &'static str,
+        value: impl Into<String>,
+        max_len: usize,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            hint: "",
+            kind: ControlKind::Text {
+                value: value.into(),
+                max_len,
+            },
+        }
+    }
+
+    /// A button that opens a file with one of `extensions` and sends it to the scene.
+    pub const fn open_file(
+        id: &'static str,
+        label: &'static str,
+        extensions: &'static [&'static str],
+    ) -> Self {
+        Self {
+            id,
+            label,
+            hint: "",
+            kind: ControlKind::OpenFile { extensions },
+        }
+    }
+
+    /// A button that saves [`FeatureScene::export`]'s file.
+    pub const fn save_file(id: &'static str, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            hint: "",
+            kind: ControlKind::SaveFile,
+        }
+    }
 }
 
 /// A new value for a [`Control`], sent by the host when the user operates it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ControlInput {
+pub enum ControlInput<'a> {
     /// A slider moved to this value (hosts send values inside the declared range).
     Slider(f32),
     /// A toggle was set on or off.
@@ -226,6 +284,20 @@ pub enum ControlInput {
     Choice(usize),
     /// An action button was pressed.
     Action,
+    /// A text field now holds this text.
+    Text(&'a str),
+    /// The user picked this file for an [`ControlKind::OpenFile`] control. The scene reads it,
+    /// so files that refer to others next to them still load.
+    File(&'a Path),
+}
+
+/// A file a scene hands to the host to save (see [`FeatureScene::export`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileExport {
+    /// Suggested file name, extension included.
+    pub file_name: String,
+    /// The file's contents.
+    pub bytes: Vec<u8>,
 }
 
 /// A labeled figure a feature scene reports next to its controls (triangle counts, file sizes).
@@ -355,13 +427,26 @@ pub trait FeatureScene {
 
     /// Applies `input` to the control named `control`. Unknown names and mismatched input kinds
     /// are ignored; out-of-range values are clamped.
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         let _ = (control, input);
+    }
+
+    /// The file a [`ControlKind::SaveFile`] control named `control` saves right now, or `None`
+    /// when there is nothing to save. Hosts call it when the button is pressed, not per frame.
+    fn export(&self, control: &str) -> Option<FileExport> {
+        let _ = control;
+        None
     }
 
     /// Figures to show next to the controls.
     fn readouts(&self) -> Vec<Readout> {
         Vec::new()
+    }
+
+    /// One line on the outcome of the last file action (what was imported, or why it failed),
+    /// shown with the controls.
+    fn status(&self) -> Option<String> {
+        None
     }
 
     /// Tells the scene what its host provides. Called once after construction; may build meshes
@@ -497,6 +582,9 @@ mod tests {
                         ControlInput::Choice((selected + 1) % options.len())
                     }
                     ControlKind::Action => ControlInput::Action,
+                    ControlKind::Text { .. } => ControlInput::Text("Ab 1"),
+                    // File controls are exercised by the scenes that declare them.
+                    ControlKind::OpenFile { .. } | ControlKind::SaveFile => continue,
                 };
                 deck.get_mut(id).apply(control.id, input);
                 let after = deck.get(id).controls();
@@ -519,6 +607,9 @@ mod tests {
                         assert_eq!(*selected, sent, "{title}: {} ignored", control.id);
                     }
                     (ControlKind::Action, ControlInput::Action) => {}
+                    (ControlKind::Text { value, .. }, ControlInput::Text(sent)) => {
+                        assert_eq!(value, sent, "{title}: {} ignored", control.id);
+                    }
                     (kind, _) => panic!("{title}: {} changed kind to {kind:?}", control.id),
                 }
             }

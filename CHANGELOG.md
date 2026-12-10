@@ -162,6 +162,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/rune-embed`: draws feature scenes' splat layers with `SplatPass` inside the scene
   pass, routes viewport gestures and the turntable to scene-owned cameras, and takes
   `--font FONT.ttf` for lettering. Choice controls show their hint line.
+- Text scene: a text field for your own lettering (up to 24 characters, scaled to fit the stage),
+  which now floats clear of the floor, descenders and bevel included.
+- glTF Export scene: **Export file…** saves the selected export and **Import .glb / .gltf…** loads
+  a file as the source, fitted onto its pad and round-tripped like the built-in scene.
+- Feature registry: `Control::text`, `open_file`, and `save_file`, `ControlInput::Text` / `File`,
+  `FeatureScene::export` and `status`. `rune-embed` renders them with a text field and the system
+  file dialogs, and gains `--set CONTROL=VALUE` to operate any control from the command line.
+- Scene shortcuts continue past `9` with the primary modifier and a letter (`⌘A`, `⌘B`, `⌘C`;
+  `Ctrl` off macOS) in `rune-embed` and `demo` (`SceneShortcut`, `SceneKind::shortcut`,
+  `from_letter`).
 
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails
 

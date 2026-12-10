@@ -229,6 +229,7 @@ pub struct AppState {
     tier4: Tier4Arena,
     tier4_needs_gpu_reset: bool,
     features: FeatureDeck,
+    feature_ui: feature_panel::PanelState,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
 }
@@ -260,6 +261,7 @@ impl Default for AppState {
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
             features: feature_host::feature_deck(),
+            feature_ui: feature_panel::PanelState::default(),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
@@ -298,7 +300,8 @@ impl AppState {
         if cfg.fire_cannon {
             self.fire_tier4_cannon();
         }
-        if matches!(cfg.scene, Some(SceneKind::Feature(_))) {
+        if let Some(SceneKind::Feature(id)) = cfg.scene {
+            self.apply_startup_settings(id);
             // Feature scenes have no Rune named scene to settle them: run the same first frame.
             self.step(1.0 / 60.0);
         }
@@ -2864,21 +2867,15 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 }
 
 /// The scene bound to number key `key` (`1`–`9`), if any.
-fn digit_scene(key: &str) -> Option<SceneKind> {
-    key.parse().ok().and_then(SceneKind::from_digit)
-}
-
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     let fine = ev.mods.shift;
+    if let Some(scene) = scene_menu::shortcut_scene(ev) {
+        s.set_scene(scene);
+        return true;
+    }
     match &ev.key {
         Key::Function(3) => {
             s.show_perf_overlay = !s.show_perf_overlay;
-            true
-        }
-        Key::Text(k) if digit_scene(k).is_some() => {
-            if let Some(scene) = digit_scene(k) {
-                s.set_scene(scene);
-            }
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("b") => {
@@ -3155,7 +3152,7 @@ fn initial_state() -> AppState {
 }
 
 /// Parsed `rune-embed` command line. Flags it does not own pass through to Rune's tooling.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 struct CliArgs {
     snap: Option<PathBuf>,
     ui_snap: Option<String>,
@@ -3169,6 +3166,7 @@ struct CliArgs {
     at_secs: Option<f32>,
     size: (u32, u32),
     font: Option<PathBuf>,
+    set: Vec<String>,
     passthrough: Vec<String>,
 }
 
@@ -3191,19 +3189,8 @@ fn parse_bounded_usize(raw: &str, flag: &str, max: usize) -> Result<usize, Strin
 
 fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
     let mut cli = CliArgs {
-        snap: None,
-        ui_snap: None,
-        scene: None,
-        lights: None,
-        particles: None,
-        postfx: None,
-        perf: false,
-        fire_cannon: false,
-        frames: None,
-        at_secs: None,
         size: (1408, 768),
-        font: None,
-        passthrough: Vec::new(),
+        ..CliArgs::default()
     };
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
@@ -3235,6 +3222,7 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
             }
             "--perf" => cli.perf = true,
             "--font" => cli.font = Some(it.next().ok_or("--font needs FONT.ttf")?.into()),
+            "--set" => cli.set.push(it.next().ok_or("--set needs CONTROL=VALUE")?),
             "--fire-cannon" => cli.fire_cannon = true,
             "--frames" => {
                 let value = it.next().ok_or("--frames needs N")?;
@@ -3530,13 +3518,14 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [--font FONT.ttf] [RUNE_TOOLING_FLAGS...]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [--font FONT.ttf] [--set CONTROL=VALUE]... [RUNE_TOOLING_FLAGS...]"
             );
             std::process::exit(2);
         }
     };
 
     feature_host::install_font(cli.font.as_deref());
+    feature_host::install_settings(cli.set.clone());
     let startup = StartupConfig {
         scene: cli.scene,
         lights: cli.lights,

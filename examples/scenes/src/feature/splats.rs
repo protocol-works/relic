@@ -229,7 +229,7 @@ impl FeatureScene for GaussianSplats {
         ]
     }
 
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         match (control, input) {
             ("mode", ControlInput::Choice(index)) if index < MODE_NAMES.len() => {
                 self.points = index == 1;

@@ -1,10 +1,10 @@
 //! Feature scene `text`: TrueType outlines extruded into 3D lettering, and signed-distance-field
 //! labels. Needs a font from the host ([`HostSetup::font`]); without one the stage stays empty.
 
-use relic_core::glam::{Quat, Vec3};
+use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
     Bevel, Font, Mesh, NodeId, Scene, SdfAtlasConfig, SdfFontAtlas, SdfTextGeometry,
-    StandardMaterial, TextAlign, TextGeometry, TextOptions,
+    StandardMaterial, TextAlign, TextGeometry, TextGlyph, TextOptions,
 };
 
 use super::{Control, ControlInput, FeatureInfo, FeatureScene, HostSetup, Readout, stage};
@@ -23,18 +23,23 @@ const WAVE_RATE: f32 = 2.4;
 const WAVE_LAG: f32 = 0.7;
 const WAVE_HEIGHT: f32 = 0.16;
 
-const WORDS: [&str; 3] = ["RELIC", "Hello", "Type 3D"];
+const DEFAULT_TEXT: &str = "RELIC";
+/// Most characters the text field takes.
+const MAX_TEXT_LEN: usize = 24;
+/// Gap between the floor and the lowest point of the lettering, descenders and bevel included.
+const FLOAT_GAP: f32 = 0.38;
+/// Widest the lettering may get before its em height is reduced to fit the stage.
+const MAX_WIDTH: f32 = 7.6;
 /// SDF caption lines as `(text, em height, baseline height)`: one atlas at three sizes.
 const CAPTIONS: [(&str, f32, f32); 3] = [
-    ("Signed-distance-field labels", 0.46, 2.72),
-    ("one small atlas, sharp at every size", 0.27, 2.3),
-    ("ABCDEFGHIJKLM nopqrstuvwxyz 0123456789", 0.15, 2.02),
+    ("Signed-distance-field labels", 0.46, 3.1),
+    ("one small atlas, sharp at every size", 0.27, 2.68),
+    ("ABCDEFGHIJKLM nopqrstuvwxyz 0123456789", 0.15, 2.4),
 ];
 
 /// What the extruded lettering is built from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Recipe {
-    word: usize,
     /// Extrusion depth, snapped to [`DEPTH_STEP`].
     depth: f32,
     /// Extra advance per glyph in ems, snapped to [`SPACING_STEP`].
@@ -43,19 +48,45 @@ struct Recipe {
 }
 
 impl Recipe {
-    fn options(self) -> TextOptions {
+    /// Options for lettering with an em height of `size`; the bevel shrinks with it.
+    fn options(self, size: f32) -> TextOptions {
         let options = TextOptions::default()
-            .with_size(TITLE_SIZE)
+            .with_size(size)
             .with_depth(self.depth)
             .with_letter_spacing(self.spacing)
             .with_curve_segments(8)
             .with_align(TextAlign::Center);
         if self.bevel {
-            options.with_bevel(Bevel::new(0.05, 0.045).with_segments(3))
+            let scale = size / TITLE_SIZE;
+            options.with_bevel(Bevel::new(0.05 * scale, 0.045 * scale).with_segments(3))
         } else {
             options
         }
     }
+}
+
+/// `text` as the field keeps it: one line, at most [`MAX_TEXT_LEN`] characters.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_TEXT_LEN)
+        .collect()
+}
+
+/// Horizontal and vertical extent of `glyphs` in lettering space, or `None` with no glyphs.
+fn extent(glyphs: &[TextGlyph]) -> Option<(Vec2, Vec2)> {
+    let mut bounds: Option<(Vec2, Vec2)> = None;
+    for glyph in glyphs {
+        let Some(aabb) = glyph.geometry.local_aabb() else {
+            continue;
+        };
+        let (lo, hi) = (
+            glyph.origin + aabb.min.truncate(),
+            glyph.origin + aabb.max.truncate(),
+        );
+        bounds = Some(bounds.map_or((lo, hi), |(min, max)| (min.min(lo), max.max(hi))));
+    }
+    bounds
 }
 
 fn snap(value: f32, step: f32) -> f32 {
@@ -66,6 +97,7 @@ fn snap(value: f32, step: f32) -> f32 {
 pub struct Typography {
     scene: Scene,
     font: Option<Font>,
+    text: String,
     /// Letter nodes with their resting positions.
     letters: Vec<(NodeId, Vec3)>,
     captions: Vec<NodeId>,
@@ -95,7 +127,7 @@ impl Typography {
                   The repository ships no font: pass --font FONT.ttf, or a system font is used.",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
-            focus: Vec3::new(0.0, 1.45, 0.0),
+            focus: Vec3::new(0.0, 1.7, 0.0),
             yaw: 0.0,
             pitch: 0.1,
             distance: 11.0,
@@ -111,11 +143,11 @@ impl Typography {
         Self {
             scene,
             font: None,
+            text: DEFAULT_TEXT.to_owned(),
             letters: Vec::new(),
             captions: Vec::new(),
             triangles: 0,
             recipe: Recipe {
-                word: 0,
                 depth: snap(depth, DEPTH_STEP),
                 spacing: snap(spacing, SPACING_STEP),
                 bevel: true,
@@ -143,15 +175,29 @@ impl Typography {
             return;
         };
         let gold = StandardMaterial::metal_hex(0xf4c75c, 0.32);
-        let glyphs = TextGeometry::glyphs(WORDS[self.recipe.word], font, &self.recipe.options());
+        let build = |size: f32| TextGeometry::glyphs(&self.text, font, &self.recipe.options(size));
+        let mut glyphs = build(TITLE_SIZE);
+        let Some((mut min, mut max)) = extent(&glyphs) else {
+            return;
+        };
+        // Long text gets a smaller em height so it stays on the stage.
+        let width = max.x - min.x;
+        if width > MAX_WIDTH {
+            glyphs = build(TITLE_SIZE * MAX_WIDTH / width);
+            if let Some(fitted) = extent(&glyphs) {
+                (min, max) = fitted;
+            }
+        }
+        // Float the lettering: its lowest point, descenders and bevel included, clears the
+        // floor by `FLOAT_GAP`, and it is centered on the stage whatever the alignment left.
+        let offset = Vec3::new(
+            -(min.x + max.x) * 0.5,
+            FLOAT_GAP - min.y,
+            -self.recipe.depth * 0.5,
+        );
         for glyph in glyphs {
             self.triangles += glyph.geometry.to_mesh_data().triangle_count();
-            // Baseline just above the floor; the extrusion is centered on the stage.
-            let rest = Vec3::new(
-                glyph.origin.x,
-                0.02 + glyph.origin.y,
-                -self.recipe.depth * 0.5,
-            );
+            let rest = offset + glyph.origin.extend(0.0);
             let node = self
                 .scene
                 .add(Mesh::new(glyph.geometry, gold).with_position(rest));
@@ -224,7 +270,8 @@ impl FeatureScene for Typography {
 
     fn controls(&self) -> Vec<Control> {
         vec![
-            Control::choice("word", "Text", &WORDS, self.recipe.word),
+            Control::text("text", "Text", self.text.as_str(), MAX_TEXT_LEN)
+                .with_hint("Type your own"),
             Control::slider(
                 "depth",
                 "Extrusion depth",
@@ -248,11 +295,14 @@ impl FeatureScene for Typography {
         ]
     }
 
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         let before = self.recipe;
+        let mut retyped = false;
         match (control, input) {
-            ("word", ControlInput::Choice(index)) if index < WORDS.len() => {
-                self.recipe.word = index;
+            ("text", ControlInput::Text(text)) => {
+                let text = one_line(text);
+                retyped = text != self.text;
+                self.text = text;
             }
             ("depth", ControlInput::Slider(value)) => {
                 self.depth = value.clamp(DEPTH_RANGE.0, DEPTH_RANGE.1);
@@ -276,7 +326,7 @@ impl FeatureScene for Typography {
             }
             _ => {}
         }
-        if self.recipe != before {
+        if retyped || self.recipe != before {
             self.rebuild_letters();
         }
     }
@@ -301,9 +351,9 @@ mod tests {
         scene.configure(&HostSetup::default());
         assert!(!scene.has_font());
         assert!(scene.letters.is_empty() && scene.captions.is_empty());
-        scene.apply("word", ControlInput::Choice(2));
+        scene.apply("text", ControlInput::Text("Type 3D"));
         scene.apply("wave", ControlInput::Toggle(true));
-        assert_eq!(scene.recipe.word, 2);
+        assert_eq!(scene.text, "Type 3D");
         assert!(!scene.is_animating(), "nothing moves, so the host can rest");
     }
 
@@ -318,7 +368,7 @@ mod tests {
             font: Some(&font),
             ..HostSetup::default()
         });
-        assert_eq!(scene.letters.len(), WORDS[0].len());
+        assert_eq!(scene.letters.len(), DEFAULT_TEXT.len());
         assert_eq!(scene.captions.len(), CAPTIONS.len());
         let beveled = scene.triangles;
         assert!(beveled > 0);
@@ -329,9 +379,12 @@ mod tests {
             "square edges need fewer triangles"
         );
 
-        // "Type 3D" has a space, which gets no mesh.
-        scene.apply("word", ControlInput::Choice(2));
-        assert_eq!(scene.letters.len(), WORDS[2].len() - 1);
+        // The space gets no mesh.
+        scene.apply("text", ControlInput::Text("Type 3D"));
+        assert_eq!(scene.letters.len(), 6);
+        scene.apply("text", ControlInput::Text(""));
+        assert!(scene.letters.is_empty() && scene.triangles == 0);
+        scene.apply("text", ControlInput::Text(DEFAULT_TEXT));
 
         scene.apply("captions", ControlInput::Toggle(false));
         let graph = scene.scene.graph();
@@ -376,5 +429,73 @@ mod tests {
         scene.apply("wave", ControlInput::Toggle(false));
         assert!(!scene.is_animating());
         assert!((height(&scene, 0) - rest).abs() < 1e-5);
+    }
+
+    /// Lowest and highest world-space point of the lettering, and its width.
+    fn lettering_bounds(scene: &Typography) -> (f32, f32, f32) {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &(node, _) in &scene.letters {
+            let world = scene.scene.world_matrix(node);
+            let mesh = scene
+                .scene
+                .meshes()
+                .iter()
+                .find(|mesh| mesh.node == node)
+                .expect("a mesh per letter")
+                .geometry
+                .to_mesh_data();
+            for vertex in &mesh.vertices {
+                let point = world.transform_point3(Vec3::from(vertex.pos));
+                lo = lo.min(point);
+                hi = hi.max(point);
+            }
+        }
+        (lo.y, hi.y, hi.x - lo.x)
+    }
+
+    #[test]
+    fn typed_text_floats_clear_of_the_floor_and_long_text_shrinks_to_fit() {
+        let Some(font) = find_system_font() else {
+            eprintln!("skipped: no system font found");
+            return;
+        };
+        let mut scene = Typography::new();
+        scene.configure(&HostSetup {
+            font: Some(&font),
+            ..HostSetup::default()
+        });
+        // Capitals, descenders, one letter, and a string far wider than the stage: the lowest
+        // point always sits one gap above the floor at y = 0.
+        for text in ["RELIC", "gypsy jq", "a", "WWWWWWWWWWWWWWWWWWWWWWWW"] {
+            for bevel in [true, false] {
+                scene.apply("bevel", ControlInput::Toggle(bevel));
+                scene.apply("text", ControlInput::Text(text));
+                let (bottom, top, width) = lettering_bounds(&scene);
+                assert!(
+                    (bottom - FLOAT_GAP).abs() < 1e-3,
+                    "{text:?}: bottom {bottom}"
+                );
+                assert!(top < CAPTIONS[2].2, "{text:?} reaches the captions");
+                assert!(width <= MAX_WIDTH + 1e-3, "{text:?} is {width} wide");
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_field_keeps_one_line_of_at_most_its_declared_length() {
+        let mut scene = Typography::new();
+        scene.apply("text", ControlInput::Text("two\nlines"));
+        assert_eq!(scene.text, "two lines");
+        scene.apply("text", ControlInput::Text(&"x".repeat(MAX_TEXT_LEN + 9)));
+        assert_eq!(scene.text.chars().count(), MAX_TEXT_LEN);
+        let declared = scene.controls().into_iter().find(|c| c.id == "text");
+        assert_eq!(
+            declared.map(|c| c.kind),
+            Some(crate::feature::ControlKind::Text {
+                value: "x".repeat(MAX_TEXT_LEN),
+                max_len: MAX_TEXT_LEN
+            })
+        );
     }
 }

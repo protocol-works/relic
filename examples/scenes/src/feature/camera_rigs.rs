@@ -226,7 +226,7 @@ impl FeatureScene for CameraRigs {
         vec![Control::choice("rig", "Rig", &RIG_NAMES, kind as usize).with_hint(kind.hint())]
     }
 
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         if let ("rig", ControlInput::Choice(index)) = (control, input)
             && let Some(&kind) = RigKind::ALL.get(index)
         {

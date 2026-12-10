@@ -101,9 +101,14 @@ Adding one touches the scene crate only; neither host needs a change.
    summary, background color, and home camera.
 3. Add one `FeatureEntry` line to `FEATURES` in [`scenes/src/feature.rs`](scenes/src/feature.rs).
 
-The menu entry, number key (`7`–`9` in registry order), `--scene <id>`, camera framing, and the
-right-hand panel are derived from that. Controls are declared as data (`Control::slider`,
-`toggle`, `choice`, `action`) and arrive back through `apply(id, ControlInput)`.
+The menu entry, shortcut (`7`–`9` in registry order, then the primary modifier with `A`, `B`,
+`C`, …), `--scene <id>`, camera framing, and the right-hand panel are derived from that. Controls
+are declared as data (`Control::slider`, `toggle`, `choice`, `action`, `text`, `open_file`,
+`save_file`) and arrive back through `apply(id, ControlInput)`. A scene never opens a dialog
+itself: an `open_file` control receives the chosen path as `ControlInput::File`, a `save_file`
+control saves whatever `export(id)` returns, and `status()` reports the outcome in the panel.
+`rune-embed --scene <id> --set CONTROL=VALUE` (repeatable) operates any control from the command
+line, which is how a control state is captured in a headless `--snap` / `--ui-snap`.
 [`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
 tests exercise every registered scene and every control it declares, so a new scene is covered
 without new host tests.
@@ -119,5 +124,5 @@ Optional hooks, all with do-nothing defaults:
   `SplatPass` inside the scene pass. The scene stays GPU-free.
 
 `rune-embed` implements all of these. The `winit` `demo` renders feature scenes and binds their
-number keys, with lettering in a system font, but has no control panel, always uses its orbit
+shortcuts, with lettering in a system font, but has no control panel, always uses its orbit
 camera, and shows splats as their point preview.

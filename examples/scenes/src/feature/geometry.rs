@@ -324,7 +324,7 @@ impl FeatureScene for ProceduralGeometry {
         ]
     }
 
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         let mut recipe = self.recipe;
         match (control, input) {
             ("bevel", ControlInput::Choice(index)) if index < BevelStyle::ALL.len() => {

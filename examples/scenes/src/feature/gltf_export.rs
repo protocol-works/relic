@@ -1,27 +1,39 @@
-//! Feature scene `gltf-export`: a small scene written to glTF and read back, shown side by side.
+//! Feature scene `gltf-export`: a source scene written to glTF and read back, shown side by
+//! side. The export can be saved to a file, and any `.glb` / `.gltf` file can be imported to
+//! take the source's place.
+
+use std::path::Path;
 
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
-    BoxGeometry, ConeGeometry, ExtrudeGeometry, ExtrudeOptions, GltfAsset, GltfExporter, Mesh,
-    NodeId, Scene, SdfAtlasConfig, SdfFontAtlas, SdfTextGeometry, Shape2D, SphereGeometry,
-    StandardMaterial, TextAlign, TextOptions, Texture2D, TorusGeometry, parse_glb, parse_gltf,
+    BoxGeometry, ConeGeometry, ExtrudeGeometry, ExtrudeOptions, Geometry, GltfAsset, GltfExporter,
+    Mesh, NodeId, Scene, SdfAtlasConfig, SdfFontAtlas, SdfTextGeometry, Shape2D, SphereGeometry,
+    StandardMaterial, TextAlign, TextOptions, Texture2D, TorusGeometry, load_gltf_from_path,
+    parse_glb, parse_gltf,
 };
 
-use super::{Control, ControlInput, FeatureInfo, FeatureScene, HostSetup, Readout, stage};
+use super::{
+    Control, ControlInput, FeatureInfo, FeatureScene, FileExport, HostSetup, Readout, stage,
+};
 use crate::perf::CameraPreset;
 
 const BACKGROUND_HEX: u32 = 0x0b0d12;
-/// X of the source scene's pad; the decoded copy stands on a pad mirrored across the origin.
-const SOURCE_X: f32 = -2.75;
-const COPY_OFFSET: Vec3 = Vec3::new(-2.0 * SOURCE_X, 0.0, 0.0);
+/// The source stands on a pad at `-PAD_X`, its decoded copy on one at `+PAD_X`.
+const PAD_X: f32 = 2.75;
+/// Largest box, as width × height × depth, a source may fill above its pad.
+const FIT_BOX: Vec3 = Vec3::new(3.9, 2.3, 3.2);
+
+/// Most characters of a loader error shown in the status line.
+const MAX_REASON_LEN: usize = 96;
 
 const FORMAT_NAMES: [&str; 2] = [".glb", ".gltf"];
+const FORMAT_EXTENSIONS: [&str; 2] = ["glb", "gltf"];
 const SUBSET_NAMES: [&str; 2] = ["Whole scene", "One subtree"];
 
 /// What an export / import round trip produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RoundTrip {
-    /// Roots of the decoded copy in the scene.
+    /// Roots of the decoded copy in the displayed scene.
     roots: Vec<NodeId>,
     bytes: usize,
     nodes: usize,
@@ -30,20 +42,115 @@ struct RoundTrip {
     textures: usize,
 }
 
+/// Where the source scene comes from.
+enum Origin {
+    /// The small scene this module builds.
+    BuiltIn,
+    /// A glTF file the user imported.
+    File { name: String, asset: Box<GltfAsset> },
+}
+
+impl Origin {
+    /// Adds the source to `scene` in its own coordinates and returns its root nodes.
+    fn populate(&self, scene: &mut Scene) -> Vec<NodeId> {
+        match self {
+            Self::BuiltIn => add_built_in(scene),
+            Self::File { asset, .. } => asset.instantiate_into(scene).root_nodes,
+        }
+    }
+
+    /// Index of the root that "One subtree" exports.
+    const fn subtree_root(&self) -> usize {
+        match self {
+            // The pedestal, with the ring and lamp below it.
+            Self::BuiltIn => 1,
+            Self::File { .. } => 0,
+        }
+    }
+}
+
+/// Uniform scale and anchor that move a source from its own coordinates onto a pad. The decoded
+/// copy is placed with its source's values, so the two stay comparable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placement {
+    scale: f32,
+    /// Center of the source's footprint, at its lowest point.
+    anchor: Vec3,
+}
+
+impl Placement {
+    /// Fits the world bounds of every mesh in `scene` into [`FIT_BOX`]. `None` when the scene
+    /// has no mesh with a volume to show.
+    fn fitting(scene: &Scene) -> Option<Self> {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for mesh in scene.meshes() {
+            let Some(aabb) = mesh.geometry.local_aabb() else {
+                continue;
+            };
+            let world = scene.world_matrix(mesh.node);
+            for corner in 0..8 {
+                let pick = |bit: u32, lo: f32, hi: f32| if corner & bit == 0 { lo } else { hi };
+                let point = world.transform_point3(Vec3::new(
+                    pick(1, aabb.min.x, aabb.max.x),
+                    pick(2, aabb.min.y, aabb.max.y),
+                    pick(4, aabb.min.z, aabb.max.z),
+                ));
+                lo = lo.min(point);
+                hi = hi.max(point);
+            }
+        }
+        let size = hi - lo;
+        if !(lo.is_finite() && hi.is_finite()) || size.max_element() <= 0.0 {
+            return None;
+        }
+        let scale = (FIT_BOX / size.max(Vec3::splat(1e-6))).min_element();
+        Some(Self {
+            scale,
+            anchor: Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5),
+        })
+    }
+
+    /// Moves `roots`, root nodes still in source coordinates, onto the pad centered at `pad_x`.
+    fn place(self, scene: &mut Scene, roots: &[NodeId], pad_x: f32) {
+        for &root in roots {
+            if let Some(transform) = scene.transform_mut(root) {
+                transform.position =
+                    (transform.position - self.anchor) * self.scale + Vec3::new(pad_x, 0.0, 0.0);
+                transform.scale *= self.scale;
+            }
+        }
+    }
+}
+
+/// The two floating labels, built once from the host's font.
+struct Captions {
+    atlas: Texture2D,
+    source: Geometry,
+    copy: Geometry,
+}
+
 /// A source scene and the copy decoded from its own glTF export.
 ///
-/// Each combination of format and subset is exported once, the first time it is selected, and
-/// its copy is kept and shown or hidden after that.
-#[derive(Clone, Debug)]
+/// The source is kept twice: untouched in `source`, which is what gets exported, and
+/// placed on the left pad of the displayed scene. Each combination of format and subset is
+/// exported once, the first time it is selected, and its copy is shown or hidden after that.
 pub struct GltfRoundTrip {
+    /// What the host renders: pads, labels, the placed source, and the decoded copies.
     scene: Scene,
-    /// Export roots: the globe, the pedestal subtree, and the cone.
-    roots: [NodeId; 3],
+    /// The source in its own coordinates, with nothing else in it.
+    source: Scene,
+    source_roots: Vec<NodeId>,
+    origin: Origin,
+    placement: Placement,
     /// Round trips by `[format][subset]`; `None` until first selected, `Some(None)` if the
     /// export did not parse back.
     copies: [[Option<Option<RoundTrip>>; 2]; 2],
     format: usize,
     subset: usize,
+    captions: Option<Captions>,
+    /// Outcome of the last import.
+    status: Option<String>,
 }
 
 impl Default for GltfRoundTrip {
@@ -52,7 +159,7 @@ impl Default for GltfRoundTrip {
     }
 }
 
-/// A flat arrow pointing along `+X`, for the floor between the two pads.
+/// A flat arrow pointing along `+X`, floating between the two pads.
 fn arrow_shape() -> Shape2D {
     Shape2D::from_points(&[
         Vec2::new(-0.55, 0.11),
@@ -65,6 +172,88 @@ fn arrow_shape() -> Shape2D {
     ])
 }
 
+/// The built-in source: a textured mesh, a three-level hierarchy, and four PBR materials.
+fn add_built_in(scene: &mut Scene) -> Vec<NodeId> {
+    // The checkerboard is embedded in the export as a PNG.
+    let checker = scene.add_texture(Texture2D::checkerboard(64, 8, 0xf2f2f2, 0x2f6fde));
+    let globe = scene.add(
+        Mesh::new(
+            SphereGeometry::new(0.62, 40),
+            StandardMaterial::from_hex(0xffffff)
+                .with_roughness(0.45)
+                .with_map(checker),
+        )
+        .with_name("Globe")
+        .with_xyz(-1.25, 0.62, 0.35),
+    );
+
+    // The ring and lamp ride on the pedestal's transform.
+    let pedestal = scene.add(
+        Mesh::new(
+            BoxGeometry::new(1.0, 0.36, 1.0),
+            StandardMaterial::obsidian(),
+        )
+        .with_name("Pedestal")
+        .with_xyz(0.15, 0.18, -0.25)
+        .with_rotation(Quat::from_rotation_y(0.5)),
+    );
+    let ring = scene.add_mesh_to(
+        pedestal,
+        Mesh::new(
+            TorusGeometry::new(0.5, 0.15, 20, 56),
+            StandardMaterial::gold(),
+        )
+        .with_name("Ring")
+        .with_xyz(0.0, 0.92, 0.0)
+        .with_rotation(Quat::from_rotation_x(0.45)),
+    );
+    scene.add_mesh_to(
+        ring,
+        Mesh::new(
+            SphereGeometry::new(0.17, 24),
+            StandardMaterial::from_hex(0xff7a3c).with_emissive(2.6),
+        )
+        .with_name("Lamp")
+        .with_xyz(0.0, 0.78, 0.0),
+    );
+
+    let cone = scene.add(
+        Mesh::new(ConeGeometry::new(0.5, 1.15, 40), StandardMaterial::copper())
+            .with_name("Cone")
+            .with_xyz(1.45, 0.575, 0.45),
+    );
+    vec![globe, pedestal, cone]
+}
+
+/// The empty stage: two pads, the arrow between them, and the labels if there is a font.
+fn stage_scene(captions: Option<&Captions>) -> Scene {
+    let mut scene = stage::studio(BACKGROUND_HEX);
+    let pad = StandardMaterial::from_hex(0x2a2e37).with_roughness(0.85);
+    for x in [-PAD_X, PAD_X] {
+        scene.add(
+            Mesh::new(BoxGeometry::new(4.3, 0.2, 3.6), pad)
+                .with_name("Pad")
+                .with_xyz(x, -0.1, 0.0),
+        );
+    }
+    scene.add(
+        Mesh::new(
+            ExtrudeGeometry::new(&arrow_shape(), &ExtrudeOptions::default().with_depth(0.05)),
+            StandardMaterial::from_hex(0xf4c75c).with_emissive(0.55),
+        )
+        .with_name("Arrow")
+        .with_xyz(0.0, 0.75, 0.0),
+    );
+    if let Some(captions) = captions {
+        let texture = scene.add_texture(captions.atlas.clone());
+        let ink = SdfFontAtlas::material(texture, 0xe9edf5).with_roughness(0.9);
+        for (geometry, x) in [(&captions.source, -PAD_X), (&captions.copy, PAD_X)] {
+            scene.add(Mesh::new(geometry.clone(), ink).with_xyz(x, 2.75, 0.0));
+        }
+    }
+    scene
+}
+
 impl GltfRoundTrip {
     /// Registry description of this scene.
     pub const INFO: FeatureInfo = FeatureInfo {
@@ -72,7 +261,8 @@ impl GltfRoundTrip {
         title: "glTF Export",
         summary: "The scene on the left is written to glTF with GltfExporter, parsed back, and \
                   instantiated on the right: node hierarchy, meshes, PBR materials, and an \
-                  embedded PNG texture. Nothing touches the disk.",
+                  embedded PNG texture. Export saves that file; Import loads any .glb or .gltf \
+                  as the source.",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
             focus: Vec3::new(0.0, 0.85, 0.0),
@@ -83,110 +273,115 @@ impl GltfRoundTrip {
         },
     };
 
-    /// Builds the source scene and its `.glb` copy.
+    /// Builds the built-in source scene and its `.glb` copy.
     pub fn new() -> Self {
-        let mut scene = stage::studio(BACKGROUND_HEX);
-        let pad = StandardMaterial::from_hex(0x2a2e37).with_roughness(0.85);
-        for x in [SOURCE_X, -SOURCE_X] {
-            scene.add(
-                Mesh::new(BoxGeometry::new(4.3, 0.2, 3.6), pad)
-                    .with_name("Pad")
-                    .with_xyz(x, -0.1, 0.0),
-            );
-        }
-        scene.add(
-            Mesh::new(
-                ExtrudeGeometry::new(&arrow_shape(), &ExtrudeOptions::default().with_depth(0.05)),
-                StandardMaterial::from_hex(0xf4c75c).with_emissive(0.55),
-            )
-            .with_name("Arrow")
-            .with_xyz(0.0, 0.75, 0.0),
-        );
-
-        // A textured mesh: the checkerboard is embedded in the export as a PNG.
-        let checker = scene.add_texture(Texture2D::checkerboard(64, 8, 0xf2f2f2, 0x2f6fde));
-        let globe = scene.add(
-            Mesh::new(
-                SphereGeometry::new(0.62, 40),
-                StandardMaterial::from_hex(0xffffff)
-                    .with_roughness(0.45)
-                    .with_map(checker),
-            )
-            .with_name("Globe")
-            .with_xyz(SOURCE_X - 1.25, 0.62, 0.35),
-        );
-
-        // A three-level hierarchy: the ring and lamp ride on the pedestal's transform.
-        let pedestal = scene.add(
-            Mesh::new(
-                BoxGeometry::new(1.0, 0.36, 1.0),
-                StandardMaterial::obsidian(),
-            )
-            .with_name("Pedestal")
-            .with_xyz(SOURCE_X + 0.15, 0.18, -0.25)
-            .with_rotation(Quat::from_rotation_y(0.5)),
-        );
-        let ring = scene.add_mesh_to(
-            pedestal,
-            Mesh::new(
-                TorusGeometry::new(0.5, 0.15, 20, 56),
-                StandardMaterial::gold(),
-            )
-            .with_name("Ring")
-            .with_xyz(0.0, 0.92, 0.0)
-            .with_rotation(Quat::from_rotation_x(0.45)),
-        );
-        scene.add_mesh_to(
-            ring,
-            Mesh::new(
-                SphereGeometry::new(0.17, 24),
-                StandardMaterial::from_hex(0xff7a3c).with_emissive(2.6),
-            )
-            .with_name("Lamp")
-            .with_xyz(0.0, 0.78, 0.0),
-        );
-
-        let cone = scene.add(
-            Mesh::new(ConeGeometry::new(0.5, 1.15, 40), StandardMaterial::copper())
-                .with_name("Cone")
-                .with_xyz(SOURCE_X + 1.45, 0.575, 0.45),
-        );
-
         let mut round_trip = Self {
-            scene,
-            roots: [globe, pedestal, cone],
+            scene: Scene::new(),
+            source: Scene::new(),
+            source_roots: Vec::new(),
+            origin: Origin::BuiltIn,
+            placement: Placement {
+                scale: 1.0,
+                anchor: Vec3::ZERO,
+            },
             copies: Default::default(),
             format: 0,
             subset: 0,
+            captions: None,
+            status: None,
         };
-        round_trip.show_selected();
+        round_trip.adopt(Origin::BuiltIn);
         round_trip
     }
 
-    /// Exports the selected roots in the selected format and instantiates what parses back.
-    fn export(&mut self) -> Option<RoundTrip> {
-        let roots: &[NodeId] = if self.subset == 0 {
-            &self.roots
+    /// Whether the source is an imported file rather than the built-in scene.
+    pub const fn is_imported(&self) -> bool {
+        matches!(self.origin, Origin::File { .. })
+    }
+
+    /// Makes `origin` the source and rebuilds everything shown from it. Returns `false`, leaving
+    /// the scene as it was, if `origin` has no meshes to show.
+    fn adopt(&mut self, origin: Origin) -> bool {
+        let mut source = Scene::new();
+        let source_roots = origin.populate(&mut source);
+        let Some(placement) = Placement::fitting(&source) else {
+            return false;
+        };
+        let mut scene = stage_scene(self.captions.as_ref());
+        let shown = origin.populate(&mut scene);
+        placement.place(&mut scene, &shown, -PAD_X);
+
+        self.scene = scene;
+        self.source = source;
+        self.source_roots = source_roots;
+        self.origin = origin;
+        self.placement = placement;
+        self.copies = Default::default();
+        self.show_selected();
+        true
+    }
+
+    /// Reads `path` as glTF and makes it the source, or records why it could not.
+    fn import(&mut self, path: &Path) {
+        let name = path.file_name().map_or_else(
+            || "the file".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.status = Some(match load_gltf_from_path(path) {
+            Ok(asset) => {
+                let origin = Origin::File {
+                    name: name.clone(),
+                    asset: Box::new(asset),
+                };
+                if self.adopt(origin) {
+                    format!("Showing {name}")
+                } else {
+                    format!("{name} has no meshes to show")
+                }
+            }
+            Err(error) => {
+                // The loader names the file by its full path; the panel has room for the name.
+                let reason = error
+                    .to_string()
+                    .replace(&path.display().to_string(), &name);
+                let reason: String = reason.chars().take(MAX_REASON_LEN).collect();
+                format!("Could not read {name}: {reason}")
+            }
+        });
+    }
+
+    /// The source, or one of its subtrees, encoded in the selected format.
+    fn encode(&self) -> Vec<u8> {
+        let roots = if self.subset == 0 {
+            &self.source_roots[..]
         } else {
-            &self.roots[1..2]
+            let root = self.origin.subtree_root();
+            self.source_roots
+                .get(root..=root)
+                .unwrap_or(&self.source_roots)
         };
         let exporter = GltfExporter::new().with_roots(roots.iter().copied());
-        let (bytes, asset): (usize, GltfAsset) = if self.format == 0 {
-            let glb = exporter.write_glb(&self.scene);
-            (glb.len(), parse_glb(&glb).ok()?)
+        if self.format == 0 {
+            exporter.write_glb(&self.source)
         } else {
-            let json = exporter.write_gltf(&self.scene);
-            (json.len(), parse_gltf(&json).ok()?)
+            exporter.write_gltf(&self.source).into_bytes()
+        }
+    }
+
+    /// Exports the selection and instantiates what parses back on the right pad.
+    fn round_trip(&mut self) -> Option<RoundTrip> {
+        let bytes = self.encode();
+        let asset = if self.format == 0 {
+            parse_glb(&bytes).ok()?
+        } else {
+            parse_gltf(std::str::from_utf8(&bytes).ok()?).ok()?
         };
         let instance = asset.instantiate_into(&mut self.scene);
-        for &root in &instance.root_nodes {
-            if let Some(transform) = self.scene.transform_mut(root) {
-                transform.position += COPY_OFFSET;
-            }
-        }
+        self.placement
+            .place(&mut self.scene, &instance.root_nodes, PAD_X);
         Some(RoundTrip {
             roots: instance.root_nodes,
-            bytes,
+            bytes: bytes.len(),
             nodes: asset.nodes.len(),
             meshes: asset.meshes.len(),
             materials: asset.materials.len(),
@@ -198,7 +393,7 @@ impl GltfRoundTrip {
     /// first time that combination is selected, and hides the others.
     fn show_selected(&mut self) {
         if self.copies[self.format][self.subset].is_none() {
-            let round_trip = self.export();
+            let round_trip = self.round_trip();
             self.copies[self.format][self.subset] = Some(round_trip);
         }
         for format in 0..2 {
@@ -218,6 +413,20 @@ impl GltfRoundTrip {
     fn selected(&self) -> Option<&RoundTrip> {
         self.copies[self.format][self.subset].as_ref()?.as_ref()
     }
+
+    /// Name suggested for the exported file.
+    fn export_name(&self) -> String {
+        let stem = match &self.origin {
+            Origin::BuiltIn => "relic-scene".to_owned(),
+            Origin::File { name, .. } => {
+                let stem = Path::new(name)
+                    .file_stem()
+                    .map_or_else(|| "scene".into(), |stem| stem.to_string_lossy());
+                format!("{stem}-export")
+            }
+        };
+        format!("{stem}.{}", FORMAT_EXTENSIONS[self.format])
+    }
 }
 
 impl FeatureScene for GltfRoundTrip {
@@ -230,39 +439,62 @@ impl FeatureScene for GltfRoundTrip {
             return;
         };
         let atlas = SdfFontAtlas::ascii(font, &SdfAtlasConfig::default());
-        let texture = self.scene.add_texture(atlas.texture().clone());
-        let ink = SdfFontAtlas::material(texture, 0xe9edf5).with_roughness(0.9);
         let options = TextOptions::default()
             .with_size(0.34)
             .with_align(TextAlign::Center);
-        for (label, x) in [("Source scene", SOURCE_X), ("Decoded copy", -SOURCE_X)] {
-            self.scene.add(
-                Mesh::new(SdfTextGeometry::new(label, font, &atlas, &options), ink)
-                    .with_xyz(x, 2.75, 0.0),
-            );
-        }
+        let label = |text: &str| SdfTextGeometry::new(text, font, &atlas, &options);
+        self.captions = Some(Captions {
+            source: label("Source scene"),
+            copy: label("Decoded copy"),
+            atlas: atlas.texture().clone(),
+        });
+        let origin = std::mem::replace(&mut self.origin, Origin::BuiltIn);
+        self.adopt(origin);
     }
 
     fn controls(&self) -> Vec<Control> {
-        vec![
+        let mut controls = vec![
             Control::choice("format", "Format", &FORMAT_NAMES, self.format)
                 .with_hint("Binary .glb, or .gltf JSON with base64 buffers"),
             Control::choice("subset", "Export", &SUBSET_NAMES, self.subset)
-                .with_hint("with_roots exports just the pedestal and its children"),
-        ]
+                .with_hint("with_roots exports one root node and its children"),
+            Control::save_file("export", "Export file…"),
+            Control::open_file("import", "Import .glb / .gltf…", &FORMAT_EXTENSIONS),
+        ];
+        if self.is_imported() {
+            controls.push(Control::action("reset", "Back to the built-in scene"));
+        }
+        controls
     }
 
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         match (control, input) {
             ("format", ControlInput::Choice(index)) if index < FORMAT_NAMES.len() => {
                 self.format = index;
+                self.show_selected();
             }
             ("subset", ControlInput::Choice(index)) if index < SUBSET_NAMES.len() => {
                 self.subset = index;
+                self.show_selected();
             }
-            _ => return,
+            ("import", ControlInput::File(path)) => self.import(path),
+            ("reset", ControlInput::Action) if self.is_imported() => {
+                self.status = None;
+                self.adopt(Origin::BuiltIn);
+            }
+            _ => {}
         }
-        self.show_selected();
+    }
+
+    fn export(&self, control: &str) -> Option<FileExport> {
+        (control == "export").then(|| FileExport {
+            file_name: self.export_name(),
+            bytes: self.encode(),
+        })
+    }
+
+    fn status(&self) -> Option<String> {
+        self.status.clone()
     }
 
     fn readouts(&self) -> Vec<Readout> {
@@ -283,20 +515,59 @@ impl FeatureScene for GltfRoundTrip {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
-    fn visible_copy_meshes(scene: &GltfRoundTrip) -> usize {
+    /// World-space bounds of the visible meshes on one side of the arrow, pads and labels
+    /// excluded, and how many there are.
+    fn shown(scene: &GltfRoundTrip, x_sign: f32) -> (usize, Vec3, Vec3) {
         let graph = scene.scene.graph();
-        scene
-            .scene
-            .meshes()
-            .iter()
-            .filter(|mesh| {
-                // Right of the arrow and above the pads.
-                let at = scene.scene.world_matrix(mesh.node).w_axis;
-                graph.world_visible(mesh.node) && at.x > 0.7 && at.y > 0.0 && at.y < 2.5
-            })
-            .count()
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut count = 0;
+        for mesh in scene.scene.meshes() {
+            let world = scene.scene.world_matrix(mesh.node);
+            let at = world.w_axis.truncate();
+            let on_pad = at.x * x_sign > 0.7 && at.y >= 0.0 && at.y < 2.5;
+            if !(on_pad && graph.world_visible(mesh.node)) {
+                continue;
+            }
+            count += 1;
+            for vertex in &mesh.geometry.to_mesh_data().vertices {
+                let point = world.transform_point3(Vec3::from(vertex.pos));
+                lo = lo.min(point);
+                hi = hi.max(point);
+            }
+        }
+        (count, lo, hi)
+    }
+
+    /// A file named `name` in a scratch directory of its own, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "relic-gltf-scene-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create a scratch directory");
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("write a scratch file");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     #[test]
@@ -308,20 +579,15 @@ mod tests {
         assert_eq!(round_trip.nodes, 5);
         assert_eq!(round_trip.textures, 1);
         assert_eq!(round_trip.roots.len(), 3, "ring and lamp stay parented");
-        assert_eq!(visible_copy_meshes(&scene), 5);
 
-        // The lamp's world position comes through two parent transforms.
-        let lamp_at = |x_sign: f32| {
-            scene
-                .scene
-                .meshes()
-                .iter()
-                .map(|mesh| scene.scene.world_matrix(mesh.node).w_axis.truncate())
-                .filter(|p| p.x * x_sign > 0.0 && p.y > 1.0)
-                .max_by(|a, b| a.y.total_cmp(&b.y))
-                .expect("a lamp")
-        };
-        assert!((lamp_at(1.0) - COPY_OFFSET).abs_diff_eq(lamp_at(-1.0), 1e-4));
+        // Same meshes in the same places, one pad over: the lamp's position comes through
+        // two parent transforms.
+        let (source_count, source_lo, source_hi) = shown(&scene, -1.0);
+        let (copy_count, copy_lo, copy_hi) = shown(&scene, 1.0);
+        assert_eq!((source_count, copy_count), (5, 5));
+        let shift = Vec3::new(2.0 * PAD_X, 0.0, 0.0);
+        assert!((copy_lo - shift).abs_diff_eq(source_lo, 1e-3));
+        assert!((copy_hi - shift).abs_diff_eq(source_hi, 1e-3));
     }
 
     #[test]
@@ -331,14 +597,14 @@ mod tests {
 
         scene.apply("subset", ControlInput::Choice(1));
         assert_eq!(scene.selected().expect("subtree").meshes, 3);
-        assert_eq!(visible_copy_meshes(&scene), 3, "only the pedestal subtree");
+        assert_eq!(shown(&scene, 1.0).0, 3, "only the pedestal subtree");
 
         scene.apply("subset", ControlInput::Choice(0));
         scene.apply("format", ControlInput::Choice(1));
         let gltf = scene.selected().expect("gltf").clone();
         assert_eq!(gltf.meshes, 5);
         assert!(gltf.bytes > glb_bytes, "base64 JSON is larger than binary");
-        assert_eq!(visible_copy_meshes(&scene), 5);
+        assert_eq!(shown(&scene, 1.0).0, 5);
 
         // Returning to a combination reuses its copy: no new nodes or textures.
         let meshes = scene.scene.meshes().len();
@@ -346,5 +612,101 @@ mod tests {
         scene.apply("format", ControlInput::Choice(1));
         assert_eq!(scene.scene.meshes().len(), meshes);
         assert_eq!(scene.selected(), Some(&gltf));
+    }
+
+    #[test]
+    fn an_exported_file_imports_back_as_the_source_in_either_format() {
+        for (format, extension) in FORMAT_EXTENSIONS.into_iter().enumerate() {
+            let mut scene = GltfRoundTrip::new();
+            scene.apply("format", ControlInput::Choice(format));
+            let export = scene.export("export").expect("a file to save");
+            assert_eq!(export.file_name, format!("relic-scene.{extension}"));
+            assert_eq!(export.bytes.len(), scene.selected().expect("copy").bytes);
+            assert!(scene.export("format").is_none(), "only the export control");
+            let built_in = shown(&scene, -1.0);
+
+            let file = Scratch::new(&export.file_name, &export.bytes);
+            scene.apply("import", ControlInput::File(&file.0));
+            assert!(scene.is_imported());
+            let status = scene.status().expect("an import outcome");
+            assert!(status.starts_with("Showing "), "{status}");
+            assert!(scene.controls().iter().any(|c| c.id == "reset"));
+
+            // The imported file shows what was exported, where it was, and round-trips again.
+            let imported = shown(&scene, -1.0);
+            assert_eq!(imported.0, 5);
+            assert!(imported.1.abs_diff_eq(built_in.1, 1e-3));
+            assert!(imported.2.abs_diff_eq(built_in.2, 1e-3));
+            assert_eq!(scene.selected().expect("re-export").meshes, 5);
+            assert_eq!(shown(&scene, 1.0).0, 5);
+            assert_eq!(
+                scene.export("export").expect("a file").file_name,
+                format!("relic-scene-export.{extension}")
+            );
+
+            scene.apply("reset", ControlInput::Action);
+            assert!(!scene.is_imported() && scene.status().is_none());
+            assert!(scene.controls().iter().all(|c| c.id != "reset"));
+            assert_eq!(shown(&scene, -1.0).0, 5);
+        }
+    }
+
+    #[test]
+    fn an_imported_scene_of_any_size_is_fitted_onto_its_pad() {
+        // A 40-unit box far from the origin, and a 2 cm one.
+        for (size, at) in [(40.0, Vec3::new(300.0, -80.0, 12.0)), (0.02, Vec3::ZERO)] {
+            let mut source = Scene::new();
+            source.add(
+                Mesh::new(
+                    BoxGeometry::new(size, size * 0.5, size),
+                    StandardMaterial::gold(),
+                )
+                .with_position(at),
+            );
+            let file = Scratch::new("box.glb", &GltfExporter::new().write_glb(&source));
+            let mut scene = GltfRoundTrip::new();
+            scene.apply("import", ControlInput::File(&file.0));
+            assert!(scene.is_imported(), "{:?}", scene.status());
+
+            for x_sign in [-1.0, 1.0] {
+                let (count, lo, hi) = shown(&scene, x_sign);
+                assert_eq!(count, 1);
+                assert!(lo.y.abs() < 1e-3, "stands on the pad, not at {}", lo.y);
+                let extent = hi - lo;
+                assert!(extent.cmple(FIT_BOX + 1e-3).all(), "{extent} overflows");
+                assert!(extent.max_element() > 1.0, "{extent} is too small to see");
+                let center = (lo + hi) * 0.5;
+                assert!((center.x - x_sign * PAD_X).abs() < 1e-3 && center.z.abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_shown_leaves_the_scene_as_it_was() {
+        let mut scene = GltfRoundTrip::new();
+        let controls = scene.controls();
+        let readouts = scene.readouts();
+        let meshes = scene.scene.meshes().len();
+
+        let garbage = Scratch::new("notes.glb", b"not a glTF file");
+        scene.apply("import", ControlInput::File(&garbage.0));
+        let status = scene.status().expect("a reason");
+        assert!(status.starts_with("Could not read notes.glb"), "{status}");
+        let directory = garbage.0.parent().expect("a scratch directory");
+        assert!(
+            !status.contains(&directory.display().to_string()),
+            "the status names the file, not where it is: {status}"
+        );
+
+        // Valid glTF with nothing to show.
+        let empty = Scratch::new("empty.glb", &GltfExporter::new().write_glb(&Scene::new()));
+        scene.apply("import", ControlInput::File(&empty.0));
+        let status = scene.status().expect("a reason");
+        assert!(status.contains("no meshes"), "{status}");
+
+        assert!(!scene.is_imported());
+        assert_eq!(scene.controls(), controls);
+        assert_eq!(scene.readouts(), readouts);
+        assert_eq!(scene.scene.meshes().len(), meshes);
     }
 }
