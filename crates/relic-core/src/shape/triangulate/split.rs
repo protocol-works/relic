@@ -46,10 +46,13 @@ impl Earcut {
         }
         self.split_work += ring.len() as u64;
 
-        // Stable, so the passes through one position stay in ring order.
+        // Stable, so the passes through one position stay in ring order. Adding zero turns
+        // `-0.0` into `0.0`: the two are one position, but `total_cmp` tells them apart.
         ring.sort_by(|&a, &b| {
             let ((ax, ay), (bx, by)) = (self.xy(a), self.xy(b));
-            ax.total_cmp(&bx).then(ay.total_cmp(&by))
+            (ax + 0.0)
+                .total_cmp(&(bx + 0.0))
+                .then((ay + 0.0).total_cmp(&(by + 0.0)))
         });
         let mut relinked = false;
         let mut spokes = Vec::new();
@@ -138,15 +141,20 @@ impl Earcut {
         }
         spokes.sort_by(|a, b| a.angle.total_cmp(&b.angle));
 
-        // Edges running along the same line have no order of their own. They are the two sides
-        // of a cut (a hole bridge) or of two regions sharing an edge: either way the interior
-        // ends at the entering one and begins again at the leaving one.
+        // Edges running along the same line have no order of their own. Two of them are the two
+        // sides of a cut (a hole bridge) or of two regions sharing an edge: either way the
+        // interior ends at the entering one and begins again at the leaving one. With three or
+        // more on one line (a hole bridged along an edge of the outline) nothing here says which
+        // belong together, so the point is left as it is for the diagonal search.
         let count = spokes.len();
         let mut from = 0;
         while from < count {
             let mut to = from + 1;
             while to < count && spokes[to - 1].overlaps(&spokes[to]) {
                 to += 1;
+            }
+            if to - from > 2 {
+                return;
             }
             spokes[from..to].sort_by_key(|spoke| spoke.leaving);
             from = to;

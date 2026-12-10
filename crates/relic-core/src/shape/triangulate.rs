@@ -12,15 +12,18 @@
 //! spiral band of 20 000 points takes well under a second with up to 50 turns but over half a
 //! minute with 200. Triangulate outlines like that off the frame loop.
 //!
-//! The last fallback ([`split`]) handles a ring no ear can be clipped from. A ring that touches
-//! itself at vertices without crossing (shapes joined corner to corner) is separated at those
-//! vertices in `O(n log n)`. Anything else needs a hunt for a diagonal to split along, which
-//! would be cubic, so it runs on a work budget linear in the point count
-//! ([`split_work_limit`]): a ring that still cannot be resolved when the budget runs out (only
-//! large self-crossing input gets there) is left partly untriangulated. The budget covers that
-//! hunt only. The ear-clipping passes before it stay quadratic on input that has no ears, so a
-//! self-crossing zig-zag of 20 000 points still takes about a second and one of 100 000 points
-//! half a minute.
+//! The last fallback ([`split`]) handles a ring no ear can be clipped from. Outlines and holes
+//! that keep clear of each other do not get there: a plate with thousands of separate holes is
+//! clipped by ears alone. A ring that touches itself at vertices without crossing (shapes joined
+//! corner to corner) is separated at those vertices in `O(n log n)`. Anything else (holes that
+//! touch the outline or each other in ways the separation cannot settle, forced points and
+//! edges in awkward places, self-crossing rings) needs a hunt for a diagonal to split along,
+//! which would be cubic, so it runs on a work budget linear in the point count
+//! ([`split_work_limit`]). A ring that still cannot be resolved when the budget runs out is left
+//! partly untriangulated; that takes input of that kind with well over a thousand points. The
+//! budget covers the hunt only. The ear-clipping passes before it stay quadratic on input that
+//! has no ears, so a self-crossing zig-zag of 20 000 points still takes about a second and one
+//! of 100 000 points half a minute.
 //!
 //! Unlike the reference algorithm, collinear boundary points are kept as triangle corners: every
 //! input edge then appears as exactly one triangle edge, so extruded walls weld to their caps
@@ -116,6 +119,7 @@ pub(super) fn triangulate_within(
         split_work: 0,
         split_work_limit,
         separated: false,
+        forced_points: Vec::new(),
     };
 
     let Some(mut outer) = earcut.linked_ring(contour, 0, true) else {
@@ -161,6 +165,8 @@ struct Earcut {
     /// Set while clipping rings that were separated at the points they pass more than once, so
     /// that no ring goes through that separation twice.
     separated: bool,
+    /// Source indices of the one-point holes, ascending.
+    forced_points: Vec<u32>,
 }
 
 /// Exact floating-point equality, intended: bridge and ring logic depends on coincident points.
@@ -447,17 +453,33 @@ impl Earcut {
         let (x0, x1) = (ax.min(bx).min(cx), ax.max(bx).max(cx));
         let (y0, y1) = (ay.min(by).min(cy), ay.max(by).max(cy));
 
-        // A reflex vertex inside (or on) the candidate triangle blocks the ear.
+        // A reflex vertex inside (or on) the candidate triangle blocks the ear. The exception is
+        // another copy of one of the triangle's own corners: the far side of a cut through that
+        // vertex (a hole bridge, or a split). It blocks only if the ring enters the triangle
+        // from there (see `enters_corner`); if it blocked always, a plate with many holes would
+        // run out of ears and fall back on the far slower search for a diagonal. One-point
+        // holes are left out of the exception: their two copies sit next to each other in the
+        // ring, with no edge between them to judge by.
         let blocks = |p: usize| -> bool {
             let (px, py) = self.xy(p);
-            p != a
-                && p != c
-                && px >= x0
-                && px <= x1
-                && py >= y0
-                && py <= y1
-                && point_in_triangle(ax, ay, bx, by, cx, cy, px, py)
-                && self.area(self.prev(p), p, self.next(p)) >= 0.0
+            if p == a || p == c || px < x0 || px > x1 || py < y0 || py > y1 {
+                return false;
+            }
+            let index = self.nodes[p].index;
+            let corner = if self.forced_points.binary_search(&index).is_ok() {
+                None
+            } else {
+                [(a, ear, c), (ear, c, a), (c, a, ear)]
+                    .into_iter()
+                    .find(|&(at, _, _)| self.nodes[at].index == index && self.same_position(at, p))
+            };
+            match corner {
+                Some((at, from, to)) => self.enters_corner(p, at, from, to),
+                None => {
+                    point_in_triangle(ax, ay, bx, by, cx, cy, px, py)
+                        && self.area(self.prev(p), p, self.next(p)) >= 0.0
+                }
+            }
         };
 
         let Some(grid) = self.grid else {
@@ -488,6 +510,28 @@ impl Earcut {
             cursor = self.nodes[p].next_z;
         }
         true
+    }
+
+    /// Whether the ring's pass through `p` blocks an ear whose triangle has a corner `at` at the
+    /// same position, with `from` and `to` the triangle's other corners in ring order.
+    ///
+    /// It does if one of the edges at `p` points strictly into the triangle. It also does if
+    /// the two edges run along the triangle's two sides: the triangle then fills everything the
+    /// pass leaves out, which is what the ear of a zero-area leftover (a path walked there and
+    /// back) looks like. An edge along one side only is the other face of a cut, such as a hole
+    /// bridge, and leaves the ear alone.
+    fn enters_corner(&self, p: usize, at: usize, from: usize, to: usize) -> bool {
+        let (x, y) = self.xy(at);
+        let along = |side: usize, towards: usize| -> bool {
+            let ((sx, sy), (tx, ty)) = (self.xy(side), self.xy(towards));
+            self.area(at, side, towards) == 0.0 && (sx - x) * (tx - x) + (sy - y) * (ty - y) > 0.0
+        };
+        let inside = |towards: usize| -> bool {
+            self.area(at, from, towards) < 0.0 && self.area(at, towards, to) < 0.0
+        };
+        let on_a_side = |towards: usize| along(from, towards) || along(to, towards);
+        let (prev, next) = (self.prev(p), self.next(p));
+        inside(prev) || inside(next) || (on_a_side(prev) && on_a_side(next))
     }
 
     /// Cuts off small local self-intersections by emitting the triangle across them.
@@ -529,6 +573,7 @@ impl Earcut {
             if let Some(list) = self.linked_ring(hole, offset, false) {
                 if list == self.next(list) {
                     self.nodes[list].steiner = true;
+                    self.forced_points.push(offset);
                 }
                 queue.push(self.leftmost(list));
             }

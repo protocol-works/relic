@@ -472,3 +472,142 @@ fn a_ring_running_twice_along_one_edge_terminates() {
         "covered {covered} of a 2 x 2 box"
     );
 }
+
+#[test]
+fn a_plate_with_many_holes_is_clipped_without_the_splitting_fallback() {
+    // 484 triangular holes of five sizes in a square plate; nothing touches anything. Every
+    // hole is stitched in through a bridge, so the ring passes each bridge end twice. If the
+    // far pass of a bridge blocked the ears next to it, no ear would be left long before the
+    // plate is done, and the hunt for diagonals that follows costs more than its budget on a
+    // plate this size: half the plate went missing.
+    let side = 22_usize;
+    let mut holes = Vec::new();
+    let mut open = 0.0;
+    for i in 0..side {
+        for j in 0..side {
+            let center = Vec2::new(i as f32, j as f32) * 4.0 + Vec2::splat(2.0);
+            let radius = 1.0 + 0.8 * ((i * 7 + j * 3) % 5) as f32 / 5.0;
+            let corner = |k: usize| center + Vec2::from_angle(k as f32 / 3.0 * TAU) * radius;
+            holes.push((0..3).map(corner).collect::<Vec<_>>());
+            open += 0.75 * 3.0_f32.sqrt() * radius * radius;
+        }
+    }
+    let width = side as f32 * 4.0;
+    let plate = [
+        Vec2::ZERO,
+        Vec2::new(width, 0.0),
+        Vec2::splat(width),
+        Vec2::new(0.0, width),
+    ];
+    let points = 4 + 3 * holes.len();
+
+    let (triangles, covered) = triangulate_valid(&plate, &holes);
+    assert_eq!(triangles.len(), points + 2 * holes.len() - 2);
+    assert_close(covered, width * width - open, 0.05);
+    let (_, work) = triangulate_within(&plate, &holes, split_work_limit(points));
+    assert_eq!(
+        work, 0,
+        "ear clipping alone finishes a plate of separate holes"
+    );
+}
+
+#[test]
+fn a_hole_bridged_along_an_outline_edge_stays_open() {
+    // Three holes stand with a corner on the bottom edge of the plate. The first is bridged to
+    // the outline along that edge, which puts three edges on one line at the point (2, 0):
+    // nothing there says which two are the faces of one cut, so the passes through that point
+    // must be left as they are. Paired up wrongly, the second hole was triangulated over.
+    let plate = [
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [4.0, 0.0],
+        [6.0, 0.0],
+        [8.0, 0.0],
+        [8.0, 8.0],
+        [0.0, 8.0],
+    ]
+    .map(Vec2::from);
+    let holes = [
+        [[1.0, 1.0], [2.0, 2.0], [2.0, 0.0]],
+        [[4.0, 0.0], [4.0, 2.0], [5.0, 1.0]],
+        [[6.0, 0.0], [6.0, 2.0], [7.0, 1.0]],
+    ]
+    .map(|hole| hole.map(Vec2::from).to_vec());
+    let (triangles, covered) = triangulate_valid(&plate, &holes);
+    assert_eq!(triangles.len(), 14);
+    assert_close(covered, 61.0, 1e-4);
+}
+
+#[test]
+fn points_differing_only_in_the_sign_of_zero_are_one_pinch() {
+    // Diamonds stacked corner to corner on the y axis, as mirroring one half of a shape
+    // produces them: the shared corners read `0.0` on the way up and `-0.0` on the way down.
+    let count = 200_usize;
+    let mut ring = Vec::new();
+    for i in 0..count {
+        ring.push(Vec2::new(0.0, 2.0 * i as f32));
+        ring.push(Vec2::new(1.0, 2.0 * i as f32 + 1.0));
+    }
+    ring.push(Vec2::new(0.0, 2.0 * count as f32));
+    for i in (0..count).rev() {
+        ring.push(Vec2::new(-1.0, 2.0 * i as f32 + 1.0));
+        if i > 0 {
+            ring.push(Vec2::new(-0.0, 2.0 * i as f32));
+        }
+    }
+    let (triangles, covered) = triangulate_valid(&ring, &[]);
+    assert_eq!(triangles.len(), 2 * count);
+    assert_close(covered, 2.0 * count as f32, 1e-2);
+}
+
+#[test]
+fn forced_points_and_edges_next_to_holes_are_covered_exactly_once() {
+    // A plate with a forced point, two forced edges and five holes. Two of the cuts that stitch
+    // them in meet other cuts at a shared vertex, so some ears there have another pass of the
+    // ring on one of their corners. Such a pass must block the ear when it runs into the
+    // triangle, and when it leaves nothing but the triangle open; either rule missing, a
+    // triangle is laid over a neighbor.
+    let plate = [
+        [0.0, 0.0],
+        [6.0, 0.0],
+        [12.0, 0.0],
+        [12.0, 6.0],
+        [12.0, 12.0],
+        [0.0, 12.0],
+    ]
+    .map(Vec2::from);
+    let holes: Vec<Vec<Vec2>> = [
+        vec![[1.0, 1.0]],
+        vec![[5.5, 0.5], [6.5, 3.5]],
+        vec![[10.5, 0.75], [10.75, 3.25], [8.5, 2.25]],
+        vec![[1.5, 5.75], [2.5, 5.75], [2.0, 6.5]],
+        vec![[7.0, 7.0], [5.0, 5.0]],
+        vec![[9.0, 6.75], [9.25, 5.0], [11.0, 5.25], [10.75, 7.0]],
+        vec![[1.5, 10.25], [2.0, 9.5], [2.5, 10.25]],
+        vec![[10.75, 10.25], [9.75, 10.75], [9.25, 9.75], [10.25, 9.25]],
+    ]
+    .into_iter()
+    .map(|hole| hole.into_iter().map(Vec2::from).collect())
+    .collect();
+    let (triangles, covered) = triangulate_valid(&plate, &holes);
+    assert_eq!(triangles.len(), 39);
+    assert_close(covered, 136.1875, 1e-4);
+}
+
+#[test]
+fn forced_points_stitched_through_each_other_keep_blocking_ears() {
+    // Four forced points, one of them stitched in through another. The two copies a cut leaves
+    // of a forced point sit side by side in the ring, so there is no edge between them to tell
+    // which way the cut runs: every copy has to block, or a triangle is laid across the point.
+    let plate = square(8.0);
+    let points = [
+        [5.018_671, 2.543_372_2],
+        [2.953_495_3, 6.376_545],
+        [4.705_328, 6.362_289_4],
+        [2.085_486, 3.200_480_2],
+    ]
+    .map(|point| vec![Vec2::from(point)]);
+    let (triangles, covered) = triangulate_valid(&plate, &points);
+    assert_eq!(triangles.len(), 10);
+    assert_close(covered, 64.0, 1e-4);
+}
