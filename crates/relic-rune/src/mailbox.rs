@@ -1,21 +1,50 @@
-//! Thread-local declarative 3D slot registry, input mailbox, and zero-copy anchor/hover cache
-//! connecting [`crate::RelicElExt`] view builders with [`crate::RelicCompositor`].
+//! Thread-local retained 3D slot registry, input mailbox, and zero-copy anchor/hover cache
+//! connecting [`crate::RelicElExt`] / [`crate::Canvas3d`] view builders with
+//! [`crate::RelicCompositor`].
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use relic::prelude::{
-    AnchorProjection, Camera, Cx3d, Key3d, NodeId, OrbitSpec, RenderStats, Scene, SceneView, Vec2,
-    Vec3,
+    AnchorProjection, BackgroundClickHandler, Camera, Cx3d, HitHandler, HoverChangeHandler, Key3d,
+    OrbitSpec, RenderStats, Scene, Vec2, Vec3,
 };
 use relic::render::PostProcessConfig;
 
-/// Base mark offset (`"RL"` prefix) reserved for automatic declarative `.with_scene3d` slots so
-/// generated marks never collide with low manual `rune::effect(1..)` marks in hybrid apps.
+/// Base mark offset (`"RL"` prefix) reserved for automatic retained `.with_scene3d` / `canvas3d`
+/// slots so generated marks never collide with low manual `rune::effect(1..)` marks in hybrid apps.
 const AUTO_SLOT_BASE: u32 = 0x524C_0001;
 
-pub(crate) type SceneBuildFn<S> = Box<dyn Fn(&S, &mut Cx3d<'_>) -> SceneView<S>>;
+pub(crate) type SceneInitFn = Box<dyn Fn(&mut Cx3d<'_>)>;
+pub(crate) type SceneSyncFn<S> = Box<dyn Fn(&S, &mut Cx3d<'_>)>;
+
+/// Authored configuration for a retained 3D viewport slot registered during a Rune `view()` pass.
+pub(crate) struct SceneSlotSpec<S: 'static> {
+    pub(crate) orbit: Option<OrbitSpec>,
+    pub(crate) postfx_override: Option<Option<PostProcessConfig>>,
+    pub(crate) init: Option<SceneInitFn>,
+    pub(crate) sync: Option<SceneSyncFn<S>>,
+    pub(crate) on_click: Option<HitHandler<S>>,
+    pub(crate) on_background_click: Option<BackgroundClickHandler<S>>,
+    pub(crate) on_hover: Option<HitHandler<S>>,
+    pub(crate) on_hover_change: Option<HoverChangeHandler<S>>,
+}
+
+impl<S: 'static> Default for SceneSlotSpec<S> {
+    fn default() -> Self {
+        Self {
+            orbit: None,
+            postfx_override: None,
+            init: None,
+            sync: None,
+            on_click: None,
+            on_background_click: None,
+            on_hover: None,
+            on_hover_change: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SlotInput {
@@ -27,25 +56,26 @@ pub(crate) enum SlotInput {
     Zoom { factor: f32 },
 }
 
-pub(crate) struct TypedBuilderBox<S: 'static> {
-    pub(crate) build: SceneBuildFn<S>,
-}
-
+/// Zero-copy lent [`Scene`] snapshot (carrying its native `Key3d ↔ NodeId` table with zero
+/// `HashMap` cloning) used by [`scene_anchor`] and [`scene_window_anchor`].
 pub(crate) struct AnchorSnapshot {
     pub(crate) scene: Scene,
     pub(crate) camera: Camera,
     pub(crate) viewport_origin: Vec2,
     pub(crate) viewport_size: Vec2,
-    pub(crate) key_to_node: HashMap<Key3d, NodeId>,
 }
 
 #[derive(Default)]
 struct SlotMailboxEntry {
     key: Option<Key3d>,
-    erased_builder: Option<Box<dyn Any>>,
-    canvas_orbit: Option<OrbitSpec>,
-    postfx_override: Option<Option<PostProcessConfig>>,
+    erased_spec: Option<Box<dyn Any>>,
+    view_dirty: bool,
+    el_postfx_override: Option<Option<PostProcessConfig>>,
+    ui_observes_hover: bool,
+    host_observes_hover: bool,
+    ui_queries_3d_projection: bool,
     inputs: Vec<SlotInput>,
+    hovered_any: bool,
     hovered_chain: Vec<Key3d>,
     stats: RenderStats,
     anchor: Option<AnchorSnapshot>,
@@ -87,9 +117,9 @@ thread_local! {
     static MAILBOX: RefCell<SlotMailbox> = RefCell::new(SlotMailbox::default());
 }
 
-/// Returns `true` when `slot` lies inside the automatic declarative `.with_scene3d` mark range.
+/// Returns `true` when `slot` lies inside the automatic retained `.with_scene3d` mark range.
 #[inline]
-pub(crate) const fn is_declarative_slot(slot: u32) -> bool {
+pub(crate) const fn is_retained_slot(slot: u32) -> bool {
     slot >= AUTO_SLOT_BASE
 }
 
@@ -103,40 +133,25 @@ pub(crate) fn lookup_slot_key(key: &Key3d) -> Option<u32> {
     MAILBOX.with(|m| m.borrow().key_to_slot.get(key).copied())
 }
 
-/// Registers the latest declarative `SceneView<S>` builder closure for `slot` during a Rune 2D
-/// `view()` pass.
-pub(crate) fn register_slot_builder<S: 'static>(
+/// Registers the latest retained [`SceneSlotSpec<S>`] for `slot` during a Rune 2D `view()` pass.
+/// Returns `(hovered_any, hover_observer_active)` for cursor selection and pointer-move wiring.
+pub(crate) fn register_slot_scene<S: 'static>(
     slot: u32,
     key: Key3d,
-    build: SceneBuildFn<S>,
-) -> bool {
+    spec: SceneSlotSpec<S>,
+) -> (bool, bool) {
+    let spec_has_hover = spec.on_hover.is_some() || spec.on_hover_change.is_some();
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         mb.last_registered_slot = Some(slot);
         let entry = mb.entries.entry(slot).or_default();
         entry.key = Some(key);
-        entry.canvas_orbit = None;
-        entry.postfx_override = None;
-        entry.erased_builder = Some(Box::new(TypedBuilderBox { build }));
-        !entry.hovered_chain.is_empty()
+        entry.el_postfx_override = None;
+        entry.erased_spec = Some(Box::new(spec));
+        entry.view_dirty = true;
+        let hover_active = spec_has_hover || entry.host_observes_hover || entry.ui_observes_hover;
+        (entry.hovered_any, hover_active)
     })
-}
-
-/// Configures an explicit [`OrbitSpec`] on `slot` from [`crate::Canvas3d`].
-pub(crate) fn set_slot_canvas_orbit(slot: u32, spec: OrbitSpec) {
-    MAILBOX.with(|m| {
-        let mut mb = m.borrow_mut();
-        mb.entries.entry(slot).or_default().canvas_orbit = Some(spec);
-    });
-}
-
-/// Configures an explicit per-slot [`PostProcessConfig`] override (`Some(None)` disables HDR
-/// post-processing on `slot`).
-pub(crate) fn set_slot_postfx_override(slot: u32, postfx: Option<PostProcessConfig>) {
-    MAILBOX.with(|m| {
-        let mut mb = m.borrow_mut();
-        mb.entries.entry(slot).or_default().postfx_override = Some(postfx);
-    });
 }
 
 /// Sets a post-processing override on the most recently registered `.with_scene3d` slot on the
@@ -145,7 +160,7 @@ pub(crate) fn set_last_registered_slot_postfx(postfx: Option<PostProcessConfig>)
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         if let Some(slot) = mb.last_registered_slot {
-            mb.entries.entry(slot).or_default().postfx_override = Some(postfx);
+            mb.entries.entry(slot).or_default().el_postfx_override = Some(postfx);
         }
     });
 }
@@ -155,10 +170,16 @@ pub(crate) fn push_slot_input(slot: u32, input: SlotInput) {
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         let entry = mb.entries.entry(slot).or_default();
-        // Coalesce consecutive PointerLeave events to keep idle queues bounded.
+        // Coalesce consecutive PointerLeave or PointerMove events to keep queues bounded.
         if matches!(input, SlotInput::PointerLeave)
             && matches!(entry.inputs.last(), Some(SlotInput::PointerLeave))
         {
+            return;
+        }
+        if matches!(input, SlotInput::PointerMove { .. })
+            && let Some(last @ SlotInput::PointerMove { .. }) = entry.inputs.last_mut()
+        {
+            *last = input;
             return;
         }
         entry.inputs.push(input);
@@ -171,9 +192,7 @@ pub(crate) fn broadcast_occluder_hover_clear() {
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         for entry in mb.entries.values_mut() {
-            if !entry.hovered_chain.is_empty()
-                && !matches!(entry.inputs.last(), Some(SlotInput::PointerLeave))
-            {
+            if entry.hovered_any && !matches!(entry.inputs.last(), Some(SlotInput::PointerLeave)) {
                 entry.inputs.push(SlotInput::PointerLeave);
             }
         }
@@ -181,62 +200,114 @@ pub(crate) fn broadcast_occluder_hover_clear() {
 }
 
 pub(crate) struct PulledSlotFrame<S: 'static> {
-    pub(crate) builder: Option<SceneBuildFn<S>>,
-    pub(crate) canvas_orbit: Option<OrbitSpec>,
-    pub(crate) postfx_override: Option<Option<PostProcessConfig>>,
+    pub(crate) spec: Option<SceneSlotSpec<S>>,
+    pub(crate) view_dirty: bool,
+    pub(crate) el_postfx_override: Option<Option<PostProcessConfig>>,
+    pub(crate) ui_observes_hover: bool,
+    pub(crate) ui_queries_3d_projection: bool,
     pub(crate) inputs: Vec<SlotInput>,
     pub(crate) returned_scene: Option<Scene>,
 }
 
-/// Drains pending builder, configuration overrides, queued inputs, and any previously lent
+/// Drains pending slot registration, queued inputs, UI observation flags, and any previously lent
 /// [`Scene`] for `slot`.
 pub(crate) fn pull_slot_frame<S: 'static>(slot: u32) -> PulledSlotFrame<S> {
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         let Some(entry) = mb.entries.get_mut(&slot) else {
             return PulledSlotFrame {
-                builder: None,
-                canvas_orbit: None,
-                postfx_override: None,
+                spec: None,
+                view_dirty: false,
+                el_postfx_override: None,
+                ui_observes_hover: false,
+                ui_queries_3d_projection: false,
                 inputs: Vec::new(),
                 returned_scene: None,
             };
         };
-        let builder = entry
-            .erased_builder
+        let spec = entry
+            .erased_spec
             .take()
-            .and_then(|b| b.downcast::<TypedBuilderBox<S>>().ok())
-            .map(|boxed| boxed.build);
+            .and_then(|b| b.downcast::<SceneSlotSpec<S>>().ok())
+            .map(|boxed| *boxed);
+        let view_dirty = std::mem::take(&mut entry.view_dirty);
+        let ui_observes_hover = entry.ui_observes_hover;
+        let ui_queries_3d_projection = entry.ui_queries_3d_projection;
+        if view_dirty {
+            entry.ui_observes_hover = false;
+            entry.ui_queries_3d_projection = false;
+        }
         let returned_scene = entry.anchor.take().map(|snap| snap.scene);
         PulledSlotFrame {
-            builder,
-            canvas_orbit: entry.canvas_orbit,
-            postfx_override: entry.postfx_override,
+            spec,
+            view_dirty,
+            el_postfx_override: entry.el_postfx_override,
+            ui_observes_hover,
+            ui_queries_3d_projection,
             inputs: std::mem::take(&mut entry.inputs),
             returned_scene,
         }
     })
 }
 
-/// Publishes the latest reconciled [`Scene`] (via zero-copy swap), active [`Camera`], key map,
-/// hovered key chain, and [`RenderStats`] for `slot` so 2D UI queries (`scene_anchor`,
-/// `scene_is_hovered`, `scene_stats`) observe exact current-frame 3D state.
+/// Drains only the updated [`SceneSlotSpec<S>`] and UI query flags produced by the compositor's own
+/// same-frame `needs_ui_sync` `rt.frame(0.0)` layout pass, leaving the lent [`Scene`] intact and
+/// resetting `view_dirty` so subsequent pure orbit frames skip `.sync`.
+pub(crate) fn pull_ui_sync_registration<S: 'static>(
+    slot: u32,
+) -> (
+    Option<SceneSlotSpec<S>>,
+    Option<Option<PostProcessConfig>>,
+    bool,
+    bool,
+) {
+    MAILBOX.with(|m| {
+        let mut mb = m.borrow_mut();
+        let Some(entry) = mb.entries.get_mut(&slot) else {
+            return (None, None, false, false);
+        };
+        let spec = entry
+            .erased_spec
+            .take()
+            .and_then(|b| b.downcast::<SceneSlotSpec<S>>().ok())
+            .map(|boxed| *boxed);
+        entry.view_dirty = false;
+        let obs_hover = std::mem::take(&mut entry.ui_observes_hover);
+        let queries_proj = std::mem::take(&mut entry.ui_queries_3d_projection);
+        (spec, entry.el_postfx_override, obs_hover, queries_proj)
+    })
+}
+
+/// Publishes the latest retained [`Scene`] (via zero-copy `std::mem::swap`, carrying its native
+/// `Key3d ↔ NodeId` index with zero `HashMap` cloning), active [`Camera`], hovered key chain, and
+/// [`RenderStats`] for `slot` so 2D UI queries (`scene_anchor`, `scene_is_hovered`, `scene_stats`)
+/// observe exact current-frame 3D state.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slot snapshot packs lent scene, camera, viewport rect, hover state, and optional stats"
+)]
 pub(crate) fn publish_slot_snapshot(
     slot: u32,
-    reconciler_scene: &mut Scene,
+    host_scene: &mut Scene,
     camera: Camera,
     viewport_origin: Vec2,
     viewport_size: Vec2,
-    key_to_node: HashMap<Key3d, NodeId>,
-    hovered_chain: Vec<Key3d>,
+    hovered_any: bool,
+    host_observes_hover: bool,
+    hovered_chain: &[Key3d],
     stats: Option<RenderStats>,
 ) {
     let mut lent_scene = Scene::new();
-    std::mem::swap(&mut lent_scene, reconciler_scene);
+    std::mem::swap(&mut lent_scene, host_scene);
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         let entry = mb.entries.entry(slot).or_default();
-        entry.hovered_chain = hovered_chain;
+        entry.hovered_any = hovered_any;
+        entry.host_observes_hover = host_observes_hover;
+        if entry.hovered_chain.as_slice() != hovered_chain {
+            entry.hovered_chain.clear();
+            entry.hovered_chain.extend_from_slice(hovered_chain);
+        }
         if let Some(st) = stats {
             entry.stats = st;
         }
@@ -245,7 +316,6 @@ pub(crate) fn publish_slot_snapshot(
             camera,
             viewport_origin,
             viewport_size,
-            key_to_node,
         });
     });
 }
@@ -258,7 +328,12 @@ pub(crate) fn clear_slots_runtime_state(slots: impl IntoIterator<Item = u32>) {
         for slot in slots {
             if let Some(entry) = mb.entries.get_mut(&slot) {
                 entry.inputs.clear();
+                entry.hovered_any = false;
+                entry.host_observes_hover = false;
                 entry.hovered_chain.clear();
+                entry.view_dirty = false;
+                entry.ui_observes_hover = false;
+                entry.ui_queries_3d_projection = false;
                 entry.stats = RenderStats::default();
                 entry.anchor = None;
             }
@@ -266,9 +341,28 @@ pub(crate) fn clear_slots_runtime_state(slots: impl IntoIterator<Item = u32>) {
     });
 }
 
+/// Prunes evicted long-unmounted slots completely from the thread-local mailbox (both `entries`
+/// and `key_to_slot`) so dynamic viewports never leak memory.
+pub(crate) fn prune_evicted_slots(slots: impl IntoIterator<Item = u32>) {
+    let _ = MAILBOX.try_with(|m| {
+        let mut mb = m.borrow_mut();
+        for slot in slots {
+            if let Some(removed) = mb.entries.remove(&slot)
+                && let Some(key) = removed.key
+                && mb.key_to_slot.get(&key) == Some(&slot)
+            {
+                mb.key_to_slot.remove(&key);
+            }
+            if mb.last_registered_slot == Some(slot) {
+                mb.last_registered_slot = None;
+            }
+        }
+    });
+}
+
 /// Projects `local_offset` in `node_key`'s local space into 2D logical `[x, y]` coordinates inside
-/// the declarative 3D viewport identified by `viewport_key` (including depth-tested occlusion
-/// against opaque 3D geometry).
+/// the retained 3D viewport identified by `viewport_key` (including depth-tested occlusion against
+/// opaque 3D geometry).
 ///
 /// For full-bleed viewports at `(0, 0)`, viewport-local coordinates match window coordinates; use
 /// [`scene_window_anchor`] when pinning a root-level overlay above a split-pane viewport offset
@@ -282,12 +376,13 @@ pub fn scene_anchor(
     let n_key = node_key.into();
     let slot = lookup_slot_key(&vp_key)?;
     MAILBOX.with(|m| {
-        let mb = m.borrow();
-        let snap = mb.entries.get(&slot)?.anchor.as_ref()?;
-        let &node = snap.key_to_node.get(&n_key)?;
-        snap.scene.project_node_anchor(
+        let mut mb = m.borrow_mut();
+        let entry = mb.entries.get_mut(&slot)?;
+        entry.ui_queries_3d_projection = true;
+        let snap = entry.anchor.as_ref()?;
+        snap.scene.project_key_anchor(
             &snap.camera,
-            node,
+            n_key,
             local_offset,
             snap.viewport_size.x,
             snap.viewport_size.y,
@@ -307,12 +402,13 @@ pub fn scene_window_anchor(
     let n_key = node_key.into();
     let slot = lookup_slot_key(&vp_key)?;
     MAILBOX.with(|m| {
-        let mb = m.borrow();
-        let snap = mb.entries.get(&slot)?.anchor.as_ref()?;
-        let &node = snap.key_to_node.get(&n_key)?;
-        let mut proj = snap.scene.project_node_anchor(
+        let mut mb = m.borrow_mut();
+        let entry = mb.entries.get_mut(&slot)?;
+        entry.ui_queries_3d_projection = true;
+        let snap = entry.anchor.as_ref()?;
+        let mut proj = snap.scene.project_key_anchor(
             &snap.camera,
-            node,
+            n_key,
             local_offset,
             snap.viewport_size.x,
             snap.viewport_size.y,
@@ -323,8 +419,11 @@ pub fn scene_window_anchor(
     })
 }
 
-/// Returns `true` if `node_key` (or a pickable descendant inside its `group3d` subtree) is
-/// currently hovered inside the declarative 3D viewport `viewport_key`.
+/// Returns `true` if `node_key` (or a pickable descendant inside its group subtree) is currently
+/// hovered inside the retained 3D viewport `viewport_key`.
+///
+/// Calling this function marks the slot as observing hover state so `RelicCompositor` enables
+/// pointer hover picking automatically.
 pub fn scene_is_hovered(viewport_key: impl Into<Key3d>, node_key: impl Into<Key3d>) -> bool {
     let vp_key = viewport_key.into();
     let n_key = node_key.into();
@@ -332,23 +431,27 @@ pub fn scene_is_hovered(viewport_key: impl Into<Key3d>, node_key: impl Into<Key3
         return false;
     };
     MAILBOX.with(|m| {
-        let mb = m.borrow();
-        mb.entries
-            .get(&slot)
-            .is_some_and(|e| e.hovered_chain.contains(&n_key))
+        let mut mb = m.borrow_mut();
+        let Some(entry) = mb.entries.get_mut(&slot) else {
+            return false;
+        };
+        entry.ui_observes_hover = true;
+        entry.hovered_chain.contains(&n_key)
     })
 }
 
-/// Latest GPU [`RenderStats`] recorded for the declarative 3D viewport `viewport_key`.
+/// Latest GPU [`RenderStats`] recorded for the retained 3D viewport `viewport_key`.
 pub fn scene_stats(viewport_key: impl Into<Key3d>) -> RenderStats {
     let vp_key = viewport_key.into();
     let Some(slot) = lookup_slot_key(&vp_key) else {
         return RenderStats::default();
     };
     MAILBOX.with(|m| {
-        let mb = m.borrow();
-        mb.entries
-            .get(&slot)
-            .map_or_else(RenderStats::default, |e| e.stats)
+        let mut mb = m.borrow_mut();
+        let Some(entry) = mb.entries.get_mut(&slot) else {
+            return RenderStats::default();
+        };
+        entry.ui_queries_3d_projection = true;
+        entry.stats
     })
 }

@@ -1,9 +1,10 @@
 //! High-level Three.js-style [`Scene`], [`Group`], [`Mesh`], [`SkinnedMesh`], [`Sprite`],
 //! [`LineSegments`], [`Points`], and [`RibbonCurve`] containers built on [`SceneGraph`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
@@ -15,10 +16,14 @@ use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
     SpotLight, StandardMaterial,
 };
-use crate::raycast::{Aabb, Collider, ColliderShape, RayHit, Raycaster, raycast_aabb};
+use crate::raycast::{Aabb, Collider, ColliderShape, RayHit, Raycaster};
 use crate::scene::{NodeId, SceneGraph, Transform};
-use crate::skin::{MorphTarget, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices};
+use crate::skin::{
+    MorphTarget, SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas, evaluate_morph_vertices,
+    morph_padding,
+};
 use crate::texture::{Texture2D, TextureId};
+use crate::view::Key3d;
 
 /// Handle to a transform group node in a [`Scene`] (alias for [`NodeId`]).
 pub type Group = NodeId;
@@ -209,9 +214,21 @@ pub struct MeshEntry {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this mesh.
     pub frustum_culled: bool,
+    pub(crate) morph_max_deltas: Arc<[Vec3]>,
 }
 
 impl MeshEntry {
+    /// Conservative local-space [`Aabb`] padded by active morph-target displacements in
+    /// `O(targets)` without running per-vertex morph evaluation.
+    pub(crate) fn coarse_local_aabb(&self) -> Option<Aabb> {
+        let mut aabb = self.geometry.local_aabb()?;
+        let pad = morph_padding(&self.morph_max_deltas, &self.morph_weights);
+        if pad != Vec3::ZERO {
+            aabb = Aabb::new(aabb.min - pad, aabb.max + pad);
+        }
+        Some(aabb)
+    }
+
     /// Effective double-sided flag (`shader.double_sided` when a shader is present, else `material.double_sided`).
     #[inline]
     pub fn is_double_sided(&self) -> bool {
@@ -249,12 +266,22 @@ impl MeshEntry {
     }
 }
 
+mod keyed;
 mod primitives;
+mod query;
 mod vat;
 
+use keyed::NodeAttachment;
+pub use keyed::NodeMut;
 pub use primitives::{
     LineEntry, LineSegments, LineVertexData, Points, PointsEntry, PointsMaterial, RibbonCurve,
     Sprite, SpriteEntry,
+};
+use query::{
+    apply_morph_weights_update, exact_geometry_world_aabb, exact_mesh_world_aabb,
+    is_mesh_entry_opaque, is_node_or_descendant, pierces_local_aabb_closer,
+    pierces_local_aabb_within, push_geometry_collider, raycast_geometry_entry,
+    raycast_morphed_mesh_entry,
 };
 pub use vat::{VatMesh, VatMeshEntry, VatSource};
 
@@ -294,6 +321,9 @@ pub struct Scene {
     spot_lights: Vec<SpotLight>,
     outlined_nodes: Vec<NodeId>,
     removed_morph_epoch: u64,
+    pub(crate) key_to_node: HashMap<Key3d, NodeId>,
+    pub(crate) node_to_key: HashMap<NodeId, Key3d>,
+    pub(crate) node_attachments: Vec<Option<NodeAttachment>>,
     /// **Linear** RGB background clear color.
     pub background: [f32; 3],
     /// Ambient fill light.
@@ -339,6 +369,9 @@ impl Scene {
             spot_lights: Vec::new(),
             outlined_nodes: Vec::new(),
             removed_morph_epoch: 0,
+            key_to_node: HashMap::new(),
+            node_to_key: HashMap::new(),
+            node_attachments: Vec::new(),
             background: srgb_to_linear(hex_rgb(0x07080b)),
             ambient_light: AmbientLight::default(),
             hemisphere_light: None,
@@ -567,6 +600,8 @@ impl Scene {
         } else {
             0
         };
+        let morph_max_deltas = compute_morph_max_deltas(&mesh.morph_targets);
+        let idx = self.meshes.len();
         self.meshes.push(MeshEntry {
             node,
             geometry: mesh.geometry,
@@ -579,75 +614,27 @@ impl Scene {
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
+            morph_max_deltas,
         });
+        self.set_node_attachment(node, Some(NodeAttachment::Mesh(idx)));
     }
 
-    pub(crate) fn update_mesh_on_node(&mut self, node: NodeId, mut mesh: Mesh) -> bool {
-        let Some(entry) = self.meshes.iter_mut().find(|m| m.node == node) else {
-            return false;
-        };
-        if !mesh.morph_targets.is_empty() {
-            mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
-        }
-        let targets_same = Arc::ptr_eq(&entry.morph_targets, &mesh.morph_targets)
-            || entry.morph_targets == mesh.morph_targets;
-        let geom_same = entry.geometry == mesh.geometry;
-        entry.geometry = mesh.geometry;
-        entry.material = mesh.material;
-        entry.shader = mesh.shader;
-        entry.pickable = mesh.pickable;
-        entry.cast_shadow = mesh.cast_shadow;
-        entry.receive_shadow = mesh.receive_shadow;
-        entry.frustum_culled = mesh.frustum_culled;
-        if !targets_same {
-            entry.morph_targets = mesh.morph_targets;
-            entry.morph_generation = entry.morph_generation.wrapping_add(1);
-        } else if !geom_same && !entry.morph_targets.is_empty() {
-            entry.morph_generation = entry.morph_generation.wrapping_add(1);
-        }
-        apply_morph_weights_update(
-            entry.morph_targets.len(),
-            &mut entry.morph_weights,
-            &mesh.morph_weights,
-            &mut entry.morph_generation,
-        );
-        true
-    }
-
-    /// Removes `id` from the scene graph along with any attached [`MeshEntry`],
-    /// [`SkinnedMeshEntry`], [`LodEntry`], [`SpriteEntry`], [`LineEntry`], [`PointsEntry`], and
-    /// selection outline entry.
+    /// Removes `id` and all of its descendants from the scene graph along with any attached
+    /// [`MeshEntry`], [`SkinnedMeshEntry`], [`VatMeshEntry`], [`LodEntry`], [`SpriteEntry`],
+    /// [`LineEntry`], [`PointsEntry`], selection outline entries, and [`Key3d`] bindings.
     ///
-    /// Direct children of `id` remain in the scene detached as root nodes. Returns `false` if `id`
-    /// is unknown or was already removed.
+    /// Returns `false` if `id` is unknown or was already removed.
     pub fn remove_node(&mut self, id: NodeId) -> bool {
-        if !self.graph.remove(id) {
+        if self.graph.node(id).is_none() {
             return false;
         }
-        let mut max_removed_morph = None;
-        self.meshes.retain(|m| {
-            if m.node == id {
-                if !m.morph_targets.is_empty() {
-                    max_removed_morph = Some(
-                        max_removed_morph
-                            .map_or(m.morph_generation, |cur: u64| cur.max(m.morph_generation)),
-                    );
-                }
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(epoch) = max_removed_morph {
-            self.removed_morph_epoch = self.removed_morph_epoch.max(epoch).wrapping_add(1).max(1);
+        if !self.graph.has_children(id) {
+            return self.remove_single_node_inner(id);
         }
-        self.skinned_meshes.retain(|s| s.node != id);
-        self.vat_meshes.retain(|v| v.node != id);
-        self.lods.retain(|l| l.node != id);
-        self.sprites.retain(|s| s.node != id);
-        self.lines.retain(|l| l.node != id);
-        self.points.retain(|p| p.node != id);
-        let _ = self.remove_outlined_node(id);
+        let subtree = self.graph.subtree_nodes(id);
+        for nid in subtree.into_iter().rev() {
+            self.remove_single_node_inner(nid);
+        }
         true
     }
 
@@ -670,25 +657,11 @@ impl Scene {
         node
     }
 
-    pub(crate) fn attach_skinned_mesh_on_node(&mut self, node: NodeId, mut mesh: SkinnedMesh) {
-        if !mesh.morph_targets.is_empty() {
-            mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
-        }
-        self.skinned_meshes.push(SkinnedMeshEntry {
-            node,
-            base_mesh: mesh.base_mesh,
-            joints: mesh.joints,
-            weights: mesh.weights,
-            morph_targets: mesh.morph_targets,
-            morph_weights: mesh.morph_weights,
-            morph_generation: 0,
-            skeleton: mesh.skeleton,
-            material: mesh.material,
-            cast_shadow: mesh.cast_shadow,
-            receive_shadow: mesh.receive_shadow,
-            pickable: mesh.pickable,
-            frustum_culled: mesh.frustum_culled,
-        });
+    pub(crate) fn attach_skinned_mesh_on_node(&mut self, node: NodeId, mesh: SkinnedMesh) {
+        let idx = self.skinned_meshes.len();
+        self.skinned_meshes
+            .push(SkinnedMeshEntry::from_skinned(node, mesh));
+        self.set_node_attachment(node, Some(NodeAttachment::SkinnedMesh(idx)));
     }
 
     /// Registered skinned meshes.
@@ -696,18 +669,29 @@ impl Scene {
         &self.skinned_meshes
     }
 
-    /// Looks up the [`SkinnedMeshEntry`] attached to `id`.
+    /// Looks up the [`SkinnedMeshEntry`] attached to `id` in `O(1)`.
     pub fn skinned_mesh(&self, id: NodeId) -> Option<&SkinnedMeshEntry> {
-        self.skinned_meshes.iter().find(|s| s.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::SkinnedMesh(i)) => self.skinned_meshes.get(i),
+            _ => None,
+        }
     }
 
-    /// Mutable access to the [`SkinnedMeshEntry`] attached to `id`.
+    /// Mutable access to the [`SkinnedMeshEntry`] attached to `id` in `O(1)`.
     pub fn skinned_mesh_mut(&mut self, id: NodeId) -> Option<&mut SkinnedMeshEntry> {
-        self.skinned_meshes.iter_mut().find(|s| s.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::SkinnedMesh(i)) => self.skinned_meshes.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Removes all [`SkinnedMeshEntry`] attachments (preserving vector capacity).
     pub fn clear_skinned_meshes(&mut self) {
+        for s in &self.skinned_meshes {
+            if let Some(slot) = self.node_attachments.get_mut(s.node.index()) {
+                *slot = None;
+            }
+        }
         self.skinned_meshes.clear();
     }
 
@@ -729,6 +713,7 @@ impl Scene {
         if mesh.outlined {
             self.add_outlined_node(node);
         }
+        let idx = self.vat_meshes.len();
         self.vat_meshes.push(VatMeshEntry {
             node,
             source: mesh.source,
@@ -741,6 +726,7 @@ impl Scene {
             frustum_culled: mesh.frustum_culled,
             outlined: mesh.outlined,
         });
+        self.set_node_attachment(node, Some(NodeAttachment::VatMesh(idx)));
         node
     }
 
@@ -749,18 +735,29 @@ impl Scene {
         &self.vat_meshes
     }
 
-    /// Looks up the [`VatMeshEntry`] attached to `id`.
+    /// Looks up the [`VatMeshEntry`] attached to `id` in `O(1)`.
     pub fn vat_mesh(&self, id: NodeId) -> Option<&VatMeshEntry> {
-        self.vat_meshes.iter().find(|v| v.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::VatMesh(i)) => self.vat_meshes.get(i),
+            _ => None,
+        }
     }
 
-    /// Mutable access to the [`VatMeshEntry`] attached to `id`.
+    /// Mutable access to the [`VatMeshEntry`] attached to `id` in `O(1)`.
     pub fn vat_mesh_mut(&mut self, id: NodeId) -> Option<&mut VatMeshEntry> {
-        self.vat_meshes.iter_mut().find(|v| v.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::VatMesh(i)) => self.vat_meshes.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Removes all [`VatMeshEntry`] attachments (preserving vector capacity).
     pub fn clear_vat_meshes(&mut self) {
+        for v in &self.vat_meshes {
+            if let Some(slot) = self.node_attachments.get_mut(v.node.index()) {
+                *slot = None;
+            }
+        }
         self.vat_meshes.clear();
     }
 
@@ -779,7 +776,9 @@ impl Scene {
             Some(p) => self.graph.add_child(p, &lod.name, lod.transform),
             None => self.graph.add_root(&lod.name, lod.transform),
         };
+        let idx = self.lods.len();
         self.lods.push(lod.into_entry(node));
+        self.set_node_attachment(node, Some(NodeAttachment::Lod(idx)));
         node
     }
 
@@ -788,18 +787,29 @@ impl Scene {
         &self.lods
     }
 
-    /// Looks up the [`LodEntry`] attached to `id`.
+    /// Looks up the [`LodEntry`] attached to `id` in `O(1)`.
     pub fn lod(&self, id: NodeId) -> Option<&LodEntry> {
-        self.lods.iter().find(|l| l.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Lod(i)) => self.lods.get(i),
+            _ => None,
+        }
     }
 
-    /// Mutable access to the [`LodEntry`] attached to `id`.
+    /// Mutable access to the [`LodEntry`] attached to `id` in `O(1)`.
     pub fn lod_mut(&mut self, id: NodeId) -> Option<&mut LodEntry> {
-        self.lods.iter_mut().find(|l| l.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Lod(i)) => self.lods.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Removes all [`LodEntry`] attachments (preserving vector capacity).
     pub fn clear_lods(&mut self) {
+        for l in &self.lods {
+            if let Some(slot) = self.node_attachments.get_mut(l.node.index()) {
+                *slot = None;
+            }
+        }
         self.lods.clear();
     }
 
@@ -818,6 +828,7 @@ impl Scene {
             Some(p) => self.graph.add_child(p, sprite.name, sprite.transform),
             None => self.graph.add_root(sprite.name, sprite.transform),
         };
+        let idx = self.sprites.len();
         self.sprites.push(SpriteEntry {
             node,
             size: sprite.size,
@@ -831,6 +842,7 @@ impl Scene {
             pickable: sprite.pickable,
             frustum_culled: sprite.frustum_culled,
         });
+        self.set_node_attachment(node, Some(NodeAttachment::Sprite(idx)));
         node
     }
 
@@ -839,13 +851,21 @@ impl Scene {
         &self.sprites
     }
 
-    /// Mutable access to the [`SpriteEntry`] attached to `id`.
+    /// Mutable access to the [`SpriteEntry`] attached to `id` in `O(1)`.
     pub fn sprite_mut(&mut self, id: NodeId) -> Option<&mut SpriteEntry> {
-        self.sprites.iter_mut().find(|s| s.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Sprite(i)) => self.sprites.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Removes all [`SpriteEntry`] attachments (preserving vector capacity).
     pub fn clear_sprites(&mut self) {
+        for s in &self.sprites {
+            if let Some(slot) = self.node_attachments.get_mut(s.node.index()) {
+                *slot = None;
+            }
+        }
         self.sprites.clear();
     }
 
@@ -866,12 +886,14 @@ impl Scene {
         };
         let even_len = lines.vertices.len() & !1;
         lines.vertices.truncate(even_len);
+        let idx = self.lines.len();
         self.lines.push(LineEntry {
             node,
             vertices: lines.vertices,
             blend_mode: lines.blend_mode,
             depth_write: lines.depth_write,
         });
+        self.set_node_attachment(node, Some(NodeAttachment::Lines(idx)));
         node
     }
 
@@ -880,13 +902,21 @@ impl Scene {
         &self.lines
     }
 
-    /// Mutable access to the [`LineEntry`] attached to `id`.
+    /// Mutable access to the [`LineEntry`] attached to `id` in `O(1)`.
     pub fn lines_mut(&mut self, id: NodeId) -> Option<&mut LineEntry> {
-        self.lines.iter_mut().find(|l| l.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Lines(i)) => self.lines.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Removes all [`LineEntry`] attachments (preserving vector capacity).
     pub fn clear_lines(&mut self) {
+        for l in &self.lines {
+            if let Some(slot) = self.node_attachments.get_mut(l.node.index()) {
+                *slot = None;
+            }
+        }
         self.lines.clear();
     }
 
@@ -905,6 +935,7 @@ impl Scene {
             Some(p) => self.graph.add_child(p, points.name, points.transform),
             None => self.graph.add_root(points.name, points.transform),
         };
+        let idx = self.points.len();
         self.points.push(PointsEntry {
             node,
             positions: points.positions,
@@ -912,6 +943,7 @@ impl Scene {
             sizes: points.sizes,
             material: points.material,
         });
+        self.set_node_attachment(node, Some(NodeAttachment::Points(idx)));
         node
     }
 
@@ -920,13 +952,21 @@ impl Scene {
         &self.points
     }
 
-    /// Mutable access to the [`PointsEntry`] attached to `id`.
+    /// Mutable access to the [`PointsEntry`] attached to `id` in `O(1)`.
     pub fn points_mut(&mut self, id: NodeId) -> Option<&mut PointsEntry> {
-        self.points.iter_mut().find(|p| p.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Points(i)) => self.points.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Removes all [`PointsEntry`] attachments (preserving vector capacity).
     pub fn clear_points(&mut self) {
+        for p in &self.points {
+            if let Some(slot) = self.node_attachments.get_mut(p.node.index()) {
+                *slot = None;
+            }
+        }
         self.points.clear();
     }
 
@@ -945,9 +985,12 @@ impl Scene {
         &self.meshes
     }
 
-    /// Mutable access to the [`MeshEntry`] attached to `id`.
+    /// Mutable access to the [`MeshEntry`] attached to `id` in `O(1)`.
     pub fn mesh_mut(&mut self, id: NodeId) -> Option<&mut MeshEntry> {
-        self.meshes.iter_mut().find(|m| m.node == id)
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Mesh(i)) => self.meshes.get_mut(i),
+            _ => None,
+        }
     }
 
     /// Registered ribbons.
@@ -965,66 +1008,73 @@ impl Scene {
         self.graph.set_visible(id, visible)
     }
 
-    /// Mutates the [`StandardMaterial`] of the mesh, skinned mesh, VAT mesh, or LOD object attached to `id`.
+    /// Mutates the [`StandardMaterial`] of the mesh, skinned mesh, VAT mesh, or LOD object attached
+    /// to `id` in `O(1)`.
     pub fn material_mut(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
-        if let Some(m) = self.meshes.iter_mut().find(|m| m.node == id) {
-            return Some(&mut m.material);
+        match self.node_attachment(id)? {
+            NodeAttachment::Mesh(i) => self.meshes.get_mut(i).map(|m| &mut m.material),
+            NodeAttachment::SkinnedMesh(i) => {
+                self.skinned_meshes.get_mut(i).map(|s| &mut s.material)
+            }
+            NodeAttachment::VatMesh(i) => self.vat_meshes.get_mut(i).map(|v| &mut v.material),
+            NodeAttachment::Lod(i) => self.lods.get_mut(i).map(|l| &mut l.material),
+            _ => None,
         }
-        if let Some(s) = self.skinned_meshes.iter_mut().find(|s| s.node == id) {
-            return Some(&mut s.material);
-        }
-        if let Some(v) = self.vat_meshes.iter_mut().find(|v| v.node == id) {
-            return Some(&mut v.material);
-        }
-        self.lods
-            .iter_mut()
-            .find(|l| l.node == id)
-            .map(|l| &mut l.material)
     }
 
-    /// Updates morph-target weights on the [`MeshEntry`] or [`SkinnedMeshEntry`] attached to `id`,
-    /// incrementing its `morph_generation` whenever the effective weights change.
+    /// Updates morph-target weights on the [`MeshEntry`] or [`SkinnedMeshEntry`] attached to `id`
+    /// in `O(1)`, incrementing its `morph_generation` whenever the effective weights change.
     ///
     /// Returns `false` if `id` is neither a mesh nor a skinned mesh.
     pub fn set_morph_weights(&mut self, id: NodeId, weights: &[f32]) -> bool {
-        if let Some(m) = self.meshes.iter_mut().find(|m| m.node == id) {
-            apply_morph_weights_update(
-                m.morph_targets.len(),
-                &mut m.morph_weights,
-                weights,
-                &mut m.morph_generation,
-            );
-            return true;
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Mesh(i)) => {
+                if let Some(m) = self.meshes.get_mut(i) {
+                    apply_morph_weights_update(
+                        m.morph_targets.len(),
+                        &mut m.morph_weights,
+                        weights,
+                        &mut m.morph_generation,
+                    );
+                    return true;
+                }
+                false
+            }
+            Some(NodeAttachment::SkinnedMesh(i)) => {
+                if let Some(s) = self.skinned_meshes.get_mut(i) {
+                    apply_morph_weights_update(
+                        s.morph_targets.len(),
+                        &mut s.morph_weights,
+                        weights,
+                        &mut s.morph_generation,
+                    );
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
-        if let Some(s) = self.skinned_meshes.iter_mut().find(|s| s.node == id) {
-            apply_morph_weights_update(
-                s.morph_targets.len(),
-                &mut s.morph_weights,
-                weights,
-                &mut s.morph_generation,
-            );
-            return true;
-        }
-        false
     }
 
-    /// Current morph-target weights on the [`MeshEntry`] or [`SkinnedMeshEntry`] attached to `id`.
+    /// Current morph-target weights on the [`MeshEntry`] or [`SkinnedMeshEntry`] attached to `id`
+    /// in `O(1)`.
     pub fn morph_weights(&self, id: NodeId) -> Option<&[f32]> {
-        if let Some(m) = self.meshes.iter().find(|m| m.node == id) {
-            return Some(&m.morph_weights);
+        match self.node_attachment(id)? {
+            NodeAttachment::Mesh(i) => self.meshes.get(i).map(|m| m.morph_weights.as_slice()),
+            NodeAttachment::SkinnedMesh(i) => self
+                .skinned_meshes
+                .get(i)
+                .map(|s| s.morph_weights.as_slice()),
+            _ => None,
         }
-        self.skinned_meshes
-            .iter()
-            .find(|s| s.node == id)
-            .map(|s| s.morph_weights.as_slice())
     }
 
-    /// Mutates the custom [`ShaderMaterial`] of the mesh attached to `id` (if present).
+    /// Mutates the custom [`ShaderMaterial`] of the mesh attached to `id` in `O(1)` (if present).
     pub fn shader_mut(&mut self, id: NodeId) -> Option<&mut ShaderMaterial> {
-        self.meshes
-            .iter_mut()
-            .find(|m| m.node == id)
-            .and_then(|m| m.shader.as_mut())
+        match self.node_attachment(id)? {
+            NodeAttachment::Mesh(i) => self.meshes.get_mut(i).and_then(|m| m.shader.as_mut()),
+            _ => None,
+        }
     }
 
     /// Composed world matrix of `id`.
@@ -1042,7 +1092,7 @@ impl Scene {
     /// analytic shapes when unmorphed; morphed meshes, `SkinnedMesh`es, `Custom`, `Cylinder`,
     /// `Cone`, `Torus`, and `Capsule` use exact Möller–Trumbore [`Collider::mesh`]).
     pub fn raycaster(&self) -> Raycaster<NodeId> {
-        let worlds = self.graph.world_matrices();
+        let worlds = self.graph.world_matrices_slice();
         let mut caster = Raycaster::new();
         for entry in &self.meshes {
             if !entry.pickable || !self.graph.world_visible(entry.node) {
@@ -1095,7 +1145,7 @@ impl Scene {
             if !skinned.pickable || !self.graph.world_visible(skinned.node) {
                 continue;
             }
-            let deformed = skinned.deformed_world_mesh(&worlds);
+            let deformed = skinned.deformed_world_mesh(worlds);
             if !deformed.is_empty() {
                 caster.push(Collider::mesh(
                     skinned.node,
@@ -1155,7 +1205,7 @@ impl Scene {
         if ray.dir.length_squared() < 1e-12 {
             return None;
         }
-        let worlds = self.graph.world_matrices();
+        let worlds = self.graph.world_matrices_slice();
         let mut best: Option<RayHit<NodeId>> = None;
 
         for entry in &self.meshes {
@@ -1167,16 +1217,14 @@ impl Scene {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             let double_sided = entry.is_double_sided();
-            let candidate = if let Some(morphed) = entry.morphed_mesh_data() {
-                let Some(local_aabb) = morphed.local_aabb() else {
-                    continue;
-                };
-                if !pierces_local_aabb_closer(ray, &local_aabb, world, best.as_ref()) {
-                    continue;
-                }
-                morphed
-                    .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
-                    .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+            let candidate = if entry.has_active_morphs() {
+                raycast_morphed_mesh_entry(
+                    entry,
+                    world,
+                    double_sided,
+                    ray,
+                    best.map_or(f32::INFINITY, |bh| bh.distance),
+                )
             } else {
                 raycast_geometry_entry(&entry.geometry, world, double_sided, ray, best.as_ref())
             };
@@ -1230,26 +1278,22 @@ impl Scene {
             if !skinned.pickable || !self.graph.world_visible(skinned.node) {
                 continue;
             }
-            let deformed = skinned.deformed_world_mesh(&worlds);
-            let Some(world_aabb) = deformed.local_aabb() else {
-                continue;
-            };
-            let Some(aabb_hit) = raycast_aabb(ray, &world_aabb) else {
-                continue;
-            };
-            if best.is_some_and(|bh| aabb_hit.t >= bh.distance) {
-                continue;
-            }
-            if let Some(hit) = deformed.raycast_sided(ray, skinned.material.double_sided)
-                && best.is_none_or(|bh| hit.distance < bh.distance)
+            let max_dist = best.map_or(f32::INFINITY, |bh| bh.distance);
+            if let Some((distance, normal, uv, face_index)) = skinned.raycast_deformed_world(
+                worlds,
+                ray,
+                skinned.material.double_sided,
+                max_dist,
+                true,
+            ) && best.is_none_or(|bh| distance < bh.distance)
             {
                 best = Some(RayHit {
                     tag: skinned.node,
-                    distance: hit.distance,
-                    point: hit.point,
-                    normal: hit.normal,
-                    uv: hit.uv,
-                    face_index: Some(hit.face_index),
+                    distance,
+                    point: ray.at(distance),
+                    normal,
+                    uv,
+                    face_index: Some(face_index),
                 });
             }
         }
@@ -1378,8 +1422,8 @@ impl Scene {
     /// Returns `None` if `node` is unknown or has no attached or descendant geometry.
     pub fn node_world_aabb(&self, node: NodeId) -> Option<Aabb> {
         self.graph.node(node)?;
-        let worlds = self.graph.world_matrices();
-        if let Some(aabb) = self.direct_node_world_aabb(node, &worlds) {
+        let worlds = self.graph.world_matrices_slice();
+        if let Some(aabb) = self.direct_node_world_aabb(node, worlds) {
             return Some(aabb);
         }
 
@@ -1387,7 +1431,7 @@ impl Scene {
         for (cand_id, _) in self.graph.iter() {
             if cand_id != node
                 && is_node_or_descendant(&self.graph, cand_id, node)
-                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, &worlds)
+                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, worlds)
             {
                 union = Some(match union {
                     None => child_aabb,
@@ -1402,32 +1446,37 @@ impl Scene {
 
     fn direct_node_world_aabb(&self, node: NodeId, worlds: &[Mat4]) -> Option<Aabb> {
         let world = worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
-        if let Some(mesh_entry) = self.meshes.iter().find(|m| m.node == node) {
-            if let Some(morphed) = mesh_entry.morphed_mesh_data() {
-                return exact_mesh_world_aabb(&morphed, world);
+        match self.node_attachment(node)? {
+            NodeAttachment::Mesh(i) => {
+                let mesh_entry = self.meshes.get(i)?;
+                if let Some(morphed) = mesh_entry.morphed_mesh_data() {
+                    return exact_mesh_world_aabb(&morphed, world);
+                }
+                exact_geometry_world_aabb(&mesh_entry.geometry, world)
             }
-            return exact_geometry_world_aabb(&mesh_entry.geometry, world);
-        }
-        if let Some(skinned) = self.skinned_meshes.iter().find(|s| s.node == node) {
-            return skinned.world_aabb(worlds);
-        }
-        if let Some(vat) = self.vat_meshes.iter().find(|v| v.node == node) {
-            return Some(transform_aabb(vat.local_bounds(), world));
-        }
-        if let Some(lod) = self.lods.iter().find(|l| l.node == node) {
-            let mut acc: Option<Aabb> = None;
-            for lvl in &lod.levels {
-                let Some(lvl_aabb) = exact_geometry_world_aabb(&lvl.geometry, world) else {
-                    continue;
-                };
-                acc = Some(match acc {
-                    None => lvl_aabb,
-                    Some(cur) => Aabb::new(cur.min.min(lvl_aabb.min), cur.max.max(lvl_aabb.max)),
-                });
+            NodeAttachment::SkinnedMesh(i) => self.skinned_meshes.get(i)?.world_aabb(worlds),
+            NodeAttachment::VatMesh(i) => Some(transform_aabb(
+                self.vat_meshes.get(i)?.local_bounds(),
+                world,
+            )),
+            NodeAttachment::Lod(i) => {
+                let lod = self.lods.get(i)?;
+                let mut acc: Option<Aabb> = None;
+                for lvl in &lod.levels {
+                    let Some(lvl_aabb) = exact_geometry_world_aabb(&lvl.geometry, world) else {
+                        continue;
+                    };
+                    acc = Some(match acc {
+                        None => lvl_aabb,
+                        Some(cur) => {
+                            Aabb::new(cur.min.min(lvl_aabb.min), cur.max.max(lvl_aabb.max))
+                        }
+                    });
+                }
+                acc
             }
-            return acc;
+            _ => None,
         }
-        None
     }
 
     /// Projects a 3D `world_point` into a `(width, height)` logical pixel viewport through `camera`,
@@ -1531,7 +1580,7 @@ impl Scene {
             return false;
         }
 
-        let worlds = self.graph.world_matrices();
+        let worlds = self.graph.world_matrices_slice();
 
         for entry in &self.meshes {
             if !entry.pickable
@@ -1546,16 +1595,9 @@ impl Scene {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             let double_sided = entry.is_double_sided();
-            let hit_dist = if let Some(morphed) = entry.morphed_mesh_data() {
-                let Some(local_aabb) = morphed.local_aabb() else {
-                    continue;
-                };
-                if !pierces_local_aabb_within(&ray, &local_aabb, world, cutoff) {
-                    continue;
-                }
-                morphed
-                    .raycast_world_with_aabb(&ray, &local_aabb, world, double_sided)
-                    .map(|h| h.distance)
+            let hit_dist = if entry.has_active_morphs() {
+                raycast_morphed_mesh_entry(entry, world, double_sided, &ray, cutoff)
+                    .map(|(d, ..)| d)
             } else {
                 raycast_geometry_entry(&entry.geometry, world, double_sided, &ray, None)
                     .map(|(d, ..)| d)
@@ -1603,19 +1645,9 @@ impl Scene {
             {
                 continue;
             }
-            let deformed = skinned.deformed_world_mesh(&worlds);
-            let Some(world_aabb) = deformed.local_aabb() else {
-                continue;
-            };
-            let Some(aabb_hit) = raycast_aabb(&ray, &world_aabb) else {
-                continue;
-            };
-            if aabb_hit.t >= cutoff {
-                continue;
-            }
-            if deformed
-                .raycast_sided(&ray, skinned.material.double_sided)
-                .is_some_and(|h| h.distance >= 0.0 && h.distance < cutoff)
+            if skinned
+                .raycast_deformed_world(worlds, &ray, skinned.material.double_sided, cutoff, false)
+                .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
             {
                 return true;
             }
@@ -1680,263 +1712,10 @@ impl Scene {
     }
 }
 
-fn push_geometry_collider(
-    caster: &mut Raycaster<NodeId>,
-    node: NodeId,
-    geometry: &Geometry,
-    world: Mat4,
-    double_sided: bool,
-) {
-    match geometry {
-        Geometry::Sphere { radius, .. } => {
-            let (scale, rot, pos) = world.to_scale_rotation_translation();
-            let abs_scale = scale.abs();
-            let uniform = (abs_scale.max_element() - abs_scale.min_element()) <= 1e-5;
-            let unrotated = rot.angle_between(Quat::IDENTITY) <= 1e-5;
-            if uniform && unrotated {
-                caster.push(Collider::sphere(node, pos, radius.abs() * abs_scale.x));
-            } else {
-                caster.push(Collider::ellipsoid(node, radius.abs(), world));
-            }
-        }
-        Geometry::Box(size) => {
-            caster.push(Collider::obb(node, size.abs() * 0.5, world));
-        }
-        Geometry::Plane(ext) => {
-            caster.push(Collider::plane_quad(
-                node,
-                ext.abs() * 0.5,
-                world,
-                double_sided,
-            ));
-        }
-        Geometry::Custom(mesh_arc) => {
-            caster.push(Collider::mesh(
-                node,
-                Arc::clone(mesh_arc),
-                world,
-                double_sided,
-            ));
-        }
-        Geometry::Cylinder { .. }
-        | Geometry::Cone { .. }
-        | Geometry::Torus { .. }
-        | Geometry::Capsule { .. } => {
-            caster.push(Collider::mesh(
-                node,
-                Arc::new(geometry.to_mesh_data()),
-                world,
-                double_sided,
-            ));
-        }
-    }
-}
-
-fn raycast_geometry_entry(
-    geometry: &Geometry,
-    world: Mat4,
-    double_sided: bool,
-    ray: &Ray,
-    best: Option<&RayHit<NodeId>>,
-) -> Option<(f32, Vec3, Vec2, Option<usize>)> {
-    match geometry {
-        Geometry::Sphere { radius, .. } => {
-            let (scale, rot, pos) = world.to_scale_rotation_translation();
-            let abs_scale = scale.abs();
-            let uniform = (abs_scale.max_element() - abs_scale.min_element()) <= 1e-5;
-            let unrotated = rot.angle_between(Quat::IDENTITY) <= 1e-5;
-            let shape = if uniform && unrotated {
-                ColliderShape::Sphere {
-                    center: pos,
-                    radius: radius.abs() * abs_scale.x,
-                }
-            } else {
-                ColliderShape::Ellipsoid {
-                    radius: radius.abs(),
-                    world,
-                }
-            };
-            shape.raycast_hit(ray)
-        }
-        Geometry::Box(size) => ColliderShape::Obb {
-            half_extents: size.abs() * 0.5,
-            world,
-        }
-        .raycast_hit(ray),
-        Geometry::Plane(ext) => ColliderShape::PlaneQuad {
-            half_extents: ext.abs() * 0.5,
-            world,
-            double_sided,
-        }
-        .raycast_hit(ray),
-        Geometry::Custom(mesh_arc) => {
-            let local_aabb = mesh_arc.local_aabb()?;
-            if !pierces_local_aabb_closer(ray, &local_aabb, world, best) {
-                return None;
-            }
-            mesh_arc
-                .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
-                .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
-        }
-        Geometry::Cylinder { .. }
-        | Geometry::Cone { .. }
-        | Geometry::Torus { .. }
-        | Geometry::Capsule { .. } => {
-            let local_aabb = geometry.local_aabb()?;
-            if !pierces_local_aabb_closer(ray, &local_aabb, world, best) {
-                return None;
-            }
-            geometry
-                .to_mesh_data()
-                .raycast_world_with_aabb(ray, &local_aabb, world, double_sided)
-                .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
-        }
-    }
-}
-
-fn apply_morph_weights_update(
-    target_count: usize,
-    dst: &mut Vec<f32>,
-    src: &[f32],
-    generation: &mut u64,
-) {
-    let desired_len = if target_count > 0 {
-        target_count
-    } else {
-        src.len()
-    };
-    let mut changed = dst.len() != desired_len;
-    if !changed {
-        for (i, &cur) in dst.iter().enumerate() {
-            let raw = src.get(i).copied().unwrap_or(0.0);
-            let next = if raw.is_finite() { raw + 0.0 } else { 0.0 };
-            let prev = cur + 0.0;
-            if prev.to_bits() != next.to_bits() {
-                changed = true;
-                break;
-            }
-        }
-    }
-    if changed {
-        dst.clear();
-        dst.reserve(desired_len);
-        for i in 0..desired_len {
-            let raw = src.get(i).copied().unwrap_or(0.0);
-            dst.push(if raw.is_finite() { raw + 0.0 } else { 0.0 });
-        }
-        *generation = generation.wrapping_add(1);
-    }
-}
-
-fn pierces_local_aabb_closer(
-    ray: &Ray,
-    local_aabb: &crate::raycast::Aabb,
-    world: Mat4,
-    best: Option<&RayHit<NodeId>>,
-) -> bool {
-    pierces_local_aabb_within(
-        ray,
-        local_aabb,
-        world,
-        best.map_or(f32::INFINITY, |bh| bh.distance),
-    )
-}
-
-fn pierces_local_aabb_within(
-    ray: &Ray,
-    local_aabb: &Aabb,
-    world: Mat4,
-    max_world_dist: f32,
-) -> bool {
-    if world.determinant().abs() <= 1e-12 {
-        return false;
-    }
-    let inv = world.inverse();
-    let local_origin = inv.transform_point3(ray.origin);
-    let local_dir_unnorm = inv.transform_vector3(ray.dir);
-    let local_dir_len = local_dir_unnorm.length();
-    if local_dir_len <= 1e-12 {
-        return false;
-    }
-    let local_ray = Ray {
-        origin: local_origin,
-        dir: local_dir_unnorm / local_dir_len,
-    };
-    let Some(aabb_hit) = raycast_aabb(&local_ray, local_aabb) else {
-        return false;
-    };
-    let world_min_t = aabb_hit.t / local_dir_len;
-    world_min_t < max_world_dist
-}
-
-#[inline]
-fn is_mesh_entry_opaque(entry: &MeshEntry) -> bool {
-    match &entry.shader {
-        Some(shader) => !shader.is_transparent() && shader.depth_write,
-        None => {
-            !entry.material.is_transparent()
-                && !entry.material.is_transmissive()
-                && !entry.material.wireframe
-                && entry.material.depth_write
-        }
-    }
-}
-
-fn is_node_or_descendant(graph: &SceneGraph, candidate: NodeId, ancestor: NodeId) -> bool {
-    let mut cur = Some(candidate);
-    while let Some(nid) = cur {
-        if nid == ancestor {
-            return true;
-        }
-        cur = graph.node(nid).and_then(|n| n.parent);
-    }
-    false
-}
-
-fn exact_mesh_world_aabb(mesh: &MeshData, world: Mat4) -> Option<Aabb> {
-    let first = mesh.vertices.first()?;
-    let p0 = world.transform_point3(Vec3::from(first.pos));
-    let mut lo = p0;
-    let mut hi = p0;
-    for v in &mesh.vertices[1..] {
-        let wp = world.transform_point3(Vec3::from(v.pos));
-        lo = lo.min(wp);
-        hi = hi.max(wp);
-    }
-    Some(Aabb::new(lo, hi))
-}
-
-fn exact_geometry_world_aabb(geometry: &Geometry, world: Mat4) -> Option<Aabb> {
-    match geometry {
-        Geometry::Box(size) => Some(transform_aabb(
-            Aabb::from_center_half(Vec3::ZERO, size.abs() * 0.5),
-            world,
-        )),
-        Geometry::Plane(ext) => Some(transform_aabb(
-            Aabb::from_center_half(
-                Vec3::ZERO,
-                Vec3::new(ext.x.abs() * 0.5, 0.0, ext.y.abs() * 0.5),
-            ),
-            world,
-        )),
-        Geometry::Sphere { radius, .. } => {
-            let r = radius.abs();
-            let center = world.transform_point3(Vec3::ZERO);
-            let rx = Vec3::new(world.x_axis.x, world.y_axis.x, world.z_axis.x).length() * r;
-            let ry = Vec3::new(world.x_axis.y, world.y_axis.y, world.z_axis.y).length() * r;
-            let rz = Vec3::new(world.x_axis.z, world.y_axis.z, world.z_axis.z).length() * r;
-            Some(Aabb::from_center_half(center, Vec3::new(rx, ry, rz)))
-        }
-        Geometry::Custom(mesh_arc) => exact_mesh_world_aabb(mesh_arc, world),
-        Geometry::Cylinder { .. }
-        | Geometry::Cone { .. }
-        | Geometry::Torus { .. }
-        | Geometry::Capsule { .. } => exact_mesh_world_aabb(&geometry.to_mesh_data(), world),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use glam::Vec2;
+
     use super::*;
     use crate::camera::PerspectiveCamera;
     use crate::geometry::{

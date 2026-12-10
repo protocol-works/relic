@@ -25,33 +25,30 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::{
-    Aabb, BlendMode, Camera, DirectionalLight, Frustum, Geometry, MeshData, MeshEntry, NodeId,
-    RibbonCurve, Scene, ShaderMaterial, SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
+    Aabb, BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
+    ShaderMaterial, SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxParams, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
-    GpuBlendMode, GpuLight, InstanceData, InstancedMeshPass, MAX_LIGHTS, MeshPipelineKey,
-    SceneLighting,
+    GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SceneLighting,
+    SharedMeshPipelines,
 };
 use crate::points::{PointInstance, PointsPass};
 use crate::post::EffectComposer;
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
-use crate::shadow::{
-    MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
-    point_light_shadow_matrices, spot_shadow_matrix,
-};
+use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass};
 use crate::skinned::{GpuSkinVertex, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
-use crate::texture::{DefaultTextures, GpuTexture2D};
+use crate::texture::GpuTexture2D;
 use crate::vat::VatMeshPass;
 use texture_cache::TextureCache;
 use vat_encode::{
@@ -99,10 +96,6 @@ const SPHERE_SLICES: u32 = 68;
 /// Frames a cached GPU resource (texture, bind group, geometry batch) may stay unused before
 /// it is evicted.
 const EVICT_AFTER_FRAMES: u64 = 240;
-/// Minimum bounding radius of an auto-fitted directional shadow frustum.
-const MIN_SHADOW_RADIUS: f32 = 2.5;
-/// Near plane of spot-light shadow frusta.
-const SPOT_SHADOW_NEAR: f32 = 0.15;
 /// Points-pass viewport used until a target size is known (see [`Renderer::set_viewport_size`]).
 const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 
@@ -439,13 +432,6 @@ struct SortedItem {
     kind: SortedKind,
 }
 
-/// A shadow slot assignment collected while building lights.
-#[derive(Clone, Copy, Debug)]
-struct ShadowAssignment {
-    view_proj: Mat4,
-    bias: f32,
-}
-
 /// Accumulates world-space bounds of shadow casters for directional auto-fitting.
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -495,6 +481,7 @@ impl Bounds {
 /// translucent surfaces back-to-front, and recording exact [`RenderStats`].
 #[derive(Debug)]
 pub struct Renderer {
+    device: wgpu::Device,
     formats: TargetFormats,
     hdr_output: bool,
     frame: u64,
@@ -503,7 +490,7 @@ pub struct Renderer {
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
     camera_binding: CameraBinding,
-    material_defaults: DefaultTextures,
+    mesh_shared: Arc<SharedMeshPipelines>,
     batches: HashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
     morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
@@ -518,25 +505,27 @@ pub struct Renderer {
     shader_meshes: HashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
     next_shader_mesh_id: u64,
     shadow_atlas: ShadowAtlas,
-    shadow_pass: ShadowPass,
+    shadow_last_used_frame: u64,
+    shadow_pass: Option<ShadowPass>,
     shadow_count: usize,
     shadow_draws: [Vec<ShadowBatchDraw>; MAX_SHADOW_MAPS],
     skinned_shadow_draws: [Vec<Range<usize>>; MAX_SHADOW_MAPS],
-    ibl_cache: IblCache,
-    skybox: SkyboxPass,
+    ibl_cache: OnceLock<IblCache>,
+    skybox: Option<SkyboxPass>,
     skybox_active: bool,
-    transmission_grab: TransmissionGrabChain,
+    transmission_grab: Option<TransmissionGrabChain>,
+    transmission_last_used_frame: u64,
     has_transmissive: bool,
-    skinned_pass: SkinnedMeshPass,
+    skinned_pass: Option<SkinnedMeshPass>,
     opaque_skinned_count: usize,
-    vat_pass: VatMeshPass,
+    vat_pass: Option<VatMeshPass>,
     video_vat_cache: DecodedVideoVatCache,
     vat_state: VatFrameState,
-    shader_pass: ShaderPass,
-    sprites: SpritePass,
-    lines: LinePass,
-    points: PointsPass,
-    ribbons: RibbonPass,
+    shader_pass: Option<ShaderPass>,
+    sprites: Option<SpritePass>,
+    lines: Option<LinePass>,
+    points: Option<PointsPass>,
+    ribbons: Option<RibbonPass>,
     opaque_draws: Vec<MeshDraw>,
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
@@ -561,6 +550,9 @@ impl Renderer {
     }
 
     /// Creates a scene renderer with explicit initial instance/vertex capacities.
+    ///
+    /// Render passes and WGSL shaders are compiled lazily on demand when a [`Scene`] first submits
+    /// primitives, shadows, environment lighting, or custom materials that require them.
     pub fn with_capacities(
         device: &wgpu::Device,
         formats: TargetFormats,
@@ -569,35 +561,9 @@ impl Renderer {
         ribbon_vertex_capacity: usize,
     ) -> Self {
         let camera_binding = CameraBinding::new(device);
-        let ribbons = RibbonPass::new(device, &camera_binding, formats, ribbon_vertex_capacity);
-        let mut batches = HashMap::new();
-        let unit_meshes = [
-            (GeoKey::Box, Arc::new(MeshData::unit_box()), box_capacity),
-            (
-                GeoKey::Sphere,
-                Arc::new(MeshData::unit_sphere(SPHERE_STACKS, SPHERE_SLICES)),
-                sphere_capacity,
-            ),
-            (GeoKey::Plane, Arc::new(MeshData::unit_plane()), 128),
-        ];
-        for (key, mesh, capacity) in unit_meshes {
-            let pass = InstancedMeshPass::new(device, formats, &mesh, capacity);
-            batches.insert(
-                key,
-                GeoBatch {
-                    pass,
-                    mesh,
-                    instances: Vec::new(),
-                    bevel: key == GeoKey::Box,
-                    last_used: 0,
-                },
-            );
-        }
-        let stats = RenderStats {
-            cached_batches: batches.len() as u32,
-            ..RenderStats::default()
-        };
+        let mesh_shared = Arc::new(SharedMeshPipelines::new(device, formats));
         Self {
+            device: device.clone(),
             formats,
             hdr_output: false,
             frame: 0,
@@ -606,8 +572,8 @@ impl Renderer {
             sphere_capacity,
             ribbon_vertex_capacity,
             camera_binding,
-            material_defaults: DefaultTextures::from_device(device),
-            batches,
+            mesh_shared,
+            batches: HashMap::new(),
             batch_order: Vec::new(),
             morphed_meshes: HashMap::new(),
             skinned_meshes: HashMap::new(),
@@ -620,26 +586,28 @@ impl Renderer {
             edge_cache: HashMap::new(),
             shader_meshes: HashMap::new(),
             next_shader_mesh_id: 1,
-            shadow_atlas: ShadowAtlas::new(device),
-            shadow_pass: ShadowPass::new(device),
+            shadow_atlas: ShadowAtlas::new_lazy(device),
+            shadow_last_used_frame: 0,
+            shadow_pass: None,
             shadow_count: 0,
             shadow_draws: std::array::from_fn(|_| Vec::new()),
             skinned_shadow_draws: std::array::from_fn(|_| Vec::new()),
-            ibl_cache: IblCache::new(device),
-            skybox: SkyboxPass::new(device, formats),
+            ibl_cache: OnceLock::new(),
+            skybox: None,
             skybox_active: false,
-            transmission_grab: TransmissionGrabChain::new(device, 1, 1),
+            transmission_grab: None,
+            transmission_last_used_frame: 0,
             has_transmissive: false,
-            skinned_pass: SkinnedMeshPass::new(device, formats),
+            skinned_pass: None,
             opaque_skinned_count: 0,
-            vat_pass: VatMeshPass::new(device, formats),
+            vat_pass: None,
             video_vat_cache: DecodedVideoVatCache::default(),
             vat_state: VatFrameState::default(),
-            shader_pass: ShaderPass::new(device, formats),
-            sprites: SpritePass::new(device, formats, 256),
-            lines: LinePass::new(device, formats, 4096),
-            points: PointsPass::new(device, formats, 1024),
-            ribbons,
+            shader_pass: None,
+            sprites: None,
+            lines: None,
+            points: None,
+            ribbons: None,
             opaque_draws: Vec::new(),
             opaque_shader_count: 0,
             transmissive_draws: Vec::new(),
@@ -653,7 +621,7 @@ impl Renderer {
             sprite_instances: Vec::new(),
             point_instances: Vec::new(),
             ribbon_verts: Vec::with_capacity(1024),
-            stats,
+            stats: RenderStats::default(),
         }
     }
 
@@ -694,13 +662,19 @@ impl Renderer {
     /// shared `128 × 128` split-sum BRDF + Charlie sheen LUT.
     #[inline]
     pub fn ibl_cache(&self) -> &IblCache {
-        &self.ibl_cache
+        self.ibl_cache.get_or_init(|| IblCache::new(&self.device))
     }
 
     /// Mutable access to the GPU [`IblCache`].
     #[inline]
     pub fn ibl_cache_mut(&mut self) -> &mut IblCache {
-        &mut self.ibl_cache
+        if self.ibl_cache.get().is_none() {
+            let _ = self.ibl_cache.set(IblCache::new(&self.device));
+        }
+        match self.ibl_cache.get_mut() {
+            Some(cache) => cache,
+            None => unreachable!(),
+        }
     }
 
     /// Sets the physical viewport size in pixels used for constant-pixel-size
@@ -727,27 +701,84 @@ impl Renderer {
         self.textures.map.len()
     }
 
+    /// Whether the `4096 × 4096` `Depth32Float` shadow atlas (`~64 MiB`) is currently allocated.
+    #[inline]
+    pub fn has_shadow_atlas(&self) -> bool {
+        self.shadow_atlas.has_atlas()
+    }
+
+    /// Whether the mipmapped HDR [`TransmissionGrabChain`] is currently allocated.
+    #[inline]
+    pub fn has_transmission_grab(&self) -> bool {
+        self.transmission_grab.is_some()
+    }
+
+    /// Number of lazily-compiled pipelines in the internal [`SkinnedMeshPass`].
+    #[inline]
+    pub fn compiled_skinned_pipeline_count(&self) -> usize {
+        self.skinned_pass
+            .as_ref()
+            .map_or(0, SkinnedMeshPass::compiled_pipeline_count)
+    }
+
+    /// Number of lazily-compiled pipelines in the internal [`VatMeshPass`].
+    #[inline]
+    pub fn compiled_vat_pipeline_count(&self) -> usize {
+        self.vat_pass
+            .as_ref()
+            .map_or(0, VatMeshPass::compiled_pipeline_count)
+    }
+
+    /// Immediately frees transient GPU render targets (`ShadowAtlas` and `TransmissionGrabChain`).
+    ///
+    /// They are reallocated lazily on the next frame that actually renders shadows or
+    /// transmissive materials.
+    pub fn release_transient_targets(&mut self) {
+        self.shadow_atlas.release_atlas();
+        self.transmission_grab = None;
+    }
+
+    #[inline]
+    fn has_outlined_draws(&self) -> bool {
+        !self.outline_mesh_draws.is_empty()
+            || !self.outline_skinned_draws.is_empty()
+            || !self.vat_state.outline_draws.is_empty()
+    }
+
     /// Rebuilds internal render pipelines in place when `formats` differs from [`Self::formats`]
-    /// (for example when switching between direct LDR output and an `Rgba16Float` [`EffectComposer`]).
+    /// (for example when switching between direct LDR output and an `Rgba16Float` [`EffectComposer`]),
+    /// preserving format-independent caches (`ibl_cache`, `shadow_atlas`, `shadow_pass`,
+    /// `transmission_grab`, `video_vat_cache`, `textures`, and mesh geometry buffers).
     fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats == formats {
             return;
         }
-        let prev_hdr = self.hdr_output;
-        let prev_viewport = self.viewport;
-        let mut rebuilt = Self::with_capacities(
-            device,
+        self.formats = formats;
+        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources(
+            Arc::clone(self.mesh_shared.resources()),
             formats,
-            self.box_capacity,
-            self.sphere_capacity,
-            self.ribbon_vertex_capacity,
-        );
-        rebuilt.hdr_output = prev_hdr;
-        rebuilt.viewport = prev_viewport;
-        std::mem::swap(&mut rebuilt.ibl_cache, &mut self.ibl_cache);
-        std::mem::swap(&mut rebuilt.transmission_grab, &mut self.transmission_grab);
-        std::mem::swap(&mut rebuilt.video_vat_cache, &mut self.video_vat_cache);
-        *self = rebuilt;
+        ));
+        for batch in self.batches.values_mut() {
+            batch.pass.set_shared(Arc::clone(&self.mesh_shared));
+        }
+        if let Some(skybox) = &mut self.skybox {
+            skybox.ensure_formats(device, formats);
+        }
+        if self.skinned_pass.take().is_some() {
+            self.skinned_meshes.clear();
+        }
+        self.vat_pass = None;
+        if self.shader_pass.take().is_some() {
+            self.shader_meshes.clear();
+        }
+        if self.sprites.take().is_some() {
+            self.sprite_bgs.clear();
+        }
+        self.lines = None;
+        if self.points.take().is_some() {
+            self.points_bgs.clear();
+        }
+        self.ribbons = None;
     }
 
     /// Evaluates `scene` from `camera` and uploads every uniform, instance, vertex, texture, and
@@ -767,14 +798,17 @@ impl Renderer {
         self.frame += 1;
         let frame = self.frame;
         self.shadow_atlas.ensure_initialized(queue);
-        self.material_defaults.ensure_uploaded(queue);
+        self.mesh_shared
+            .resources()
+            .defaults
+            .ensure_uploaded_shared(queue);
         let bg = scene.background;
         self.camera_binding
             .write(queue, &SceneUniforms::new(camera, bg, scene.time));
 
         self.reset_frame_state();
 
-        let worlds = scene.graph().world_matrices();
+        let worlds = scene.graph().world_matrices_slice();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
         let eye = camera.eye;
         let forward = camera.forward();
@@ -1104,7 +1138,7 @@ impl Renderer {
             if !scene.graph().world_visible(entry.node) || entry.base_mesh.is_empty() {
                 continue;
             }
-            let world_aabb = entry.world_aabb(&worlds);
+            let world_aabb = entry.world_aabb(worlds);
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
 
@@ -1120,7 +1154,7 @@ impl Renderer {
                     }
                     let (mesh_id, tri_count) =
                         self.ensure_skinned_mesh(device, queue, entry, frame);
-                    let joint_matrices = entry.skeleton.compute_joint_matrices(&worlds);
+                    let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
                     let uniforms = SkinnedDrawUniforms::from_standard_material(
                         &joint_matrices,
                         &entry.material,
@@ -1142,7 +1176,7 @@ impl Renderer {
             }
 
             if entry.material.wireframe {
-                let deformed = entry.deformed_world_mesh(&worlds);
+                let deformed = entry.deformed_world_mesh(worlds);
                 self.push_mesh_data_wireframe(
                     &deformed,
                     &entry.material,
@@ -1154,7 +1188,7 @@ impl Renderer {
 
             self.stats.instances += 1;
             let (mesh_id, tri_count) = self.ensure_skinned_mesh(device, queue, entry, frame);
-            let joint_matrices = entry.skeleton.compute_joint_matrices(&worlds);
+            let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
             let uniforms =
                 SkinnedDrawUniforms::from_standard_material(&joint_matrices, &entry.material)
                     .with_receive_shadow(entry.receive_shadow);
@@ -1205,7 +1239,7 @@ impl Renderer {
             device,
             queue,
             scene,
-            &worlds,
+            worlds,
             &camera_frustum,
             eye,
             forward,
@@ -1586,9 +1620,11 @@ impl Renderer {
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
         let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-        let (lighting, shadow_frustums) = self.build_lighting(queue, scene, camera, fit);
+        let (lighting, shadow_frustums) = self.build_lighting(device, queue, scene, camera, fit);
 
         if self.shadow_count > 0 {
+            self.shadow_atlas.ensure_atlas(device);
+            self.shadow_last_used_frame = frame;
             offscreen_casters.sort_by_cached_key(|c| order_of(&c.key, &self.batch_order));
             for off in &offscreen_casters {
                 let any_slot = (0..self.shadow_count).any(|slot| {
@@ -1695,21 +1731,38 @@ impl Renderer {
         if self.has_transmissive {
             let gw = (self.viewport[0].round() as u32).max(1);
             let gh = (self.viewport[1].round() as u32).max(1);
-            self.transmission_grab.ensure_size(device, gw, gh);
+            let grab = self
+                .transmission_grab
+                .get_or_insert_with(|| TransmissionGrabChain::new(device, gw, gh));
+            grab.ensure_size(device, gw, gh);
+            self.transmission_last_used_frame = frame;
         }
+        let formats = self.formats;
+        let hdr_output = self.hdr_output;
+        let mut skybox_active = false;
         let ibl_env = match scene.environment() {
             Some(cfg) => {
-                let env = self.ibl_cache.get_or_bake(
+                if self.ibl_cache.get().is_none() {
+                    let _ = self.ibl_cache.set(IblCache::new(device));
+                }
+                let Some(ibl_cache) = self.ibl_cache.get_mut() else {
+                    unreachable!();
+                };
+                let env = ibl_cache.get_or_bake_stamped(
                     device,
                     queue,
                     cfg.map.content_id(),
                     cfg.map.width(),
                     cfg.map.height(),
                     cfg.map.pixels(),
+                    frame,
                 );
                 if cfg.render_skybox {
-                    self.skybox.ensure_formats(device, self.formats);
-                    self.skybox.prepare(
+                    let skybox = self
+                        .skybox
+                        .get_or_insert_with(|| SkyboxPass::new(device, formats));
+                    skybox.ensure_formats(device, formats);
+                    skybox.prepare(
                         device,
                         queue,
                         camera,
@@ -1718,15 +1771,23 @@ impl Renderer {
                             .with_rotation_yaw(cfg.rotation_yaw)
                             .with_background_blur(cfg.background_blur)
                             .with_background_intensity(cfg.background_intensity)
-                            .with_hdr_output(self.hdr_output),
+                            .with_hdr_output(hdr_output),
                     );
-                    self.skybox_active = true;
+                    skybox_active = true;
                 }
                 Some(env)
             }
             None => None,
         };
-        let grab_view = self.has_transmissive.then(|| self.transmission_grab.view());
+        self.skybox_active = skybox_active;
+        let grab_view = self
+            .has_transmissive
+            .then(|| {
+                self.transmission_grab
+                    .as_ref()
+                    .map(TransmissionGrabChain::view)
+            })
+            .flatten();
 
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
@@ -1760,17 +1821,20 @@ impl Renderer {
             );
         }
         if !self.vat_state.instances.is_empty() {
-            self.vat_pass.upload_lit_ibl(
-                device,
-                queue,
-                camera,
-                &lighting,
-                shadow_view,
-                shadow_sampler,
-                ibl_env,
-                grab_view,
-                &self.vat_state.instances,
-            );
+            let shared = Arc::clone(self.mesh_shared.resources());
+            self.vat_pass
+                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared))
+                .upload_lit_ibl(
+                    device,
+                    queue,
+                    camera,
+                    &lighting,
+                    shadow_view,
+                    shadow_sampler,
+                    ibl_env,
+                    grab_view,
+                    &self.vat_state.instances,
+                );
         }
 
         // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
@@ -1789,19 +1853,24 @@ impl Renderer {
                     call
                 })
                 .collect();
-            self.skinned_pass.prepare_lit_ibl(
-                device,
-                queue,
-                camera,
-                &lighting,
-                shadow_view,
-                shadow_sampler,
-                ibl_env,
-                grab_view,
-                &skin_calls,
-            );
-        } else {
-            self.skinned_pass.prepare_lit_ibl(
+            let shared = Arc::clone(self.mesh_shared.resources());
+            self.skinned_pass
+                .get_or_insert_with(|| {
+                    SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                })
+                .prepare_lit_ibl(
+                    device,
+                    queue,
+                    camera,
+                    &lighting,
+                    shadow_view,
+                    shadow_sampler,
+                    ibl_env,
+                    grab_view,
+                    &skin_calls,
+                );
+        } else if let Some(skinned_pass) = &mut self.skinned_pass {
+            skinned_pass.prepare_lit_ibl(
                 device,
                 queue,
                 camera,
@@ -1815,55 +1884,78 @@ impl Renderer {
         }
 
         let fog = scene.fog;
-        self.lines.ensure_capacity(device, self.line_verts.len());
-        self.lines.upload(queue, camera, fog, &self.line_verts);
-        self.sprites
-            .ensure_capacity(device, self.sprite_instances.len());
-        self.sprites
-            .upload(queue, camera, fog, &self.sprite_instances);
-        self.points
-            .ensure_capacity(device, self.point_instances.len());
-        self.points
-            .upload(queue, camera, self.viewport, fog, &self.point_instances);
+        if !self.line_verts.is_empty() {
+            let lines = self
+                .lines
+                .get_or_insert_with(|| LinePass::new(device, formats, 4096));
+            lines.ensure_capacity(device, self.line_verts.len());
+            lines.upload(queue, camera, fog, &self.line_verts);
+        } else if let Some(lines) = &mut self.lines {
+            lines.upload(queue, camera, fog, &[]);
+        }
+
+        if !self.sprite_instances.is_empty() {
+            let sprites = self
+                .sprites
+                .get_or_insert_with(|| SpritePass::new(device, formats, 256));
+            sprites.ensure_capacity(device, self.sprite_instances.len());
+            sprites.upload(queue, camera, fog, &self.sprite_instances);
+        } else if let Some(sprites) = &mut self.sprites {
+            sprites.upload(queue, camera, fog, &[]);
+        }
+
+        if !self.point_instances.is_empty() {
+            let points = self
+                .points
+                .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
+            points.ensure_capacity(device, self.point_instances.len());
+            points.upload(queue, camera, self.viewport, fog, &self.point_instances);
+        } else if let Some(points) = &mut self.points {
+            points.upload(queue, camera, self.viewport, fog, &[]);
+        }
 
         // Custom shader draws (opaque first, then transparent in sorted order).
-        let (fog_color, fog_near, fog_far) = match fog {
-            Some(f) => (f.color, f.near, f.far),
-            None => (bg, 0.0, 0.0),
-        };
-        let relic_scene = RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
-        let meshes = scene.meshes();
         let mut shader_tri_counts: Vec<u64> = Vec::with_capacity(shader_items.len());
-        let calls: Vec<ShaderDrawCall<'_>> = shader_items
-            .iter()
-            .filter_map(|item| {
-                let shader = meshes.get(item.entry_index)?.shader.as_ref()?;
-                let (mesh_id, _, mesh) = &self.shader_meshes.get(&item.key)?.value;
-                shader_tri_counts.push((mesh.indices.len() / 3) as u64);
-                let mut textures = [None; 4];
-                for (slot, key) in textures.iter_mut().zip(item.tex) {
-                    *slot = self.textures.get(key).map(GpuTexture2D::view);
-                }
-                let sampler = item
-                    .tex
-                    .iter()
-                    .find_map(|k| self.textures.get(*k))
-                    .map(GpuTexture2D::sampler);
-                Some(ShaderDrawCall {
-                    mesh_id: *mesh_id,
-                    mesh,
-                    wgsl: &shader.wgsl,
-                    is_fragment_only: shader.is_fragment_only,
-                    key: item.pipeline,
-                    world: item.world,
-                    custom: shader.uniforms,
-                    sampler,
-                    textures,
+        if !shader_items.is_empty() || self.shader_pass.is_some() {
+            let (fog_color, fog_near, fog_far) = match fog {
+                Some(f) => (f.color, f.near, f.far),
+                None => (bg, 0.0, 0.0),
+            };
+            let relic_scene =
+                RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
+            let meshes = scene.meshes();
+            let calls: Vec<ShaderDrawCall<'_>> = shader_items
+                .iter()
+                .filter_map(|item| {
+                    let shader = meshes.get(item.entry_index)?.shader.as_ref()?;
+                    let (mesh_id, _, mesh) = &self.shader_meshes.get(&item.key)?.value;
+                    shader_tri_counts.push((mesh.indices.len() / 3) as u64);
+                    let mut textures = [None; 4];
+                    for (slot, key) in textures.iter_mut().zip(item.tex) {
+                        *slot = self.textures.get(key).map(GpuTexture2D::view);
+                    }
+                    let sampler = item
+                        .tex
+                        .iter()
+                        .find_map(|k| self.textures.get(*k))
+                        .map(GpuTexture2D::sampler);
+                    Some(ShaderDrawCall {
+                        mesh_id: *mesh_id,
+                        mesh,
+                        wgsl: &shader.wgsl,
+                        is_fragment_only: shader.is_fragment_only,
+                        key: item.pipeline,
+                        world: item.world,
+                        custom: shader.uniforms,
+                        sampler,
+                        textures,
+                    })
                 })
-            })
-            .collect();
-        self.shader_pass
-            .prepare(device, queue, &relic_scene, &calls);
+                .collect();
+            self.shader_pass
+                .get_or_insert_with(|| ShaderPass::new(device, formats))
+                .prepare_stamped(device, queue, &relic_scene, &calls, frame);
+        }
 
         // Ribbons.
         for curve in scene.ribbons() {
@@ -1900,191 +1992,22 @@ impl Renderer {
                 ),
             }
         }
-        self.ribbons
-            .ensure_capacity(device, self.ribbon_verts.len());
-        self.ribbons.upload(queue, &self.ribbon_verts);
+        if !self.ribbon_verts.is_empty() {
+            let cap = self.ribbon_vertex_capacity;
+            let camera_binding = &self.camera_binding;
+            let ribbons = self
+                .ribbons
+                .get_or_insert_with(|| RibbonPass::new(device, camera_binding, formats, cap));
+            ribbons.ensure_capacity(device, self.ribbon_verts.len());
+            ribbons.upload(queue, &self.ribbon_verts);
+        } else if let Some(ribbons) = &mut self.ribbons {
+            ribbons.upload(queue, &[]);
+        }
 
         self.evict_stale();
 
         // 9. Finalize exact RenderStats across shadow + main passes.
         self.finalize_stats(&lighting, &skinned_items, &shader_tri_counts);
-    }
-
-    fn finalize_stats(
-        &mut self,
-        lighting: &SceneLighting,
-        skinned_items: &[SkinnedItem],
-        shader_tri_counts: &[u64],
-    ) {
-        let mut draw_calls = 0_u32;
-        let mut triangles = 0_u64;
-
-        let batch_tris = |key: &GeoKey, batches: &HashMap<GeoKey, GeoBatch>| -> u64 {
-            batches
-                .get(key)
-                .map_or(0, |b| (b.mesh.indices.len() / 3) as u64)
-        };
-
-        // Shadow pass draw calls & triangles.
-        for slot in 0..self.shadow_count {
-            for d in &self.shadow_draws[slot] {
-                let count = d.range.len() as u64;
-                let tris = batch_tris(&d.key, &self.batches);
-                if count > 0 && tris > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(tris * count);
-                }
-            }
-            for range in &self.skinned_shadow_draws[slot] {
-                for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                    if item.tri_count > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(item.tri_count);
-                    }
-                }
-            }
-            for d in &self.vat_state.shadow_draws[slot] {
-                let count = d.range.len() as u64;
-                let tris = d.carrier.triangle_count();
-                if count > 0 && tris > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(tris * count);
-                }
-            }
-        }
-
-        // Opaque camera-pass draws.
-        for d in &self.opaque_draws {
-            let count = d.range.len() as u64;
-            let tris = batch_tris(&d.key, &self.batches);
-            if count > 0 && tris > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(tris * count);
-            }
-        }
-        for d in &self.vat_state.opaque_draws {
-            let count = d.range.len() as u64;
-            let tris = d.carrier.triangle_count();
-            if count > 0 && tris > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(tris * count);
-            }
-        }
-        for item in skinned_items.iter().take(self.opaque_skinned_count) {
-            if item.tri_count > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(item.tri_count);
-            }
-        }
-        for &tris in shader_tri_counts.iter().take(self.opaque_shader_count) {
-            if tris > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(tris);
-            }
-        }
-        draw_calls = draw_calls.saturating_add(self.opaque_line_draws.len() as u32);
-        if self.skybox_active {
-            draw_calls = draw_calls.saturating_add(1);
-            triangles = triangles.saturating_add(1);
-        }
-
-        // Back-to-front sorted refractive transmission draws.
-        for draw in &self.transmissive_draws {
-            match draw {
-                TransmissiveDraw::Mesh(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = batch_tris(&d.key, &self.batches);
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                TransmissiveDraw::Vat(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = d.carrier.triangle_count();
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                TransmissiveDraw::Skinned(range) => {
-                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                        if item.tri_count > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(item.tri_count);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Back-to-front sorted transparent draws.
-        for draw in &self.sorted_draws {
-            match draw {
-                SortedDraw::Mesh(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = batch_tris(&d.key, &self.batches);
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                SortedDraw::Vat(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = d.carrier.triangle_count();
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                SortedDraw::Skinned(range) => {
-                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                        if item.tri_count > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(item.tri_count);
-                        }
-                    }
-                }
-                SortedDraw::Shader(range) => {
-                    for &tris in shader_tri_counts.get(range.clone()).unwrap_or(&[]) {
-                        if tris > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(tris);
-                        }
-                    }
-                }
-                SortedDraw::Sprite(prim) => {
-                    let count = prim.range.len() as u64;
-                    if count > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(count * 2);
-                    }
-                }
-            }
-        }
-
-        draw_calls = draw_calls.saturating_add(self.transparent_line_draws.len() as u32);
-        for d in &self.points_draws {
-            let count = d.range.len() as u64;
-            if count > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(count * 2);
-            }
-        }
-        if !self.ribbon_verts.is_empty() {
-            draw_calls = draw_calls.saturating_add(1);
-            triangles = triangles.saturating_add((self.ribbon_verts.len() / 3) as u64);
-        }
-
-        self.stats.draw_calls = draw_calls;
-        self.stats.triangles = triangles;
-        self.stats.active_lights = lighting.lights.len().min(MAX_LIGHTS) as u32;
-        self.stats.shadow_tiles = self.shadow_count as u32;
-        self.stats.particles = self.point_instances.len() as u32;
-        self.stats.sprites = self.sprite_instances.len() as u32;
-        self.stats.lines = (self.line_verts.len() / 2) as u32;
-        self.stats.cached_batches = self.batches.len() as u32;
-        self.stats.cached_textures = self.textures.map.len() as u32;
     }
 
     fn reset_frame_state(&mut self) {
@@ -2180,11 +2103,22 @@ impl Renderer {
         geometry: &Geometry,
         frame: u64,
     ) {
-        let formats = self.formats;
+        let initial_cap = match key {
+            GeoKey::Box => self.box_capacity,
+            GeoKey::Sphere => self.sphere_capacity,
+            GeoKey::Plane => 128,
+            _ => 64,
+        };
+        let mesh_shared = &self.mesh_shared;
         let batch = self.batches.entry(key).or_insert_with(|| {
             let mesh = base_mesh(geometry);
             GeoBatch {
-                pass: InstancedMeshPass::new(device, formats, &mesh, 64),
+                pass: InstancedMeshPass::with_shared(
+                    device,
+                    Arc::clone(mesh_shared),
+                    &mesh,
+                    initial_cap,
+                ),
                 mesh,
                 instances: Vec::new(),
                 bevel: key == GeoKey::Box,
@@ -2207,7 +2141,7 @@ impl Renderer {
         frame: u64,
     ) {
         let _ = generation;
-        let formats = self.formats;
+        let mesh_shared = &self.mesh_shared;
         match self.batches.get_mut(&key) {
             Some(batch) => {
                 if !Arc::ptr_eq(&batch.mesh, morphed_mesh) {
@@ -2217,7 +2151,12 @@ impl Renderer {
                 batch.last_used = frame;
             }
             None => {
-                let pass = InstancedMeshPass::new(device, formats, morphed_mesh, 4);
+                let pass = InstancedMeshPass::with_shared(
+                    device,
+                    Arc::clone(mesh_shared),
+                    morphed_mesh,
+                    4,
+                );
                 self.batches.insert(
                     key,
                     GeoBatch {
@@ -2235,6 +2174,25 @@ impl Renderer {
         }
     }
 
+    fn collect_morphed_skin_verts(
+        morph_scratch: &[Vertex],
+        entry: &SkinnedMeshEntry,
+    ) -> Vec<GpuSkinVertex> {
+        morph_scratch
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let j = entry.joints.get(i).copied().unwrap_or([0; 4]);
+                let w = entry
+                    .weights
+                    .get(i)
+                    .copied()
+                    .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                GpuSkinVertex::new(v.pos, v.normal, v.uv, j, w)
+            })
+            .collect()
+    }
+
     fn ensure_skinned_mesh(
         &mut self,
         device: &wgpu::Device,
@@ -2244,52 +2202,31 @@ impl Renderer {
     ) -> (u64, u64) {
         let base_ptr = Arc::as_ptr(&entry.base_mesh) as usize;
         let tri_count = (entry.base_mesh.indices.len() / 3) as u64;
+        let formats = self.formats;
 
         if let Some(cached) = self.skinned_meshes.get_mut(&entry.node) {
             cached.last_used = frame;
             let mesh_id = cached.value.mesh_id;
             if cached.value.base_ptr != base_ptr {
                 entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-                let gpu_verts: Vec<GpuSkinVertex> = self
-                    .morph_scratch
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let j = entry.joints.get(i).copied().unwrap_or([0; 4]);
-                        let w = entry
-                            .weights
-                            .get(i)
-                            .copied()
-                            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                        GpuSkinVertex::new(v.pos, v.normal, v.uv, j, w)
+                let gpu_verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
+                let shared = Arc::clone(self.mesh_shared.resources());
+                self.skinned_pass
+                    .get_or_insert_with(|| {
+                        SkinnedMeshPass::with_shared_resources(device, formats, shared)
                     })
-                    .collect();
-                self.skinned_pass.upload_mesh(
-                    device,
-                    mesh_id,
-                    &gpu_verts,
-                    &entry.base_mesh.indices,
-                );
+                    .upload_mesh(device, mesh_id, &gpu_verts, &entry.base_mesh.indices);
                 cached.value.base_ptr = base_ptr;
                 cached.value.morph_generation = entry.morph_generation;
                 cached.value.tri_count = tri_count;
             } else if cached.value.morph_generation != entry.morph_generation {
                 entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-                let gpu_verts: Vec<GpuSkinVertex> = self
-                    .morph_scratch
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let j = entry.joints.get(i).copied().unwrap_or([0; 4]);
-                        let w = entry
-                            .weights
-                            .get(i)
-                            .copied()
-                            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                        GpuSkinVertex::new(v.pos, v.normal, v.uv, j, w)
-                    })
-                    .collect();
+                let gpu_verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
+                let shared = Arc::clone(self.mesh_shared.resources());
                 self.skinned_pass
+                    .get_or_insert_with(|| {
+                        SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                    })
                     .update_mesh_vertices(device, queue, mesh_id, &gpu_verts);
                 cached.value.morph_generation = entry.morph_generation;
             }
@@ -2298,26 +2235,16 @@ impl Renderer {
 
         let mesh_id = self.next_skinned_mesh_id;
         self.next_skinned_mesh_id += 1;
+        let shared = Arc::clone(self.mesh_shared.resources());
+        let skinned_pass = self
+            .skinned_pass
+            .get_or_insert_with(|| SkinnedMeshPass::with_shared_resources(device, formats, shared));
         if entry.has_active_morphs() {
             entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-            let gpu_verts: Vec<GpuSkinVertex> = self
-                .morph_scratch
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let j = entry.joints.get(i).copied().unwrap_or([0; 4]);
-                    let w = entry
-                        .weights
-                        .get(i)
-                        .copied()
-                        .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                    GpuSkinVertex::new(v.pos, v.normal, v.uv, j, w)
-                })
-                .collect();
-            self.skinned_pass
-                .upload_mesh(device, mesh_id, &gpu_verts, &entry.base_mesh.indices);
+            let gpu_verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
+            skinned_pass.upload_mesh(device, mesh_id, &gpu_verts, &entry.base_mesh.indices);
         } else {
-            self.skinned_pass.upload_mesh_data(
+            skinned_pass.upload_mesh_data(
                 device,
                 mesh_id,
                 &entry.base_mesh,
@@ -2358,12 +2285,15 @@ impl Renderer {
         generation: u64,
         frame: u64,
     ) {
+        let formats = self.formats;
         match self.shader_meshes.get_mut(&key) {
             Some(cached) => {
                 cached.last_used = frame;
                 if cached.value.1 != generation {
                     let id = cached.value.0;
-                    self.shader_pass.upload_mesh(device, id, morphed_mesh);
+                    self.shader_pass
+                        .get_or_insert_with(|| ShaderPass::new(device, formats))
+                        .upload_mesh(device, id, morphed_mesh);
                     cached.value.1 = generation;
                     cached.value.2 = Arc::clone(morphed_mesh);
                 }
@@ -2371,7 +2301,9 @@ impl Renderer {
             None => {
                 let id = self.next_shader_mesh_id;
                 self.next_shader_mesh_id += 1;
-                self.shader_pass.upload_mesh(device, id, morphed_mesh);
+                self.shader_pass
+                    .get_or_insert_with(|| ShaderPass::new(device, formats))
+                    .upload_mesh(device, id, morphed_mesh);
                 self.shader_meshes.insert(
                     key,
                     Cached::new((id, generation, Arc::clone(morphed_mesh)), frame),
@@ -2403,7 +2335,7 @@ impl Renderer {
             return tex;
         }
         let textures = &self.textures;
-        let defaults = &self.material_defaults;
+        let defaults = &self.mesh_shared.resources().defaults;
         let entry = self.material_bgs.entry(tex).or_insert_with(|| {
             let sampler = tex
                 .iter()
@@ -2437,18 +2369,30 @@ impl Renderer {
         let Some(texture) = self.textures.get(Some(key)) else {
             return;
         };
-        let (map, bind) = if sprite {
-            (
-                &mut self.sprite_bgs,
-                &self.sprites as &dyn PrimTextureBinder,
-            )
+        let formats = self.formats;
+        if sprite {
+            let sprites = self
+                .sprites
+                .get_or_insert_with(|| SpritePass::new(device, formats, 256));
+            let entry = self.sprite_bgs.entry(key).or_insert_with(|| {
+                Cached::new(
+                    sprites.bind_texture(device, texture.view(), texture.sampler()),
+                    frame,
+                )
+            });
+            entry.last_used = frame;
         } else {
-            (&mut self.points_bgs, &self.points as &dyn PrimTextureBinder)
-        };
-        let entry = map.entry(key).or_insert_with(|| {
-            Cached::new(bind.bind(device, texture.view(), texture.sampler()), frame)
-        });
-        entry.last_used = frame;
+            let points = self
+                .points
+                .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
+            let entry = self.points_bgs.entry(key).or_insert_with(|| {
+                Cached::new(
+                    points.bind_texture(device, texture.view(), texture.sampler()),
+                    frame,
+                )
+            });
+            entry.last_used = frame;
+        }
     }
 
     fn push_wireframe(
@@ -2576,191 +2520,6 @@ impl Renderer {
         }
     }
 
-    /// Builds [`SceneLighting`] for `scene`, assigning shadow-atlas slots (and uploading their
-    /// light matrices to both [`ShadowPass`] and [`SkinnedMeshPass`]) for up to
-    /// [`MAX_SHADOW_MAPS`] shadow-casting directional (single or `1..=4` CSM cascades), spot, and
-    /// 6-face omnidirectional point lights.
-    fn build_lighting(
-        &mut self,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        camera: &Camera,
-        fit: Option<(Vec3, f32)>,
-    ) -> (SceneLighting, [Frustum; MAX_SHADOW_MAPS]) {
-        let (fog_color, fog_near, fog_far) = match scene.fog {
-            Some(f) => (f.color, f.near, f.far),
-            None => (scene.background, 0.0, 0.0),
-        };
-        let mut lighting = SceneLighting {
-            ambient_color: scene.ambient_light.color,
-            ambient_intensity: scene.ambient_light.intensity,
-            environment_intensity: scene.environment_intensity,
-            rim_intensity: 0.45 * scene.environment_intensity,
-            bevel: 0.0,
-            fog_color,
-            fog_near,
-            fog_far,
-            lights: Vec::with_capacity(MAX_LIGHTS),
-            shadow_atlas_size: self.shadow_atlas.size() as f32,
-            hdr_output: self.hdr_output,
-            ..SceneLighting::default()
-        };
-        if let Some(cfg) = scene.environment() {
-            lighting = lighting.with_ibl(
-                (cfg.intensity * scene.environment_intensity).max(0.0),
-                cfg.rotation_yaw,
-            );
-        }
-        let mut assignments: Vec<ShadowAssignment> = Vec::new();
-
-        // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
-        // zero-intensity lights are skipped so active_lights reflects live contributors.
-        let directionals =
-            std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
-        for light in directionals {
-            if light.intensity <= 0.0 {
-                continue;
-            }
-            if lighting.lights.len() >= MAX_LIGHTS {
-                break;
-            }
-            let mut gpu_light =
-                GpuLight::directional(light.direction, light.color, light.intensity);
-            if let Some((center, radius)) = fit
-                && Self::casts(light)
-                && assignments.len() < MAX_SHADOW_MAPS
-            {
-                let avail = MAX_SHADOW_MAPS - assignments.len();
-                let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
-                let k = requested_csm.min(avail);
-                let first_slot = assignments.len();
-                if light.csm_cascades > 1 && k > 1 {
-                    let (matrices, splits) = csm_directional_matrices(
-                        light.direction,
-                        camera,
-                        k,
-                        light.csm_max_distance,
-                        0.65,
-                    );
-                    lighting = lighting.with_csm_splits(splits);
-                    for vp in matrices {
-                        assignments.push(ShadowAssignment {
-                            view_proj: vp,
-                            bias: light.shadow_bias,
-                        });
-                    }
-                    gpu_light = gpu_light.with_csm_shadow_slots(first_slot, k);
-                } else {
-                    let radius = if light.shadow_extent > 0.0 {
-                        light.shadow_extent
-                    } else {
-                        radius.max(MIN_SHADOW_RADIUS)
-                    };
-                    assignments.push(ShadowAssignment {
-                        view_proj: directional_shadow_matrix(light.direction, center, radius),
-                        bias: light.shadow_bias,
-                    });
-                    gpu_light = gpu_light.with_shadow_slot(first_slot);
-                }
-            }
-            lighting.lights.push(gpu_light);
-        }
-        for light in scene.spot_lights() {
-            if light.intensity <= 0.0 {
-                continue;
-            }
-            if lighting.lights.len() >= MAX_LIGHTS {
-                break;
-            }
-            let mut gpu_light = GpuLight::spot(
-                light.position,
-                light.direction,
-                light.color,
-                light.intensity,
-                light.range,
-                light.inner_angle,
-                light.outer_angle,
-            );
-            if fit.is_some() && light.cast_shadow && assignments.len() < MAX_SHADOW_MAPS {
-                let slot = assignments.len();
-                assignments.push(ShadowAssignment {
-                    view_proj: spot_shadow_matrix(
-                        light.position,
-                        light.direction,
-                        light.outer_angle,
-                        SPOT_SHADOW_NEAR,
-                        light.range.max(1.0),
-                    ),
-                    bias: light.shadow_bias,
-                });
-                gpu_light = gpu_light.with_shadow_slot(slot);
-            }
-            lighting.lights.push(gpu_light);
-        }
-
-        // Shadow-casting point lights first, followed by unshadowed point lights.
-        for want_shadow in [true, false] {
-            for light in scene.point_lights() {
-                if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
-                    continue;
-                }
-                if lighting.lights.len() >= MAX_LIGHTS {
-                    break;
-                }
-                let mut gpu_light =
-                    GpuLight::point(light.position, light.color, light.intensity, light.range);
-                if want_shadow && fit.is_some() && assignments.len() + 6 <= MAX_SHADOW_MAPS {
-                    let first_slot = assignments.len();
-                    let far = if light.range > 0.0 {
-                        light.range.max(1.0)
-                    } else {
-                        32.0
-                    };
-                    for vp in point_light_shadow_matrices(light.position, 0.12, far) {
-                        assignments.push(ShadowAssignment {
-                            view_proj: vp,
-                            bias: light.shadow_bias,
-                        });
-                    }
-                    gpu_light = gpu_light.with_point_shadow_slots(first_slot);
-                }
-                lighting.lights.push(gpu_light);
-            }
-        }
-
-        if let Some(hemi) = scene.hemisphere_light
-            && hemi.intensity > 0.0
-            && lighting.lights.len() < MAX_LIGHTS
-        {
-            lighting.lights.push(GpuLight::hemisphere(
-                hemi.up,
-                hemi.sky_color,
-                hemi.ground_color,
-                hemi.intensity,
-            ));
-        }
-
-        let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
-        let count = assignments.len();
-        for (slot, a) in assignments.iter().enumerate() {
-            lighting.shadows[slot] =
-                self.shadow_atlas
-                    .slot_descriptor(slot, count, a.view_proj, a.bias);
-            self.shadow_pass.upload_slot(queue, slot, a.view_proj);
-            self.skinned_pass
-                .upload_shadow_slot(queue, slot, a.view_proj);
-            self.vat_pass.upload_shadow_slot(queue, slot, a.view_proj);
-            shadow_frustums[slot] = Frustum::from_view_proj(a.view_proj);
-        }
-        lighting.shadow_count = count as u32;
-        self.shadow_count = count;
-        (lighting, shadow_frustums)
-    }
-
-    fn casts(light: &DirectionalLight) -> bool {
-        light.cast_shadow && light.intensity > 0.0
-    }
-
     fn evict_stale(&mut self) {
         let frame = self.frame;
         let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
@@ -2770,8 +2529,8 @@ impl Renderer {
         let skinned_pass = &mut self.skinned_pass;
         self.skinned_meshes.retain(|_, s| {
             let keep = fresh(s.last_used);
-            if !keep {
-                skinned_pass.remove_mesh(s.value.mesh_id);
+            if !keep && let Some(sp) = skinned_pass.as_mut() {
+                sp.remove_mesh(s.value.mesh_id);
             }
             keep
         });
@@ -2784,11 +2543,32 @@ impl Renderer {
         let shader_pass = &mut self.shader_pass;
         self.shader_meshes.retain(|_, m| {
             let keep = fresh(m.last_used);
-            if !keep {
-                shader_pass.remove_mesh(m.value.0);
+            if !keep && let Some(sp) = shader_pass.as_mut() {
+                sp.remove_mesh(m.value.0);
             }
             keep
         });
+        if self.shadow_atlas.has_atlas()
+            && self.shadow_count == 0
+            && !fresh(self.shadow_last_used_frame)
+        {
+            self.shadow_atlas.release_atlas();
+        }
+        if self.transmission_grab.is_some()
+            && !self.has_transmissive
+            && !fresh(self.transmission_last_used_frame)
+        {
+            self.transmission_grab = None;
+        }
+        if let Some(ibl_cache) = self.ibl_cache.get_mut() {
+            ibl_cache.evict_stale(frame, EVICT_AFTER_FRAMES);
+        }
+        if let Some(shader_pass) = &mut self.shader_pass {
+            shader_pass.evict_stale(frame, EVICT_AFTER_FRAMES);
+        }
+        if let Some(vat_pass) = &mut self.vat_pass {
+            vat_pass.evict_stale(frame, EVICT_AFTER_FRAMES, self.vat_state.sources.len());
+        }
     }
 
     /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when
@@ -2811,11 +2591,14 @@ impl Renderer {
         if count == 0 {
             return;
         }
+        let Some(shadow_pass) = &self.shadow_pass else {
+            return;
+        };
         let mut pass = self.shadow_atlas.begin_pass(encoder);
         for slot in 0..count {
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
             if !self.shadow_draws[slot].is_empty() {
-                let slot_bg = self.shadow_pass.slot_bind_group(slot);
+                let slot_bg = shadow_pass.slot_bind_group(slot);
                 let mut active_pipe = ActiveShadowPipe::None;
                 for draw in &self.shadow_draws[slot] {
                     let Some(batch) = self.batches.get(&draw.key) else {
@@ -2823,8 +2606,7 @@ impl Renderer {
                     };
                     if let Some((tex, double_sided)) = draw.cutout {
                         if active_pipe != ActiveShadowPipe::Cutout(double_sided) {
-                            self.shadow_pass
-                                .bind_cutout_pipeline(&mut pass, double_sided);
+                            shadow_pass.bind_cutout_pipeline(&mut pass, double_sided);
                             active_pipe = ActiveShadowPipe::Cutout(double_sided);
                         }
                         let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
@@ -2836,7 +2618,7 @@ impl Renderer {
                         );
                     } else {
                         if active_pipe != ActiveShadowPipe::DepthOnly {
-                            self.shadow_pass.bind_pipeline(&mut pass);
+                            shadow_pass.bind_pipeline(&mut pass);
                             active_pipe = ActiveShadowPipe::DepthOnly;
                         }
                         batch
@@ -2845,19 +2627,22 @@ impl Renderer {
                     }
                 }
             }
-            for range in &self.skinned_shadow_draws[slot] {
-                self.skinned_pass
-                    .draw_shadow_range(&mut pass, slot, range.clone());
+            if let Some(skinned_pass) = &self.skinned_pass {
+                for range in &self.skinned_shadow_draws[slot] {
+                    skinned_pass.draw_shadow_range(&mut pass, slot, range.clone());
+                }
             }
-            for d in &self.vat_state.shadow_draws[slot] {
-                self.vat_pass.draw_shadow(
-                    &mut pass,
-                    slot,
-                    d.double_sided,
-                    d.carrier,
-                    d.source_slot,
-                    d.range.clone(),
-                );
+            if let Some(vat_pass) = &self.vat_pass {
+                for d in &self.vat_state.shadow_draws[slot] {
+                    vat_pass.draw_shadow(
+                        &mut pass,
+                        slot,
+                        d.double_sided,
+                        d.carrier,
+                        d.source_slot,
+                        d.range.clone(),
+                    );
+                }
             }
         }
     }
@@ -2873,9 +2658,14 @@ impl Renderer {
     }
 
     fn draw_lines(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[LineDraw]) {
+        if draws.is_empty() {
+            return;
+        }
+        let Some(lines) = &self.lines else {
+            return;
+        };
         for d in draws {
-            self.lines
-                .draw_range(pass, d.range.clone(), d.blend, d.depth_write);
+            lines.draw_range(pass, d.range.clone(), d.blend, d.depth_write);
         }
     }
 
@@ -2886,13 +2676,21 @@ impl Renderer {
         for draw in &self.vat_state.opaque_draws {
             self.draw_vat(pass, draw);
         }
-        self.skinned_pass
-            .draw_range(pass, 0..self.opaque_skinned_count);
-        self.shader_pass
-            .draw_range(pass, 0..self.opaque_shader_count);
+        if self.opaque_skinned_count > 0
+            && let Some(skinned_pass) = &self.skinned_pass
+        {
+            skinned_pass.draw_range(pass, 0..self.opaque_skinned_count);
+        }
+        if self.opaque_shader_count > 0
+            && let Some(shader_pass) = &self.shader_pass
+        {
+            shader_pass.draw_range(pass, 0..self.opaque_shader_count);
+        }
         self.draw_lines(pass, &self.opaque_line_draws);
-        if self.skybox_active {
-            self.skybox.draw(pass);
+        if self.skybox_active
+            && let Some(skybox) = &self.skybox
+        {
+            skybox.draw(pass);
         }
     }
 
@@ -2902,7 +2700,9 @@ impl Renderer {
                 TransmissiveDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
                 TransmissiveDraw::Vat(vat) => self.draw_vat(pass, vat),
                 TransmissiveDraw::Skinned(range) => {
-                    self.skinned_pass.draw_range(pass, range.clone());
+                    if let Some(skinned_pass) = &self.skinned_pass {
+                        skinned_pass.draw_range(pass, range.clone());
+                    }
                 }
             }
         }
@@ -2911,39 +2711,55 @@ impl Renderer {
             match draw {
                 SortedDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
                 SortedDraw::Vat(vat) => self.draw_vat(pass, vat),
-                SortedDraw::Skinned(range) => self.skinned_pass.draw_range(pass, range.clone()),
-                SortedDraw::Shader(range) => self.shader_pass.draw_range(pass, range.clone()),
+                SortedDraw::Skinned(range) => {
+                    if let Some(skinned_pass) = &self.skinned_pass {
+                        skinned_pass.draw_range(pass, range.clone());
+                    }
+                }
+                SortedDraw::Shader(range) => {
+                    if let Some(shader_pass) = &self.shader_pass {
+                        shader_pass.draw_range(pass, range.clone());
+                    }
+                }
                 SortedDraw::Sprite(sprite) => {
-                    let bg = sprite
-                        .tex
-                        .and_then(|k| self.sprite_bgs.get(&k))
-                        .map(|c| &c.value);
-                    self.sprites.draw_range(
-                        pass,
-                        sprite.range.clone(),
-                        bg,
-                        sprite.additive,
-                        sprite.depth_write,
-                    );
+                    if let Some(sprites) = &self.sprites {
+                        let bg = sprite
+                            .tex
+                            .and_then(|k| self.sprite_bgs.get(&k))
+                            .map(|c| &c.value);
+                        sprites.draw_range(
+                            pass,
+                            sprite.range.clone(),
+                            bg,
+                            sprite.additive,
+                            sprite.depth_write,
+                        );
+                    }
                 }
             }
         }
 
         self.draw_lines(pass, &self.transparent_line_draws);
-        for draw in &self.points_draws {
-            let bg = draw
-                .tex
-                .and_then(|k| self.points_bgs.get(&k))
-                .map(|c| &c.value);
-            self.points.draw_range(
-                pass,
-                draw.range.clone(),
-                bg,
-                draw.additive,
-                draw.depth_write,
-            );
+        if let Some(points) = &self.points {
+            for draw in &self.points_draws {
+                let bg = draw
+                    .tex
+                    .and_then(|k| self.points_bgs.get(&k))
+                    .map(|c| &c.value);
+                points.draw_range(
+                    pass,
+                    draw.range.clone(),
+                    bg,
+                    draw.additive,
+                    draw.depth_write,
+                );
+            }
         }
-        self.ribbons.draw(pass, &self.camera_binding);
+        if !self.ribbon_verts.is_empty()
+            && let Some(ribbons) = &self.ribbons
+        {
+            ribbons.draw(pass, &self.camera_binding);
+        }
     }
 
     /// Records all prepared draws into `pass`: opaque meshes, opaque skinned meshes, opaque custom
@@ -2992,6 +2808,29 @@ impl Renderer {
         target: &OffscreenTarget,
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
+        self.encode_into_with_custom_draws_inner(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            target,
+            |_| true,
+            custom_draws,
+        );
+    }
+
+    pub(super) fn encode_into_with_custom_draws_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target: &OffscreenTarget,
+        store_depth: impl FnOnce(&Self) -> bool,
+        custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
+    ) {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
         self.prepare(device, queue, scene, camera);
@@ -3002,20 +2841,23 @@ impl Renderer {
             b: f64::from(scene.background[2]),
             a: 1.0,
         };
+        let keep_depth = store_depth(self);
         if self.has_transmissive {
             {
-                let mut pass = target.begin_with_msaa_store(encoder, clear, true);
+                let mut pass = target.begin_with_msaa_and_depth_store(encoder, clear, true, true);
                 self.draw_opaque_phase(&mut pass);
             }
-            self.transmission_grab
-                .capture_target(device, queue, encoder, target);
+            if let Some(grab) = &mut self.transmission_grab {
+                grab.capture_target(device, queue, encoder, target);
+            }
             {
-                let mut pass = target.begin_load(encoder);
+                let mut pass = target.begin_load_with_depth_store(encoder, keep_depth);
                 self.draw_transmissive_and_transparent_phase(&mut pass);
                 custom_draws(self, &mut pass);
             }
         } else {
-            let mut pass = target.begin(encoder, clear);
+            let mut pass =
+                target.begin_with_msaa_and_depth_store(encoder, clear, false, keep_depth);
             self.draw(&mut pass);
             custom_draws(self, &mut pass);
         }
@@ -3054,43 +2896,48 @@ impl Renderer {
 
     fn encode_outline_mask_if_needed(
         &self,
-        composer: &EffectComposer,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         _scene: &Scene,
         camera: &Camera,
     ) -> bool {
-        if !composer.config().outline.enabled {
+        let outline_cfg = composer.config().outline;
+        if !outline_cfg.enabled || outline_cfg.thickness_px <= 0.0 || !self.has_outlined_draws() {
+            composer.release_outline_attachments();
             return false;
         }
-        if self.outline_mesh_draws.is_empty()
-            && self.outline_skinned_draws.is_empty()
-            && self.vat_state.outline_draws.is_empty()
-        {
-            return false;
-        }
-        let outline_pipe = composer.outline_pipeline();
+        composer.prepare_outline_mask(device);
+        let outline_pipe = composer.outline_pipeline(device);
         outline_pipe.upload_camera(queue, camera);
-        if !self.vat_state.outline_draws.is_empty() {
-            self.vat_pass.upload_outline_camera(queue, camera);
+        if !self.vat_state.outline_draws.is_empty()
+            && let Some(vat_pass) = &self.vat_pass
+        {
+            vat_pass.upload_outline_camera(queue, camera);
         }
-        let mut mask_pass = composer.begin_outline_mask(encoder);
+        let Some(mut mask_pass) = composer.begin_outline_mask(encoder) else {
+            return false;
+        };
         for (key, range) in &self.outline_mesh_draws {
             if let Some(batch) = self.batches.get(key) {
                 outline_pipe.draw_instanced(&mut mask_pass, &batch.pass, range.clone());
             }
         }
-        for range in &self.outline_skinned_draws {
-            self.skinned_pass
-                .draw_outline_mask_range(outline_pipe, &mut mask_pass, range.clone());
+        if let Some(skinned_pass) = &self.skinned_pass {
+            for range in &self.outline_skinned_draws {
+                skinned_pass.draw_outline_mask_range(outline_pipe, &mut mask_pass, range.clone());
+            }
         }
-        for d in &self.vat_state.outline_draws {
-            self.vat_pass.draw_outline_mask(
-                &mut mask_pass,
-                d.carrier,
-                d.source_slot,
-                d.range.clone(),
-            );
+        if let Some(vat_pass) = &self.vat_pass {
+            for d in &self.vat_state.outline_draws {
+                vat_pass.draw_outline_mask(
+                    &mut mask_pass,
+                    d.carrier,
+                    d.source_slot,
+                    d.range.clone(),
+                );
+            }
         }
         true
     }
@@ -3136,20 +2983,25 @@ impl Renderer {
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
         composer.ensure_size(device, output_target.width(), output_target.height());
+        let cfg = *composer.config();
+        let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
+        let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
-        self.encode_into_with_custom_draws(
+        self.encode_into_with_custom_draws_inner(
             device,
             queue,
             encoder,
             scene,
             camera,
             composer.hdr_target(),
+            |r| ssao_active || (outline_enabled && r.has_outlined_draws()),
             custom_draws,
         );
         self.hdr_output = prev_hdr;
 
-        let stamped = self.encode_outline_mask_if_needed(composer, queue, encoder, scene, camera);
+        let stamped =
+            self.encode_outline_mask_if_needed(composer, device, queue, encoder, scene, camera);
         let prev_outline = composer.config().outline.enabled;
         if prev_outline && !stamped {
             composer.config_mut().outline.enabled = false;
@@ -3185,38 +3037,8 @@ impl Renderer {
     }
 }
 
-/// Creates `@group(1)` texture bind groups for [`SpritePass`] and [`PointsPass`].
-trait PrimTextureBinder {
-    fn bind(
-        &self,
-        device: &wgpu::Device,
-        view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup;
-}
-
-impl PrimTextureBinder for SpritePass {
-    fn bind(
-        &self,
-        device: &wgpu::Device,
-        view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        self.bind_texture(device, view, sampler)
-    }
-}
-
-impl PrimTextureBinder for PointsPass {
-    fn bind(
-        &self,
-        device: &wgpu::Device,
-        view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        self.bind_texture(device, view, sampler)
-    }
-}
-
+mod lighting;
+mod stats;
 mod texture_cache;
 mod vat_encode;
 mod viewport;

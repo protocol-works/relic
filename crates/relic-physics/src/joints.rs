@@ -6,21 +6,39 @@ use glam::{Mat3, Quat, Vec2, Vec3};
 use crate::body::{RigidBody, RigidBodyId, normalize_quat_safe};
 use crate::collide::any_perpendicular_unit;
 
-/// Stable handle identifying a joint added to a [`crate::PhysicsWorld`].
+/// Stable generational handle identifying a joint added to a [`crate::PhysicsWorld`].
+///
+/// Recycled joint slots increment their generation counter so stale handles never alias newly
+/// created joints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct JointId(pub(crate) u32);
+pub struct JointId {
+    index: u32,
+    generation: u32,
+}
 
 impl JointId {
-    /// Raw zero-based joint identifier.
+    /// Constructs a handle from raw `(index, generation)` components.
+    #[inline]
+    pub(crate) const fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Raw zero-based joint arena slot index.
     #[inline]
     pub const fn raw(self) -> u32 {
-        self.0
+        self.index
     }
 
     /// Zero-based joint index as `usize`.
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        self.index as usize
+    }
+
+    /// Monotonic generation counter for the joint slot referenced by this handle.
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.generation
     }
 }
 

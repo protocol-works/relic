@@ -12,6 +12,7 @@ mod wgsl;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
@@ -19,17 +20,13 @@ use relic_core::{Aabb, Camera};
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
-use crate::ibl::{DummyIbl, IblEnvironment, sampled_cube_entry};
+use crate::ibl::IblEnvironment;
 use crate::mesh::{
     INSTANCE_ATTRS, InstanceData, Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey,
-    SceneLighting,
+    SceneLighting, SharedMeshResources,
 };
 use crate::post::OUTLINE_MASK_FORMAT;
-use crate::shadow::{
-    MAX_SHADOW_MAPS, create_depth_texture, create_shadow_comparison_sampler,
-    record_depth_clear_pass,
-};
-use crate::texture::{DefaultTextures, sampled_texture_entry};
+use crate::shadow::MAX_SHADOW_MAPS;
 
 /// Static carrier vertex storing normalized `[0.0..=1.0]` `(u, v)` surface coordinates (8 bytes).
 #[repr(C)]
@@ -110,6 +107,7 @@ struct CachedCarrierGpu {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    last_used_frame: u64,
 }
 
 #[derive(Debug)]
@@ -122,21 +120,20 @@ struct PooledVatSourceSlot {
 /// Hardware-instanced, zero-compute Catmull-Rom bicubic Vertex Animation Texture pass.
 #[derive(Debug)]
 pub struct VatMeshPass {
+    device: wgpu::Device,
     formats: TargetFormats,
-    pipelines: [wgpu::RenderPipeline; 12],
-    shadow_cull_pipeline: wgpu::RenderPipeline,
-    shadow_double_sided_pipeline: wgpu::RenderPipeline,
-    outline_mask_pipeline: wgpu::RenderPipeline,
-    scene_bgl: wgpu::BindGroupLayout,
+    pbr_layout: wgpu::PipelineLayout,
+    aux_layout: wgpu::PipelineLayout,
+    pbr_shader: OnceLock<wgpu::ShaderModule>,
+    aux_shader: OnceLock<wgpu::ShaderModule>,
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
+    shadow_cull_pipeline: OnceLock<wgpu::RenderPipeline>,
+    shadow_double_sided_pipeline: OnceLock<wgpu::RenderPipeline>,
+    outline_mask_pipeline: OnceLock<wgpu::RenderPipeline>,
+    shared: Arc<SharedMeshResources>,
     vat_bgl: wgpu::BindGroupLayout,
-    defaults: DefaultTextures,
-    dummy_ibl: DummyIbl,
-    _dummy_shadow_texture: wgpu::Texture,
-    dummy_shadow_view: wgpu::TextureView,
-    dummy_shadow_sampler: wgpu::Sampler,
-    dummy_shadow_init_cmd: Option<wgpu::CommandBuffer>,
     uniform_buf: wgpu::Buffer,
-    default_scene_bg: wgpu::BindGroup,
+    default_scene_bg: OnceLock<wgpu::BindGroup>,
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
     shadow_slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
@@ -151,53 +148,20 @@ pub struct VatMeshPass {
 }
 
 impl VatMeshPass {
-    /// Compiles all 12 PBR blend/depth/cull permutations plus depth-only shadow-caster and
-    /// silhouette selection-outline pipelines once on `device`.
+    /// Creates a VAT mesh pass targeting `formats`.
+    ///
+    /// Shader modules, the 12 PBR blend/depth/cull permutations, depth-only shadow-caster
+    /// pipelines, and the silhouette selection-outline pipeline are compiled lazily on first draw
+    /// so scenes without VAT meshes incur zero VAT shader/pipeline startup cost.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let pbr_wgsl = wgsl::build_vat_pbr_wgsl();
-        let aux_wgsl = wgsl::build_vat_aux_wgsl();
+        Self::with_shared_resources(device, formats, Arc::new(SharedMeshResources::new(device)))
+    }
 
-        let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-vat-pbr-shader"),
-            source: wgpu::ShaderSource::Wgsl(pbr_wgsl.into()),
-        });
-        let aux_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-vat-aux-shader"),
-            source: wgpu::ShaderSource::Wgsl(aux_wgsl.into()),
-        });
-
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-vat-scene-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_cube_entry(4),
-                sampled_cube_entry(5),
-                sampled_texture_entry(6),
-                sampled_texture_entry(7),
-            ],
-        });
+    pub(crate) fn with_shared_resources(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        shared: Arc<SharedMeshResources>,
+    ) -> Self {
         let vat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-vat-source-bgl"),
             entries: &[
@@ -219,12 +183,13 @@ impl VatMeshPass {
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
         });
 
-        let defaults = DefaultTextures::from_device(device);
-        let dummy_ibl = DummyIbl::new(device);
-
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-vat-pbr-pl"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout), Some(&vat_bgl)],
+            bind_group_layouts: &[
+                Some(&shared.scene_bgl),
+                Some(&shared.defaults.layout),
+                Some(&vat_bgl),
+            ],
             immediate_size: 0,
         });
         let aux_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -233,198 +198,10 @@ impl VatMeshPass {
             immediate_size: 0,
         });
 
-        let pbr_buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VAT_CARRIER_ATTRS,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<InstanceData>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &INSTANCE_ATTRS,
-            }),
-        ];
-        let aux_buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &VAT_CARRIER_ATTRS,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<InstanceData>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &VAT_AUX_INSTANCE_ATTRS,
-            }),
-        ];
-
-        let pipelines = std::array::from_fn(|i| {
-            let key = MeshPipelineKey::from_index(i);
-            let compare = if key.depth_write {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
-            let cull_mode = if key.double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-vat-pbr-pipeline"),
-                layout: Some(&pbr_layout),
-                vertex: wgpu::VertexState {
-                    module: &pbr_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &pbr_buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pbr_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(formats.color, key.blend.to_blend_state()),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: formats.depth_state(key.depth_write, compare),
-                multisample: formats.multisample(),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
-
-        let build_shadow_pipe = |cull_mode: Option<wgpu::Face>, label: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&aux_layout),
-                vertex: wgpu::VertexState {
-                    module: &aux_shader,
-                    entry_point: Some("vs_aux"),
-                    compilation_options: Default::default(),
-                    buffers: &aux_buffers,
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 2.0,
-                        clamp: 0.0,
-                    },
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let shadow_cull_pipeline =
-            build_shadow_pipe(Some(wgpu::Face::Back), "relic-vat-shadow-cull-pipeline");
-        let shadow_double_sided_pipeline = build_shadow_pipe(None, "relic-vat-shadow-2s-pipeline");
-
-        let outline_mask_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-vat-outline-mask-pipeline"),
-                layout: Some(&aux_layout),
-                vertex: wgpu::VertexState {
-                    module: &aux_shader,
-                    entry_point: Some("vs_aux"),
-                    compilation_options: Default::default(),
-                    buffers: &aux_buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &aux_shader,
-                    entry_point: Some("fs_outline_mask"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(OUTLINE_MASK_FORMAT, None),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-vat-scene-ub"),
             contents: bytemuck::bytes_of(&MeshUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let (dummy_shadow_texture, dummy_shadow_view) =
-            create_depth_texture(device, "relic-vat-dummy-shadow", 1);
-        let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
-        let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-vat-dummy-shadow-init"),
-        });
-        record_depth_clear_pass(
-            &mut init_enc,
-            &dummy_shadow_view,
-            "relic-vat-dummy-shadow-clear",
-        );
-        let dummy_shadow_init_cmd = Some(init_enc.finish());
-
-        let default_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-vat-default-scene-bg"),
-            layout: &scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&dummy_shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.irradiance_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.prefiltered_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.brdf_lut_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
-                },
-            ],
         });
 
         let shadow_slot_buffers = std::array::from_fn(|i| {
@@ -470,21 +247,20 @@ impl VatMeshPass {
         });
 
         Self {
+            device: device.clone(),
             formats,
-            pipelines,
-            shadow_cull_pipeline,
-            shadow_double_sided_pipeline,
-            outline_mask_pipeline,
-            scene_bgl,
+            pbr_layout,
+            aux_layout,
+            pbr_shader: OnceLock::new(),
+            aux_shader: OnceLock::new(),
+            pipelines: std::array::from_fn(|_| OnceLock::new()),
+            shadow_cull_pipeline: OnceLock::new(),
+            shadow_double_sided_pipeline: OnceLock::new(),
+            outline_mask_pipeline: OnceLock::new(),
+            shared,
             vat_bgl,
-            defaults,
-            dummy_ibl,
-            _dummy_shadow_texture: dummy_shadow_texture,
-            dummy_shadow_view,
-            dummy_shadow_sampler,
-            dummy_shadow_init_cmd,
             uniform_buf,
-            default_scene_bg,
+            default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             use_lit_scene_bg: false,
             shadow_slot_buffers,
@@ -497,6 +273,210 @@ impl VatMeshPass {
             instance_capacity,
             instance_count: 0,
         }
+    }
+
+    fn default_scene_bg(&self) -> &wgpu::BindGroup {
+        self.default_scene_bg.get_or_init(|| {
+            self.shared
+                .create_default_scene_bg("relic-vat-default-scene-bg", &self.uniform_buf)
+        })
+    }
+
+    /// Number of lazily-compiled render pipelines (out of 12 PBR + 2 shadow + 1 outline).
+    #[inline]
+    pub fn compiled_pipeline_count(&self) -> usize {
+        self.pipelines.iter().filter(|p| p.get().is_some()).count()
+            + usize::from(self.shadow_cull_pipeline.get().is_some())
+            + usize::from(self.shadow_double_sided_pipeline.get().is_some())
+            + usize::from(self.outline_mask_pipeline.get().is_some())
+    }
+
+    fn pbr_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+        [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VAT_CARRIER_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &INSTANCE_ATTRS,
+            }),
+        ]
+    }
+
+    fn aux_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+        [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VAT_CARRIER_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &VAT_AUX_INSTANCE_ATTRS,
+            }),
+        ]
+    }
+
+    fn pbr_shader(&self) -> &wgpu::ShaderModule {
+        self.pbr_shader.get_or_init(|| {
+            let pbr_wgsl = wgsl::build_vat_pbr_wgsl();
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-vat-pbr-shader"),
+                    source: wgpu::ShaderSource::Wgsl(pbr_wgsl.into()),
+                })
+        })
+    }
+
+    fn aux_shader(&self) -> &wgpu::ShaderModule {
+        self.aux_shader.get_or_init(|| {
+            let aux_wgsl = wgsl::build_vat_aux_wgsl();
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-vat-aux-shader"),
+                    source: wgpu::ShaderSource::Wgsl(aux_wgsl.into()),
+                })
+        })
+    }
+
+    fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
+        self.pipelines[key.index()].get_or_init(|| {
+            let pbr_shader = self.pbr_shader();
+            let pbr_buffers = Self::pbr_buffers();
+            let compare = if key.depth_write {
+                wgpu::CompareFunction::Less
+            } else {
+                wgpu::CompareFunction::LessEqual
+            };
+            let cull_mode = if key.double_sided {
+                None
+            } else {
+                Some(wgpu::Face::Back)
+            };
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-vat-pbr-pipeline"),
+                    layout: Some(&self.pbr_layout),
+                    vertex: wgpu::VertexState {
+                        module: pbr_shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &pbr_buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: pbr_shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: self.formats.depth_state(key.depth_write, compare),
+                    multisample: self.formats.multisample(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
+    }
+
+    fn shadow_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
+        let (slot, cull_mode, label) = if double_sided {
+            (
+                &self.shadow_double_sided_pipeline,
+                None,
+                "relic-vat-shadow-2s-pipeline",
+            )
+        } else {
+            (
+                &self.shadow_cull_pipeline,
+                Some(wgpu::Face::Back),
+                "relic-vat-shadow-cull-pipeline",
+            )
+        };
+        slot.get_or_init(|| {
+            let aux_shader = self.aux_shader();
+            let aux_buffers = Self::aux_buffers();
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.aux_layout),
+                    vertex: wgpu::VertexState {
+                        module: aux_shader,
+                        entry_point: Some("vs_aux"),
+                        compilation_options: Default::default(),
+                        buffers: &aux_buffers,
+                    },
+                    fragment: None,
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        },
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
+    }
+
+    fn outline_mask_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.outline_mask_pipeline.get_or_init(|| {
+            let aux_shader = self.aux_shader();
+            let aux_buffers = Self::aux_buffers();
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-vat-outline-mask-pipeline"),
+                    layout: Some(&self.aux_layout),
+                    vertex: wgpu::VertexState {
+                        module: aux_shader,
+                        entry_point: Some("vs_aux"),
+                        compilation_options: Default::default(),
+                        buffers: &aux_buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: aux_shader,
+                        entry_point: Some("fs_outline_mask"),
+                        compilation_options: Default::default(),
+                        targets: &color_target(OUTLINE_MASK_FORMAT, None),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
     }
 
     /// Target attachment formats this pass was compiled for.
@@ -523,12 +503,8 @@ impl VatMeshPass {
         self.source_pool.len()
     }
 
-    fn flush_fallback_init(&mut self, queue: &wgpu::Queue) {
-        self.defaults.ensure_uploaded(queue);
-        self.dummy_ibl.ensure_initialized(queue);
-        if let Some(cmd) = self.dummy_shadow_init_cmd.take() {
-            queue.submit([cmd]);
-        }
+    fn flush_fallback_init(&self, queue: &wgpu::Queue) {
+        self.shared.flush_fallback_init(queue);
     }
 
     fn ensure_instance_capacity(&mut self, device: &wgpu::Device, needed: usize) {
@@ -548,7 +524,17 @@ impl VatMeshPass {
     /// Ensures the static `(u, v)` carrier grid for `key` exists on the GPU and returns its
     /// per-instance triangle count.
     pub fn ensure_carrier(&mut self, device: &wgpu::Device, key: VatCarrierKey) -> u64 {
-        self.carriers.entry(key).or_insert_with(|| {
+        self.ensure_carrier_stamped(device, key, 0)
+    }
+
+    /// Like [`Self::ensure_carrier`], stamping `frame` for LRU eviction via [`Self::evict_stale`].
+    pub fn ensure_carrier_stamped(
+        &mut self,
+        device: &wgpu::Device,
+        key: VatCarrierKey,
+        frame: u64,
+    ) -> u64 {
+        let entry = self.carriers.entry(key).or_insert_with(|| {
             let sc = key.sub_cols.max(2) as usize;
             let sr = key.sub_rows.max(2) as usize;
             let inv_u = 1.0 / (sc - 1) as f32;
@@ -588,9 +574,21 @@ impl VatMeshPass {
                 vertex_buf,
                 index_buf,
                 index_count: indices.len() as u32,
+                last_used_frame: frame,
             }
         });
+        entry.last_used_frame = frame;
         key.triangle_count()
+    }
+
+    /// Evicts cached carrier grids unused for more than `max_idle_frames` frames and releases
+    /// cached texture views from inactive `source_pool[active_source_slots..]` entries.
+    pub fn evict_stale(&mut self, frame: u64, max_idle_frames: u64, active_source_slots: usize) {
+        self.carriers
+            .retain(|_, c| c.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        for slot in self.source_pool.iter_mut().skip(active_source_slots) {
+            slot.cached_bg = None;
+        }
     }
 
     /// Binds `uniforms` and `vat_texture_view` into pooled `@group(2)` `slot`, reusing the GPU
@@ -657,13 +655,13 @@ impl VatMeshPass {
         lighting: &Lighting,
         instances: &[InstanceData],
     ) -> u32 {
+        let _ = self.default_scene_bg();
         self.flush_fallback_init(queue);
         self.ensure_instance_capacity(device, instances.len());
         let scene_lighting = SceneLighting::from_legacy(lighting);
         let uniforms = MeshUniforms::from_scene_lighting(camera, &scene_lighting);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         self.use_lit_scene_bg = false;
-        let _ = (&self.dummy_shadow_view, &self.dummy_shadow_sampler);
 
         if !instances.is_empty() {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
@@ -691,7 +689,6 @@ impl VatMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
-        self.flush_fallback_init(queue);
         self.ensure_instance_capacity(device, instances.len());
 
         let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
@@ -709,14 +706,18 @@ impl VatMeshPass {
                 env.prefiltered_view(),
                 env.brdf_lut_view(),
             ),
-            None => (
-                self.dummy_ibl.sampler(),
-                self.dummy_ibl.irradiance_view(),
-                self.dummy_ibl.prefiltered_view(),
-                self.dummy_ibl.brdf_lut_view(),
-            ),
+            None => {
+                let dummy_ibl = self.shared.dummy_ibl();
+                (
+                    dummy_ibl.sampler(),
+                    dummy_ibl.irradiance_view(),
+                    dummy_ibl.prefiltered_view(),
+                    dummy_ibl.brdf_lut_view(),
+                )
+            }
         };
-        let active_grab = grab_view.unwrap_or_else(|| self.dummy_ibl.grab_view());
+        let active_grab = grab_view.unwrap_or_else(|| self.shared.dummy_ibl().grab_view());
+        self.flush_fallback_init(queue);
 
         let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
             key.matches(
@@ -732,7 +733,7 @@ impl VatMeshPass {
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-vat-lit-scene-bg"),
-                layout: &self.scene_bgl,
+                layout: &self.shared.scene_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -839,13 +840,13 @@ impl VatMeshPass {
         let scene_bg = if self.use_lit_scene_bg {
             self.cached_lit_scene_bg
                 .as_ref()
-                .map_or(&self.default_scene_bg, |(_, bg)| bg)
+                .map_or_else(|| self.default_scene_bg(), |(_, bg)| bg)
         } else {
-            &self.default_scene_bg
+            self.default_scene_bg()
         };
-        let mat_bg = material_bg.unwrap_or_else(|| self.defaults.bind_group());
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.defaults.bind_group());
 
-        pass.set_pipeline(&self.pipelines[key.index()]);
+        pass.set_pipeline(self.pipeline(key));
         pass.set_bind_group(0, scene_bg, &[]);
         pass.set_bind_group(1, mat_bg, &[]);
         pass.set_bind_group(2, vat_bg, &[]);
@@ -885,11 +886,7 @@ impl VatMeshPass {
             return;
         }
 
-        let pipe = if double_sided {
-            &self.shadow_double_sided_pipeline
-        } else {
-            &self.shadow_cull_pipeline
-        };
+        let pipe = self.shadow_pipeline(double_sided);
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &self.shadow_slot_bgs[shadow_slot], &[]);
         pass.set_bind_group(1, vat_bg, &[]);
@@ -927,7 +924,7 @@ impl VatMeshPass {
             return;
         }
 
-        pass.set_pipeline(&self.outline_mask_pipeline);
+        pass.set_pipeline(self.outline_mask_pipeline());
         pass.set_bind_group(0, &self.outline_cam_bg, &[]);
         pass.set_bind_group(1, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));

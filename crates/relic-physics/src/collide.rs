@@ -11,38 +11,17 @@ use crate::bvh::TriMeshBvh;
 /// Speculative broadphase AABB padding so resting contacts remain tracked cleanly across substeps.
 pub(crate) const BROADPHASE_AABB_MARGIN: f32 = 1e-3;
 
-/// Maximum number of contact points stored in a single [`ContactManifold`].
-pub const MAX_MANIFOLD_POINTS: usize = 4;
+pub use crate::manifold::{
+    ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, ManifoldPoints, ManifoldPointsIntoIter,
+};
 
-/// A single world- and local-space contact point on a [`ContactManifold`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ContactPoint {
-    /// Contact point on `body_a`'s surface in world space.
-    pub world_a: Vec3,
-    /// Contact point on `body_b`'s surface in world space.
-    pub world_b: Vec3,
-    /// Contact point in `body_a`'s local space.
-    pub local_a: Vec3,
-    /// Contact point in `body_b`'s local space.
-    pub local_b: Vec3,
-    /// Penetration depth (`>= 0.0`) measured along `ContactManifold::normal` (`A -> B`).
-    pub penetration: f32,
-}
+const MAX_NORMAL_CLUSTERS: usize = 6;
 
-/// Contact manifold between an ordered rigid-body pair `(body_a, body_b)`.
-///
-/// `normal` always points in world space from `body_a` toward `body_b` (`A -> B`), so applying a
-/// positive normal separation impulse pushes `body_b` along `+normal` and `body_a` along `-normal`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContactManifold {
-    /// First body in the contacting pair.
-    pub body_a: RigidBodyId,
-    /// Second body in the contacting pair.
-    pub body_b: RigidBodyId,
-    /// Unit contact normal pointing from `body_a` toward `body_b` (`A -> B`).
-    pub normal: Vec3,
-    /// Up to [`MAX_MANIFOLD_POINTS`] reduced contact points sharing `normal`.
-    pub points: Vec<ContactPoint>,
+/// Reusable scratch buffers for convex-vs-`TriMesh` narrowphase clustering without heap churn.
+#[derive(Default)]
+pub(crate) struct TriContactScratch {
+    raw_contacts: Vec<RawTriContact>,
+    clusters: [Vec<ContactPoint>; MAX_NORMAL_CLUSTERS],
 }
 
 /// Lightweight broadphase proxy for deterministic `+X` sweep-and-prune.
@@ -176,7 +155,7 @@ pub(crate) fn collide_shapes_into(
     b: ShapeQueryRef<'_>,
     out: &mut Vec<ContactManifold>,
 ) {
-    let mut tri_scratch = Vec::new();
+    let mut tri_scratch = TriContactScratch::default();
     collide_shapes_into_with_scratch(a, b, out, &mut tri_scratch);
 }
 
@@ -185,7 +164,7 @@ pub(crate) fn collide_shapes_into_with_scratch(
     a: ShapeQueryRef<'_>,
     b: ShapeQueryRef<'_>,
     out: &mut Vec<ContactManifold>,
-    tri_scratch: &mut Vec<RawTriContact>,
+    tri_scratch: &mut TriContactScratch,
 ) {
     let id_a = a.id;
     let shape_a = a.shape;
@@ -221,7 +200,7 @@ pub(crate) fn collide_shapes_into_with_scratch(
             }
         }
         (PhysicsShape::Box { half_extents }, PhysicsShape::Sphere { radius }) => {
-            if let Some(m) = collide_sphere_box(
+            if let Some(mut m) = collide_sphere_box(
                 id_b,
                 pos_b,
                 qb,
@@ -231,7 +210,8 @@ pub(crate) fn collide_shapes_into_with_scratch(
                 qa,
                 half_extents.abs(),
             ) {
-                out.push(flip_manifold(m));
+                flip_manifold_in_place(&mut m);
+                out.push(m);
             }
         }
         (
@@ -331,7 +311,7 @@ pub(crate) fn collide_shapes_into_with_scratch(
                 half_height,
             },
         ) => {
-            if let Some(m) = collide_capsule_box(
+            if let Some(mut m) = collide_capsule_box(
                 id_b,
                 pos_b,
                 qb,
@@ -342,7 +322,8 @@ pub(crate) fn collide_shapes_into_with_scratch(
                 qa,
                 half_extents.abs(),
             ) {
-                out.push(flip_manifold(m));
+                flip_manifold_in_place(&mut m);
+                out.push(m);
             }
         }
         (PhysicsShape::Box { half_extents: hea }, PhysicsShape::Box { half_extents: heb }) => {
@@ -456,14 +437,14 @@ fn make_contact_point(
     }
 }
 
-fn flip_manifold(mut m: ContactManifold) -> ContactManifold {
+#[inline]
+fn flip_manifold_in_place(m: &mut ContactManifold) {
     std::mem::swap(&mut m.body_a, &mut m.body_b);
     m.normal = -m.normal;
     for pt in &mut m.points {
         std::mem::swap(&mut pt.world_a, &mut pt.world_b);
         std::mem::swap(&mut pt.local_a, &mut pt.local_b);
     }
-    m
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +476,7 @@ fn collide_sphere_sphere(
         body_a: id_a,
         body_b: id_b,
         normal,
-        points: vec![make_contact_point(
+        points: ManifoldPoints::from_single(make_contact_point(
             pos_a,
             rot_a,
             pos_b,
@@ -503,7 +484,7 @@ fn collide_sphere_sphere(
             world_a,
             world_b,
             penetration,
-        )],
+        )),
     })
 }
 
@@ -586,7 +567,7 @@ fn collide_sphere_box(
         body_a: id_a,
         body_b: id_b,
         normal,
-        points: vec![make_contact_point(
+        points: ManifoldPoints::from_single(make_contact_point(
             pos_s,
             rot_s,
             pos_b,
@@ -594,7 +575,7 @@ fn collide_sphere_box(
             world_a,
             world_b,
             penetration,
-        )],
+        )),
     })
 }
 
@@ -696,7 +677,7 @@ fn collide_capsule_capsule(
                 } else {
                     any_perpendicular_unit(axis_a)
                 };
-                let mut pts = Vec::with_capacity(2);
+                let mut pts = ManifoldPoints::new();
                 pts.push(make_contact_point(
                     pos_a,
                     rot_a,
@@ -747,7 +728,7 @@ fn collide_capsule_capsule(
         body_a: id_a,
         body_b: id_b,
         normal,
-        points: vec![make_contact_point(
+        points: ManifoldPoints::from_single(make_contact_point(
             pos_a,
             rot_a,
             pos_b,
@@ -755,7 +736,7 @@ fn collide_capsule_capsule(
             c1 + normal * ra,
             c2 - normal * rb,
             penetration,
-        )],
+        )),
     })
 }
 
@@ -952,7 +933,7 @@ fn collide_capsule_box(
     };
 
     let normal = (rot_b * local_n).normalize_or(Vec3::Y);
-    let mut points = Vec::with_capacity(2);
+    let mut points = ManifoldPoints::new();
 
     // Check if the capsule lies parallel to a box face so both clipped endpoints form a 2-point manifold.
     let seg_unit = (lp1 - lp0).normalize_or_zero();
@@ -1188,7 +1169,7 @@ fn collide_box_box(
             body_a: id_a,
             body_b: id_b,
             normal: edge_axis,
-            points: vec![make_contact_point(
+            points: ManifoldPoints::from_single(make_contact_point(
                 pos_a,
                 rot_a,
                 pos_b,
@@ -1196,7 +1177,7 @@ fn collide_box_box(
                 world_a,
                 world_b,
                 best_edge_overlap,
-            )],
+            )),
         });
     }
 
@@ -1252,7 +1233,7 @@ fn collide_box_box(
             body_a: id_a,
             body_b: id_b,
             normal,
-            points: vec![make_contact_point(
+            points: ManifoldPoints::from_single(make_contact_point(
                 pos_a,
                 rot_a,
                 pos_b,
@@ -1260,7 +1241,7 @@ fn collide_box_box(
                 world_a,
                 world_b,
                 best_face_overlap,
-            )],
+            )),
         });
     }
 
@@ -1305,7 +1286,7 @@ fn build_face_clipped_contacts(
     ref_outward_n: Vec3,
     incident: ObbFrame,
     ref_is_b: bool,
-) -> Vec<ContactPoint> {
+) -> ManifoldPoints {
     let ref_pos = reference.pos;
     let ref_rot = reference.rot;
     let ref_axes = &reference.axes;
@@ -1355,18 +1336,11 @@ fn build_face_clipped_contacts(
     for (plane_n, limit) in [(ref_u, hu), (-ref_u, hu), (ref_v, hv), (-ref_v, hv)] {
         poly_len = clip_polygon_against_plane(&mut poly, poly_len, ref_center, plane_n, limit);
         if poly_len == 0 {
-            return Vec::new();
+            return ManifoldPoints::new();
         }
     }
 
-    let zero_pt = ContactPoint {
-        world_a: Vec3::ZERO,
-        world_b: Vec3::ZERO,
-        local_a: Vec3::ZERO,
-        local_b: Vec3::ZERO,
-        penetration: 0.0,
-    };
-    let mut raw_contacts = [zero_pt; 16];
+    let mut raw_contacts = [ContactPoint::ZERO; 16];
     let mut raw_len = 0_usize;
     for &p_inc in &poly[..poly_len] {
         // Depth of incident vertex below the reference face plane along `-ref_outward_n`.
@@ -1409,7 +1383,7 @@ fn build_face_clipped_contacts(
     }
 
     if raw_len == 0 {
-        return Vec::new();
+        return ManifoldPoints::new();
     }
     reduce_manifold_slice(&mut raw_contacts[..raw_len], ref_outward_n)
 }
@@ -1460,11 +1434,11 @@ fn clip_polygon_against_plane(
     out_len
 }
 
-/// Deterministic 4-point support reduction over a mutable stack/heap slice.
-fn reduce_manifold_slice(pts: &mut [ContactPoint], normal: Vec3) -> Vec<ContactPoint> {
+/// Deterministic 4-point support reduction over a mutable stack/heap slice with zero heap allocation.
+fn reduce_manifold_slice(pts: &mut [ContactPoint], normal: Vec3) -> ManifoldPoints {
     let mut len = pts.len();
     if len <= MAX_MANIFOLD_POINTS {
-        return pts.to_vec();
+        return ManifoldPoints::from_slice(pts);
     }
 
     // 1. Deepest penetration point.
@@ -1531,18 +1505,7 @@ fn reduce_manifold_slice(pts: &mut [ContactPoint], normal: Vec3) -> Vec<ContactP
     }
     let p3 = pts[idx3];
 
-    vec![p0, p1, p2, p3]
-}
-
-/// Deterministic 4-point support reduction preserving the deepest point and maximizing quad area.
-pub(crate) fn reduce_manifold_points(
-    mut pts: Vec<ContactPoint>,
-    normal: Vec3,
-) -> Vec<ContactPoint> {
-    if pts.len() <= MAX_MANIFOLD_POINTS {
-        return pts;
-    }
-    reduce_manifold_slice(&mut pts, normal)
+    ManifoldPoints::from_quad([p0, p1, p2, p3])
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,7 +1604,7 @@ fn collide_convex_trimesh(
     trimesh: TriMeshPose<'_>,
     mesh_is_a: bool,
     out: &mut Vec<ContactManifold>,
-    raw_contacts: &mut Vec<RawTriContact>,
+    scratch: &mut TriContactScratch,
 ) {
     let convex_id = convex.id;
     let convex_shape = convex.shape;
@@ -1687,6 +1650,7 @@ fn collide_convex_trimesh(
     };
     let flip_winding = safe_scale.x * safe_scale.y * safe_scale.z < 0.0;
 
+    let raw_contacts = &mut scratch.raw_contacts;
     raw_contacts.clear();
 
     bvh.query_aabb(&query_local_aabb, |tri| {
@@ -1748,9 +1712,7 @@ fn collide_convex_trimesh(
 
     // Cluster contacts by similar normal (`dot > 0.94`) so flat/gently curved triangle seams merge
     // without double-impulse bumps while concave bowl walls emit independent constraining normals!
-    const MAX_NORMAL_CLUSTERS: usize = 6;
-    let mut clusters: [Option<(Vec3, Vec<ContactPoint>)>; MAX_NORMAL_CLUSTERS] =
-        [None, None, None, None, None, None];
+    let mut cluster_normals = [Vec3::ZERO; MAX_NORMAL_CLUSTERS];
     let mut cluster_count = 0_usize;
 
     // Process deeper contacts first so cluster representative normals anchor to primary hits.
@@ -1768,47 +1730,46 @@ fn collide_convex_trimesh(
         );
 
         let mut matched_cluster = None;
-        for (ci, slot) in clusters[..cluster_count].iter().enumerate() {
-            if let Some((cn, _)) = slot
-                && cn.dot(rc.normal) > 0.94
-            {
+        for (ci, &cn) in cluster_normals[..cluster_count].iter().enumerate() {
+            if cn.dot(rc.normal) > 0.94 {
                 matched_cluster = Some(ci);
                 break;
             }
         }
 
         if let Some(ci) = matched_cluster {
-            if let Some((_, pts)) = &mut clusters[ci] {
-                if let Some(existing) = pts
-                    .iter_mut()
-                    .find(|p| p.world_b.distance_squared(pt.world_b) < 1e-4)
-                {
-                    if pt.penetration > existing.penetration {
-                        *existing = pt;
-                    }
-                } else {
-                    pts.push(pt);
+            let pts = &mut scratch.clusters[ci];
+            if let Some(existing) = pts
+                .iter_mut()
+                .find(|p| p.world_b.distance_squared(pt.world_b) < 1e-4)
+            {
+                if pt.penetration > existing.penetration {
+                    *existing = pt;
                 }
+            } else {
+                pts.push(pt);
             }
         } else if cluster_count < MAX_NORMAL_CLUSTERS {
-            clusters[cluster_count] = Some((rc.normal, vec![pt]));
+            cluster_normals[cluster_count] = rc.normal;
+            let pts = &mut scratch.clusters[cluster_count];
+            pts.clear();
+            pts.push(pt);
             cluster_count += 1;
         }
     }
 
-    for (cluster_normal, cluster_pts) in clusters.into_iter().flatten() {
-        let reduced = reduce_manifold_points(cluster_pts, cluster_normal);
-        let manifold = ContactManifold {
+    for (ci, &cluster_normal) in cluster_normals[..cluster_count].iter().enumerate() {
+        let reduced = reduce_manifold_slice(&mut scratch.clusters[ci], cluster_normal);
+        let mut manifold = ContactManifold {
             body_a: convex_id,
             body_b: mesh_id,
             normal: cluster_normal,
             points: reduced,
         };
         if mesh_is_a {
-            out.push(flip_manifold(manifold));
-        } else {
-            out.push(manifold);
+            flip_manifold_in_place(&mut manifold);
         }
+        out.push(manifold);
     }
 }
 
