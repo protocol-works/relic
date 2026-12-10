@@ -39,10 +39,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D`), `SdfTextGeometry`
   / `sdf_text_mesh` label quads, and `SdfFontAtlas::material` (alpha-tested at the outline, so
   labels stay crisp at any magnification and cast glyph-shaped shadows).
-- `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
+- `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.### Added — glTF 2.0 Export & PNG Codec
+
+- `relic-core` (`GltfExporter` / `write_glb`): serializes a `Scene`, or the subtrees selected with
+  `GltfExporter::with_root`, into binary `.glb` (`write_glb`) or base64-embedded `.gltf`
+  (`write_gltf`) — node hierarchy and TRS transforms, `Mesh` geometry, `MorphTarget`s and weights,
+  `SkinnedMesh` + `Skeleton` skins, the finest `Lod` level, `StandardMaterial` /
+  `PhysicalMaterial` with `KHR_materials_clearcoat` / `_transmission` / `_volume` / `_ior` /
+  `_sheen` / `_emissive_strength`, embedded textures, and `AnimationClip` translation, rotation,
+  scale, and morph-weight tracks (`with_clip` / `with_clips`). Identical materials, textures,
+  skeletons, and geometry are written once; `uv_scale` / `uv_offset` are baked into texture
+  coordinates; hidden nodes are skipped unless `with_only_visible(false)`.
+  `parse_glb(&write_glb(&scene))` round-trips geometry, materials, hierarchy, skins, and animations.
+- `relic-core` (`encode_png` / `decode_png`): zero-dependency, zero-`unsafe` PNG codec — an 8-bit
+  RGB/RGBA encoder with adaptive scanline filters and LZ77 + fixed-Huffman DEFLATE, and a decoder
+  for every non-interlaced color type and bit depth with bounded allocation (`MAX_PNG_PIXELS`).
+  Exported `.glb` textures are standard `image/png` (`GltfImageFormat::Png`), and the glTF loader
+  now decodes embedded PNG images without an external `ImageDecoder`.
+- `ImportedMaterial::from_standard_material`, the inverse of `to_standard_material`.
+- `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.
 
 ### Changed
 
+- glTF import derives `StandardMaterial::emissive` as peak `emissiveFactor` ÷ peak base color
+  (Relic emits `color × emissive`), so dim-colored emitters keep their brightness, and honors
+  `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a
+  normalized `emissiveFactor` plus that extension, declares every material extension in
+  `extensionsUsed`, and exports additive materials as `BLEND` instead of `OPAQUE`.
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
 
 ### Added — Declarative `SceneView`, `relic-rune` Crate, Engine Perf Hill-Climb & Repo Guardrails

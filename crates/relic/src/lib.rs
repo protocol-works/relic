@@ -158,7 +158,8 @@
 //! // renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
 //! ```
 //!
-//! Tier-2 scenes add Wavefront `.obj`/`.mtl` and glTF 2.0 / `.glb` loaders, skeletal skinning,
+//! Tier-2 scenes add Wavefront `.obj`/`.mtl` and glTF 2.0 / `.glb` loaders, `GltfExporter` /
+//! `write_glb` export, skeletal skinning,
 //! morph targets, `AnimationMixer`, 3-tier `Lod`, `Frustum` culling, SAH `Bvh` picking, and HDR
 //! `EffectComposer` post-processing:
 //!
@@ -181,6 +182,10 @@
 //!     mixer.play(clip);
 //! }
 //! mixer.update(1.0 / 60.0, &mut scene);
+//!
+//! // Any scene (or subtree) serializes back out to a self-contained `.glb` with PNG textures.
+//! let exported = GltfExporter::new().with_clips(mixer.clips()).write_glb(&scene);
+//! std::fs::write("scene.glb", exported)?;
 //!
 //! scene.add_lod(
 //!     Lod::new(StandardMaterial::gold())
@@ -285,9 +290,9 @@ pub mod prelude {
         ExtrudeOptions, FillRule, Fog, Font, FontError, Frustum, FrustumPlane,
         GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z,
         Geometry, GeometryVideo, GeometryVideoConfig, GeometryVideoError, GizmoAxis, GizmoMode,
-        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions,
-        GltfSceneInstance, GlyphOutline, GlyphPoint, Group, HemisphereLight, HitEvent,
-        ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,
+        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
+        GltfLoadOptions, GltfSceneInstance, GlyphOutline, GlyphPoint, Group, HemisphereLight,
+        HitEvent, ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,
         ImportedChannelProperty, ImportedImage, ImportedInterpolation, ImportedMaterial,
         ImportedMesh, ImportedMorphTarget, ImportedNode, ImportedPrimitive, ImportedScene,
         ImportedSkin, ImportedTexture, Interpolation, Key3d, KeyframeTrack, LatheGeometry,
@@ -305,17 +310,17 @@ pub mod prelude {
         TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls, TriangleHit,
         TubeGeometry, VatMesh, VatMeshEntry, VatSource, Vertex, bounding_sphere_of_aabb, box_mesh,
         capsule_mesh, cone_mesh, cubemap_face_direction, cylinder_mesh, dct2_orthonormal,
-        decal_mesh, evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, group3d,
-        idct2_orthonormal, lathe_mesh, lines3d, load_font_from_path, load_glb_from_path,
-        load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
-        load_hdr_from_path, load_obj_from_path, lod3d, mesh3d, normalize_skin_weights,
-        pack_vat_position_texture, parse_glb, parse_glb_with_options, parse_gltf,
-        parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl, parse_obj,
-        parse_obj_with_mtl, plane_mesh, point_light3d, points3d, raycast_aabb,
+        decal_mesh, decode_png, encode_png, evaluate_morph_vertices, extrude_along_mesh,
+        extrude_mesh, group3d, idct2_orthonormal, lathe_mesh, lines3d, load_font_from_path,
+        load_glb_from_path, load_glb_from_path_with_options, load_gltf_from_path,
+        load_gltf_from_path_with_options, load_hdr_from_path, load_obj_from_path, lod3d, mesh3d,
+        normalize_skin_weights, pack_vat_position_texture, parse_glb, parse_glb_with_options,
+        parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl,
+        parse_obj, parse_obj_with_mtl, plane_mesh, point_light3d, points3d, raycast_aabb,
         raycast_aabb_distance, raycast_sphere, raycast_triangle, scene3d, sdf_text_mesh,
         shader_mesh3d, shape_mesh, sphere_mesh, spot_light3d, sprite3d, text_mesh, torus_mesh,
         transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
-        vat_carrier_mesh, vat_mesh3d, write_hdr, write_obj,
+        vat_carrier_mesh, vat_mesh3d, write_glb, write_hdr, write_obj,
     };
     pub use relic_physics::{
         BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,
