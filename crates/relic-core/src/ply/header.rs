@@ -7,12 +7,19 @@ use super::{
 /// Longest header accepted before `end_header` must have appeared.
 const MAX_HEADER_BYTES: usize = 1 << 20;
 
+/// Whether `bytes` open with the PLY magic line. Content sniffing uses this too, so every file
+/// the header parser accepts is also recognized as PLY.
+pub(crate) fn has_magic(bytes: &[u8]) -> bool {
+    Lines { bytes, pos: 0 }.next().map(<[u8]>::trim_ascii) == Some(b"ply".as_slice())
+}
+
 /// Parses the header and returns it with the byte offset where the body begins.
 pub(crate) fn parse_header(bytes: &[u8]) -> Result<(PlyHeader, usize), PlyError> {
     let mut lines = Lines { bytes, pos: 0 };
-    if lines.next().map(<[u8]>::trim_ascii) != Some(b"ply".as_slice()) {
+    if !has_magic(bytes) {
         return Err(PlyError::InvalidMagic);
     }
+    lines.next();
 
     let mut format = None;
     let mut elements: Vec<PlyElement> = Vec::new();

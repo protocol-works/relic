@@ -1132,7 +1132,7 @@ impl GpuParticleSystem {
     /// Encodes one `@workgroup_size(256)` GPU compute integration step over `0..self.active_count`.
     ///
     /// Pass `Some((camera, depth_view, sample_count))` (for example
-    /// `Some((&camera, target.depth_view(), target.samples()))`) when
+    /// `Some((&camera, depth_view, target.samples()))` from [`crate::OffscreenTarget::depth_view`]) when
     /// [`GpuParticleParams::depth_collision`] is `true` so particles collide and reflect off `1×`
     /// or `4×` MSAA `Depth32Float` scene geometry.
     pub fn step(
@@ -1542,7 +1542,9 @@ mod tests {
                     &mut sim_enc,
                     1.0 / 60.0,
                     t,
-                    Some((&camera, target.depth_view(), target.samples())),
+                    target
+                        .depth_view()
+                        .map(|dv| (&*camera, dv, target.samples())),
                 );
                 free_sys.step(&gpu.queue, &mut sim_enc, 1.0 / 60.0, t, None);
             }

@@ -7,6 +7,10 @@
 //! band 0) becomes **linear** RGB. Higher spherical-harmonics bands (`f_rest_*`, view-dependent
 //! color) are skipped.
 //!
+//! Positions and rotations stay in the file's coordinate frame. Relic's world is `+Y` up, while trainers
+//! usually write the COLMAP frame of their input (`+Y` down), so a real capture tends to load
+//! upside down: rotate the node it is attached to (half a turn about `X`) to stand it up.
+//!
 //! Relic does not have an anisotropic splat pass yet. [`GaussianSplatCloud::to_points`] turns a
 //! cloud into soft round [`Points`] sized by each splat's mean extent, which is enough to inspect
 //! a capture.
@@ -33,12 +37,12 @@ mod tests;
 
 use std::path::Path;
 
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::color::{linear_channel_to_srgb, srgb_channel_to_linear};
 use crate::ply::{
-    BodyReader, PlyError, PlyFormat, RowWriter, bind_slots, bounds, parse_header, read_file,
-    saturate, unit_to_byte,
+    BodyReader, PlyError, PlyFormat, RowWriter, bind_slots, bounds, has_magic, parse_header,
+    read_file, saturate, unit_to_byte,
 };
 use crate::raycast::Aabb;
 use crate::world::{Points, PointsMaterial};
@@ -116,7 +120,8 @@ impl GaussianSplat {
             scale: log_scale.exp(),
             rotation: unit_rotation(wxyz),
             color: f_dc.map(|c| srgb_channel_to_linear(saturate(0.5 + SH_C0 * c))),
-            opacity: 1.0 / (1.0 + (-logit).exp()),
+            // `saturate` also turns a NaN logit into a fully transparent splat.
+            opacity: saturate(1.0 / (1.0 + (-logit).exp())),
         }
     }
 
@@ -126,10 +131,14 @@ impl GaussianSplat {
 }
 
 /// `(w, x, y, z)` to a unit quaternion; a zero or non-finite input becomes the identity.
+///
+/// The components are divided by the largest one first, so neither a tiny nor a huge quaternion
+/// loses its direction to underflow or overflow of the squared length.
 fn unit_rotation([w, x, y, z]: [f32; 4]) -> Quat {
-    let q = Quat::from_xyzw(x, y, z, w);
-    if q.length_squared() > 1e-12 && q.is_finite() {
-        q.normalize()
+    let q = Vec4::new(x, y, z, w);
+    let largest = q.abs().max_element();
+    if q.is_finite() && largest > 0.0 {
+        Quat::from_vec4((q / largest).normalize())
     } else {
         Quat::IDENTITY
     }
@@ -356,13 +365,18 @@ pub fn parse_splat(bytes: &[u8]) -> Result<GaussianSplatCloud, PlyError> {
 }
 
 /// Reads Gaussian splats from `path`, choosing the reader by content: files that start with
-/// `ply` go to [`parse_ply_splats`], everything else to [`parse_splat`].
+/// the line `ply` go to [`parse_ply_splats`], everything else to [`parse_splat`].
 pub fn load_splats_from_path(path: impl AsRef<Path>) -> Result<GaussianSplatCloud, PlyError> {
-    let bytes = read_file(path.as_ref())?;
-    if bytes.starts_with(b"ply") {
-        parse_ply_splats(&bytes)
+    parse_splats_by_content(&read_file(path.as_ref())?)
+}
+
+/// A `.splat` record starts with a float, and three of its bytes can spell `ply`; the PLY magic
+/// is the whole first line, judged the way the header parser judges it.
+fn parse_splats_by_content(bytes: &[u8]) -> Result<GaussianSplatCloud, PlyError> {
+    if has_magic(bytes) {
+        parse_ply_splats(bytes)
     } else {
-        parse_splat(&bytes)
+        parse_splat(bytes)
     }
 }
 
@@ -395,8 +409,8 @@ impl SplatDepthSorter {
     /// Splat indices ordered farthest to nearest along the view direction of `view`, a
     /// world-to-view matrix in Relic's convention (the camera looks down `-Z`).
     ///
-    /// Splats at equal depth keep their cloud order. Clouds larger than `u32::MAX` splats are
-    /// truncated to that many.
+    /// Splats at equal depth keep their cloud order, and splats whose depth is NaN come first.
+    /// Clouds larger than `u32::MAX` splats are truncated to that many.
     pub fn sort(&mut self, cloud: &GaussianSplatCloud, view: &Mat4) -> &[u32] {
         let depth_row = view.row(2);
         self.sort_by_depth(cloud.splats.iter().map(|splat| {

@@ -7,6 +7,7 @@ members = [
     "crates/relic",
     "examples/scenes",
     "examples/demo",
+    "examples/geometry",
     "examples/hello",
     "examples/hero",
 ]
@@ -17,6 +18,7 @@ default-members = [
     "crates/relic",
     "examples/scenes",
     "examples/demo",
+    "examples/geometry",
     "examples/hello",
     "examples/hero",
 ]

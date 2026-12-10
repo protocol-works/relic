@@ -240,6 +240,114 @@ fn splats_with_non_finite_geometry_are_dropped() {
     assert!(parse_ply_splats(overflow.as_bytes()).unwrap().is_empty());
 }
 
+/// One trainer-style splat with the given opacity logit and `rot_0..3`.
+fn stored_splat(opacity: &str, rotation: &str) -> GaussianSplat {
+    let source = format!(
+        "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\n\
+         property float z\nproperty float opacity\nproperty float scale_0\n\
+         property float scale_1\nproperty float scale_2\nproperty float rot_0\n\
+         property float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n\
+         0 0 0 {opacity} 0 0 0 {rotation}\n"
+    );
+    let cloud = parse_ply_splats(source.as_bytes()).unwrap();
+    assert_eq!(cloud.len(), 1);
+    cloud.splats[0]
+}
+
+#[test]
+fn stored_values_outside_their_range_still_give_a_drawable_splat() {
+    // Trained captures occasionally hold such values; a renderer relies on opacity in 0..=1 and
+    // a unit rotation, and would draw NaN alpha or a zero covariance otherwise.
+    assert_eq!(stored_splat("nan", "1 0 0 0").opacity, 0.0);
+    assert_eq!(stored_splat("inf", "1 0 0 0").opacity, 1.0);
+    assert_eq!(stored_splat("-inf", "1 0 0 0").opacity, 0.0);
+
+    let half_turn_x = Quat::from_rotation_x(PI);
+    // Squaring 1e30 overflows and squaring 1e-7 falls below any sensible threshold, yet both
+    // quaternions have a clear direction.
+    for rotation in ["1e30 0 0 0", "3e19 3e19 0 0", "0 1e-7 0 0", "0 1e-30 0 0"] {
+        let splat = stored_splat("0", rotation);
+        assert!(
+            (splat.rotation.length() - 1.0).abs() < 1e-6,
+            "{rotation}: {:?}",
+            splat.rotation
+        );
+    }
+    assert!(
+        stored_splat("0", "0 1e-7 0 0")
+            .rotation
+            .abs_diff_eq(half_turn_x, 1e-6)
+    );
+    assert!(
+        stored_splat("0", "1e30 0 0 0")
+            .rotation
+            .abs_diff_eq(Quat::IDENTITY, 1e-6)
+    );
+    let diagonal = stored_splat("0", "3e19 3e19 0 0").rotation;
+    assert!(diagonal.abs_diff_eq(Quat::from_rotation_x(PI / 2.0), 1e-6));
+    // No direction at all: the identity.
+    assert_eq!(stored_splat("0", "0 0 0 0").rotation, Quat::IDENTITY);
+    for rotation in [
+        "nan 1 0 0",
+        "1 nan 0 0",
+        "1 0 0 nan",
+        "inf 0 0 0",
+        "1 -inf 0 0",
+    ] {
+        assert_eq!(
+            stored_splat("0", rotation).rotation,
+            Quat::IDENTITY,
+            "{rotation}"
+        );
+    }
+    // The largest component is found by magnitude: a quaternion with no positive component is
+    // as valid as any other.
+    assert!(
+        stored_splat("0", "0 -1 0 0")
+            .rotation
+            .abs_diff_eq(-half_turn_x, 1e-6)
+    );
+}
+
+#[test]
+fn band_zero_color_uses_the_reference_constant() {
+    // 0.5 + C0 with C0 = 1 / (2·√π) = 0.2820948: a literal, so a wrong constant cannot hide
+    // behind expectations derived from it.
+    assert!((SH_C0 - 0.282_094_8).abs() < 1e-7);
+    let source = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\n\
+                  property float z\nproperty float f_dc_0\nproperty float f_dc_1\n\
+                  property float f_dc_2\nproperty float scale_0\nproperty float scale_1\n\
+                  property float scale_2\nproperty float rot_0\nproperty float rot_1\n\
+                  property float rot_2\nproperty float rot_3\nend_header\n\
+                  0 0 0 1 -1 0 0 0 0 1 0 0 0\n";
+    let splat = parse_ply_splats(source.as_bytes()).unwrap().splats[0];
+    assert!((splat.color[0] - srgb_channel_to_linear(0.782_094_8)).abs() < 1e-6);
+    assert!((splat.color[1] - srgb_channel_to_linear(0.217_905_2)).abs() < 1e-6);
+}
+
+#[test]
+fn a_splat_file_whose_first_bytes_spell_ply_is_still_read_as_splat_records() {
+    // x = 0.9743109 is stored as the bytes `p l y ?`.
+    let mut cloud = sample_cloud();
+    cloud.splats.truncate(1);
+    cloud.splats[0].position.x = f32::from_le_bytes(*b"ply?");
+    let bytes = cloud.to_splat_bytes();
+    assert!(bytes.starts_with(b"ply"));
+    assert_eq!(super::parse_splats_by_content(&bytes).unwrap().len(), 1);
+    // Every magic line the PLY parser accepts still selects the PLY reader.
+    let ply = sample_cloud().to_ply_bytes();
+    assert!(ply.starts_with(b"ply\n"));
+    for magic in ["ply\n", "ply\r\n", "ply \n", "ply\t\r\n"] {
+        let file = [magic.as_bytes(), &ply[4..]].concat();
+        assert_eq!(parse_ply_splats(&file).unwrap().len(), 3, "{magic:?}");
+        assert_eq!(
+            super::parse_splats_by_content(&file).unwrap().len(),
+            3,
+            "{magic:?}"
+        );
+    }
+}
+
 #[test]
 fn covariance_stretches_along_the_rotated_axes() {
     let close = |a: Mat3, b: Mat3| a.abs_diff_eq(b, 1e-5);
