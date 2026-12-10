@@ -86,8 +86,14 @@ fn png_from_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 /// `422-three-scans` was written by libjpeg-turbo's `cjpeg -quality 95 -sample 2x1` with a scan
 /// script of `0; 1; 2;` (one component per scan). The two fixtures outside this list were written
 /// the same way: `gradient-420-three-scans.jpg` with `-sample 2x2` and that script, and
-/// `gradient-chroma-taller.jpg` with `-sample 1x1,1x1,1x2` and no script.
-const JPEG_FIXTURES: [(&str, &[u8]); 7] = [
+/// `gradient-chroma-taller.jpg` with `-sample 1x1,1x1,1x2` and no script. `420-progressive` is
+/// `cjpeg -quality 95 -sample 2x2` with a progressive script of one component per scan (DC scans
+/// `0: 0 0 0 0;` for each component, then AC scans `0: 1 63 0 0;` for each).
+const JPEG_FIXTURES: [(&str, &[u8]); 8] = [
+    (
+        "420-progressive",
+        include_bytes!("fixtures/gradient-420-progressive.jpg"),
+    ),
     (
         "422-three-scans",
         include_bytes!("fixtures/gradient-422-three-scans.jpg"),
@@ -550,6 +556,12 @@ fn a_jpeg_whose_first_component_is_sampled_more_coarsely_is_rejected() {
                 &reversed,
                 &format!("{name}, component {component} at {factors:#x}"),
             );
+
+            // Fill bytes before the frame header's marker do not hide it either.
+            let mut filled = reversed[..at].to_vec();
+            filled.push(0xff);
+            filled.extend_from_slice(&reversed[at..]);
+            rejected(&filled, &format!("{name} after a fill byte"));
 
             // A marker before the frame header that the decoder skips by its length must not
             // hide the header from the check. Read as a bare marker, each of these would be
