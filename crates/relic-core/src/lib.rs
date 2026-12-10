@@ -66,6 +66,7 @@ pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
 pub mod gltf_export;
+mod gltf_image;
 mod gltf_material;
 pub mod helpers;
 pub mod lod;

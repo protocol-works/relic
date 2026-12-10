@@ -9,8 +9,8 @@ impl ImportedMaterial {
     ///
     /// Relic emits `color × emissive`, so the scalar `emissive` is recovered as the brightest
     /// `emissiveFactor` channel divided by the brightest base-color channel (or the brightest
-    /// `emissiveFactor` channel alone for a black base color). This is the exact inverse of
-    /// [`Self::from_standard_material`].
+    /// `emissiveFactor` channel alone for a black base color, which Relic cannot make glow: the
+    /// product stays zero). This inverts [`Self::from_standard_material`] up to rounding.
     pub fn to_standard_material(&self, textures: &[Option<TextureId>]) -> StandardMaterial {
         let color = [
             self.base_color_factor[0].max(0.0),
@@ -100,6 +100,11 @@ impl ImportedMaterial {
     /// alpha-tested ones `MASK`. Relic-only parameters without a glTF equivalent
     /// ([`StandardMaterial::rim`], `wireframe`, `depth_write`, and the additive blend equation) are
     /// not represented.
+    ///
+    /// Base color, opacity, metallic, roughness, occlusion strength, clearcoat, transmission, and
+    /// sheen are clamped to the `0..=1` glTF allows, so a base color brighter than white loses its
+    /// excess. Emission keeps it: `emissiveFactor` is computed from the unclamped color and may
+    /// exceed `1.0`, which [`crate::GlbBuilder`] writes as `KHR_materials_emissive_strength`.
     pub fn from_standard_material(name: impl Into<String>, mat: &StandardMaterial) -> Self {
         let alpha_mode = if mat.blend_mode != BlendMode::Opaque
             || (mat.opacity < 0.999 && !mat.is_alpha_masked())
@@ -110,21 +115,27 @@ impl ImportedMaterial {
         } else {
             ImportedAlphaMode::Opaque
         };
+        let unit = |value: f32| value.clamp(0.0, 1.0);
+        let [red, green, blue] = mat.color.map(unit);
         let mut imported = Self::new(name)
-            .with_base_color([mat.color[0], mat.color[1], mat.color[2], mat.opacity])
-            .with_metallic_roughness(mat.metallic, mat.roughness)
-            .with_emissive(mat.color.map(|c| c * mat.emissive), None)
+            .with_base_color([red, green, blue, unit(mat.opacity)])
+            .with_metallic_roughness(unit(mat.metallic), unit(mat.roughness))
+            .with_emissive(mat.color.map(|c| (c * mat.emissive).max(0.0)), None)
             .with_alpha_mode(alpha_mode)
             .with_double_sided(mat.double_sided)
-            .with_clearcoat(mat.clearcoat, mat.clearcoat_roughness)
-            .with_transmission(mat.transmission)
+            .with_clearcoat(unit(mat.clearcoat), unit(mat.clearcoat_roughness))
+            .with_transmission(unit(mat.transmission))
             .with_ior(mat.ior)
-            .with_thickness(mat.thickness)
-            .with_sheen(mat.sheen, mat.sheen_color, mat.sheen_roughness);
+            .with_thickness(mat.thickness.max(0.0))
+            .with_sheen(
+                unit(mat.sheen),
+                mat.sheen_color.map(unit),
+                unit(mat.sheen_roughness),
+            );
         imported.normal_scale = mat.normal_scale;
-        imported.occlusion_strength = mat.ao_intensity;
+        imported.occlusion_strength = unit(mat.ao_intensity);
         if alpha_mode == ImportedAlphaMode::Mask {
-            imported = imported.with_alpha_cutoff(mat.alpha_cutoff);
+            imported = imported.with_alpha_cutoff(mat.alpha_cutoff.max(0.0));
         }
         imported
     }
@@ -154,11 +165,41 @@ mod tests {
             "0.5 × 2.0 reproduces the peak of 1.0"
         );
 
-        // A black base color cannot be divided out; the peak emission is kept as-is.
+        // A black base color cannot be divided out. Relic has no way to make it glow, so all that
+        // matters is that the division by zero does not leak into the material.
         let black = ImportedMaterial::new("void")
             .with_base_color([0.0, 0.0, 0.0, 1.0])
             .with_emissive([0.0, 3.0, 1.0], None);
-        assert_eq!(black.to_standard_material(&[]).emissive, 3.0);
+        let material = black.to_standard_material(&[]);
+        assert!(material.emissive.is_finite());
+        assert_eq!(material.color.map(|c| c * material.emissive), [0.0; 3]);
+    }
+
+    #[test]
+    fn values_outside_the_gltf_ranges_are_clamped_but_bright_emission_survives() {
+        // Relic does not range-check these fields; glTF requires factors within 0..=1.
+        let mut material = StandardMaterial::new([2.0, 0.5, -1.0], 3.0, 7.0).with_emissive(1.5);
+        material.opacity = 4.0;
+        material.ao_intensity = 5.0;
+        material.clearcoat = 2.0;
+        material.transmission = -0.5;
+        material.sheen = 9.0;
+        material.sheen_color = [3.0, 0.25, -2.0];
+        let gltf = ImportedMaterial::from_standard_material("hot", &material);
+        assert_eq!(gltf.base_color_factor, [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!((gltf.metallic_factor, gltf.roughness_factor), (1.0, 1.0));
+        assert_eq!(gltf.occlusion_strength, 1.0);
+        assert_eq!(
+            (gltf.clearcoat_factor, gltf.transmission_factor),
+            (1.0, 0.0)
+        );
+        assert_eq!(gltf.sheen_factor, 1.0);
+        assert_eq!(gltf.sheen_color_factor, [1.0, 0.25, 0.0]);
+        // Emission comes from the unclamped color: 2.0 × 1.5 on red, and never negative.
+        assert_eq!(gltf.emissive_factor, [3.0, 0.75, 0.0]);
+        // The peak emitted brightness is what an import has to reproduce.
+        let back = gltf.to_standard_material(&[]);
+        assert_eq!(back.color[0] * back.emissive, 3.0);
     }
 
     #[test]

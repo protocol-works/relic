@@ -34,10 +34,19 @@ fn png_with_stored_idat(
     header.extend_from_slice(&height.to_be_bytes());
     header.extend_from_slice(&[depth, color_type, 0, 0, 0]);
 
-    let mut stream = vec![0x78, 0x01, 0x01];
-    stream.extend_from_slice(&(filtered.len() as u16).to_le_bytes());
-    stream.extend_from_slice(&(!(filtered.len() as u16)).to_le_bytes());
-    stream.extend_from_slice(filtered);
+    // Stored blocks hold at most 65 535 bytes each; the last one carries the final-block flag.
+    let mut stream = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if filtered.is_empty() {
+        vec![filtered]
+    } else {
+        filtered.chunks(usize::from(u16::MAX)).collect()
+    };
+    for (index, block) in blocks.iter().enumerate() {
+        stream.push(u8::from(index + 1 == blocks.len()));
+        stream.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        stream.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        stream.extend_from_slice(block);
+    }
     stream.extend_from_slice(&zlib::adler32(filtered).to_be_bytes());
 
     let mut out = SIGNATURE.to_vec();
@@ -124,7 +133,10 @@ fn repetitive_images_compress_far_below_their_raw_size() {
 #[test]
 fn zlib_round_trips_edge_case_payloads() {
     let long_run = vec![7u8; 100_000];
-    let far_repeat: Vec<u8> = (0..70_000u32).map(|i| (i % 32_771) as u8).collect();
+    // A 40 000-byte block of noise repeated once: the only match for the second copy lies
+    // 40 000 bytes back, beyond the 32 KiB window DEFLATE can reference.
+    let block: Vec<u8> = (0..40_000).map(|i| (hash(i, 4) * 255.0) as u8).collect();
+    let far_repeat = [block.as_slice(), block.as_slice()].concat();
     let noise: Vec<u8> = (0..5000).map(|i| (hash(i, 9) * 255.0) as u8).collect();
     let payloads: [&[u8]; 6] = [&[], &[42], &[1, 2], &long_run, &far_repeat, &noise];
     for payload in payloads {
@@ -195,17 +207,34 @@ fn decoder_expands_palette_grayscale_and_sixteen_bit_images() {
 
 #[test]
 fn decoder_reverses_every_scanline_filter() {
-    // 2×5 grayscale image, one row per filter type (None, Sub, Up, Average, Paeth).
-    let rows: [[u8; 2]; 5] = [[10, 20], [30, 45], [50, 60], [70, 80], [90, 100]];
-    let mut filtered = Vec::new();
-    for (filter, row) in rows.iter().enumerate() {
-        let prev = filter.checked_sub(1).map(|p| &rows[p][..]);
-        filtered.push(filter as u8);
-        for i in 0..2 {
-            filtered.push(row[i].wrapping_sub(predict(filter as u8, row, prev, i, 1)));
-        }
-    }
-    let png = png_with_stored_idat(2, 5, 8, 0, &[], &filtered);
+    // 3×9 grayscale image. The filtered bytes are literals worked out from the PNG specification
+    // (and checked against Pillow), not produced by this module's own predictor, so a predictor
+    // that is wrong the same way in both directions cannot pass.
+    #[rustfmt::skip]
+    let pixels: [[u8; 3]; 9] = [
+        [10, 20, 200],
+        [30, 45, 7],
+        [50, 60, 250],
+        [71, 80, 3],
+        [90, 100, 110],
+        [60, 95, 105],
+        [61, 94, 200],
+        [20, 25, 90],
+        [10, 77, 91],
+    ];
+    #[rustfmt::skip]
+    let filtered: [[u8; 4]; 9] = [
+        [0, 10, 20, 200], // None
+        [1, 30, 15, 218], // Sub
+        [2, 20, 15, 243], // Up
+        [3, 46, 15, 94], // Average; 71 + 60 is odd and rounds down
+        [4, 19, 10, 107], // Paeth
+        [4, 226, 35, 251], // Paeth; last byte ties up and up-left and takes up
+        [3, 31, 16, 101], // Average; 94 + 105 is odd
+        [2, 215, 187, 146], // Up
+        [4, 246, 67, 1], // Paeth; middle byte ties left and up-left and takes left
+    ];
+    let png = png_with_stored_idat(3, 9, 8, 0, &[], filtered.as_flattened());
     let gray: Vec<u8> = decode_png(&png)
         .expect("filtered")
         .rgba()
@@ -214,7 +243,7 @@ fn decoder_reverses_every_scanline_filter() {
         .iter()
         .map(|p| p[0])
         .collect();
-    assert_eq!(gray, rows.concat());
+    assert_eq!(gray, pixels.as_flattened());
 }
 
 #[test]
@@ -237,6 +266,8 @@ fn decoder_rejects_malformed_truncated_and_oversized_input() {
     assert!(decode_png(&png_with_stored_idat(1, 1, 3, 0, &[], &[0, 7])).is_none());
     assert!(decode_png(&png_with_stored_idat(1, 1, 8, 5, &[], &[0, 7])).is_none());
     assert!(decode_png(&png_with_stored_idat(60_000, 60_000, 8, 6, &[], &[0, 7])).is_none());
+    // The stream must fill the image exactly: three bytes where a 2×2 image needs six.
+    assert!(decode_png(&png_with_stored_idat(2, 2, 8, 0, &[], &[0, 1, 2])).is_none());
 
     // Unknown filter byte, palette index past the table, and a back-reference before the start.
     assert!(decode_png(&png_with_stored_idat(1, 1, 8, 0, &[], &[9, 7])).is_none());
@@ -261,6 +292,47 @@ fn decoder_refuses_output_larger_than_the_header_declares() {
     assert_eq!(
         zlib::decompress(&bomb, 100_000).map(|v| v.len()),
         Some(100_000)
+    );
+}
+
+#[test]
+fn decoder_refuses_images_over_the_pixel_limit_before_inflating_them() {
+    // A complete, valid 1-bit image one pixel over the cap: only the cap can refuse it.
+    let width = MAX_PNG_PIXELS as u32 + 1;
+    let filtered = vec![0u8; 1 + (width as usize).div_ceil(8)];
+    let over_cap = png_with_stored_idat(width, 1, 1, 0, &[], &filtered);
+    assert!(decode_png(&over_cap).is_none());
+
+    // A caller's own limit is exact, and cannot raise the cap.
+    let small = encode_png(&noise_texture(4, 4, true));
+    assert!(decode_png_within(&small, 16).is_some());
+    assert!(decode_png_within(&small, 15).is_none());
+    assert!(decode_png_within(&over_cap, usize::MAX).is_none());
+}
+
+#[test]
+fn encoder_picks_the_filter_that_flattens_each_scanline() {
+    // Every row is the same horizontal ramp: Sub turns the first row into a constant, and Up turns
+    // each later row into zeros. Stored unfiltered, the image would not compress at all.
+    let rgba: Vec<u8> = (0..16 * 16)
+        .flat_map(|i| {
+            let x = (i % 16) as u8;
+            [x * 16, x * 7, 255 - x * 3, 255]
+        })
+        .collect();
+    let png = encode_png(&Texture2D::from_rgba8(16, 16, rgba));
+    let idat = png
+        .windows(4)
+        .position(|w| w == b"IDAT")
+        .expect("IDAT chunk");
+    let len = u32::from_be_bytes([png[idat - 4], png[idat - 3], png[idat - 2], png[idat - 1]]);
+    let stream = &png[idat + 4..idat + 4 + len as usize];
+    let scanlines = zlib::decompress(stream, 16 * (16 * 3 + 1)).expect("inflates");
+    let filters: Vec<u8> = scanlines.chunks(16 * 3 + 1).map(|row| row[0]).collect();
+    assert_eq!(filters[0], 1, "first row: Sub");
+    assert!(
+        filters[1..].iter().all(|&f| f == 2),
+        "later rows: Up, got {filters:?}"
     );
 }
 
