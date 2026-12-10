@@ -172,8 +172,8 @@ impl SdfFontAtlas {
         let mut ids: Vec<GlyphId> = chars.into_iter().map(|ch| font.glyph_id(ch)).collect();
         ids.sort_unstable();
         ids.dedup();
-        // Measure every glyph first and rasterize only the ones that found room, so the cost of
-        // a bake follows the atlas, not the number of characters asked for.
+        // Measure every glyph first and rasterize only the ones that found room: rasterizing
+        // follows the atlas, while measuring still decodes every glyph asked for.
         let mut omitted = 0_usize;
         let mut cells: Vec<Cell> = Vec::with_capacity(ids.len());
         for glyph in ids {

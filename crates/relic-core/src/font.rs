@@ -18,13 +18,15 @@
 //! what the largest glyphs of common typefaces need; a glyph beyond that is rejected
 //! ([`Font::try_outline`]) and draws nothing.
 //!
-//! Those limits bound what is decoded, not how long a decoded glyph takes to mesh. In a release
-//! build, a glyph at the limits whose contours cross themselves meshes in about half a second
-//! at default options. One drawn as a tightly wound spiral takes about five seconds, and up to
-//! two minutes when its points are curve controls and it is meshed flat, because triangulating
-//! such an outline is slow (see [`triangulate_polygon`](crate::shape::triangulate_polygon)).
-//! Build text from fonts you do not
-//! control off the frame loop, and under a time limit of your own if they may be hostile.
+//! Those limits bound what is decoded, not how long a decoded glyph takes to mesh: the
+//! triangulator does not bound its work on an outline that crosses or touches itself (see
+//! [`triangulate_polygon`](crate::shape::triangulate_polygon)). In a release build at default
+//! options, a glyph at the limits whose contours cross at random meshes in about half a second
+//! and one drawn as a tightly wound spiral in about five (up to two minutes when its points
+//! are curve controls and it is meshed flat). One made of 2 048 squares joined corner to
+//! corner takes half a minute, and a zig-zag that crosses itself along its whole length about
+//! six minutes. Build text from fonts you do not control off the frame loop, and under a time
+//! limit of your own if they may be hostile.
 //!
 //! All metrics and outline coordinates are normalized to the em square (`1.0` = one em), with
 //! `+Y` up and the baseline at `y = 0`.

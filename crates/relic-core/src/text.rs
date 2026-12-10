@@ -48,7 +48,7 @@ const TAB_SPACES: f32 = 4.0;
 
 /// Most points one glyph outline is flattened into before meshing. Glyphs with more than a
 /// sixth of this many outline points (rare, densely drawn ones) get fewer chords per curve, so
-/// the cost of triangulating a glyph is bounded whatever the font declares.
+/// the number of points a glyph hands to the triangulator is bounded whatever the font declares.
 const MAX_GLYPH_CURVE_POINTS: usize = 1 << 14;
 
 /// Horizontal placement of each line relative to the text origin.
