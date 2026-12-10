@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — glTF 2.0 Export & PNG Codec
+
+- `relic-core` (`GltfExporter` / `write_glb`): serializes a `Scene`, or the subtrees selected with
+  `GltfExporter::with_root`, into binary `.glb` (`write_glb`) or base64-embedded `.gltf`
+  (`write_gltf`) — node hierarchy and TRS transforms, `Mesh` geometry, `MorphTarget`s and weights,
+  `SkinnedMesh` + `Skeleton` skins, the finest `Lod` level, `StandardMaterial` /
+  `PhysicalMaterial` with `KHR_materials_clearcoat` / `_transmission` / `_volume` / `_ior` /
+  `_sheen` / `_emissive_strength`, embedded textures, and `AnimationClip` translation, rotation,
+  scale, and morph-weight tracks (`with_clip` / `with_clips`). Materials, textures, skeletons,
+  and geometry shared between nodes are written once; `uv_scale` / `uv_offset` are baked into
+  texture coordinates; hidden nodes are skipped unless `with_only_visible(false)`. Joints outside
+  the selection are exported as empty nodes so skins stay intact.
+  `parse_glb(&write_glb(&scene))` round-trips geometry, materials, hierarchy, skins, and animations.
+  Scene values glTF forbids (non-unit rotations, material factors outside `0..=1`, unsorted key
+  times, out-of-range indices, repeated joints, skeletons without a common parent) are repaired
+  or left out so the file stays valid; the module docs list each case.
+- `relic-core` (`encode_png` / `decode_png`): zero-dependency, zero-`unsafe` PNG codec — an 8-bit
+  RGB/RGBA encoder with adaptive scanline filters and LZ77 + fixed-Huffman DEFLATE, and a decoder
+  for every non-interlaced color type and bit depth that refuses images of more than
+  `MAX_PNG_PIXELS` pixels. Exported `.glb` textures are standard `image/png`
+  (`GltfImageFormat::Png`), and the glTF loader now decodes embedded PNG images without an
+  external `ImageDecoder`, up to `GltfLoadOptions::max_image_pixels` per asset (default `2^27`
+  pixels, 512 MiB of RGBA8 kept; `with_max_image_pixels`). PNGs past that budget are handled
+  like undecodable images. The budget covers PNG only.
+- `ImportedMaterial::from_standard_material`, the inverse of `to_standard_material` up to
+  rounding; values outside the ranges glTF allows are clamped.
+- `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.
+
+
+### Added — Gaussian Splat Rendering
+
+- `relic-render` (`SplatPass` / `SplatMesh`): anisotropic 3D Gaussian splat rendering. Each splat
+  is one instanced quad stretched over the ellipse its 3D covariance projects to (perspective or
+  orthographic), blended back to front, depth-tested against geometry already in the target, and
+  never writing depth. `SplatPass::upload` packs a `GaussianSplatCloud` into a float texture once;
+  the only per-view data is a `u32` draw order, which the CPU sort rebuilds only when the view
+  direction or the mesh's rotation or scale changes. Runs on `wgpu::Features::empty()` with
+  downlevel limits.
+- Draw order comes from the CPU radix sort by default. With `--features compute` on a capable
+  device, `SplatSortMode::Auto` sorts on the GPU (a 16-bit counting sort over the visible depth
+  range, logarithmic in distance, written straight into the instance buffer with no upload or
+  readback); `SplatSortMode::Cpu` forces the exact CPU order.
+- `SplatFootprint::project` mirrors the shader's projection on the CPU for picking and bounds.
+  `SplatDepthSorter::sort_positions` sorts bare centers. `RenderError::SplatCapacity` reports a
+  cloud too large for one mesh.
+- `relic-render` example `splat_viewer`: renders a capture or a procedural cloud through
+  `SplatPass` inside the `Renderer`'s pass, beside the isotropic point preview.
+
 ### Added — Texture Mipmaps & Anisotropic Filtering
 
 - `relic-core` & `relic-render` (automatic mipmaps, opt-in anisotropy): `TextureFilter::Linear`
@@ -36,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   linear RGB) and `parse_splat` reads 32-byte `.splat` records; `to_splat_bytes` / `to_ply_bytes`
   write both. `GaussianSplat::covariance`, a reusable back-to-front radix `SplatDepthSorter`, and
   `GaussianSplatCloud::to_points` (an isotropic soft-disc preview through the existing points
-  pass) cover the CPU side of splat rendering; an anisotropic splat pass is not included yet.
+  pass) cover the CPU side of splat rendering.
 - `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
 
 ### Added — Curves, 2D Shapes & Swept / Extruded Geometry
@@ -101,14 +149,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   malformed input returns `ImageError` and `DecodeLimits` caps the decoded size (`8192 × 8192`
   pixels by default) before allocation. `relic-core` stays `glam`-only. Re-exported as
   `relic::image` and in the prelude behind the opt-in `image` feature of `relic`. New
-  `image_textures` example in `relic-render`. Truncated JPEGs (no end-of-image marker) and JPEGs
-  whose first component is sampled more coarsely than another are rejected; palette PNGs with
-  malformed `PLTE` / `tRNS` chunks decode without panicking; `ImageFormat`, `ImageError` and
-  `DecodeLimits` are `#[non_exhaustive]`. Peak memory while decoding is two to three times the
-  decoded RGBA8 size.
+  `image_textures` example in `relic-render`. Truncated JPEGs (no end-of-image marker after the
+  scans), JPEGs whose first component is sampled more coarsely than another, and baseline JPEGs
+  stored one component per scan with vertical subsampling are rejected; palette PNGs with malformed
+  `PLTE` / `tRNS` chunks decode without panicking; `ImageFormat`, `ImageError` and `DecodeLimits`
+  are `#[non_exhaustive]`. Peak memory while decoding is two to three times the decoded RGBA8 size.
+  The prelude carries `decode_image`, `image_decoder`, `Texture2DImageExt` and the types;
+  `decode_png` and `decode_jpeg` are reached as `relic::image::decode_png` / `decode_jpeg`, since
+  the prelude's `decode_png` is `relic-core`'s own non-interlaced decoder.
 
 ### Changed
 
+- glTF import derives `StandardMaterial::emissive` as peak `emissiveFactor` ÷ peak base color
+  (Relic emits `color × emissive`), so dim-colored emitters keep their brightness, and honors
+  `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a
+  normalized `emissiveFactor` plus that extension, declares every material extension in
+  `extensionsUsed`, and exports additive materials as `BLEND` instead of `OPAQUE`.
 - **Engine Memory, Bandwidth & CPU Performance Pass (`relic-core`, `relic-render`):**
   - *TBDR MSAA + Depth Discard (`OffscreenTarget`, `Renderer`):* `begin_load` now discards
     transient `4×` MSAA color on resolve, and `begin_with_msaa_and_depth_store` /

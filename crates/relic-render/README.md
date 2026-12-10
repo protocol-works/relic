@@ -15,6 +15,8 @@ Portable `wgpu` rendering passes, post-processing, and high-level `Renderer` for
   spot cones, 6-face omnidirectional `PointLight` shadows, and `alpha_cutoff` cutout casters.
 * `EffectComposer` — `Rgba16Float` HDR post-processing: SSAO, 5-mip Jimenez Bloom, ACES / AgX /
   Reinhard `ToneMapping`, FXAA 3.11, and `OutlineConfig` silhouette selection outlines.
+* `SplatPass` & `SplatMesh` — anisotropic 3D Gaussian splats: depth-sorted instanced screen-space
+  ellipses that depth-test against the scene (CPU radix sort, or a GPU sort with `compute`).
 * Opt-in `compute` feature — zero-copy **1,000,000+ `GpuParticleSystem`** & **`GpuSpringCloth`**.
 
 Requires only `wgpu::Features::empty()` (uniform-only default build; runtime `supports_compute`

@@ -45,6 +45,9 @@ let normal = Texture2D::from_image_bytes(&std::fs::read("normal.jpg")?)?.with_sr
 * Gamma, color-profile and EXIF orientation metadata is ignored.
 
 The `relic` facade re-exports this crate as `relic::image` (and its main items in
-`relic::prelude`) behind its opt-in `image` feature.
+`relic::prelude`) behind its opt-in `image` feature. `decode_png` and `decode_jpeg` are not in the
+prelude: `relic-core` has a small PNG codec of its own for glTF export, and the prelude's
+`decode_png` is that one (non-interlaced files only, `None` on failure). Use
+`relic::image::decode_png` or `decode_image` for the full decoder.
 
 Licensed under MIT OR Apache-2.0.
