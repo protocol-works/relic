@@ -460,32 +460,21 @@ impl Earcut {
         // run out of ears and fall back on the far slower search for a diagonal. One-point
         // holes are left out of the exception: their two copies sit next to each other in the
         // ring, with no edge between them to judge by.
-        let blocks = |p: usize| -> bool {
+        let inside = |p: usize| -> bool {
             let (px, py) = self.xy(p);
-            if p == a || p == c || px < x0 || px > x1 || py < y0 || py > y1 {
-                return false;
-            }
-            let index = self.nodes[p].index;
-            let corner = if self.forced_points.binary_search(&index).is_ok() {
-                None
-            } else {
-                [(a, ear, c), (ear, c, a), (c, a, ear)]
-                    .into_iter()
-                    .find(|&(at, _, _)| self.nodes[at].index == index && self.same_position(at, p))
-            };
-            match corner {
-                Some((at, from, to)) => self.enters_corner(p, at, from, to),
-                None => {
-                    point_in_triangle(ax, ay, bx, by, cx, cy, px, py)
-                        && self.area(self.prev(p), p, self.next(p)) >= 0.0
-                }
-            }
+            p != a
+                && p != c
+                && px >= x0
+                && px <= x1
+                && py >= y0
+                && py <= y1
+                && point_in_triangle(ax, ay, bx, by, cx, cy, px, py)
         };
 
         let Some(grid) = self.grid else {
             let mut p = self.next(c);
             while p != a {
-                if blocks(p) {
+                if inside(p) && self.blocks_ear(p, a, ear, c) {
                     return false;
                 }
                 p = self.next(p);
@@ -497,19 +486,35 @@ impl Earcut {
         let (min_z, max_z) = (grid.z_order(x0, y0), grid.z_order(x1, y1));
         let mut cursor = self.nodes[ear].prev_z;
         while let Some(p) = cursor.filter(|&p| self.nodes[p].z >= min_z) {
-            if blocks(p) {
+            if inside(p) && self.blocks_ear(p, a, ear, c) {
                 return false;
             }
             cursor = self.nodes[p].prev_z;
         }
         let mut cursor = self.nodes[ear].next_z;
         while let Some(p) = cursor.filter(|&p| self.nodes[p].z <= max_z) {
-            if blocks(p) {
+            if inside(p) && self.blocks_ear(p, a, ear, c) {
                 return false;
             }
             cursor = self.nodes[p].next_z;
         }
         true
+    }
+
+    /// Whether `p`, a point inside or on the triangle `a`, `ear`, `c`, rules that ear out (see
+    /// [`Self::is_ear`]). Kept out of line: the test before it runs for every point near every
+    /// candidate ear, and this one only for the few that lie in the triangle.
+    #[inline(never)]
+    fn blocks_ear(&self, p: usize, a: usize, ear: usize, c: usize) -> bool {
+        let index = self.nodes[p].index;
+        let copy_of = [(a, ear, c), (ear, c, a), (c, a, ear)]
+            .into_iter()
+            .find(|&(at, _, _)| self.nodes[at].index == index && self.same_position(at, p))
+            .filter(|_| self.forced_points.binary_search(&index).is_err());
+        match copy_of {
+            Some((at, from, to)) => self.enters_corner(p, at, from, to),
+            None => self.area(self.prev(p), p, self.next(p)) >= 0.0,
+        }
     }
 
     /// Whether the ring's pass through `p` blocks an ear whose triangle has a corner `at` at the
