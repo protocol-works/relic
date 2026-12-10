@@ -771,35 +771,35 @@ mod tests {
         }
 
         fn anchor_view(s: &AnchorSyncApp, _cx: &mut Cx<AnchorSyncApp>) -> El {
-            let mut root = el()
-                .w_full()
-                .h_full()
-                .with_scene3d("sync-vp", |v: Scene3d<AnchorSyncApp>| {
-                    let v = v.init(|cx| {
-                        cx.upsert_mesh(
-                            "beacon",
-                            SphereGeometry::new(0.5, 16),
-                            StandardMaterial::gold(),
-                        )
-                        .set_xyz(0.0, 0.4, 1.5);
+            let mut root =
+                el().w_full()
+                    .h_full()
+                    .with_scene3d("sync-vp", |v: Scene3d<AnchorSyncApp>| {
+                        let v = v.init(|cx| {
+                            cx.upsert_mesh(
+                                "beacon",
+                                SphereGeometry::new(0.5, 16),
+                                StandardMaterial::gold(),
+                            )
+                            .set_xyz(0.0, 0.4, 1.5);
+                        });
+                        if s.tick_cam_x.is_some() {
+                            v.sync(|st, cx| {
+                                let aspect = cx.aspect();
+                                cx.set_camera(Camera::perspective(
+                                    Vec3::new(st.cam_x, 0.5, 5.0),
+                                    Vec3::ZERO,
+                                    Vec3::Y,
+                                    45.0_f32.to_radians(),
+                                    aspect,
+                                    0.1,
+                                    100.0,
+                                ));
+                            })
+                        } else {
+                            v.orbit(Vec3::ZERO, 5.0)
+                        }
                     });
-                    if s.tick_cam_x.is_some() {
-                        v.sync(|st, cx| {
-                            let aspect = cx.aspect();
-                            cx.set_camera(Camera::perspective(
-                                Vec3::new(st.cam_x, 0.5, 5.0),
-                                Vec3::ZERO,
-                                Vec3::Y,
-                                45.0_f32.to_radians(),
-                                aspect,
-                                0.1,
-                                100.0,
-                            ));
-                        })
-                    } else {
-                        v.orbit(Vec3::ZERO, 5.0)
-                    }
-                });
 
             if let Some(pin) = anchor_pin(
                 scene_anchor("sync-vp", "beacon", Vec3::ZERO),
@@ -822,9 +822,7 @@ mod tests {
 
         comp.step_headless(&mut rt, 0.0);
         let initial_anchor = scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("frame 0 anchor");
-        let (initial_rect, _) = rt
-            .presented("beacon-label")
-            .expect("frame 0 beacon-label");
+        let (initial_rect, _) = rt.presented("beacon-label").expect("frame 0 beacon-label");
         assert!((initial_rect[0] - (initial_anchor.screen[0] - 20.0)).abs() < 0.75);
         assert!((initial_rect[1] - (initial_anchor.screen[1] - 10.0)).abs() < 0.75);
 
