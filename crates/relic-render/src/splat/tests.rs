@@ -316,6 +316,86 @@ fn a_splat_renders_as_the_ellipse_its_covariance_projects_to() {
     }
 }
 
+/// One round splat at the origin of `sigma` world units, seen from four units away.
+fn round_splat(gpu: &GpuContext, sigma: f32, opacity: f32) -> (Vec<u8>, SplatFootprint) {
+    let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, TargetFormats::default());
+    let pass = SplatPass::new(&gpu.device, target.formats());
+    let splat =
+        GaussianSplat::new(Vec3::ZERO, Vec3::splat(sigma), Quat::IDENTITY).with_opacity(opacity);
+    let cloud = GaussianSplatCloud::from_splats(vec![splat]);
+    let mut mesh = pass.upload(&gpu.device, &gpu.queue, &cloud).unwrap();
+    let camera = camera_at(Vec3::new(0.0, 0.0, 4.0));
+    let rgba = render(gpu, &pass, &target, &mut [&mut mesh], &camera);
+    (rgba, footprint(&camera, Mat4::IDENTITY, &splat))
+}
+
+#[test]
+fn a_splat_peaks_at_its_opacity_and_falls_off_by_its_projected_sigma() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let (rgba, expected) = round_splat(&gpu, 0.4, 0.5);
+    let sigma = expected.major.length();
+    assert!((15.0..40.0).contains(&sigma), "{sigma}");
+    let (cx, cy) = (expected.center.x as u32, expected.center.y as u32);
+    let peak = f32::from(pixel(&rgba, cx, cy)[3]);
+    assert!((peak - 127.5).abs() < 3.0, "peak alpha {peak}");
+    // One and two sigma to the right of the center.
+    for k in [1.0f32, 2.0] {
+        let x = (expected.center.x + k * sigma) as u32;
+        let offset = (x as f32 + 0.5 - expected.center.x) / sigma;
+        let want = 127.5 * (-0.5 * offset * offset).exp();
+        let seen = f32::from(pixel(&rgba, x, cy)[3]);
+        assert!((seen - want).abs() < 4.0, "{k} sigma: {seen} vs {want}");
+    }
+}
+
+#[test]
+fn a_splat_larger_than_the_drawn_extent_is_cropped_not_squeezed() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    // Coming close to a splat, or a large background splat: its sigma is far wider than the
+    // target, so every pixel is near the peak. Squeezing the Gaussian into the capped quad
+    // would dim the edges of the picture instead.
+    let (rgba, expected) = round_splat(&gpu, 30.0, 0.9);
+    let sigma = expected.major.length();
+    assert!(sigma * 3.0 > 4096.0, "beyond the cap: {sigma}");
+    for (x, y) in [(128, 96), (4, 4), (251, 187), (128, 4)] {
+        let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5).distance(expected.center);
+        let want = 0.9 * 255.0 * (-0.5 * (d / sigma).powi(2)).exp();
+        let seen = f32::from(pixel(&rgba, x, y)[3]);
+        assert!(
+            want > 228.0 && (seen - want).abs() < 3.0,
+            "({x}, {y}): {seen} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn a_splat_smaller_than_a_pixel_is_blurred_to_the_low_pass_width() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    // The CPU footprint and the shader must add the same blur.
+    assert!(wgsl::SPLAT_WGSL.contains(&format!("const LOW_PASS: f32 = {LOW_PASS:?};")));
+
+    let (rgba, expected) = round_splat(&gpu, 1e-4, 1.0);
+    let sigma = expected.major.length();
+    assert!((sigma - LOW_PASS.sqrt()).abs() < 1e-3, "{sigma}");
+    // The alpha summed over the target is the Gaussian's area, 2π·σ², whatever the pixel grid
+    // does to its shape. Without the blur the splat would cover almost nothing.
+    let total: f32 = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| f32::from(px[3]))
+        .sum::<f32>()
+        / 255.0;
+    let area = std::f32::consts::TAU * sigma * sigma;
+    assert!((total / area - 1.0).abs() < 0.15, "{total} vs {area}");
+}
+
 #[test]
 fn splats_blend_back_to_front_whatever_their_order_in_the_cloud() {
     let Ok(gpu) = GpuContext::headless() else {
@@ -364,7 +444,7 @@ fn splats_blend_back_to_front_whatever_their_order_in_the_cloud() {
 }
 
 #[test]
-fn the_order_is_rebuilt_only_when_the_view_direction_or_transform_changes() {
+fn the_cpu_order_is_rebuilt_only_when_it_can_have_changed() {
     let Ok(gpu) = GpuContext::headless() else {
         return;
     };
@@ -388,10 +468,19 @@ fn the_order_is_rebuilt_only_when_the_view_direction_or_transform_changes() {
         "a still camera costs nothing"
     );
 
-    // Sliding sideways keeps every splat's depth; turning does not.
+    // Sliding sideways keeps every splat's depth, and moving along the view axis shifts all
+    // depths equally; neither can reorder them. Turning can.
     let slid = PerspectiveCamera::new(0.8, 4.0 / 3.0, 0.1, 50.0)
         .look_at(Vec3::new(1.0, 0.0, 4.0), Vec3::new(1.0, 0.0, 0.0));
     assert_eq!(prepare(&mut mesh, &slid), SplatSort::Unchanged);
+    for z in [5.0, 7.5, 2.0] {
+        let dollied = PerspectiveCamera::new(0.8, 4.0 / 3.0, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, z - 4.0));
+        assert_eq!(prepare(&mut mesh, &dollied), SplatSort::Unchanged, "z {z}");
+    }
+    mesh.set_transform(Mat4::from_translation(Vec3::new(0.5, -1.0, 2.0)));
+    assert_eq!(prepare(&mut mesh, &camera), SplatSort::Unchanged);
+    mesh.set_transform(Mat4::IDENTITY);
     assert_eq!(
         prepare(&mut mesh, &camera_at(Vec3::new(3.0, 0.0, 3.0))),
         SplatSort::Cpu
@@ -404,6 +493,12 @@ fn the_order_is_rebuilt_only_when_the_view_direction_or_transform_changes() {
     );
     mesh.set_sort_mode(SplatSortMode::Cpu);
     assert_eq!(
+        prepare(&mut mesh, &camera_at(Vec3::new(3.0, 0.0, 3.0))),
+        SplatSort::Unchanged
+    );
+    // Changing the mode drops the order, even when the new mode sorts the same way here.
+    mesh.set_sort_mode(SplatSortMode::Auto);
+    assert_ne!(
         prepare(&mut mesh, &camera_at(Vec3::new(3.0, 0.0, 3.0))),
         SplatSort::Unchanged
     );
@@ -607,4 +702,79 @@ fn gpu_sort_orders_every_splat_far_to_near_without_leaving_the_gpu() {
         );
         assert!(from_cpu.iter().filter(|&&v| v > 0).count() > from_cpu.len() / 8);
     }
+}
+
+#[cfg(feature = "compute")]
+#[test]
+fn gpu_sort_keeps_its_precision_when_stray_splats_lie_far_away_or_behind_the_camera() {
+    let Ok(gpu) = GpuContext::headless_compute() else {
+        return;
+    };
+    let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, TargetFormats::default());
+    let pass = SplatPass::new(&gpu.device, target.formats());
+    if !pass.supports_gpu_sort() {
+        return;
+    }
+    // A dense cloud of overlapping splats, where a wrong order shows, plus two strays that
+    // stretch the cloud's bounds by four orders of magnitude: one far ahead of the camera and
+    // inside its depth range, one far behind it.
+    let eye = Vec3::new(0.0, 1.0, 5.0);
+    let ahead = -eye.normalize();
+    let mut cloud = random_cloud(3_000);
+    for position in [ahead * 9_000.0, ahead * -9_000.0] {
+        cloud.splats.push(GaussianSplat::new(
+            position,
+            Vec3::splat(0.05),
+            Quat::IDENTITY,
+        ));
+    }
+    let camera: Camera = PerspectiveCamera::new(0.8, VIEWPORT.x / VIEWPORT.y, 0.1, 20_000.0)
+        .look_at(eye, Vec3::ZERO)
+        .into();
+    let mut gpu_mesh = pass.upload(&gpu.device, &gpu.queue, &cloud).unwrap();
+    let mut cpu_mesh = pass
+        .upload(&gpu.device, &gpu.queue, &cloud)
+        .unwrap()
+        .with_sort_mode(SplatSortMode::Cpu);
+
+    let from_gpu = render(&gpu, &pass, &target, &mut [&mut gpu_mesh], &camera);
+    let from_cpu = render(&gpu, &pass, &target, &mut [&mut cpu_mesh], &camera);
+    assert!(from_cpu.iter().filter(|&&v| v > 0).count() > from_cpu.len() / 8);
+    let off = from_gpu
+        .iter()
+        .zip(&from_cpu)
+        .filter(|(a, b)| a.abs_diff(**b) > 8)
+        .count();
+    assert!(
+        off * 1000 < from_cpu.len(),
+        "{off} of {} channel values differ from the exactly sorted picture",
+        from_cpu.len()
+    );
+
+    // The keys are spread over the visible depth range, so moving along the view axis or
+    // changing that range sorts again; an unchanged view does not.
+    let prepare = |mesh: &mut SplatMesh, camera: &Camera| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let sort = pass.prepare(&gpu.queue, &mut encoder, mesh, camera, VIEWPORT.to_array());
+        gpu.queue.submit([encoder.finish()]);
+        sort
+    };
+    assert_eq!(prepare(&mut gpu_mesh, &camera), SplatSort::Unchanged);
+    // Straight down the z axis, so the two views differ in nothing but the distance.
+    let on_axis = |z: f32| -> Camera {
+        PerspectiveCamera::new(0.8, VIEWPORT.x / VIEWPORT.y, 0.1, 20_000.0)
+            .look_at(Vec3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, z - 4.0))
+            .into()
+    };
+    assert_eq!(prepare(&mut gpu_mesh, &on_axis(5.0)), SplatSort::Gpu);
+    assert_eq!(prepare(&mut gpu_mesh, &on_axis(5.0)), SplatSort::Unchanged);
+    assert_eq!(prepare(&mut gpu_mesh, &on_axis(6.0)), SplatSort::Gpu);
+    let dollied: Camera = PerspectiveCamera::new(0.8, VIEWPORT.x / VIEWPORT.y, 0.1, 20_000.0)
+        .look_at(eye - ahead, -ahead)
+        .into();
+    assert_eq!(prepare(&mut gpu_mesh, &dollied), SplatSort::Gpu);
+    let shorter: Camera = PerspectiveCamera::new(0.8, VIEWPORT.x / VIEWPORT.y, 0.1, 50.0)
+        .look_at(eye - ahead, -ahead)
+        .into();
+    assert_eq!(prepare(&mut gpu_mesh, &shorter), SplatSort::Gpu);
 }

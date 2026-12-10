@@ -217,7 +217,7 @@ fn from_file(
 }
 
 fn headless() -> Result<GpuContext, relic_render::RenderError> {
-    // The GPU sort needs full WebGPU limits; the default context asks for downlevel ones.
+    // The compute context asks for the adapter's full limits instead of the downlevel ones.
     #[cfg(feature = "compute")]
     {
         GpuContext::headless_compute()
@@ -290,7 +290,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         &scene,
         &camera,
         &target,
-        |_, frame| pass.draw(frame, &mesh),
+        |renderer, frame| {
+            pass.draw(frame, &mesh);
+            renderer.add_external_stats(1, mesh.len() as u64 * 2, 0);
+        },
     );
     gpu.queue.submit([encoder.finish()]);
     let right = target.read_rgba(&gpu.device, &gpu.queue)?;
@@ -310,7 +313,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("{} splats (mesh capacity {})", mesh.len(), pass.capacity());
     println!("upload   {:>8.2} ms (once)", uploaded.as_secs_f64() * 1e3);
     println!(
-        "sort     {:>8.2} ms ({sort:?}, first {:.2} ms; only when the view turns)",
+        "sort     {:>8.2} ms ({sort:?}, first {:.2} ms; only when the order can change)",
         sorted.as_secs_f64() * 1e3,
         first_sort.as_secs_f64() * 1e3
     );

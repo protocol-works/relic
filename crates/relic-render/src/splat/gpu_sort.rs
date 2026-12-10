@@ -5,12 +5,17 @@
 //! to its slot. The output buffer is the instance buffer
 //! the render pass draws from, so the order never leaves the GPU.
 //!
-//! Splats whose depths fall in the same bucket (1/65536 of the cloud's depth range) come out in
-//! an arbitrary order. That is invisible when blending, but it means the result is not
-//! reproducible splat for splat; [`super::SplatSortMode::Cpu`] is.
+//! The key covers only the part of the cloud's depth range the camera can see (between its near
+//! and far planes), and is logarithmic in distance whenever that part lies in front of the
+//! camera, so a stray splat far away or behind the camera does not use up the precision of the
+//! rest. Each bucket then spans the same fraction of its distance: `ln(far / near) / 65536`.
+//!
+//! Splats in the same bucket come out in an arbitrary order, so the result is not reproducible
+//! splat for splat, and overlapping splats closer together than a bucket can blend in the wrong
+//! order. [`super::SplatSortMode::Cpu`] orders by exact depth.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use relic_core::Aabb;
 use wgpu::util::DeviceExt;
 
@@ -28,7 +33,8 @@ const BLOCK: u32 = 256;
 struct SortUniforms {
     /// Row 2 of `view * model`.
     depth_row: [f32; 4],
-    /// `x` = view z of the farthest point, `y` = keys per unit of depth.
+    /// `x` = nearest distance keyed, `y` = key coordinate of the farthest distance, `z` = keys
+    /// per unit of key coordinate, `w` = 1 when the coordinate is logarithmic.
     range: [f32; 4],
     /// `x` = data texture width in texels, `y` = splat count.
     dims: [u32; 4],
@@ -37,9 +43,9 @@ struct SortUniforms {
 const _: () = assert!(std::mem::size_of::<SortUniforms>() == 48);
 
 impl SortUniforms {
-    fn new(depth_row: Vec4, bounds: Aabb, dims: [u32; 2]) -> Self {
-        // The eight corners bound every center's depth, so no GPU reduction is needed.
-        let (mut far, mut near) = (f32::INFINITY, f32::NEG_INFINITY);
+    fn new(depth_row: Vec4, proj: &Mat4, bounds: Aabb, dims: [u32; 2]) -> Self {
+        // The eight corners bound every center's distance, so no GPU reduction is needed.
+        let (mut near, mut far) = (f32::INFINITY, f32::NEG_INFINITY);
         for corner in 0..8u32 {
             let pick = |bit: u32, lo: f32, hi: f32| if corner >> bit & 1 == 0 { lo } else { hi };
             let p = Vec3::new(
@@ -47,22 +53,45 @@ impl SortUniforms {
                 pick(1, bounds.min.y, bounds.max.y),
                 pick(2, bounds.min.z, bounds.max.z),
             );
-            let z = depth_row.dot(p.extend(1.0));
-            far = far.min(z);
-            near = near.max(z);
+            let distance = -depth_row.dot(p.extend(1.0));
+            near = near.min(distance);
+            far = far.max(distance);
         }
-        let span = near - far;
-        let scale = if span > 0.0 && span.is_finite() {
-            (BUCKETS - 1) as f32 / span
+        // Splats outside the camera's depth range are not drawn, so their order is irrelevant.
+        if let Some((visible_near, visible_far)) = visible_distances(proj) {
+            near = near.max(visible_near);
+            far = far.min(visible_far);
+        }
+        let logarithmic = near > 0.0;
+        let span = if logarithmic {
+            (far / near).ln()
         } else {
-            0.0
+            far - near
+        };
+        let range = if span > 0.0 && span.is_finite() && near.is_finite() {
+            let scale = (BUCKETS - 1) as f32 / span;
+            [near, span, scale, f32::from(u8::from(logarithmic))]
+        } else {
+            // Nothing to tell apart: every splat gets key 0.
+            [0.0; 4]
         };
         Self {
             depth_row: depth_row.to_array(),
-            range: [if far.is_finite() { far } else { 0.0 }, scale, 0.0, 0.0],
+            range,
             dims: [dims[0], dims[1], 0, 0],
         }
     }
+}
+
+/// Distances in front of the camera at which `proj` places its near and far planes (clip depth
+/// 0 and 1), or `None` for a matrix that has no such pair.
+fn visible_distances(proj: &Mat4) -> Option<(f32, f32)> {
+    // clip.z = a·z + b and clip.w = c·z + d for a view-space point at depth z.
+    let (a, b) = (proj.z_axis.z, proj.w_axis.z);
+    let (c, d) = (proj.z_axis.w, proj.w_axis.w);
+    let near = b / a;
+    let far = -(d - b) / (a - c);
+    (near.is_finite() && far.is_finite() && near < far).then_some((near, far))
 }
 
 /// Per-mesh buffers and bindings for the sort.
@@ -226,18 +255,19 @@ impl SortPipelines {
         })
     }
 
-    /// Records a sort of `mesh` along `depth_row` into `encoder`. `dims` is the data texture
-    /// width and the splat count.
+    /// Records a sort of `mesh` along `depth_row` into `encoder`, keyed over the depth range
+    /// `proj` shows. `dims` is the data texture width and the splat count.
     pub(super) fn encode(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         mesh: &MeshSort,
         depth_row: Vec4,
+        proj: &Mat4,
         bounds: Aabb,
         dims: [u32; 2],
     ) {
-        let uniforms = SortUniforms::new(depth_row, bounds, dims);
+        let uniforms = SortUniforms::new(depth_row, proj, bounds, dims);
         queue.write_buffer(&mesh.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         encoder.clear_buffer(&mesh.buckets_buf, 0, None);
 

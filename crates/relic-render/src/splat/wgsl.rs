@@ -19,7 +19,8 @@ struct SplatUniforms {
 @group(0) @binding(1) var splat_data: texture_2d<f32>;
 
 // Quad half-extent in standard deviations, the low-pass added to the screen covariance in
-// square pixels, and the longest half-axis drawn, in pixels.
+// square pixels, and the longest half-axis drawn, in pixels. A splat that projects larger than
+// that is cropped to the cap, not shrunk into it.
 const EXTENT_SIGMA: f32 = 3.0;
 const LOW_PASS: f32 = 0.3;
 const MAX_HALF_AXIS: f32 = 1024.0;
@@ -87,13 +88,18 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
         axis = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
     }
     axis = normalize(axis);
-    let major = axis * min(EXTENT_SIGMA * sqrt(lambda_major), MAX_HALF_AXIS);
-    let minor = vec2<f32>(-axis.y, axis.x) * min(EXTENT_SIGMA * sqrt(lambda_minor), MAX_HALF_AXIS);
+    let full_axes = EXTENT_SIGMA * sqrt(vec2<f32>(lambda_major, lambda_minor));
+    // 1 for a splat within the cap, the kept fraction of each half-axis otherwise.
+    let kept = min(vec2<f32>(1.0), vec2<f32>(MAX_HALF_AXIS) / full_axes);
+    let half_axes = full_axes * kept;
+    let major = axis * half_axes.x;
+    let minor = vec2<f32>(-axis.y, axis.x) * half_axes.y;
 
     let offset_px = corner.x * major + corner.y * minor;
     let offset_clip = offset_px / half_viewport * clip.w;
     out.clip_pos = vec4<f32>(clip.xy + offset_clip, clip.z, clip.w);
-    out.local = corner * EXTENT_SIGMA;
+    // In standard deviations; less than EXTENT_SIGMA at the corners of a capped quad.
+    out.local = corner * EXTENT_SIGMA * kept;
     out.color = vec4<f32>(rgb, center_opacity.w);
     return out;
 }
@@ -120,7 +126,8 @@ pub(super) const SPLAT_SORT_WGSL: &str = r#"
 struct SortUniforms {
     // Row 2 of view * model: dot with (center, 1) gives view-space z.
     depth_row: vec4<f32>,
-    // x = view z of the farthest point, y = keys per unit of depth.
+    // x = nearest distance keyed, y = key coordinate of the farthest distance, z = keys per
+    // unit of key coordinate, w = 1 when the coordinate is logarithmic.
     range: vec4<f32>,
     // x = data texture width in texels, y = splat count.
     dims: vec4<u32>,
@@ -145,8 +152,13 @@ fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = index * 4u;
     let width = s.dims.x;
     let center = textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0).xyz;
-    let z = dot(s.depth_row, vec4<f32>(center, 1.0));
-    let key = u32(clamp((z - s.range.x) * s.range.y, 0.0, f32(BUCKETS - 1u)));
+    // Distance in front of the camera, mapped so that the farthest keyed distance is key 0.
+    let distance = max(-dot(s.depth_row, vec4<f32>(center, 1.0)), s.range.x);
+    var coordinate = distance - s.range.x;
+    if s.range.w > 0.5 {
+        coordinate = log(distance / s.range.x);
+    }
+    let key = u32(clamp((s.range.y - coordinate) * s.range.z, 0.0, f32(BUCKETS - 1u)));
     keys[index] = key;
     atomicAdd(&buckets[key], 1u);
 }

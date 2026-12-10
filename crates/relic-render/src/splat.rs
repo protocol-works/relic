@@ -8,8 +8,10 @@
 //!   vertex stage reads it with `textureLoad`, which needs no storage buffers, so the pass runs
 //!   on `wgpu::Features::empty()` with downlevel limits.
 //! * The only per-view data is the draw order: one `u32` per splat in an instance buffer.
-//!   [`SplatPass::prepare`] rebuilds it only when the view direction or the mesh transform
-//!   changes, so a still camera costs nothing.
+//!   [`SplatPass::prepare`] rebuilds it only when it can have changed, so a still camera costs
+//!   nothing: the CPU sort runs again when the view direction or the rotation or scale of the
+//!   mesh transform changes, and the GPU sort also when the camera moves along its view axis
+//!   or its depth range changes.
 //! * By default the order comes from the CPU radix sort ([`SplatDepthSorter`]). With
 //!   `--features compute` on a device that supports it, a compute pass sorts on the GPU and
 //!   writes straight into the instance buffer, with no upload and no readback.
@@ -74,14 +76,14 @@ pub enum SplatSortMode {
     #[default]
     Auto,
     /// Always use the CPU radix sort. It orders by exact depth and keeps ties in cloud order,
-    /// which makes it reproducible; the GPU sort quantizes depth to 16 bits.
+    /// which makes it reproducible; the GPU sort quantizes the visible depth range to 16 bits.
     Cpu,
 }
 
 /// What [`SplatPass::prepare`] did about the draw order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplatSort {
-    /// The view direction and transform are the same as last time; the order was kept.
+    /// The order built last time is still valid for this view and transform; it was kept.
     Unchanged,
     /// Sorted on the CPU and uploaded.
     Cpu,
@@ -142,7 +144,8 @@ impl SplatFootprint {
     /// `proj` onto a `viewport` (in pixels).
     ///
     /// Returns `None` when the center is outside the near/far range. The footprint includes the
-    /// same sub-pixel blur the renderer adds.
+    /// same sub-pixel blur the renderer adds. It is not capped: the renderer crops a splat whose
+    /// three-sigma half-axis exceeds 1024 pixels to that length.
     pub fn project(
         view_model: &Mat4,
         proj: &Mat4,
@@ -251,8 +254,9 @@ pub struct SplatMesh {
     transform: Mat4,
     sort_mode: SplatSortMode,
     sorter: SplatDepthSorter,
-    /// Bits of the depth row the current order was built for.
-    sorted_for: Option<[u32; 4]>,
+    /// Bits of what the current order was built for: the depth row, and for a GPU sort the
+    /// projection's depth terms.
+    sorted_for: Option<[u32; 8]>,
     /// Whether `prepare` has written the uniforms at least once.
     prepared: bool,
     data_width: u32,
@@ -417,7 +421,8 @@ impl SplatPass {
         }
     }
 
-    /// Most splats a single [`SplatMesh`] can hold on this device.
+    /// Most splats a single [`SplatMesh`] can hold on this device: 1,048,576 with downlevel
+    /// limits (2048-texel textures), 16,777,216 from 8192-texel textures up.
     pub fn capacity(&self) -> usize {
         capacity_for(self.max_texture_dimension)
     }
@@ -548,11 +553,13 @@ impl SplatPass {
     }
 
     /// Updates `mesh` for drawing from `camera` into a `viewport` of `[width, height]` pixels,
-    /// re-sorting its splats only if the view direction or its transform changed.
+    /// re-sorting its splats only if their order can have changed since the last call (see
+    /// [`SplatSort`] and the module docs).
     ///
     /// A GPU sort is recorded into `encoder`, which must be the encoder the mesh is then drawn
     /// with (or one submitted before it). A mesh holds one view at a time: prepare and draw it
-    /// once per submission.
+    /// once per submission. Alternating one mesh between two views re-sorts it on every call;
+    /// upload the cloud once per view to keep an order for each.
     pub fn prepare(
         &self,
         queue: &wgpu::Queue,
@@ -575,25 +582,38 @@ impl SplatPass {
             return SplatSort::Unchanged;
         }
 
-        // The order depends only on depth along the view axis: row 2 of `view * model`.
+        // View depth is the dot product of row 2 of `view * model` with (center, 1). Its first
+        // three terms alone decide the exact order; the fourth shifts every depth equally.
         let depth_row = view_model.row(2);
-        let key = depth_row.to_array().map(f32::to_bits);
-        if mesh.sorted_for == Some(key) {
-            return SplatSort::Unchanged;
-        }
-        mesh.sorted_for = Some(key);
+        let [x, y, z, _w] = depth_row.to_array().map(f32::to_bits);
 
         #[cfg(feature = "compute")]
         if mesh.sort_mode == SplatSortMode::Auto
             && let (Some(pipelines), Some(sort), Some(bounds)) =
                 (&self.gpu_sort, &mesh.gpu_sort, mesh.bounds)
         {
+            // The GPU keys are quantized over the visible depth range, so a move along the
+            // view axis or a new near/far plane changes which splats share a bucket.
+            let proj = camera.proj_matrix();
+            let depth_terms = [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w];
+            let [a, b, c, d] = depth_terms.map(f32::to_bits);
+            let key = [x, y, z, _w, a, b, c, d];
+            if mesh.sorted_for == Some(key) {
+                return SplatSort::Unchanged;
+            }
+            mesh.sorted_for = Some(key);
             let dims = [mesh.data_width, mesh.count];
-            pipelines.encode(queue, encoder, sort, depth_row, bounds, dims);
+            pipelines.encode(queue, encoder, sort, depth_row, &proj, bounds, dims);
             return SplatSort::Gpu;
         }
         #[cfg(not(feature = "compute"))]
         let _ = encoder;
+
+        let key = [x, y, z, 0, 0, 0, 0, 0];
+        if mesh.sorted_for == Some(key) {
+            return SplatSort::Unchanged;
+        }
+        mesh.sorted_for = Some(key);
 
         let order = mesh.sorter.sort_positions(&mesh.positions, &view_model);
         queue.write_buffer(&mesh.order_buf, 0, bytemuck::cast_slice(order));
@@ -602,6 +622,10 @@ impl SplatPass {
 
     /// Draws `mesh` as it was last [`prepare`](Self::prepare)d. A mesh that has never been
     /// prepared has no view yet and draws nothing.
+    ///
+    /// Inside [`crate::Renderer::encode_into_with_custom_draws`] the draw is not counted in
+    /// [`crate::RenderStats`]; report it with [`crate::Renderer::add_external_stats`] (one draw
+    /// call and two triangles per splat).
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, mesh: &SplatMesh) {
         if mesh.count == 0 || !mesh.prepared {
             return;
