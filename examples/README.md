@@ -29,7 +29,7 @@ examples (`demo`, `hello`, `hero`) render directly through `GpuContext::headless
 | [`demo`](demo/src/main.rs) | Standalone 60–120fps `winit` + `wgpu` viewer driving all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) without a 2D UI framework, plus ~4 Hz window-title telemetry and deterministic `--snap` renders | `relic::prelude::*`, `GpuContext`, `OffscreenTarget`, `Renderer`, `EffectComposer`, `SpringCamera`, `GpuParticleSystem`, `GpuSpringCloth` | `cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png` |
 | [`hello`](hello/src/main.rs) | Minimal standalone headless `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF key-light shadows, and 3D `RibbonCurve` trails) written to PNG | `GpuContext::headless`, `OffscreenTarget`, `Scene`, `Mesh`, `StandardMaterial`, `RibbonCurve`, `PerspectiveCamera`, `Renderer::render` | `cargo run -p relic-example-hello --release -- --out target/hello.png` |
 | [`hero`](hero/src/main.rs) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` triggers a 3D blast + underdamped `SpringValue` shockwave) | `RelicSculpture`, `Scene::pick_screen`, `Renderer`, `OffscreenTarget::read_rgba` | `cargo run -p relic-example-hero --release -- --pulse --out target/hero-pulse.png` |
-| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
+| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), the `FeatureScene` registry and scene catalog, raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
 | [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | Self-contained `--release` Retina (`2560×1440` 4× MSAA + HDR `EffectComposer`) GPU & CPU benchmark suite reporting median, mean, and p90 `ms/frame`, `us/step`, and `ns/ray` across PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, and 10k-ray SAH `Bvh` | `EffectComposer`, `Renderer`, `PointsPass`, `GpuParticleSystem`, `GpuSpringCloth`, `PhysicsWorld`, `Bvh` | `cargo run -p relic-render --example bench_engine --features compute --release` |
 
 ## Multi-timestamp headless verification for motion & physics
@@ -82,3 +82,27 @@ is Rune's native full-window snapshot flag directly.
   (`Studio`); **`[` / `]`** steps dynamic lights (`Raycast`), exposure (`PostFX`), skybox blur
   (`Studio`), or wind (`Physics`); **`-` / `=`** steps particle counts; **`F3`** toggles live
   `RenderStats` telemetry.
+
+## Adding a feature scene
+
+Feature scenes are single-topic demos listed under **Features** in the `rune-embed` scene menu.
+Adding one touches the scene crate only; neither host needs a change.
+
+1. Create `scenes/src/feature/<name>.rs` with a type that implements
+   [`FeatureScene`](scenes/src/feature.rs): return its `Scene`, and optionally `step(dt)`,
+   `is_animating()` (return `false` once at rest so the viewport idles), `controls()`, `apply()`,
+   and `readouts()`.
+2. Give it a `const INFO: FeatureInfo` — id (the `--scene` name), title, a two- or three-sentence
+   summary, background color, and home camera.
+3. Add one `FeatureEntry` line to `FEATURES` in [`scenes/src/feature.rs`](scenes/src/feature.rs).
+
+The menu entry, number key (`7`–`9` in registry order), `--scene <id>`, camera framing, and the
+right-hand panel are derived from that. Controls are declared as data (`Control::slider`,
+`toggle`, `choice`, `action`) and arrive back through `apply(id, ControlInput)`.
+[`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
+tests exercise every registered scene and every control it declares, so a new scene is covered
+without new host tests.
+
+Not yet part of the trait: custom cameras, pointer gestures inside the viewport, and scene-owned
+GPU passes. The `winit` `demo` renders feature scenes and binds their number keys but has no
+control panel.

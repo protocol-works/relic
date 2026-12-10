@@ -204,11 +204,16 @@ scenes from [`examples/scenes`](examples/scenes):
    click-to-fire ballistic cannonballs, and **1.05M** zero-copy WebGPU compute curl-noise particles +
    `48×32` PBD `GpuSpringCloth` flagpole banner (`[F3]` toggles live `RenderStats`).
 
+Single-topic **feature scenes** follow the six engine scenes in the scene menu (`[7]`–`[9]` /
+`--scene <id>`), starting with **`Primitives`** (`--scene primitives`). Each one is a module in
+[`examples/scenes/src/feature/`](examples/scenes/src/feature.rs) that declares its explanation and
+controls as data; see [Adding a feature scene](examples/README.md#adding-a-feature-scene).
+
 | Example | What it shows | Run |
 | --- | --- | --- |
 | [`minimal_view`](examples/rune-embed/examples/minimal_view.rs) | ~50-line declarative `relic_rune::prelude::*` starter (`App::with_relic`, `.with_scene3d`, `.orbit`, `cx.time()`, `EnvPreset`, `.outlined`, `scene_anchor` + `anchor_pin`, `occlude_orbit`, headless `--snap`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
-| [`rune-embed`](examples/rune-embed) | Full 6-scene Relic × Rune 3D studio (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) with floating glass HUDs, `--list-scenes`, `--ui-snap`, and `--tree` | `just rune-embed` |
-| [`demo`](examples/demo) | Native `winit` + `wgpu` 60–120fps viewer across all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) + `--snap PATH` | `just demo` |
+| [`rune-embed`](examples/rune-embed) | Relic × Rune 3D studio: 6 engine scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) plus registry feature scenes, with a left scene menu, floating glass HUDs, `--list-scenes`, `--ui-snap`, and `--tree` | `just rune-embed` |
+| [`demo`](examples/demo) | Native `winit` + `wgpu` 60–120fps viewer across all 6 engine scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) and the feature scenes + `--snap PATH` | `just demo` |
 | [`hello`](examples/hello) | Headless 6-material `Scene` + `Renderer` studio showcase (`StandardMaterial` presets, PCF shadows + `RibbonCurve`) → PNG | `just hello` |
 | [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot liquid-gold **`RELIC`** sculpture (`--pulse` blasts a 3D cluster) → PNG | `just hero` |
 | [`scenes`](examples/scenes) | Shared GPU/UI-free showcase scene suite (`1..=6`), gizmo/anchor controllers, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |

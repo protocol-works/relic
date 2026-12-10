@@ -31,6 +31,10 @@
 //!   wrecking-ball pendulum, `HingeJoint` swinging gate, click-to-fire ballistic cannonballs, plus
 //!   zero-copy **`1,048,576` (`1.05M`) WebGPU compute curl-noise particles** & **`48×32` PBD
 //!   `GpuSpringCloth` flagpole banner** composited directly inside the HDR `EffectComposer` pass!
+//! * **Feature scenes (`[7]`–`[9]`)** — Single-topic scenes from the
+//!   [`relic_example_scenes::feature`] registry. The left scene menu ([`scene_menu`]) lists them
+//!   after the six engine scenes, and their right-hand panel ([`feature_panel`]) is generated
+//!   from the explanation and controls each scene declares.
 //! * **Performance Overlay (`F3` / top-right pill / `--perf`)** — Toggleable obsidian-glass
 //!   telemetry card with smoothed FPS, avg/max `ms/frame`, a 60-frame color-graded frame-time bar
 //!   sparkline, and 1:1 GPU `EmbeddedViewport::stats()` counters.
@@ -44,18 +48,23 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    ALBEDO_TINTS, ARENA_FLOOR_Y, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FrameStats,
-    LabPickInfo, LabToggle, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
-    MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, PbrParam, RelicSculpture,
-    RenderStatsSnapshot, SHATTER_BITE, SceneKind, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE, Tier1Lab,
-    Tier2Lab, Tier3EnvPreset, Tier3Studio, Tier4Arena, compute_particles_from_slider_frac,
-    estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
-    particles_from_slider_frac, slider_frac_from_compute_particles, slider_frac_from_particles,
-    step_compute_particle_count, step_light_count, step_particle_count,
+    ALBEDO_TINTS, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FeatureDeck, FrameStats, LabPickInfo,
+    LabToggle, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE,
+    MaterialsStudio, PbrParam, RelicSculpture, RenderStatsSnapshot, SHATTER_BITE, SceneGroup,
+    SceneKind, TIER4_CLOTH_GRID, Tier1Lab, Tier2Lab, Tier3EnvPreset, Tier3Studio, Tier4Arena,
+    compute_particles_from_slider_frac, estimate_scene_shadow_tiles, format_compact_u64,
+    format_particle_count, particles_from_slider_frac, slider_frac_from_compute_particles,
+    slider_frac_from_particles, step_compute_particle_count, step_light_count, step_particle_count,
 };
 use relic_rune::prelude::*;
 use rune::tok::TextStyle;
 use rune::{Drag, Phase, Tx};
+
+mod compute_gpu;
+mod feature_panel;
+mod scene_menu;
+
+use compute_gpu::Tier4ComputeGpu;
 
 const RELIC_SLOT: u32 = 1;
 const VIEWPORT_KEY: &str = "relic-3d-viewport";
@@ -137,6 +146,14 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
             )
             .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
             .with_fxaa(true),
+        SceneKind::Feature(_) => PostProcessConfig::new()
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.2),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.45).with_intensity(0.9))
+            .with_fxaa(true),
     }
 }
 
@@ -187,167 +204,6 @@ fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
     }
 }
 
-/// Zero-copy WebGPU compute simulator & drawer (`1,048,576` curl-noise particles + `48×32`
-/// flagpole `GpuSpringCloth`) driven inside `RelicCompositor` for Scene 6 (`Tier4Arena`).
-#[derive(Default)]
-struct Tier4ComputeGpu {
-    formats: Option<TargetFormats>,
-    particles: Option<GpuParticleSystem>,
-    cloth: Option<GpuSpringCloth>,
-    sim_clock: f32,
-}
-
-impl Tier4ComputeGpu {
-    fn reset(&mut self) {
-        self.formats = None;
-        self.particles = None;
-        self.cloth = None;
-        self.sim_clock = 0.0;
-    }
-
-    fn prepare_and_step(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        formats: TargetFormats,
-        arena: &Tier4Arena,
-        dt: f32,
-    ) {
-        if self.formats != Some(formats) {
-            self.formats = Some(formats);
-            let particle_params = GpuParticleParams::new()
-                .with_emitter(Vec3::new(0.55, 0.95, -1.55), 5.20)
-                .with_attractor(Vec3::new(0.85, 0.65, -0.85), 4.20)
-                .with_curl(5.20, 0.50)
-                .with_drag(0.74)
-                .with_gravity(Vec3::new(0.0, -0.22, 0.0))
-                .with_point_size(0.0042)
-                .with_floor_y(Some(ARENA_FLOOR_Y + 0.02))
-                .with_additive(true);
-            self.particles =
-                GpuParticleSystem::try_new(device, formats, MAX_COMPUTE_PARTICLES, particle_params);
-
-            let cloth_params = ClothParams::new()
-                .with_wind(arena.cloth_wind_vector(), 1.45)
-                .with_springs(420.0, 2.55)
-                .with_material([0.86, 0.14, 0.22], 0.14, 0.35);
-            self.cloth = GpuSpringCloth::try_new(
-                device,
-                formats,
-                TIER4_CLOTH_GRID.0,
-                TIER4_CLOTH_GRID.1,
-                TIER4_CLOTH_SIZE,
-                ClothPins::LeftFlagpole,
-                cloth_params,
-            );
-
-            if let Some(ps) = &mut self.particles {
-                ps.sync_physics_world(device, queue, &arena.physics);
-            }
-            if let Some(cl) = &mut self.cloth {
-                cl.sync_physics_world(device, queue, &arena.physics);
-            }
-
-            self.sync_controls(arena);
-            // Warm up 64 particle steps + 22 cloth steps (each within its own 256-slot uniform
-            // ring) so 1.05M curl-noise filaments are braided and the banner billows on frame 1!
-            for i in 0..64_u32 {
-                let p_dt = 1.0 / 45.0;
-                let t = (i as f32) * p_dt;
-                if let Some(ps) = &mut self.particles
-                    && ps.active_count() > 0
-                {
-                    ps.step(queue, encoder, p_dt, t, None);
-                }
-                self.sim_clock = t + p_dt;
-            }
-            if arena.compute_cloth_enabled()
-                && let Some(cl) = &mut self.cloth
-            {
-                for i in 0..22_u32 {
-                    let c_dt = 1.0 / 60.0;
-                    cl.step_substeps(queue, encoder, c_dt, (i as f32) * c_dt, 6);
-                }
-            }
-            return;
-        }
-
-        self.sync_controls(arena);
-        if let Some(ps) = &mut self.particles {
-            ps.sync_physics_world(device, queue, &arena.physics);
-        }
-        if let Some(cl) = &mut self.cloth {
-            cl.sync_physics_world(device, queue, &arena.physics);
-        }
-        if dt > 0.0 {
-            let step_dt = dt.clamp(0.0, 0.05);
-            self.sim_clock += step_dt;
-            if let Some(ps) = &mut self.particles
-                && ps.active_count() > 0
-            {
-                ps.step(queue, encoder, step_dt, self.sim_clock, None);
-            }
-            if arena.compute_cloth_enabled()
-                && let Some(cl) = &mut self.cloth
-            {
-                cl.step(queue, encoder, step_dt, self.sim_clock);
-            }
-        }
-    }
-
-    fn sync_controls(&mut self, arena: &Tier4Arena) {
-        if let Some(ps) = &mut self.particles {
-            ps.set_active_count(arena.effective_compute_particles());
-        }
-        if let Some(cl) = &mut self.cloth {
-            cl.params_mut().wind = arena.cloth_wind_vector();
-        }
-    }
-
-    fn draw_into(
-        &self,
-        queue: &wgpu::Queue,
-        renderer: &mut Renderer,
-        pass: &mut wgpu::RenderPass<'_>,
-        camera: &Camera,
-        arena: &Tier4Arena,
-    ) {
-        let mut ext_draws = 0_u32;
-        let mut ext_tris = 0_u64;
-        let mut ext_particles = 0_u32;
-
-        if arena.compute_cloth_enabled()
-            && let Some(cloth) = &self.cloth
-        {
-            let cloth_lighting = Lighting {
-                sun_dir: arena.scene.directional_light.direction,
-                sun_color: arena.scene.directional_light.color,
-                ambient: 0.24,
-                diffuse: 1.15,
-                specular: 0.70,
-                rim_light: 0.35,
-                ..Lighting::default()
-            };
-            cloth.draw_with_lighting(queue, pass, camera, &cloth_lighting);
-            ext_draws += 1;
-            ext_tris += u64::from(cloth.index_count() / 3);
-        }
-
-        if let Some(ps) = &self.particles {
-            let count = ps.active_count();
-            if count > 0 {
-                ps.draw(queue, pass, camera);
-                ext_draws += 1;
-                ext_tris += u64::from(count) * 2;
-                ext_particles += count;
-            }
-        }
-
-        renderer.add_external_stats(ext_draws, ext_tris, ext_particles);
-    }
-}
-
 pub struct AppState {
     scene: SceneKind,
     rig: SpringCamera,
@@ -367,6 +223,7 @@ pub struct AppState {
     tier3: Tier3Studio,
     tier4: Tier4Arena,
     tier4_needs_gpu_reset: bool,
+    features: FeatureDeck,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
 }
@@ -397,6 +254,7 @@ impl Default for AppState {
             tier3: Tier3Studio::new(),
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
+            features: FeatureDeck::new(),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
@@ -435,6 +293,10 @@ impl AppState {
         if cfg.fire_cannon {
             self.fire_tier4_cannon();
         }
+        if matches!(cfg.scene, Some(SceneKind::Feature(_))) {
+            // Feature scenes have no Rune named scene to settle them: run the same first frame.
+            self.step(1.0 / 60.0);
+        }
         let cam = self.rig.camera(self.aspect());
         self.lab.step(0.0, self.time);
         self.tier2.step(0.0, self.time);
@@ -472,6 +334,7 @@ impl AppState {
             SceneKind::Tier2Lab => &self.tier2.scene,
             SceneKind::Tier3Studio => &self.tier3.scene,
             SceneKind::Tier4Arena => &self.tier4.scene,
+            SceneKind::Feature(id) => self.features.get(id).scene(),
         }
     }
 
@@ -570,6 +433,7 @@ impl AppState {
             SceneKind::Tier4Arena => {
                 self.reset_tier4_arena();
             }
+            SceneKind::Feature(_) => {}
         }
     }
 
@@ -737,6 +601,7 @@ impl AppState {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
+            SceneKind::Feature(_) => self.clear_hover(),
         }
     }
 
@@ -791,6 +656,7 @@ impl AppState {
                 self.refresh_cpu_render_stats();
                 1
             }
+            SceneKind::Feature(_) => 0,
         }
     }
 
@@ -808,8 +674,10 @@ impl AppState {
         self.lab.step(dt, self.time);
         self.tier2.step(dt, self.time);
         self.tier3.step(dt, self.time, &cam);
-        if self.scene == SceneKind::Tier4Arena {
-            self.tier4.step(dt);
+        match self.scene {
+            SceneKind::Tier4Arena => self.tier4.step(dt),
+            SceneKind::Feature(id) => self.features.get_mut(id).step(dt),
+            _ => {}
         }
     }
 
@@ -871,6 +739,7 @@ impl AppState {
                     | SceneKind::Tier4Arena
             )
             || self.relic.is_animating()
+            || matches!(self.scene, SceneKind::Feature(id) if self.features.get(id).is_animating())
     }
 }
 
@@ -960,50 +829,6 @@ fn dock_action(
         .cursor(Cursor::Pointer)
         .on_press(on_click)
         .child(text(label).font(font_style(12.0, 540.0)).color(ink))
-        .child(keycap_pill(shortcut, active))
-}
-
-fn scene_segment(
-    key: &str,
-    label: &str,
-    shortcut: &str,
-    active: bool,
-    on_click: impl Fn(&mut AppState) + 'static,
-) -> El {
-    let fill = if active {
-        ui_color(0xffcb52, 0.19)
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        ui_color(0xffcb52, 0.58)
-    } else {
-        Color::TRANSPARENT
-    };
-    let ink = if active {
-        ui_color(0xffe8a3, 1.0)
-    } else {
-        ui_color(0xb0b8c6, 0.90)
-    };
-    row()
-        .key(key)
-        .role("button")
-        .label(format!("{label} ({shortcut})"))
-        .px(9.5)
-        .py(4.8)
-        .gap(5.0)
-        .center_y()
-        .radius(999.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(if active {
-            ui_color(0xffcb52, 0.26)
-        } else {
-            ui_color(0xffffff, 0.06)
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(on_click)
-        .child(text(label).font(font_style(11.5, 580.0)).color(ink))
         .child(keycap_pill(shortcut, active))
 }
 
@@ -2810,59 +2635,6 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .color(fg_muted),
         );
 
-    let switcher_pill = row()
-        .key("scene-switcher")
-        .px(4.0)
-        .py(3.8)
-        .gap(2.5)
-        .center_y()
-        .radius(999.0)
-        .fill(glass_bg)
-        .border(1.0, glass_border)
-        .box_shadow(glass_shadow())
-        .child(scene_segment(
-            "tab-sculpture",
-            "Sculpture",
-            "1",
-            s.scene == SceneKind::Sculpture,
-            |s: &mut AppState| s.set_scene(SceneKind::Sculpture),
-        ))
-        .child(scene_segment(
-            "tab-materials",
-            "Materials",
-            "2",
-            s.scene == SceneKind::Materials,
-            |s: &mut AppState| s.set_scene(SceneKind::Materials),
-        ))
-        .child(scene_segment(
-            "tab-tier1",
-            "Raycast",
-            "3",
-            s.scene == SceneKind::Tier1Lab,
-            |s: &mut AppState| s.set_scene(SceneKind::Tier1Lab),
-        ))
-        .child(scene_segment(
-            "tab-tier2",
-            "PostFX",
-            "4",
-            s.scene == SceneKind::Tier2Lab,
-            |s: &mut AppState| s.set_scene(SceneKind::Tier2Lab),
-        ))
-        .child(scene_segment(
-            "tab-tier3",
-            "Studio",
-            "5",
-            s.scene == SceneKind::Tier3Studio,
-            |s: &mut AppState| s.set_scene(SceneKind::Tier3Studio),
-        ))
-        .child(scene_segment(
-            "tab-tier4",
-            "Physics",
-            "6",
-            s.scene == SceneKind::Tier4Arena,
-            |s: &mut AppState| s.set_scene(SceneKind::Tier4Arena),
-        ));
-
     let status_dot_color = if s.show_perf_overlay {
         ui_color(0x34d399, 1.0)
     } else if s.scene == SceneKind::Sculpture && shattered {
@@ -2915,7 +2687,6 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .w_full()
         .center_y()
         .child(row().grow(1.0).child(occlude_3d(brand_pill)))
-        .child(occlude_3d(switcher_pill))
         .child(
             row()
                 .grow(1.0)
@@ -2929,6 +2700,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         SceneKind::Tier2Lab => Some(build_tier2_lab_card(s)),
         SceneKind::Tier3Studio => Some(build_tier3_studio_card(s)),
         SceneKind::Tier4Arena => Some(build_tier4_arena_card(s)),
+        SceneKind::Feature(id) => Some(feature_panel::build_feature_card(s, id)),
         SceneKind::Sculpture => None,
     };
     let middle_area = match (s.show_perf_overlay, scene_card) {
@@ -3019,6 +2791,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 ))
                 .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
         }
+        SceneKind::Feature(_) => {}
         SceneKind::Materials | SceneKind::Tier1Lab => {
             dock = dock
                 .child(dock_action(
@@ -3090,6 +2863,19 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(viewport)
         .child(anchor_layer)
         .child(hud_layer)
+        .child(
+            row()
+                .absolute(0.0, 0.0)
+                .h_full()
+                .px(22.0)
+                .center_y()
+                .child(scene_menu::build_scene_menu(s)),
+        )
+}
+
+/// The scene bound to number key `key` (`1`–`9`), if any.
+fn digit_scene(key: &str) -> Option<SceneKind> {
+    key.parse().ok().and_then(SceneKind::from_digit)
 }
 
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
@@ -3099,28 +2885,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.show_perf_overlay = !s.show_perf_overlay;
             true
         }
-        Key::Text(k) if k == "1" => {
-            s.set_scene(SceneKind::Sculpture);
-            true
-        }
-        Key::Text(k) if k == "2" => {
-            s.set_scene(SceneKind::Materials);
-            true
-        }
-        Key::Text(k) if k == "3" => {
-            s.set_scene(SceneKind::Tier1Lab);
-            true
-        }
-        Key::Text(k) if k == "4" => {
-            s.set_scene(SceneKind::Tier2Lab);
-            true
-        }
-        Key::Text(k) if k == "5" => {
-            s.set_scene(SceneKind::Tier3Studio);
-            true
-        }
-        Key::Text(k) if k == "6" => {
-            s.set_scene(SceneKind::Tier4Arena);
+        Key::Text(k) if digit_scene(k).is_some() => {
+            if let Some(scene) = digit_scene(k) {
+                s.set_scene(scene);
+            }
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("b") => {
@@ -3854,18 +3622,13 @@ fn run_headless_snap(
 
 fn build_rune_args(cli: &CliArgs) -> Vec<String> {
     let mut rune_args = cli.passthrough.clone();
+    // Rune's named scenes are a static list of the engine scenes; a feature scene is already the
+    // initial state (see `initial_state`), so it needs no `--scene` of Rune's own.
     if let Some(scene) = cli.scene
+        && scene.group() == SceneGroup::Engine
         && !rune_args.iter().any(|a| a == "--scene")
     {
-        let name = match scene {
-            SceneKind::Sculpture => "sculpture",
-            SceneKind::Materials => "materials",
-            SceneKind::Tier1Lab => "raycast",
-            SceneKind::Tier2Lab => "postfx",
-            SceneKind::Tier3Studio => "studio",
-            SceneKind::Tier4Arena => "physics",
-        };
-        rune_args.extend(["--scene".to_string(), name.to_string()]);
+        rune_args.extend(["--scene".to_string(), scene.name().to_string()]);
     }
     if let Some(path) = &cli.ui_snap {
         rune_args.extend(["--snap".to_string(), path.clone()]);
@@ -3878,7 +3641,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [RUNE_TOOLING_FLAGS...]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [RUNE_TOOLING_FLAGS...]"
             );
             std::process::exit(2);
         }
@@ -4151,7 +3914,7 @@ mod tests {
         let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-tier1");
+        click(&mut rt, "tab-raycast");
         assert_eq!(rt.state.scene, SceneKind::Tier1Lab);
         assert!(
             rt.find("lab-inspector-card").is_some(),
@@ -4512,7 +4275,7 @@ mod tests {
         let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-tier1");
+        click(&mut rt, "tab-raycast");
         assert_eq!(rt.state.scene, SceneKind::Tier1Lab);
 
         let (lrect, _) = rt
@@ -4630,28 +4393,26 @@ mod tests {
         assert!(rt.find("perf-overlay-card").is_some());
 
         // Verify stacked F3 overlay + scene HUD card + top bar + bottom dock fit completely inside
-        // 1408x768 without clipping or overlapping across ALL 6 scenes!
+        // 1408x768 without clipping or overlapping across every scene!
         for (tab_key, card_key) in [
             ("tab-sculpture", None),
             ("tab-materials", Some("materials-floating-card")),
-            ("tab-tier1", Some("lab-inspector-card")),
-            ("tab-tier2", Some("tier2-studio-card")),
-            ("tab-tier3", Some("tier3-studio-card")),
-            ("tab-tier4", Some("tier4-arena-card")),
+            ("tab-raycast", Some("lab-inspector-card")),
+            ("tab-postfx", Some("tier2-studio-card")),
+            ("tab-studio", Some("tier3-studio-card")),
+            ("tab-physics", Some("tier4-arena-card")),
+            ("tab-primitives", Some("feature-card")),
         ] {
             click(&mut rt, tab_key);
-            let (sw_rect, _) = rt
-                .presented("scene-switcher")
-                .expect("scene-switcher presented");
+            let (menu_rect, _) = rt.presented("scene-menu").expect("scene-menu presented");
             let (brand_rect, _) = rt.presented("brand-pill").expect("brand-pill presented");
             let (status_rect, _) = rt
                 .presented("perf-status-pill")
                 .expect("perf-status-pill presented");
             assert!(
-                brand_rect[0] + brand_rect[2] <= sw_rect[0]
-                    && sw_rect[0] + sw_rect[2] <= status_rect[0]
+                brand_rect[0] + brand_rect[2] <= status_rect[0]
                     && status_rect[0] + status_rect[2] <= 1408.0,
-                "{tab_key}: top bar pills overlapped or overflowed 1408px: brand={brand_rect:?}, switcher={sw_rect:?}, status={status_rect:?}"
+                "{tab_key}: top bar pills overlapped or overflowed 1408px: brand={brand_rect:?}, status={status_rect:?}"
             );
 
             let (dock_rect, _) = rt
@@ -4668,12 +4429,24 @@ mod tests {
                 perf_rect[1] >= 0.0 && perf_rect[1] + perf_rect[3] <= 768.0,
                 "{tab_key}: perf-overlay-card clipped outside 768px viewport: {perf_rect:?}"
             );
+            // The scene menu sits between the top bar and the dock, clear of everything on the right.
+            assert!(
+                menu_rect[0] >= 0.0
+                    && menu_rect[1] >= brand_rect[1] + brand_rect[3]
+                    && menu_rect[1] + menu_rect[3] <= dock_rect[1]
+                    && menu_rect[0] + menu_rect[2] <= perf_rect[0],
+                "{tab_key}: scene-menu overlapped the top bar, dock, or perf overlay: menu={menu_rect:?}, brand={brand_rect:?}, dock={dock_rect:?}, perf={perf_rect:?}"
+            );
             if let Some(ck) = card_key {
                 let (card_rect, _) = rt.presented(ck).expect("scene card presented");
                 assert!(
                     card_rect[1] >= perf_rect[1] + perf_rect[3]
                         && card_rect[1] + card_rect[3] <= 768.0,
                     "{tab_key}: {ck} clipped or overlapped perf overlay: perf={perf_rect:?}, card={card_rect:?}"
+                );
+                assert!(
+                    menu_rect[0] + menu_rect[2] <= card_rect[0],
+                    "{tab_key}: scene-menu overlapped {ck}: menu={menu_rect:?}, card={card_rect:?}"
                 );
             }
         }
@@ -4714,7 +4487,7 @@ mod tests {
 
         for (tab_key, expected_scene, expected_ev) in [
             ("tab-materials", SceneKind::Materials, 1.05_f32),
-            ("tab-tier1", SceneKind::Tier1Lab, 1.05_f32),
+            ("tab-raycast", SceneKind::Tier1Lab, 1.05_f32),
         ] {
             click(&mut rt, tab_key);
             assert_eq!(rt.state.scene, expected_scene);
@@ -4722,7 +4495,7 @@ mod tests {
             assert!((rt.state.postfx_config.exposure - expected_ev).abs() < 1e-6);
         }
 
-        click(&mut rt, "tab-tier2");
+        click(&mut rt, "tab-postfx");
         assert_eq!(rt.state.scene, SceneKind::Tier2Lab);
         assert!(
             rt.state.postfx_enabled,
@@ -4817,7 +4590,7 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-tier3");
+        click(&mut rt, "tab-studio");
         assert_eq!(rt.state.scene, SceneKind::Tier3Studio);
         // Settle SpringCamera to Tier 3 home preset.
         for _ in 0..35 {
@@ -4928,7 +4701,7 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-tier4");
+        click(&mut rt, "tab-physics");
         assert_eq!(rt.state.scene, SceneKind::Tier4Arena);
         for _ in 0..30 {
             rt.state.rig.step(0.05);
@@ -4958,7 +4731,9 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.tier4.shots_fired(), 2);
 
-        for _ in 0..45 {
+        // One second of flight and impact: the shots start at the camera, which the HUD framing
+        // places a little farther back to clear the scene menu.
+        for _ in 0..60 {
             rt.state.step(1.0 / 60.0);
         }
         rt.frame(1.0 / 60.0);
