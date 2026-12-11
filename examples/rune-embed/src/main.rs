@@ -3353,7 +3353,7 @@ fn run_headless_snap(
     size: (u32, u32),
     sim_steps: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let gpu = GpuContext::headless_compute()?;
+    let gpu = GpuContext::headless_with(GpuContextOptions::new().with_compute(true))?;
     let target = OffscreenTarget::new(&gpu.device, size.0, size.1, TargetFormats::default());
     let mut renderer = Renderer::new(&gpu.device, target.formats());
     let mut compute = Tier4ComputeGpu::default();

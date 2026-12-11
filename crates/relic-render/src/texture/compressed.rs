@@ -9,7 +9,7 @@ use super::{GpuTexture2D, GpuTextureDesc, create_sampler};
 /// `TEXTURE_COMPRESSION_BC` and `TEXTURE_COMPRESSION_ASTC`.
 ///
 /// Relic never requires them. Request the subset an adapter offers
-/// ([`supported_texture_compression`], or [`crate::GpuContext::headless_with_texture_compression`])
+/// ([`supported_texture_compression`], or [`crate::GpuContextOptions::with_texture_compression`])
 /// to keep [`CompressedTexture`] payloads compressed in GPU memory; without them the renderer
 /// uploads the RGBA8 pixels instead.
 pub const TEXTURE_COMPRESSION_FEATURES: wgpu::Features =

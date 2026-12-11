@@ -6,6 +6,45 @@ use crate::mesh::{MAX_LIGHTS, SceneLighting};
 
 use super::{GeoBatch, GeoKey, Renderer, SkinnedItem, SortedDraw, TransmissiveDraw};
 
+/// Exact per-frame GPU draw, culling, LOD, triangle, lighting, and cache telemetry recorded by
+/// [`Renderer`] and exposed via [`Renderer::stats`] and [`crate::EmbeddedViewport::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Actual GPU `draw` / `draw_indexed` invocations across shadow and main camera passes.
+    pub draw_calls: u32,
+    /// Visible rendered mesh, skinned-mesh, custom-shader, and LOD instances in the camera pass.
+    pub instances: u32,
+    /// Camera-frustum-culled mesh, skinned-mesh, LOD, and sprite objects skipped this frame.
+    pub culled_meshes: u32,
+    /// Visible [`relic_core::LodEntry`] objects evaluated and rendered in the camera pass.
+    pub active_lods: u32,
+    /// Total rendered triangles across meshes, skinned meshes, custom shaders, sprites (`×2`),
+    /// points (`×2`), and ribbons (including shadow-pass triangles).
+    pub triangles: u64,
+    /// Active dynamic lights uploaded to the shader (`0..=128`).
+    pub active_lights: u32,
+    /// Active PCF shadow-atlas tiles rendered (`0..=16`).
+    pub shadow_tiles: u32,
+    /// Visible GPU point-cloud particle instances submitted.
+    pub particles: u32,
+    /// Visible camera-facing 3D billboard sprites submitted.
+    pub sprites: u32,
+    /// 3D line segments submitted (`vertex_count / 2`).
+    pub lines: u32,
+    /// Cached hardware-instanced geometry batches (`batches.len()`).
+    pub cached_batches: u32,
+    /// Cached GPU 2D textures (`textures.len()`).
+    pub cached_textures: u32,
+    /// Cached GPU 2D textures holding block-compressed (BC or ASTC) levels instead of RGBA8
+    /// texels. Stays `0` unless the device enables texture-compression features
+    /// ([`crate::TEXTURE_COMPRESSION_FEATURES`]) and a scene texture carries compressed levels.
+    pub compressed_textures: u32,
+    /// Texel data of the cached scene 2D textures, in bytes, over every mip level
+    /// ([`crate::GpuTexture2D::byte_size`]). It leaves out default textures, IBL maps, the
+    /// shadow atlas and render targets, and is the logical size, not what the driver allocates.
+    pub texture_bytes: u64,
+}
+
 impl Renderer {
     pub(super) fn finalize_stats(
         &mut self,
@@ -182,5 +221,12 @@ impl Renderer {
         self.stats.lines = (self.line_verts.len() / 2) as u32;
         self.stats.cached_batches = self.batches.len() as u32;
         self.stats.cached_textures = self.textures.map.len() as u32;
+        let (mut compressed, mut bytes) = (0_u32, 0_u64);
+        for texture in self.textures.map.values() {
+            compressed += u32::from(texture.value.compressed_format().is_some());
+            bytes = bytes.saturating_add(texture.value.byte_size());
+        }
+        self.stats.compressed_textures = compressed;
+        self.stats.texture_bytes = bytes;
     }
 }

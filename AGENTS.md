@@ -22,6 +22,11 @@ scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), che
   `Limits::downlevel_defaults()`, uniform buffers, and portable WGSL. Opt-in `--features compute`
   adds baseline WebGPU compute shaders & storage buffers (`GpuParticleSystem`, `GpuSpringCloth`) —
   still `wgpu::Features::empty()`, with runtime `supports_compute` graceful fallback.
+- **Optional `wgpu` features are opt-in only.** Library defaults (`GpuContext::headless()`,
+  `GpuContextOptions::default()`, `RelicConfig::new()`) always request `Features::empty()`. An
+  application may opt in through an explicit API (for example
+  `GpuContextOptions::with_texture_compression`); the request is masked with `adapter.features()`
+  so device creation cannot fail on it, and the path without the feature stays tested.
 - **`relic-rune` is the sole Rune bridge** (excluded from the root workspace alongside
   `examples/rune-embed` so core crates stay pure crates.io `wgpu` + `glam` with zero
   `[patch.crates-io]` overrides). Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing pass

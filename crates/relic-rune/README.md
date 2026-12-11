@@ -199,6 +199,25 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }
 ```
 
+## Optional GPU features: compressed textures
+
+Relic runs on `wgpu::Features::empty()`, and that is what `RelicConfig` requests by default. Rune
+owns the device, so optional features are requested through `RelicConfig::features(...)`; Rune
+enables the subset its adapter offers, which means asking never fails. To keep block-compressed
+textures (BC and ASTC, for example decoded from KTX2) compressed in GPU memory instead of uploading
+them as RGBA8:
+
+```rust
+App::new(spec).with_relic_config(RelicConfig::new().features(TEXTURE_COMPRESSION_FEATURES))
+```
+
+**Cost on macOS:** Rune's native Metal backend (the default there) offers neither BC nor ASTC. When
+a compositor wants a feature that backend lacks, Rune draws the whole app, 2D UI included, with
+wgpu instead and reports a one-time `GpuBackendFeatureFallback` diagnostic. That is why the opt-in
+is not on by default: enable it when texture memory matters more to your app than Rune's native
+renderer. Where Rune already draws with wgpu the request is free. `scene_stats(key)` reports
+`compressed_textures` and `texture_bytes`, so the saving can be measured.
+
 ## Closed-loop headless verification for coding agents
 
 Agents building apps with `relic-rune` should verify both **interaction logic** (zero-GPU unit

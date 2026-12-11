@@ -434,6 +434,19 @@ impl GpuTexture2D {
         self.compressed
     }
 
+    /// GPU memory the texel data occupies, in bytes, summed over every mip level: four bytes
+    /// per texel for RGBA8, one block per covered block footprint for compressed formats.
+    pub fn byte_size(&self) -> u64 {
+        let (block_w, block_h) = self.format.block_dimensions();
+        let block_bytes = u64::from(self.format.block_copy_size(None).unwrap_or(0));
+        (0..self.mip_level_count)
+            .map(|level| {
+                let (w, h) = self.mip_size(level);
+                u64::from(w.div_ceil(block_w)) * u64::from(h.div_ceil(block_h)) * block_bytes
+            })
+            .sum()
+    }
+
     /// Underlying [`wgpu::Texture`].
     #[inline]
     pub fn texture(&self) -> &wgpu::Texture {
