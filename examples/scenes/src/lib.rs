@@ -4,6 +4,8 @@
 //! `dt` simulation stepping, 3D gizmo/anchor controllers, rigid-body physics arenas, and GPU
 //! stress-test controllers reused across `examples/hero`, `examples/demo`, and `examples/rune-embed`.
 //!
+//! * [`feature`] — Registry of single-topic feature scenes ([`FeatureScene`]) that declare their
+//!   explanation and controls as data, plus the [`catalog`] hosts build menus and shortcuts from.
 //! * [`sculpture`] — Poster-accurate 492-ingot 3D beveled liquid-gold **`RELIC`** sculpture with
 //!   hover glint, 24-cube click-to-shatter blast, elastic neighbor shockwaves, `4.6s` auto-rebuild,
 //!   and static `--pulse` hero blast.
@@ -29,6 +31,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod catalog;
+pub mod feature;
 pub mod materials;
 pub mod perf;
 pub mod sculpture;
@@ -37,6 +41,11 @@ pub mod tier2_lab;
 pub mod tier3_studio;
 pub mod tier4_arena;
 
+pub use catalog::SceneGroup;
+pub use feature::{
+    Control, ControlInput, ControlKind, FEATURES, FeatureDeck, FeatureEntry, FeatureId,
+    FeatureInfo, FeatureScene, Primitives, Readout,
+};
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
     signature_swatch_specs,

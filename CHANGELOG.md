@@ -186,6 +186,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_png` and `decode_jpeg` are reached as `relic::image::decode_png` / `decode_jpeg`, since
   the prelude's `decode_png` is `relic-core`'s own non-interlaced decoder.
 
+### Added — Example scene registry
+
+- `examples/scenes`: `feature` registry of single-topic scenes (`FeatureScene`, `FeatureInfo`,
+  `FEATURES`, `FeatureDeck`) whose controls are declared as data (`Control`, `ControlInput`,
+  `Readout`), a scene `catalog` (`SceneKind::all`, `group`, `name`, `digit`, `from_digit`,
+  `SceneGroup`), `CameraPreset::beside_hud`, and a first registry scene, **Primitives**
+  (`--scene primitives`, `[7]`).
+- `examples/rune-embed`: right-hand panel generated from a feature scene's explanation, readouts,
+  and controls. `examples/demo` renders feature scenes on `[7]`–`[9]`.
+- `examples/scenes` (`CameraPreset::beside_menu`): with the HUD, each engine scene's home camera
+  backs off 7% and shifts slightly right so nothing sits under the scene menu.
+
 ### Fixed
 
 - `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
@@ -195,6 +207,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `examples/rune-embed`: the top scene tab bar is replaced by a grouped scene menu on the left
+  (**Engine** / **Features**). Scene menu element keys now follow `--scene` names
+  (`tab-raycast`, `tab-postfx`, `tab-studio`, `tab-physics`).
+- `examples/scenes`: `SceneKind` gains `Feature(FeatureId)`; `SceneKind::home_camera` and
+  `home_camera_with_hud` are no longer `const fn`.
 - glTF import derives `StandardMaterial::emissive` as peak `emissiveFactor` ÷ peak base color
   (Relic emits `color × emissive`), so dim-colored emitters keep their brightness, and honors
   `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a
