@@ -1,21 +1,23 @@
 # relic-core
 
-The GPU-free core of [Relic](https://github.com/protocol-works/relic): a Three.js-style
-`Scene` / `Group` / `Mesh` / `SkinnedMesh` / `Lod` / `Sprite` / `LineSegments` / `Points` hierarchy
-built on `SceneGraph`, `PerspectiveCamera` & `OrthographicCamera` with `Frustum` culling, 12-bin
-SAH `Bvh` picking (`Scene::pick_screen`), and depth-tested 3D-to-2D `AnchorProjection` pins,
-`StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`,
-`ao_map`, `alpha_cutoff`), custom WGSL `ShaderMaterial`, HDR `EnvironmentMap` & Radiance `.hdr`
-(`RGBE`) `parse_hdr` / `write_hdr`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `GltfExporter` / `write_glb` `.glb` export, a
-zero-dependency PNG codec (`encode_png` / `decode_png`),Stanford `.ply` (`parse_ply`) and 3D Gaussian
-Splatting `.ply` / `.splat` readers (`GaussianSplatCloud`, `SplatDepthSorter`), `AnimationMixer` /
-`MorphTarget` / 64-joint `Skeleton`, `TransformControls` 3D gizmos, `BoxHelper` / `SkeletonHelper` /
-`LightHelper` / `BvhHelper`, BVH `DecalGeometry`, CSM `DirectionalLight` & shadow-casting
-`PointLight` / `SpotLight`, procedural `Geometry` & `Texture2D`, 2D/3D `Curve`s (`CurvePath`,
-`CatmullRomCurve3`, arc-length sampling, parallel-transport `CurveFrames`), hole-aware `Shape2D`
-triangulation, beveled `ExtrudeGeometry`, `TubeGeometry` & `LatheGeometry`, a dependency-free
-TrueType `Font` parser with extruded `TextGeometry` and `SdfFontAtlas` label quads, and sRGB/math
-utilities. Depends only on `glam` with `#![forbid(unsafe_code)]`.
+The GPU-free core of [Relic](https://github.com/protocol-works/relic): everything about a 3D scene
+that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code)]`.
 
-See the [crate docs](https://docs.rs/relic-core) and [ARCHITECTURE.md](../../ARCHITECTURE.md).
-Licensed under MIT OR Apache-2.0.
+- **Scene:** a retained keyed `Scene` (`Key3d` ↔ `NodeId`) and `SceneHost` / `Cx3d` with `init`
+  once and in-place `sync`; `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`,
+  `Points`; perspective and orthographic cameras.
+- **Geometry:** parametric solids, 2D and 3D curves, `Shape2D` triangulation with holes, beveled
+  `ExtrudeGeometry`, `TubeGeometry`, `LatheGeometry`, `DecalGeometry`, and a TrueType `Font` parser
+  for extruded `TextGeometry` and SDF labels.
+- **Materials and lights:** `StandardMaterial`, `PhysicalMaterial` (clearcoat, refraction, sheen),
+  custom WGSL `ShaderMaterial`, `Texture2D`, HDR `EnvironmentMap`; ambient, hemisphere, directional,
+  point and spot lights.
+- **Animation:** `AnimationMixer` clips and crossfades, `MorphTarget`, `Skeleton`.
+- **Picking and culling:** `Raycaster` and `Scene::pick_screen` over an SAH `Bvh`, `Frustum`
+  culling, `AnchorProjection` 3D-to-2D pins, `TransformControls` gizmos, debug helpers.
+- **Files:** glTF 2.0 / `.glb` import and export, `.obj` / `.mtl`, Stanford `.ply`, Gaussian splat
+  `.ply` / `.splat`, Radiance `.hdr`, and a small PNG codec. Other image formats come from
+  [`relic-image`](../relic-image).
+
+See the [`relic` guide](../relic/README.md) for usage and
+[ARCHITECTURE.md](../../ARCHITECTURE.md) for conventions. Licensed under MIT OR Apache-2.0.
