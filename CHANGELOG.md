@@ -152,6 +152,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `TextMesh::omitted` report glyphs and letters that were left out.
 - `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
 
+### Added — Compressed Texture Upload (BC / ASTC)
+
+- **Block-compressed textures stay compressed on the GPU when the device opts in.**
+  `Texture2D::try_with_compressed` attaches `CompressedTexture` levels (`CompressedFormat`: BC1,
+  BC3, BC4, BC5, BC7, ASTC LDR) next to the RGBA8 pixels, and `decode_ktx2` now keeps a KTX2
+  file's original blocks that way. `GpuContext::headless_with_texture_compression()` (or
+  `supported_texture_compression(&adapter)` for applications that create their own device)
+  requests whichever of `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC` the adapter offers;
+  the renderer then uploads the blocks undecoded through `GpuTexture2D::from_compressed`, using a
+  quarter of the GPU memory of RGBA8 for BC3 / BC7 and an eighth for BC1. Nothing is required:
+  existing constructors still request `wgpu::Features::empty()`, and a device without the feature,
+  an image size that is not a multiple of the block size, or a compressed chain with fewer mip
+  levels than the RGBA8 path would produce all fall back to the RGBA8 pixels, as does BC4 / BC5
+  on a texture flagged sRGB. For a decoded KTX2 file the two paths differ by at most 2/255.
+  `with_mip_levels` and `with_cpu_mipmaps` drop the blocks, since they replace the chain the
+  blocks hold. `Texture2D::without_compressed` drops them to save CPU memory.
+
 ### Added — KTX2 Texture Containers (`relic-image` `ktx2` Feature)
 
 - Opt-in `ktx2` feature on `relic-image` (and on the `relic` facade): `decode_ktx2` /

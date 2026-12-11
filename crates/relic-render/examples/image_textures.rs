@@ -2,9 +2,17 @@
 //! (`image_textures`): a PNG, a progressive JPEG, and a KTX2 file (BC3 blocks, zstd-compressed,
 //! with its own mip chain).
 //!
+//! The device opts in to texture compression, so on GPUs with BC support the KTX2 panel samples
+//! the file's blocks directly instead of decoded pixels. Pass `--decoded` to force RGBA8.
+//!
 //! ```bash
-//! cargo run -p relic-render --example image_textures --release -- --out target/image-textures.png
+//! cargo run -p relic-render --example image_textures --release -- --decoded --out target/decoded.png
+//! cargo run -p relic-render --example image_textures --release -- --out target/compressed.png
 //! ```
+//!
+//! `demo/image-textures.png` is the `--decoded` frame. `demo/compressed-texture-upload.png` is
+//! the compressed frame stacked on top of the `--decoded` frame; the two differ by at most
+//! 2/255.
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +26,7 @@ use relic_core::{
     StandardMaterial, Texture2D,
 };
 use relic_image::Texture2DImageExt;
-use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{GpuContext, MipGenerator, OffscreenTarget, Renderer, TargetFormats};
 
 const POSTER_PNG: &[u8] = include_bytes!("../../../demo/relic-poster.png");
 const POSTER_JPEG: &[u8] =
@@ -43,12 +51,14 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Bo
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut out = PathBuf::from("target/image-textures.png");
+    let mut decoded = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = PathBuf::from(args.next().ok_or("--out needs a path")?),
+            "--decoded" => decoded = true,
             "-h" | "--help" => {
-                println!("image_textures [--out PATH]");
+                println!("image_textures [--out PATH] [--decoded]");
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}").into()),
@@ -58,6 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let png = Texture2D::from_png_bytes(POSTER_PNG)?;
     let jpeg = Texture2D::from_jpeg_bytes(POSTER_JPEG)?;
     let ktx2 = Texture2D::from_ktx2_bytes(POSTER_KTX2)?;
+    let ktx2_probe = ktx2.clone();
     println!(
         "decoded PNG {}x{}, JPEG {}x{}, and KTX2 {}x{} with {} mip levels",
         png.width(),
@@ -89,7 +100,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let gpu = GpuContext::headless()?;
+    let gpu = if decoded {
+        GpuContext::headless()?
+    } else {
+        GpuContext::headless_with_texture_compression()?
+    };
+    let probe = MipGenerator::new().upload(&gpu.device, &gpu.queue, "probe", &ktx2_probe);
+    println!(
+        "KTX2 panel uploads as {:?} ({} mip levels)",
+        probe.format(),
+        probe.mip_level_count()
+    );
     let formats = TargetFormats::default();
     let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT, formats);
     let camera = PerspectiveCamera::new(0.5, WIDTH as f32 / HEIGHT as f32, 0.1, 50.0)
