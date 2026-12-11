@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
   pass always shade unculled.
 
+### Changed — Physics Step & Splat Sort Performance
+
+- `relic-physics` (`PhysicsWorld::step`): the contact velocity solver keeps each contact
+  direction's angular terms precomputed and applies impulses without data-dependent branches,
+  prepared contacts are stored flat, and the broadphase sorts and tests pairs with cheaper
+  comparisons (`bench_engine` 200-body world: `1187` → `836 us/step` median, `1188` → `837` p90).
+  Simulations stay deterministic, but positions differ in the last bits from earlier versions.
+- `relic-core` (`SplatDepthSorter`): one read of the keys fills all three radix histograms and the
+  scratch buffer is no longer refilled between sorts (`bench_engine` 1M-splat CPU re-sort:
+  `5.65` → `4.82 ms/sort` median, `5.76` → `4.91` p90).
+- `bench_engine --cpu-only` runs just the physics and raycast workloads.
+
 ### Added — Browser (WebGPU) Build & GitHub Pages
 
 - `examples/rune-embed` builds for `wasm32-unknown-unknown` and runs all twelve studio scenes in the

@@ -116,41 +116,64 @@ pub(crate) struct SolverVelBody {
     pub(crate) inv_inertia: Mat3,
 }
 
+/// One constraint direction of a contact point with its angular Jacobian terms precomputed, so a
+/// velocity iteration needs only dot products and scaled adds.
+#[derive(Clone, Copy, Debug, Default)]
+struct ContactAxis {
+    /// `r_a × u`: angular Jacobian of body A along the direction `u`.
+    torque_a: Vec3,
+    /// `r_b × u`: angular Jacobian of body B along the direction `u`.
+    torque_b: Vec3,
+    /// `inv_inertia_a * torque_a`: angular velocity change of body A per unit impulse.
+    ang_a: Vec3,
+    /// `inv_inertia_b * torque_b`: angular velocity change of body B per unit impulse.
+    ang_b: Vec3,
+    /// Inverse of the effective mass seen along `u`, or `0.0` when the pair cannot move along it.
+    eff_mass: f32,
+}
+
+impl ContactAxis {
+    #[inline]
+    fn new(
+        inv_ma: f32,
+        inv_ia: Mat3,
+        r_a: Vec3,
+        inv_mb: f32,
+        inv_ib: Mat3,
+        r_b: Vec3,
+        u: Vec3,
+    ) -> Self {
+        let torque_a = r_a.cross(u);
+        let torque_b = r_b.cross(u);
+        let ang_a = inv_ia * torque_a;
+        let ang_b = inv_ib * torque_b;
+        let k = inv_ma + inv_mb + torque_a.dot(ang_a) + torque_b.dot(ang_b);
+        Self {
+            torque_a,
+            torque_b,
+            ang_a,
+            ang_b,
+            eff_mass: if k > 1e-12 { 1.0 / k } else { 0.0 },
+        }
+    }
+
+    /// Relative velocity of B against A along this axis's direction `u`.
+    #[inline]
+    fn relative_velocity(&self, u: Vec3, lin_rel: Vec3, ang_a: Vec3, ang_b: Vec3) -> f32 {
+        u.dot(lin_rel) + self.torque_b.dot(ang_b) - self.torque_a.dot(ang_a)
+    }
+}
+
+/// Solver state of one contact point: everything a velocity iteration reads or writes.
 #[derive(Clone, Copy, Debug)]
 struct PreparedContactPoint {
-    source: ContactPoint,
-    r_a: Vec3,
-    r_b: Vec3,
-    eff_mass_n: f32,
-    eff_mass_t1: f32,
-    eff_mass_t2: f32,
+    normal: ContactAxis,
+    tangent1: ContactAxis,
+    tangent2: ContactAxis,
     velocity_bias: f32,
     normal_impulse: f32,
     tangent_impulse_1: f32,
     tangent_impulse_2: f32,
-}
-
-impl Default for PreparedContactPoint {
-    fn default() -> Self {
-        Self {
-            source: ContactPoint {
-                world_a: Vec3::ZERO,
-                world_b: Vec3::ZERO,
-                local_a: Vec3::ZERO,
-                local_b: Vec3::ZERO,
-                penetration: 0.0,
-            },
-            r_a: Vec3::ZERO,
-            r_b: Vec3::ZERO,
-            eff_mass_n: 0.0,
-            eff_mass_t1: 0.0,
-            eff_mass_t2: 0.0,
-            velocity_bias: 0.0,
-            normal_impulse: 0.0,
-            tangent_impulse_1: 0.0,
-            tangent_impulse_2: 0.0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,14 +184,35 @@ pub(crate) struct PreparedManifold {
     idx_b: usize,
     inv_ma: f32,
     inv_mb: f32,
-    inv_ia: Mat3,
-    inv_ib: Mat3,
     pub(crate) normal: Vec3,
     pub(crate) tangent1: Vec3,
     pub(crate) tangent2: Vec3,
     pub(crate) friction: f32,
-    points: [PreparedContactPoint; MAX_MANIFOLD_POINTS],
-    point_count: usize,
+    /// Offset of this manifold's first point in [`PreparedContacts`]'s point arrays.
+    first_point: u32,
+    point_count: u32,
+}
+
+impl PreparedManifold {
+    #[inline]
+    fn point_range(&self) -> std::ops::Range<usize> {
+        let first = self.first_point as usize;
+        first..first + self.point_count as usize
+    }
+}
+
+/// Contacts prepared for one substep.
+///
+/// Points live in flat arrays shared by all manifolds, so the velocity iterations walk only the
+/// points that exist, and the contact geometry that only position projection and warm starting
+/// need stays out of their way.
+#[derive(Debug, Default)]
+pub(crate) struct PreparedContacts {
+    manifolds: Vec<PreparedManifold>,
+    /// Solver state per point, indexed by [`PreparedManifold::point_range`].
+    points: Vec<PreparedContactPoint>,
+    /// Source contact geometry per point, parallel to `points`.
+    sources: Vec<ContactPoint>,
 }
 
 #[inline]
@@ -218,10 +262,12 @@ pub(crate) fn pre_step_contacts_into(
     warm_cache: &WarmStartCache,
     arena: &impl BodyArenaAccess,
     vel_bodies: &mut [SolverVelBody],
-    prepared: &mut Vec<PreparedManifold>,
+    prepared: &mut PreparedContacts,
 ) {
-    prepared.clear();
-    prepared.reserve(manifolds.len());
+    prepared.manifolds.clear();
+    prepared.manifolds.reserve(manifolds.len());
+    prepared.points.clear();
+    prepared.sources.clear();
 
     let mut warm_cursor = 0_usize;
     for m in manifolds {
@@ -248,8 +294,7 @@ pub(crate) fn pre_step_contacts_into(
         let tangent2 = normal.cross(tangent1).normalize_or(Vec3::Z);
 
         let cached_list = warm_cache.get_with_cursor((m.body_a, m.body_b), &mut warm_cursor);
-        let mut pts = [PreparedContactPoint::default(); MAX_MANIFOLD_POINTS];
-        let mut point_count = 0_usize;
+        let first_point = prepared.points.len();
 
         let mut lva = vel_bodies[ia].lin_vel;
         let mut ava = vel_bodies[ia].ang_vel;
@@ -261,9 +306,9 @@ pub(crate) fn pre_step_contacts_into(
             let r_a = contact_world - ba.position;
             let r_b = contact_world - bb.position;
 
-            let eff_mass_n = eff_mass_along(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, normal);
-            let eff_mass_t1 = eff_mass_along(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent1);
-            let eff_mass_t2 = eff_mass_along(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent2);
+            let axis_n = ContactAxis::new(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, normal);
+            let axis_t1 = ContactAxis::new(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent1);
+            let axis_t2 = ContactAxis::new(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent2);
 
             let v_rel = (lvb + avb.cross(r_b)) - (lva + ava.cross(r_a));
             let vn = v_rel.dot(normal);
@@ -306,19 +351,16 @@ pub(crate) fn pre_step_contacts_into(
                 avb += inv_ib * r_b.cross(warm_p);
             }
 
-            pts[point_count] = PreparedContactPoint {
-                source: *pt,
-                r_a,
-                r_b,
-                eff_mass_n,
-                eff_mass_t1,
-                eff_mass_t2,
+            prepared.sources.push(*pt);
+            prepared.points.push(PreparedContactPoint {
+                normal: axis_n,
+                tangent1: axis_t1,
+                tangent2: axis_t2,
                 velocity_bias,
                 normal_impulse,
                 tangent_impulse_1,
                 tangent_impulse_2,
-            };
-            point_count += 1;
+            });
         }
 
         vel_bodies[ia].lin_vel = lva;
@@ -326,21 +368,19 @@ pub(crate) fn pre_step_contacts_into(
         vel_bodies[ib].lin_vel = lvb;
         vel_bodies[ib].ang_vel = avb;
 
-        prepared.push(PreparedManifold {
+        prepared.manifolds.push(PreparedManifold {
             body_a: m.body_a,
             body_b: m.body_b,
             idx_a: ia,
             idx_b: ib,
             inv_ma,
             inv_mb,
-            inv_ia,
-            inv_ib,
             normal,
             tangent1,
             tangent2,
             friction,
-            points: pts,
-            point_count,
+            first_point: first_point as u32,
+            point_count: (prepared.points.len() - first_point) as u32,
         });
     }
 }
@@ -348,55 +388,61 @@ pub(crate) fn pre_step_contacts_into(
 /// Executes one symmetric Projected Gauss–Seidel velocity iteration across all `prepared` manifolds
 /// using precomputed world inverse-inertia tensors and flat contiguous body velocities.
 pub(crate) fn solve_contacts_velocity_iteration(
-    prepared: &mut [PreparedManifold],
+    prepared: &mut PreparedContacts,
     vel_bodies: &mut [SolverVelBody],
     reverse_points: bool,
 ) {
-    for m in prepared.iter_mut() {
+    let all_points = prepared.points.as_mut_slice();
+    for m in &prepared.manifolds {
+        let Some(points) = all_points.get_mut(m.point_range()) else {
+            continue;
+        };
         let ia = m.idx_a;
         let ib = m.idx_b;
-        let inv_ma = m.inv_ma;
-        let inv_mb = m.inv_mb;
-        let inv_ia = m.inv_ia;
-        let inv_ib = m.inv_ib;
+        let normal = m.normal;
+        let tangent1 = m.tangent1;
+        let tangent2 = m.tangent2;
+        // Linear velocity change of each body per unit impulse along each direction.
+        let n_a = normal * m.inv_ma;
+        let n_b = normal * m.inv_mb;
+        let t1_a = tangent1 * m.inv_ma;
+        let t1_b = tangent1 * m.inv_mb;
+        let t2_a = tangent2 * m.inv_ma;
+        let t2_b = tangent2 * m.inv_mb;
 
         let mut lva = vel_bodies[ia].lin_vel;
         let mut ava = vel_bodies[ia].ang_vel;
         let mut lvb = vel_bodies[ib].lin_vel;
         let mut avb = vel_bodies[ib].ang_vel;
 
-        let len = m.point_count;
+        let len = points.len();
         for raw_idx in 0..len {
             let idx = if reverse_points {
                 len - 1 - raw_idx
             } else {
                 raw_idx
             };
-            let pt = &mut m.points[idx];
+            let pt = &mut points[idx];
 
             // 1. Non-negative normal impulse (`lambda_n >= 0`).
-            let v_rel_n = (lvb + avb.cross(pt.r_b)) - (lva + ava.cross(pt.r_a));
-            let vn = v_rel_n.dot(m.normal);
-            let delta_n = (pt.velocity_bias - vn) * pt.eff_mass_n;
+            let vn = pt.normal.relative_velocity(normal, lvb - lva, ava, avb);
+            let delta_n = (pt.velocity_bias - vn) * pt.normal.eff_mass;
             let next_n = (pt.normal_impulse + delta_n).max(0.0);
             let applied_n = next_n - pt.normal_impulse;
             pt.normal_impulse = next_n;
 
-            if applied_n.abs() > 0.0 {
-                let pn = m.normal * applied_n;
-                lva -= pn * inv_ma;
-                ava -= inv_ia * pt.r_a.cross(pn);
-                lvb += pn * inv_mb;
-                avb += inv_ib * pt.r_b.cross(pn);
-            }
+            lva -= n_a * applied_n;
+            ava -= pt.normal.ang_a * applied_n;
+            lvb += n_b * applied_n;
+            avb += pt.normal.ang_b * applied_n;
 
             // 2. Isotropic 2D Coulomb friction cone (`|(lambda_t1, lambda_t2)| <= mu * lambda_n`).
-            let v_rel_t = (lvb + avb.cross(pt.r_b)) - (lva + ava.cross(pt.r_a));
-            let vt1 = v_rel_t.dot(m.tangent1);
-            let vt2 = v_rel_t.dot(m.tangent2);
+            let lin_rel = lvb - lva;
+            let vt1 = pt.tangent1.relative_velocity(tangent1, lin_rel, ava, avb);
+            let vt2 = pt.tangent2.relative_velocity(tangent2, lin_rel, ava, avb);
 
-            let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.eff_mass_t1;
-            let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.eff_mass_t2;
+            let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1.eff_mass;
+            let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2.eff_mass;
             let max_friction = m.friction * pt.normal_impulse;
             let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
             if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
@@ -409,26 +455,30 @@ pub(crate) fn solve_contacts_velocity_iteration(
             pt.tangent_impulse_1 = cand_t1;
             pt.tangent_impulse_2 = cand_t2;
 
-            if app_t1.abs() > 0.0 || app_t2.abs() > 0.0 {
-                let pt_imp = m.tangent1 * app_t1 + m.tangent2 * app_t2;
-                lva -= pt_imp * inv_ma;
-                ava -= inv_ia * pt.r_a.cross(pt_imp);
-                lvb += pt_imp * inv_mb;
-                avb += inv_ib * pt.r_b.cross(pt_imp);
-            }
+            lva -= t1_a * app_t1 + t2_a * app_t2;
+            ava -= pt.tangent1.ang_a * app_t1 + pt.tangent2.ang_a * app_t2;
+            lvb += t1_b * app_t1 + t2_b * app_t2;
+            avb += pt.tangent1.ang_b * app_t1 + pt.tangent2.ang_b * app_t2;
         }
 
-        vel_bodies[ia].lin_vel = lva;
-        vel_bodies[ia].ang_vel = ava;
-        vel_bodies[ib].lin_vel = lvb;
-        vel_bodies[ib].ang_vel = avb;
+        // An immovable body (static, kinematic, or asleep) keeps its velocity. Skipping the write
+        // keeps consecutive contacts against the same static body independent of each other, so
+        // the CPU can overlap them instead of waiting on a store that changes nothing.
+        if m.inv_ma > 0.0 {
+            vel_bodies[ia].lin_vel = lva;
+            vel_bodies[ia].ang_vel = ava;
+        }
+        if m.inv_mb > 0.0 {
+            vel_bodies[ib].lin_vel = lvb;
+            vel_bodies[ib].ang_vel = avb;
+        }
     }
 }
 
 /// Updates `warm_cache` in place from solved `prepared` impulses while preserving sleeping pairs
 /// via a single sorted merge with zero steady-state heap allocations.
 pub(crate) fn refresh_warm_cache(
-    prepared: &[PreparedManifold],
+    contacts: &PreparedContacts,
     warm_cache: &mut WarmStartCache,
     arena: &impl BodyArenaAccess,
 ) {
@@ -438,7 +488,15 @@ pub(crate) fn refresh_warm_cache(
     let mut old_idx = 0_usize;
     let old_len = warm_cache.pairs.len();
     let mut prep_idx = 0_usize;
+    let prepared = contacts.manifolds.as_slice();
     let prep_len = prepared.len();
+    // Solved impulses and source geometry of one manifold's points, in point order.
+    let solved_points = |m: &PreparedManifold| {
+        let range = m.point_range();
+        contacts.points[range.clone()]
+            .iter()
+            .zip(&contacts.sources[range])
+    };
 
     let is_sleeping_pair = |a: RigidBodyId, b: RigidBodyId| -> bool {
         let a_asleep_or_static = arena
@@ -478,11 +536,11 @@ pub(crate) fn refresh_warm_cache(
             let start = next_entries.len() as u32;
             let mut count = 0_usize;
             for m in group {
-                for pt in &m.points[..m.point_count] {
+                for (pt, source) in solved_points(m) {
                     if count < MAX_WARM_POINTS_PER_PAIR {
                         next_entries.push(WarmContactEntry {
-                            local_a: pt.source.local_a,
-                            local_b: pt.source.local_b,
+                            local_a: source.local_a,
+                            local_b: source.local_b,
                             normal: m.normal,
                             normal_impulse: pt.normal_impulse,
                             tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
@@ -543,11 +601,11 @@ pub(crate) fn refresh_warm_cache(
                         count = slice.len();
                     }
                     for m in &prepared[group_start..prep_idx] {
-                        for pt in &m.points[..m.point_count] {
+                        for (pt, source) in solved_points(m) {
                             if count < MAX_WARM_POINTS_PER_PAIR {
                                 warm_cache.next_entries.push(WarmContactEntry {
-                                    local_a: pt.source.local_a,
-                                    local_b: pt.source.local_b,
+                                    local_a: source.local_a,
+                                    local_b: source.local_b,
                                     normal: m.normal,
                                     normal_impulse: pt.normal_impulse,
                                     tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
@@ -607,11 +665,11 @@ pub(crate) fn refresh_warm_cache(
 /// Executes one nonlinear position-projection iteration (`slop = 0.005`, `beta = 0.22`) without
 /// polluting linear or angular velocities.
 pub(crate) fn solve_contacts_position_iteration(
-    prepared: &[PreparedManifold],
+    prepared: &PreparedContacts,
     arena: &mut impl BodyArenaAccess,
     reverse_points: bool,
 ) {
-    for m in prepared {
+    for m in &prepared.manifolds {
         let Some((ba, bb)) = arena.get_pair_mut(m.body_a, m.body_b) else {
             continue;
         };
@@ -621,20 +679,23 @@ pub(crate) fn solve_contacts_position_iteration(
             continue;
         }
 
-        let len = m.point_count;
+        let Some(sources) = prepared.sources.get(m.point_range()) else {
+            continue;
+        };
+        let len = sources.len();
         for raw_idx in 0..len {
             let idx = if reverse_points {
                 len - 1 - raw_idx
             } else {
                 raw_idx
             };
-            let pt = &m.points[idx];
-            let wa = ba.position + ba.rotation * pt.source.local_a;
-            let wb = bb.position + bb.rotation * pt.source.local_b;
+            let source = &sources[idx];
+            let wa = ba.position + ba.rotation * source.local_a;
+            let wb = bb.position + bb.rotation * source.local_b;
 
             // Exact incremental penetration tracking from pre-integration contact points.
-            let delta_sep = ((wa - pt.source.world_a) - (wb - pt.source.world_b)).dot(m.normal);
-            let current_pen = pt.source.penetration + delta_sep;
+            let delta_sep = ((wa - source.world_a) - (wb - source.world_b)).dot(m.normal);
+            let current_pen = source.penetration + delta_sep;
             let excess = current_pen - POSITION_SLOP;
             if excess <= 0.0 {
                 continue;
@@ -909,5 +970,53 @@ mod tests {
         assert!(!world.body(b1).expect("b1").sleeping);
         assert!(!world.body(b2).expect("b2").sleeping);
         assert!(world.body(isolated).expect("isolated").sleeping);
+    }
+
+    #[test]
+    fn contacts_push_dynamic_bodies_without_altering_kinematic_or_static_velocities() {
+        let mut world = PhysicsWorld::new().with_gravity(Vec3::ZERO);
+        let wall = world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.5, 2.0, 2.0)))
+                .with_xyz(3.0, 0.0, 0.0),
+        );
+        let pusher_velocity = Vec3::new(1.5, 0.0, 0.0);
+        let pusher = world.add_body(
+            RigidBody::kinematic(PhysicsShape::cube(0.5))
+                .with_xyz(-1.0, 0.0, 0.0)
+                .with_velocity(pusher_velocity),
+        );
+        let ball = world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.5), 1.0)
+                .with_xyz(0.2, 0.0, 0.0)
+                .with_restitution(0.0),
+        );
+
+        let mut pushed = false;
+        for _ in 0..90 {
+            world.step(1.0 / 60.0);
+            let ball_vx = world.body(ball).map_or(0.0, |b| b.linear_velocity.x);
+            pushed |= ball_vx > 1.0;
+            assert_eq!(
+                world.body(pusher).map(|b| b.linear_velocity),
+                Some(pusher_velocity),
+                "a kinematic body keeps its exact velocity through contact solving"
+            );
+            assert_eq!(
+                world
+                    .body(wall)
+                    .map(|b| (b.linear_velocity, b.angular_velocity)),
+                Some((Vec3::ZERO, Vec3::ZERO)),
+                "a static body never picks up velocity from contacts"
+            );
+        }
+        assert!(
+            pushed,
+            "the kinematic pusher drives the dynamic ball forward"
+        );
+        let ball_x = world.body(ball).map_or(f32::NAN, |b| b.position.x);
+        assert!(
+            ball_x < 2.5 + 0.02,
+            "the ball stays squeezed in front of the wall instead of tunnelling: x = {ball_x}"
+        );
     }
 }
