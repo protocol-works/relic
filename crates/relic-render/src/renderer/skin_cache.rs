@@ -371,7 +371,7 @@ mod tests {
             assert!(!rgba.is_empty(), "the frame could not be read back");
             let width = SIZE.0 as usize;
             let (mut left, mut right) = (0, 0);
-            for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+            for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 if pixel[..3].iter().any(|&channel| channel > 12) {
                     if i % width < width / 2 {
                         left += 1;
