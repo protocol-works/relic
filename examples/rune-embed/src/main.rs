@@ -2866,10 +2866,10 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
 }
 
-/// The scene bound to number key `key` (`1`–`9`), if any.
-pub fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+/// App-level keyboard shortcuts. Returns whether `ev` was one.
+pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let fine = ev.mods.shift;
-    if let Some(scene) = scene_menu::shortcut_scene(ev) {
+    if let Some(scene) = scene_menu::shortcut_scene(ev, tx.text_focused()) {
         s.set_scene(scene);
         return true;
     }
@@ -3525,7 +3525,7 @@ fn main() {
     };
 
     feature_host::install_font(cli.font.as_deref());
-    feature_host::install_settings(cli.set.clone());
+    feature_host::install_settings(cli.set.clone(), cli.scene);
     let startup = StartupConfig {
         scene: cli.scene,
         lights: cli.lights,
@@ -4046,6 +4046,22 @@ mod tests {
         );
         // Rune only knows the engine scenes by name; a feature scene is opened as the initial
         // state and must not be forwarded, or Rune rejects the name.
+        // `--set` and `--font` are this binary's own and are kept in order.
+        let set = parse_cli(args(&[
+            "--scene", "text", "--set", "text=Hi", "--font", "a.ttf", "--set", "wave=on",
+        ]))
+        .expect("ok");
+        assert_eq!(set.set, args(&["text=Hi", "wave=on"]));
+        assert_eq!(set.font, Some(PathBuf::from("a.ttf")));
+        assert!(set.passthrough.is_empty());
+        // A setting has no control to reach without a feature scene.
+        let wave = args(&["wave=on"]);
+        assert!(feature_host::settings_have_a_scene(&wave, None).is_err());
+        assert!(feature_host::settings_have_a_scene(&wave, Some(SceneKind::Sculpture)).is_err());
+        assert!(feature_host::settings_have_a_scene(&wave, set.scene).is_ok());
+        assert!(feature_host::settings_have_a_scene(&[], None).is_ok());
+        assert!(parse_cli(args(&["--set"])).is_err());
+
         let feature =
             parse_cli(args(&["--scene", "primitives", "--ui-snap", "ui.png"])).expect("ok");
         assert!(matches!(feature.scene, Some(SceneKind::Feature(_))));

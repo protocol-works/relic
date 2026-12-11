@@ -295,7 +295,7 @@ impl FeatureScene for ProceduralGeometry {
     }
 
     fn step(&mut self, dt: f32) {
-        if self.spin && dt > 0.0 {
+        if self.spin && dt > 0.0 && dt.is_finite() {
             self.angle = (self.angle + dt * SPIN_RATE).rem_euclid(std::f32::consts::TAU);
             self.sync_rotation();
         }
@@ -434,5 +434,24 @@ mod tests {
                 .count()
                 == 6
         );
+    }
+
+    #[test]
+    fn the_scene_animates_only_while_spin_is_on() {
+        let mut scene = ProceduralGeometry::new();
+        let pose = |scene: &ProceduralGeometry| scene.scene.world_matrix(scene.nodes[0]);
+        assert!(scene.is_animating(), "spin is on by default");
+        let start = pose(&scene);
+        scene.step(0.5);
+        let turned = pose(&scene);
+        assert_ne!(turned, start);
+
+        scene.apply("spin", ControlInput::Toggle(false));
+        assert!(!scene.is_animating(), "at rest the host can stop redrawing");
+        scene.step(0.5);
+        assert_eq!(pose(&scene), turned, "nothing moves with spin off");
+
+        scene.apply("spin", ControlInput::Toggle(true));
+        assert!(scene.is_animating());
     }
 }

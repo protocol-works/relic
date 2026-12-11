@@ -72,7 +72,8 @@ is Rune's native full-window snapshot flag directly.
 
 - **`1`..`6`** — switch between **`Sculpture`** (`1`), **`Materials`** (`2`), **`Raycast`** (`3`),
   **`PostFX`** (`4`), **`Studio`** (`5`), and **`Physics`** (`6`); **`7`..`9`** open the first
-  three feature scenes in registry order (**`Primitives`** is `7`).
+  three feature scenes in registry order (**`Primitives`** is `7`), and the scenes after the
+  ninth open on the primary modifier with a letter (**`⌘A`**, **`⌘B`**, …; `Ctrl` off macOS).
 - **Left-drag / Right-or-Shift-drag / Wheel** — damped `SpringCamera` orbit, pixel-locked pan (`P`
   toggles pan mode in `rune-embed`), and exponential zoom; **`0`** flies back to home framing;
   **`Space`** toggles turntable orbit (or fires a cannonball in **`Physics`**; **`U`** toggles
@@ -109,17 +110,21 @@ are declared as data (`Control::slider`, `toggle`, `choice`, `action`, `text`, `
 itself: an `open_file` control receives the chosen path as `ControlInput::File`, a `save_file`
 control saves whatever `export(id)` returns, and `status()` reports the outcome in the panel.
 `rune-embed --scene <id> --set CONTROL=VALUE` (repeatable) operates any control from the command
-line, which is how a control state is captured in a headless `--snap` / `--ui-snap`.
+line, which is how a control state is captured in a headless `--snap` / `--ui-snap`. A setting
+that names no control, carries a value the control does not take, or cannot be carried out ends
+the run with a non-zero status before anything is written.
 [`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
 tests build every registered scene, check that each declared control is well formed, apply
-every control, and send it out-of-range and non-finite input; the `rune-embed` panel test
+every control, send sliders and choices out-of-range and non-finite input, text fields over-long
+and control-character text, file controls unreadable paths, and every scene non-finite time
+steps; the `rune-embed` panel test
 operates every declared slider, toggle and choice through its widget and checks that each action
 has a button. A new scene is covered by both without new
 host tests.
 
 Optional hooks, all with do-nothing defaults:
 
-- `configure(&HostSetup)` — called once at startup with what the host provides: whether it has a
+- `configure(&HostSetup)` — called at startup (and again if that changes) with what the host provides: whether it has a
   HUD (frame with `CameraPreset::beside_hud`), whether it draws splat layers, and a lettering
   font if one was found.
 - `camera(aspect)` and `gesture(Gesture)` — a scene that owns its camera returns it and consumes

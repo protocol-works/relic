@@ -25,6 +25,49 @@ const FIT_BOX: Vec3 = Vec3::new(3.9, 2.3, 3.2);
 
 /// Most characters of a loader error shown in the status line.
 const MAX_REASON_LEN: usize = 96;
+/// Deepest node nesting an imported file may have. Instantiating a scene walks its hierarchy
+/// recursively, so a file that nests thousands of nodes would exhaust the stack; a few hundred
+/// levels already do on a 2 MiB thread in a debug build. Rigs and CAD assemblies stay well
+/// under this.
+const MAX_IMPORT_DEPTH: usize = 64;
+
+/// Whether `asset` nests nodes more than `limit` deep (or has no root at all, which only a
+/// cyclic hierarchy can do). Walks level by level, so it is safe on the files it rejects.
+fn nests_deeper_than(asset: &GltfAsset, limit: usize) -> bool {
+    let nodes = &asset.nodes;
+    let mut is_child = vec![false; nodes.len()];
+    for node in nodes {
+        for &child in &node.children {
+            if let Some(flag) = is_child.get_mut(child) {
+                *flag = true;
+            }
+        }
+    }
+    let mut level: Vec<usize> = (0..nodes.len()).filter(|&i| !is_child[i]).collect();
+    if level.is_empty() {
+        return !nodes.is_empty();
+    }
+    let mut seen = vec![usize::MAX; nodes.len()];
+    for depth in 0..=limit {
+        let mut next = Vec::new();
+        for &index in &level {
+            for &child in &nodes[index].children {
+                // Each node joins a level once, so a level never outgrows the file.
+                if let Some(mark) = seen.get_mut(child)
+                    && *mark != depth
+                {
+                    *mark = depth;
+                    next.push(child);
+                }
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        level = next;
+    }
+    true
+}
 
 const FORMAT_NAMES: [&str; 2] = [".glb", ".gltf"];
 const FORMAT_EXTENSIONS: [&str; 2] = ["glb", "gltf"];
@@ -327,7 +370,14 @@ impl GltfRoundTrip {
             || "the file".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
+        if path.as_os_str().is_empty() {
+            self.status = Some("No file was chosen".to_owned());
+            return;
+        }
         self.status = Some(match load_gltf_from_path(path) {
+            Ok(asset) if nests_deeper_than(&asset, MAX_IMPORT_DEPTH) => {
+                format!("{name} nests its nodes too deeply to show")
+            }
             Ok(asset) => {
                 let origin = Origin::File {
                     name: name.clone(),
@@ -340,10 +390,13 @@ impl GltfRoundTrip {
                 }
             }
             Err(error) => {
-                // The loader names the file by its full path; the panel has room for the name.
-                let reason = error
-                    .to_string()
-                    .replace(&path.display().to_string(), &name);
+                // The loader names files by their full path; the panel has room for the names,
+                // and where the user keeps their files is not the panel's to show.
+                let mut reason = error.to_string();
+                if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let prefix = format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR);
+                    reason = reason.replace(&prefix, "");
+                }
                 let reason: String = reason.chars().take(MAX_REASON_LEN).collect();
                 format!("Could not read {name}: {reason}")
             }
@@ -698,6 +751,28 @@ mod tests {
             "the status names the file, not where it is: {status}"
         );
 
+        // A file whose buffer is missing: the status names the missing file, not its folder.
+        let dangling = Scratch::new(
+            "dangling.gltf",
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"missing.bin","byteLength":12}],
+                "bufferViews":[{"buffer":0,"byteLength":12}],
+                "accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"}],
+                "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+                "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]}"#,
+        );
+        scene.apply("import", ControlInput::File(&dangling.0));
+        let status = scene.status().expect("a reason");
+        let folder = dangling.0.parent().expect("a scratch directory");
+        assert!(status.contains("missing.bin"), "{status}");
+        assert!(
+            !status.contains(&folder.display().to_string()),
+            "the status names the file, not where it is: {status}"
+        );
+
+        // No path at all, as from `--set import=`.
+        scene.apply("import", ControlInput::File(Path::new("")));
+        assert_eq!(scene.status().as_deref(), Some("No file was chosen"));
+
         // Valid glTF with nothing to show.
         let empty = Scratch::new("empty.glb", &GltfExporter::new().write_glb(&Scene::new()));
         scene.apply("import", ControlInput::File(&empty.0));
@@ -708,5 +783,82 @@ mod tests {
         assert_eq!(scene.controls(), controls);
         assert_eq!(scene.readouts(), readouts);
         assert_eq!(scene.scene.meshes().len(), meshes);
+    }
+
+    /// A chain of `depth` nodes, each the only child of the one before, with a box at the end.
+    fn nested_gltf(depth: usize) -> Vec<u8> {
+        let mut source = Scene::new();
+        source.add(Mesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::gold(),
+        ));
+        let text = GltfExporter::new().write_gltf(&source);
+        // The exported file has one node, `{"mesh":0,...}`; hang it below a chain of empties.
+        let chain: String = (1..depth)
+            .map(|i| format!(r#"{{"children":[{i}]}},"#))
+            .collect();
+        let text = text.replacen(r#""nodes":["#, &format!(r#""nodes":[{chain}"#), 1);
+        assert!(text.contains(&chain), "the exported JSON changed shape");
+        text.into_bytes()
+    }
+
+    #[test]
+    fn a_file_nested_too_deeply_is_refused_and_a_shallow_one_is_shown() {
+        let mut scene = GltfRoundTrip::new();
+        // Deep enough to exhaust the stack if it were instantiated.
+        let deep = Scratch::new("deep.gltf", &nested_gltf(20_000));
+        scene.apply("import", ControlInput::File(&deep.0));
+        let status = scene.status().expect("a reason");
+        assert!(status.contains("too deeply"), "{status}");
+        assert!(!scene.is_imported());
+
+        let limit = Scratch::new("limit.gltf", &nested_gltf(MAX_IMPORT_DEPTH));
+        scene.apply("import", ControlInput::File(&limit.0));
+        assert!(scene.is_imported(), "{:?}", scene.status());
+        let over = Scratch::new("over.gltf", &nested_gltf(MAX_IMPORT_DEPTH + 2));
+        scene.apply("import", ControlInput::File(&over.0));
+        assert!(scene.status().is_some_and(|s| s.contains("too deeply")));
+    }
+
+    #[test]
+    fn one_subtree_of_an_imported_file_is_its_first_root() {
+        let mut source = Scene::new();
+        let first = source.add(Mesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::gold(),
+        ));
+        source.add_mesh_to(
+            first,
+            Mesh::new(SphereGeometry::new(0.3, 12), StandardMaterial::copper()),
+        );
+        source.add(
+            Mesh::new(ConeGeometry::new(0.5, 1.0, 12), StandardMaterial::chrome())
+                .with_xyz(3.0, 0.0, 0.0),
+        );
+        let file = Scratch::new("two-roots.glb", &GltfExporter::new().write_glb(&source));
+        let mut scene = GltfRoundTrip::new();
+        scene.apply("import", ControlInput::File(&file.0));
+        assert_eq!(scene.selected().expect("whole scene").meshes, 3);
+
+        scene.apply("subset", ControlInput::Choice(1));
+        assert_eq!(
+            scene.selected().expect("subtree").meshes,
+            2,
+            "the first root and its child, without the second root"
+        );
+    }
+
+    #[test]
+    fn a_file_whose_meshes_have_no_size_has_nothing_to_show() {
+        let mut source = Scene::new();
+        source.add(
+            Mesh::new(BoxGeometry::new(1.0, 1.0, 1.0), StandardMaterial::gold())
+                .with_uniform_scale(0.0),
+        );
+        let file = Scratch::new("flat.glb", &GltfExporter::new().write_glb(&source));
+        let mut scene = GltfRoundTrip::new();
+        scene.apply("import", ControlInput::File(&file.0));
+        assert!(!scene.is_imported());
+        assert!(scene.status().is_some_and(|s| s.contains("no meshes")));
     }
 }

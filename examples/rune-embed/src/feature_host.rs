@@ -32,8 +32,30 @@ pub(crate) fn install_font(path: Option<&Path>) {
 
 static SETTINGS: OnceLock<Vec<String>> = OnceLock::new();
 
-/// Keeps the `--set CONTROL=VALUE` arguments for [`AppState::apply_startup_settings`].
-pub(crate) fn install_settings(settings: Vec<String>) {
+/// Refuses `--set` arguments that have no feature scene to reach: without `--scene`, or with an
+/// engine scene, they would be dropped without a word.
+pub(crate) fn settings_have_a_scene(
+    settings: &[String],
+    scene: Option<SceneKind>,
+) -> Result<(), String> {
+    if settings.is_empty() || matches!(scene, Some(SceneKind::Feature(_))) {
+        return Ok(());
+    }
+    Err("--set needs --scene with a feature scene (for example --scene geometry)".into())
+}
+
+/// The `--set CONTROL=VALUE` arguments given on the command line, in order.
+pub(crate) fn startup_settings() -> &'static [String] {
+    SETTINGS.get().map_or(&[], Vec::as_slice)
+}
+
+/// Keeps the `--set CONTROL=VALUE` arguments for [`startup_settings`]. Ends the run if the
+/// start `scene` gives them nothing to reach (see [`settings_have_a_scene`]).
+pub(crate) fn install_settings(settings: Vec<String>, scene: Option<SceneKind>) {
+    if let Err(error) = settings_have_a_scene(&settings, scene) {
+        eprintln!("rune-embed: {error}");
+        std::process::exit(2);
+    }
     let _ = SETTINGS.set(settings);
 }
 
@@ -50,9 +72,11 @@ fn apply_setting(scene: &mut dyn FeatureScene, setting: &str) -> Result<(), Stri
         .ok_or_else(|| format!("this scene has no control '{name}'"))?;
     match control.kind {
         ControlKind::Slider { min, max, .. } => {
-            let number: f32 = value
-                .parse()
-                .map_err(|_| format!("'{name}' takes a number from {min} to {max}"))?;
+            let number = value
+                .parse::<f32>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| format!("'{name}' takes a number from {min} to {max}"))?;
             scene.apply(name, ControlInput::Slider(number.clamp(min, max)));
         }
         ControlKind::Toggle { .. } => {
@@ -101,13 +125,28 @@ pub(crate) fn feature_deck() -> FeatureDeck {
 }
 
 impl AppState {
-    /// Applies the `--set` arguments, in order, to the feature scene the app starts on.
+    /// Applies the `--set` arguments to the feature scene the app starts on. A snapshot of a
+    /// control state that was not reached would be a wrong image delivered as a success, so a
+    /// setting that fails ends the run.
     pub(crate) fn apply_startup_settings(&mut self, id: FeatureId) {
-        for setting in SETTINGS.get().into_iter().flatten() {
-            if let Err(error) = apply_setting(self.features.get_mut(id), setting) {
-                eprintln!("rune-embed: --set {setting}: {error}");
-            }
+        if let Err(error) = self.apply_settings(id, startup_settings()) {
+            eprintln!("rune-embed: --set {error}");
+            std::process::exit(2);
         }
+    }
+
+    /// Applies `settings` (`CONTROL=VALUE` each), in order, to feature scene `id`. Stops at the
+    /// first one that fails and returns it with the reason.
+    pub(crate) fn apply_settings(
+        &mut self,
+        id: FeatureId,
+        settings: &[String],
+    ) -> Result<(), String> {
+        for setting in settings {
+            apply_setting(self.features.get_mut(id), setting)
+                .map_err(|error| format!("{setting}: {error}"))?;
+        }
+        Ok(())
     }
 
     /// The active camera: the feature scene's own if it has one, else the orbit camera.
@@ -417,5 +456,106 @@ mod tests {
         let status = deck.get(id).status();
         let _ = std::fs::remove_file(&file);
         assert!(status.is_some_and(|status| status.starts_with("Showing ")));
+    }
+
+    #[test]
+    fn startup_settings_reach_the_scene_in_order_and_the_first_bad_one_is_reported() {
+        let (mut rt, id) = open("geometry");
+        let settings = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let toggle = |rt: &Runtime<AppState>, name: &str| {
+            rt.state
+                .features
+                .get(id)
+                .controls()
+                .into_iter()
+                .find(|control| control.id == name)
+                .map(|control| control.kind)
+        };
+
+        rt.state
+            .apply_settings(
+                id,
+                &settings(&["wireframe=on", "spin=off", "wireframe=off"]),
+            )
+            .expect("valid settings");
+        assert_eq!(
+            toggle(&rt, "wireframe"),
+            Some(ControlKind::Toggle { on: false })
+        );
+        assert_eq!(toggle(&rt, "spin"), Some(ControlKind::Toggle { on: false }));
+        for (word, on) in [("true", true), ("0", false), ("ON", true), ("false", false)] {
+            rt.state
+                .apply_settings(id, &settings(&[&format!("spin={word}")]))
+                .expect(word);
+            assert_eq!(
+                toggle(&rt, "spin"),
+                Some(ControlKind::Toggle { on }),
+                "{word}"
+            );
+        }
+
+        let error = rt
+            .state
+            .apply_settings(id, &settings(&["spin=on", "depth=nan", "wireframe=on"]))
+            .expect_err("a number that is not one");
+        assert!(error.starts_with("depth=nan: "), "{error}");
+        assert_eq!(toggle(&rt, "spin"), Some(ControlKind::Toggle { on: true }));
+        assert_eq!(
+            toggle(&rt, "wireframe"),
+            Some(ControlKind::Toggle { on: false }),
+            "nothing after the failure is applied"
+        );
+        for bad in ["depth=inf", "nope=1", "spin=maybe"] {
+            assert!(
+                rt.state.apply_settings(id, &settings(&[bad])).is_err(),
+                "{bad}"
+            );
+        }
+
+        // An export that cannot be written is a failure too.
+        let (mut rt, id) = open("gltf-export");
+        let missing = std::env::temp_dir()
+            .join(format!("relic-no-such-dir-{}", std::process::id()))
+            .join("out.glb");
+        let error = rt
+            .state
+            .apply_settings(id, &settings(&[&format!("export={}", missing.display())]))
+            .expect_err("the folder does not exist");
+        assert!(error.contains("could not write"), "{error}");
+    }
+
+    #[test]
+    fn a_scene_owned_rig_gets_each_gesture_and_the_host_camera_gets_none_of_them() {
+        let (mut rt, id) = open("camera-rigs");
+        // Option 1 is Map.
+        click(&mut rt, &format!("{}-1", control_key(id, "rig")));
+        let host = |rt: &Runtime<AppState>| {
+            (
+                rt.state.rig.yaw.target.to_bits(),
+                rt.state.rig.distance.target.to_bits(),
+                rt.state.rig.focus.target,
+            )
+        };
+        let host_before = host(&rt);
+        type Drag = fn(&mut AppState);
+        let drags: [(&str, Drag); 3] = [
+            ("orbit", |s| s.orbit_drag(90.0, 20.0)),
+            ("pan", |s| s.pan_drag(60.0, 0.0, 1408.0, 768.0)),
+            ("zoom", |s| s.zoom_wheel(0.7)),
+        ];
+        for (name, drag) in drags {
+            let before = rt.state.camera(1.6).view_matrix();
+            drag(&mut rt.state);
+            settle(&mut rt);
+            assert!(
+                !rt.state.camera(1.6).view_matrix().abs_diff_eq(before, 1e-3),
+                "the rig never saw the {name}"
+            );
+            assert_eq!(
+                host(&rt),
+                host_before,
+                "the {name} also moved the orbit camera"
+            );
+        }
     }
 }

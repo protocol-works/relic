@@ -219,7 +219,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a file as the source, fitted onto its pad and round-tripped like the built-in scene.
 - Feature registry: `Control::text`, `open_file`, and `save_file`, `ControlInput::Text` / `File`,
   `FeatureScene::export` and `status`. `rune-embed` renders them with a text field and the system
-  file dialogs, and gains `--set CONTROL=VALUE` to operate any control from the command line.
+  file dialogs, and gains `--set CONTROL=VALUE` to operate any control from the command line; a
+  setting that cannot be applied ends the run with a non-zero status. An imported file that
+  nests its nodes more than 64 deep is refused with a status line.
 - Scene shortcuts continue past `9` with the primary modifier and a letter (`⌘A`, `⌘B`, `⌘C`;
   `Ctrl` off macOS) in `rune-embed` and `demo` (`SceneShortcut`, `SceneKind::shortcut`,
   `from_letter`).

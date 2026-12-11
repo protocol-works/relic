@@ -14,12 +14,13 @@ pub(crate) fn menu_key(scene: SceneKind) -> String {
 }
 
 /// The scene `ev` is the shortcut for: a number key, or Command (Control off macOS) with a
-/// letter. A focused text field takes its keys first, so typing and ⌘A / ⌘C in a field never
-/// get here.
-pub(crate) fn shortcut_scene(ev: &KeyEvent) -> Option<SceneKind> {
+/// letter. A focused text field takes the keys it uses first, so typing and ⌘A / ⌘C in a field
+/// never get here; the modifier letters it has no use for do, and with `typing` set they are
+/// not shortcuts either, so ⌘B in a field does not leave the scene.
+pub(crate) fn shortcut_scene(ev: &KeyEvent, typing: bool) -> Option<SceneKind> {
     match &ev.key {
         Key::Text(key) => key.parse().ok().and_then(SceneKind::from_digit),
-        Key::Command(letter) => SceneKind::from_letter(*letter),
+        Key::Command(letter) if !typing => SceneKind::from_letter(*letter),
         _ => None,
     }
 }

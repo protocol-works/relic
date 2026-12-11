@@ -199,7 +199,7 @@ impl FeatureScene for GaussianSplats {
     }
 
     fn step(&mut self, dt: f32) {
-        if self.spin && dt > 0.0 {
+        if self.spin && dt > 0.0 && dt.is_finite() {
             self.angle = (self.angle + dt * SPIN_RATE).rem_euclid(std::f32::consts::TAU);
             self.sync_preview();
         }
@@ -339,5 +339,55 @@ mod tests {
         let turned = scene.splats().expect("layer").transform;
         assert!(!turned.abs_diff_eq(still, 1e-3));
         assert!(turned.w_axis.truncate().abs_diff_eq(CENTER, 1e-6));
+    }
+
+    #[test]
+    fn the_scene_animates_only_while_spin_is_on() {
+        let mut scene = hosted();
+        let still = scene.splats().expect("layer").transform;
+        scene.step(1.0);
+        assert_eq!(
+            scene.splats().expect("layer").transform,
+            still,
+            "spin is off"
+        );
+        assert!(!scene.is_animating(), "at rest the host can stop redrawing");
+
+        scene.apply("spin", ControlInput::Toggle(true));
+        assert!(scene.is_animating(), "the host must keep redrawing");
+        scene.step(1.0);
+        let turned = scene.splats().expect("layer").transform;
+        assert_ne!(turned, still);
+
+        scene.apply("spin", ControlInput::Toggle(false));
+        assert!(!scene.is_animating());
+        scene.step(1.0);
+        assert_eq!(scene.splats().expect("layer").transform, turned);
+    }
+
+    #[test]
+    fn the_cloud_shown_is_the_one_decoded_from_the_file() {
+        let (along, around) = DENSITY_GRIDS[1];
+        let source = GaussianSplatCloud::from_splats(knot::knot_splats(KNOT_SIZE, along, around));
+        // `.splat` stores color and rotation in bytes, so the decoded cloud is close to the
+        // generated one but not identical; a cloud that skipped the codec would be identical.
+        let (decoded, bytes) = encode_and_decode(1, 1);
+        assert_eq!(bytes, source.to_splat_bytes().len());
+        assert_eq!(decoded.len(), source.len());
+        assert_ne!(
+            decoded, source,
+            "the cloud never went through the .splat codec"
+        );
+        assert_eq!(
+            decoded,
+            parse_splat(&source.to_splat_bytes()).expect("the encoder's own output parses")
+        );
+
+        let (decoded, bytes) = encode_and_decode(1, 0);
+        assert_eq!(bytes, source.to_ply_bytes().len());
+        assert_eq!(
+            decoded,
+            parse_ply_splats(&source.to_ply_bytes()).expect("the encoder's own output parses")
+        );
     }
 }

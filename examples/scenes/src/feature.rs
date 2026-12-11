@@ -452,8 +452,9 @@ pub trait FeatureScene {
         None
     }
 
-    /// Tells the scene what its host provides. Called once after construction; may build meshes
-    /// and textures, so hosts call it at startup rather than per frame.
+    /// Tells the scene what its host provides. Called after construction, and again if what the
+    /// host provides changes (a host whose splat pass fails falls back to the point preview);
+    /// may build meshes and textures, so hosts never call it per frame.
     fn configure(&mut self, host: &HostSetup<'_>) {
         let _ = host;
     }
@@ -650,11 +651,27 @@ mod tests {
                             options.len()
                         );
                     }
-                    ControlKind::Toggle { .. }
-                    | ControlKind::Action
-                    | ControlKind::Text { .. }
-                    | ControlKind::OpenFile { .. }
-                    | ControlKind::SaveFile => {}
+                    ControlKind::Text { ref value, max_len } => {
+                        assert!(max_len > 0, "{title}: {name} accepts no text");
+                        assert!(
+                            value.chars().count() <= max_len,
+                            "{title}: {name} starts longer than its limit"
+                        );
+                    }
+                    ControlKind::OpenFile { extensions } => {
+                        assert!(
+                            !extensions.is_empty(),
+                            "{title}: {name} accepts no file type"
+                        );
+                        for extension in extensions {
+                            assert!(
+                                !extension.is_empty()
+                                    && extension.chars().all(|c| c.is_ascii_alphanumeric()),
+                                "{title}: {name} lists '{extension}', not a bare extension"
+                            );
+                        }
+                    }
+                    ControlKind::Toggle { .. } | ControlKind::Action | ControlKind::SaveFile => {}
                 }
             }
         }
@@ -701,6 +718,114 @@ mod tests {
                     | ControlKind::Text { .. }
                     | ControlKind::OpenFile { .. }
                     | ControlKind::SaveFile => {}
+                }
+            }
+        }
+    }
+
+    /// Text and file controls take whatever the user types or picks: text stays one line within
+    /// the declared limit, and a path that cannot be read changes nothing but the status.
+    #[test]
+    fn hostile_text_and_unreadable_files_leave_every_scene_well_formed() {
+        let mut deck = FeatureDeck::new();
+        let long = "x".repeat(10_000);
+        for id in FeatureId::all() {
+            let title = id.info().title;
+            for control in deck.get(id).controls() {
+                let name = control.id;
+                match control.kind {
+                    ControlKind::Text { max_len, .. } => {
+                        for sent in [
+                            long.as_str(),
+                            "a\nb\u{0}c\td",
+                            "\u{1F600}\u{301}\u{5d0}",
+                            "",
+                        ] {
+                            deck.get_mut(id).apply(name, ControlInput::Text(sent));
+                            let now = deck.get(id).controls();
+                            let Some(ControlKind::Text { value, .. }) =
+                                now.iter().find(|c| c.id == name).map(|c| &c.kind)
+                            else {
+                                panic!("{title}: {name} is no longer a text field");
+                            };
+                            assert!(value.chars().count() <= max_len, "{title}: {name}");
+                            assert!(
+                                !value.chars().any(char::is_control),
+                                "{title}: {name} kept a control character from {sent:?}"
+                            );
+                        }
+                    }
+                    ControlKind::OpenFile { .. } => {
+                        let before = deck.get(id).controls();
+                        let meshes = deck.get(id).scene().meshes().len();
+                        for path in ["", "no/such/file.bin", "."] {
+                            deck.get_mut(id)
+                                .apply(name, ControlInput::File(std::path::Path::new(path)));
+                            assert!(deck.get(id).status().is_some(), "{title}: {name} is silent");
+                        }
+                        assert_eq!(deck.get(id).controls(), before, "{title}: {name}");
+                        assert_eq!(deck.get(id).scene().meshes().len(), meshes);
+                    }
+                    ControlKind::SaveFile => {
+                        assert!(
+                            deck.get(id).export("no-such-control").is_none(),
+                            "{title}: exports for a control it does not have"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_system_font_deck_sets_its_lettering_in_the_font_it_finds() {
+        let found = find_system_font().is_some();
+        let deck = FeatureDeck::with_system_font();
+        let id = FeatureId::parse("text").expect("text is registered");
+        let font = deck
+            .get(id)
+            .readouts()
+            .into_iter()
+            .find(|readout| readout.label == "Font")
+            .expect("the Text scene reports its font");
+        assert_eq!(font.value != "None", found);
+    }
+
+    /// Every transform a scene shows stays finite whatever time step a host passes.
+    #[test]
+    fn a_non_finite_or_negative_time_step_never_reaches_a_transform() {
+        // A host that draws splats and has a font, so every scene shows all it can animate.
+        let font = find_system_font();
+        let mut deck = FeatureDeck::for_host(&HostSetup {
+            draws_splats: true,
+            font: font.as_ref(),
+            ..HostSetup::default()
+        });
+        for id in FeatureId::all() {
+            let title = id.info().title;
+            // Switch every animation on.
+            for control in deck.get(id).controls() {
+                if matches!(control.kind, ControlKind::Toggle { .. }) {
+                    deck.get_mut(id)
+                        .apply(control.id, ControlInput::Toggle(true));
+                }
+            }
+            for dt in [0.1, f32::INFINITY, f32::NAN, f32::NEG_INFINITY, -1.0, 0.1] {
+                deck.get_mut(id).step(dt);
+                let feature = deck.get(id);
+                let scene = feature.scene();
+                for mesh in scene.meshes() {
+                    assert!(
+                        scene.world_matrix(mesh.node).is_finite(),
+                        "{title}: a mesh transform is not finite after step({dt})"
+                    );
+                }
+                if let Some(layer) = feature.splats() {
+                    assert!(
+                        layer.transform.is_finite(),
+                        "{title}: splats after step({dt})"
+                    );
                 }
             }
         }

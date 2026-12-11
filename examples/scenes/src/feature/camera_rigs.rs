@@ -331,4 +331,93 @@ mod tests {
             assert!(close(&before, &home), "{name} did not return home");
         }
     }
+
+    /// The scene with rig `index` selected, at home and at rest.
+    fn with_rig(index: usize) -> (CameraRigs, Camera) {
+        let mut scene = CameraRigs::new();
+        scene.apply("rig", ControlInput::Choice(index));
+        let home = scene.camera(1.6).expect("a rig camera");
+        (scene, home)
+    }
+
+    fn right_of(camera: &Camera) -> Vec3 {
+        (camera.target - camera.eye).cross(camera.up).normalize()
+    }
+
+    #[test]
+    fn every_rig_answers_each_gesture_on_its_own() {
+        let gestures = [
+            Gesture::Orbit {
+                dx: 60.0,
+                dy: -25.0,
+            },
+            Gesture::Pan {
+                dx: 30.0,
+                dy: 12.0,
+                viewport_height: 720.0,
+            },
+            Gesture::Zoom { factor: 0.85 },
+        ];
+        for (index, name) in RIG_NAMES.iter().enumerate().skip(1) {
+            for gesture in gestures {
+                let (mut scene, home) = with_rig(index);
+                assert!(scene.gesture(gesture));
+                settle(&mut scene);
+                let after = scene.camera(1.6).expect("a rig camera");
+                assert!(!close(&home, &after), "{name} ignored {gesture:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pan_drag_to_the_right_slides_the_camera_left_and_zooming_in_moves_closer() {
+        for (index, name) in RIG_NAMES.iter().enumerate().skip(1) {
+            let (mut scene, home) = with_rig(index);
+            scene.gesture(Gesture::Pan {
+                dx: 40.0,
+                dy: 0.0,
+                viewport_height: 720.0,
+            });
+            settle(&mut scene);
+            let after = scene.camera(1.6).expect("a rig camera");
+            let slide = (after.eye - home.eye).dot(right_of(&home));
+            assert!(slide < -1e-3, "{name}: the view follows the drag ({slide})");
+
+            let (mut scene, home) = with_rig(index);
+            scene.gesture(Gesture::Zoom { factor: 0.85 });
+            settle(&mut scene);
+            let after = scene.camera(1.6).expect("a rig camera");
+            let forward = (home.target - home.eye).normalize();
+            let advance = (after.eye - home.eye).dot(forward);
+            assert!(
+                advance > 1e-3,
+                "{name}: zooming in moves forward ({advance})"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_a_rig_or_going_home_discards_what_the_last_gesture_left() {
+        // Map is moved, left for another rig, and comes back at home.
+        let (mut scene, home) = with_rig(1);
+        scene.gesture(Gesture::Zoom { factor: 0.6 });
+        settle(&mut scene);
+        scene.apply("rig", ControlInput::Choice(2));
+        scene.apply("rig", ControlInput::Choice(1));
+        assert!(close(&home, &scene.camera(1.6).expect("a rig camera")));
+
+        // Fly collects a look drag until the next step; while it waits the scene is not at
+        // rest, and Home drops it.
+        let fly = RIG_NAMES.len() - 1;
+        let (mut scene, home) = with_rig(fly);
+        scene.gesture(Gesture::Orbit { dx: 80.0, dy: 0.0 });
+        assert!(
+            scene.is_animating(),
+            "a pending look still has to be applied"
+        );
+        scene.gesture(Gesture::Home);
+        assert!(!scene.is_animating());
+        settle(&mut scene);
+        assert!(close(&home, &scene.camera(1.6).expect("a rig camera")));
+    }
 }

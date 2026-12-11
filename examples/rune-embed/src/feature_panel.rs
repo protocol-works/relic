@@ -28,7 +28,18 @@ pub(crate) fn control_key(id: FeatureId, control: &str) -> String {
 #[derive(Debug, Default)]
 pub(crate) struct PanelState {
     edits: HashMap<(FeatureId, &'static str), TextEdit>,
-    notice: Option<String>,
+    notice: Option<(FeatureId, String)>,
+}
+
+impl PanelState {
+    /// What the panel last reported for scene `id`. A report belongs to the scene that was
+    /// open when it was made and is not shown on another.
+    fn notice_for(&self, id: FeatureId) -> Option<String> {
+        self.notice
+            .as_ref()
+            .filter(|(scene, _)| *scene == id)
+            .map(|(_, text)| text.clone())
+    }
 }
 
 /// The text a scene currently reports for its text control `control`.
@@ -94,7 +105,7 @@ impl AppState {
             options = options.filter(extension.to_ascii_uppercase(), &[extension.as_str()]);
         }
         tx.save_file(options, move |s: &mut Self, result, _| {
-            s.feature_ui.notice = match result {
+            let report = match result {
                 Ok(Some(path)) => Some(match std::fs::write(&path, &export.bytes) {
                     Ok(()) => format!(
                         "Saved {} ({:.1} KB)",
@@ -106,6 +117,7 @@ impl AppState {
                 Ok(None) => None,
                 Err(error) => Some(format!("No save dialog: {error}")),
             };
+            s.feature_ui.notice = report.map(|text| (id, text));
         });
     }
 
@@ -125,7 +137,7 @@ impl AppState {
         tx.open_file(options, move |s: &mut Self, result, _| match result {
             Ok(Some(path)) => s.apply_feature(id, control, ControlInput::File(&path)),
             Ok(None) => {}
-            Err(error) => s.feature_ui.notice = Some(format!("No open dialog: {error}")),
+            Err(error) => s.feature_ui.notice = Some((id, format!("No open dialog: {error}"))),
         });
     }
 }
@@ -315,7 +327,7 @@ pub(crate) fn build_feature_card(s: &AppState, id: FeatureId) -> El {
         card = card.child(control_widget(s, id, control));
     }
     // The outcome of the last file action: what the panel saved, or what the scene imported.
-    if let Some(status) = s.feature_ui.notice.clone().or_else(|| scene.status()) {
+    if let Some(status) = s.feature_ui.notice_for(id).or_else(|| scene.status()) {
         card = card.child(
             text(status)
                 .key("feature-status")
@@ -663,5 +675,78 @@ mod tests {
         assert!(rt.state.features.get(id).status().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_says_so_and_the_notice_goes_with_the_scene() {
+        let mut rt = runtime();
+        let id = open(&mut rt, "gltf-export");
+        let status = |rt: &Runtime<AppState>| rt.state.feature_ui.notice_for(id);
+
+        // A folder that does not exist cannot be written into.
+        let missing = std::env::temp_dir()
+            .join(format!("relic-panel-missing-{}", std::process::id()))
+            .join("out.glb");
+        click(&mut rt, &control_key(id, "export"));
+        rt.resolve_file_dialog(Some(missing)).expect("answer");
+        rt.frame(1.0 / 60.0);
+        let notice = status(&rt).expect("the failure is reported");
+        assert!(notice.starts_with("Could not save out.glb"), "{notice}");
+        assert!(rt.find("feature-status").is_some());
+
+        // Operating a control clears it.
+        click(&mut rt, &format!("{}-1", control_key(id, "format")));
+        assert_eq!(status(&rt), None);
+
+        // A successful save is reported, and the report does not follow into another scene.
+        let dir = std::env::temp_dir().join(format!("relic-panel-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        click(&mut rt, &control_key(id, "export"));
+        rt.resolve_file_dialog(Some(dir.join("out.gltf")))
+            .expect("answer");
+        rt.frame(1.0 / 60.0);
+        let notice = status(&rt).expect("the save is reported");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(notice.starts_with("Saved out.gltf"), "{notice}");
+
+        let text = open(&mut rt, "text");
+        assert_eq!(rt.state.feature_ui.notice_for(text), None);
+        assert!(rt.find("feature-status").is_none());
+    }
+
+    #[test]
+    fn a_choice_shows_its_hint_line() {
+        let mut rt = runtime();
+        let id = open(&mut rt, "camera-rigs");
+        let hinted = rt
+            .state
+            .features
+            .get(id)
+            .controls()
+            .into_iter()
+            .find(|c| matches!(c.kind, ControlKind::Choice { .. }) && !c.hint.is_empty())
+            .expect("the rig choice explains the selected rig");
+        let key = format!("{}-hint", control_key(id, hinted.id));
+        assert!(rt.find(&key).is_some(), "{key} is not shown");
+    }
+
+    #[test]
+    fn modifier_letters_a_text_field_does_not_use_stay_out_of_the_scene_shortcuts() {
+        let mut rt = runtime();
+        let id = open(&mut rt, "text");
+        let scene = rt.state.scene;
+        click(&mut rt, &control_key(id, "text"));
+        let letters = SceneKind::all().count().saturating_sub(9);
+        for letter in ('a'..='z').take(letters.max(3)) {
+            press(&mut rt, Key::Command(letter), true);
+            assert_eq!(
+                rt.state.scene, scene,
+                "primary modifier + {letter} left the scene"
+            );
+        }
+        // Once the field gives the keyboard back, the shortcuts work again.
+        press(&mut rt, Key::Enter, false);
+        press(&mut rt, Key::Command('b'), true);
+        assert_ne!(rt.state.scene, scene);
     }
 }

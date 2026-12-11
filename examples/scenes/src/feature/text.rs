@@ -258,7 +258,7 @@ impl FeatureScene for Typography {
     }
 
     fn step(&mut self, dt: f32) {
-        if self.is_animating() && dt > 0.0 {
+        if self.is_animating() && dt > 0.0 && dt.is_finite() {
             self.time += dt;
             self.pose_letters();
         }
@@ -497,5 +497,52 @@ mod tests {
                 max_len: MAX_TEXT_LEN
             })
         );
+    }
+
+    /// World-space size of the lettering.
+    fn lettering_size(scene: &Typography) -> Vec3 {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &(node, _) in &scene.letters {
+            let world = scene.scene.world_matrix(node);
+            let mesh = scene
+                .scene
+                .meshes()
+                .iter()
+                .find(|mesh| mesh.node == node)
+                .expect("a mesh per letter")
+                .geometry
+                .to_mesh_data();
+            for vertex in &mesh.vertices {
+                let point = world.transform_point3(Vec3::from(vertex.pos));
+                lo = lo.min(point);
+                hi = hi.max(point);
+            }
+        }
+        hi - lo
+    }
+
+    #[test]
+    fn the_depth_and_spacing_sliders_reshape_the_lettering() {
+        let Some(font) = find_system_font() else {
+            eprintln!("skipped: no system font found");
+            return;
+        };
+        let mut scene = Typography::new();
+        scene.configure(&HostSetup {
+            font: Some(&font),
+            ..HostSetup::default()
+        });
+        scene.apply("depth", ControlInput::Slider(DEPTH_RANGE.0));
+        scene.apply("spacing", ControlInput::Slider(SPACING_RANGE.0));
+        let thin = lettering_size(&scene);
+
+        scene.apply("depth", ControlInput::Slider(DEPTH_RANGE.1));
+        let deep = lettering_size(&scene);
+        assert!(deep.z > thin.z * 1.5, "depth {} -> {}", thin.z, deep.z);
+
+        scene.apply("spacing", ControlInput::Slider(SPACING_RANGE.1));
+        let wide = lettering_size(&scene);
+        assert!(wide.x > deep.x * 1.02, "width {} -> {}", deep.x, wide.x);
     }
 }
