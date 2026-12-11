@@ -49,6 +49,11 @@ software, so the result works on every GPU:
 * The file's mip levels become the texture's precomputed mip chain; a file with `levelCount = 0`
   leaves mipmap generation to the renderer.
 * `*_SRGB` formats produce sRGB textures and `*_UNORM` formats linear ones.
+* Block-compressed files also keep their original blocks (`Texture2D::compressed`). A
+  `relic-render` device created with texture compression enabled uploads them undecoded when the
+  image size is a multiple of the block size and the file has a full mip chain (or none is
+  wanted); every other case uses the RGBA8 pixels. `Texture2D::without_compressed` drops the
+  blocks, and so do `with_mip_levels` and `with_cpu_mipmaps`.
 * Cube maps, texture arrays, 3D textures, HDR formats (BC6H, ASTC HDR), and Basis Universal
   payloads return `ImageError::Unsupported`.
 

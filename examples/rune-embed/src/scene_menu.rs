@@ -1,4 +1,5 @@
-//! Floating scene menu on the left edge: every scene in the catalog, grouped, with its number key.
+//! Floating scene menu on the left edge: every scene in the catalog, grouped, with its shortcut
+//! (`1`–`9`, then the primary modifier with `A`, `B`, `C`, …).
 
 use relic_example_scenes::{SceneGroup, SceneKind};
 use relic_rune::prelude::*;
@@ -12,9 +13,23 @@ pub(crate) fn menu_key(scene: SceneKind) -> String {
     format!("tab-{}", scene.name())
 }
 
+/// The scene `ev` is the shortcut for: a number key, or Command (Control off macOS) with a
+/// letter. A focused text field takes the keys it uses first, so typing and ⌘A / ⌘C in a field
+/// never get here; the modifier letters it has no use for do, and with `typing` set they are
+/// not shortcuts either, so ⌘B in a field does not leave the scene.
+pub(crate) fn shortcut_scene(ev: &KeyEvent, typing: bool) -> Option<SceneKind> {
+    match &ev.key {
+        Key::Text(key) => key.parse().ok().and_then(SceneKind::from_digit),
+        Key::Command(letter) if !typing => SceneKind::from_letter(*letter),
+        _ => None,
+    }
+}
+
 fn menu_item(scene: SceneKind, active: bool) -> El {
     let label = scene.label();
-    let shortcut = scene.digit().map(|digit| digit.to_string());
+    let shortcut = scene
+        .shortcut()
+        .map(|shortcut| shortcut.label(cfg!(target_os = "macos")));
     let ink = if active {
         ui_color(0xffe8a3, 1.0)
     } else {
@@ -24,7 +39,7 @@ fn menu_item(scene: SceneKind, active: bool) -> El {
         .key(menu_key(scene))
         .role("button")
         .label(match &shortcut {
-            Some(digit) => format!("{label} ({digit})"),
+            Some(shortcut) => format!("{label} ({shortcut})"),
             None => label.to_string(),
         })
         .w_full()
@@ -59,8 +74,8 @@ fn menu_item(scene: SceneKind, active: bool) -> El {
                 .color(ink)
                 .grow(1.0),
         );
-    if let Some(digit) = shortcut {
-        item = item.child(keycap_pill(&digit, active));
+    if let Some(shortcut) = shortcut {
+        item = item.child(keycap_pill(&shortcut, active));
     }
     item
 }

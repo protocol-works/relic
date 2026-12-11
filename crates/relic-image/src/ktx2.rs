@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 
-use relic_core::{Texture2D, full_mip_level_count, mip_extent};
+use relic_core::{CompressedFormat, Texture2D, full_mip_level_count, mip_extent};
 
 use crate::{DecodeLimits, ImageError, KTX2_MAGIC as MAGIC};
 
@@ -128,6 +128,34 @@ impl Codec {
             Self::Bc1 { .. } | Self::Bc4 => (4, 4, 8),
             Self::Bc3 | Self::Bc5 | Self::Bc7 => (4, 4, 16),
             Self::Astc { width, height } => (width as u32, height as u32, 16),
+        }
+    }
+
+    /// The GPU block format a renderer can upload these levels as, or `None` when the payload is
+    /// not block-compressed or a GPU would decode it differently from [`decode_level`].
+    fn compressed_format(self, levels: &[Cow<'_, [u8]>]) -> Option<CompressedFormat> {
+        match self {
+            Self::Rgba8 | Self::Rgb8 => None,
+            // GPUs only have the punch-through BC1 format, which returns transparent black where
+            // the RGB variant means opaque black. Keep the blocks only when no texel does that.
+            Self::Bc1 { alpha: false } => {
+                let punch_through = levels
+                    .iter()
+                    .flat_map(|level| level.as_chunks::<8>().0)
+                    .any(|block| {
+                        let c0 = u16::from_le_bytes([block[0], block[1]]);
+                        let c1 = u16::from_le_bytes([block[2], block[3]]);
+                        let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+                        c0 <= c1 && (0..16).any(|texel| (indices >> (texel * 2)) & 3 == 3)
+                    });
+                (!punch_through).then_some(CompressedFormat::Bc1)
+            }
+            Self::Bc1 { alpha: true } => Some(CompressedFormat::Bc1),
+            Self::Bc3 => Some(CompressedFormat::Bc3),
+            Self::Bc4 => Some(CompressedFormat::Bc4),
+            Self::Bc5 => Some(CompressedFormat::Bc5),
+            Self::Bc7 => Some(CompressedFormat::Bc7),
+            Self::Astc { width, height } => CompressedFormat::astc(width, height),
         }
     }
 
@@ -260,6 +288,7 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
     let (width, height) = (container.width, container.height);
 
     let mut decoded = Vec::with_capacity(container.levels.len());
+    let mut blocks = Vec::with_capacity(container.levels.len());
     for level in 0..container.levels.len() {
         let (w, h) = mip_extent(width, height, level as u32);
         let expected = container
@@ -267,9 +296,16 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
             .level_len(w, h)
             .ok_or_else(|| err("level size overflows"))?;
         let data = container.inflate(level, expected)?;
-        let rgba =
-            decode_level(container.codec, data, w, h).ok_or_else(|| err("level size overflows"))?;
-        decoded.push(rgba);
+        // Block-compressed levels are kept for GPU upload, so they are decoded from a borrow;
+        // an uncompressed level is consumed and, for RGBA8, becomes the pixel buffer itself.
+        let rgba = if matches!(container.codec, Codec::Rgba8 | Codec::Rgb8) {
+            decode_level(container.codec, data, w, h)
+        } else {
+            let rgba = decode_level(container.codec, Cow::Borrowed(&data), w, h);
+            blocks.push(data);
+            rgba
+        };
+        decoded.push(rgba.ok_or_else(|| err("level size overflows"))?);
     }
 
     let mut decoded = decoded.into_iter();
@@ -279,7 +315,17 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
         .with_srgb(container.srgb)
         // `levelCount == 0` asks for generated mipmaps; any other count is the complete chain.
         .with_generate_mipmaps(container.declared_levels == 0);
-    texture.try_with_mip_levels(decoded).ok_or_else(invalid)
+    let texture = texture.try_with_mip_levels(decoded).ok_or_else(invalid)?;
+
+    // Keep the original blocks next to the decoded pixels so a renderer whose GPU supports the
+    // format can upload them as they are.
+    match container.codec.compressed_format(&blocks) {
+        Some(format) => Ok(texture
+            .clone()
+            .try_with_compressed(format, blocks.into_iter().map(Cow::into_owned))
+            .unwrap_or(texture)),
+        None => Ok(texture),
+    }
 }
 
 /// Decodes one uncompressed level (`data.len() == codec.level_len(width, height)`) to RGBA8.
