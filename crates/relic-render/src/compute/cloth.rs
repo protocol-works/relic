@@ -974,6 +974,9 @@ impl GpuSpringCloth {
 
     /// Synchronizes all `PhysicsShape::TriMesh` and primitive (`Sphere`, `Box`, `Capsule`) rigid
     /// bodies from `world`.
+    ///
+    /// The `TriMesh` meshes of the last sync stay alive until the next call or
+    /// [`Self::clear_colliders`], even if `world` is dropped first.
     pub fn sync_physics_world(
         &mut self,
         device: &wgpu::Device,
