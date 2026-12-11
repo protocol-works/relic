@@ -98,8 +98,10 @@ pub use mesh::{
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
-    BloomConfig, EffectComposer, MAX_BLOOM_MIPS, OUTLINE_MASK_FORMAT, OutlineConfig,
-    OutlineMaskPipeline, PostProcessConfig, SsaoConfig, ToneMapping,
+    BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer,
+    MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS,
+    OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig, SmaaConfig,
+    SsaoConfig, SsrConfig, SsrSurfacePipeline, ToneMapping,
 };
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};

@@ -88,7 +88,11 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fi
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fire-cannon --ui-snap target/physics-t3.png --at 3.0
 
 cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png
+cargo run -p relic-example-demo -- --scene studio --snap target/demo-postfx.png --contact-shadows --ssr --smaa --bokeh 9
 ```
+
+`demo` turns on the opt-in post-processing stages with `--contact-shadows`, `--ssr`, `--smaa` and
+`--bokeh FOCUS_DISTANCE` (the focus distance in world units).
 
 On `rune-embed`, `--ui-snap` captures the whole window (HUD and 3D) and `--snap` only the 3D
 viewport. On `minimal_view` and any plain `App::with_relic()` binary, `--snap` is Rune's own

@@ -21,6 +21,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
   pass always shade unculled.
 
+### Added — Lazy Contact Shadows, SSR, Depth of Field & SMAA
+
+- `EffectComposer` gains four opt-in stages, each off by default in `PostProcessConfig`. A stage
+  compiles its pipelines and allocates its render targets only once enabled and frees the targets
+  when disabled, so a config that never enables one costs no VRAM and no passes. All four keep
+  `wgpu::Features::empty()`.
+  - `ContactShadowConfig` (`with_contact_shadows`): a short screen-space depth raymarch toward the
+    key light for the crevice shadows a shadow-map texel misses. `Renderer` supplies the scene's
+    primary directional light unless its intensity is zero; standalone composers call
+    `set_contact_shadow_light`.
+  - `SsrConfig` (`with_ssr`): Hi-Z raymarched reflections, blurred by roughness through an HDR
+    color pyramid and faded to the existing image-based specular at screen edges and above
+    `max_roughness`. Receivers are opaque instanced meshes (`SsrSurfacePipeline` prepass, using
+    per-instance roughness and metallic); skinned, vertex-animated and custom-shader geometry is
+    reflected but does not reflect.
+  - `BokehConfig` (`with_bokeh`): thin-lens depth of field from `focus_distance`, `focal_length`,
+    `aperture_fstop` and `max_blur`, gathered at half resolution without bleeding a blurred
+    background onto in-focus foreground.
+  - `SmaaConfig` (`with_smaa`): SMAA 1× (luma edges, analytic coverage weights, neighborhood
+    blend) replacing FXAA while enabled. Diagonal and corner pattern refinement is not included.
+- `examples/demo`: `--contact-shadows`, `--ssr`, `--bokeh FOCUS_DISTANCE` and `--smaa`.
+
+### Changed — `PostProcessConfig` Fields (Breaking)
+
+- `PostProcessConfig` has four new public fields (`contact_shadows`, `ssr`, `bokeh`, `smaa`); code
+  building it with a struct literal must add them or switch to `PostProcessConfig::new()` and the
+  `with_*` builders.
+
 ### Changed — Physics Step & Splat Sort Performance
 
 - `relic-physics` (`PhysicsWorld::step`): the contact velocity solver keeps each contact
