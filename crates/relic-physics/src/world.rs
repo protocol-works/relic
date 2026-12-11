@@ -8,10 +8,11 @@ use glam::{Mat3, Quat, Vec3};
 use relic_core::{Aabb, MeshData, Ray, Scene};
 
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
+use crate::broadphase::{BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune};
 use crate::bvh::TriMeshBvh;
 use crate::collide::{
-    BROADPHASE_AABB_MARGIN, BroadphaseProxy, ContactManifold, ShapeQueryRef, TriContactScratch,
-    collide_shapes_into, collide_shapes_into_with_scratch, sweep_and_prune,
+    ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into,
+    collide_shapes_into_with_scratch,
 };
 use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
 use crate::query::{

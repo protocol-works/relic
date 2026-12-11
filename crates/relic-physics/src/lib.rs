@@ -50,6 +50,7 @@
 #![warn(missing_docs)]
 
 pub mod body;
+mod broadphase;
 pub mod bvh;
 pub mod collide;
 pub mod controls;
