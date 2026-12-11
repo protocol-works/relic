@@ -106,7 +106,7 @@ fn random_cloud(count: i32) -> GaussianSplatCloud {
     GaussianSplatCloud::from_splats(
         (0..count)
             .map(|i| {
-                let unit = |salt| hash(i, salt) * 2.0 - 1.0;
+                let unit = |channel| hash(i, channel) * 2.0 - 1.0;
                 let position = Vec3::new(unit(1), unit(2) * 0.6, unit(3)) * 1.4;
                 let scale = Vec3::new(0.02 + 0.08 * hash(i, 4), 0.02, 0.01 + 0.04 * hash(i, 5));
                 let rotation =
