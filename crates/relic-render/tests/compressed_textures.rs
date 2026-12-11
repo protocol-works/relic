@@ -9,7 +9,7 @@ use relic_core::{
 };
 use relic_image::decode_ktx2;
 use relic_render::{
-    BlitPass, GpuContext, GpuTexture2D, MipGenerator, OffscreenTarget, Renderer,
+    BlitPass, GpuContext, GpuTexture2D, GpuTextureDesc, MipGenerator, OffscreenTarget, Renderer,
     TEXTURE_COMPRESSION_FEATURES, TargetFormats, supported_texture_compression,
     supports_compressed_format,
 };
@@ -260,6 +260,12 @@ fn textures_fall_back_to_rgba8_whenever_blocks_cannot_be_used() {
         supports_compressed_format(&gpu.device, CompressedFormat::Bc3)
     );
 
+    // A rebuilt mip chain replaces the one the blocks hold, so the blocks are not used.
+    let rebuilt = texture.clone().with_cpu_mipmaps();
+    let uploaded = mips.upload(&gpu.device, &gpu.queue, "rebuilt", &rebuilt);
+    assert_eq!(uploaded.compressed_format(), None);
+    assert_eq!(uploaded.mip_level_count(), 9);
+
     // Dropping the blocks always selects RGBA8.
     let uploaded = mips.upload(
         &gpu.device,
@@ -268,6 +274,160 @@ fn textures_fall_back_to_rgba8_whenever_blocks_cannot_be_used() {
         &texture.without_compressed(),
     );
     assert_eq!(uploaded.compressed_format(), None);
+}
+
+/// One block of zeros as a single-level texture in `format`.
+fn one_block(format: CompressedFormat, srgb: bool) -> Texture2D {
+    let (w, h) = format.block_dimensions();
+    Texture2D::from_rgba8(w, h, vec![0; (w * h * 4) as usize])
+        .with_srgb(srgb)
+        .with_generate_mipmaps(false)
+        .try_with_compressed(format, [vec![0_u8; format.block_bytes()]])
+        .expect("one block")
+}
+
+#[test]
+fn every_block_format_uploads_as_its_own_gpu_format_and_color_space() {
+    use wgpu::TextureFormat as F;
+    use wgpu::{AstcBlock, AstcChannel};
+
+    let Some(gpu) = compression_gpu() else { return };
+    let mips = MipGenerator::new();
+    let astc = |w, h| CompressedFormat::astc(w, h).expect("footprint");
+    let cases = [
+        (CompressedFormat::Bc1, false, F::Bc1RgbaUnorm),
+        (CompressedFormat::Bc1, true, F::Bc1RgbaUnormSrgb),
+        (CompressedFormat::Bc3, false, F::Bc3RgbaUnorm),
+        (CompressedFormat::Bc3, true, F::Bc3RgbaUnormSrgb),
+        (CompressedFormat::Bc4, false, F::Bc4RUnorm),
+        (CompressedFormat::Bc5, false, F::Bc5RgUnorm),
+        (CompressedFormat::Bc7, false, F::Bc7RgbaUnorm),
+        (CompressedFormat::Bc7, true, F::Bc7RgbaUnormSrgb),
+        (
+            astc(4, 4),
+            false,
+            F::Astc {
+                block: AstcBlock::B4x4,
+                channel: AstcChannel::Unorm,
+            },
+        ),
+        (
+            astc(8, 6),
+            true,
+            F::Astc {
+                block: AstcBlock::B8x6,
+                channel: AstcChannel::UnormSrgb,
+            },
+        ),
+        (
+            astc(12, 10),
+            true,
+            F::Astc {
+                block: AstcBlock::B12x10,
+                channel: AstcChannel::UnormSrgb,
+            },
+        ),
+    ];
+    for (format, srgb, expected) in cases {
+        if !supports_compressed_format(&gpu.device, format) {
+            eprintln!("skipping {format:?}: the adapter lacks its family");
+            continue;
+        }
+        let uploaded = mips.upload(&gpu.device, &gpu.queue, "block", &one_block(format, srgb));
+        assert_eq!(uploaded.compressed_format(), Some(format), "{format:?}");
+        assert_eq!(uploaded.format(), expected, "{format:?} srgb={srgb}");
+    }
+
+    // BC4 and BC5 have no sRGB variant. Sampling their blocks as linear would not match the
+    // RGBA8 pixels of a texture flagged sRGB, so such a texture keeps the pixels.
+    for format in [CompressedFormat::Bc4, CompressedFormat::Bc5] {
+        let uploaded = mips.upload(&gpu.device, &gpu.queue, "srgb", &one_block(format, true));
+        assert_eq!(uploaded.compressed_format(), None, "{format:?}");
+        assert_eq!(uploaded.format(), F::Rgba8UnormSrgb, "{format:?}");
+    }
+    gpu.queue.submit([]);
+}
+
+#[test]
+fn a_device_with_one_compression_family_keeps_the_other_familys_textures_decoded() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let options = wgpu::RequestAdapterOptions::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else {
+        eprintln!("skipping GPU test: no adapter");
+        return;
+    };
+    let bc = one_block(CompressedFormat::Bc3, true);
+    let astc = one_block(CompressedFormat::astc(4, 4).expect("footprint"), true);
+    for (feature, bc_kept, astc_kept) in [
+        (wgpu::Features::TEXTURE_COMPRESSION_BC, true, false),
+        (wgpu::Features::TEXTURE_COMPRESSION_ASTC, false, true),
+    ] {
+        if !adapter.features().contains(feature) {
+            eprintln!("skipping {feature:?}: not offered by the adapter");
+            continue;
+        }
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features: feature,
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&descriptor)) else {
+            eprintln!("skipping {feature:?}: device request failed");
+            continue;
+        };
+        let mips = MipGenerator::new();
+        let uploaded = mips.upload(&device, &queue, "bc", &bc);
+        assert_eq!(
+            uploaded.compressed_format().is_some(),
+            bc_kept,
+            "{feature:?}"
+        );
+        let uploaded = mips.upload(&device, &queue, "astc", &astc);
+        assert_eq!(
+            uploaded.compressed_format().is_some(),
+            astc_kept,
+            "{feature:?}"
+        );
+        queue.submit([]);
+    }
+}
+
+#[test]
+fn compressed_levels_built_for_another_image_size_are_not_uploaded() {
+    let Some(gpu) = compression_gpu() else { return };
+    let format = [
+        CompressedFormat::Bc3,
+        CompressedFormat::astc(4, 4).expect("footprint"),
+    ]
+    .into_iter()
+    .find(|format| supports_compressed_format(&gpu.device, *format));
+    let Some(format) = format else {
+        eprintln!("skipping: adapter has no texture compression");
+        return;
+    };
+    // An 8 x 8 chain and a 16 x 4 chain both start with 64 bytes, then differ.
+    let square = Texture2D::from_rgba8(8, 8, vec![0; 8 * 8 * 4])
+        .try_with_compressed(
+            format,
+            [vec![0_u8; 64], vec![0; 16], vec![0; 16], vec![0; 16]],
+        )
+        .expect("8 x 8 chain");
+    let wide = Texture2D::from_rgba8(16, 4, vec![0; 16 * 4 * 4])
+        .try_with_compressed(
+            format,
+            [vec![0_u8; 64], vec![0; 32], vec![0; 16], vec![0; 16]],
+        )
+        .expect("16 x 4 chain");
+    let upload = |width, height, texture: &Texture2D| {
+        let desc = GpuTextureDesc::new(width, height, true).with_mip_level_count(4);
+        let compressed = texture.compressed().expect("blocks");
+        GpuTexture2D::from_compressed(&gpu.device, &gpu.queue, desc, compressed).is_some()
+    };
+    assert!(upload(8, 8, &square));
+    assert!(upload(16, 4, &wide));
+    assert!(!upload(16, 4, &square));
+    assert!(!upload(8, 8, &wide));
+    gpu.queue.submit([]);
 }
 
 #[test]

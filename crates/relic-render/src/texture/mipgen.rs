@@ -219,8 +219,11 @@ impl MipGenerator {
     ///
     /// A texture carrying block-compressed levels ([`Texture2D::compressed`]) is uploaded
     /// compressed when the device supports the format, the image size is a multiple of the block
-    /// size, and the compressed chain has at least as many levels as the RGBA8 path would
-    /// produce. Otherwise its RGBA8 pixels are uploaded, so the result looks the same either way.
+    /// size, the format has a variant for the texture's color space, and the compressed chain has
+    /// at least as many levels as the RGBA8 path would produce. Otherwise its RGBA8 pixels are
+    /// uploaded. The two paths show the same image as long as the blocks and the pixels do,
+    /// which is the caller's responsibility in [`Texture2D::try_with_compressed`] and holds for
+    /// textures decoded from KTX2 files.
     pub fn upload(
         &self,
         device: &wgpu::Device,

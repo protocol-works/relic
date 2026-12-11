@@ -449,7 +449,11 @@ impl Texture2D {
         self.srgb = srgb;
         self.content_id = next_content_id();
         if rebuild {
-            self.with_cpu_mipmaps()
+            // The blocks do not depend on the flag, so they survive the rebuild.
+            let compressed = self.compressed.take();
+            let mut rebuilt = self.with_cpu_mipmaps();
+            rebuilt.compressed = compressed;
+            rebuilt
         } else {
             self
         }
@@ -461,6 +465,10 @@ impl Texture2D {
     /// Returns `None` when a level has the wrong byte count or more levels are supplied than a
     /// full chain down to `1 × 1` holds. A shorter chain is valid: the renderer then samples no
     /// level beyond the last one supplied. An empty iterator removes any stored chain.
+    ///
+    /// Any block-compressed levels ([`Self::compressed`]) are dropped, because they hold the
+    /// previous mip chain and a renderer would prefer them over the levels supplied here.
+    /// Attach them again afterwards with [`Self::try_with_compressed`] if they match.
     pub fn try_with_mip_levels<I, L>(mut self, levels: I) -> Option<Self>
     where
         I: IntoIterator<Item = L>,
@@ -481,12 +489,14 @@ impl Texture2D {
         }
         self.mips = Arc::from(stored);
         self.mips_from_cpu_filter = false;
+        self.compressed = None;
         self.content_id = next_content_id();
         Some(self)
     }
 
-    /// Supplies precomputed mip levels like [`Self::try_with_mip_levels`], keeping the texture
-    /// unchanged (apart from a fresh [`Self::content_id`]) when the levels are invalid.
+    /// Supplies precomputed mip levels like [`Self::try_with_mip_levels`] (dropping any
+    /// block-compressed levels), keeping the texture unchanged (apart from a fresh
+    /// [`Self::content_id`]) when the levels are invalid.
     #[must_use]
     pub fn with_mip_levels<I, L>(self, levels: I) -> Self
     where
@@ -507,7 +517,8 @@ impl Texture2D {
     /// A renderer whose device supports `format` uploads these blocks as they are, which keeps
     /// the texture compressed in GPU memory; every other renderer uses the RGBA8 pixels. The
     /// caller is responsible for both representations showing the same image and for supplying
-    /// as many compressed levels as the RGBA8 mip chain has.
+    /// as many compressed levels as the RGBA8 mip chain has. Call this after the mip builders:
+    /// [`Self::with_mip_levels`] and [`Self::with_cpu_mipmaps`] drop the blocks again.
     ///
     /// Returns `None` when the levels do not fit the texture (see [`CompressedTexture::try_new`]).
     pub fn try_with_compressed<I, L>(mut self, format: CompressedFormat, levels: I) -> Option<Self>
@@ -526,8 +537,8 @@ impl Texture2D {
     }
 
     /// Drops any block-compressed levels, keeping only the RGBA8 pixels, and refreshes
-    /// [`Self::content_id`]. Use it to halve a texture's CPU footprint when it will never be
-    /// uploaded compressed.
+    /// [`Self::content_id`]. Use it to save CPU memory when the texture will never be uploaded
+    /// compressed: next to RGBA8 the blocks add a quarter for BC3 / BC7 and an eighth for BC1.
     #[must_use]
     pub fn without_compressed(mut self) -> Self {
         self.compressed = None;
@@ -542,6 +553,9 @@ impl Texture2D {
     /// The result does not depend on the GPU or its driver; use it where reproducible mips
     /// matter or to avoid GPU mip generation on upload. The renderer's own generator applies the
     /// same filter and agrees to within rounding.
+    ///
+    /// Any block-compressed levels ([`Self::compressed`]) are dropped, because they hold a
+    /// different mip chain that a renderer would prefer over this one.
     #[must_use]
     pub fn with_cpu_mipmaps(mut self) -> Self {
         let count = full_mip_level_count(self.width, self.height);
@@ -556,6 +570,7 @@ impl Texture2D {
         }
         self.mips = Arc::from(levels);
         self.mips_from_cpu_filter = true;
+        self.compressed = None;
         self.content_id = next_content_id();
         self
     }
@@ -892,6 +907,90 @@ mod tests {
 
         let solid = Texture2D::solid_rgba8([1, 2, 3, 4], true).with_cpu_mipmaps();
         assert_eq!(solid.mip_level_count(), 1);
+    }
+
+    #[test]
+    fn replacing_the_mip_chain_drops_blocks_that_no_longer_match_it() {
+        // A renderer prefers the blocks, so blocks left over from an older chain would hide the
+        // new levels on exactly the devices that support them.
+        let levels = [vec![1_u8; 32], vec![2; 16], vec![3; 16], vec![4; 16]];
+        let tex = Texture2D::from_rgba8(8, 4, vec![9; 8 * 4 * 4])
+            .try_with_compressed(CompressedFormat::Bc3, levels)
+            .expect("valid chain");
+        assert!(tex.compressed().is_some());
+        assert!(tex.clone().with_cpu_mipmaps().compressed().is_none());
+        assert!(
+            tex.clone()
+                .with_mip_levels([vec![0_u8; 4 * 2 * 4]])
+                .compressed()
+                .is_none()
+        );
+        // An invalid chain leaves the texture, blocks included, as it was.
+        assert!(
+            tex.clone()
+                .with_mip_levels([vec![0_u8; 3]])
+                .compressed()
+                .is_some()
+        );
+        // Flags that do not touch the pixels keep the blocks, also when the sRGB flag rebuilds a
+        // CPU-filtered chain underneath them.
+        assert!(tex.clone().with_srgb(false).compressed().is_some());
+        assert!(tex.clone().with_anisotropy(8).compressed().is_some());
+        let cpu_chain = Texture2D::from_rgba8(8, 4, vec![9; 8 * 4 * 4])
+            .with_cpu_mipmaps()
+            .try_with_compressed(CompressedFormat::Bc3, [vec![1_u8; 32]])
+            .expect("valid chain");
+        assert!(cpu_chain.with_srgb(false).compressed().is_some());
+    }
+
+    #[test]
+    fn compressed_levels_reject_sizes_and_footprints_no_gpu_format_has() {
+        // Sizes that overflow the byte count saturate instead of wrapping to a small number.
+        assert_eq!(
+            CompressedFormat::Bc3.level_byte_len(u32::MAX, u32::MAX),
+            usize::MAX
+        );
+        let none = |format, width, height| {
+            CompressedTexture::try_new(format, width, height, [Vec::<u8>::new()]).is_none()
+        };
+        assert!(none(CompressedFormat::Bc3, u32::MAX, u32::MAX));
+        // An empty image has an empty level 0, which must not pass for a valid one.
+        assert!(none(CompressedFormat::Bc3, 0, 4));
+        assert!(none(CompressedFormat::Bc3, 4, 0));
+
+        // The variant's fields are public, so footprints `astc` refuses can still be written.
+        let zero = CompressedFormat::Astc {
+            block_width: 0,
+            block_height: 0,
+        };
+        let odd = CompressedFormat::Astc {
+            block_width: 7,
+            block_height: 7,
+        };
+        assert!(!zero.is_valid() && !odd.is_valid());
+        assert!(CompressedFormat::Bc1.is_valid());
+        assert!(CompressedFormat::astc(12, 12).is_some_and(CompressedFormat::is_valid));
+        assert_eq!(zero.level_byte_len(4, 4), 0);
+        assert!(none(zero, 4, 4));
+        assert!(CompressedTexture::try_new(odd, 7, 7, [vec![0_u8; 16]]).is_none());
+
+        // The image size and the format are part of the payload's identity.
+        let levels = [vec![7_u8; 32]];
+        let wide = CompressedTexture::try_new(CompressedFormat::Bc3, 8, 4, levels.clone());
+        let tall = CompressedTexture::try_new(CompressedFormat::Bc3, 4, 8, levels.clone());
+        let bc7 = CompressedTexture::try_new(CompressedFormat::Bc7, 8, 4, levels.clone());
+        let wide = wide.expect("8 x 4");
+        assert_eq!((wide.width(), wide.height()), (8, 4));
+        assert_ne!(Some(&wide), tall.as_ref());
+        assert_ne!(Some(&wide), bc7.as_ref());
+        let base = Texture2D::from_rgba8(8, 4, vec![9; 8 * 4 * 4]);
+        assert_ne!(
+            base.clone()
+                .try_with_compressed(CompressedFormat::Bc3, levels.clone()),
+            base.clone()
+                .try_with_compressed(CompressedFormat::Bc7, levels.clone()),
+            "the same bytes mean different pixels in another format"
+        );
     }
 
     #[test]

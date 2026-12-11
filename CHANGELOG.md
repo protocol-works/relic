@@ -149,8 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quarter of the GPU memory of RGBA8 for BC3 / BC7 and an eighth for BC1. Nothing is required:
   existing constructors still request `wgpu::Features::empty()`, and a device without the feature,
   an image size that is not a multiple of the block size, or a compressed chain with fewer mip
-  levels than the RGBA8 path would produce all fall back to the RGBA8 pixels, which look the
-  same. `Texture2D::without_compressed` drops the blocks to save CPU memory.
+  levels than the RGBA8 path would produce all fall back to the RGBA8 pixels, as does BC4 / BC5
+  on a texture flagged sRGB. For a decoded KTX2 file the two paths differ by at most 2/255.
+  `with_mip_levels` and `with_cpu_mipmaps` drop the blocks, since they replace the chain the
+  blocks hold. `Texture2D::without_compressed` drops them to save CPU memory.
 
 ### Added — KTX2 Texture Containers (`relic-image` `ktx2` Feature)
 

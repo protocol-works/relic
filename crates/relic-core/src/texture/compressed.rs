@@ -23,7 +23,9 @@ pub enum CompressedFormat {
     /// BC7: high-quality RGBA, `4 × 4` texels in 16 bytes.
     Bc7,
     /// ASTC LDR with a `block_width × block_height` footprint in 16 bytes. Build it with
-    /// [`CompressedFormat::astc`], which only accepts the fourteen standard 2D footprints.
+    /// [`CompressedFormat::astc`], which only accepts the fourteen standard 2D footprints. A
+    /// value built directly with another footprint is rejected by
+    /// [`CompressedTexture::try_new`].
     Astc {
         /// Block width in texels.
         block_width: u8,
@@ -85,6 +87,19 @@ impl CompressedFormat {
         }
     }
 
+    /// Whether the format can describe a texture: always, except for an [`Self::Astc`] value
+    /// built directly with a footprint that is not one of the fourteen standard ones.
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::Astc {
+                block_width,
+                block_height,
+            } => Self::astc(block_width, block_height).is_some(),
+            Self::Bc1 | Self::Bc3 | Self::Bc4 | Self::Bc5 | Self::Bc7 => true,
+        }
+    }
+
     /// Block footprint `(width, height)` in texels.
     #[inline]
     pub const fn block_dimensions(self) -> (u32, u32) {
@@ -107,11 +122,17 @@ impl CompressedFormat {
     }
 
     /// Byte length of a `width × height` image in this format (partial blocks at the right and
-    /// bottom edges are stored whole).
+    /// bottom edges are stored whole). Saturates at `usize::MAX` for sizes no buffer can hold,
+    /// and is `0` for a format that is not [`Self::is_valid`].
     #[inline]
     pub const fn level_byte_len(self, width: u32, height: u32) -> usize {
         let (bw, bh) = self.block_dimensions();
-        (width.div_ceil(bw) as usize) * (height.div_ceil(bh) as usize) * self.block_bytes()
+        if bw == 0 || bh == 0 {
+            return 0;
+        }
+        (width.div_ceil(bw) as usize)
+            .saturating_mul(height.div_ceil(bh) as usize)
+            .saturating_mul(self.block_bytes())
     }
 }
 
@@ -119,15 +140,17 @@ impl CompressedFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompressedTexture {
     format: CompressedFormat,
+    width: u32,
+    height: u32,
     levels: Arc<[Arc<[u8]>]>,
 }
 
 impl CompressedTexture {
     /// Wraps the compressed levels of a `width × height` image, level `0` first.
     ///
-    /// Returns `None` when no level is supplied, more levels are supplied than a full chain down
-    /// to `1 × 1` holds, or a level's byte count is not
-    /// [`CompressedFormat::level_byte_len`] of its [`mip_extent`].
+    /// Returns `None` when the image is empty, `format` is not [`CompressedFormat::is_valid`], no
+    /// level is supplied, more levels are supplied than a full chain down to `1 × 1` holds, or a
+    /// level's byte count is not [`CompressedFormat::level_byte_len`] of its [`mip_extent`].
     pub fn try_new<I, L>(
         format: CompressedFormat,
         width: u32,
@@ -138,7 +161,7 @@ impl CompressedTexture {
         I: IntoIterator<Item = L>,
         L: Into<Vec<u8>>,
     {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !format.is_valid() {
             return None;
         }
         let max_levels = full_mip_level_count(width, height);
@@ -159,6 +182,8 @@ impl CompressedTexture {
         }
         Some(Self {
             format,
+            width,
+            height,
             levels: Arc::from(stored),
         })
     }
@@ -167,6 +192,18 @@ impl CompressedTexture {
     #[inline]
     pub fn format(&self) -> CompressedFormat {
         self.format
+    }
+
+    /// Width in texels of the image the levels were built for.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in texels of the image the levels were built for.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
     }
 
     /// Number of stored levels (`>= 1`).
@@ -189,6 +226,7 @@ impl CompressedTexture {
     /// Whether `self` and `other` share storage or hold equal bytes.
     pub(super) fn same_content(&self, other: &Self) -> bool {
         self.format == other.format
+            && (self.width, self.height) == (other.width, other.height)
             && (Arc::ptr_eq(&self.levels, &other.levels) || self.levels[..] == other.levels[..])
     }
 }

@@ -32,7 +32,8 @@ pub fn supports_compressed_format(device: &wgpu::Device, format: CompressedForma
     device.features().contains(needed)
 }
 
-/// Maps a core block format to its `wgpu` texture format.
+/// Maps a core block format to its `wgpu` texture format, or `None` when no format samples the
+/// blocks the way the RGBA8 fallback would be sampled.
 fn wgpu_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureFormat> {
     use wgpu::TextureFormat as F;
     Some(match (format, srgb) {
@@ -40,9 +41,10 @@ fn wgpu_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureForm
         (CompressedFormat::Bc1, true) => F::Bc1RgbaUnormSrgb,
         (CompressedFormat::Bc3, false) => F::Bc3RgbaUnorm,
         (CompressedFormat::Bc3, true) => F::Bc3RgbaUnormSrgb,
-        // The single- and dual-channel formats have no sRGB variant.
-        (CompressedFormat::Bc4, _) => F::Bc4RUnorm,
-        (CompressedFormat::Bc5, _) => F::Bc5RgUnorm,
+        // The single- and dual-channel formats have no sRGB variant, so a texture flagged sRGB
+        // keeps its RGBA8 pixels, which do get decoded.
+        (CompressedFormat::Bc4, false) => F::Bc4RUnorm,
+        (CompressedFormat::Bc5, false) => F::Bc5RgUnorm,
         (CompressedFormat::Bc7, false) => F::Bc7RgbaUnorm,
         (CompressedFormat::Bc7, true) => F::Bc7RgbaUnormSrgb,
         (
@@ -96,7 +98,9 @@ impl GpuTexture2D {
     ///   ([`supports_compressed_format`]);
     /// * the image size is not a multiple of the block size (required by WebGPU for compressed
     ///   textures);
-    /// * the levels do not match `desc`'s dimensions.
+    /// * the levels were built for another image size than `desc`'s
+    ///   ([`CompressedTexture::width`] / [`CompressedTexture::height`]);
+    /// * the format has no variant for `desc.srgb` (BC4 and BC5 are linear only).
     pub fn from_compressed(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -111,7 +115,7 @@ impl GpuTexture2D {
             || !width.is_multiple_of(block_w)
             || !height.is_multiple_of(block_h)
             || !supports_compressed_format(device, format)
-            || compressed.level(0)?.len() != format.level_byte_len(width, height)
+            || (compressed.width(), compressed.height()) != (width, height)
         {
             return None;
         }

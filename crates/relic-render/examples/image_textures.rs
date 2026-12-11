@@ -6,8 +6,13 @@
 //! the file's blocks directly instead of decoded pixels. Pass `--decoded` to force RGBA8.
 //!
 //! ```bash
-//! cargo run -p relic-render --example image_textures --release -- --out target/image-textures.png
+//! cargo run -p relic-render --example image_textures --release -- --decoded --out target/decoded.png
+//! cargo run -p relic-render --example image_textures --release -- --out target/compressed.png
 //! ```
+//!
+//! `demo/image-textures.png` is the `--decoded` frame. `demo/compressed-texture-upload.png` is
+//! the compressed frame stacked on top of the `--decoded` frame; the two differ by at most
+//! 2/255.
 
 #![forbid(unsafe_code)]
 

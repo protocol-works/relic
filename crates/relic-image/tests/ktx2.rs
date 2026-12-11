@@ -694,6 +694,17 @@ fn block_compressed_files_keep_their_blocks_for_gpu_upload() {
         kept(VK_BC1_RGBA_SRGB, (4, 4), &three_color),
         (Some(CompressedFormat::Bc1), vec![0, 0, 0, 0])
     );
+    // Equal endpoints are three-color mode too, and one texel using the index is enough.
+    let equal_endpoints = [0x10, 0x00, 0x10, 0x00, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(
+        kept(VK_BC1_RGB_SRGB, (4, 4), &equal_endpoints),
+        (None, vec![0, 0, 0, 255])
+    );
+    let last_texel_only = [0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0xc0];
+    assert_eq!(
+        kept(VK_BC1_RGB_SRGB, (4, 4), &last_texel_only),
+        (None, vec![0, 0, 0, 255])
+    );
     // Four-color blocks decode the same everywhere and are kept.
     let four_color = [0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
     assert_eq!(
