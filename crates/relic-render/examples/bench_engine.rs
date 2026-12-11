@@ -881,6 +881,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         RETINA_WIDTH, RETINA_HEIGHT
     );
 
+    // `--cpu-only` skips every GPU workload, for quick physics and raycast iterations.
+    let cpu_only = std::env::args().any(|arg| arg == "--cpu-only");
+
     #[cfg(feature = "compute")]
     let gpu_res = GpuContext::headless_compute();
     #[cfg(not(feature = "compute"))]
@@ -888,6 +891,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut splat_report = None;
     match gpu_res {
+        Ok(_) if cpu_only => println!("GPU benchmarks skipped: --cpu-only"),
         Ok(gpu) => {
             let info = gpu.adapter.get_info();
             println!(
