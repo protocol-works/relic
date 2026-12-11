@@ -8,10 +8,11 @@ use glam::{Mat3, Quat, Vec3};
 use relic_core::{Aabb, MeshData, Ray, Scene};
 
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
+use crate::broadphase::{BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune};
 use crate::bvh::TriMeshBvh;
 use crate::collide::{
-    BROADPHASE_AABB_MARGIN, BroadphaseProxy, ContactManifold, ShapeQueryRef, TriContactScratch,
-    collide_shapes_into, collide_shapes_into_with_scratch, sweep_and_prune,
+    ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into,
+    collide_shapes_into_with_scratch,
 };
 use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
 use crate::query::{
@@ -19,7 +20,7 @@ use crate::query::{
     sweep_sphere_shape,
 };
 use crate::solver::{
-    BodyArenaAccess, PreparedManifold, SolverVelBody, WarmStartCache, pre_step_contacts_into,
+    BodyArenaAccess, PreparedContacts, SolverVelBody, WarmStartCache, pre_step_contacts_into,
     propagate_wake_across_links_with_scratch, refresh_warm_cache,
     solve_contacts_position_iteration, solve_contacts_velocity_iteration,
     update_island_sleeping_with_scratch,
@@ -222,7 +223,7 @@ struct PhysicsScratch {
     contact_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     vel_bodies: Vec<SolverVelBody>,
-    prepared_contacts: Vec<PreparedManifold>,
+    prepared_contacts: PreparedContacts,
     uf_parent: Vec<usize>,
     uf_awake_dynamic: Vec<bool>,
     uf_island_can_sleep: Vec<bool>,

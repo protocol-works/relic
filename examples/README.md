@@ -61,7 +61,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 
 | Example | Shows |
 | --- | --- |
-| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH and splats. Takes no `--out`; add `--features compute` |
+| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH and splats. Takes no `--out`; add `--features compute`, and `-- --cpu-only` for just physics and raycasts |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |

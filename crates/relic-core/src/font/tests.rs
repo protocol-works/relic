@@ -744,12 +744,12 @@ fn corrupted_fonts_never_panic() {
         let pristine = builder.build();
         for round in 0..1500_i32 {
             let mut data = pristine.clone();
-            let salt = variant as i32 * 7919;
-            let flips = 1 + (hash(round, salt) * 4.0) as usize;
+            let channel = variant as i32 * 7919;
+            let flips = 1 + (hash(round, channel) * 4.0) as usize;
             for flip in 0..flips {
                 let seed = round * 31 + flip as i32;
-                let at = (hash(seed, salt + 1) * data.len() as f32) as usize % data.len();
-                data[at] = (hash(seed, salt + 2) * 256.0) as u8;
+                let at = (hash(seed, channel + 1) * data.len() as f32) as usize % data.len();
+                data[at] = (hash(seed, channel + 2) * 256.0) as u8;
             }
             if let Ok(font) = Font::from_bytes(data) {
                 exercise(&font);

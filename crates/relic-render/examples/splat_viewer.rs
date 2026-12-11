@@ -135,10 +135,10 @@ fn knot_splats(center: Vec3, along: i32, around: i32) -> Vec<GaussianSplat> {
 /// Needle-shaped splats radiating from `center`, starting inside a sphere of `core` radius, with
 /// a soft translucent glow around them.
 fn burst_splats(center: Vec3, core: f32, needles: i32, glow: i32) -> Vec<GaussianSplat> {
-    let direction = |i: i32, salt: i32| {
+    let direction = |i: i32, channel: i32| {
         // Uniform on the sphere.
-        let z = hash(i, salt) * 2.0 - 1.0;
-        let angle = hash(i, salt + 1) * TAU;
+        let z = hash(i, channel) * 2.0 - 1.0;
+        let angle = hash(i, channel + 1) * TAU;
         let r = (1.0 - z * z).max(0.0).sqrt();
         Vec3::new(r * angle.cos(), z, r * angle.sin())
     };

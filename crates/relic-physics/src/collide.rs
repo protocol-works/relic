@@ -1,15 +1,12 @@
-//! Deterministic sweep-and-prune broadphase and exact narrowphase contact manifold generation
+//! Exact narrowphase contact manifold generation
 //! ([`ContactPoint`], [`ContactManifold`], [`collide_shapes`]) across spheres, oriented boxes,
 //! capsules, and `O(log N)` BVH-accelerated concave triangle meshes.
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use relic_core::{Aabb, transform_aabb};
 
-use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
+use crate::body::{PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
 use crate::bvh::TriMeshBvh;
-
-/// Speculative broadphase AABB padding so resting contacts remain tracked cleanly across substeps.
-pub(crate) const BROADPHASE_AABB_MARGIN: f32 = 1e-3;
 
 pub use crate::manifold::{
     ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, ManifoldPoints, ManifoldPointsIntoIter,
@@ -22,86 +19,6 @@ const MAX_NORMAL_CLUSTERS: usize = 6;
 pub(crate) struct TriContactScratch {
     raw_contacts: Vec<RawTriContact>,
     clusters: [Vec<ContactPoint>; MAX_NORMAL_CLUSTERS],
-}
-
-/// Lightweight broadphase proxy for deterministic `+X` sweep-and-prune.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BroadphaseProxy {
-    pub(crate) id: RigidBodyId,
-    pub(crate) body_type: BodyType,
-    pub(crate) sleeping: bool,
-    pub(crate) aabb: Aabb,
-}
-
-/// Deterministic `+X` sweep-and-prune broadphase returning canonical `(min_id, max_id)` candidate
-/// pairs sorted in lexicographical [`RigidBodyId`] order.
-///
-/// Skips non-dynamic pairs (`Static–Static`, `Static–Kinematic`, `Kinematic–Kinematic`) as well as
-/// `Sleeping–Sleeping` and `Sleeping–Static` pairs.
-pub(crate) fn sweep_and_prune(
-    proxies: &mut [BroadphaseProxy],
-    out_pairs: &mut Vec<(RigidBodyId, RigidBodyId)>,
-) {
-    out_pairs.clear();
-    if proxies.len() < 2 {
-        return;
-    }
-
-    proxies.sort_by(|a, b| {
-        a.aabb
-            .min
-            .x
-            .total_cmp(&b.aabb.min.x)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    for i in 0..proxies.len() {
-        let a = proxies[i];
-        let max_x = a.aabb.max.x;
-        for b in &proxies[(i + 1)..] {
-            if b.aabb.min.x > max_x {
-                break;
-            }
-            if a.aabb.min.y > b.aabb.max.y
-                || a.aabb.max.y < b.aabb.min.y
-                || a.aabb.min.z > b.aabb.max.z
-                || a.aabb.max.z < b.aabb.min.z
-            {
-                continue;
-            }
-            if !should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping) {
-                continue;
-            }
-            let pair = if a.id < b.id {
-                (a.id, b.id)
-            } else {
-                (b.id, a.id)
-            };
-            out_pairs.push(pair);
-        }
-    }
-
-    out_pairs.sort_unstable();
-}
-
-#[inline]
-pub(crate) fn should_collide_pair(
-    type_a: BodyType,
-    sleep_a: bool,
-    type_b: BodyType,
-    sleep_b: bool,
-) -> bool {
-    // At least one body must be Dynamic for contact forces to have an effect.
-    if type_a != BodyType::Dynamic && type_b != BodyType::Dynamic {
-        return false;
-    }
-    if sleep_a && sleep_b {
-        return false;
-    }
-    if (sleep_a && type_b == BodyType::Static) || (sleep_b && type_a == BodyType::Static) {
-        return false;
-    }
-    true
 }
 
 #[derive(Clone, Copy)]

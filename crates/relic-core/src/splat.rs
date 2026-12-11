@@ -435,28 +435,35 @@ impl SplatDepthSorter {
                 .zip(0u64..)
                 .map(|(depth, index)| (u64::from(sortable_bits(depth)) << 32) | index),
         );
-        self.scratch.clear();
-        self.scratch.resize(self.entries.len(), 0);
+        // Every entry is overwritten by the first pass that runs, so stale contents are fine and
+        // an unchanged length needs no refill.
+        if self.scratch.len() != self.entries.len() {
+            self.scratch.resize(self.entries.len(), 0);
+        }
 
-        let mut histogram = [0usize; Self::BUCKETS];
-        for pass in 0..3 {
-            let shift = 32 + pass * Self::DIGIT_BITS;
-            let digit = |entry: u64| (entry >> shift) as usize & (Self::BUCKETS - 1);
-            histogram.fill(0);
-            for &entry in &self.entries {
-                histogram[digit(entry)] += 1;
+        // One read of the keys fills the histograms of all three digits.
+        let digit = |entry: u64, pass: usize| {
+            (entry >> (32 + pass as u32 * Self::DIGIT_BITS)) as usize & (Self::BUCKETS - 1)
+        };
+        let mut histograms = [[0u32; Self::BUCKETS]; 3];
+        for &entry in &self.entries {
+            for (pass, histogram) in histograms.iter_mut().enumerate() {
+                histogram[digit(entry, pass)] += 1;
             }
-            if histogram.contains(&self.entries.len()) {
+        }
+
+        for (pass, histogram) in histograms.iter_mut().enumerate() {
+            if histogram.contains(&(self.entries.len() as u32)) {
                 // Every key shares this digit; the pass would not move anything.
                 continue;
             }
             let mut offset = 0;
-            for count in &mut histogram {
+            for count in histogram.iter_mut() {
                 offset += std::mem::replace(count, offset);
             }
             for &entry in &self.entries {
-                let slot = &mut histogram[digit(entry)];
-                if let Some(out) = self.scratch.get_mut(*slot) {
+                let slot = &mut histogram[digit(entry, pass)];
+                if let Some(out) = self.scratch.get_mut(*slot as usize) {
                     *out = entry;
                 }
                 *slot += 1;

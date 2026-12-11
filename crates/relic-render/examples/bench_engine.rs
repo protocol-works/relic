@@ -379,7 +379,7 @@ fn bench_1m_splat_pass(
     let cloud = GaussianSplatCloud::from_splats(
         (0..SPLAT_COUNT)
             .map(|i| {
-                let unit = |salt| hash(i, salt) * 2.0 - 1.0;
+                let unit = |channel| hash(i, channel) * 2.0 - 1.0;
                 let position = Vec3::new(unit(1), unit(2) * 0.5, unit(3)) * 6.0;
                 let scale = Vec3::new(0.01 + 0.03 * hash(i, 4), 0.01, 0.01 + 0.02 * hash(i, 5));
                 let rotation = Quat::from_euler(glam::EulerRot::XYZ, unit(6) * 3.0, unit(7), 0.0);
@@ -881,6 +881,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         RETINA_WIDTH, RETINA_HEIGHT
     );
 
+    // `--cpu-only` skips every GPU workload, for quick physics and raycast iterations.
+    let cpu_only = std::env::args().any(|arg| arg == "--cpu-only");
+
     #[cfg(feature = "compute")]
     let gpu_res = GpuContext::headless_compute();
     #[cfg(not(feature = "compute"))]
@@ -888,6 +891,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut splat_report = None;
     match gpu_res {
+        Ok(_) if cpu_only => println!("GPU benchmarks skipped: --cpu-only"),
         Ok(gpu) => {
             let info = gpu.adapter.get_info();
             println!(
