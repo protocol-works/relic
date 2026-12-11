@@ -108,11 +108,13 @@ The menu entry, shortcut (`7`–`9` in registry order, then the primary modifier
 are declared as data (`Control::slider`, `toggle`, `choice`, `action`, `text`, `open_file`,
 `save_file`) and arrive back through `apply(id, ControlInput)`. A scene never opens a dialog
 itself: an `open_file` control receives the chosen path as `ControlInput::File`, a `save_file`
-control saves whatever `export(id)` returns, and `status()` reports the outcome in the panel.
+control saves whatever `export(id)` returns, `status()` reports the outcome in the panel, and
+`file_failed()` tells an unattended host that the file was refused.
 `rune-embed --scene <id> --set CONTROL=VALUE` (repeatable) operates any control from the command
 line, which is how a control state is captured in a headless `--snap` / `--ui-snap`. A setting
-that names no control, carries a value the control does not take, or cannot be carried out ends
-the run with a non-zero status before anything is written.
+that names no control, carries a value the control does not take, or cannot be carried out (a
+file that cannot be written, or one the scene reports through `file_failed()`) ends the run with
+a non-zero status before the snapshot is written; settings before it have already taken effect.
 [`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
 tests build every registered scene, check that each declared control is well formed, apply
 every control, send sliders and choices out-of-range and non-finite input, text fields over-long

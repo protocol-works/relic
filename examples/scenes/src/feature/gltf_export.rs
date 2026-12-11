@@ -31,8 +31,9 @@ const MAX_REASON_LEN: usize = 96;
 /// under this.
 const MAX_IMPORT_DEPTH: usize = 64;
 
-/// Whether `asset` nests nodes more than `limit` deep (or has no root at all, which only a
-/// cyclic hierarchy can do). Walks level by level, so it is safe on the files it rejects.
+/// Whether `asset` nests nodes more than `limit` deep, or in a loop. Walks level by level from
+/// the nodes that are nobody's child, so it is safe on the files it rejects. A node that walk
+/// never reaches sits on or behind a loop, wherever the file's scenes start from.
 fn nests_deeper_than(asset: &GltfAsset, limit: usize) -> bool {
     let nodes = &asset.nodes;
     let mut is_child = vec![false; nodes.len()];
@@ -44,9 +45,7 @@ fn nests_deeper_than(asset: &GltfAsset, limit: usize) -> bool {
         }
     }
     let mut level: Vec<usize> = (0..nodes.len()).filter(|&i| !is_child[i]).collect();
-    if level.is_empty() {
-        return !nodes.is_empty();
-    }
+    let mut reached: Vec<bool> = is_child.iter().map(|child| !child).collect();
     let mut seen = vec![usize::MAX; nodes.len()];
     for depth in 0..=limit {
         let mut next = Vec::new();
@@ -57,12 +56,13 @@ fn nests_deeper_than(asset: &GltfAsset, limit: usize) -> bool {
                     && *mark != depth
                 {
                     *mark = depth;
+                    reached[child] = true;
                     next.push(child);
                 }
             }
         }
         if next.is_empty() {
-            return false;
+            return reached.contains(&false);
         }
         level = next;
     }
@@ -194,6 +194,8 @@ pub struct GltfRoundTrip {
     captions: Option<Captions>,
     /// Outcome of the last import.
     status: Option<String>,
+    /// Whether the last import was refused; see [`FeatureScene::file_failed`].
+    import_failed: bool,
 }
 
 impl Default for GltfRoundTrip {
@@ -332,6 +334,7 @@ impl GltfRoundTrip {
             subset: 0,
             captions: None,
             status: None,
+            import_failed: false,
         };
         round_trip.adopt(Origin::BuiltIn);
         round_trip
@@ -371,25 +374,29 @@ impl GltfRoundTrip {
             |name| name.to_string_lossy().into_owned(),
         );
         if path.as_os_str().is_empty() {
+            self.import_failed = true;
             self.status = Some("No file was chosen".to_owned());
             return;
         }
         self.status = Some(match load_gltf_from_path(path) {
             Ok(asset) if nests_deeper_than(&asset, MAX_IMPORT_DEPTH) => {
-                format!("{name} nests its nodes too deeply to show")
+                self.import_failed = true;
+                format!("{name} nests its nodes too deeply, or in a loop, to show")
             }
             Ok(asset) => {
                 let origin = Origin::File {
                     name: name.clone(),
                     asset: Box::new(asset),
                 };
-                if self.adopt(origin) {
+                self.import_failed = !self.adopt(origin);
+                if !self.import_failed {
                     format!("Showing {name}")
                 } else {
                     format!("{name} has no meshes to show")
                 }
             }
             Err(error) => {
+                self.import_failed = true;
                 // The loader names files by their full path; the panel has room for the names,
                 // and where the user keeps their files is not the panel's to show.
                 let mut reason = error.to_string();
@@ -533,6 +540,7 @@ impl FeatureScene for GltfRoundTrip {
             ("import", ControlInput::File(path)) => self.import(path),
             ("reset", ControlInput::Action) if self.is_imported() => {
                 self.status = None;
+                self.import_failed = false;
                 self.adopt(Origin::BuiltIn);
             }
             _ => {}
@@ -548,6 +556,10 @@ impl FeatureScene for GltfRoundTrip {
 
     fn status(&self) -> Option<String> {
         self.status.clone()
+    }
+
+    fn file_failed(&self) -> bool {
+        self.import_failed
     }
 
     fn readouts(&self) -> Vec<Readout> {
@@ -812,12 +824,48 @@ mod tests {
         assert!(status.contains("too deeply"), "{status}");
         assert!(!scene.is_imported());
 
-        let limit = Scratch::new("limit.gltf", &nested_gltf(MAX_IMPORT_DEPTH));
+        // The deepest chain that is shown, and the first that is not.
+        let limit = Scratch::new("limit.gltf", &nested_gltf(MAX_IMPORT_DEPTH + 1));
         scene.apply("import", ControlInput::File(&limit.0));
         assert!(scene.is_imported(), "{:?}", scene.status());
         let over = Scratch::new("over.gltf", &nested_gltf(MAX_IMPORT_DEPTH + 2));
         scene.apply("import", ControlInput::File(&over.0));
         assert!(scene.status().is_some_and(|s| s.contains("too deeply")));
+        assert!(scene.file_failed());
+    }
+
+    #[test]
+    fn a_file_whose_scene_starts_inside_a_loop_of_nodes_is_refused() {
+        // Nodes 0..n form a ring the file's scene starts in; the mesh node after them is the
+        // only one that is nobody's child. Walked from the scene root, the ring is n deep.
+        let ring = 20_000;
+        let mut source = Scene::new();
+        source.add(Mesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::gold(),
+        ));
+        let text = GltfExporter::new().write_gltf(&source);
+        let nodes: String = (0..ring)
+            .map(|i| format!(r#"{{"children":[{}]}},"#, (i + 1) % ring))
+            .collect();
+        let text = text.replacen(r#""nodes":["#, &format!(r#""nodes":[{nodes}"#), 1);
+        assert!(text.contains(&nodes), "the exported JSON changed shape");
+        let file = Scratch::new("ring.gltf", text.as_bytes());
+
+        let mut scene = GltfRoundTrip::new();
+        scene.apply("import", ControlInput::File(&file.0));
+        assert!(!scene.is_imported());
+        assert!(scene.file_failed());
+        assert!(scene.status().is_some_and(|s| s.contains("in a loop")));
+
+        // A good file afterwards clears the failure, and so does going back.
+        let good = Scratch::new("good.gltf", &nested_gltf(3));
+        scene.apply("import", ControlInput::File(&good.0));
+        assert!(scene.is_imported() && !scene.file_failed());
+        scene.apply("import", ControlInput::File(Path::new("")));
+        assert!(scene.file_failed());
+        scene.apply("reset", ControlInput::Action);
+        assert!(!scene.file_failed());
     }
 
     #[test]

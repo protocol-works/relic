@@ -452,6 +452,12 @@ pub trait FeatureScene {
         None
     }
 
+    /// Whether the last file a control was handed could not be used (the reason is in
+    /// [`Self::status`]). A host running unattended treats this as a failed run.
+    fn file_failed(&self) -> bool {
+        false
+    }
+
     /// Tells the scene what its host provides. Called after construction, and again if what the
     /// host provides changes (a host whose splat pass fails falls back to the point preview);
     /// may build meshes and textures, so hosts never call it per frame.

@@ -97,7 +97,14 @@ fn apply_setting(scene: &mut dyn FeatureScene, setting: &str) -> Result<(), Stri
         }
         ControlKind::Action => scene.apply(name, ControlInput::Action),
         ControlKind::Text { .. } => scene.apply(name, ControlInput::Text(value)),
-        ControlKind::OpenFile { .. } => scene.apply(name, ControlInput::File(Path::new(value))),
+        ControlKind::OpenFile { .. } => {
+            scene.apply(name, ControlInput::File(Path::new(value)));
+            if scene.file_failed() {
+                return Err(scene
+                    .status()
+                    .unwrap_or_else(|| format!("'{name}' could not use {value}")));
+            }
+        }
         ControlKind::SaveFile => {
             let export = scene
                 .export(name)
@@ -522,6 +529,14 @@ mod tests {
             .apply_settings(id, &settings(&[&format!("export={}", missing.display())]))
             .expect_err("the folder does not exist");
         assert!(error.contains("could not write"), "{error}");
+
+        // A file the scene cannot show is a failure with the scene's own reason, not a
+        // snapshot of the scene it fell back to.
+        let error = rt
+            .state
+            .apply_settings(id, &settings(&[&format!("import={}", missing.display())]))
+            .expect_err("there is no such file");
+        assert!(error.contains("Could not read out.glb"), "{error}");
     }
 
     #[test]
