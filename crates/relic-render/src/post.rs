@@ -3,6 +3,12 @@
 //! dual-filter HDR bloom ([`BloomConfig`]), configurable display tone mapping ([`ToneMapping`]:
 //! `None`, `Reinhard`, `Aces`, `AgX`), and FXAA 3.11 perceptual-luma anti-aliasing.
 //!
+//! Four further stages are opt-in and lazy: screen-space contact shadows
+//! ([`ContactShadowConfig`]), Hi-Z screen-space reflections ([`SsrConfig`]), physical
+//! depth-of-field bokeh ([`BokehConfig`]), and SMAA 1× ([`SmaaConfig`]). Each compiles its
+//! pipelines and allocates its render targets only once enabled, and frees the targets as soon
+//! as it is disabled.
+//!
 //! Requires only [`wgpu::Features::empty()`] and [`wgpu::Limits::downlevel_defaults()`], supporting
 //! both `1×` and `4×` MSAA HDR scene targets (`Rgba16Float` + `Depth32Float`).
 
@@ -20,7 +26,24 @@ use crate::skinned::{GpuSkinVertex, SKIN_VERTEX_ATTRS};
 use crate::target::OffscreenTarget;
 use crate::texture::sampled_texture_entry;
 
+mod bokeh;
+mod chain;
+mod config;
+mod contact;
 mod shaders;
+mod smaa;
+mod ssr;
+mod ssr_surface;
+mod ssr_wgsl;
+mod stage;
+
+pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
+pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
+pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
+pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
+pub use ssr::{MAX_SSR_STEPS, SsrConfig};
+pub use ssr_surface::SsrSurfacePipeline;
+
 use shaders::{
     BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL, OUTLINE_MASK_INSTANCED_WGSL,
     OUTLINE_MASK_SKINNED_WGSL, OUTLINE_OVERLAY_BODY_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL,
@@ -37,425 +60,8 @@ const HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const AO_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const FXAA_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-/// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
-const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
-
 fn sanitize_samples(samples: u32) -> u32 {
     if samples >= 4 { 4 } else { 1 }
-}
-
-/// HDR-to-LDR display tone-mapping operator applied by [`EffectComposer`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ToneMapping {
-    /// Linear clamp to `[0.0, 1.0]` with no dynamic-range compression.
-    None,
-    /// Global Reinhard curve (`hdr / (1.0 + hdr)`).
-    Reinhard,
-    /// Stephen Hill's RRT + ODT fitted ACES Filmic tone-mapping curve.
-    #[default]
-    Aces,
-    /// Troy Sobotka / Benjamin Wrensch AgX display transform with smooth highlight desaturation.
-    AgX,
-}
-
-impl ToneMapping {
-    const fn code(self) -> f32 {
-        match self {
-            Self::None => 0.0,
-            Self::Reinhard => 1.0,
-            Self::Aces => 2.0,
-            Self::AgX => 3.0,
-        }
-    }
-}
-
-/// Screen-space ambient occlusion settings for [`EffectComposer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SsaoConfig {
-    /// Whether depth-reconstructed SSAO and bilateral blur execute each frame.
-    pub enabled: bool,
-    /// View-space hemisphere sampling radius in world units (default `0.55`).
-    pub radius: f32,
-    /// View-space depth bias preventing flat-surface self-occlusion acne (default `0.025`).
-    pub bias: f32,
-    /// Ambient occlusion contrast multiplier (default `1.15`).
-    pub intensity: f32,
-}
-
-impl Default for SsaoConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            radius: 0.55,
-            bias: 0.025,
-            intensity: 1.15,
-        }
-    }
-}
-
-impl SsaoConfig {
-    /// Returns an [`SsaoConfig`] with SSAO disabled (`enabled = false`).
-    #[inline]
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            radius: 0.55,
-            bias: 0.025,
-            intensity: 1.15,
-        }
-    }
-
-    /// Enables or disables SSAO.
-    #[inline]
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Sets the view-space hemisphere sampling radius (clamped to `>= 0.01` on upload).
-    #[inline]
-    #[must_use]
-    pub const fn with_radius(mut self, radius: f32) -> Self {
-        self.radius = radius;
-        self
-    }
-
-    /// Sets the view-space depth self-occlusion bias.
-    #[inline]
-    #[must_use]
-    pub const fn with_bias(mut self, bias: f32) -> Self {
-        self.bias = bias;
-        self
-    }
-
-    /// Sets the ambient occlusion intensity multiplier.
-    #[inline]
-    #[must_use]
-    pub const fn with_intensity(mut self, intensity: f32) -> Self {
-        self.intensity = intensity;
-        self
-    }
-}
-
-/// Dual-filter HDR bloom settings for [`EffectComposer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BloomConfig {
-    /// Whether the HDR bloom downsample/upsample chain executes each frame.
-    pub enabled: bool,
-    /// Linear HDR luminance threshold above which pixels contribute to bloom (default `0.85`).
-    pub threshold: f32,
-    /// Soft-knee transition width around [`Self::threshold`] (default `0.35`).
-    pub knee: f32,
-    /// Final additive bloom composite strength (default `0.38`).
-    pub intensity: f32,
-    /// Tent-filter upsample spread & inter-mip accumulation radius (default `0.85`).
-    pub radius: f32,
-}
-
-impl Default for BloomConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            threshold: 0.85,
-            knee: 0.35,
-            intensity: 0.38,
-            radius: 0.85,
-        }
-    }
-}
-
-impl BloomConfig {
-    /// Returns a [`BloomConfig`] with bloom disabled (`enabled = false`).
-    #[inline]
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            threshold: 0.85,
-            knee: 0.35,
-            intensity: 0.38,
-            radius: 0.85,
-        }
-    }
-
-    /// Enables or disables HDR bloom.
-    #[inline]
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Sets the linear HDR brightness threshold.
-    #[inline]
-    #[must_use]
-    pub const fn with_threshold(mut self, threshold: f32) -> Self {
-        self.threshold = threshold;
-        self
-    }
-
-    /// Sets the soft-knee transition width around [`Self::threshold`].
-    #[inline]
-    #[must_use]
-    pub const fn with_knee(mut self, knee: f32) -> Self {
-        self.knee = knee;
-        self
-    }
-
-    /// Sets the final bloom composite intensity multiplier.
-    #[inline]
-    #[must_use]
-    pub const fn with_intensity(mut self, intensity: f32) -> Self {
-        self.intensity = intensity;
-        self
-    }
-
-    /// Sets the tent-filter upsample spread radius.
-    #[inline]
-    #[must_use]
-    pub const fn with_radius(mut self, radius: f32) -> Self {
-        self.radius = radius;
-        self
-    }
-}
-
-/// Post-processing silhouette selection outline configuration for [`EffectComposer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OutlineConfig {
-    /// Whether the selection outline composite executes (`false` by default).
-    pub enabled: bool,
-    /// **Linear** RGB outline tint (defaults to Relic gold `srgb_to_linear([0.96, 0.78, 0.36])`).
-    pub color: [f32; 3],
-    /// Anti-aliased ring width outside the silhouette in pixels (default `2.5`).
-    pub thickness_px: f32,
-    /// Outline opacity (`0.0..=1.0`) where scene geometry occludes the selected silhouette
-    /// (default `0.22`).
-    pub occluded_opacity: f32,
-}
-
-impl Default for OutlineConfig {
-    fn default() -> Self {
-        Self::disabled()
-    }
-}
-
-impl OutlineConfig {
-    /// Disabled selection outline configuration with default Relic gold styling.
-    #[inline]
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            color: RELIC_GOLD_LINEAR,
-            thickness_px: 2.5,
-            occluded_opacity: 0.22,
-        }
-    }
-
-    /// Enabled Relic gold (`srgb_to_linear([0.96, 0.78, 0.36])`) selection outline of
-    /// `thickness_px` pixels.
-    #[inline]
-    #[must_use]
-    pub const fn gold(thickness_px: f32) -> Self {
-        Self {
-            enabled: true,
-            color: RELIC_GOLD_LINEAR,
-            thickness_px,
-            occluded_opacity: 0.22,
-        }
-    }
-
-    /// Enabled selection outline from a **linear** RGB color and `thickness_px`.
-    #[inline]
-    #[must_use]
-    pub const fn from_linear(color: [f32; 3], thickness_px: f32) -> Self {
-        Self {
-            enabled: true,
-            color,
-            thickness_px,
-            occluded_opacity: 0.22,
-        }
-    }
-
-    /// Enabled selection outline from an sRGB `0xRRGGBB` hex color and `thickness_px`.
-    #[inline]
-    #[must_use]
-    pub fn from_hex(hex_srgb: u32, thickness_px: f32) -> Self {
-        let linear = relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
-        Self::from_linear(linear, thickness_px)
-    }
-
-    /// Enables or disables the selection outline pass.
-    #[inline]
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Sets the **linear** RGB outline color.
-    #[inline]
-    #[must_use]
-    pub const fn with_color(mut self, color: [f32; 3]) -> Self {
-        self.color = color;
-        self
-    }
-
-    /// Sets the outline color from an sRGB `0xRRGGBB` hex literal.
-    #[inline]
-    #[must_use]
-    pub fn with_color_hex(mut self, hex_srgb: u32) -> Self {
-        self.color = relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
-        self
-    }
-
-    /// Sets the outline ring thickness in pixels.
-    #[inline]
-    #[must_use]
-    pub const fn with_thickness_px(mut self, thickness_px: f32) -> Self {
-        self.thickness_px = thickness_px;
-        self
-    }
-
-    /// Sets the opacity (`0.0..=1.0`) applied to occluded silhouette edges.
-    #[inline]
-    #[must_use]
-    pub const fn with_occluded_opacity(mut self, occluded_opacity: f32) -> Self {
-        self.occluded_opacity = occluded_opacity;
-        self
-    }
-}
-
-/// Complete post-processing configuration consumed by [`EffectComposer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PostProcessConfig {
-    /// Depth-reconstructed screen-space ambient occlusion configuration.
-    pub ssao: SsaoConfig,
-    /// Jimenez dual-filter HDR bloom configuration.
-    pub bloom: BloomConfig,
-    /// HDR-to-LDR display tone-mapping curve (default [`ToneMapping::Aces`]).
-    pub tone_mapping: ToneMapping,
-    /// Linear pre-tonemap exposure multiplier (default `1.0`).
-    pub exposure: f32,
-    /// Whether FXAA 3.11 edge anti-aliasing runs after tone mapping (default `true`).
-    pub fxaa: bool,
-    /// Optional silhouette selection outline configuration (`enabled = false` by default).
-    pub outline: OutlineConfig,
-}
-
-impl Default for PostProcessConfig {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PostProcessConfig {
-    /// Default cinematic post-processing preset (SSAO + Bloom + ACES + Exposure `1.0` + FXAA,
-    /// selection outline disabled until [`Self::with_outline`] is configured).
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            ssao: SsaoConfig {
-                enabled: true,
-                radius: 0.55,
-                bias: 0.025,
-                intensity: 1.15,
-            },
-            bloom: BloomConfig {
-                enabled: true,
-                threshold: 0.85,
-                knee: 0.35,
-                intensity: 0.38,
-                radius: 0.85,
-            },
-            tone_mapping: ToneMapping::Aces,
-            exposure: 1.0,
-            fxaa: true,
-            outline: OutlineConfig::disabled(),
-        }
-    }
-
-    /// Replaces the [`SsaoConfig`].
-    #[inline]
-    #[must_use]
-    pub const fn with_ssao(mut self, ssao: SsaoConfig) -> Self {
-        self.ssao = ssao;
-        self
-    }
-
-    /// Replaces the [`BloomConfig`].
-    #[inline]
-    #[must_use]
-    pub const fn with_bloom(mut self, bloom: BloomConfig) -> Self {
-        self.bloom = bloom;
-        self
-    }
-
-    /// Sets the display [`ToneMapping`] operator.
-    #[inline]
-    #[must_use]
-    pub const fn with_tone_mapping(mut self, tone_mapping: ToneMapping) -> Self {
-        self.tone_mapping = tone_mapping;
-        self
-    }
-
-    /// Sets the linear exposure multiplier applied prior to tone mapping.
-    #[inline]
-    #[must_use]
-    pub const fn with_exposure(mut self, exposure: f32) -> Self {
-        self.exposure = exposure;
-        self
-    }
-
-    /// Enables or disables FXAA 3.11 anti-aliasing.
-    #[inline]
-    #[must_use]
-    pub const fn with_fxaa(mut self, fxaa: bool) -> Self {
-        self.fxaa = fxaa;
-        self
-    }
-
-    /// Disables SSAO (`ssao.enabled = false`).
-    #[inline]
-    #[must_use]
-    pub const fn without_ssao(mut self) -> Self {
-        self.ssao.enabled = false;
-        self
-    }
-
-    /// Disables HDR bloom (`bloom.enabled = false`).
-    #[inline]
-    #[must_use]
-    pub const fn without_bloom(mut self) -> Self {
-        self.bloom.enabled = false;
-        self
-    }
-
-    /// Disables FXAA (`fxaa = false`).
-    #[inline]
-    #[must_use]
-    pub const fn without_fxaa(mut self) -> Self {
-        self.fxaa = false;
-        self
-    }
-
-    /// Replaces the [`OutlineConfig`].
-    #[inline]
-    #[must_use]
-    pub const fn with_outline(mut self, outline: OutlineConfig) -> Self {
-        self.outline = outline;
-        self
-    }
-
-    /// Disables the selection outline pass (`outline.enabled = false`).
-    #[inline]
-    #[must_use]
-    pub const fn without_outline(mut self) -> Self {
-        self.outline.enabled = false;
-        self
-    }
 }
 
 #[repr(C)]
@@ -1061,8 +667,8 @@ fn create_fullscreen_pipeline(
 }
 
 /// Multi-stage HDR post-processing pipeline owning an `Rgba16Float` + `Depth32Float` scene
-/// [`OffscreenTarget`] and executing SSAO, dual-filter HDR Bloom, ACES / AgX / Reinhard tone
-/// mapping, and FXAA 3.11 anti-aliasing into any output target or swapchain view.
+/// [`OffscreenTarget`]: SSAO, dual-filter bloom, ACES / AgX / Reinhard tone mapping and FXAA into
+/// any output target or swapchain view, plus the opt-in stages of [`PostProcessConfig`].
 #[derive(Debug)]
 pub struct EffectComposer {
     device: wgpu::Device,
@@ -1094,6 +700,7 @@ pub struct EffectComposer {
     outline_msaa: Option<OutlineOverlayPipelines>,
     outline_uniform_buf: wgpu::Buffer,
     attachments: PostAttachments,
+    lazy: chain::LazyStages,
 }
 
 impl EffectComposer {
@@ -1366,6 +973,7 @@ impl EffectComposer {
             outline_msaa: None,
             outline_uniform_buf,
             attachments,
+            lazy: chain::LazyStages::default(),
         }
     }
 
@@ -1518,7 +1126,7 @@ impl EffectComposer {
         let mut bloom_down_bgs = Vec::with_capacity(bloom_mips.len());
         for level in 0..bloom_mips.len() {
             let src_view = if level == 0 {
-                self.hdr_target.resolve_view()
+                self.scene_color_view()
             } else {
                 &bloom_mips[level - 1].view
             };
@@ -1626,14 +1234,24 @@ impl EffectComposer {
             &self.composite_bgl,
             &self.composite_uniform_buf,
             &self.linear_sampler,
-            self.hdr_target.resolve_view(),
+            self.scene_color_view(),
             ao_view,
             bloom_view,
         );
         self.attachments.composite_bg_dirty = false;
     }
 
+    /// HDR color read by bloom and the composite: the lazy HDR chain's output when a stage ran,
+    /// otherwise the resolved scene target.
+    fn scene_color_view(&self) -> &wgpu::TextureView {
+        self.lazy
+            .tail
+            .as_ref()
+            .unwrap_or_else(|| self.hdr_target.resolve_view())
+    }
+
     fn invalidate_attachments(&mut self, device: &wgpu::Device) {
+        self.lazy.invalidate();
         self.attachments.ssao = None;
         self.attachments.bloom = None;
         self.attachments.fxaa = None;
@@ -1726,7 +1344,8 @@ impl EffectComposer {
         self.attachments.bloom.is_some()
     }
 
-    /// Returns `true` if the intermediate FXAA LDR texture is currently allocated on the GPU.
+    /// Returns `true` if the tone-mapped LDR intermediate read by FXAA or SMAA is currently
+    /// allocated on the GPU.
     #[inline]
     pub fn has_fxaa_attachments(&self) -> bool {
         self.attachments.fxaa.is_some()
@@ -1753,7 +1372,8 @@ impl EffectComposer {
     }
 
     /// Estimated GPU memory in bytes of currently allocated optional post-processing attachments
-    /// (SSAO, Bloom, FXAA, and Outline mask/depth, excluding the base [`Self::hdr_target`]).
+    /// (SSAO, Bloom, FXAA, Outline mask/depth, and the lazy contact-shadow, SSR, bokeh, and SMAA
+    /// targets, excluding the base [`Self::hdr_target`]).
     pub fn estimated_post_attachment_bytes(&self) -> u64 {
         let mut total = 0_u64;
         if let Some(s) = &self.attachments.ssao {
@@ -1771,7 +1391,7 @@ impl EffectComposer {
             // R8Unorm mask (1 Bpp) + Depth32Float (4 Bpp).
             total += u64::from(o.width) * u64::from(o.height) * 5;
         }
-        total
+        total + self.lazy.bytes()
     }
 
     /// Rebuilds the HDR scene target with `samples` (`1` or `4`) and returns the updated composer.
@@ -1861,12 +1481,13 @@ impl EffectComposer {
         {
             self.attachments.composite_bg_dirty = true;
         }
-        if !config.fxaa {
+        if !(config.fxaa || config.smaa.enabled) {
             self.attachments.fxaa = None;
         }
         if !(config.outline.enabled && config.outline.thickness_px > 0.0) {
             self.attachments.outline = None;
         }
+        self.release_disabled_lazy_stages();
     }
 
     /// Resizes the HDR target and invalidates cached optional post-processing attachments in
@@ -1880,7 +1501,7 @@ impl EffectComposer {
         true
     }
 
-    /// Releases screen-sized HDR, SSAO, Bloom, FXAA, and outline offscreen textures down to a
+    /// Releases screen-sized HDR, SSAO, Bloom, FXAA, outline, and opt-in stage textures down to a
     /// minimal `1 × 1` placeholder while keeping all compiled [`wgpu::RenderPipeline`]s, shader
     /// modules, layouts, samplers, and uniform buffers warm for zero-stall resizing on the next
     /// [`Self::ensure_size`].
@@ -2004,8 +1625,9 @@ impl EffectComposer {
         self.fxaa_pipelines.insert(format, pipeline);
     }
 
-    /// Executes all enabled post-processing stages (SSAO + bilateral blur, dual-filter HDR bloom,
-    /// tone-mapping composite, and FXAA 3.11) from [`Self::hdr_target`] into `output`.
+    /// Executes all enabled post-processing stages from [`Self::hdr_target`] into `output`: SSAO +
+    /// bilateral blur, the opt-in HDR chain (contact shadows → screen-space reflections → depth
+    /// of field), dual-filter HDR bloom, the tone-mapping composite, and FXAA 3.11 or SMAA.
     pub fn encode_post(
         &mut self,
         device: &wgpu::Device,
@@ -2045,7 +1667,10 @@ impl EffectComposer {
 
         let run_ssao = self.config.ssao.enabled && self.config.ssao.intensity > 0.0;
         let run_bloom = self.config.bloom.enabled && self.config.bloom.intensity > 0.0;
-        let run_fxaa = self.config.fxaa;
+        let run_smaa = self.config.smaa.enabled;
+        let run_fxaa = self.config.fxaa && !run_smaa;
+        // FXAA and SMAA both read a tone-mapped LDR intermediate carrying perceptual luma.
+        let run_ldr = run_fxaa || run_smaa;
         let run_outline = self.config.outline.enabled
             && self.config.outline.thickness_px > 0.0
             && self.attachments.outline.is_some();
@@ -2056,16 +1681,19 @@ impl EffectComposer {
         } else if self.attachments.ssao.take().is_some() {
             self.attachments.composite_bg_dirty = true;
         }
+        self.prepare_hdr_chain(device, queue, camera, run_ssao);
         if run_bloom {
             self.ensure_bloom_attachments(device);
         } else if self.attachments.bloom.take().is_some() {
             self.attachments.composite_bg_dirty = true;
         }
-        if run_fxaa {
+        let ldr_replaced = self.attachments.fxaa.is_none();
+        if run_ldr {
             self.ensure_fxaa_attachments(device);
         } else {
             self.attachments.fxaa = None;
         }
+        self.prepare_smaa(device, dst_format, ldr_replaced);
         if !(self.config.outline.enabled && self.config.outline.thickness_px > 0.0) {
             self.attachments.outline = None;
         }
@@ -2134,6 +1762,9 @@ impl EffectComposer {
                 pass.draw(0..3, 0..1);
             }
         }
+
+        // Lazy HDR chain: contact shadows, screen-space reflections, depth of field.
+        self.encode_hdr_chain(device, queue, encoder, camera);
 
         // Stage 2: Jimenez 13-tap dual-filter HDR bloom mip pyramid + 9-tap tent additive upsample.
         if run_bloom && let Some(bloom_att) = &self.attachments.bloom {
@@ -2217,7 +1848,7 @@ impl EffectComposer {
         }
 
         // Stage 3: HDR + AO + Bloom composite + display Tone Mapping (`None`, `Reinhard`, `Aces`, `AgX`).
-        let composite_dst_format = if run_fxaa {
+        let composite_dst_format = if run_ldr {
             FXAA_INTERMEDIATE_FORMAT
         } else {
             dst_format
@@ -2228,12 +1859,16 @@ impl EffectComposer {
             params: [
                 self.config.exposure.max(0.0),
                 self.config.bloom.intensity.max(0.0),
-                if run_ssao { 1.0 } else { 0.0 },
+                if run_ssao && !self.lazy.ao_folded {
+                    1.0
+                } else {
+                    0.0
+                },
                 if run_bloom { 1.0 } else { 0.0 },
             ],
             mode: [
                 self.config.tone_mapping.code(),
-                if run_fxaa { 1.0 } else { 0.0 },
+                if run_ldr { 1.0 } else { 0.0 },
                 0.0,
                 0.0,
             ],
@@ -2241,7 +1876,7 @@ impl EffectComposer {
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
         if let Some(comp_pipeline) = self.composite_pipelines.get(&composite_dst_format) {
-            let stage3_view = if run_fxaa && let Some(fxaa_att) = &self.attachments.fxaa {
+            let stage3_view = if run_ldr && let Some(fxaa_att) = &self.attachments.fxaa {
                 &fxaa_att.fxaa_ldr_view
             } else {
                 dst_view
@@ -2298,6 +1933,10 @@ impl EffectComposer {
                 pass.set_bind_group(0, &fxaa_att.fxaa_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
+        }
+
+        if run_smaa {
+            self.encode_smaa(queue, encoder, dst_view, dst_format);
         }
 
         // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.

@@ -1,0 +1,132 @@
+//! Per-scene post-processing presets and the CLI switches for the opt-in effects.
+
+use relic::prelude::*;
+use relic_example_scenes::{DEFAULT_TIER2_EXPOSURE, SceneKind};
+
+/// Opt-in post-processing effects requested on the command line.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LazyFx {
+    /// `--contact-shadows`
+    pub(crate) contact_shadows: bool,
+    /// `--ssr`
+    pub(crate) ssr: bool,
+    /// `--smaa`
+    pub(crate) smaa: bool,
+    /// `--bokeh FOCUS_DISTANCE`
+    pub(crate) bokeh_focus: Option<f32>,
+}
+
+impl LazyFx {
+    /// Enables the requested effects on top of a scene preset.
+    pub(crate) fn apply(self, mut config: PostProcessConfig) -> PostProcessConfig {
+        if self.contact_shadows {
+            config = config.with_contact_shadows(ContactShadowConfig::new());
+        }
+        if self.ssr {
+            config = config.with_ssr(SsrConfig::new());
+        }
+        if self.smaa {
+            config = config.with_smaa(SmaaConfig::new());
+        }
+        if let Some(focus) = self.bokeh_focus {
+            config = config.with_bokeh(
+                BokehConfig::new()
+                    .with_focus_distance(focus)
+                    .with_aperture_fstop(1.4)
+                    .with_focal_length(85.0)
+                    .with_max_blur(0.02),
+            );
+        }
+        config
+    }
+}
+
+pub(crate) fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
+    match scene {
+        SceneKind::Sculpture => PostProcessConfig::new()
+            .with_exposure(1.04)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.90)
+                    .with_intensity(0.28),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.42).with_intensity(0.95))
+            .with_fxaa(true),
+        SceneKind::Materials => PostProcessConfig::new()
+            .with_exposure(1.05)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.26),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.50).with_intensity(1.05))
+            .with_fxaa(true),
+        SceneKind::Tier1Lab => PostProcessConfig::new()
+            .with_exposure(1.05)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.84)
+                    .with_intensity(0.38),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.10))
+            .with_fxaa(true),
+        SceneKind::Tier2Lab => PostProcessConfig::new()
+            .with_exposure(DEFAULT_TIER2_EXPOSURE)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.82)
+                    .with_intensity(0.46),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
+            .with_fxaa(true),
+        SceneKind::Tier3Studio => PostProcessConfig::new()
+            .with_exposure(1.02)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.92)
+                    .with_intensity(0.32),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
+            .with_outline(OutlineConfig::gold(2.5))
+            .with_fxaa(true),
+        SceneKind::Tier4Arena => PostProcessConfig::new()
+            .with_exposure(1.04)
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.76)
+                    .with_intensity(0.42),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
+            .with_fxaa(true),
+        SceneKind::Feature(_) => PostProcessConfig::new()
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.2),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.45).with_intensity(0.9))
+            .with_fxaa(true),
+    }
+}
+
+pub(crate) const fn scene_uses_postfx_by_default(_scene: SceneKind) -> bool {
+    true
+}
+
+pub(crate) const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
+    match tm {
+        ToneMapping::Aces => ToneMapping::AgX,
+        ToneMapping::AgX => ToneMapping::Reinhard,
+        ToneMapping::Reinhard => ToneMapping::None,
+        ToneMapping::None => ToneMapping::Aces,
+    }
+}
+
+pub(crate) const fn tone_mapping_label(tm: ToneMapping) -> &'static str {
+    match tm {
+        ToneMapping::Aces => "ACES",
+        ToneMapping::AgX => "AgX",
+        ToneMapping::Reinhard => "Reinhard",
+        ToneMapping::None => "None",
+    }
+}

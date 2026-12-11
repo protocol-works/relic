@@ -1,0 +1,469 @@
+//! Post-processing configuration for [`super::EffectComposer`]: tone mapping, SSAO, bloom,
+//! selection outline, and the aggregate [`PostProcessConfig`].
+
+use super::bokeh::BokehConfig;
+use super::contact::ContactShadowConfig;
+use super::smaa::SmaaConfig;
+use super::ssr::SsrConfig;
+
+/// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
+const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
+
+/// HDR-to-LDR display tone-mapping operator applied by [`super::EffectComposer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToneMapping {
+    /// Linear clamp to `[0.0, 1.0]` with no dynamic-range compression.
+    None,
+    /// Global Reinhard curve (`hdr / (1.0 + hdr)`).
+    Reinhard,
+    /// Stephen Hill's RRT + ODT fitted ACES Filmic tone-mapping curve.
+    #[default]
+    Aces,
+    /// Troy Sobotka / Benjamin Wrensch AgX display transform with smooth highlight desaturation.
+    AgX,
+}
+
+impl ToneMapping {
+    pub(super) const fn code(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Reinhard => 1.0,
+            Self::Aces => 2.0,
+            Self::AgX => 3.0,
+        }
+    }
+}
+
+/// Screen-space ambient occlusion settings for [`super::EffectComposer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SsaoConfig {
+    /// Whether depth-reconstructed SSAO and bilateral blur execute each frame.
+    pub enabled: bool,
+    /// View-space hemisphere sampling radius in world units (default `0.55`).
+    pub radius: f32,
+    /// View-space depth bias preventing flat-surface self-occlusion acne (default `0.025`).
+    pub bias: f32,
+    /// Ambient occlusion contrast multiplier (default `1.15`).
+    pub intensity: f32,
+}
+
+impl Default for SsaoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            radius: 0.55,
+            bias: 0.025,
+            intensity: 1.15,
+        }
+    }
+}
+
+impl SsaoConfig {
+    /// Returns an [`SsaoConfig`] with SSAO disabled (`enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            radius: 0.55,
+            bias: 0.025,
+            intensity: 1.15,
+        }
+    }
+
+    /// Enables or disables SSAO.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the view-space hemisphere sampling radius (clamped to `>= 0.01` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    /// Sets the view-space depth self-occlusion bias.
+    #[inline]
+    #[must_use]
+    pub const fn with_bias(mut self, bias: f32) -> Self {
+        self.bias = bias;
+        self
+    }
+
+    /// Sets the ambient occlusion intensity multiplier.
+    #[inline]
+    #[must_use]
+    pub const fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+}
+
+/// Dual-filter HDR bloom settings for [`super::EffectComposer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomConfig {
+    /// Whether the HDR bloom downsample/upsample chain executes each frame.
+    pub enabled: bool,
+    /// Linear HDR luminance threshold above which pixels contribute to bloom (default `0.85`).
+    pub threshold: f32,
+    /// Soft-knee transition width around [`Self::threshold`] (default `0.35`).
+    pub knee: f32,
+    /// Final additive bloom composite strength (default `0.38`).
+    pub intensity: f32,
+    /// Tent-filter upsample spread & inter-mip accumulation radius (default `0.85`).
+    pub radius: f32,
+}
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: 0.85,
+            knee: 0.35,
+            intensity: 0.38,
+            radius: 0.85,
+        }
+    }
+}
+
+impl BloomConfig {
+    /// Returns a [`BloomConfig`] with bloom disabled (`enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            threshold: 0.85,
+            knee: 0.35,
+            intensity: 0.38,
+            radius: 0.85,
+        }
+    }
+
+    /// Enables or disables HDR bloom.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the linear HDR brightness threshold.
+    #[inline]
+    #[must_use]
+    pub const fn with_threshold(mut self, threshold: f32) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    /// Sets the soft-knee transition width around [`Self::threshold`].
+    #[inline]
+    #[must_use]
+    pub const fn with_knee(mut self, knee: f32) -> Self {
+        self.knee = knee;
+        self
+    }
+
+    /// Sets the final bloom composite intensity multiplier.
+    #[inline]
+    #[must_use]
+    pub const fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    /// Sets the tent-filter upsample spread radius.
+    #[inline]
+    #[must_use]
+    pub const fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+}
+
+/// Post-processing silhouette selection outline configuration for [`super::EffectComposer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutlineConfig {
+    /// Whether the selection outline composite executes (`false` by default).
+    pub enabled: bool,
+    /// **Linear** RGB outline tint (defaults to Relic gold `srgb_to_linear([0.96, 0.78, 0.36])`).
+    pub color: [f32; 3],
+    /// Anti-aliased ring width outside the silhouette in pixels (default `2.5`).
+    pub thickness_px: f32,
+    /// Outline opacity (`0.0..=1.0`) where scene geometry occludes the selected silhouette
+    /// (default `0.22`).
+    pub occluded_opacity: f32,
+}
+
+impl Default for OutlineConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl OutlineConfig {
+    /// Disabled selection outline configuration with default Relic gold styling.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            color: RELIC_GOLD_LINEAR,
+            thickness_px: 2.5,
+            occluded_opacity: 0.22,
+        }
+    }
+
+    /// Enabled Relic gold (`srgb_to_linear([0.96, 0.78, 0.36])`) selection outline of
+    /// `thickness_px` pixels.
+    #[inline]
+    #[must_use]
+    pub const fn gold(thickness_px: f32) -> Self {
+        Self {
+            enabled: true,
+            color: RELIC_GOLD_LINEAR,
+            thickness_px,
+            occluded_opacity: 0.22,
+        }
+    }
+
+    /// Enabled selection outline from a **linear** RGB color and `thickness_px`.
+    #[inline]
+    #[must_use]
+    pub const fn from_linear(color: [f32; 3], thickness_px: f32) -> Self {
+        Self {
+            enabled: true,
+            color,
+            thickness_px,
+            occluded_opacity: 0.22,
+        }
+    }
+
+    /// Enabled selection outline from an sRGB `0xRRGGBB` hex color and `thickness_px`.
+    #[inline]
+    #[must_use]
+    pub fn from_hex(hex_srgb: u32, thickness_px: f32) -> Self {
+        let linear = relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
+        Self::from_linear(linear, thickness_px)
+    }
+
+    /// Enables or disables the selection outline pass.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the **linear** RGB outline color.
+    #[inline]
+    #[must_use]
+    pub const fn with_color(mut self, color: [f32; 3]) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Sets the outline color from an sRGB `0xRRGGBB` hex literal.
+    #[inline]
+    #[must_use]
+    pub fn with_color_hex(mut self, hex_srgb: u32) -> Self {
+        self.color = relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
+        self
+    }
+
+    /// Sets the outline ring thickness in pixels.
+    #[inline]
+    #[must_use]
+    pub const fn with_thickness_px(mut self, thickness_px: f32) -> Self {
+        self.thickness_px = thickness_px;
+        self
+    }
+
+    /// Sets the opacity (`0.0..=1.0`) applied to occluded silhouette edges.
+    #[inline]
+    #[must_use]
+    pub const fn with_occluded_opacity(mut self, occluded_opacity: f32) -> Self {
+        self.occluded_opacity = occluded_opacity;
+        self
+    }
+}
+
+/// Complete post-processing configuration consumed by [`super::EffectComposer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostProcessConfig {
+    /// Depth-reconstructed screen-space ambient occlusion configuration.
+    pub ssao: SsaoConfig,
+    /// Jimenez dual-filter HDR bloom configuration.
+    pub bloom: BloomConfig,
+    /// HDR-to-LDR display tone-mapping curve (default [`ToneMapping::Aces`]).
+    pub tone_mapping: ToneMapping,
+    /// Linear pre-tonemap exposure multiplier (default `1.0`).
+    pub exposure: f32,
+    /// Whether FXAA 3.11 edge anti-aliasing runs after tone mapping (default `true`).
+    pub fxaa: bool,
+    /// Optional silhouette selection outline configuration (`enabled = false` by default).
+    pub outline: OutlineConfig,
+    /// Screen-space contact shadows (`enabled = false` by default).
+    pub contact_shadows: ContactShadowConfig,
+    /// Screen-space reflections (`enabled = false` by default).
+    pub ssr: SsrConfig,
+    /// Physical depth-of-field bokeh (`enabled = false` by default).
+    pub bokeh: BokehConfig,
+    /// SMAA 1× morphological anti-aliasing (`enabled = false` by default; replaces FXAA when
+    /// enabled).
+    pub smaa: SmaaConfig,
+}
+
+impl Default for PostProcessConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PostProcessConfig {
+    /// Default cinematic post-processing preset (SSAO + Bloom + ACES + Exposure `1.0` + FXAA,
+    /// selection outline disabled until [`Self::with_outline`] is configured).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            ssao: SsaoConfig {
+                enabled: true,
+                radius: 0.55,
+                bias: 0.025,
+                intensity: 1.15,
+            },
+            bloom: BloomConfig {
+                enabled: true,
+                threshold: 0.85,
+                knee: 0.35,
+                intensity: 0.38,
+                radius: 0.85,
+            },
+            tone_mapping: ToneMapping::Aces,
+            exposure: 1.0,
+            fxaa: true,
+            outline: OutlineConfig::disabled(),
+            contact_shadows: ContactShadowConfig::disabled(),
+            ssr: SsrConfig::disabled(),
+            bokeh: BokehConfig::disabled(),
+            smaa: SmaaConfig::disabled(),
+        }
+    }
+
+    /// Replaces the [`SsaoConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_ssao(mut self, ssao: SsaoConfig) -> Self {
+        self.ssao = ssao;
+        self
+    }
+
+    /// Replaces the [`BloomConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_bloom(mut self, bloom: BloomConfig) -> Self {
+        self.bloom = bloom;
+        self
+    }
+
+    /// Sets the display [`ToneMapping`] operator.
+    #[inline]
+    #[must_use]
+    pub const fn with_tone_mapping(mut self, tone_mapping: ToneMapping) -> Self {
+        self.tone_mapping = tone_mapping;
+        self
+    }
+
+    /// Sets the linear exposure multiplier applied prior to tone mapping.
+    #[inline]
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: f32) -> Self {
+        self.exposure = exposure;
+        self
+    }
+
+    /// Enables or disables FXAA 3.11 anti-aliasing.
+    #[inline]
+    #[must_use]
+    pub const fn with_fxaa(mut self, fxaa: bool) -> Self {
+        self.fxaa = fxaa;
+        self
+    }
+
+    /// Disables SSAO (`ssao.enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_ssao(mut self) -> Self {
+        self.ssao.enabled = false;
+        self
+    }
+
+    /// Disables HDR bloom (`bloom.enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_bloom(mut self) -> Self {
+        self.bloom.enabled = false;
+        self
+    }
+
+    /// Disables FXAA (`fxaa = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_fxaa(mut self) -> Self {
+        self.fxaa = false;
+        self
+    }
+
+    /// Replaces the [`OutlineConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_outline(mut self, outline: OutlineConfig) -> Self {
+        self.outline = outline;
+        self
+    }
+
+    /// Disables the selection outline pass (`outline.enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_outline(mut self) -> Self {
+        self.outline.enabled = false;
+        self
+    }
+
+    /// Replaces the [`ContactShadowConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_contact_shadows(mut self, contact_shadows: ContactShadowConfig) -> Self {
+        self.contact_shadows = contact_shadows;
+        self
+    }
+
+    /// Replaces the [`SsrConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_ssr(mut self, ssr: SsrConfig) -> Self {
+        self.ssr = ssr;
+        self
+    }
+
+    /// Replaces the [`BokehConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_bokeh(mut self, bokeh: BokehConfig) -> Self {
+        self.bokeh = bokeh;
+        self
+    }
+
+    /// Replaces the [`SmaaConfig`] (SMAA takes over from FXAA while enabled).
+    #[inline]
+    #[must_use]
+    pub const fn with_smaa(mut self, smaa: SmaaConfig) -> Self {
+        self.smaa = smaa;
+        self
+    }
+}
