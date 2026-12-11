@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Faster Selection Outline
+
+- `relic-render` (`EffectComposer`): the selection outline finds each pixel's nearest silhouette
+  pixel in two passes, along rows and then down columns, instead of searching the whole
+  neighbourhood per pixel (`bench_engine` post-processing at `2560×1440`: `7.00` → `4.68 ms/frame`
+  median, `7.06` → `4.72` p90). The ring is unchanged. While an outline is active the composer
+  holds one more single-channel target at the HDR resolution.
+
 ### Changed — Physics Contacts Reused Within a Step
 
 - `relic-physics` (`PhysicsWorld::step`): contacts are detected in full at the start of each step,
