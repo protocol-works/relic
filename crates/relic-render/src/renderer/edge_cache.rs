@@ -178,6 +178,8 @@ mod tests {
             tubular_segments: 12,
         };
         let first = cache.edges(GeoKey::of(&torus), &torus, 0);
+        // No mesh to be orphaned: the end-of-frame pass must leave the entry alone.
+        cache.retain_fresh(|_| true);
         let again = cache.edges(GeoKey::of(&torus.clone()), &torus, 1);
         assert!(Arc::ptr_eq(&first, &again));
         assert!(cache.entries.values().all(|edges| edges.source.is_none()));
