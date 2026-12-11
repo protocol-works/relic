@@ -21,6 +21,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, LightClusterBinding};
 use crate::mesh::{
     INSTANCE_ATTRS, InstanceData, Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey,
     SceneLighting, SharedMeshResources,
@@ -136,6 +137,7 @@ pub struct VatMeshPass {
     default_scene_bg: OnceLock<wgpu::BindGroup>,
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
+    light_clusters: Option<LightClusterBinding>,
     shadow_slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
     shadow_slot_bgs: [wgpu::BindGroup; MAX_SHADOW_MAPS],
     outline_cam_buf: wgpu::Buffer,
@@ -263,6 +265,7 @@ impl VatMeshPass {
             default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             use_lit_scene_bg: false,
+            light_clusters: None,
             shadow_slot_buffers,
             shadow_slot_bgs,
             outline_cam_buf,
@@ -670,6 +673,13 @@ impl VatMeshPass {
         self.instance_count
     }
 
+    /// Binds the cluster masks read by the next lit upload (`None` visits every light).
+    pub(crate) fn set_light_clusters(&mut self, clusters: Option<&LightClusterBinding>) {
+        if self.light_clusters.as_ref() != clusters {
+            self.light_clusters = clusters.cloned();
+        }
+    }
+
     /// Uploads camera, multi-light [`SceneLighting`] (`MAX_LIGHTS = 128`), shadow-atlas view &
     /// comparison sampler, optional split-sum [`IblEnvironment`], optional
     /// [`crate::TransmissionGrabChain`] view, and `instances`.
@@ -696,7 +706,8 @@ impl VatMeshPass {
             scene_lighting,
             ibl.is_some(),
             grab_view.is_some(),
-        );
+        )
+        .with_light_clusters(self.light_clusters.as_ref());
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
@@ -717,6 +728,10 @@ impl VatMeshPass {
             }
         };
         let active_grab = grab_view.unwrap_or_else(|| self.shared.dummy_ibl().grab_view());
+        let clusters_view = match &self.light_clusters {
+            Some(clusters) => &clusters.view,
+            None => self.shared.dummy_clusters_view(),
+        };
         self.flush_fallback_init(queue);
 
         let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
@@ -728,7 +743,7 @@ impl VatMeshPass {
                 pref_view,
                 lut_view,
                 active_grab,
-            )
+            ) && key.clusters_view == *clusters_view
         });
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -768,7 +783,11 @@ impl VatMeshPass {
                         resource: wgpu::BindingResource::TextureView(active_grab),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 8,
+                        binding: LIGHT_CLUSTER_BINDING,
+                        resource: wgpu::BindingResource::TextureView(clusters_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: crate::area_light::LTC_LUT_BINDING,
                         resource: wgpu::BindingResource::TextureView(self.shared.ltc_lut().view()),
                     },
                 ],
@@ -781,6 +800,7 @@ impl VatMeshPass {
                 pref_view: pref_view.clone(),
                 lut_view: lut_view.clone(),
                 grab_view: active_grab.clone(),
+                clusters_view: clusters_view.clone(),
             };
             self.cached_lit_scene_bg = Some((key, bg));
         }

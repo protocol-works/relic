@@ -2,13 +2,13 @@
 //! the base Cook-Torrance surface: rectangular area lights (Linearly Transformed Cosines),
 //! anisotropic GGX, and thin-film iridescence.
 //!
-//! The chunk declares `@group(0) @binding(8)` and relies on the including module for `PI`,
+//! The chunk declares `@group(0) @binding(9)` and relies on the including module for `PI`,
 //! `pow5`, `f_schlick`, `BrdfSurface`, `ibl_sampler`, and `ibl_brdf_lut`.
 
 pub(crate) const PHYSICAL_EXT_WGSL: &str = r#"
 // 128 x 64 LTC atlas: inverse-matrix terms in the left half, lobe albedo in the right half,
 // addressed by (roughness, sqrt(1 - cos(theta))).
-@group(0) @binding(8) var ltc_lut: texture_2d<f32>;
+@group(0) @binding(9) var ltc_lut: texture_2d<f32>;
 
 // ---- Rectangular area lights -------------------------------------------------------------
 

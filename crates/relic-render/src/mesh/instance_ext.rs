@@ -1,4 +1,8 @@
-//! [`InstanceData`] builders for volume absorption, anisotropy, and thin-film iridescence.
+//! [`InstanceData`] from a material, and its builders for volume absorption, anisotropy, and
+//! thin-film iridescence.
+
+use glam::{Quat, Vec3};
+use relic_core::StandardMaterial;
 
 use super::InstanceData;
 
@@ -29,6 +33,35 @@ pub(crate) fn pack_iridescence(iridescence: f32, ior: f32, thickness_nm: f32) ->
 }
 
 impl InstanceData {
+    /// The instance the renderer draws for a mesh with material `m` at the given world
+    /// transform: every material parameter the lit shader reads.
+    pub(crate) fn for_material(
+        m: &StandardMaterial,
+        receive_shadow: bool,
+        pos: Vec3,
+        scale: Vec3,
+        rot: Quat,
+    ) -> Self {
+        Self::new(pos, scale, rot, m.color)
+            .with_material(*m)
+            .with_opacity(m.opacity)
+            .with_normal_scale(if m.normal_map.is_some() {
+                m.normal_scale
+            } else {
+                0.0
+            })
+            .with_uv_transform(m.uv_scale, m.uv_offset)
+            .with_receive_shadow(receive_shadow)
+            .with_clearcoat(m.clearcoat, m.clearcoat_roughness)
+            .with_transmission(m.transmission, m.ior, m.thickness)
+            .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
+            .with_ao_intensity(m.ao_intensity)
+            .with_alpha_cutoff(m.alpha_cutoff)
+            .with_volume_absorption(m.attenuation_coefficient())
+            .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
+            .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
+    }
+
     /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
     /// `absorption` per world unit and colour channel (see
     /// [`relic_core::StandardMaterial::attenuation_coefficient`]); zero keeps it clear.

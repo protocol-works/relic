@@ -393,7 +393,7 @@ impl Renderer {
                         caster_bounds.add_aabb(wb);
                     }
                     let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-                    let instance = Self::instance_for_material(
+                    let instance = InstanceData::for_material(
                         &entry.material,
                         entry.receive_shadow,
                         world_pos,
@@ -440,7 +440,7 @@ impl Renderer {
 
             self.stats.instances += 1;
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-            let instance = Self::instance_for_material(
+            let instance = InstanceData::for_material(
                 &entry.material,
                 entry.receive_shadow,
                 world_pos,

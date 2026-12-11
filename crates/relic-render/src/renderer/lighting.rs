@@ -3,6 +3,7 @@
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, DirectionalLight, Frustum, Scene};
 
+use crate::light_clusters::{LightClusterBinding, cullable_count};
 use crate::mesh::{GpuLight, MAX_LIGHTS, SceneLighting};
 use crate::shadow::{
     MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
@@ -24,6 +25,21 @@ struct ShadowAssignment {
 }
 
 impl Renderer {
+    /// Enables or disables clustered light culling (default `true`).
+    ///
+    /// When enabled, [`Self::encode_into`] and everything built on it bin point and spot lights
+    /// with a cutoff range into screen tiles and depth slices, so each fragment only shades the
+    /// lights that can reach it. Culling never changes the image; [`Self::prepare`] +
+    /// [`Self::draw`] into a caller-owned render pass always shade unculled.
+    pub fn set_light_culling(&mut self, enabled: bool) {
+        self.light_culling = enabled;
+    }
+
+    /// Whether clustered light culling is enabled (see [`Self::set_light_culling`]).
+    pub fn light_culling(&self) -> bool {
+        self.light_culling
+    }
+
     /// Builds [`SceneLighting`] for `scene`, assigning shadow-atlas slots (and uploading their
     /// light matrices to [`ShadowPass`], [`crate::SkinnedMeshPass`], and [`crate::VatMeshPass`])
     /// for up to [`MAX_SHADOW_MAPS`] shadow-casting directional (single or `1..=4` CSM cascades),
@@ -36,7 +52,12 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
         fit: Option<(Vec3, f32)>,
-    ) -> (SceneLighting, [Frustum; MAX_SHADOW_MAPS]) {
+        target_size: Option<[u32; 2]>,
+    ) -> (
+        SceneLighting,
+        [Frustum; MAX_SHADOW_MAPS],
+        Option<LightClusterBinding>,
+    ) {
         let (fog_color, fog_near, fog_far) = match scene.fog {
             Some(f) => (f.color, f.near, f.far),
             None => (scene.background, 0.0, 0.0),
@@ -231,7 +252,19 @@ impl Renderer {
         }
         lighting.shadow_count = count as u32;
         self.shadow_count = count;
-        (lighting, shadow_frustums)
+
+        // Only a frame encoded into a known target has fragment coordinates the grid can address.
+        let clusters = match target_size {
+            Some(size) if self.light_culling => {
+                self.light_clusters
+                    .update(device, queue, camera, &lighting.lights, size)
+            }
+            _ => None,
+        };
+        if clusters.is_some() {
+            self.stats.clustered_lights = cullable_count(&lighting.lights) as u32;
+        }
+        (lighting, shadow_frustums, clusters)
     }
 
     fn casts(light: &DirectionalLight) -> bool {

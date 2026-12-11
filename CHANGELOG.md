@@ -31,6 +31,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields for the lobes above; code building one with a struct literal must add them or start from
   a constructor and the `with_*` builders. Instance records are larger.
 
+### Changed — Clustered Light Culling
+
+- `relic-render`: forward shading no longer loops over every light for every fragment. Each frame
+  the renderer bins the range sphere of every point and spot light with a cutoff range into screen
+  tiles and view-depth slices on the CPU, uploads the per-cluster light masks as a small
+  `Rgba32Uint` texture, and the mesh, skinned and VAT fragment shaders visit only the lights of
+  their cluster. Directional, hemisphere and unbounded lights still reach every fragment, and the
+  image is unchanged. It needs no optional `wgpu` feature, storage buffer or compute shader, and
+  the masks are rebuilt only when the camera or the lights change.
+  `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5): median `38.8` to `26.2`
+  ms/frame, p90 `39.8` to `27.0`. Passes without cluster masks keep the plain loop over every
+  light, so the same frame with culling off stays at `main`'s cost (`38.8` to `39.2`). With only
+  three lights, two of them with a range and so still culled, the frame goes from `13.9` to
+  `14.8`, at the edge of run-to-run noise. `bench_engine` reports both cases under line 2.
+- `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
+  pass always shade unculled. `RenderStats::clustered_lights` reports how many lights a frame
+  binned (`0` when it was shaded unculled).
+
 ### Added — Lazy Contact Shadows, SSR, Depth of Field & SMAA
 
 - `EffectComposer` gains four opt-in stages, each off by default in `PostProcessConfig`. A stage
@@ -58,6 +76,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PostProcessConfig` has four new public fields (`contact_shadows`, `ssr`, `bokeh`, `smaa`); code
   building it with a struct literal must add them or switch to `PostProcessConfig::new()` and the
   `with_*` builders.
+
+### Changed — BVH Raycast Performance
+
+- `relic-core` (`Bvh::raycast`, `MeshData::raycast`): rays now traverse a four-wide collapse of the
+  SAH tree, testing four child boxes and up to four leaf triangles per SIMD step, so a ray takes
+  far fewer unpredictable branches (`bench_engine` 10k rays against a 10k-triangle torus:
+  `196` → `167 ns/ray` median, `202` → `175` p90). The binary traversal still serves
+  axis-parallel rays and meshes edited since the tree was built.
+  - Both traversals agree on hit or miss. When a ray hits two triangles at near-equal distance
+    (overlapping coplanar triangles, or a ray through a shared edge or vertex) away from the
+    origin, which one is reported can differ and the distance can differ by floating-point
+    rounding.
+  - The wide tree is kept alongside the binary one, so a built `Bvh` uses a little over twice the
+    memory, and `Bvh::build` takes about 4% longer (`2.09` → `2.18 ms` median for that torus).
+  - `BvhTraverseStats::nodes_visited` counts four boxes per wide node visited.
 
 ### Changed — Physics Step & Splat Sort Performance
 

@@ -5,9 +5,10 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::area_light::LtcLut;
+use crate::area_light::{LTC_LUT_BINDING, LtcLut};
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::ibl::{DummyIbl, sampled_cube_entry};
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create_cluster_texture};
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
 };
@@ -26,6 +27,8 @@ pub(crate) struct SharedMeshResources {
     dummy_shadow_view: wgpu::TextureView,
     dummy_shadow_sampler: wgpu::Sampler,
     dummy_shadow_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
+    _dummy_clusters_texture: wgpu::Texture,
+    dummy_clusters_view: wgpu::TextureView,
     layout: wgpu::PipelineLayout,
     shader: OnceLock<wgpu::ShaderModule>,
 }
@@ -62,7 +65,8 @@ impl SharedMeshResources {
                 sampled_cube_entry(5),
                 sampled_texture_entry(6),
                 sampled_texture_entry(7),
-                sampled_texture_entry(8),
+                cluster_texture_entry(),
+                sampled_texture_entry(LTC_LUT_BINDING),
             ],
         });
         let defaults = DefaultTextures::from_device(device);
@@ -83,6 +87,8 @@ impl SharedMeshResources {
             "relic-mesh-dummy-shadow-clear",
         );
 
+        let (dummy_clusters_texture, dummy_clusters_view) = create_cluster_texture(device, 1, 1);
+
         Self {
             device: device.clone(),
             scene_bgl,
@@ -93,6 +99,8 @@ impl SharedMeshResources {
             dummy_shadow_view,
             dummy_shadow_sampler,
             dummy_shadow_init_cmd: Mutex::new(Some(init_enc.finish())),
+            _dummy_clusters_texture: dummy_clusters_texture,
+            dummy_clusters_view,
             layout,
             shader: OnceLock::new(),
         }
@@ -102,10 +110,15 @@ impl SharedMeshResources {
         self.dummy_ibl.get_or_init(|| DummyIbl::new(&self.device))
     }
 
-    /// The rectangular area light lookup table bound at `@group(0) @binding(8)`.
+    /// The rectangular area light lookup table bound at [`LTC_LUT_BINDING`].
     #[inline]
     pub(crate) fn ltc_lut(&self) -> &LtcLut {
         &self.ltc_lut
+    }
+
+    /// Placeholder cluster-mask view for passes that visit every light.
+    pub(crate) fn dummy_clusters_view(&self) -> &wgpu::TextureView {
+        &self.dummy_clusters_view
     }
 
     pub(crate) fn create_default_scene_bg(
@@ -151,7 +164,11 @@ impl SharedMeshResources {
                     resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 8,
+                    binding: LIGHT_CLUSTER_BINDING,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LTC_LUT_BINDING,
                     resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
                 },
             ],

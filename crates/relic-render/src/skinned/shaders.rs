@@ -1,14 +1,10 @@
 //! WGSL shaders for [`super::SkinnedMeshPass`].
 
-use crate::mesh::wgsl::PHYSICAL_EXT_WGSL;
+use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
+use crate::mesh::wgsl::{MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL};
 
-/// The skinned PBR module: [`SKINNED_WGSL`] plus the shared area light, anisotropy, and
-/// iridescence functions.
-pub(super) fn build_skinned_wgsl() -> String {
-    format!("{SKINNED_WGSL}\n{PHYSICAL_EXT_WGSL}")
-}
-
-const SKINNED_WGSL: &str = r#"
+/// The lit skinned shader up to the light loop, which [`build_skinned_wgsl`] splices in.
+const SKINNED_HEAD_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
@@ -34,6 +30,8 @@ struct Uniforms {
     ibl_params: vec4<f32>,
     csm_splits: vec4<f32>,
     camera_forward: vec4<f32>,
+    light_grid: vec4<f32>,
+    light_slices: vec4<f32>,
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
 };
@@ -531,159 +529,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
 
-        let light_count = min(u32(u.counts.x), 128u);
-        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
-            let pos_kind = u.lights[i].pos_kind;
-            let kind = pos_kind.w;
+"#;
 
-            if kind < 0.5 {
-                let dir_range = u.lights[i].dir_range;
-                let color_int = u.lights[i].color_intensity;
-                let l_color = color_int.rgb;
-                let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
-                if !found_dir {
-                    primary_key_dir = l;
-                    primary_key_tint = l_color;
-                    found_dir = true;
-                }
-                let ndotl = dot(n, l);
-                if l_intensity <= 0.0 || ndotl <= 0.0 {
-                    continue;
-                }
-                let spot_shadow = u.lights[i].spot_shadow;
-                var shadow = 1.0;
-                if receive_shadow && spot_shadow.z >= -0.25 {
-                    let base_slot = u32(spot_shadow.z + 0.5);
-                    let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
-                    if cascades > 1u {
-                        shadow = sample_csm_shadow_pcf(
-                            base_slot,
-                            cascades,
-                            in.world_pos,
-                            geom_n,
-                            l,
-                            spot_shadow.w,
-                        );
-                    } else {
-                        shadow = sample_shadow_pcf(
-                            base_slot,
-                            in.world_pos,
-                            geom_n,
-                            l,
-                            spot_shadow.w,
-                        );
-                    }
-                    if shadow <= 0.0 {
-                        continue;
-                    }
-                }
-                let rad = vec3<f32>(1.0, 0.97, 0.92) * l_color * (l_intensity * 2.35 * shadow);
-                lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else if kind < 1.5 {
-                let to_light = pos_kind.xyz - in.world_pos;
-                let range = u.lights[i].dir_range.w;
-                let dist2 = dot(to_light, to_light);
-                if (range > 0.0 && dist2 >= range * range) || dot(n, to_light) <= 0.0 {
-                    continue;
-                }
-                let color_int = u.lights[i].color_intensity;
-                let l_intensity = color_int.w;
-                if l_intensity <= 0.0 {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let ndotl = dot(n, l);
-                if ndotl <= 0.0 {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if atten <= 0.0 {
-                    continue;
-                }
-                let spot_shadow = u.lights[i].spot_shadow;
-                var shadow = 1.0;
-                if receive_shadow && spot_shadow.z >= -0.25 {
-                    shadow = sample_point_shadow_pcf(
-                        u32(spot_shadow.z + 0.5),
-                        pos_kind.xyz,
-                        in.world_pos,
-                        geom_n,
-                        l,
-                        spot_shadow.w,
-                    );
-                    if shadow <= 0.0 {
-                        continue;
-                    }
-                }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
-                lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else if kind < 2.5 {
-                let to_light = pos_kind.xyz - in.world_pos;
-                let dir_range = u.lights[i].dir_range;
-                let range = dir_range.w;
-                let dist2 = dot(to_light, to_light);
-                if (range > 0.0 && dist2 >= range * range) || dot(n, to_light) <= 0.0 {
-                    continue;
-                }
-                let color_int = u.lights[i].color_intensity;
-                let l_intensity = color_int.w;
-                if l_intensity <= 0.0 {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let spot_shadow = u.lights[i].spot_shadow;
-                let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
-                if cos_theta <= cos_outer {
-                    continue;
-                }
-                let ndotl = dot(n, l);
-                if ndotl <= 0.0 {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                let cos_inner = spot_shadow.x;
-                let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
-                if atten * cone <= 0.0 {
-                    continue;
-                }
-                var shadow = 1.0;
-                if receive_shadow && spot_shadow.z >= -0.25 {
-                    shadow = sample_shadow_pcf(
-                        u32(spot_shadow.z + 0.5),
-                        in.world_pos,
-                        geom_n,
-                        l,
-                        spot_shadow.w,
-                    );
-                    if shadow <= 0.0 {
-                        continue;
-                    }
-                }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * cone * shadow);
-                lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else if kind < 3.5 {
-                let color_int = u.lights[i].color_intensity;
-                if color_int.w > 0.0 {
-                    let up = normalize(u.lights[i].dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
-                    hemi_extra += mix(u.lights[i].spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
-                }
-            } else {
-                let color_int = u.lights[i].color_intensity;
-                if color_int.w > 0.0 {
-                    lo += eval_rect_area_light(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        u.lights[i].dir_range.xyz,
-                        u.lights[i].spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            }
-        }
-
+/// The lit skinned shader after the light loop.
+const SKINNED_TAIL_WGSL: &str = r#"
         if rim_global > 0.0 && env_scale > 0.0 {
             let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
             let fill_ndotl = dot(n, fill_dir);
@@ -807,3 +656,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     return vec4<f32>(rgb, alpha);
 }
 "#;
+
+/// The lit skinned shader: its own vertex stage around the light loops and cluster lookup it
+/// shares with the instanced mesh shader.
+pub(super) fn build_skinned_wgsl() -> String {
+    format!(
+        "{SKINNED_HEAD_WGSL}{}{SKINNED_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}",
+        light_loops_wgsl(MESH_LIGHT_BODY_WGSL)
+    )
+}

@@ -16,6 +16,9 @@ use crate::mesh::GpuLight;
 /// Cells along each axis of the LTC table (`u` = roughness, `v` = `sqrt(1 - cos θ)`).
 pub(crate) const LTC_LUT_SIZE: u32 = 64;
 
+/// `@group(0)` binding of the lookup table in the lit shaders.
+pub(crate) const LTC_LUT_BINDING: u32 = 9;
+
 /// `128 × 64` `Rgba16Float` atlas: inverse-matrix terms on the left, lobe albedo on the right.
 const LTC_LUT_BYTES: &[u8; (LTC_LUT_SIZE * LTC_LUT_SIZE * 2 * 8) as usize] =
     include_bytes!("area_light/ltc_lut.bin");
