@@ -2,6 +2,32 @@
 
 use super::InstanceData;
 
+/// Per-channel Beer–Lambert coefficients as the shaders expect them: finite and non-negative.
+pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
+    absorption.map(|sigma| {
+        if sigma.is_finite() {
+            sigma.max(0.0)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Anisotropy as `strength × (cos, sin)` of its rotation.
+pub(crate) fn pack_anisotropy(anisotropy: f32, rotation: f32) -> [f32; 2] {
+    let strength = anisotropy.clamp(0.0, 1.0);
+    [strength * rotation.cos(), strength * rotation.sin()]
+}
+
+/// Thin-film `(strength, index of refraction, thickness in nanometres)` clamped to shader range.
+pub(crate) fn pack_iridescence(iridescence: f32, ior: f32, thickness_nm: f32) -> [f32; 3] {
+    [
+        iridescence.clamp(0.0, 1.0),
+        ior.clamp(1.0, 2.5),
+        thickness_nm.max(0.0),
+    ]
+}
+
 impl InstanceData {
     /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
     /// `absorption` per world unit and colour channel (see
@@ -9,13 +35,7 @@ impl InstanceData {
     #[inline]
     #[must_use]
     pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
-        for (slot, sigma) in self.volume_iridescence.iter_mut().zip(absorption) {
-            *slot = if sigma.is_finite() {
-                sigma.max(0.0)
-            } else {
-                0.0
-            };
-        }
+        self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
         self
     }
 
@@ -24,9 +44,7 @@ impl InstanceData {
     #[inline]
     #[must_use]
     pub fn with_anisotropy(mut self, anisotropy: f32, rotation: f32) -> Self {
-        let strength = anisotropy.clamp(0.0, 1.0);
-        self.aniso_film[0] = strength * rotation.cos();
-        self.aniso_film[1] = strength * rotation.sin();
+        self.aniso_film[..2].copy_from_slice(&pack_anisotropy(anisotropy, rotation));
         self
     }
 
@@ -35,9 +53,10 @@ impl InstanceData {
     #[inline]
     #[must_use]
     pub fn with_iridescence(mut self, iridescence: f32, ior: f32, thickness_nm: f32) -> Self {
-        self.volume_iridescence[3] = iridescence.clamp(0.0, 1.0);
-        self.aniso_film[2] = ior.clamp(1.0, 2.5);
-        self.aniso_film[3] = thickness_nm.max(0.0);
+        let [strength, ior, thickness_nm] = pack_iridescence(iridescence, ior, thickness_nm);
+        self.volume_iridescence[3] = strength;
+        self.aniso_film[2] = ior;
+        self.aniso_film[3] = thickness_nm;
         self
     }
 }

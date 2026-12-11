@@ -277,42 +277,51 @@ impl AreaLights {
         KEY_AZIMUTH + KEY_SWING * self.phase.sin()
     }
 
-    /// Writes the control state into the lights, then moves each glowing panel mesh and helper
-    /// onto its light.
+    /// Writes the control state into every light and moves its glowing mesh and helper onto it.
     fn sync_lights(&mut self) {
-        let azimuth = self.key_azimuth();
-        let key_position = Vec3::new(
-            azimuth.sin() * KEY_ORBIT_RADIUS,
-            KEY_HEIGHT,
-            azimuth.cos() * KEY_ORBIT_RADIUS,
-        );
-        for (index, panel) in self.panels.into_iter().enumerate() {
-            let Some(light) = self.scene.rect_area_lights_mut().get_mut(panel.light) else {
-                continue;
-            };
-            let mut updated = light.with_intensity(self.intensity * panel.gain);
-            if index == 0 {
-                updated = updated
-                    .with_position(key_position)
-                    .with_size(self.width, KEY_HEIGHT_EDGE)
-                    .aimed_at(STAGE_CENTER);
-            }
-            *light = updated;
-
-            if let Some(transform) = self.scene.transform_mut(panel.mesh) {
-                // Just behind the emitting plane, so the mesh never shades itself.
-                transform.position = updated.position - updated.direction() * 0.03;
-                transform.rotation = updated.rotation;
-                transform.scale = Vec3::new(updated.width, updated.height, 1.0);
-            }
-            if let Some(material) = self.scene.material_mut(panel.mesh) {
-                *material = StandardMaterial::emissive(updated.color, updated.intensity);
-            }
-            if let Some(lines) = self.scene.lines_mut(panel.helper) {
-                lines.vertices = LightHelper::rect_area(&updated).vertices;
-            }
-            self.scene.set_visible(panel.helper, self.helpers);
+        for index in 0..self.panels.len() {
+            self.sync_panel(index);
         }
+    }
+
+    /// Updates panel `index`: the key softbox (panel `0`) also follows the swing and the width
+    /// slider.
+    fn sync_panel(&mut self, index: usize) {
+        let panel = self.panels[index];
+        let azimuth = self.key_azimuth();
+        let Some(light) = self.scene.rect_area_lights_mut().get_mut(panel.light) else {
+            return;
+        };
+        let mut updated = light.with_intensity(self.intensity * panel.gain);
+        if index == 0 {
+            let position = Vec3::new(
+                azimuth.sin() * KEY_ORBIT_RADIUS,
+                KEY_HEIGHT,
+                azimuth.cos() * KEY_ORBIT_RADIUS,
+            );
+            updated = updated
+                .with_position(position)
+                .with_size(self.width, KEY_HEIGHT_EDGE)
+                .aimed_at(STAGE_CENTER);
+        }
+        *light = updated;
+
+        if let Some(transform) = self.scene.transform_mut(panel.mesh) {
+            // Just behind the emitting plane, so the mesh never shades itself.
+            transform.position = updated.position - updated.direction() * 0.03;
+            transform.rotation = updated.rotation;
+            transform.scale = Vec3::new(updated.width, updated.height, 1.0);
+        }
+        if let Some(material) = self.scene.material_mut(panel.mesh) {
+            *material = StandardMaterial::emissive(updated.color, updated.intensity);
+        }
+        // A hidden helper keeps its old outline; showing it goes through `sync_lights`.
+        if self.helpers
+            && let Some(lines) = self.scene.lines_mut(panel.helper)
+        {
+            lines.vertices = LightHelper::rect_area(&updated).vertices;
+        }
+        self.scene.set_visible(panel.helper, self.helpers);
     }
 
     fn sync_materials(&mut self) {
@@ -354,7 +363,8 @@ impl FeatureScene for AreaLights {
     fn step(&mut self, dt: f32) {
         if self.sway && dt > 0.0 && dt.is_finite() {
             self.phase = (self.phase + dt * SWING_RATE).rem_euclid(std::f32::consts::TAU);
-            self.sync_lights();
+            // Only the key softbox moves.
+            self.sync_panel(0);
         }
     }
 

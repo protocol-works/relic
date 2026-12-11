@@ -186,17 +186,15 @@ fn brdf_with_anisotropy(
     return surf;
 }
 
-// Anisotropic GGX distribution times height-correlated visibility, `D * G / (4 NdotL NdotV)`.
-fn aniso_d_vis(surf: BrdfSurface, l: vec3<f32>, h: vec3<f32>, ndotl: f32, ndoth: f32) -> f32 {
+// Anisotropic GGX distribution. With equal roughness on both axes it is the isotropic `D`, so
+// the caller keeps the visibility term of the isotropic lobe and zero strength changes nothing.
+fn aniso_d(surf: BrdfSurface, h: vec3<f32>, ndoth: f32) -> f32 {
     let at = surf.aniso_at;
     let ab = surf.aniso_ab;
     let a2 = at * ab;
     let f = vec3<f32>(ab * dot(surf.aniso_t, h), at * dot(surf.aniso_b, h), a2 * ndoth);
     let w2 = a2 / max(dot(f, f), 1e-12);
-    let d = a2 * w2 * w2 / PI;
-    let gv = ndotl * length(vec3<f32>(at * dot(surf.aniso_t, surf.v), ab * dot(surf.aniso_b, surf.v), surf.ndotv));
-    let gl = surf.ndotv * length(vec3<f32>(at * dot(surf.aniso_t, l), ab * dot(surf.aniso_b, l), ndotl));
-    return d * clamp(0.5 / max(gv + gl, 1e-6), 0.0, 1.0);
+    return a2 * w2 * w2 / PI;
 }
 
 // Environment reflection vector bent towards the plane across the stretch, which smears

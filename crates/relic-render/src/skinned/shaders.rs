@@ -265,10 +265,11 @@ fn eval_direct_brdf(
     let f = f_schlick(vdoth, surf.f0);
 
     let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    var spec = (d * g * inv_denom) * f;
+    var d_spec = d;
     if surf.has_aniso {
-        spec = aniso_d_vis(surf, l, h, ndotl, ndoth) * f;
+        d_spec = aniso_d(surf, h, ndoth);
     }
+    let spec = (d_spec * g * inv_denom) * f;
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if surf.has_sheen {

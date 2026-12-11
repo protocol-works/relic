@@ -148,27 +148,27 @@ impl Renderer {
             lighting.lights.push(gpu_light);
         }
 
-        // Area lights never cast shadows but are few and bright, so they go ahead of the point
-        // lights that fill whatever room is left.
-        for light in scene.rect_area_lights() {
-            if light.intensity <= 0.0 {
-                continue;
-            }
-            if lighting.lights.len() >= MAX_LIGHTS {
-                break;
-            }
-            let (half_width, half_height) = light.half_axes();
-            lighting.lights.push(GpuLight::rect_area(
-                light.position,
-                half_width,
-                half_height,
-                light.color,
-                light.intensity,
-            ));
-        }
-
-        // Shadow-casting point lights first, followed by unshadowed point lights.
+        // Shadow-casting point lights first, then area lights (never casters, but few and bright),
+        // then the unshadowed point lights that fill whatever room is left.
         for want_shadow in [true, false] {
+            if !want_shadow {
+                for light in scene.rect_area_lights() {
+                    if light.intensity <= 0.0 {
+                        continue;
+                    }
+                    if lighting.lights.len() >= MAX_LIGHTS {
+                        break;
+                    }
+                    let (half_width, half_height) = light.half_axes();
+                    lighting.lights.push(GpuLight::rect_area(
+                        light.position,
+                        half_width,
+                        half_height,
+                        light.color,
+                        light.intensity,
+                    ));
+                }
+            }
             for light in scene.point_lights() {
                 if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
                     continue;

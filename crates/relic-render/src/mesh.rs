@@ -168,7 +168,8 @@ impl MeshPipelineKey {
 pub struct GpuLight {
     /// `xyz` = world position (Point / Spot / Rect area); `w` = light kind (`0.0..=4.0`).
     pub pos_kind: [f32; 4],
-    /// `xyz` = unit direction (*towards* light for Directional/Spot; `up` axis for Hemisphere);
+    /// `xyz` = unit direction (*towards* light for Directional/Spot; `up` axis for Hemisphere),
+    /// or the half-width edge vector of a Rect area panel;
     /// `w` = distance cutoff range (`<= 0.0` disables range cutoff).
     pub dir_range: [f32; 4],
     /// `xyz` = **linear** RGB color (or sky RGB for Hemisphere); `w` = radiance intensity.
@@ -851,7 +852,7 @@ impl MeshUniforms {
     }
 }
 
-mod instance_ext;
+pub(crate) mod instance_ext;
 pub(crate) mod physical_wgsl;
 mod shared;
 pub(crate) mod wgsl;

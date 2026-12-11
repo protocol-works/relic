@@ -5,10 +5,11 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use relic_core::glam::{Quat, Vec3};
+use relic_core::glam::{Mat4, Quat, Vec3};
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry,
-    PointLight, RectAreaLight, Scene, SphereGeometry, StandardMaterial,
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, Geometry, Mesh, PerspectiveCamera,
+    PlaneGeometry, PointLight, RectAreaLight, Scene, Skeleton, SkinnedMesh, SphereGeometry,
+    StandardMaterial, Transform,
 };
 use relic_render::{
     EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, Renderer, TargetFormats,
@@ -346,10 +347,47 @@ fn anisotropy_stretches_the_highlight_along_its_rotated_tangent() {
     assert!(along_w / along_h > (across_w / across_h) * 2.0);
 }
 
+/// The isotropic lobe is the zero-strength limit of the anisotropic one: a trace of anisotropy
+/// must not change how bright the highlight is.
+#[test]
+fn a_trace_of_anisotropy_leaves_the_highlight_as_bright_as_none() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu);
+    let cam = camera();
+    for roughness in [0.3, 0.6] {
+        let mut render = |anisotropy: f32| {
+            let floor = StandardMaterial::metal_hex(0xffffff, roughness)
+                .with_rim(0.0)
+                .with_anisotropy(anisotropy, 0.0);
+            let mut scene = with_floor(dark_scene(), floor);
+            scene.add_point_light(PointLight::new(
+                Vec3::new(0.0, 2.0, -2.0),
+                0xffffff,
+                6.0,
+                30.0,
+            ));
+            rig.render(&scene, &cam)
+        };
+        let none = render(0.0);
+        let trace = render(1e-3);
+        assert!(
+            trace.max_diff(&none) <= 2,
+            "roughness {roughness}: differs by {}",
+            trace.max_diff(&none)
+        );
+    }
+}
+
 /// A sphere in front of the camera under one white point light.
 fn lit_sphere(material: StandardMaterial) -> Scene {
-    let mut scene = dark_scene();
+    let mut scene = sphere_lights();
     scene.add_mesh(Mesh::new(SphereGeometry::new(1.0, 48), material));
+    scene
+}
+
+/// The lights of [`lit_sphere`] without the sphere.
+fn sphere_lights() -> Scene {
+    let mut scene = dark_scene();
     scene.add_point_light(PointLight::new(
         Vec3::new(1.0, 3.0, 4.0),
         0xffffff,
@@ -486,4 +524,48 @@ fn parameters_of_inactive_lobes_do_not_change_a_single_pixel() {
         rig.render(&lit_sphere(dormant), &cam).max_diff(&reference),
         0
     );
+}
+
+/// Skinned meshes are shaded by their own copy of the fragment shader. In its bind pose a
+/// skinned sphere must look like the same sphere drawn as a plain mesh, lobes and area light
+/// included.
+#[test]
+fn a_skinned_mesh_in_bind_pose_is_shaded_like_the_same_plain_mesh() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu);
+    let cam = camera();
+    let metal = StandardMaterial::metal_hex(0xd0d4dc, 0.3).with_rim(0.0);
+    let materials = [
+        metal.with_anisotropy(0.7, 0.4),
+        metal
+            .with_iridescence(1.0, 1.6)
+            .with_iridescence_thickness(200.0, 480.0),
+        matte(),
+    ];
+    for material in materials {
+        // Both draws use the same triangles, so only the shader copy can tell them apart.
+        let sphere = SphereGeometry::new(1.0, 48).to_mesh_data();
+        let mut plain_scene = sphere_lights();
+        plain_scene.add_mesh(Mesh::new(Geometry::custom(sphere.clone()), material));
+        let plain = rig.render(&plain_scene, &cam);
+
+        let mut scene = sphere_lights();
+        let joint = scene.add_group("joint", Transform::IDENTITY);
+        let count = sphere.vertices.len();
+        scene.add_skinned_mesh(SkinnedMesh::new(
+            sphere,
+            vec![[0, 0, 0, 0]; count],
+            vec![[1.0, 0.0, 0.0, 0.0]; count],
+            Skeleton::new(vec![joint], vec![Mat4::IDENTITY]),
+            material,
+        ));
+        let skinned = rig.render(&scene, &cam);
+
+        assert!(luma(skinned.at(&cam, Vec3::new(0.0, 0.0, 1.0), 6)) > 0.02);
+        assert!(
+            skinned.max_diff(&plain) <= 1,
+            "skinned differs from plain by {}",
+            skinned.max_diff(&plain)
+        );
+    }
 }

@@ -10,6 +10,7 @@
 mod shaders;
 mod shadow_shader;
 
+use crate::mesh::instance_ext::{pack_absorption, pack_anisotropy, pack_iridescence};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -427,13 +428,7 @@ impl SkinnedDrawUniforms {
     #[inline]
     #[must_use]
     pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
-        for (slot, sigma) in self.volume_iridescence.iter_mut().zip(absorption) {
-            *slot = if sigma.is_finite() {
-                sigma.max(0.0)
-            } else {
-                0.0
-            };
-        }
+        self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
         self
     }
 
@@ -442,9 +437,7 @@ impl SkinnedDrawUniforms {
     #[inline]
     #[must_use]
     pub fn with_anisotropy(mut self, anisotropy: f32, rotation: f32) -> Self {
-        let strength = anisotropy.clamp(0.0, 1.0);
-        self.aniso_film[0] = strength * rotation.cos();
-        self.aniso_film[1] = strength * rotation.sin();
+        self.aniso_film[..2].copy_from_slice(&pack_anisotropy(anisotropy, rotation));
         self
     }
 
@@ -453,9 +446,10 @@ impl SkinnedDrawUniforms {
     #[inline]
     #[must_use]
     pub fn with_iridescence(mut self, iridescence: f32, ior: f32, thickness_nm: f32) -> Self {
-        self.volume_iridescence[3] = iridescence.clamp(0.0, 1.0);
-        self.aniso_film[2] = ior.clamp(1.0, 2.5);
-        self.aniso_film[3] = thickness_nm.max(0.0);
+        let [strength, ior, thickness_nm] = pack_iridescence(iridescence, ior, thickness_nm);
+        self.volume_iridescence[3] = strength;
+        self.aniso_film[2] = ior;
+        self.aniso_film[3] = thickness_nm;
         self
     }
 }

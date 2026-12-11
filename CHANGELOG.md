@@ -21,9 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - thin-film iridescence (`with_iridescence`, `with_iridescence_thickness`, `soap_bubble`).
 - glTF import and export read and write `KHR_materials_volume` attenuation,
   `KHR_materials_anisotropy` and `KHR_materials_iridescence` factors (their textures are ignored).
-- `InstanceData` grows to 176 bytes and `SkinnedDrawUniforms` to 4240 for the new parameters, with
-  `with_volume_absorption`, `with_anisotropy` and `with_iridescence` builders.
+- `InstanceData` and `SkinnedDrawUniforms` carry the new parameters, set with
+  `with_volume_absorption`, `with_anisotropy` and `with_iridescence`.
 - Feature scene `area-lights` in `demo` and `rune-embed`.
+
+### Changed — Material & Instance Fields (Breaking)
+
+- `StandardMaterial`, `ImportedMaterial`, `InstanceData` and `SkinnedDrawUniforms` have new public
+  fields for the lobes above; code building one with a struct literal must add them or start from
+  a constructor and the `with_*` builders. Instance records are larger.
 
 ### Added — Lazy Contact Shadows, SSR, Depth of Field & SMAA
 

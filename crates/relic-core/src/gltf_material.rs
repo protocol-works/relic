@@ -196,6 +196,18 @@ pub(crate) fn parse_material_extensions(
             .and_then(JsonValue::as_f32)
             .unwrap_or(0.0)
             .max(0.0);
+        if let Some(color) = vol.get("attenuationColor") {
+            mat.attenuation_color = json_f32_array::<3>(
+                color,
+                &format!("materials[{mi}].extensions.KHR_materials_volume.attenuationColor"),
+            )?;
+        }
+        // glTF requires a positive distance; anything else keeps the default of no absorption.
+        mat.attenuation_distance = vol
+            .get("attenuationDistance")
+            .and_then(JsonValue::as_f32)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(f32::INFINITY);
     }
     if let Some(es) = exts.get("KHR_materials_emissive_strength") {
         let strength = es.get("emissiveStrength").and_then(JsonValue::as_f32);
@@ -230,20 +242,6 @@ pub(crate) fn parse_material_extensions(
             .and_then(JsonValue::as_f32)
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
-    }
-    if let Some(vol) = exts.get("KHR_materials_volume") {
-        if let Some(color) = vol.get("attenuationColor") {
-            mat.attenuation_color = json_f32_array::<3>(
-                color,
-                &format!("materials[{mi}].extensions.KHR_materials_volume.attenuationColor"),
-            )?;
-        }
-        // glTF requires a positive distance; anything else keeps the default of no absorption.
-        mat.attenuation_distance = vol
-            .get("attenuationDistance")
-            .and_then(JsonValue::as_f32)
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .unwrap_or(f32::INFINITY);
     }
     if let Some(aniso) = exts.get("KHR_materials_anisotropy") {
         let field = |key: &str| aniso.get(key).and_then(JsonValue::as_f32).unwrap_or(0.0);
@@ -290,8 +288,9 @@ pub(crate) fn material_extension_fields(
             fmt_json_f32(mat.transmission_factor),
         ));
         let mut volume = format!("\"thicknessFactor\":{}", fmt_json_f32(mat.thickness_factor));
-        // JSON has no infinity: an unbounded distance is the glTF default and stays implicit.
-        if mat.attenuation_distance.is_finite() {
+        // JSON has no infinity, and glTF requires a positive distance: anything else is the
+        // default of no absorption and stays implicit.
+        if mat.attenuation_distance.is_finite() && mat.attenuation_distance > 0.0 {
             volume.push_str(&format!(
                 ",\"attenuationDistance\":{},\"attenuationColor\":{}",
                 fmt_json_f32(mat.attenuation_distance),
@@ -470,6 +469,17 @@ mod tests {
         assert!(!json.contains("KHR_materials_iridescence"));
         assert!(!back.has_volume_attenuation());
         assert!(!back.has_anisotropy() && !back.has_iridescence());
+    }
+
+    #[test]
+    fn a_distance_gltf_forbids_is_never_written() {
+        // The field is public, so a caller can set what the builders would refuse.
+        for distance in [0.0, -2.0] {
+            let mut glass = StandardMaterial::refractive_glass(0xffffff, 1.5, 0.1);
+            glass.attenuation_distance = distance;
+            let (json, _) = through_glb(&glass);
+            assert!(!json.contains("attenuationDistance"), "wrote {distance}");
+        }
     }
 
     #[test]
