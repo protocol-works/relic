@@ -27,7 +27,8 @@ impl Renderer {
     /// Builds [`SceneLighting`] for `scene`, assigning shadow-atlas slots (and uploading their
     /// light matrices to [`ShadowPass`], [`crate::SkinnedMeshPass`], and [`crate::VatMeshPass`])
     /// for up to [`MAX_SHADOW_MAPS`] shadow-casting directional (single or `1..=4` CSM cascades),
-    /// spot, and 6-face omnidirectional point lights.
+    /// spot, and 6-face omnidirectional point lights. Rectangular area lights are forwarded
+    /// unshadowed.
     pub(super) fn build_lighting(
         &mut self,
         device: &wgpu::Device,
@@ -145,6 +146,25 @@ impl Renderer {
                 gpu_light = gpu_light.with_shadow_slot(slot);
             }
             lighting.lights.push(gpu_light);
+        }
+
+        // Area lights never cast shadows but are few and bright, so they go ahead of the point
+        // lights that fill whatever room is left.
+        for light in scene.rect_area_lights() {
+            if light.intensity <= 0.0 {
+                continue;
+            }
+            if lighting.lights.len() >= MAX_LIGHTS {
+                break;
+            }
+            let (half_width, half_height) = light.half_axes();
+            lighting.lights.push(GpuLight::rect_area(
+                light.position,
+                half_width,
+                half_height,
+                light.color,
+                light.intensity,
+            ));
         }
 
         // Shadow-casting point lights first, followed by unshadowed point lights.

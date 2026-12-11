@@ -9,9 +9,10 @@ that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code
 - **Geometry:** parametric solids, 2D and 3D curves, `Shape2D` triangulation with holes, beveled
   `ExtrudeGeometry`, `TubeGeometry`, `LatheGeometry`, `DecalGeometry`, and a TrueType `Font` parser
   for extruded `TextGeometry` and SDF labels.
-- **Materials and lights:** `StandardMaterial`, `PhysicalMaterial` (clearcoat, refraction, sheen),
+- **Materials and lights:** `StandardMaterial`, `PhysicalMaterial` (clearcoat, refraction with volume attenuation, sheen, anisotropy,
+  iridescence),
   custom WGSL `ShaderMaterial`, `Texture2D`, HDR `EnvironmentMap`; ambient, hemisphere, directional,
-  point and spot lights.
+  point, spot and rectangular area lights.
 - **Animation:** `AnimationMixer` clips and crossfades, `MorphTarget`, `Skeleton`.
 - **Picking and culling:** `Raycaster` and `Scene::pick_screen` over an SAH `Bvh`, `Frustum`
   culling, `AnchorProjection` 3D-to-2D pins, `TransformControls` gizmos, debug helpers.

@@ -1,7 +1,7 @@
 //! Zero-compute Dual-Tile 16-Bit Vertex Animation Texture (VAT) + Separable Catmull-Rom Bicubic
 //! Surface + Analytical Tangent-Derivative WGSL shaders (`wgpu::Features::empty()`).
 
-use crate::mesh::wgsl::{MESH_COMMON_HEADER_WGSL, MESH_FRAGMENT_WGSL};
+use crate::mesh::wgsl::{MESH_COMMON_HEADER_WGSL, MESH_FRAGMENT_WGSL, PHYSICAL_EXT_WGSL};
 
 const VAT_BICUBIC_CORE_WGSL: &str = r#"
 struct VatUniforms {
@@ -157,6 +157,8 @@ struct VatVertIn {
     @location(9) inst_shadow_flags: vec4<f32>,
     @location(10) inst_physical: vec4<f32>,
     @location(11) inst_sheen: vec4<f32>,
+    @location(12) inst_volume_iridescence: vec4<f32>,
+    @location(13) inst_aniso_film: vec4<f32>,
 };
 
 @vertex
@@ -183,6 +185,8 @@ fn vs_main(v: VatVertIn) -> VertOut {
     out.physical_params = v.inst_physical;
     out.sheen_params = v.inst_sheen;
     out.cutoff_thickness = vec2<f32>(v.inst_shadow_flags.z, v.inst_shadow_flags.w);
+    out.volume_iridescence = v.inst_volume_iridescence;
+    out.aniso_film = v.inst_aniso_film;
     return out;
 }
 "#;
@@ -224,7 +228,7 @@ fn fs_outline_mask() -> @location(0) vec4<f32> {
 
 pub(super) fn build_vat_pbr_wgsl() -> String {
     format!(
-        "{MESH_COMMON_HEADER_WGSL}\n{VAT_BICUBIC_CORE_WGSL}\n{VAT_MAIN_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}"
+        "{MESH_COMMON_HEADER_WGSL}\n{VAT_BICUBIC_CORE_WGSL}\n{VAT_MAIN_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}\n{PHYSICAL_EXT_WGSL}"
     )
 }
 

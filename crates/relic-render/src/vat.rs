@@ -767,6 +767,10 @@ impl VatMeshPass {
                         binding: 7,
                         resource: wgpu::BindingResource::TextureView(active_grab),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(self.shared.ltc_lut().view()),
+                    },
                 ],
             });
             let key = SceneBindGroupKey {

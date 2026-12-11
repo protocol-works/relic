@@ -39,6 +39,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `gltf-export` | A scene exported to glTF and decoded beside itself | `.glb` / `.gltf`, whole scene or subtree, export and import files |
 | `splats` | A Gaussian splat cloud through the `.ply` / `.splat` codec | Gaussians or points, density, format, spin |
 | `camera-rigs` | Orbit, Map, Arcball and Fly rigs over one plaza | Rig |
+| `area-lights` | Rectangular area lights over brushed metal, thin-film iridescence and absorbing glass | Softbox width, intensity, floor roughness, anisotropy, brush angle, film thickness, tint distance, helpers, sway |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.

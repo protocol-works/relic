@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3, Vec4};
 
+use crate::area_light::RectAreaLight;
 use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::cull::transform_aabb;
@@ -267,6 +268,7 @@ impl MeshEntry {
 }
 
 mod keyed;
+mod lights;
 mod primitives;
 mod query;
 mod vat;
@@ -302,8 +304,8 @@ pub struct AnchorProjection {
 
 /// A Three.js-style 3D scene: hierarchical [`SceneGraph`], [`Mesh`] / [`Sprite`] /
 /// [`LineSegments`] / [`Points`] attachments, [`RibbonCurve`]s, [`Texture2D`] arena, lights
-/// ([`AmbientLight`], [`HemisphereLight`], [`DirectionalLight`]s, [`PointLight`]s, [`SpotLight`]s),
-/// and optional [`Fog`].
+/// ([`AmbientLight`], [`HemisphereLight`], [`DirectionalLight`]s, [`PointLight`]s, [`SpotLight`]s,
+/// [`RectAreaLight`]s), and optional [`Fog`].
 #[derive(Clone, Debug)]
 pub struct Scene {
     graph: SceneGraph,
@@ -319,6 +321,7 @@ pub struct Scene {
     extra_directional_lights: Vec<DirectionalLight>,
     point_lights: Vec<PointLight>,
     spot_lights: Vec<SpotLight>,
+    rect_area_lights: Vec<RectAreaLight>,
     outlined_nodes: Vec<NodeId>,
     removed_morph_epoch: u64,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
@@ -367,6 +370,7 @@ impl Scene {
             extra_directional_lights: Vec::new(),
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
+            rect_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),
             removed_morph_epoch: 0,
             key_to_node: HashMap::new(),
@@ -487,66 +491,6 @@ impl Scene {
         } else {
             false
         }
-    }
-
-    /// Appends an additional [`DirectionalLight`] (beyond [`Self::directional_light`]) and returns
-    /// its slice index.
-    pub fn add_directional_light(&mut self, light: DirectionalLight) -> usize {
-        let idx = self.extra_directional_lights.len();
-        self.extra_directional_lights.push(light);
-        idx
-    }
-
-    /// Additional directional lights added via [`Self::add_directional_light`].
-    pub fn extra_directional_lights(&self) -> &[DirectionalLight] {
-        &self.extra_directional_lights
-    }
-
-    /// Mutable slice of additional directional lights.
-    pub fn extra_directional_lights_mut(&mut self) -> &mut [DirectionalLight] {
-        &mut self.extra_directional_lights
-    }
-
-    /// Appends a [`PointLight`] and returns its index in [`Self::point_lights`].
-    pub fn add_point_light(&mut self, light: PointLight) -> usize {
-        let idx = self.point_lights.len();
-        self.point_lights.push(light);
-        idx
-    }
-
-    /// Registered point lights.
-    pub fn point_lights(&self) -> &[PointLight] {
-        &self.point_lights
-    }
-
-    /// Mutable access to registered point lights for per-frame animation.
-    pub fn point_lights_mut(&mut self) -> &mut [PointLight] {
-        &mut self.point_lights
-    }
-
-    /// Appends a [`SpotLight`] and returns its index in [`Self::spot_lights`].
-    pub fn add_spot_light(&mut self, light: SpotLight) -> usize {
-        let idx = self.spot_lights.len();
-        self.spot_lights.push(light);
-        idx
-    }
-
-    /// Registered spotlights.
-    pub fn spot_lights(&self) -> &[SpotLight] {
-        &self.spot_lights
-    }
-
-    /// Mutable access to registered spotlights for per-frame animation.
-    pub fn spot_lights_mut(&mut self) -> &mut [SpotLight] {
-        &mut self.spot_lights
-    }
-
-    /// Clears all dynamic extra directional, point, and spot lights (keeping [`Self::ambient_light`],
-    /// [`Self::hemisphere_light`], and primary [`Self::directional_light`]).
-    pub fn clear_extra_lights(&mut self) {
-        self.extra_directional_lights.clear();
-        self.point_lights.clear();
-        self.spot_lights.clear();
     }
 
     /// Adds a root transform group.

@@ -124,6 +124,7 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `THREE.Mesh` | `scene.upsert_mesh(key, geometry, material)` |
 | `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` |
 | `MeshPhysicalMaterial` | `PhysicalMaterial::refractive_glass(...)` / `clearcoat_paint(...)` |
+| `RectAreaLight` | `scene.add_rect_area_light(RectAreaLight::look_at(...))` |
 | `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |
 | `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` |
 | 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |

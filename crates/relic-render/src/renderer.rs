@@ -1981,6 +1981,9 @@ impl Renderer {
             .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
             .with_ao_intensity(m.ao_intensity)
             .with_alpha_cutoff(m.alpha_cutoff)
+            .with_volume_absorption(m.attenuation_coefficient())
+            .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
+            .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
     }
 
     /// Evaluates or retrieves cached morph-deformed [`MeshData`] for `entry`, avoiding CPU

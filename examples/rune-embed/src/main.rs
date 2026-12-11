@@ -32,7 +32,7 @@
 //!   zero-copy **`1,048,576` (`1.05M`) WebGPU compute curl-noise particles** & **`48×32` PBD
 //!   `GpuSpringCloth` flagpole banner** composited directly inside the HDR `EffectComposer` pass!
 //! * **Feature scenes** — Single-topic scenes from the [`relic_example_scenes::feature`]
-//!   registry (Primitives, Geometry, Text, glTF Export, Splats, Camera Rigs). The left scene menu
+//!   registry (Primitives, Geometry, Text, glTF Export, Splats, Camera Rigs, Area Lights). The left scene menu
 //!   ([`scene_menu`]) lists them after the six engine scenes, their right-hand panel
 //!   ([`feature_panel`]) is generated from the explanation and controls each scene declares, and
 //!   [`feature_host`] supplies the font, scene-owned cameras, and the Gaussian splat pass.

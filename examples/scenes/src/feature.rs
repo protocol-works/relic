@@ -6,6 +6,7 @@
 //! its camera framing) and declares its controls as data ([`Control`]), so a host can render a
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
+mod area_lights;
 mod camera_rigs;
 mod geometry;
 mod gltf_export;
@@ -21,6 +22,7 @@ use relic_core::{Camera, Font, GaussianSplatCloud, Scene};
 
 use crate::perf::CameraPreset;
 
+pub use area_lights::AreaLights;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
@@ -77,6 +79,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CameraRigs::INFO,
         build: || Box::new(CameraRigs::new()),
+    },
+    FeatureEntry {
+        info: AreaLights::INFO,
+        build: || Box::new(AreaLights::new()),
     },
 ];
 

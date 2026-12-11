@@ -10,6 +10,8 @@ use glam::Vec3;
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::texture::TextureId;
 
+mod physical_ext;
+
 /// Surface blending mode for materials, sprites, lines, and point clouds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
@@ -81,14 +83,32 @@ pub struct StandardMaterial {
     pub ao_intensity: f32,
     /// Alpha-mask cutout threshold (`0.0` = disabled; when `> 0.0`, fragments with `alpha < alpha_cutoff` are discarded in opaque and shadow passes).
     pub alpha_cutoff: f32,
+    /// **Linear** RGB colour white light takes on after travelling [`Self::attenuation_distance`]
+    /// through a transmissive volume (default `[1.0, 1.0, 1.0]` = no absorption).
+    pub attenuation_color: [f32; 3],
+    /// Distance in world units at which transmitted light reaches [`Self::attenuation_color`]
+    /// (`> 0.0`, default [`f32::INFINITY`] = no absorption).
+    pub attenuation_distance: f32,
+    /// Stretch of the specular highlight along the surface tangent in `0.0..=1.0` (`0.0` = round).
+    pub anisotropy: f32,
+    /// Counter-clockwise rotation in radians of the stretch direction away from the UV `+U` tangent.
+    pub anisotropy_rotation: f32,
+    /// Thin-film interference strength in `0.0..=1.0` (`0.0` = none).
+    pub iridescence: f32,
+    /// Index of refraction of the thin film in `1.0..=2.5` (default `1.3`).
+    pub iridescence_ior: f32,
+    /// `[minimum, maximum]` film thickness in nanometres (default `[100.0, 400.0]`). Without a
+    /// thickness map the film is [`Self::iridescence_thickness`] thick everywhere.
+    pub iridescence_thickness_range: [f32; 2],
 }
 
 /// Alias for [`StandardMaterial`].
 pub type Material = StandardMaterial;
 
 /// Three.js `PhysicalMaterial` alias for [`StandardMaterial`], exposing [`Self::clearcoat_paint`],
-/// [`Self::refractive_glass`], [`Self::diamond`], and [`Self::velvet`] presets alongside all
-/// [`StandardMaterial`] builders.
+/// [`Self::refractive_glass`], [`Self::diamond`], [`Self::velvet`], [`Self::tinted_glass`],
+/// [`Self::brushed_metal`], and [`Self::soap_bubble`] presets alongside all [`StandardMaterial`]
+/// builders.
 pub type PhysicalMaterial = StandardMaterial;
 
 /// Three.js `MeshPhysicalMaterial` alias for [`StandardMaterial`].
@@ -133,6 +153,13 @@ impl StandardMaterial {
             ao_map: None,
             ao_intensity: 1.0,
             alpha_cutoff: 0.0,
+            attenuation_color: [1.0, 1.0, 1.0],
+            attenuation_distance: f32::INFINITY,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness_range: [100.0, 400.0],
         }
     }
 

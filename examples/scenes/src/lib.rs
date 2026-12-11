@@ -43,9 +43,10 @@ pub mod tier4_arena;
 
 pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
-    CameraRigs, Control, ControlInput, ControlKind, FEATURES, FeatureDeck, FeatureEntry, FeatureId,
-    FeatureInfo, FeatureScene, FileExport, GaussianSplats, Gesture, GltfRoundTrip, HostSetup,
-    Primitives, ProceduralGeometry, Readout, RigKind, SplatLayer, Typography, find_system_font,
+    AreaLights, CameraRigs, Control, ControlInput, ControlKind, FEATURES, FeatureDeck,
+    FeatureEntry, FeatureId, FeatureInfo, FeatureScene, FileExport, GaussianSplats, Gesture,
+    GltfRoundTrip, HostSetup, Primitives, ProceduralGeometry, Readout, RigKind, SplatLayer,
+    Typography, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

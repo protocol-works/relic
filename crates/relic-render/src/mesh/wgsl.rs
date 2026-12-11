@@ -1,6 +1,10 @@
 //! Shared multi-light Cook-Torrance GGX + `PhysicalMaterial` (clearcoat, Charlie velvet sheen,
-//! screen-space refractive transmission, split-sum IBL) + 16-tile 9-tap PCF CSM/point/spot shadow
-//! WGSL shader modules for [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
+//! screen-space refractive transmission with volume absorption, split-sum IBL) + 16-tile 9-tap
+//! PCF CSM/point/spot shadow WGSL shader modules for [`super::InstancedMeshPass`] and
+//! [`crate::VatMeshPass`]. Area lights, anisotropy, and iridescence come from
+//! [`super::physical_wgsl`].
+
+pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
 
 pub(crate) const MESH_COMMON_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
@@ -59,6 +63,8 @@ struct VertOut {
     @location(6) physical_params: vec4<f32>,
     @location(7) sheen_params: vec4<f32>,
     @location(8) cutoff_thickness: vec2<f32>,
+    @location(9) volume_iridescence: vec4<f32>,
+    @location(10) aniso_film: vec4<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -89,6 +95,8 @@ struct VertIn {
     @location(9) inst_shadow_flags: vec4<f32>,
     @location(10) inst_physical: vec4<f32>,
     @location(11) inst_sheen: vec4<f32>,
+    @location(12) inst_volume_iridescence: vec4<f32>,
+    @location(13) inst_aniso_film: vec4<f32>,
 };
 
 @vertex
@@ -114,6 +122,8 @@ fn vs_main(v: VertIn) -> VertOut {
     out.physical_params = v.inst_physical;
     out.sheen_params = v.inst_sheen;
     out.cutoff_thickness = vec2<f32>(v.inst_shadow_flags.z, v.inst_shadow_flags.w);
+    out.volume_iridescence = v.inst_volume_iridescence;
+    out.aniso_film = v.inst_aniso_film;
     return out;
 }
 "#;
@@ -179,6 +189,12 @@ struct BrdfSurface {
     has_sheen: bool,
     sheen_scaled: vec3<f32>,
     sheen_inv_alpha: f32,
+    has_aniso: bool,
+    aniso_strength: f32,
+    aniso_t: vec3<f32>,
+    aniso_b: vec3<f32>,
+    aniso_at: f32,
+    aniso_ab: f32,
 };
 
 fn build_brdf_surface(
@@ -251,7 +267,10 @@ fn eval_direct_brdf(
     let f = f_schlick(vdoth, surf.f0);
 
     let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * g * inv_denom) * f;
+    var spec = (d * g * inv_denom) * f;
+    if surf.has_aniso {
+        spec = aniso_d_vis(surf, l, h, ndotl, ndoth) * f;
+    }
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if surf.has_sheen {
@@ -482,12 +501,26 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         let ior_ratio = (ior - 1.0) / (ior + 1.0);
         let dielec_f0 = clamp(ior_ratio * ior_ratio, 0.0, 0.25);
-        let f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
+        var f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
+        // `xyz` Beer-Lambert absorption per world unit, `w` iridescence strength.
+        let volume_iridescence = in.volume_iridescence;
+        // `xy` anisotropy strength * (cos, sin) of its rotation, `z` film IOR, `w` film nm.
+        let aniso_film = in.aniso_film;
+        if volume_iridescence.w > 1e-4 {
+            f0 = iridescent_f0(
+                f0, ndotv, min(volume_iridescence.w, 1.0), max(aniso_film.z, 1.0), max(aniso_film.w, 0.0),
+            );
+        }
 
-        let surf = build_brdf_surface(
+        var surf = build_brdf_surface(
             n, v, ndotv, albedo, f0, metallic, roughness,
             transmission, clearcoat, cc_rough, sheen_rgb, sheen_rough,
         );
+        let aniso_strength = min(length(aniso_film.xy), 1.0);
+        if aniso_strength > 1e-4 {
+            let stretch = aniso_direction(n, dp1, dp2, duv1, duv2, aniso_film.xy / aniso_strength);
+            surf = brdf_with_anisotropy(surf, stretch, aniso_strength, roughness);
+        }
 
         let env_scale = max(u.env_params.x, 0.0);
         let rim_global = max(u.env_params.y, 0.0);
@@ -631,12 +664,23 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
                 }
                 let rad = color_int.rgb * (l_intensity * 2.35 * atten * cone * shadow);
                 lo += eval_direct_brdf(surf, l, ndotl, rad);
-            } else {
+            } else if kind < 3.5 {
                 let color_int = u.lights[i].color_intensity;
                 if color_int.w > 0.0 {
                     let up = normalize(u.lights[i].dir_range.xyz);
                     let hemi_t = dot(n, up) * 0.5 + 0.5;
                     hemi_extra += mix(u.lights[i].spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
+                }
+            } else {
+                let color_int = u.lights[i].color_intensity;
+                if color_int.w > 0.0 {
+                    lo += eval_rect_area_light(
+                        surf, roughness, cc_rough, sheen_rough,
+                        pos_kind.xyz - in.world_pos,
+                        u.lights[i].dir_range.xyz,
+                        u.lights[i].spot_shadow.xyz,
+                        color_int.rgb * color_int.w,
+                    );
                 }
             }
         }
@@ -657,7 +701,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             f_cc_env = f_schlick_roughness(ndotv, vec3<f32>(0.04), cc_rough).x;
         }
         let cc_atten = 1.0 - clearcoat * f_cc_env;
-        let refl = reflect(-v, n);
+        var refl = reflect(-v, n);
+        if surf.has_aniso {
+            refl = aniso_reflection(surf, roughness);
+        }
 
         let ibl_intensity = u.ibl_params.x;
         var ambient_diff = vec3<f32>(0.0);
@@ -720,6 +767,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             );
             transmitted = grab_rgb * albedo * transmission
                 * (vec3<f32>(1.0) - f_env) * (1.0 - metallic) * cc_atten;
+            let sigma_a = max(volume_iridescence.xyz, vec3<f32>(0.0));
+            if max(sigma_a.x, max(sigma_a.y, sigma_a.z)) > 0.0 {
+                transmitted *= exp(-sigma_a * thickness);
+            }
         }
 
         var fresnel_rim = vec3<f32>(0.0);
@@ -759,5 +810,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 "#;
 
 pub(crate) fn build_mesh_wgsl() -> String {
-    format!("{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}")
+    format!(
+        "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}\n{PHYSICAL_EXT_WGSL}"
+    )
 }

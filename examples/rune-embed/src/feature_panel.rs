@@ -422,6 +422,10 @@ mod tests {
         let mut rt = runtime();
         for id in FeatureId::all() {
             click(&mut rt, &menu_key(SceneKind::Feature(id)));
+            // Let the card finish sliding to its new height before measuring a widget in it.
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
             for control in rt.state.features.get(id).controls() {
                 let key = control_key(id, control.id);
                 match control.kind {

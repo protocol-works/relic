@@ -166,7 +166,7 @@ fn quantize_weights_unorm16(weights: [f32; 4]) -> [u16; 4] {
 }
 
 /// Per-skinned-mesh GPU uniform block holding [`MAX_GPU_JOINTS`] `4 × 4` joint matrices and PBR
-/// surface parameters (4,208 bytes, 16-byte aligned, well below WebGPU's `16,384`-byte limit).
+/// surface parameters (4,240 bytes, 16-byte aligned, well below WebGPU's `16,384`-byte limit).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct SkinnedDrawUniforms {
@@ -188,6 +188,12 @@ pub struct SkinnedDrawUniforms {
     pub sheen_params: [f32; 4],
     /// `[ao_intensity, alpha_cutoff, thickness, 0.0]` (default `[1.0, 0.0, 0.5, 0.0]`).
     pub extra_params: [f32; 4],
+    /// `xyz` = Beer–Lambert absorption coefficient per world unit of the transmissive volume,
+    /// `w` = thin-film `iridescence` strength (default all zero).
+    pub volume_iridescence: [f32; 4],
+    /// `xy` = `anisotropy × (cos, sin)` of the anisotropy rotation, `z` = thin-film index of
+    /// refraction, `w` = thin-film thickness in nanometres (default `[0.0, 0.0, 1.3, 400.0]`).
+    pub aniso_film: [f32; 4],
 }
 
 impl Default for SkinnedDrawUniforms {
@@ -215,6 +221,8 @@ impl SkinnedDrawUniforms {
             physical_params: [0.0, 0.08, 0.0, 1.5],
             sheen_params: [0.0, 0.0, 0.0, 0.5],
             extra_params: [1.0, 0.0, 0.5, 0.0],
+            volume_iridescence: [0.0; 4],
+            aniso_film: [0.0, 0.0, 1.3, 400.0],
         }
     }
 
@@ -238,6 +246,13 @@ impl SkinnedDrawUniforms {
             )
             .with_ao_intensity(material.ao_intensity)
             .with_alpha_cutoff(material.alpha_cutoff)
+            .with_volume_absorption(material.attenuation_coefficient())
+            .with_anisotropy(material.anisotropy, material.anisotropy_rotation)
+            .with_iridescence(
+                material.iridescence,
+                material.iridescence_ior,
+                material.iridescence_thickness(),
+            )
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
@@ -404,6 +419,43 @@ impl SkinnedDrawUniforms {
     #[must_use]
     pub fn with_alpha_cutoff(mut self, alpha_cutoff: f32) -> Self {
         self.extra_params[1] = alpha_cutoff.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
+    /// `absorption` per world unit and colour channel; zero keeps it clear.
+    #[inline]
+    #[must_use]
+    pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
+        for (slot, sigma) in self.volume_iridescence.iter_mut().zip(absorption) {
+            *slot = if sigma.is_finite() {
+                sigma.max(0.0)
+            } else {
+                0.0
+            };
+        }
+        self
+    }
+
+    /// Stretches the specular highlight by `anisotropy` (`0.0..=1.0`) along the UV tangent
+    /// turned `rotation` radians counter-clockwise.
+    #[inline]
+    #[must_use]
+    pub fn with_anisotropy(mut self, anisotropy: f32, rotation: f32) -> Self {
+        let strength = anisotropy.clamp(0.0, 1.0);
+        self.aniso_film[0] = strength * rotation.cos();
+        self.aniso_film[1] = strength * rotation.sin();
+        self
+    }
+
+    /// Lays a thin film of strength `iridescence` (`0.0..=1.0`), index of refraction `ior`
+    /// (`1.0..=2.5`), and `thickness_nm` nanometres over the surface.
+    #[inline]
+    #[must_use]
+    pub fn with_iridescence(mut self, iridescence: f32, ior: f32, thickness_nm: f32) -> Self {
+        self.volume_iridescence[3] = iridescence.clamp(0.0, 1.0);
+        self.aniso_film[2] = ior.clamp(1.0, 2.5);
+        self.aniso_film[3] = thickness_nm.max(0.0);
         self
     }
 }
@@ -675,7 +727,7 @@ impl SkinnedMeshPass {
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("relic-skinned-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(shaders::SKINNED_WGSL.into()),
+                    source: wgpu::ShaderSource::Wgsl(shaders::build_skinned_wgsl().into()),
                 })
         })
     }
@@ -1100,6 +1152,10 @@ impl SkinnedMeshPass {
                         binding: 7,
                         resource: wgpu::BindingResource::TextureView(active_grab),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(self.shared.ltc_lut().view()),
+                    },
                 ],
             });
             let key = SkinnedSceneBindGroupKey {
@@ -1290,7 +1346,7 @@ mod tests {
         assert_eq!(MAX_GPU_JOINTS, 64);
         assert_eq!(std::mem::size_of::<GpuSkinVertex>(), 48);
         assert_eq!(std::mem::size_of::<GpuSkinVertex>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SkinnedDrawUniforms>(), 4208);
+        assert_eq!(std::mem::size_of::<SkinnedDrawUniforms>(), 4240);
         assert_eq!(std::mem::size_of::<SkinnedDrawUniforms>() % 16, 0);
         assert!(std::mem::size_of::<SkinnedDrawUniforms>() <= 16_384);
         assert_eq!(std::mem::size_of::<SkinnedShadowLightUniforms>(), 64);

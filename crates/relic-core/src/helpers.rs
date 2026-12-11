@@ -5,6 +5,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use glam::{Mat4, Vec3};
 
+use crate::area_light::RectAreaLight;
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::geometry::MeshData;
 use crate::material::{DirectionalLight, PointLight, SpotLight};
@@ -243,8 +244,8 @@ impl SkeletonHelper {
     }
 }
 
-/// Three.js-style 3D light gizmo wireframes (`DirectionalLightHelper`, `SpotLightHelper`, and
-/// `PointLightHelper` analogues).
+/// Three.js-style 3D light gizmo wireframes (`DirectionalLightHelper`, `SpotLightHelper`,
+/// `PointLightHelper`, and `RectAreaLightHelper` analogues).
 #[derive(Clone, Copy, Debug)]
 pub struct LightHelper;
 
@@ -294,6 +295,39 @@ impl LightHelper {
         }
 
         LineSegments::from_colored_vertices(vertices).with_name("directional_light_helper")
+    }
+
+    /// Builds a rectangular area light gizmo (the `RectAreaLightHelper` analogue): the panel
+    /// outline, its diagonals, and a short arrow along the direction it shines.
+    pub fn rect_area(light: &RectAreaLight) -> LineSegments {
+        let color = normalize_light_rgba(light.color, 1.0);
+        let corners = light.corners();
+        let mut vertices = Vec::with_capacity(22);
+        for i in 0..4 {
+            vertices.push(LineVertexData::new(corners[i], color));
+            vertices.push(LineVertexData::new(corners[(i + 1) % 4], color));
+        }
+        for (a, b) in [(0, 2), (1, 3)] {
+            vertices.push(LineVertexData::new(corners[a], color));
+            vertices.push(LineVertexData::new(corners[b], color));
+        }
+
+        let forward = light.direction();
+        let (half_width, half_height) = light.half_axes();
+        let reach = light.width.min(light.height) * 0.5;
+        let tip = light.position + forward * reach;
+        vertices.push(LineVertexData::new(light.position, color));
+        vertices.push(LineVertexData::new(tip, color));
+        let head_base = tip - forward * (reach * 0.3);
+        for fin in [half_width, -half_width, half_height, -half_height] {
+            vertices.push(LineVertexData::new(tip, color));
+            vertices.push(LineVertexData::new(
+                head_base + fin.normalize_or_zero() * (reach * 0.15),
+                color,
+            ));
+        }
+
+        LineSegments::from_colored_vertices(vertices).with_name("rect_area_light_helper")
     }
 
     /// Builds a spotlight cone frustum wireframe from `light.position` along `light.direction`
@@ -534,5 +568,28 @@ mod tests {
         assert!(depth_3.vertices.len() > root_only.vertices.len());
         assert_eq!(depth_3.vertices.len() % 2, 0);
         let _ = SphereGeometry::new(1.0, 12);
+    }
+
+    #[test]
+    fn rect_area_helper_outlines_the_panel_and_points_along_its_beam() {
+        let light = RectAreaLight::look_at(
+            Vec3::new(0.0, 3.0, 4.0),
+            Vec3::ZERO,
+            0xfff1dc,
+            4.0,
+            2.0,
+            1.0,
+        );
+        let helper = LightHelper::rect_area(&light);
+        assert_eq!(helper.vertices.len() % 2, 0);
+        // The outline comes first and visits every corner of the panel.
+        for (segment, corner) in helper.vertices.chunks(2).zip(light.corners()) {
+            assert!((segment[0].pos - corner).length() < 1e-5);
+        }
+        // The arrow leaves the centre along the direction the panel shines.
+        let arrow = &helper.vertices[12..14];
+        assert!((arrow[0].pos - light.position).length() < 1e-5);
+        let along = (arrow[1].pos - arrow[0].pos).normalize();
+        assert!((along - light.direction()).length() < 1e-5);
     }
 }

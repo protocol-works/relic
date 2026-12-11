@@ -1,6 +1,9 @@
 //! Conversions between Relic's [`StandardMaterial`] and glTF 2.0 [`ImportedMaterial`] descriptors.
 
-use crate::assets::{ImportedAlphaMode, ImportedMaterial};
+use crate::assets::{
+    AssetError, ImportedAlphaMode, ImportedMaterial, JsonValue, fmt_json_f32, fmt_json_f32_slice,
+    json_f32_array,
+};
 use crate::material::{BlendMode, StandardMaterial};
 use crate::texture::TextureId;
 
@@ -48,6 +51,13 @@ impl ImportedMaterial {
                     self.sheen_color_factor[1].max(0.0),
                     self.sheen_color_factor[2].max(0.0),
                 ],
+            )
+            .with_attenuation_linear(self.attenuation_color, self.attenuation_distance)
+            .with_anisotropy(self.anisotropy_strength, self.anisotropy_rotation)
+            .with_iridescence(self.iridescence_factor, self.iridescence_ior)
+            .with_iridescence_thickness(
+                self.iridescence_thickness_range[0],
+                self.iridescence_thickness_range[1],
             );
 
         match self.alpha_mode {
@@ -101,8 +111,8 @@ impl ImportedMaterial {
     /// ([`StandardMaterial::rim`], `wireframe`, `depth_write`, and the additive blend equation) are
     /// not represented.
     ///
-    /// Base color, opacity, metallic, roughness, occlusion strength, clearcoat, transmission, and
-    /// sheen are clamped to the `0..=1` glTF allows, so a base color brighter than white loses its
+    /// Base color, opacity, metallic, roughness, occlusion strength, clearcoat, transmission,
+    /// sheen, anisotropy, and iridescence are clamped to the `0..=1` glTF allows, so a base color brighter than white loses its
     /// excess. Emission keeps it: `emissiveFactor` is computed from the unclamped color and may
     /// exceed `1.0`, which [`crate::GlbBuilder`] writes as `KHR_materials_emissive_strength`.
     pub fn from_standard_material(name: impl Into<String>, mat: &StandardMaterial) -> Self {
@@ -134,11 +144,197 @@ impl ImportedMaterial {
             );
         imported.normal_scale = mat.normal_scale;
         imported.occlusion_strength = unit(mat.ao_intensity);
+        imported.attenuation_color = mat.attenuation_color.map(unit);
+        imported.attenuation_distance = mat.attenuation_distance;
+        imported.anisotropy_strength = unit(mat.anisotropy);
+        imported.anisotropy_rotation = mat.anisotropy_rotation;
+        imported.iridescence_factor = unit(mat.iridescence);
+        imported.iridescence_ior = mat.iridescence_ior;
+        imported.iridescence_thickness_range = mat.iridescence_thickness_range;
         if alpha_mode == ImportedAlphaMode::Mask {
             imported = imported.with_alpha_cutoff(mat.alpha_cutoff);
         }
         imported
     }
+}
+
+/// Reads the `KHR_materials_*` entries of `materials[mi].extensions` into `mat`.
+pub(crate) fn parse_material_extensions(
+    exts: &JsonValue,
+    mi: usize,
+    mat: &mut ImportedMaterial,
+) -> Result<(), AssetError> {
+    if let Some(cc) = exts.get("KHR_materials_clearcoat") {
+        mat.clearcoat_factor = cc
+            .get("clearcoatFactor")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        mat.clearcoat_roughness_factor = cc
+            .get("clearcoatRoughnessFactor")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+    }
+    if let Some(tr) = exts.get("KHR_materials_transmission") {
+        mat.transmission_factor = tr
+            .get("transmissionFactor")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+    }
+    if let Some(ior_ext) = exts.get("KHR_materials_ior") {
+        let parsed_ior = ior_ext
+            .get("ior")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(1.5);
+        mat.ior = parsed_ior.clamp(1.0, 2.5);
+    }
+    if let Some(vol) = exts.get("KHR_materials_volume") {
+        mat.thickness_factor = vol
+            .get("thicknessFactor")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(0.0)
+            .max(0.0);
+    }
+    if let Some(es) = exts.get("KHR_materials_emissive_strength") {
+        let strength = es.get("emissiveStrength").and_then(JsonValue::as_f32);
+        let strength = strength.unwrap_or(1.0).max(0.0);
+        mat.emissive_factor = mat.emissive_factor.map(|c| c * strength);
+    }
+    if let Some(sh) = exts.get("KHR_materials_sheen") {
+        let explicit_factor = sh.get("sheenFactor").and_then(JsonValue::as_f32);
+        if let Some(scf_val) = sh.get("sheenColorFactor") {
+            let scf = json_f32_array::<3>(
+                scf_val,
+                &format!("materials[{mi}].extensions.KHR_materials_sheen.sheenColorFactor"),
+            )?;
+            let max_c = scf[0].max(scf[1]).max(scf[2]).max(0.0);
+            mat.sheen_color_factor = scf;
+            mat.sheen_factor = explicit_factor
+                .unwrap_or(if max_c > 1e-6 { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0);
+        } else {
+            mat.sheen_color_factor = [0.0, 0.0, 0.0];
+            if let Some(sf) = explicit_factor {
+                mat.sheen_factor = sf.clamp(0.0, 1.0);
+                if mat.sheen_factor > 1e-6 {
+                    mat.sheen_color_factor = [1.0, 1.0, 1.0];
+                }
+            } else {
+                mat.sheen_factor = 0.0;
+            }
+        }
+        mat.sheen_roughness_factor = sh
+            .get("sheenRoughnessFactor")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+    }
+    if let Some(vol) = exts.get("KHR_materials_volume") {
+        if let Some(color) = vol.get("attenuationColor") {
+            mat.attenuation_color = json_f32_array::<3>(
+                color,
+                &format!("materials[{mi}].extensions.KHR_materials_volume.attenuationColor"),
+            )?;
+        }
+        // glTF requires a positive distance; anything else keeps the default of no absorption.
+        mat.attenuation_distance = vol
+            .get("attenuationDistance")
+            .and_then(JsonValue::as_f32)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(f32::INFINITY);
+    }
+    if let Some(aniso) = exts.get("KHR_materials_anisotropy") {
+        let field = |key: &str| aniso.get(key).and_then(JsonValue::as_f32).unwrap_or(0.0);
+        mat.anisotropy_strength = field("anisotropyStrength").clamp(0.0, 1.0);
+        mat.anisotropy_rotation = field("anisotropyRotation");
+    }
+    if let Some(irid) = exts.get("KHR_materials_iridescence") {
+        let field =
+            |key: &str, default: f32| irid.get(key).and_then(JsonValue::as_f32).unwrap_or(default);
+        mat.iridescence_factor = field("iridescenceFactor", 0.0).clamp(0.0, 1.0);
+        mat.iridescence_ior = field("iridescenceIor", 1.3).max(1.0);
+        mat.iridescence_thickness_range = [
+            field("iridescenceThicknessMinimum", 100.0).max(0.0),
+            field("iridescenceThicknessMaximum", 400.0).max(0.0),
+        ];
+    }
+    Ok(())
+}
+
+/// Serializes the `KHR_materials_*` extension members `mat` needs, one `"name":{...}` JSON
+/// member per extension. `emissive_strength` is the factor already divided out of
+/// `emissiveFactor`.
+pub(crate) fn material_extension_fields(
+    mat: &ImportedMaterial,
+    emissive_strength: f32,
+) -> Vec<String> {
+    let mut ext_fields = Vec::new();
+    if emissive_strength > 1.0 {
+        ext_fields.push(format!(
+            "\"KHR_materials_emissive_strength\":{{\"emissiveStrength\":{}}}",
+            fmt_json_f32(emissive_strength),
+        ));
+    }
+    if mat.clearcoat_factor > 1e-6 {
+        ext_fields.push(format!(
+            "\"KHR_materials_clearcoat\":{{\"clearcoatFactor\":{},\"clearcoatRoughnessFactor\":{}}}",
+            fmt_json_f32(mat.clearcoat_factor),
+            fmt_json_f32(mat.clearcoat_roughness_factor),
+        ));
+    }
+    if mat.transmission_factor > 1e-6 {
+        ext_fields.push(format!(
+            "\"KHR_materials_transmission\":{{\"transmissionFactor\":{}}}",
+            fmt_json_f32(mat.transmission_factor),
+        ));
+        let mut volume = format!("\"thicknessFactor\":{}", fmt_json_f32(mat.thickness_factor));
+        // JSON has no infinity: an unbounded distance is the glTF default and stays implicit.
+        if mat.attenuation_distance.is_finite() {
+            volume.push_str(&format!(
+                ",\"attenuationDistance\":{},\"attenuationColor\":{}",
+                fmt_json_f32(mat.attenuation_distance),
+                fmt_json_f32_slice(&mat.attenuation_color),
+            ));
+        }
+        ext_fields.push(format!("\"KHR_materials_volume\":{{{volume}}}"));
+    }
+    if (mat.ior - 1.5).abs() > 1e-5 {
+        ext_fields.push(format!(
+            "\"KHR_materials_ior\":{{\"ior\":{}}}",
+            fmt_json_f32(mat.ior),
+        ));
+    }
+    if mat.sheen_factor > 1e-6 {
+        let scaled_sheen = [
+            mat.sheen_color_factor[0] * mat.sheen_factor,
+            mat.sheen_color_factor[1] * mat.sheen_factor,
+            mat.sheen_color_factor[2] * mat.sheen_factor,
+        ];
+        ext_fields.push(format!(
+            "\"KHR_materials_sheen\":{{\"sheenColorFactor\":{},\"sheenRoughnessFactor\":{}}}",
+            fmt_json_f32_slice(&scaled_sheen),
+            fmt_json_f32(mat.sheen_roughness_factor),
+        ));
+    }
+    if mat.anisotropy_strength > 1e-6 {
+        ext_fields.push(format!(
+            "\"KHR_materials_anisotropy\":{{\"anisotropyStrength\":{},\"anisotropyRotation\":{}}}",
+            fmt_json_f32(mat.anisotropy_strength),
+            fmt_json_f32(mat.anisotropy_rotation),
+        ));
+    }
+    if mat.iridescence_factor > 1e-6 {
+        ext_fields.push(format!(
+            "\"KHR_materials_iridescence\":{{\"iridescenceFactor\":{},\"iridescenceIor\":{},\"iridescenceThicknessMinimum\":{},\"iridescenceThicknessMaximum\":{}}}",
+            fmt_json_f32(mat.iridescence_factor),
+            fmt_json_f32(mat.iridescence_ior),
+            fmt_json_f32(mat.iridescence_thickness_range[0]),
+            fmt_json_f32(mat.iridescence_thickness_range[1]),
+        ));
+    }
+    ext_fields
 }
 
 #[cfg(test)]
@@ -226,5 +422,82 @@ mod tests {
         let faded = ImportedMaterial::from_standard_material("m", &opaque.transparent(0.4));
         assert_eq!(faded.base_color_factor[3], 0.4);
         assert_eq!(faded.to_standard_material(&[]).opacity, 0.4);
+    }
+
+    /// Writes `material` into a `.glb` and reads it back.
+    fn through_glb(material: &StandardMaterial) -> (String, StandardMaterial) {
+        let mut builder = crate::assets::GlbBuilder::new();
+        builder.add_material(ImportedMaterial::from_standard_material("m", material));
+        let json = builder.build_gltf_embedded();
+        let asset = crate::assets::parse_glb(&builder.build()).expect("glb parses");
+        (json, asset.materials[0].to_standard_material(&[]))
+    }
+
+    #[test]
+    fn volume_anisotropy_and_iridescence_survive_a_glb_round_trip() {
+        let material = StandardMaterial::refractive_glass(0xffffff, 1.5, 0.1)
+            .with_thickness(0.75)
+            .with_attenuation_linear([0.25, 0.5, 0.75], 2.5)
+            .with_anisotropy(0.75, 0.5)
+            .with_iridescence(0.5, 1.75)
+            .with_iridescence_thickness(250.0, 650.0);
+        let (json, back) = through_glb(&material);
+        for extension in [
+            "KHR_materials_volume",
+            "KHR_materials_anisotropy",
+            "KHR_materials_iridescence",
+        ] {
+            assert_eq!(
+                json.matches(extension).count(),
+                2,
+                "{extension} is used and declared in extensionsUsed"
+            );
+        }
+        assert_eq!(back.attenuation_color, [0.25, 0.5, 0.75]);
+        assert_eq!(back.attenuation_distance, 2.5);
+        assert_eq!((back.anisotropy, back.anisotropy_rotation), (0.75, 0.5));
+        assert_eq!((back.iridescence, back.iridescence_ior), (0.5, 1.75));
+        assert_eq!(back.iridescence_thickness_range, [250.0, 650.0]);
+    }
+
+    #[test]
+    fn inactive_lobes_are_left_out_of_the_file_and_default_on_import() {
+        // Unbounded attenuation has no JSON spelling; it must stay implicit and come back as none.
+        let glass = StandardMaterial::refractive_glass(0xffffff, 1.5, 0.1);
+        let (json, back) = through_glb(&glass);
+        assert!(!json.contains("attenuationDistance"));
+        assert!(!json.contains("KHR_materials_anisotropy"));
+        assert!(!json.contains("KHR_materials_iridescence"));
+        assert!(!back.has_volume_attenuation());
+        assert!(!back.has_anisotropy() && !back.has_iridescence());
+    }
+
+    #[test]
+    fn extension_defaults_follow_the_gltf_specification() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "materials": [{
+                "extensions": {
+                    "KHR_materials_volume": { "attenuationDistance": -1.0 },
+                    "KHR_materials_anisotropy": { "anisotropyStrength": 3.0 },
+                    "KHR_materials_iridescence": { "iridescenceFactor": 1.0 }
+                }
+            }]
+        }"#;
+        let asset = crate::assets::parse_gltf(json).expect("gltf parses");
+        let material = &asset.materials[0];
+        assert_eq!(
+            material.attenuation_distance,
+            f32::INFINITY,
+            "a non-positive distance is invalid and means no absorption"
+        );
+        assert_eq!(material.attenuation_color, [1.0; 3]);
+        assert_eq!(material.anisotropy_strength, 1.0);
+        assert_eq!(material.anisotropy_rotation, 0.0);
+        assert_eq!(material.iridescence_ior, 1.3);
+        assert_eq!(material.iridescence_thickness_range, [100.0, 400.0]);
+        // Without a thickness map the film is as thick as the maximum.
+        let standard = material.to_standard_material(&[]);
+        assert_eq!(standard.iridescence_thickness(), 400.0);
     }
 }
