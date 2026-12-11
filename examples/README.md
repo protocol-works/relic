@@ -108,7 +108,8 @@ right-hand panel are derived from that. Controls are declared as data (`Control:
 [`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
 tests build every registered scene, check that each declared control is well formed, apply
 every control, and send it out-of-range and non-finite input; the `rune-embed` panel test
-operates every declared control through its widget. A new scene is covered by both without new
+operates every declared slider, toggle and choice through its widget and checks that each action
+has a button. A new scene is covered by both without new
 host tests.
 
 Not yet part of the trait: custom cameras, pointer gestures inside the viewport, and scene-owned
