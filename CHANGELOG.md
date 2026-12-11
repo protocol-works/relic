@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Browser (WebGPU) Build & GitHub Pages
+
+- `examples/rune-embed` builds for `wasm32-unknown-unknown` and runs all twelve studio scenes in the
+  browser on WebGPU. `scripts/web-build.sh` (`just build-web`) produces the static site with the pinned
+  Rune revision's own web build script plus `examples/rune-embed/web/index.html`, which checks for
+  a WebGPU adapter before fetching the wasm and explains a missing one. `just run-web` builds it,
+  serves it on `localhost` and opens it.
+- `.github/workflows/pages.yml` builds the site on every push and pull request and deploys `main`
+  to GitHub Pages.
+- `examples/rune-embed` enables Rune's `native-file-dialog` feature on desktop targets only (Rune
+  rejects it on `wasm32`); in the browser the glTF Export file buttons report that no dialog is
+  available.
+
 ### Added — Composable GPU Context Options
 
 - `relic-render` (`GpuContextOptions` / `GpuContext::headless_with`): one builder for headless
