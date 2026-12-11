@@ -7,6 +7,185 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Camera Rigs
+
+- `relic-physics` (`MapControls`): ground-plane map camera. Primary drag pans with the grabbed
+  ground point pinned under the cursor, `zoom_at` zooms toward the ground point under the cursor,
+  secondary drag turns within pitch limits, and `pan_by` slides along the heading.
+- `relic-physics` (`ArcballControls`): quaternion arcball about a focus point with no fixed up
+  direction, so it turns through the poles without locking; the point grabbed at press follows
+  the cursor, with `roll_by`, view-plane pan, and clamped zoom.
+- `relic-physics` (`FlyControls`): free-flight camera driven by `FlyInput` thrust, look, roll, and
+  boost, with closed-form velocity and position integration (a straight path under steady thrust
+  does not depend on the step size) and an upright first-person mode (`with_upright`).
+- All three take plain `PointerEvent` / axis input, ease toward their goal, and report
+  `is_settled` so hosts can stop redrawing. Drags are explicit `MapDrag` / `ArcballDrag` state
+  machines. `relic-render` example `camera_rigs` renders a scripted tour of all three.
+
+### Added — glTF 2.0 Export & PNG Codec
+
+- `relic-core` (`GltfExporter` / `write_glb`): serializes a `Scene`, or the subtrees selected with
+  `GltfExporter::with_root`, into binary `.glb` (`write_glb`) or base64-embedded `.gltf`
+  (`write_gltf`) — node hierarchy and TRS transforms, `Mesh` geometry, `MorphTarget`s and weights,
+  `SkinnedMesh` + `Skeleton` skins, the finest `Lod` level, `StandardMaterial` /
+  `PhysicalMaterial` with `KHR_materials_clearcoat` / `_transmission` / `_volume` / `_ior` /
+  `_sheen` / `_emissive_strength`, embedded textures, and `AnimationClip` translation, rotation,
+  scale, and morph-weight tracks (`with_clip` / `with_clips`). Materials, textures, skeletons,
+  and geometry shared between nodes are written once; `uv_scale` / `uv_offset` are baked into
+  texture coordinates; hidden nodes are skipped unless `with_only_visible(false)`. Joints outside
+  the selection are exported as empty nodes so skins stay intact.
+  `parse_glb(&write_glb(&scene))` round-trips geometry, materials, hierarchy, skins, and animations.
+  Scene values glTF forbids (non-unit rotations, material factors outside `0..=1`, unsorted key
+  times, out-of-range indices, repeated joints, skeletons without a common parent) are repaired
+  or left out so the file stays valid; the module docs list each case.
+- `relic-core` (`encode_png` / `decode_png`): zero-dependency, zero-`unsafe` PNG codec — an 8-bit
+  RGB/RGBA encoder with adaptive scanline filters and LZ77 + fixed-Huffman DEFLATE, and a decoder
+  for every non-interlaced color type and bit depth that refuses images of more than
+  `MAX_PNG_PIXELS` pixels. Exported `.glb` textures are standard `image/png`
+  (`GltfImageFormat::Png`), and the glTF loader now decodes embedded PNG images without an
+  external `ImageDecoder`, up to `GltfLoadOptions::max_image_pixels` per asset (default `2^27`
+  pixels, 512 MiB of RGBA8 kept; `with_max_image_pixels`). PNGs past that budget are handled
+  like undecodable images. The budget covers PNG only.
+- `ImportedMaterial::from_standard_material`, the inverse of `to_standard_material` up to
+  rounding; values outside the ranges glTF allows are clamped.
+- `relic-render` example `glb_round_trip`: renders a scene and its `.glb` round trip side by side.
+
+
+### Added — Gaussian Splat Rendering
+
+- `relic-render` (`SplatPass` / `SplatMesh`): anisotropic 3D Gaussian splat rendering. Each splat
+  is one instanced quad stretched over the ellipse its 3D covariance projects to (perspective or
+  orthographic), blended back to front, depth-tested against geometry already in the target, and
+  never writing depth. `SplatPass::upload` packs a `GaussianSplatCloud` into a float texture once;
+  the only per-view data is a `u32` draw order, which the CPU sort rebuilds only when the view
+  direction or the mesh's rotation or scale changes. Runs on `wgpu::Features::empty()` with
+  downlevel limits.
+- Draw order comes from the CPU radix sort by default. With `--features compute` on a capable
+  device, `SplatSortMode::Auto` sorts on the GPU (a 16-bit counting sort over the visible depth
+  range, logarithmic in distance, written straight into the instance buffer with no upload or
+  readback); `SplatSortMode::Cpu` forces the exact CPU order.
+- `SplatFootprint::project` mirrors the shader's projection on the CPU for picking and bounds.
+  `SplatDepthSorter::sort_positions` sorts bare centers. `RenderError::SplatCapacity` reports a
+  cloud too large for one mesh.
+- `relic-render` example `splat_viewer`: renders a capture or a procedural cloud through
+  `SplatPass` inside the `Renderer`'s pass, beside the isotropic point preview.
+
+### Added — Texture Mipmaps & Anisotropic Filtering
+
+- `relic-core` & `relic-render` (automatic mipmaps, opt-in anisotropy): `TextureFilter::Linear`
+  textures are now uploaded with a full mip chain and sampled trilinearly, removing Moiré aliasing
+  on minified and grazing-angle surfaces (about a third more GPU memory for a square texture). SDF
+  font atlases opt out. A render-pass `MipGenerator` builds missing levels on upload with render
+  passes only (`wgpu::Features::empty()`, no compute or storage textures) and averages sRGB color in
+  linear light with an area-weighted box filter, exact for odd sizes too. `Texture2D` gains
+  `with_mip_levels` / `try_with_mip_levels` (precomputed chains, uploaded as-is), `with_cpu_mipmaps`
+  (the same filter on the CPU, rebuilt when `with_srgb` changes), `with_generate_mipmaps(false)`
+  (opt out), and `with_anisotropy(1..=16)` (default `1`, off; limited to adapter support).
+  `GpuTextureDesc` gains `with_mip_level_count` / `with_full_mip_chain` / `with_anisotropy`, and
+  `GpuTexture2D` gains `write_mip_level`. `TextureFilter::Nearest` textures and directly constructed
+  `GpuTexture2D`s keep a single level. New `texture_filtering` example renders the comparison.
+
+### Added — `.ply` & Gaussian Splat Loaders
+
+- `relic-core` (`parse_ply` / `PlyAsset`): zero-dependency, zero-`unsafe` Stanford `.ply` reader
+  and writer for `ascii`, `binary_little_endian`, and `binary_big_endian` files — positions,
+  normals, sRGB or linear vertex colors, texture coordinates, and polygon faces (fan-triangulated),
+  with every scalar type under its classic and sized names and unknown elements skipped.
+  `PlyAsset::to_points` builds a colored `Points` cloud, `to_meshes` builds `MeshData` (computing
+  normals when the file has none and splitting above 65 535 vertices), and `to_bytes` writes any
+  of the three encodings. Header counts never drive allocation beyond what the file can hold.
+- `relic-core` (`GaussianSplatCloud`): `parse_ply_splats` reads 3D Gaussian Splatting `.ply`
+  captures (log-scale, opacity logit, and band-0 color decoded to scale, `0..=1` opacity, and
+  linear RGB) and `parse_splat` reads 32-byte `.splat` records; `to_splat_bytes` / `to_ply_bytes`
+  write both. `GaussianSplat::covariance`, a reusable back-to-front radix `SplatDepthSorter`, and
+  `GaussianSplatCloud::to_points` (an isotropic soft-disc preview through the existing points
+  pass) cover the CPU side of splat rendering.
+- `relic-render` example `ply_viewer`: renders a `.ply` or `.splat` file headlessly to PNG.
+
+### Added — Curves, 2D Shapes & Swept / Extruded Geometry
+
+- `relic-core` (GPU-free, `glam`-only): parametric `Curve<V>` trait (`Curve2` / `Curve3`) with
+  `LineCurve`, `QuadraticBezierCurve`, `CubicBezierCurve`, `CatmullRomCurve` (centripetal / chordal
+  / uniform, open or closed), `EllipseCurve`, composite `CurvePath`, `ArcLengthTable` arc-length
+  parameterization (`point_at`, `spaced_points`), and twist-free parallel-transport `CurveFrames`.
+- `Path2D` pen commands (`move_to`, `line_to`, `quadratic_to`, `cubic_to`, `arc`, `ellipse`,
+  `spline_through`, `close`) and `Shape2D` outlines with holes (`rect`, `rounded_rect`, `circle`,
+  `ellipse`, `regular_polygon`, `star`), triangulated by a boundary-conforming, spatially indexed
+  ear-clipping `triangulate_polygon` (`ShapePoints`, `ShapeGeometry`, `shape_mesh`).
+- `ExtrudeGeometry` / `extrude_mesh` (depth extrusion with `ExtrudeOptions`: `Bevel` chamfers or
+  rounded rims and crease-angle smooth/hard normals), `ExtrudeGeometry::along` /
+  `extrude_along_mesh` (`SweepOptions`: sweep along any `Curve3`, open-capped or closed),
+  `TubeGeometry` / `tube_mesh` (`TubeOptions`), and `LatheGeometry` / `lathe_mesh`
+  (`LatheOptions`) — `MeshData` with `0..=1` UVs, outward winding, and `Bvh` picking; closed solids
+  are watertight for well-formed shapes (holes inside the outline, touching nothing).
+- Builders fit `MeshData`'s `u16` index budget by lowering their own resolution (steps, bevel
+  segments, then outline detail, or hole detail and the smallest holes when the holes are what
+  fills the budget) instead of failing, and clamp oversized segment counts
+  (`MAX_CURVE_SEGMENTS`). `triangulate_polygon` does not bound its work on outlines that cross
+  or touch themselves: see its module docs for measured costs and limits.
+- `examples/geometry` (`just geometry`): headless gallery of the new shapes rendered to PNG.
+
+### Added — TrueType Fonts, Extruded 3D Text & SDF Labels
+
+- `relic-core` (still `glam`-only, zero new dependencies): bounds-checked TrueType parser `Font`
+  (`Font::from_bytes`, `load_font_from_path`; `.ttf` and the first face of a `.ttc`) covering
+  simple and composite `glyf` outlines, Unicode `cmap` formats 0 / 4 / 6 / 12, `hmtx` advances, and
+  legacy `kern` pairs, with glyphs addressed by a `GlyphId` newtype. Truncated or corrupt data
+  returns a `FontError`; `CFF` and `WOFF` fonts are reported as `FontError::UnsupportedOutlines`.
+  Parsing and decoding are budgeted for untrusted fonts: one glyph holds at most 8 192 points,
+  1 024 contours, and 512 components; `Font::try_outline` reports a glyph the font cannot supply,
+  and `Font::outline` draws it as nothing.
+- `GlyphOutline` → `Path2D` / `Shape2D` conversion, and `Shape2D::from_contours` with `FillRule`
+  (`EvenOdd` nesting or winding-directed `NonZero`) for grouping loose contours — glyphs or
+  imported vector art — into solids with holes.
+- `TextLayout` (kerning, letter spacing, line height, `TextAlign`, multi-line), `TextGeometry` /
+  `text_mesh` (beveled `ExtrudeGeometry` lettering merged into one `u16`-budgeted mesh, or flat at
+  zero depth) and `TextGeometry::glyphs` (one shared mesh per letter for per-letter animation).
+  `text_mesh` returns a `TextMesh` whose `omitted` counts the letters that did not fit.
+- `SdfFontAtlas` (CPU-baked signed-distance-field glyph atlas as a `Texture2D` that keeps its
+  `Font`), `SdfTextGeometry` / `sdf_text_mesh` label quads laid out from the atlas alone, and
+  `SdfFontAtlas::material` (alpha-tested at the outline, so labels stay crisp at any magnification
+  and cast glyph-shaped shadows). Only glyphs that found room in the atlas are rasterized, so
+  rasterizing is bounded by the atlas size whatever character set is requested (up to about a
+  minute for a default-size atlas of glyphs built to be as costly as allowed); sizing the cells
+  still decodes every requested glyph once. `SdfFontAtlas::omitted`
+  and `TextMesh::omitted` report glyphs and letters that were left out.
+- `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
+
+### Added — KTX2 Texture Containers (`relic-image` `ktx2` Feature)
+
+- Opt-in `ktx2` feature on `relic-image` (and on the `relic` facade): `decode_ktx2` /
+  `Texture2D::from_ktx2_bytes` read 2D **KTX2** files holding `R8G8B8(A8)`, **BC1 / BC3 / BC4 /
+  BC5 / BC7**, or **ASTC LDR** (all fourteen 2D block footprints) data, with optional **Zstandard**
+  or **zlib** level supercompression. Blocks are decoded to RGBA8 in software, so the textures
+  work on every GPU. The file's mip levels become the texture's precomputed mip chain
+  (`levelCount = 0` leaves generation to the renderer) and its `VkFormat` selects sRGB or linear.
+  `decode_image` and `image_decoder` recognize KTX2 by its magic bytes. Cube maps, arrays, 3D
+  textures, HDR formats, and Basis Universal payloads return the new `ImageError::Unsupported`;
+  malformed containers return `ImageError::Ktx2`. `ImageFormat` and `ImageError` are now
+  `#[non_exhaustive]`.
+
+### Added — `relic-image` Crate (PNG & JPEG Texture Decoding)
+
+- New GPU-free `relic-image` crate decoding **PNG** (every color type and bit depth, palette,
+  `tRNS`, Adam7 interlacing) and **JPEG** (baseline and progressive; grayscale, YCbCr, CMYK / YCCK)
+  files into sRGB RGBA8 `Texture2D`s: `decode_png`, `decode_jpeg`, `decode_image` (format from magic
+  bytes), the `Texture2DImageExt` trait (`Texture2D::from_png_bytes` / `from_jpeg_bytes` /
+  `from_image_bytes`), and `image_decoder`, a drop-in `ImageDecoder` for
+  `GltfLoadOptions::with_image_decoder` so glTF / GLB files with PNG or JPEG textures load without
+  custom code. `#![forbid(unsafe_code)]`, built on `png` and `zune-jpeg` (SIMD features off);
+  malformed input returns `ImageError` and `DecodeLimits` caps the decoded size (`8192 × 8192`
+  pixels by default) before allocation. `relic-core` stays `glam`-only. Re-exported as
+  `relic::image` and in the prelude behind the opt-in `image` feature of `relic`. New
+  `image_textures` example in `relic-render`. Truncated JPEGs (no end-of-image marker after the
+  scans), JPEGs whose first component is sampled more coarsely than another, and baseline JPEGs
+  stored one component per scan with vertical subsampling are rejected; palette PNGs with malformed
+  `PLTE` / `tRNS` chunks decode without panicking; `ImageFormat`, `ImageError` and `DecodeLimits`
+  are `#[non_exhaustive]`. Peak memory while decoding is two to three times the decoded RGBA8 size.
+  The prelude carries `decode_image`, `image_decoder`, `Texture2DImageExt` and the types;
+  `decode_png` and `decode_jpeg` are reached as `relic::image::decode_png` / `decode_jpeg`, since
+  the prelude's `decode_png` is `relic-core`'s own non-interlaced decoder.
+
 ### Fixed
 
 - `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
@@ -21,6 +200,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`tab-raycast`, `tab-postfx`, `tab-studio`, `tab-physics`).
 - `examples/scenes`: `SceneKind` gains `Feature(FeatureId)`; `SceneKind::home_camera` and
   `home_camera_with_hud` are no longer `const fn`.
+- glTF import derives `StandardMaterial::emissive` as peak `emissiveFactor` ÷ peak base color
+  (Relic emits `color × emissive`), so dim-colored emitters keep their brightness, and honors
+  `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a
+  normalized `emissiveFactor` plus that extension, declares every material extension in
+  `extensionsUsed`, and exports additive materials as `BLEND` instead of `OPAQUE`.
+- **Engine Memory, Bandwidth & CPU Performance Pass (`relic-core`, `relic-render`):**
+  - *TBDR MSAA + Depth Discard (`OffscreenTarget`, `Renderer`):* `begin_load` now discards
+    transient `4×` MSAA color on resolve, and `begin_with_msaa_and_depth_store` /
+    `begin_load_with_depth_store` allow `Renderer` to discard `4×` MSAA depth on Apple Silicon TBDR
+    whenever SSAO and selection outlines are inactive (and in direct `EmbeddedViewport` rendering).
+  - *Lazy PostFX & `R8Unorm` Outline Mask (`EffectComposer`):* switched `OUTLINE_MASK_FORMAT` from
+    `Rgba8Unorm` to `R8Unorm` (`4×` smaller), made SSAO, Bloom, FXAA, and Outline attachments +
+    SSAO/Outline pipelines strictly lazy (freed immediately when disabled or un-stamped).
+  - *Lazy/Evictable GPU Targets & Pipelines (`ShadowAtlas`, `TransmissionGrabChain`, `SkinnedMeshPass`,
+    `VatMeshPass`, `IblCache`, `ShaderPass`, `EmbeddedViewport`):* deferred `64 MiB` `ShadowAtlas`
+    and `TransmissionGrabChain` allocation until first shadow/transmissive draw with LRU eviction
+    and `Renderer::release_transient_targets()`, initialized PostFX-enabled `EmbeddedViewport`
+    directly in HDR `Rgba16Float` format (zero Frame-1 pipeline discard/recompile), made
+    `SkinnedMeshPass` and `VatMeshPass` shader/pipeline permutations lazy via `OnceLock`, cached
+    bind groups in `SkyboxPass`, `TransmissionGrabChain`, and `ShaderPass` (zero `String` lookups),
+    and hooked LRU frame-stamp eviction across `IblCache`, `ShaderPass`, and `VatMeshPass`.
+  - *Zero-Alloc CPU Hot Paths & Generational `NodeId` (`relic-core`, `relic-render`):* added
+    generational `u32` counters on `NodeId` (preventing ABA aliasing on slot reuse/`clear`),
+    dirty-tracked cached `SceneGraph::world_matrices_slice()`, `O(bones)` precomputed joint-local
+    AABBs + morph padding for `SkinnedMeshEntry::world_aabb` & AABB-gated positions-only skinned
+    and morphed raycasts, reusable `GeometryVideoDecodeScratch` (`decode_vat_rgba8_into`) inside
+    `Renderer`, reusable blend/morph scratch in `AnimationMixer`, and visual-state dirty gating in
+    `TransformControls::sync_to_scene`.
+- **Zero-Allocation Retained Keyed `Scene` Architecture (`relic-core`, `relic`, `relic-rune`):**
+  replaced the virtual-DOM `SceneView` / `Node3d` / `El3d` / `SceneReconciler` tree builders with
+  native bidirectional `Key3d ↔ NodeId` indexing and `O(1)` dense attachment lookups directly on
+  `Scene`, a zero-allocation stack cursor `NodeMut<'a>`, keyed `upsert_*` / `upsert_*_in` mutators,
+  epoch-based `Cx3d::prune_scope` dynamic lists, and the retained `SceneHost<S>` controller.
+  In `relic-rune`, `.with_scene3d("main", |v: Scene3d<S>| ...)` and `canvas3d::<S>("main")`
+  separate one-time `.init(|cx| ...)` setup from `O(k)` `.sync(|s, cx| ...)` delta updates and
+  slot-level key-delegated `.on_click` / `.on_background_click` / `.on_hover` / `.on_hover_change`
+  handlers — skipping `.sync` on pure `.orbit(...)` camera drag/inertia frames, skipping
+  `PointerMove` raycasts when no hover observer is active, gating `needs_ui_sync` strictly on
+  actual hover/callback changes, and lending `Scene` (including its native `Key3d` table) to
+  `scene_anchor` with zero `HashMap` cloning.
+- **`relic-render` (`EmbeddedViewport` & `OffscreenTarget` `~118 MB` VRAM Reduction):** added
+  lightweight `1×` color-only `OffscreenTarget::new_color_only` / `ensure_color_only` /
+  `ensure_full` modes (optional depth attachment, `has_msaa`, `has_depth`, `estimated_gpu_bytes`)
+  so `EmbeddedViewport` no longer allocates unused outer `4×` MSAA color + `4×` MSAA depth buffers
+  when HDR `EffectComposer` post-processing is active (saving `8/9` = `~118 MB` per `2560×1440`
+  Retina viewport, lazily upgrading when PostFX is disabled and dropping unused HDR `EffectComposer`
+  targets immediately).
 - Upgraded workspace `glam` dependency (and re-exported `relic::glam`) from `0.29` to `0.34` (`0.34.3`), migrating right-handed `[0, 1]` WebGPU/DirectX view and projection constructors to `glam::camera::rh::{view::look_at_mat4, proj::directx::{perspective, orthographic}}`.
 
 ### Added — Example scene registry

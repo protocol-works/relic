@@ -10,7 +10,7 @@ use relic_core::{Aabb, MeshData, Ray, Scene};
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
 use crate::bvh::TriMeshBvh;
 use crate::collide::{
-    BROADPHASE_AABB_MARGIN, BroadphaseProxy, ContactManifold, RawTriContact, ShapeQueryRef,
+    BROADPHASE_AABB_MARGIN, BroadphaseProxy, ContactManifold, ShapeQueryRef, TriContactScratch,
     collide_shapes_into, collide_shapes_into_with_scratch, sweep_and_prune,
 };
 use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
@@ -20,8 +20,9 @@ use crate::query::{
 };
 use crate::solver::{
     BodyArenaAccess, PreparedManifold, SolverVelBody, WarmStartCache, pre_step_contacts_into,
-    propagate_wake_across_links, refresh_warm_cache, solve_contacts_position_iteration,
-    solve_contacts_velocity_iteration, update_island_sleeping_with_scratch,
+    propagate_wake_across_links_with_scratch, refresh_warm_cache,
+    solve_contacts_position_iteration, solve_contacts_velocity_iteration,
+    update_island_sleeping_with_scratch,
 };
 
 #[derive(Clone, Debug)]
@@ -31,14 +32,31 @@ struct BodySlot {
     aabb_cache: Option<(Vec3, Quat, Aabb)>,
 }
 
+#[derive(Clone, Debug)]
+struct BodyArenaEntry {
+    generation: u32,
+    slot: Option<BodySlot>,
+}
+
+#[derive(Clone, Debug)]
+struct JointArenaEntry {
+    generation: u32,
+    joint: Option<StoredJoint>,
+}
+
 impl BodySlot {
     fn new(mut body: RigidBody) -> Self {
         body.rotation = normalize_quat_safe(body.rotation);
         let trimesh_cache = build_slot_bvh(&body.shape);
+        let aabb = body.shape.world_aabb_with_bvh(
+            body.position,
+            body.rotation,
+            trimesh_cache.as_ref().map(|(_, _, _, bvh)| bvh.as_ref()),
+        );
         Self {
+            aabb_cache: Some((body.position, body.rotation, aabb)),
             body,
             trimesh_cache,
-            aabb_cache: None,
         }
     }
 
@@ -52,9 +70,24 @@ impl BodySlot {
         {
             return aabb;
         }
-        let aabb = self.body.world_aabb();
+        let aabb = self
+            .body
+            .shape
+            .world_aabb_with_bvh(pos, rot, self.valid_cached_bvh());
         self.aabb_cache = Some((pos, rot, aabb));
         aabb
+    }
+
+    #[inline]
+    fn world_aabb_readonly(&self) -> Aabb {
+        if let Some(aabb) = self.cached_unpadded_aabb() {
+            return aabb;
+        }
+        self.body.shape.world_aabb_with_bvh(
+            self.body.position,
+            self.body.rotation,
+            self.valid_cached_bvh(),
+        )
     }
 
     #[inline]
@@ -64,7 +97,6 @@ impl BodySlot {
     }
 
     fn refresh_bvh_if_needed(&mut self) {
-        self.aabb_cache = None;
         match &self.body.shape {
             PhysicsShape::TriMesh { mesh, .. } => {
                 let valid = self
@@ -76,6 +108,7 @@ impl BodySlot {
                             && *ilen == mesh.indices.len()
                     });
                 if !valid {
+                    self.aabb_cache = None;
                     self.trimesh_cache = Some((
                         Arc::clone(mesh),
                         mesh.vertices.len(),
@@ -85,7 +118,10 @@ impl BodySlot {
                 }
             }
             _ => {
-                self.trimesh_cache = None;
+                if self.trimesh_cache.is_some() {
+                    self.aabb_cache = None;
+                    self.trimesh_cache = None;
+                }
             }
         }
     }
@@ -120,17 +156,26 @@ fn build_slot_bvh(shape: &PhysicsShape) -> Option<(Arc<MeshData>, usize, usize, 
     }
 }
 
-struct SlotArena<'a>(&'a mut [Option<BodySlot>]);
+struct SlotArena<'a>(&'a mut [BodyArenaEntry]);
 
 impl BodyArenaAccess for SlotArena<'_> {
     #[inline]
     fn get_body(&self, id: RigidBodyId) -> Option<&RigidBody> {
-        self.0.get(id.index())?.as_ref().map(|s| &s.body)
+        let entry = self.0.get(id.index())?;
+        if entry.generation != id.generation() {
+            return None;
+        }
+        entry.slot.as_ref().map(|s| &s.body)
     }
 
     #[inline]
-    fn get_body_mut(&mut self, id: RigidBodyId) -> Option<&mut RigidBody> {
-        self.0.get_mut(id.index())?.as_mut().map(|s| &mut s.body)
+    fn get_slot_body(&self, index: usize) -> Option<&RigidBody> {
+        self.0.get(index)?.slot.as_ref().map(|s| &s.body)
+    }
+
+    #[inline]
+    fn get_slot_body_mut(&mut self, index: usize) -> Option<&mut RigidBody> {
+        self.0.get_mut(index)?.slot.as_mut().map(|s| &mut s.body)
     }
 
     #[inline]
@@ -146,13 +191,23 @@ impl BodyArenaAccess for SlotArena<'_> {
         }
         if ia < ib {
             let (left, right) = self.0.split_at_mut(ib);
-            let sa = left.get_mut(ia)?.as_mut()?;
-            let sb = right.first_mut()?.as_mut()?;
+            let ea = left.get_mut(ia)?;
+            let eb = right.first_mut()?;
+            if ea.generation != a.generation() || eb.generation != b.generation() {
+                return None;
+            }
+            let sa = ea.slot.as_mut()?;
+            let sb = eb.slot.as_mut()?;
             Some((&mut sa.body, &mut sb.body))
         } else {
             let (left, right) = self.0.split_at_mut(ia);
-            let sb = left.get_mut(ib)?.as_mut()?;
-            let sa = right.first_mut()?.as_mut()?;
+            let eb = left.get_mut(ib)?;
+            let ea = right.first_mut()?;
+            if ea.generation != a.generation() || eb.generation != b.generation() {
+                return None;
+            }
+            let sa = ea.slot.as_mut()?;
+            let sb = eb.slot.as_mut()?;
             Some((&mut sa.body, &mut sb.body))
         }
     }
@@ -163,7 +218,7 @@ struct PhysicsScratch {
     proxies: Vec<BroadphaseProxy>,
     candidate_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     disabled_joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
-    raw_tri_contacts: Vec<RawTriContact>,
+    tri_scratch: TriContactScratch,
     contact_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     vel_bodies: Vec<SolverVelBody>,
@@ -202,9 +257,11 @@ pub struct PhysicsWorld {
     /// Number of nonlinear position-projection iterations per substep (`4` by default).
     pub position_iterations: u32,
 
-    slots: Vec<Option<BodySlot>>,
+    slots: Vec<BodyArenaEntry>,
+    free_body_slots: Vec<u32>,
     live_bodies: usize,
-    joints: Vec<Option<StoredJoint>>,
+    joints: Vec<JointArenaEntry>,
+    free_joint_slots: Vec<u32>,
     live_joints: usize,
     manifolds: Vec<ContactManifold>,
     warm_cache: WarmStartCache,
@@ -228,8 +285,10 @@ impl PhysicsWorld {
             velocity_iterations: 10,
             position_iterations: 4,
             slots: Vec::new(),
+            free_body_slots: Vec::new(),
             live_bodies: 0,
             joints: Vec::new(),
+            free_joint_slots: Vec::new(),
             live_joints: 0,
             manifolds: Vec::new(),
             warm_cache: WarmStartCache::new(),
@@ -274,33 +333,66 @@ impl PhysicsWorld {
         self
     }
 
-    /// Inserts a [`RigidBody`] into the world and returns its [`RigidBodyId`].
+    #[inline]
+    fn slot_ref(&self, id: RigidBodyId) -> Option<&BodySlot> {
+        let entry = self.slots.get(id.index())?;
+        if entry.generation != id.generation() {
+            return None;
+        }
+        entry.slot.as_ref()
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, id: RigidBodyId) -> Option<&mut BodySlot> {
+        let entry = self.slots.get_mut(id.index())?;
+        if entry.generation != id.generation() {
+            return None;
+        }
+        entry.slot.as_mut()
+    }
+
+    /// Inserts a [`RigidBody`] into the world and returns its generational [`RigidBodyId`].
     pub fn add_body(&mut self, body: RigidBody) -> RigidBodyId {
-        let id = RigidBodyId(self.slots.len() as u32);
-        self.slots.push(Some(BodySlot::new(body)));
+        let slot = BodySlot::new(body);
         self.live_bodies += 1;
-        id
+        if let Some(index) = self.free_body_slots.pop() {
+            let entry = &mut self.slots[index as usize];
+            entry.slot = Some(slot);
+            RigidBodyId::from_parts(index, entry.generation)
+        } else {
+            let index = self.slots.len() as u32;
+            self.slots.push(BodyArenaEntry {
+                generation: 0,
+                slot: Some(slot),
+            });
+            RigidBodyId::from_parts(index, 0)
+        }
     }
 
     /// Looks up a [`RigidBody`] by [`RigidBodyId`].
     #[inline]
     pub fn body(&self, id: RigidBodyId) -> Option<&RigidBody> {
-        self.slots.get(id.index())?.as_ref().map(|s| &s.body)
+        self.slot_ref(id).map(|s| &s.body)
     }
 
     /// Mutable access to a [`RigidBody`] by [`RigidBodyId`].
     #[inline]
     pub fn body_mut(&mut self, id: RigidBodyId) -> Option<&mut RigidBody> {
-        self.slots
-            .get_mut(id.index())?
-            .as_mut()
-            .map(|s| &mut s.body)
+        let slot = self.slot_mut(id)?;
+        slot.aabb_cache = None;
+        Some(&mut slot.body)
     }
 
     /// Removes a [`RigidBody`] (along with any joints or cached contacts attached to it), waking
     /// neighbors that were resting against it.
     pub fn remove_body(&mut self, id: RigidBodyId) -> Option<RigidBody> {
-        let slot = self.slots.get_mut(id.index())?.take()?;
+        let entry = self.slots.get_mut(id.index())?;
+        if entry.generation != id.generation() {
+            return None;
+        }
+        let slot = entry.slot.take()?;
+        entry.generation = entry.generation.wrapping_add(1);
+        self.free_body_slots.push(id.raw());
         self.live_bodies = self.live_bodies.saturating_sub(1);
 
         // Wake any neighbor that had a cached or active contact/joint with `id`.
@@ -319,43 +411,50 @@ impl PhysicsWorld {
                 neighbors_to_wake.push(m.body_a);
             }
         }
-        for j_opt in &mut self.joints {
-            if let Some(j) = j_opt {
+        for (j_idx, j_entry) in self.joints.iter_mut().enumerate() {
+            if let Some(j) = j_entry.joint {
                 let (ja, jb) = j.bodies();
                 if ja == id || jb == id {
                     let other = if ja == id { jb } else { ja };
                     neighbors_to_wake.push(other);
-                    *j_opt = None;
+                    j_entry.joint = None;
+                    j_entry.generation = j_entry.generation.wrapping_add(1);
+                    self.free_joint_slots.push(j_idx as u32);
                     self.live_joints = self.live_joints.saturating_sub(1);
                 }
             }
         }
         for nid in neighbors_to_wake {
-            if let Some(nb) = self.body_mut(nid) {
-                nb.wake_up();
+            if let Some(ns) = self.slot_mut(nid) {
+                ns.body.wake_up();
             }
         }
 
         self.manifolds.retain(|m| m.body_a != id && m.body_b != id);
-        self.warm_cache.retain(|&(a, b), _| a != id && b != id);
+        self.warm_cache.retain_without_body(id);
 
         Some(slot.body)
     }
 
     /// Iterates `(id, &RigidBody)` over all live bodies in deterministic ascending [`RigidBodyId`] order.
     pub fn bodies(&self) -> impl Iterator<Item = (RigidBodyId, &RigidBody)> + '_ {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| slot.as_ref().map(|s| (RigidBodyId(i as u32), &s.body)))
+        self.slots.iter().enumerate().filter_map(|(i, entry)| {
+            entry
+                .slot
+                .as_ref()
+                .map(|s| (RigidBodyId::from_parts(i as u32, entry.generation), &s.body))
+        })
     }
 
     /// Iterates `(id, &mut RigidBody)` over all live bodies in deterministic ascending [`RigidBodyId`] order.
     pub fn bodies_mut(&mut self) -> impl Iterator<Item = (RigidBodyId, &mut RigidBody)> + '_ {
-        self.slots
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, slot)| slot.as_mut().map(|s| (RigidBodyId(i as u32), &mut s.body)))
+        self.slots.iter_mut().enumerate().filter_map(|(i, entry)| {
+            let generation = entry.generation;
+            entry.slot.as_mut().map(|s| {
+                s.aabb_cache = None;
+                (RigidBodyId::from_parts(i as u32, generation), &mut s.body)
+            })
+        })
     }
 
     /// Number of live rigid bodies currently in the world.
@@ -364,22 +463,35 @@ impl PhysicsWorld {
         self.live_bodies
     }
 
-    /// Attaches a [`DistanceJoint`] between two bodies and returns its [`JointId`].
-    pub fn add_distance_joint(&mut self, joint: DistanceJoint) -> JointId {
-        if let Some(b) = self.body_mut(joint.body_a) {
-            b.wake_up();
-        }
-        if let Some(b) = self.body_mut(joint.body_b) {
-            b.wake_up();
-        }
-        let id = JointId(self.joints.len() as u32);
-        self.joints.push(Some(StoredJoint::new_distance(joint)));
+    fn insert_joint(&mut self, stored: StoredJoint) -> JointId {
         self.live_joints += 1;
-        id
+        if let Some(index) = self.free_joint_slots.pop() {
+            let entry = &mut self.joints[index as usize];
+            entry.joint = Some(stored);
+            JointId::from_parts(index, entry.generation)
+        } else {
+            let index = self.joints.len() as u32;
+            self.joints.push(JointArenaEntry {
+                generation: 0,
+                joint: Some(stored),
+            });
+            JointId::from_parts(index, 0)
+        }
+    }
+
+    /// Attaches a [`DistanceJoint`] between two bodies and returns its generational [`JointId`].
+    pub fn add_distance_joint(&mut self, joint: DistanceJoint) -> JointId {
+        if let Some(s) = self.slot_mut(joint.body_a) {
+            s.body.wake_up();
+        }
+        if let Some(s) = self.slot_mut(joint.body_b) {
+            s.body.wake_up();
+        }
+        self.insert_joint(StoredJoint::new_distance(joint))
     }
 
     /// Attaches a [`HingeJoint`] between two bodies (capturing their current relative orientation
-    /// as `0.0` twist angle) and returns its [`JointId`].
+    /// as `0.0` twist angle) and returns its generational [`JointId`].
     pub fn add_hinge_joint(&mut self, joint: HingeJoint) -> JointId {
         let rot_a = self
             .body(joint.body_a)
@@ -387,32 +499,33 @@ impl PhysicsWorld {
         let rot_b = self
             .body(joint.body_b)
             .map_or(Quat::IDENTITY, |b| b.rotation);
-        if let Some(b) = self.body_mut(joint.body_a) {
-            b.wake_up();
+        if let Some(s) = self.slot_mut(joint.body_a) {
+            s.body.wake_up();
         }
-        if let Some(b) = self.body_mut(joint.body_b) {
-            b.wake_up();
+        if let Some(s) = self.slot_mut(joint.body_b) {
+            s.body.wake_up();
         }
-        let id = JointId(self.joints.len() as u32);
-        self.joints
-            .push(Some(StoredJoint::new_hinge(joint, rot_a, rot_b)));
-        self.live_joints += 1;
-        id
+        self.insert_joint(StoredJoint::new_hinge(joint, rot_a, rot_b))
     }
 
     /// Removes a joint by [`JointId`], returning `true` if it was present.
     pub fn remove_joint(&mut self, id: JointId) -> bool {
-        let Some(slot) = self.joints.get_mut(id.index()) else {
+        let Some(entry) = self.joints.get_mut(id.index()) else {
             return false;
         };
-        if let Some(j) = slot.take() {
+        if entry.generation != id.generation() {
+            return false;
+        }
+        if let Some(j) = entry.joint.take() {
+            entry.generation = entry.generation.wrapping_add(1);
+            self.free_joint_slots.push(id.raw());
             self.live_joints = self.live_joints.saturating_sub(1);
             let (a, b) = j.bodies();
-            if let Some(ba) = self.body_mut(a) {
-                ba.wake_up();
+            if let Some(sa) = self.slot_mut(a) {
+                sa.body.wake_up();
             }
-            if let Some(bb) = self.body_mut(b) {
-                bb.wake_up();
+            if let Some(sb) = self.slot_mut(b) {
+                sb.body.wake_up();
             }
             true
         } else {
@@ -451,8 +564,10 @@ impl PhysicsWorld {
         let substeps = (((clamped_dt / fixed_dt) - 1e-5).ceil().max(1.0) as u32).min(max_substeps);
         let h = clamped_dt / (substeps as f32);
 
-        for slot in self.slots.iter_mut().flatten() {
-            slot.refresh_bvh_if_needed();
+        for entry in &mut self.slots {
+            if let Some(slot) = &mut entry.slot {
+                slot.refresh_bvh_if_needed();
+            }
         }
 
         for _ in 0..substeps {
@@ -460,9 +575,11 @@ impl PhysicsWorld {
         }
 
         // Clear external force and torque accumulators after integrating across all substeps of `dt`.
-        for slot in self.slots.iter_mut().flatten() {
-            slot.body.force_accum = Vec3::ZERO;
-            slot.body.torque_accum = Vec3::ZERO;
+        for entry in &mut self.slots {
+            if let Some(slot) = &mut entry.slot {
+                slot.body.force_accum = Vec3::ZERO;
+                slot.body.torque_accum = Vec3::ZERO;
+            }
         }
 
         substeps
@@ -470,7 +587,10 @@ impl PhysicsWorld {
 
     fn step_substep(&mut self, h: f32) {
         // 1. Semi-implicit Euler velocity integration & exponential damping.
-        for slot in self.slots.iter_mut().flatten() {
+        for entry in &mut self.slots {
+            let Some(slot) = &mut entry.slot else {
+                continue;
+            };
             let b = &mut slot.body;
             b.rotation = normalize_quat_safe(b.rotation);
             if b.body_type == BodyType::Dynamic && !b.sleeping {
@@ -492,15 +612,15 @@ impl PhysicsWorld {
         self.scratch.proxies.clear();
         self.scratch.proxies.reserve(self.live_bodies);
         let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
-        for (i, slot_opt) in self.slots.iter_mut().enumerate() {
-            let Some(slot) = slot_opt else {
+        for (i, entry) in self.slots.iter_mut().enumerate() {
+            let Some(slot) = &mut entry.slot else {
                 continue;
             };
             let mut aabb = slot.world_aabb();
             aabb.min -= margin;
             aabb.max += margin;
             self.scratch.proxies.push(BroadphaseProxy {
-                id: RigidBodyId(i as u32),
+                id: RigidBodyId::from_parts(i as u32, entry.generation),
                 body_type: slot.body.body_type,
                 sleeping: slot.body.sleeping,
                 aabb,
@@ -512,7 +632,7 @@ impl PhysicsWorld {
         self.scratch.disabled_joint_pairs.clear();
         self.scratch.joint_pairs.clear();
         if self.live_joints > 0 {
-            for j in self.joints.iter().flatten() {
+            for j in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
                 let (ja, jb) = j.bodies();
                 self.scratch.joint_pairs.push((ja, jb));
                 if j.disables_collision() {
@@ -520,18 +640,34 @@ impl PhysicsWorld {
                     self.scratch.disabled_joint_pairs.push(pair);
                 }
             }
+            if self.scratch.disabled_joint_pairs.len() > 1 {
+                self.scratch.disabled_joint_pairs.sort_unstable();
+                self.scratch.disabled_joint_pairs.dedup();
+            }
         }
 
         self.manifolds.clear();
         let has_disabled_joints = !self.scratch.disabled_joint_pairs.is_empty();
         for idx in 0..self.scratch.candidate_pairs.len() {
             let (id_a, id_b) = self.scratch.candidate_pairs[idx];
-            if has_disabled_joints && self.scratch.disabled_joint_pairs.contains(&(id_a, id_b)) {
+            if has_disabled_joints
+                && self
+                    .scratch
+                    .disabled_joint_pairs
+                    .binary_search(&(id_a, id_b))
+                    .is_ok()
+            {
                 continue;
             }
             let (Some(sa), Some(sb)) = (
-                self.slots.get(id_a.index()).and_then(Option::as_ref),
-                self.slots.get(id_b.index()).and_then(Option::as_ref),
+                self.slots
+                    .get(id_a.index())
+                    .filter(|e| e.generation == id_a.generation())
+                    .and_then(|e| e.slot.as_ref()),
+                self.slots
+                    .get(id_b.index())
+                    .filter(|e| e.generation == id_b.generation())
+                    .and_then(|e| e.slot.as_ref()),
             ) else {
                 continue;
             };
@@ -553,7 +689,7 @@ impl PhysicsWorld {
                     world_aabb: sb.cached_unpadded_aabb(),
                 },
                 &mut self.manifolds,
-                &mut self.scratch.raw_tri_contacts,
+                &mut self.scratch.tri_scratch,
             );
         }
 
@@ -566,11 +702,14 @@ impl PhysicsWorld {
 
         {
             let mut arena = SlotArena(&mut self.slots);
-            propagate_wake_across_links(
+            propagate_wake_across_links_with_scratch(
                 arena.0.len(),
                 &self.scratch.contact_pairs,
                 &self.scratch.joint_pairs,
                 &mut arena,
+                &mut self.scratch.uf_parent,
+                &mut self.scratch.uf_awake_dynamic,
+                &mut self.scratch.uf_island_can_sleep,
             );
         }
 
@@ -578,8 +717,8 @@ impl PhysicsWorld {
         //    pre-step contacts (warm-starting) and joints.
         self.scratch.vel_bodies.clear();
         self.scratch.vel_bodies.reserve(self.slots.len());
-        for slot_opt in &self.slots {
-            if let Some(slot) = slot_opt {
+        for entry in &self.slots {
+            if let Some(slot) = &entry.slot {
                 let inv_mass = slot.body.solver_inv_mass();
                 let inv_inertia = if inv_mass > 0.0 {
                     slot.body.solver_world_inv_inertia()
@@ -609,25 +748,35 @@ impl PhysicsWorld {
         }
 
         if self.live_joints > 0 {
-            for joint in self.joints.iter_mut().flatten() {
+            for joint in self.joints.iter_mut().filter_map(|e| e.joint.as_mut()) {
                 let (ja, jb) = joint.bodies();
                 let ia = ja.index();
                 let ib = jb.index();
-                if let Some(Some(sa)) = self.slots.get_mut(ia)
+                if let Some(ea) = self.slots.get_mut(ia)
+                    && ea.generation == ja.generation()
+                    && let Some(sa) = &mut ea.slot
                     && let Some(va) = self.scratch.vel_bodies.get(ia)
                 {
                     sa.body.linear_velocity = va.lin_vel;
                     sa.body.angular_velocity = va.ang_vel;
                 }
-                if let Some(Some(sb)) = self.slots.get_mut(ib)
+                if let Some(eb) = self.slots.get_mut(ib)
+                    && eb.generation == jb.generation()
+                    && let Some(sb) = &mut eb.slot
                     && let Some(vb) = self.scratch.vel_bodies.get(ib)
                 {
                     sb.body.linear_velocity = vb.lin_vel;
                     sb.body.angular_velocity = vb.ang_vel;
                 }
                 let (Some(sa), Some(sb)) = (
-                    self.slots.get(ia).and_then(Option::as_ref),
-                    self.slots.get(ib).and_then(Option::as_ref),
+                    self.slots
+                        .get(ia)
+                        .filter(|e| e.generation == ja.generation())
+                        .and_then(|e| e.slot.as_ref()),
+                    self.slots
+                        .get(ib)
+                        .filter(|e| e.generation == jb.generation())
+                        .and_then(|e| e.slot.as_ref()),
                 ) else {
                     continue;
                 };
@@ -640,7 +789,7 @@ impl PhysicsWorld {
         for iter in 0..vel_iters {
             if self.live_joints > 0 {
                 let mut arena = SlotArena(&mut self.slots);
-                for joint in self.joints.iter_mut().flatten() {
+                for joint in self.joints.iter_mut().filter_map(|e| e.joint.as_mut()) {
                     let (ja, jb) = joint.bodies();
                     let ia = ja.index();
                     let ib = jb.index();
@@ -672,8 +821,8 @@ impl PhysicsWorld {
             );
         }
 
-        for (slot_opt, vb) in self.slots.iter_mut().zip(self.scratch.vel_bodies.iter()) {
-            if let Some(slot) = slot_opt {
+        for (entry, vb) in self.slots.iter_mut().zip(self.scratch.vel_bodies.iter()) {
+            if let Some(slot) = &mut entry.slot {
                 slot.body.linear_velocity = vb.lin_vel;
                 slot.body.angular_velocity = vb.ang_vel;
             }
@@ -689,7 +838,10 @@ impl PhysicsWorld {
         }
 
         // 6. Position and quaternion orientation integration (`dq = 0.5 * Quat(w, 0) * q`).
-        for slot in self.slots.iter_mut().flatten() {
+        for entry in &mut self.slots {
+            let Some(slot) = &mut entry.slot else {
+                continue;
+            };
             let b = &mut slot.body;
             match b.body_type {
                 BodyType::Dynamic if !b.sleeping => {
@@ -712,7 +864,7 @@ impl PhysicsWorld {
         for iter in 0..self.position_iterations {
             if self.live_joints > 0 {
                 let mut arena = SlotArena(&mut self.slots);
-                for joint in self.joints.iter().flatten() {
+                for joint in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
                     let (ja, jb) = joint.bodies();
                     if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
                         joint.solve_position(ba, bb);
@@ -759,11 +911,11 @@ impl PhysicsWorld {
         let mut best_limit = max_distance;
         let mut best: Option<PhysicsRayHit> = None;
 
-        for (i, slot_opt) in self.slots.iter().enumerate() {
-            let Some(slot) = slot_opt else {
+        for (i, entry) in self.slots.iter().enumerate() {
+            let Some(slot) = &entry.slot else {
                 continue;
             };
-            let id = RigidBodyId(i as u32);
+            let id = RigidBodyId::from_parts(i as u32, entry.generation);
             if exclude == Some(id) {
                 continue;
             }
@@ -774,6 +926,7 @@ impl PhysicsWorld {
                 slot.body.position,
                 slot.body.rotation,
                 slot.valid_cached_bvh(),
+                slot.cached_unpadded_aabb(),
             ) {
                 let wins = match best {
                     None => true,
@@ -817,11 +970,11 @@ impl PhysicsWorld {
         let mut best_limit = max_distance;
         let mut best: Option<SweepHit> = None;
 
-        for (i, slot_opt) in self.slots.iter().enumerate() {
-            let Some(slot) = slot_opt else {
+        for (i, entry) in self.slots.iter().enumerate() {
+            let Some(slot) = &entry.slot else {
                 continue;
             };
-            let id = RigidBodyId(i as u32);
+            let id = RigidBodyId::from_parts(i as u32, entry.generation);
             if exclude == Some(id) {
                 continue;
             }
@@ -834,6 +987,7 @@ impl PhysicsWorld {
                 slot.body.position,
                 slot.body.rotation,
                 slot.valid_cached_bvh(),
+                slot.cached_unpadded_aabb(),
             ) {
                 let wins = match best {
                     None => true,
@@ -1007,7 +1161,7 @@ impl PhysicsWorld {
             radius: r + skin,
             half_height: hh,
         };
-        let sentinel_id = RigidBodyId(u32::MAX);
+        let sentinel_id = RigidBodyId::SENTINEL;
         let mut manifolds = Vec::new();
 
         for _ in 0..4 {
@@ -1016,11 +1170,11 @@ impl PhysicsWorld {
                 max: *pos + Vec3::new(r + skin, hh + r + skin, r + skin),
             };
             manifolds.clear();
-            for (i, slot_opt) in self.slots.iter().enumerate() {
-                let Some(slot) = slot_opt else {
+            for (i, entry) in self.slots.iter().enumerate() {
+                let Some(slot) = &entry.slot else {
                     continue;
                 };
-                let b_aabb = slot.body.world_aabb();
+                let b_aabb = slot.world_aabb_readonly();
                 if query_aabb.min.x > b_aabb.max.x
                     || query_aabb.max.x < b_aabb.min.x
                     || query_aabb.min.y > b_aabb.max.y
@@ -1040,7 +1194,7 @@ impl PhysicsWorld {
                         world_aabb: Some(query_aabb),
                     },
                     ShapeQueryRef {
-                        id: RigidBodyId(i as u32),
+                        id: RigidBodyId::from_parts(i as u32, entry.generation),
                         shape: &slot.body.shape,
                         pos: slot.body.position,
                         rot: slot.body.rotation,
@@ -1134,8 +1288,9 @@ impl PhysicsWorld {
     /// Synchronizes `transform.position` and `transform.rotation` in `scene` for every live
     /// [`RigidBody`] whose [`RigidBody::scene_node`] is `Some(node_id)`.
     pub fn sync_to_scene(&self, scene: &mut Scene) {
-        for slot in self.slots.iter().flatten() {
-            if let Some(node_id) = slot.body.scene_node
+        for entry in &self.slots {
+            if let Some(slot) = &entry.slot
+                && let Some(node_id) = slot.body.scene_node
                 && let Some(transform) = scene.transform_mut(node_id)
             {
                 transform.position = slot.body.position;
@@ -1846,11 +2001,11 @@ mod tests {
 
         // Deep-interior sphere inside box generates outward exit manifold with `penetration = r + face_dist`.
         let manifolds = collide_shapes(
-            RigidBodyId(0),
+            RigidBodyId::from_parts(0, 0),
             &PhysicsShape::sphere(0.4),
             Vec3::new(0.0, 0.7, 0.0),
             Quat::IDENTITY,
-            RigidBodyId(1),
+            RigidBodyId::from_parts(1, 0),
             &PhysicsShape::cube(1.0),
             Vec3::ZERO,
             Quat::IDENTITY,
@@ -1989,5 +2144,205 @@ mod tests {
             "rotated cube should rest at half_extent 0.5"
         );
         assert!(c_world.active_contact_count() <= 16);
+    }
+
+    #[test]
+    fn generational_slot_recycling_bounds_arenas_and_rejects_stale_handles() {
+        let mut world = PhysicsWorld::new();
+        let anchor =
+            world.add_body(RigidBody::fixed(PhysicsShape::sphere(0.2)).with_xyz(0.0, 5.0, 0.0));
+        let mut stale_bodies = Vec::new();
+        let mut stale_joints = Vec::new();
+
+        for i in 0..10_000_u32 {
+            let b = world.add_body(
+                RigidBody::dynamic(PhysicsShape::sphere(0.25), 1.0).with_xyz(
+                    0.0,
+                    3.0 + (i % 3) as f32 * 0.1,
+                    0.0,
+                ),
+            );
+            let j = world.add_distance_joint(DistanceJoint::rod(
+                anchor,
+                Vec3::ZERO,
+                b,
+                Vec3::ZERO,
+                2.0,
+            ));
+            if i < 16 || i == 9_999 {
+                stale_bodies.push(b);
+                stale_joints.push(j);
+            }
+            if i % 2 == 0 {
+                assert!(world.remove_joint(j));
+                assert!(!world.remove_joint(j));
+                assert!(world.remove_body(b).is_some());
+            } else {
+                // Removing body must also cascade-delete & recycle its joint slot.
+                assert!(world.remove_body(b).is_some());
+                assert!(!world.remove_joint(j));
+            }
+            assert!(world.remove_body(b).is_none());
+        }
+
+        assert_eq!(world.body_count(), 1);
+        assert_eq!(world.joint_count(), 0);
+        assert!(
+            world.slots.len() <= 2,
+            "body arena leaked slots: {}",
+            world.slots.len()
+        );
+        assert!(
+            world.joints.len() <= 2,
+            "joint arena leaked slots: {}",
+            world.joints.len()
+        );
+
+        // Spawn a fresh body + joint into the recycled slots and verify stale IDs never alias them.
+        let live_b = world
+            .add_body(RigidBody::dynamic(PhysicsShape::sphere(0.3), 2.0).with_xyz(1.0, 3.0, 0.0));
+        let live_j = world.add_distance_joint(DistanceJoint::rod(
+            anchor,
+            Vec3::ZERO,
+            live_b,
+            Vec3::ZERO,
+            2.0,
+        ));
+        assert!(live_b.generation() >= 10_000);
+        assert!(live_j.generation() >= 10_000);
+
+        for &old_b in &stale_bodies {
+            assert_eq!(old_b.raw(), live_b.raw());
+            assert_ne!(old_b, live_b);
+            assert!(world.body(old_b).is_none());
+            assert!(world.body_mut(old_b).is_none());
+            assert!(world.remove_body(old_b).is_none());
+        }
+        for &old_j in &stale_joints {
+            assert_eq!(old_j.raw(), live_j.raw());
+            assert_ne!(old_j, live_j);
+            assert!(!world.remove_joint(old_j));
+        }
+
+        // The live recycled body & joint must remain intact and simulate cleanly.
+        assert_eq!(world.body_count(), 2);
+        assert_eq!(world.joint_count(), 1);
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        let pos_a = world.body(anchor).expect("anchor").position;
+        let pos_b = world.body(live_b).expect("recycled body").position;
+        assert!((pos_a.distance(pos_b) - 2.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn high_vertex_terrain_trimesh_preserves_cached_aabb_across_step_and_queries() {
+        // Build a 128x128 heightfield terrain (16,641 vertices, 32,768 triangles).
+        let grid = 128_u32;
+        let stride = grid + 1;
+        let mut vertices = Vec::with_capacity((stride * stride) as usize);
+        for z in 0..=grid {
+            for x in 0..=grid {
+                let fx = (x as f32 / grid as f32) * 32.0 - 16.0;
+                let fz = (z as f32 / grid as f32) * 32.0 - 16.0;
+                let fy = 0.25 * (fx * 0.25).sin() * (fz * 0.25).cos();
+                vertices.push(Vertex::new([fx, fy, fz], [0.0, 1.0, 0.0], [0.0, 0.0]));
+            }
+        }
+        let mut indices = Vec::with_capacity((grid * grid * 6) as usize);
+        for z in 0..grid {
+            for x in 0..grid {
+                let i0 = (z * stride + x) as u16;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride as u16;
+                let i3 = i2 + 1;
+                indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            }
+        }
+        let terrain = Arc::new(MeshData::new(vertices, indices));
+        assert_eq!(terrain.vertices.len(), 16_641);
+        assert_eq!(terrain.triangle_count(), 32_768);
+
+        let mut world = PhysicsWorld::new();
+        let terrain_id = world.add_body(RigidBody::fixed(PhysicsShape::trimesh(Arc::clone(
+            &terrain,
+        ))));
+        let ball = world
+            .add_body(RigidBody::dynamic(PhysicsShape::sphere(0.35), 1.0).with_xyz(0.0, 2.0, 0.0));
+
+        // Static TriMesh slot must start with valid BVH & cached AABB matching `local_aabb()`.
+        let slot0 = world.slot_ref(terrain_id).expect("terrain slot");
+        let bvh_ptr_before = Arc::as_ptr(&slot0.trimesh_cache.as_ref().expect("bvh").3);
+        let aabb_before = slot0.cached_unpadded_aabb().expect("initial cached aabb");
+        assert_eq!(aabb_before, terrain.local_aabb().expect("mesh local aabb"));
+
+        // Stepping must NOT clear static `aabb_cache` or rebuild `TriMeshBvh`.
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+        }
+        let slot1 = world.slot_ref(terrain_id).expect("terrain slot");
+        let bvh_ptr_after = Arc::as_ptr(&slot1.trimesh_cache.as_ref().expect("bvh").3);
+        assert_eq!(bvh_ptr_before, bvh_ptr_after);
+        assert_eq!(slot1.cached_unpadded_aabb(), Some(aabb_before));
+        assert!(world.body(ball).expect("ball").position.y > -0.3);
+
+        // `raycast`, `sweep_sphere`, and `move_character` all hit terrain via O(1) cached AABB + BVH.
+        let ray_hit = world
+            .raycast(
+                &Ray::new(Vec3::new(1.5, 5.0, -2.0), Vec3::NEG_Y),
+                10.0,
+                Some(ball),
+            )
+            .expect("terrain raycast hit");
+        assert_eq!(ray_hit.body, terrain_id);
+        assert!(ray_hit.normal.y > 0.8);
+
+        let sweep_hit = world
+            .sweep_sphere(
+                Vec3::new(-2.0, 4.0, 1.5),
+                0.3,
+                Vec3::NEG_Y,
+                10.0,
+                Some(ball),
+            )
+            .expect("terrain sweep_sphere hit");
+        assert_eq!(sweep_hit.body, terrain_id);
+        assert!(sweep_hit.normal.y > 0.8);
+
+        let move_res = world.move_character(
+            Vec3::new(3.0, 1.2, 3.0),
+            0.3,
+            0.6,
+            Vec3::new(1.5, -1.5, -1.0),
+            0.7,
+        );
+        assert!(move_res.grounded);
+        assert!(move_res.ground_normal.y >= 0.7);
+
+        // Mutating shape scale via `body_mut` must invalidate `aabb_cache` and update query bounds.
+        world.body_mut(terrain_id).expect("terrain mut").shape =
+            PhysicsShape::trimesh_scaled(Arc::clone(&terrain), Vec3::new(1.0, 1.0, 1.0) * 2.0);
+        assert!(
+            world
+                .slot_ref(terrain_id)
+                .expect("terrain")
+                .aabb_cache
+                .is_none()
+        );
+        let scaled_hit = world
+            .raycast(
+                &Ray::new(Vec3::new(24.0, 5.0, 0.0), Vec3::NEG_Y),
+                10.0,
+                None,
+            )
+            .expect("scaled terrain raycast hit at x=24");
+        assert_eq!(scaled_hit.body, terrain_id);
+        world.step(1.0 / 60.0);
+        let scaled_aabb = world
+            .slot_ref(terrain_id)
+            .expect("terrain")
+            .cached_unpadded_aabb()
+            .expect("recomputed scaled aabb");
+        assert!((scaled_aabb.max.x - 32.0).abs() < 1e-4);
     }
 }

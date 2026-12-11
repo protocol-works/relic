@@ -3,8 +3,9 @@
 Integrates `4×` MSAA + HDR **Relic** 3D scenes directly into
 **[Rune](https://github.com/anomalyco/rune)** desktop UIs via
 [`crates/relic-rune`](../../crates/relic-rune/README.md) with **zero CPU pixel readback**, automatic
-HiDPI `ViewportPool` slot management, damped `SpringCamera` orbit controls, declarative
-`SceneView<S>` reconciliation, and floating obsidian-glass 2D HUD overlays.
+HiDPI `ViewportPool` slot management, damped `SpringCamera` orbit controls, zero-allocation retained
+keyed `Scene` slots (`.init` + `.sync` + key-delegated events), and floating obsidian-glass 2D HUD
+overlays.
 
 Because `examples/rune-embed/Cargo.toml` declares its own isolated `[workspace]`, Relic's root
 workspace remains 100% pure crates.io `wgpu` + `glam` with zero `[patch.crates-io]` overrides, while
@@ -12,12 +13,13 @@ workspace remains 100% pure crates.io `wgpu` + `glam` with zero `[patch.crates-i
 [`scripts/check-rune-pins.sh`](../../scripts/check-rune-pins.sh) verify both crates offline on every
 check run.
 
-## Declarative 3D Quickstart (`relic_rune::prelude::*`)
+## Retained Keyed 3D Quickstart (`relic_rune::prelude::*`)
 
 Upgrade any standard Rune `App::new(AppSpec::new(...))` to HDR 3D with **two modifiers** —
-`.with_relic()` on `rune::App` and `.with_scene3d(key, build)` (or `canvas3d(key, build)`) on any
-`rune::El` inside your `view()` function (see [`examples/minimal_view.rs`](examples/minimal_view.rs)
-and [`crates/relic-rune/README.md`](../../crates/relic-rune/README.md)):
+`.with_relic()` on `rune::App` and `.with_scene3d(key, |v: Scene3d<S>| ...)` (or
+`canvas3d::<S>(key)`) on any `rune::El` inside your `view()` function (see
+[`examples/minimal_view.rs`](examples/minimal_view.rs) and
+[`crates/relic-rune/README.md`](../../crates/relic-rune/README.md)):
 
 ```rust
 use relic_rune::prelude::*;
@@ -30,18 +32,24 @@ struct AppState {
 fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     el().w_full()
         .h_full()
-        .with_scene3d("main", |s: &AppState, cx| {
-            let t = cx.time();
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .child(
-                    mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
-                        .rotation_y(t)
-                        .outlined(s.selected == 1)
-                        .on_click(|s: &mut AppState, _| s.selected ^= 1),
-                )
+        .with_scene3d("main", |v: Scene3d<AppState>| {
+            v.orbit(Vec3::ZERO, 5.5)
+                .init(|cx| {
+                    cx.set_environment_preset(EnvPreset::StudioSoftbox);
+                    cx.upsert_mesh("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold());
+                })
+                .sync(|s, cx| {
+                    let t = cx.time();
+                    if let Some(mut orb) = cx.node("orb") {
+                        orb.set_rotation_y(t).set_outlined(s.selected == 1);
+                    }
+                })
+                .on_click(|s, hit| {
+                    if hit.is_key("orb") {
+                        s.selected ^= 1;
+                    }
+                })
         })
-        .orbit(Vec3::ZERO, 5.5)
 }
 
 fn main() {
