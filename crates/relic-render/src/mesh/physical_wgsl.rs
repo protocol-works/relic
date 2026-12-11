@@ -183,17 +183,20 @@ fn brdf_with_anisotropy(
     surf.aniso_b = cross(surf.n, t);
     surf.aniso_at = mix(alpha, 1.0, strength * strength);
     surf.aniso_ab = alpha;
+    surf.aniso_iso = 0.0;
     return surf;
 }
 
-// Anisotropic GGX distribution. With equal roughness on both axes it is the isotropic `D`, so
-// the caller keeps the visibility term of the isotropic lobe and zero strength changes nothing.
-fn aniso_d(surf: BrdfSurface, h: vec3<f32>, ndoth: f32) -> f32 {
+// GGX distribution of the base lobe, isotropic or stretched, without a branch: the light loop
+// runs it per light, and a branch there costs every surface whether or not it is anisotropic.
+// An isotropic surface has zero tangents and `aniso_iso = alpha^2`, which stands in for the two
+// tangent terms (`(t.h)^2 + (b.h)^2 = 1 - (n.h)^2`); a stretched one has `aniso_iso = 0`.
+fn ggx_d(surf: BrdfSurface, h: vec3<f32>, ndoth: f32) -> f32 {
     let at = surf.aniso_at;
     let ab = surf.aniso_ab;
     let a2 = at * ab;
     let f = vec3<f32>(ab * dot(surf.aniso_t, h), at * dot(surf.aniso_b, h), a2 * ndoth);
-    let w2 = a2 / max(dot(f, f), 1e-12);
+    let w2 = a2 / max(dot(f, f) + surf.aniso_iso * (1.0 - ndoth * ndoth), 1e-20);
     return a2 * w2 * w2 / PI;
 }
 

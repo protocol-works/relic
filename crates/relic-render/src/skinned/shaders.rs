@@ -191,6 +191,7 @@ struct BrdfSurface {
     aniso_b: vec3<f32>,
     aniso_at: f32,
     aniso_ab: f32,
+    aniso_iso: f32,
 };
 
 fn build_brdf_surface(
@@ -244,6 +245,10 @@ fn build_brdf_surface(
     surf.has_sheen = has_sheen;
     surf.sheen_scaled = (1.0 - metallic) * sheen_rgb;
     surf.sheen_inv_alpha = sheen_inv_alpha;
+    // Isotropic until `brdf_with_anisotropy` stretches it; see `ggx_d`.
+    surf.aniso_at = alpha;
+    surf.aniso_ab = alpha;
+    surf.aniso_iso = alpha * alpha;
     return surf;
 }
 
@@ -257,17 +262,13 @@ fn eval_direct_brdf(
     let ndoth = max(dot(surf.n, h), 0.0);
     let vdoth = max(dot(surf.v, h), 0.0);
 
-    let d = d_ggx_a2(ndoth, surf.alpha2);
+    let d = ggx_d(surf, h, ndoth);
     let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
     let g = surf.gv * gl;
     let f = f_schlick(vdoth, surf.f0);
 
     let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    var d_spec = d;
-    if surf.has_aniso {
-        d_spec = aniso_d(surf, h, ndoth);
-    }
-    let spec = (d_spec * g * inv_denom) * f;
+    let spec = (d * g * inv_denom) * f;
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if surf.has_sheen {

@@ -30,10 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StandardMaterial`, `ImportedMaterial`, `InstanceData` and `SkinnedDrawUniforms` have new public
   fields for the lobes above; code building one with a struct literal must add them or start from
   a constructor and the `with_*` builders. Instance records are larger.
-- The extra shader inputs and branches cost a few percent on light-heavy frames even with every
-  lobe at its default. `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5, three
-  paired runs): median `26.3` to `27.7` ms/frame, p90 `27.0` to `28.4`; with culling off `38.5` to
-  `40.2`; with three lights `14.5` to `15.2`. The other lines are unchanged.
+- The extra shader inputs cost about 3% on light-heavy frames even with every lobe at its
+  default. `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5, paired runs of 100
+  frames): median `26.6` to `27.5` ms/frame; with culling off `39.2` to `40.2`; with three lights
+  `14.8` to `15.3`. The other lines are unchanged. Most of it is the anisotropic distribution
+  term, which runs for every light without a branch because a branch there cost more.
 
 ### Changed — Clustered Light Culling
 
