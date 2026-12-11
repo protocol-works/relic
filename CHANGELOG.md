@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Composable GPU Context Options
+
+- `relic-render` (`GpuContextOptions` / `GpuContext::headless_with`): one builder for headless
+  devices whose options combine, so `with_compute(true)` and `with_texture_compression(true)` can
+  be set on the same device. `headless`, `headless_compute`, and
+  `headless_with_texture_compression` remain as shorthands with unchanged behaviour, and
+  `GpuContext::headless()` still requests `wgpu::Features::empty()`.
+- `relic-render` (`RenderStats::compressed_textures` / `texture_bytes`,
+  `GpuTexture2D::byte_size`): how many cached textures hold block-compressed levels and how much
+  GPU memory the cached textures occupy, to measure what compressed upload saves.
+- The windowed `relic-demo` requests the texture-compression features its adapter offers. Headless
+  snapshots keep decoded textures so committed images match across machines.
+- `relic-rune`: documented `RelicConfig::features(TEXTURE_COMPRESSION_FEATURES)` and its cost on
+  macOS, where Rune falls back from its native Metal backend to wgpu for the whole app. It stays
+  off by default.
+
 ### Added — Camera Rigs
 
 - `relic-physics` (`MapControls`): ground-plane map camera. Primary drag pans with the grabbed

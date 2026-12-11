@@ -1110,10 +1110,9 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Bo
 }
 
 fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
-    #[cfg(feature = "compute")]
-    let gpu = GpuContext::headless_compute()?;
-    #[cfg(not(feature = "compute"))]
-    let gpu = GpuContext::headless()?;
+    // No `with_texture_compression`: snapshots keep decoded textures to match across machines.
+    let options = GpuContextOptions::new().with_compute(cfg!(feature = "compute"));
+    let gpu = GpuContext::headless_with(options)?;
 
     let target = OffscreenTarget::new(
         &gpu.device,
@@ -1326,7 +1325,8 @@ impl WindowGpu {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("relic-demo-device"),
-            required_features: wgpu::Features::empty(),
+            // Optional: only what this adapter offers, and textures decode to RGBA8 without it.
+            required_features: supported_texture_compression(&adapter),
             required_limits,
             ..Default::default()
         }))

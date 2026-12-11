@@ -26,7 +26,9 @@ use relic_core::{
     StandardMaterial, Texture2D,
 };
 use relic_image::Texture2DImageExt;
-use relic_render::{GpuContext, MipGenerator, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{
+    GpuContext, GpuContextOptions, MipGenerator, OffscreenTarget, Renderer, TargetFormats,
+};
 
 const POSTER_PNG: &[u8] = include_bytes!("../../../demo/relic-poster.png");
 const POSTER_JPEG: &[u8] =
@@ -100,11 +102,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let gpu = if decoded {
-        GpuContext::headless()?
-    } else {
-        GpuContext::headless_with_texture_compression()?
-    };
+    let gpu =
+        GpuContext::headless_with(GpuContextOptions::new().with_texture_compression(!decoded))?;
     let probe = MipGenerator::new().upload(&gpu.device, &gpu.queue, "probe", &ktx2_probe);
     println!(
         "KTX2 panel uploads as {:?} ({} mip levels)",
@@ -118,6 +117,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into_camera();
     let mut renderer = Renderer::new(&gpu.device, formats);
     renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+    let stats = renderer.stats();
+    println!(
+        "{} of {} textures compressed, {} bytes of texture memory",
+        stats.compressed_textures, stats.cached_textures, stats.texture_bytes
+    );
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
 
     write_png(&out, WIDTH, HEIGHT, &rgba)?;

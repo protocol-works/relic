@@ -58,37 +58,6 @@ use vat_encode::{
 /// Alias for [`Renderer`].
 pub type SceneRenderer = Renderer;
 
-/// Exact per-frame GPU draw, culling, LOD, triangle, lighting, and cache telemetry recorded by
-/// [`Renderer`] and exposed via [`Renderer::stats`] and [`EmbeddedViewport::stats`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RenderStats {
-    /// Actual GPU `draw` / `draw_indexed` invocations across shadow and main camera passes.
-    pub draw_calls: u32,
-    /// Visible rendered mesh, skinned-mesh, custom-shader, and LOD instances in the camera pass.
-    pub instances: u32,
-    /// Camera-frustum-culled mesh, skinned-mesh, LOD, and sprite objects skipped this frame.
-    pub culled_meshes: u32,
-    /// Visible [`relic_core::LodEntry`] objects evaluated and rendered in the camera pass.
-    pub active_lods: u32,
-    /// Total rendered triangles across meshes, skinned meshes, custom shaders, sprites (`×2`),
-    /// points (`×2`), and ribbons (including shadow-pass triangles).
-    pub triangles: u64,
-    /// Active dynamic lights uploaded to the shader (`0..=128`).
-    pub active_lights: u32,
-    /// Active PCF shadow-atlas tiles rendered (`0..=16`).
-    pub shadow_tiles: u32,
-    /// Visible GPU point-cloud particle instances submitted.
-    pub particles: u32,
-    /// Visible camera-facing 3D billboard sprites submitted.
-    pub sprites: u32,
-    /// 3D line segments submitted (`vertex_count / 2`).
-    pub lines: u32,
-    /// Cached hardware-instanced geometry batches (`batches.len()`).
-    pub cached_batches: u32,
-    /// Cached GPU 2D textures (`textures.len()`).
-    pub cached_textures: u32,
-}
-
 /// Stacks of the shared unit sphere used by every [`Geometry::Sphere`] instance.
 const SPHERE_STACKS: u32 = 44;
 /// Slices of the shared unit sphere used by every [`Geometry::Sphere`] instance.
@@ -3043,6 +3012,7 @@ mod texture_cache;
 mod vat_encode;
 mod viewport;
 
+pub use stats::RenderStats;
 pub use viewport::{EmbeddedViewport, ViewportPool};
 
 #[cfg(test)]

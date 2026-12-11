@@ -50,6 +50,85 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// What a headless [`GpuContext`] asks of its adapter beyond Relic's portable baseline.
+///
+/// The default asks for nothing: [`wgpu::Features::empty()`] and
+/// [`wgpu::Limits::downlevel_defaults()`]. Each `with_*` option is independent, so they combine
+/// on one device:
+///
+/// ```no_run
+/// use relic_render::{GpuContext, GpuContextOptions};
+///
+/// let options = GpuContextOptions::new()
+///     .with_compute(true)
+///     .with_texture_compression(true);
+/// let gpu = GpuContext::headless_with(options)?;
+/// # Ok::<(), relic_render::RenderError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuContextOptions {
+    compute: bool,
+    texture_compression: bool,
+}
+
+impl GpuContextOptions {
+    /// The portable baseline: no optional features, downlevel limits.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests baseline WebGPU limits ([`wgpu::Limits::default()`]) instead of
+    /// [`wgpu::Limits::downlevel_defaults()`], which the compute systems behind the `compute`
+    /// cargo feature (`GpuParticleSystem`, `GpuSpringCloth`) need. It adds no
+    /// [`wgpu::Features`].
+    ///
+    /// Unlike the other options this one is a requirement: device creation fails with
+    /// [`RenderError::RequestDevice`] on an adapter that only reaches downlevel limits.
+    #[inline]
+    #[must_use]
+    pub fn with_compute(mut self, compute: bool) -> Self {
+        self.compute = compute;
+        self
+    }
+
+    /// Enables whichever texture-compression features the adapter offers
+    /// ([`crate::TEXTURE_COMPRESSION_FEATURES`]: BC and ASTC), so the renderer uploads
+    /// block-compressed textures ([`relic_core::Texture2D::compressed`]) without decoding them
+    /// and they stay compressed in GPU memory.
+    ///
+    /// Nothing is required of the adapter: one that supports neither family yields a device
+    /// without the features, and every texture falls back to its RGBA8 pixels.
+    #[inline]
+    #[must_use]
+    pub fn with_texture_compression(mut self, texture_compression: bool) -> Self {
+        self.texture_compression = texture_compression;
+        self
+    }
+
+    /// Whether baseline WebGPU limits are requested ([`Self::with_compute`]).
+    #[inline]
+    pub fn compute(&self) -> bool {
+        self.compute
+    }
+
+    /// Whether the adapter's texture-compression features are enabled
+    /// ([`Self::with_texture_compression`]).
+    #[inline]
+    pub fn texture_compression(&self) -> bool {
+        self.texture_compression
+    }
+
+    fn label(&self) -> &'static str {
+        match (self.compute, self.texture_compression) {
+            (false, false) => "relic-headless-device",
+            (false, true) => "relic-headless-compressed-device",
+            (true, false) => "relic-headless-compute-device",
+            (true, true) => "relic-headless-compute-compressed-device",
+        }
+    }
+}
+
 /// A device + queue pair created without a window.
 #[derive(Debug)]
 pub struct GpuContext {
@@ -65,16 +144,31 @@ impl GpuContext {
     /// Creates a headless context on the default backend for this platform
     /// (Metal on Apple, DX12 on Windows, Vulkan elsewhere) with
     /// [`wgpu::Features::empty()`] — Relic never needs optional GPU features. See
-    /// [`Self::headless_with_texture_compression`] to opt in to compressed texture uploads.
+    /// [`Self::headless_with`] to opt in to compute limits and compressed texture uploads.
     ///
     /// Returns [`RenderError::NoAdapter`] when no GPU is reachable, so tests and tools can
     /// skip gracefully.
     pub fn headless() -> Result<Self, RenderError> {
-        pollster::block_on(Self::headless_async())
+        Self::headless_with(GpuContextOptions::new())
     }
 
     /// Async form of [`Self::headless`].
     pub async fn headless_async() -> Result<Self, RenderError> {
+        Self::headless_with_async(GpuContextOptions::new()).await
+    }
+
+    /// Creates a headless context like [`Self::headless`] with the extras selected in `options`
+    /// (see [`GpuContextOptions`]), which combine freely on one device.
+    ///
+    /// Returns [`RenderError::NoAdapter`] when no GPU is reachable, or
+    /// [`RenderError::RequestDevice`] when [`GpuContextOptions::with_compute`] is set and the
+    /// adapter only supports downlevel non-compute limits.
+    pub fn headless_with(options: GpuContextOptions) -> Result<Self, RenderError> {
+        pollster::block_on(Self::headless_with_async(options))
+    }
+
+    /// Async form of [`Self::headless_with`].
+    pub async fn headless_with_async(options: GpuContextOptions) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -83,12 +177,21 @@ impl GpuContext {
             })
             .await
             .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
+        let required_features = if options.texture_compression {
+            crate::supported_texture_compression(&adapter)
+        } else {
+            wgpu::Features::empty()
+        };
+        let base_limits = if options.compute {
+            wgpu::Limits::default()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                label: Some("relic-headless-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                label: Some(options.label()),
+                required_features,
+                required_limits: base_limits.using_resolution(adapter.limits()),
                 ..Default::default()
             })
             .await
@@ -104,78 +207,37 @@ impl GpuContext {
     /// texture-compression features the adapter offers
     /// ([`crate::TEXTURE_COMPRESSION_FEATURES`]: BC and ASTC).
     ///
-    /// With them the renderer uploads block-compressed textures
-    /// ([`relic_core::Texture2D::compressed`]) without decoding, which keeps them compressed in
-    /// GPU memory. An adapter that supports neither family yields the same device as
-    /// [`Self::headless`], and every texture falls back to its RGBA8 pixels; nothing is ever
-    /// required of the adapter.
+    /// Shorthand for [`Self::headless_with`] and
+    /// [`GpuContextOptions::with_texture_compression`], which also combines with compute limits.
+    /// An adapter that supports neither family yields the same device as [`Self::headless`], and
+    /// every texture falls back to its RGBA8 pixels; nothing is ever required of the adapter.
     pub fn headless_with_texture_compression() -> Result<Self, RenderError> {
-        pollster::block_on(Self::headless_with_texture_compression_async())
+        Self::headless_with(GpuContextOptions::new().with_texture_compression(true))
     }
 
     /// Async form of [`Self::headless_with_texture_compression`].
     pub async fn headless_with_texture_compression_async() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("relic-headless-compressed-device"),
-                required_features: crate::supported_texture_compression(&adapter),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| RenderError::RequestDevice(e.to_string()))?;
-        Ok(Self {
-            adapter,
-            device,
-            queue,
-        })
+        Self::headless_with_async(GpuContextOptions::new().with_texture_compression(true)).await
     }
 
     /// Creates a headless context with baseline WebGPU compute and storage-buffer limits unlocked
     /// up to the adapter's resolution (`required_features: wgpu::Features::empty()`,
     /// `required_limits: wgpu::Limits::default().using_resolution(adapter.limits())`).
     ///
+    /// Shorthand for [`Self::headless_with`] and [`GpuContextOptions::with_compute`], which also
+    /// combines with compressed texture uploads.
+    ///
     /// Returns [`RenderError::NoAdapter`] when no GPU is reachable or
     /// [`RenderError::RequestDevice`] when the adapter only supports downlevel non-compute limits.
     #[cfg(feature = "compute")]
     pub fn headless_compute() -> Result<Self, RenderError> {
-        pollster::block_on(Self::headless_compute_async())
+        Self::headless_with(GpuContextOptions::new().with_compute(true))
     }
 
     /// Async form of [`Self::headless_compute`].
     #[cfg(feature = "compute")]
     pub async fn headless_compute_async() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("relic-headless-compute-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| RenderError::RequestDevice(e.to_string()))?;
-        Ok(Self {
-            adapter,
-            device,
-            queue,
-        })
+        Self::headless_with_async(GpuContextOptions::new().with_compute(true)).await
     }
 }
 

@@ -9,9 +9,9 @@ use relic_core::{
 };
 use relic_image::decode_ktx2;
 use relic_render::{
-    BlitPass, GpuContext, GpuTexture2D, GpuTextureDesc, MipGenerator, OffscreenTarget, Renderer,
-    TEXTURE_COMPRESSION_FEATURES, TargetFormats, supported_texture_compression,
-    supports_compressed_format,
+    BlitPass, GpuContext, GpuContextOptions, GpuTexture2D, GpuTextureDesc, MipGenerator,
+    OffscreenTarget, RenderStats, Renderer, TEXTURE_COMPRESSION_FEATURES, TargetFormats,
+    supported_texture_compression, supports_compressed_format,
 };
 
 /// A `320 × 180` sRGB BC3 file with nine zstd-compressed mip levels.
@@ -508,4 +508,134 @@ fn a_scene_renders_the_same_with_compressed_and_decoded_textures() {
         .map(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]))
         .collect();
     assert!(lumas.iter().max() > lumas.iter().min().map(|m| m + 200).as_ref());
+}
+
+fn context_with(options: GpuContextOptions) -> Option<GpuContext> {
+    match GpuContext::headless_with(options) {
+        Ok(gpu) => Some(gpu),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+#[test]
+fn compute_limits_and_texture_compression_combine_on_one_device() {
+    let options = GpuContextOptions::new()
+        .with_compute(true)
+        .with_texture_compression(true);
+    let Some(gpu) = context_with(options) else {
+        return;
+    };
+    // Compression: exactly the families the adapter offers, as when it is requested alone.
+    assert_eq!(
+        gpu.device.features(),
+        supported_texture_compression(&gpu.adapter)
+    );
+    // Compute: baseline WebGPU limits, above the downlevel ones the default context gets.
+    let baseline = wgpu::Limits::default();
+    let limits = gpu.device.limits();
+    assert!(
+        limits.max_storage_buffers_per_shader_stage
+            >= baseline.max_storage_buffers_per_shader_stage
+    );
+    assert!(
+        limits.max_compute_workgroups_per_dimension
+            >= baseline.max_compute_workgroups_per_dimension
+    );
+    assert!(limits.max_bind_groups >= baseline.max_bind_groups);
+    #[cfg(feature = "compute")]
+    assert!(relic_render::supports_compute(&gpu.device));
+}
+
+#[test]
+fn each_context_option_changes_only_what_it_names() {
+    let Some(plain) = context_with(GpuContextOptions::default()) else {
+        return;
+    };
+    let downlevel = wgpu::Limits::downlevel_defaults();
+    let storage_buffers =
+        |gpu: &GpuContext| gpu.device.limits().max_storage_buffers_per_shader_stage;
+    // No options is the portable baseline `GpuContext::headless()` promises.
+    assert_eq!(plain.device.features(), wgpu::Features::empty());
+    assert_eq!(
+        storage_buffers(&plain),
+        downlevel.max_storage_buffers_per_shader_stage
+    );
+    let Some(headless) = plain_gpu() else { return };
+    assert_eq!(headless.device.features(), wgpu::Features::empty());
+    assert_eq!(headless.device.limits(), plain.device.limits());
+
+    // Compute raises limits and requests no feature.
+    let Some(compute) = context_with(GpuContextOptions::new().with_compute(true)) else {
+        return;
+    };
+    assert_eq!(compute.device.features(), wgpu::Features::empty());
+    assert!(storage_buffers(&compute) > storage_buffers(&plain));
+
+    // Texture compression adds features and leaves the limits alone.
+    let Some(compressed) = compression_gpu() else {
+        return;
+    };
+    assert_eq!(compressed.device.limits(), plain.device.limits());
+    assert_eq!(
+        compressed.device.features(),
+        supported_texture_compression(&compressed.adapter)
+    );
+}
+
+/// Bytes of the poster's nine levels as BC3 blocks (16 bytes per `4 × 4` block) and as RGBA8.
+const POSTER_BC3_BYTES: u64 = 4845 * 16;
+const POSTER_RGBA8_BYTES: u64 = 76_763 * 4;
+/// Bytes of the single-level `4 × 4` RGBA8 texture drawn next to the poster.
+const SWATCH_BYTES: u64 = 4 * 4 * 4;
+
+/// Renders the poster (which carries BC3 levels) next to a plain RGBA8 texture.
+fn stats_of_a_mixed_scene(gpu: &GpuContext) -> RenderStats {
+    let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let swatch =
+        Texture2D::checkerboard(4, 2, 0xffffff, 0x202020).with_filter(TextureFilter::Nearest);
+    for (x, texture) in [(-1.0, poster()), (1.0, swatch)] {
+        let id = scene.add_texture(texture);
+        scene.add(
+            Mesh::new(
+                PlaneGeometry::new(1.5, 1.5),
+                StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 1.0).with_map(id),
+            )
+            .with_position(Vec3::new(x, 0.0, 0.0)),
+        );
+    }
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
+    let camera = PerspectiveCamera::new(0.9, 1.0, 0.1, 100.0)
+        .look_at(Vec3::new(0.0, 4.0, 4.0), Vec3::ZERO)
+        .into_camera();
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+    renderer.stats()
+}
+
+#[test]
+fn render_stats_count_compressed_textures_and_the_memory_they_save() {
+    // Without the opt-in both textures are RGBA8.
+    if let Some(plain) = plain_gpu() {
+        let stats = stats_of_a_mixed_scene(&plain);
+        assert_eq!(stats.cached_textures, 2);
+        assert_eq!(stats.compressed_textures, 0);
+        assert_eq!(stats.texture_bytes, POSTER_RGBA8_BYTES + SWATCH_BYTES);
+    }
+
+    let Some(gpu) = compression_gpu() else { return };
+    let stats = stats_of_a_mixed_scene(&gpu);
+    assert_eq!(stats.cached_textures, 2);
+    if supports_compressed_format(&gpu.device, CompressedFormat::Bc3) {
+        // Only the poster has blocks; the RGBA8 texture beside it is not counted.
+        assert_eq!(stats.compressed_textures, 1);
+        assert_eq!(stats.texture_bytes, POSTER_BC3_BYTES + SWATCH_BYTES);
+    } else {
+        eprintln!("adapter has no BC texture compression: expecting the RGBA8 fallback");
+        assert_eq!(stats.compressed_textures, 0);
+        assert_eq!(stats.texture_bytes, POSTER_RGBA8_BYTES + SWATCH_BYTES);
+    }
 }

@@ -80,8 +80,8 @@ pub use compute::{
 #[cfg(feature = "compute")]
 pub use context::supports_compute;
 pub use context::{
-    CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext, RenderError,
-    SceneUniforms, TargetFormats,
+    CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
+    GpuContextOptions, RenderError, SceneUniforms, TargetFormats,
 };
 pub use ibl::{
     DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,

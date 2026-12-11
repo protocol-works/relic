@@ -625,6 +625,10 @@ impl ViewportPool {
             total.lines = total.lines.saturating_add(s.lines);
             total.cached_batches = total.cached_batches.saturating_add(s.cached_batches);
             total.cached_textures = total.cached_textures.saturating_add(s.cached_textures);
+            total.compressed_textures = total
+                .compressed_textures
+                .saturating_add(s.compressed_textures);
+            total.texture_bytes = total.texture_bytes.saturating_add(s.texture_bytes);
         }
         total
     }
