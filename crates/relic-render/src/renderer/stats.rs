@@ -48,6 +48,31 @@ pub struct RenderStats {
 }
 
 impl Renderer {
+    /// Exact GPU draw, culling, LOD, triangle, light, particle, and cache statistics from the most
+    /// recently prepared frame.
+    #[inline]
+    pub fn stats(&self) -> RenderStats {
+        self.stats
+    }
+
+    /// Accumulates telemetry from zero-copy external GPU draws (such as opt-in WebGPU compute
+    /// `GpuParticleSystem` and `GpuSpringCloth`) into the current frame's [`RenderStats`].
+    #[inline]
+    pub fn add_external_stats(&mut self, draw_calls: u32, triangles: u64, particles: u32) {
+        self.stats.draw_calls = self.stats.draw_calls.saturating_add(draw_calls);
+        self.stats.triangles = self.stats.triangles.saturating_add(triangles);
+        self.stats.particles = self.stats.particles.saturating_add(particles);
+    }
+
+    /// Immediately frees transient GPU render targets (`ShadowAtlas` and `TransmissionGrabChain`).
+    ///
+    /// They are reallocated lazily on the next frame that actually renders shadows or
+    /// transmissive materials.
+    pub fn release_transient_targets(&mut self) {
+        self.shadow_atlas.release_atlas();
+        self.transmission_grab = None;
+    }
+
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
     pub fn shadow_count(&self) -> usize {
         self.shadow_count
