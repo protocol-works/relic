@@ -257,8 +257,13 @@ pub(crate) trait BodyArenaAccess {
 
 /// Pre-computes effective normal and tangent masses, restitution velocity biases, and warm-starts
 /// persistent contact impulses across all `manifolds` into `prepared` with zero heap allocations.
+///
+/// `fresh` says the manifolds were detected at the bodies' current positions. When they are
+/// reused from an earlier substep, each contact point is carried along with its bodies through
+/// its body-local anchors, so impulses keep acting where the surfaces touch.
 pub(crate) fn pre_step_contacts_into(
     manifolds: &[ContactManifold],
+    fresh: bool,
     warm_cache: &WarmStartCache,
     arena: &impl BodyArenaAccess,
     vel_bodies: &mut [SolverVelBody],
@@ -302,7 +307,12 @@ pub(crate) fn pre_step_contacts_into(
         let mut avb = vel_bodies[ib].ang_vel;
 
         for pt in m.points.iter().take(MAX_MANIFOLD_POINTS) {
-            let contact_world = 0.5 * (pt.world_a + pt.world_b);
+            let contact_world = if fresh {
+                0.5 * (pt.world_a + pt.world_b)
+            } else {
+                0.5 * ((ba.position + ba.rotation * pt.local_a)
+                    + (bb.position + bb.rotation * pt.local_b))
+            };
             let r_a = contact_world - ba.position;
             let r_b = contact_world - bb.position;
 

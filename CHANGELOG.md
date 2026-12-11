@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Physics Contacts Reused Within a Step
+
+- `relic-physics` (`PhysicsWorld::step`): contacts are detected in full at the start of each step,
+  and later substeps detect a body's contacts again only once it is about to have moved more than
+  a centimetre since they were last detected, reusing the rest (`bench_engine` 200-body world:
+  `846` → `763 us/step` median, `848` → `766` p90). A body that covers more than half a
+  centimetre per substep is still checked every substep, so a contact that begins mid-step goes
+  unseen for at most a centimetre plus one substep of travel. Geometry thinner than about a
+  centimetre can be passed at low speed where `EverySubstep` stops the body. Simulations stay
+  deterministic, but results differ from earlier versions.
+- `PhysicsWorld::contact_manifolds` can now return a manifold detected earlier in the step than
+  the last substep; its points then describe the bodies as they were when it was detected.
+- `ContactRefresh` (`PhysicsWorld::contact_refresh`, `with_contact_refresh`) selects the behaviour:
+  `MovedBodies` is the default, and `EverySubstep` restores the previous stepping bit for bit.
+- `bench_engine` reports the physics world under both settings.
+
 ### Changed — Clustered Light Culling
 
 - `relic-render`: forward shading no longer loops over every light for every fragment. Each frame

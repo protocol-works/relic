@@ -75,7 +75,7 @@ pub use joints::{DistanceJoint, HingeJoint, JointId};
 pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
 pub use solver::{POSITION_BETA, POSITION_SLOP};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};
-pub use world::PhysicsWorld;
+pub use world::{ContactRefresh, PhysicsWorld};
 
 /// Re-export of the math library used in this crate's public API.
 pub use relic_core::glam;
