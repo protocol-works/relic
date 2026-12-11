@@ -14,7 +14,7 @@ crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppE
 examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics) + `feature` scene registry
 examples/demo|geometry|hello|hero/  standalone winit / headless wgpu binaries
 examples/rune-embed/    isolated workspace hosting `rune-embed` (6 engine scenes + registry feature scenes) and `examples/minimal_view.rs`
-scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), check-hygiene.sh, check-rune-pins.sh
+scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), check-hygiene.sh, check-rune-pins.sh, web-build.sh
 ```
 
 - **`relic-core` and `relic-physics` never depend on `wgpu`, `winit`, `rune`, or any GPU/UI crate.**
@@ -41,6 +41,7 @@ cargo run -p relic-render --example bench_engine --features compute --release   
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/t0.png
 cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --snap target/t3.png --at 3.0
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
+just run-web                                                                    # build rune-embed for the browser (WebGPU), serve and open it (`scripts/web-build.sh`; deployed by `.github/workflows/pages.yml`)
 ```
 
 Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).

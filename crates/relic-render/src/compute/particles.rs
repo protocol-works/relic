@@ -371,7 +371,7 @@ fn rand01(state: ptr<function, u32>) -> f32 {
 }
 
 fn lattice_potential(cell: vec3<i32>) -> vec3<f32> {
-    let hx = u32(cell.x) * 73856093u ^ u32(cell.y) * 19349663u ^ u32(cell.z) * 83492791u;
+    let hx = (u32(cell.x) * 73856093u) ^ (u32(cell.y) * 19349663u) ^ (u32(cell.z) * 83492791u);
     let h0 = pcg_hash(hx);
     let h1 = pcg_hash(h0 ^ 0x9e3779b9u);
     let h2 = pcg_hash(h1 ^ 0x85ebca6bu);

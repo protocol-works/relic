@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Relic × Rune 3D Studio: a Rust wgpu renderer and physics engine embedded zero-copy in a Rune UI, running in the browser on WebGPU.">
+<title>Relic × Rune — 3D Studio</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; background: #050507; color: #e8e6e1; }
+  #status { position: fixed; inset: 0; display: grid; place-content: center; gap: 12px; padding: 24px; font: 16px/1.5 system-ui, sans-serif; text-align: center; }
+  #status h1 { margin: 0; font-size: 20px; font-weight: 600; color: #ffcb52; }
+  #status p { margin: 0; max-width: 34em; color: #b9b6ae; }
+  #status a { color: #ffcb52; }
+  /* Shown over the running app when the GPU is lost after start-up. */
+  #status.over { z-index: 10; background: rgba(5, 5, 7, 0.92); }
+</style>
+<div id="status" role="status"><h1>Relic × Rune</h1><p>Loading the 3D studio…</p></div>
+<script type="module">
+const status = document.querySelector('#status');
+const repo = 'https://github.com/protocol-works/relic';
+
+function explain(title, detail, over = false) {
+    const box = over && !document.body.contains(status) ? document.body.appendChild(status) : status;
+    box.classList.toggle('over', over);
+    box.replaceChildren();
+    box.append(Object.assign(document.createElement('h1'), { textContent: title }));
+    box.append(Object.assign(document.createElement('p'), { textContent: detail }));
+    const more = document.createElement('p');
+    more.append('Screenshots and the native build are in the ', Object.assign(document.createElement('a'), { href: repo, textContent: 'Relic repository' }), '.');
+    box.append(more);
+}
+
+const needsWebGpu = 'This demo renders with WebGPU. Try a current Chrome, Edge or Safari, or enable WebGPU in your browser settings.';
+
+// Rune reports a GPU it could not start, or lost for good, on its canvas; the event bubbles.
+addEventListener('runegpufallback', () => explain('The GPU is unavailable', needsWebGpu, true));
+
+// Ask for an adapter before fetching several megabytes of wasm that could not draw anyway.
+const adapter = navigator.gpu ? await navigator.gpu.requestAdapter().catch(() => null) : null;
+if (!adapter) {
+    explain('WebGPU is not available', needsWebGpu);
+} else {
+    try {
+        const { default: init } = await import('./app.js');
+        await init();
+        if (!status.classList.contains('over')) status.remove();
+    } catch (error) {
+        console.error(error);
+        explain('The studio failed to start', String(error));
+    }
+}
+</script>
+</html>

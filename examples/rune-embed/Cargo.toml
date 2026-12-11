@@ -15,7 +15,12 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 relic = { path = "../../crates/relic", features = ["compute"] }
 relic-example-scenes = { path = "../scenes" }
 relic-rune = { path = "../../crates/relic-rune", features = ["tooling"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c", features = ["tooling", "native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c", features = ["tooling"] }
+
+# Native Open / Save panels are desktop-only: Rune rejects `native-file-dialog` on wasm32, where the
+# feature scenes' import / export buttons report "no dialog" instead.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c", features = ["native-file-dialog"] }
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }

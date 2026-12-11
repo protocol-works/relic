@@ -118,8 +118,28 @@ the text for a text field, and a path for a file button. For example
 `--scene text --set "text=Hello" --set depth=0.5`, or
 `--scene gltf-export --set export=scene.glb` to write the export without a dialog. The glTF Export
 scene's **Export file…** and **Import .glb / .gltf…** buttons use the system file dialogs (Rune's
-`native-file-dialog` feature).
+`native-file-dialog` feature, enabled on desktop only; the browser build reports that no dialog is
+available).
 
 Lettering (the Text scene and the glTF Export captions) needs a TrueType font, and the repository
 ships none: pass `--font FONT.ttf`, or the first common system font found is used. Without one
 those scenes show no lettering.
+
+## Browser build (WebGPU) & GitHub Pages
+
+The same studio runs in the browser through Rune's experimental web target: one `wasm32` module
+drawing with WebGPU, served as plain static files.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked   # the wasm-bindgen version in Cargo.lock
+just run-web                                                # build, serve on http://localhost:8000 and open it
+just run-web --dev                                          # faster, larger debug build (`PORT=9000` picks the port)
+just build-web                                          # build only (`./scripts/web-build.sh`, needs Python 3.11+)
+```
+
+`scripts/web-build.sh [OUT_DIR] [--dev | --opt | --names]` runs the `scripts/web-build.sh` of the
+pinned Rune revision and adds [`web/index.html`](web/index.html), which asks for a WebGPU adapter
+before fetching the wasm and explains a missing one. `.github/workflows/pages.yml` builds the site
+on every push and pull request and deploys `main` to GitHub Pages (enable **Settings → Pages →
+Source: GitHub Actions** once). The page needs WebGPU: a current Chrome, Edge or Safari.
