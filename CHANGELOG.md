@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `wgpu::Features::empty()`.
   - `ContactShadowConfig` (`with_contact_shadows`): a short screen-space depth raymarch toward the
     key light for the crevice shadows a shadow-map texel misses. `Renderer` supplies the scene's
-    primary directional light; standalone composers call `set_contact_shadow_light`.
+    primary directional light unless its intensity is zero; standalone composers call
+    `set_contact_shadow_light`.
   - `SsrConfig` (`with_ssr`): Hi-Z raymarched reflections, blurred by roughness through an HDR
     color pyramid and faded to the existing image-based specular at screen edges and above
     `max_roughness`. Receivers are opaque instanced meshes (`SsrSurfacePipeline` prepass, using
@@ -26,9 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     background onto in-focus foreground.
   - `SmaaConfig` (`with_smaa`): SMAA 1× (luma edges, analytic coverage weights, neighborhood
     blend) replacing FXAA while enabled. Diagonal and corner pattern refinement is not included.
-- `PostProcessConfig` has four new public fields (`contact_shadows`, `ssr`, `bokeh`, `smaa`); code
-  building it with a struct literal must add them or switch to `PostProcessConfig::new()`.
 - `examples/demo`: `--contact-shadows`, `--ssr`, `--bokeh FOCUS_DISTANCE` and `--smaa`.
+
+### Changed — `PostProcessConfig` Fields (Breaking)
+
+- `PostProcessConfig` has four new public fields (`contact_shadows`, `ssr`, `bokeh`, `smaa`); code
+  building it with a struct literal must add them or switch to `PostProcessConfig::new()` and the
+  `with_*` builders.
 
 ### Added — Browser (WebGPU) Build & GitHub Pages
 

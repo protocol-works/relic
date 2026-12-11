@@ -6,6 +6,13 @@ use relic_core::{Camera, Scene};
 use super::Renderer;
 use crate::post::EffectComposer;
 
+/// Direction toward the light that casts contact shadows: the scene's directional light, or
+/// `None` when it adds no radiance and so casts no shadow.
+pub(super) fn contact_shadow_light(scene: &Scene) -> Option<glam::Vec3> {
+    let light = &scene.directional_light;
+    (light.intensity > 0.0).then_some(light.direction)
+}
+
 impl Renderer {
     pub(super) fn encode_outline_mask_if_needed(
         &self,

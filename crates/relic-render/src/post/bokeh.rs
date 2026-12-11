@@ -22,12 +22,14 @@ pub struct BokehConfig {
     /// Whether the depth-of-field passes execute each frame.
     pub enabled: bool,
     /// Distance from the camera to the plane of perfect focus, in world units (default `5.0`).
+    /// The lens model treats one world unit as one meter.
     pub focus_distance: f32,
     /// Lens focal length in millimeters (default `50.0`).
     pub focal_length: f32,
     /// Aperture f-number; smaller values blur more (default `2.8`).
     pub aperture_fstop: f32,
-    /// Largest blur radius as a fraction of the viewport height (default `0.015`).
+    /// Largest blur radius as a fraction of the viewport height (default `0.015`). The radius
+    /// never exceeds `32` pixels, which bounds the cost of the blur on tall viewports.
     pub max_blur: f32,
 }
 
@@ -105,7 +107,8 @@ impl BokehConfig {
 
     /// Thin-lens circle-of-confusion radius in pixels for a surface `distance` world units from
     /// the camera on a viewport `viewport_height` pixels tall. Negative in front of the focus
-    /// plane, positive behind it, and clamped to the [`Self::max_blur`] radius.
+    /// plane, positive behind it, and clamped to the [`Self::max_blur`] radius and its pixel cap.
+    /// `distance` is in world units, read as meters.
     #[must_use]
     pub fn coc_radius_px(&self, distance: f32, viewport_height: f32) -> f32 {
         let max_px = self.max_blur_px(viewport_height);

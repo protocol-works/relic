@@ -311,7 +311,8 @@ fn fs_ssr(in: FsOut) -> @location(0) vec4<f32> {
     let ndv = clamp(dot(n, -v), 0.0, 1.0);
     let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
     let weight = confidence * u.params.z;
-    // The reflection replaces the share of the pixel that was image-based specular.
+    // The reflection takes a Fresnel-sized share of the finished pixel. The pass cannot tell
+    // image-based specular from direct light or emission, so all of them give up that share.
     let replaced = weight * dot(fresnel, vec3<f32>(1.0 / 3.0));
     return vec4<f32>(base.rgb * (1.0 - replaced) + reflected * fresnel * weight, base.a);
 }

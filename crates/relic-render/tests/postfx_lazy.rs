@@ -9,8 +9,8 @@ use relic_core::{
     Scene, StandardMaterial,
 };
 use relic_render::{
-    BokehConfig, ContactShadowConfig, EffectComposer, GpuContext, OffscreenTarget,
-    PostProcessConfig, Renderer, SmaaConfig, SsrConfig, TargetFormats,
+    BokehConfig, ContactShadowConfig, EffectComposer, GpuContext, InstanceData, InstancedMeshPass,
+    Lighting, OffscreenTarget, PostProcessConfig, Renderer, SmaaConfig, SsrConfig, TargetFormats,
 };
 
 const W: u32 = 256;
@@ -72,6 +72,16 @@ impl Frame {
 
     fn luma(&self, x: u32, y: u32) -> f32 {
         luma(self.px(x, y))
+    }
+
+    /// Largest per-channel difference to `other` over the whole frame, in 8-bit steps.
+    fn max_diff(&self, other: &Frame) -> u8 {
+        self.rgba
+            .iter()
+            .zip(&other.rgba)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Sum of squared horizontal luma steps inside a pixel rectangle: high for crisp edges,
@@ -194,11 +204,7 @@ fn lazy_stages_allocate_nothing_until_enabled_and_free_everything_when_disabled(
     assert!(!rig.composer.has_smaa_attachments());
     assert!(!rig.composer.needs_scene_depth());
 
-    let all = PostProcessConfig::new()
-        .with_contact_shadows(ContactShadowConfig::new())
-        .with_ssr(SsrConfig::new())
-        .with_bokeh(BokehConfig::new())
-        .with_smaa(SmaaConfig::new());
+    let all = all_stages();
     rig.render(&scene, &cam, all);
     assert!(rig.composer.has_lazy_stage_pipelines());
     assert!(rig.composer.has_contact_shadow_attachments());
@@ -235,8 +241,28 @@ fn lazy_stages_allocate_nothing_until_enabled_and_free_everything_when_disabled(
         assert_eq!(rig.composer.has_smaa_attachments(), smaa);
     }
     assert_eq!(rig.composer.estimated_post_attachment_bytes(), baseline);
+}
 
-    // Resizing while enabled reallocates at the new size and still renders.
+/// Every stage on at once.
+fn all_stages() -> PostProcessConfig {
+    PostProcessConfig::new()
+        .with_contact_shadows(ContactShadowConfig::new())
+        .with_ssr(SsrConfig::new())
+        .with_bokeh(BokehConfig::new())
+        .with_smaa(SmaaConfig::new())
+}
+
+#[test]
+fn resizing_with_stages_enabled_reallocates_them_at_the_new_size() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu, 4);
+    let scene = floor_and_box(
+        StandardMaterial::metal_hex(0xffffff, 0.1),
+        StandardMaterial::ceramic(),
+    );
+    let cam = camera();
+    let all = all_stages();
+
     rig.render(&scene, &cam, all);
     let big = rig.composer.estimated_post_attachment_bytes();
     rig.composer.ensure_size(&rig.gpu.device, W / 2, H / 2);
@@ -244,6 +270,222 @@ fn lazy_stages_allocate_nothing_until_enabled_and_free_everything_when_disabled(
     rig.composer.ensure_size(&rig.gpu.device, W, H);
     rig.render(&scene, &cam, all);
     assert_eq!(rig.composer.estimated_post_attachment_bytes(), big);
+}
+
+/// A host such as an embedded viewport re-applies its config every frame. That must not free
+/// anything a running stage still reads, or the stage reallocates screen-sized targets per frame.
+#[test]
+fn reapplying_an_unchanged_config_frees_nothing() {
+    let Some(gpu) = gpu() else { return };
+    let scene = floor_and_box(
+        StandardMaterial::metal_hex(0xffffff, 0.1),
+        StandardMaterial::ceramic(),
+    );
+    let cam = camera();
+    let configs = [
+        ("smaa without fxaa", bare().with_smaa(SmaaConfig::new())),
+        ("every stage", all_stages()),
+    ];
+    for (label, config) in configs {
+        let mut rig = Rig::new(&gpu, 4);
+        rig.render(&scene, &cam, config);
+        let rendered = rig.composer.estimated_post_attachment_bytes();
+        rig.composer.set_config(config);
+        assert_eq!(
+            rig.composer.estimated_post_attachment_bytes(),
+            rendered,
+            "{label}: re-applying the same config must keep every attachment"
+        );
+    }
+}
+
+/// Turning a stage off and on again with no frame in between frees and reallocates its output.
+/// Everything downstream must follow the new output instead of showing the last frame forever.
+#[test]
+fn a_stage_toggled_off_and_on_between_frames_keeps_showing_new_frames() {
+    let Some(gpu) = gpu() else { return };
+    let cam = camera();
+    // The glowing box gives bloom a halo that would linger if bloom kept reading the old output.
+    let bright = floor_and_box(
+        StandardMaterial::dielectric_hex(0xd0d0d0, 0.9),
+        StandardMaterial::emissive_hex(0xffffff, 6.0),
+    );
+    let dark = floor_and_box(
+        StandardMaterial::dielectric_hex(0x181818, 0.9),
+        StandardMaterial::ceramic(),
+    );
+    let open_floor = Vec3::new(2.0, 0.0, 0.5);
+    let stages = [
+        (
+            "contact shadows",
+            bare().with_contact_shadows(ContactShadowConfig::new()),
+        ),
+        ("ssr", bare().with_ssr(SsrConfig::new())),
+        ("bokeh", bare().with_bokeh(BokehConfig::new())),
+        (
+            "bokeh feeding bloom",
+            PostProcessConfig::new()
+                .without_ssao()
+                .without_fxaa()
+                .with_bokeh(BokehConfig::new()),
+        ),
+    ];
+    for (label, on) in stages {
+        let mut fresh = Rig::new(&gpu, 1);
+        let expected = fresh.render(&dark, &cam, on);
+
+        let mut rig = Rig::new(&gpu, 1);
+        let before = luma(rig.render(&bright, &cam, on).at(&cam, open_floor, 2));
+        // Only the stage goes off, so bloom keeps its targets across the toggle.
+        rig.composer.set_config(
+            on.with_contact_shadows(ContactShadowConfig::disabled())
+                .with_ssr(SsrConfig::disabled())
+                .with_bokeh(BokehConfig::disabled()),
+        );
+        let toggled = rig.render(&dark, &cam, on);
+        let after = luma(toggled.at(&cam, open_floor, 2));
+        assert!(
+            after + 40.0 < before,
+            "{label}: the darker floor must reach the screen: before={before:.1}, after={after:.1}"
+        );
+        let diff = toggled.max_diff(&expected);
+        assert!(
+            diff <= 1,
+            "{label}: nothing of the earlier frame may remain, max diff {diff}"
+        );
+    }
+}
+
+/// With SSR or bokeh running, ambient occlusion moves from the tone-mapping composite into the
+/// HDR chain. It must darken creases once, not once in each place.
+#[test]
+fn ambient_occlusion_is_applied_once_when_the_hdr_chain_takes_it_over() {
+    let Some(gpu) = gpu() else { return };
+    let cam = camera();
+    let scene = floor_and_box(
+        StandardMaterial::dielectric_hex(0xd0d0d0, 0.9),
+        StandardMaterial::ceramic(),
+    );
+    let ssao = PostProcessConfig::new().without_bloom().without_fxaa();
+    // An aperture this small keeps the whole scene in focus, so bokeh only moves the AO.
+    let pinhole = BokehConfig::new()
+        .with_focus_distance(4.0)
+        .with_aperture_fstop(512.0);
+    for samples in [1, 4] {
+        let mut rig = Rig::new(&gpu, samples);
+        let plain = rig.render(&scene, &cam, bare());
+        let composite_ao = rig.render(&scene, &cam, ssao);
+        let chain_ao = rig.render(&scene, &cam, ssao.with_bokeh(pinhole));
+        assert!(
+            composite_ao.max_diff(&plain) > 12,
+            "{samples}x: SSAO must darken the crease under the box for this test to mean anything"
+        );
+        let diff = chain_ao.max_diff(&composite_ao);
+        assert!(
+            diff <= 3,
+            "{samples}x: AO folded into the chain must match AO in the composite, max diff {diff}"
+        );
+    }
+}
+
+/// Changing the sample count swaps every stage between its 1x and multisampled depth path.
+#[test]
+fn switching_sample_count_with_stages_enabled_matches_a_fresh_composer() {
+    let Some(gpu) = gpu() else { return };
+    let cam = camera();
+    let scene = with_small_block(floor_and_box(
+        StandardMaterial::metal_hex(0xffffff, 0.1),
+        StandardMaterial::emissive_hex(0xff2010, 1.6),
+    ));
+    let config = all_stages();
+
+    let mut fresh = Rig::new(&gpu, 1);
+    let expected = fresh.render(&scene, &cam, config);
+
+    let mut rig = Rig::new(&gpu, 4);
+    rig.render(&scene, &cam, config);
+    assert!(rig.composer.set_samples(&rig.gpu.device, 1));
+    let switched = rig.render(&scene, &cam, config);
+    let diff = switched.max_diff(&expected);
+    assert!(
+        diff <= 1,
+        "a composer switched from 4x to 1x must render like a 1x composer, max diff {diff}"
+    );
+}
+
+/// A composer driven without [`Renderer`] gets neither a key light nor the SSR surface prepass.
+/// Contact shadows and reflections then have nothing to work from and must stay out of the frame.
+#[test]
+fn stages_without_their_inputs_allocate_nothing_and_leave_the_frame_alone() {
+    let Some(gpu) = gpu() else { return };
+    let output = OffscreenTarget::new(
+        &gpu.device,
+        W,
+        H,
+        TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        },
+    );
+    let cam = camera();
+    let mut composer = EffectComposer::with_config(&gpu.device, W, H, 1, bare());
+    let mut boxes = InstancedMeshPass::boxes(&gpu.device, composer.hdr_formats(), 1);
+    let instance = [InstanceData::box_at(
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::ONE,
+        Quat::IDENTITY,
+        [0.8, 0.4, 0.2],
+    )];
+    boxes.upload(&gpu.queue, &cam, &Lighting::default(), &instance);
+
+    let render = |composer: &mut EffectComposer| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = composer.begin_hdr(&mut encoder, wgpu::Color::BLACK);
+            boxes.draw(&mut pass);
+        }
+        composer.encode_post(&gpu.device, &gpu.queue, &mut encoder, &cam, &output);
+        gpu.queue.submit([encoder.finish()]);
+        Frame {
+            rgba: output.read_rgba(&gpu.device, &gpu.queue).expect("readback"),
+        }
+    };
+
+    let plain = render(&mut composer);
+    composer.set_config(
+        bare()
+            .with_contact_shadows(ContactShadowConfig::new())
+            .with_ssr(SsrConfig::new()),
+    );
+    let with_stages = render(&mut composer);
+    assert!(!composer.has_contact_shadow_attachments());
+    assert!(!composer.has_ssr_attachments());
+    assert_eq!(with_stages.max_diff(&plain), 0);
+}
+
+/// Contact shadows trace toward the scene's directional light. A light that adds no radiance
+/// casts no shadow, so the stage must not darken anything or keep depth alive for it.
+#[test]
+fn contact_shadows_stay_idle_when_the_directional_light_is_off() {
+    let Some(gpu) = gpu() else { return };
+    let cam = camera();
+    let mut scene = with_small_block(floor_and_box(
+        StandardMaterial::dielectric_hex(0x9a9a9a, 0.9),
+        StandardMaterial::ceramic(),
+    ))
+    .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    scene.directional_light.intensity = 0.0;
+
+    let mut rig = Rig::new(&gpu, 1);
+    let off = rig.render(&scene, &cam, bare());
+    let on = rig.render(
+        &scene,
+        &cam,
+        bare().with_contact_shadows(ContactShadowConfig::new()),
+    );
+    assert!(!rig.composer.has_contact_shadow_attachments());
+    assert!(!rig.composer.needs_scene_depth());
+    assert_eq!(on.max_diff(&off), 0);
 }
 
 #[test]

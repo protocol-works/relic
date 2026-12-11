@@ -31,6 +31,10 @@ const MAX_HIZ_LEVELS: u32 = 7;
 const MAX_PYRAMID_LEVELS: u32 = 5;
 
 /// Screen-space reflection settings for [`super::EffectComposer`].
+///
+/// Where a reflection is found, it is blended over the finished HDR color of the pixel by the
+/// surface's Fresnel reflectance. That dims the whole pixel by the same share, including its
+/// direct lighting and emission, not only the image-based reflection it stands in for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SsrConfig {
     /// Whether the reflection passes execute each frame.

@@ -164,19 +164,23 @@ impl EffectComposer {
         let cfg = self.config;
         let ssao = cfg.ssao.enabled && cfg.ssao.intensity > 0.0;
         let hdr_reader = cfg.ssr.active() || cfg.bokeh.active();
+        let mut chain_freed = false;
         if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
         {
+            chain_freed |= stage.has_attachments();
             stage.release();
         }
         if !cfg.ssr.active()
             && let Some(stage) = &mut self.lazy.ssr
         {
+            chain_freed |= stage.has_attachments();
             stage.release();
         }
         if !cfg.bokeh.active()
             && let Some(stage) = &mut self.lazy.bokeh
         {
+            chain_freed |= stage.has_attachments();
             stage.release();
         }
         if !cfg.smaa.enabled
@@ -184,6 +188,9 @@ impl EffectComposer {
         {
             stage.release();
         }
+        // The stage may be re-enabled before the next frame and allocate a new output while the
+        // set of running stages looks unchanged, so every reader of the chain must rebind.
+        self.lazy.dirty |= chain_freed;
     }
 
     /// Decides which HDR chain stages run this frame and allocates their targets and bind

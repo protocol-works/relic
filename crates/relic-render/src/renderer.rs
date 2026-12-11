@@ -2805,8 +2805,8 @@ impl Renderer {
 
     /// Renders `scene` into `composer.hdr_target()` in linear HDR mode (`hdr_output = true`),
     /// stamps any visible [`Scene::outlined_nodes`] into `composer`'s silhouette mask, and
-    /// executes `composer`'s SSAO, dual-filter HDR Bloom, Tone-Mapping, FXAA, and selection
-    /// outline passes into `output_target` on `encoder`.
+    /// executes `composer`'s SSAO, bloom, tone-mapping, anti-aliasing, selection outline, and
+    /// enabled opt-in stages into `output_target` on `encoder`.
     pub fn encode_with_composer(
         &mut self,
         composer: &mut EffectComposer,
@@ -2847,7 +2847,7 @@ impl Renderer {
         let cfg = *composer.config();
         let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
         let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
-        composer.set_contact_shadow_light(Some(scene.directional_light.direction));
+        composer.set_contact_shadow_light(postfx::contact_shadow_light(scene));
         let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;

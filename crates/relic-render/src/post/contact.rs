@@ -21,8 +21,12 @@ pub const MAX_CONTACT_SHADOW_STEPS: u32 = 64;
 /// Screen-space contact shadow settings for [`super::EffectComposer`].
 ///
 /// The pass needs the key light direction: [`crate::Renderer`] supplies the scene's primary
-/// directional light automatically; standalone composers call
-/// [`super::EffectComposer::set_contact_shadow_light`].
+/// directional light automatically, unless that light's intensity is zero; standalone composers
+/// call [`super::EffectComposer::set_contact_shadow_light`]. Without a direction the pass does
+/// not run.
+///
+/// The shadow darkens the finished HDR color of a pixel, so it also dims ambient light, other
+/// lights, and regions the shadow map already shadowed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactShadowConfig {
     /// Whether the contact-shadow raymarch executes each frame.

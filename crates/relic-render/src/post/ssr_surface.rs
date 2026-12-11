@@ -10,7 +10,7 @@ use relic_core::Camera;
 use super::ssr_wgsl::SSR_SURFACE_WGSL;
 use super::stage::{buffer_entry, uniform_buffer};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
-use crate::mesh::{GpuVertex, InstanceData, InstancedMeshPass};
+use crate::mesh::{GpuVertex, INSTANCE_ATTRS, InstanceData, InstancedMeshPass};
 
 /// Color format of the SSR surface prepass normal + roughness target.
 pub(super) const SURFACE_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -26,13 +26,10 @@ struct SurfaceCameraUniforms {
 
 const SURFACE_VERTEX_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
-const SURFACE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    3 => Float32x4,
-    4 => Float32x4,
-    5 => Float32x4,
-    6 => Float32x4,
-    7 => Float32x4
-];
+/// The prepass shader reads the first five [`InstanceData`] attributes (locations 3-7: position,
+/// scale, rotation, color / metallic, material). Slicing the shared table keeps their formats and
+/// offsets identical to the main pass; the count must match `SSR_SURFACE_WGSL`'s vertex inputs.
+const SURFACE_INSTANCE_ATTR_COUNT: usize = 5;
 
 /// Surface prepass pipeline stamping instanced `(GpuVertex, InstanceData)` meshes into
 /// [`super::EffectComposer::begin_ssr_surface`]: view-space normal + roughness and specular color.
@@ -68,7 +65,7 @@ impl SsrSurfacePipeline {
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<InstanceData>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &SURFACE_INSTANCE_ATTRS,
+                attributes: &INSTANCE_ATTRS[..SURFACE_INSTANCE_ATTR_COUNT],
             }),
         ];
         let targets = [SURFACE_NORMAL_FORMAT, SURFACE_SPECULAR_FORMAT].map(|format| {

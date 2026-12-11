@@ -667,8 +667,8 @@ fn create_fullscreen_pipeline(
 }
 
 /// Multi-stage HDR post-processing pipeline owning an `Rgba16Float` + `Depth32Float` scene
-/// [`OffscreenTarget`] and executing SSAO, dual-filter HDR Bloom, ACES / AgX / Reinhard tone
-/// mapping, and FXAA 3.11 anti-aliasing into any output target or swapchain view.
+/// [`OffscreenTarget`]: SSAO, dual-filter bloom, ACES / AgX / Reinhard tone mapping and FXAA into
+/// any output target or swapchain view, plus the opt-in stages of [`PostProcessConfig`].
 #[derive(Debug)]
 pub struct EffectComposer {
     device: wgpu::Device,
@@ -1481,7 +1481,7 @@ impl EffectComposer {
         {
             self.attachments.composite_bg_dirty = true;
         }
-        if !config.fxaa {
+        if !(config.fxaa || config.smaa.enabled) {
             self.attachments.fxaa = None;
         }
         if !(config.outline.enabled && config.outline.thickness_px > 0.0) {
@@ -1501,7 +1501,7 @@ impl EffectComposer {
         true
     }
 
-    /// Releases screen-sized HDR, SSAO, Bloom, FXAA, and outline offscreen textures down to a
+    /// Releases screen-sized HDR, SSAO, Bloom, FXAA, outline, and opt-in stage textures down to a
     /// minimal `1 × 1` placeholder while keeping all compiled [`wgpu::RenderPipeline`]s, shader
     /// modules, layouts, samplers, and uniform buffers warm for zero-stall resizing on the next
     /// [`Self::ensure_size`].
