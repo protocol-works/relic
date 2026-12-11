@@ -1,6 +1,7 @@
 //! Zero-compute Dual-Tile 16-Bit Vertex Animation Texture (VAT) + Separable Catmull-Rom Bicubic
 //! Surface + Analytical Tangent-Derivative WGSL shaders (`wgpu::Features::empty()`).
 
+use crate::light_clusters::LIGHT_CLUSTER_WGSL;
 use crate::mesh::wgsl::{MESH_COMMON_HEADER_WGSL, MESH_FRAGMENT_WGSL};
 
 const VAT_BICUBIC_CORE_WGSL: &str = r#"
@@ -224,7 +225,7 @@ fn fs_outline_mask() -> @location(0) vec4<f32> {
 
 pub(super) fn build_vat_pbr_wgsl() -> String {
     format!(
-        "{MESH_COMMON_HEADER_WGSL}\n{VAT_BICUBIC_CORE_WGSL}\n{VAT_MAIN_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}"
+        "{MESH_COMMON_HEADER_WGSL}\n{VAT_BICUBIC_CORE_WGSL}\n{VAT_MAIN_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}\n{LIGHT_CLUSTER_WGSL}"
     )
 }
 

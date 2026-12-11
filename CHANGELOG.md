@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Clustered Light Culling
+
+- `relic-render`: forward shading no longer loops over every light for every fragment. Each frame
+  the renderer bins the range sphere of every point and spot light with a cutoff range into screen
+  tiles and view-depth slices on the CPU, uploads the per-cluster light masks as a small
+  `Rgba32Uint` texture, and the mesh, skinned and VAT fragment shaders visit only the lights of
+  their cluster. Directional, hemisphere and unbounded lights still reach every fragment, and the
+  image is unchanged. It needs no optional `wgpu` feature, storage buffer or compute shader, and
+  the masks are rebuilt only when the camera or the lights change.
+  `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5): median `36.8` to `25.8`
+  ms/frame, p90 `38.3` to `26.9`.
+- `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
+  pass always shade unculled.
+
 ### Added — Browser (WebGPU) Build & GitHub Pages
 
 - `examples/rune-embed` builds for `wasm32-unknown-unknown` and runs all twelve studio scenes in the

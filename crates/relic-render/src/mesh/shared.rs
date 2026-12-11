@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::ibl::{DummyIbl, sampled_cube_entry};
+use crate::light_clusters::{cluster_texture_entry, create_cluster_texture};
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
 };
@@ -23,6 +24,8 @@ pub(crate) struct SharedMeshResources {
     dummy_shadow_view: wgpu::TextureView,
     dummy_shadow_sampler: wgpu::Sampler,
     dummy_shadow_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
+    _dummy_clusters_texture: wgpu::Texture,
+    dummy_clusters_view: wgpu::TextureView,
     layout: wgpu::PipelineLayout,
     shader: OnceLock<wgpu::ShaderModule>,
 }
@@ -59,6 +62,7 @@ impl SharedMeshResources {
                 sampled_cube_entry(5),
                 sampled_texture_entry(6),
                 sampled_texture_entry(7),
+                cluster_texture_entry(8),
             ],
         });
         let defaults = DefaultTextures::from_device(device);
@@ -79,6 +83,8 @@ impl SharedMeshResources {
             "relic-mesh-dummy-shadow-clear",
         );
 
+        let (dummy_clusters_texture, dummy_clusters_view) = create_cluster_texture(device, 1, 1);
+
         Self {
             device: device.clone(),
             scene_bgl,
@@ -88,6 +94,8 @@ impl SharedMeshResources {
             dummy_shadow_view,
             dummy_shadow_sampler,
             dummy_shadow_init_cmd: Mutex::new(Some(init_enc.finish())),
+            _dummy_clusters_texture: dummy_clusters_texture,
+            dummy_clusters_view,
             layout,
             shader: OnceLock::new(),
         }
@@ -95,6 +103,11 @@ impl SharedMeshResources {
 
     pub(crate) fn dummy_ibl(&self) -> &DummyIbl {
         self.dummy_ibl.get_or_init(|| DummyIbl::new(&self.device))
+    }
+
+    /// Placeholder cluster-mask view for passes that visit every light.
+    pub(crate) fn dummy_clusters_view(&self) -> &wgpu::TextureView {
+        &self.dummy_clusters_view
     }
 
     pub(crate) fn create_default_scene_bg(
@@ -138,6 +151,10 @@ impl SharedMeshResources {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
                 },
             ],
         })

@@ -26,6 +26,8 @@ struct Uniforms {
     ibl_params: vec4<f32>,
     csm_splits: vec4<f32>,
     camera_forward: vec4<f32>,
+    light_grid: vec4<f32>,
+    light_slices: vec4<f32>,
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
 };
@@ -498,7 +500,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var found_dir = false;
 
         let light_count = min(u32(u.counts.x), 128u);
-        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
+        var cluster_lights = light_cluster_mask(in.clip_pos.xy, in.world_pos);
+        loop {
+            let i = pop_cluster_light(&cluster_lights);
+            if i >= light_count {
+                break;
+            }
             let pos_kind = u.lights[i].pos_kind;
             let kind = pos_kind.w;
 
@@ -756,43 +763,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 }
 "#;
 
-pub(super) const SKINNED_SHADOW_WGSL: &str = r#"
-struct LightUniforms {
-    view_proj: mat4x4<f32>,
-};
-
-struct SkinnedDrawUniforms {
-    joints: array<mat4x4<f32>, 64>,
-    color_metallic: vec4<f32>,
-    material_params: vec4<f32>,
-    emissive_fog_shadow: vec4<f32>,
-    uv_transform: vec4<f32>,
-    physical_params: vec4<f32>,
-    sheen_params: vec4<f32>,
-    extra_params: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> light: LightUniforms;
-@group(1) @binding(0) var<uniform> skin: SkinnedDrawUniforms;
-
-struct VertIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) joints: vec4<u32>,
-    @location(4) weights: vec4<f32>,
-};
-
-@vertex
-fn vs_shadow(v: VertIn) -> @builtin(position) vec4<f32> {
-    let j = min(v.joints, vec4<u32>(63u));
-    let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
-    let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), v.weights / w_sum, w_sum > 1e-6);
-    let skin_mat = w.x * skin.joints[j.x]
-        + w.y * skin.joints[j.y]
-        + w.z * skin.joints[j.z]
-        + w.w * skin.joints[j.w];
-    let world_pos = (skin_mat * vec4<f32>(v.pos, 1.0)).xyz;
-    return light.view_proj * vec4<f32>(world_pos, 1.0);
+/// The lit skinned shader with the shared cluster-mask lookup appended.
+pub(super) fn build_skinned_wgsl() -> String {
+    format!(
+        "{SKINNED_WGSL}\n{}",
+        crate::light_clusters::LIGHT_CLUSTER_WGSL
+    )
 }
-"#;

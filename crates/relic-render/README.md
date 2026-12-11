@@ -5,8 +5,8 @@ request `wgpu::Features::empty()` and use only uniform buffers, so they run on M
 and WebGPU, with `#![forbid(unsafe_code)]`.
 
 - **`Renderer`:** draws a `relic_core::Scene` with hardware-instanced batching, frustum culling,
-  `Lod` selection, PBR lighting, skinned meshes and screen-space refraction. `RenderStats` reports
-  each frame.
+  `Lod` selection, PBR lighting with clustered light culling, skinned meshes and screen-space
+  refraction. `RenderStats` reports each frame.
 - **`EmbeddedViewport` and `ViewportPool`:** offscreen 3D viewports that blit into a host's own
   render pass with no pixel readback, for windows and UI compositors.
 - **Shadows:** one PCF atlas for cascaded directional, spot and six-face point-light shadows,

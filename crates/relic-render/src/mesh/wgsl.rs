@@ -2,6 +2,8 @@
 //! screen-space refractive transmission, split-sum IBL) + 16-tile 9-tap PCF CSM/point/spot shadow
 //! WGSL shader modules for [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
 
+use crate::light_clusters::LIGHT_CLUSTER_WGSL;
+
 pub(crate) const MESH_COMMON_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -28,6 +30,8 @@ struct Uniforms {
     ibl_params: vec4<f32>,
     csm_splits: vec4<f32>,
     camera_forward: vec4<f32>,
+    light_grid: vec4<f32>,
+    light_slices: vec4<f32>,
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
 };
@@ -500,7 +504,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var found_dir = false;
 
         let light_count = min(u32(u.counts.x), 128u);
-        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
+        var cluster_lights = light_cluster_mask(in.clip_pos.xy, in.world_pos);
+        loop {
+            let i = pop_cluster_light(&cluster_lights);
+            if i >= light_count {
+                break;
+            }
             let pos_kind = u.lights[i].pos_kind;
             let kind = pos_kind.w;
 
@@ -759,5 +768,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 "#;
 
 pub(crate) fn build_mesh_wgsl() -> String {
-    format!("{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}")
+    format!(
+        "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}\n{LIGHT_CLUSTER_WGSL}"
+    )
 }

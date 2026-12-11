@@ -87,6 +87,14 @@ The frame then records four phases:
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.
 
+Lights are culled per cluster. The renderer bins the range sphere of each point and spot light
+into a grid of screen tiles and view-depth slices on the CPU and uploads one light bit mask per
+cluster as an `Rgba32Uint` texture; a fragment loads the mask of its cluster and shades only those
+lights. The masks are conservative and the shader keeps its exact range test, so culling never
+changes the image. Lights without a cutoff range, directional lights and the hemisphere light are
+in every cluster. Culling applies to frames encoded into an `OffscreenTarget`, whose size maps
+fragment coordinates to tiles; `Renderer::prepare` + `draw` into your own pass shade unculled.
+
 ### Shading
 
 Each instance carries its transform and material parameters. The fragment shader evaluates:

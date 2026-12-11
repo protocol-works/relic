@@ -1,0 +1,449 @@
+//! Clustered forward light culling.
+//!
+//! [`LightClusterGrid`] bins the range sphere of every bounded point and spot light into a grid of
+//! screen tiles and view-depth slices on the CPU, storing one bit mask of reaching lights per
+//! cluster. [`LightClusters`] uploads the masks as an `Rgba32Uint` texture that the forward
+//! fragment shaders read with `textureLoad`, so a fragment only visits the lights of its cluster.
+//!
+//! The masks are conservative: directional, hemisphere and unbounded lights are set in every
+//! cluster, and the shader's exact range test still decides each light's contribution, so culled
+//! and unculled frames shade identically.
+
+use glam::{Mat4, Vec3};
+use relic_core::{Camera, Projection};
+
+use crate::mesh::{GpuLight, MAX_LIGHTS};
+
+mod wgsl;
+
+pub(crate) use wgsl::LIGHT_CLUSTER_WGSL;
+
+/// Screen tiles per row of the cluster grid.
+pub(crate) const TILES_X: usize = 24;
+/// Screen tiles per column of the cluster grid.
+pub(crate) const TILES_Y: usize = 14;
+/// View-depth slices of the cluster grid.
+pub(crate) const SLICES: usize = 16;
+
+const MASK_WORDS: usize = 4;
+const _: () = assert!(MAX_LIGHTS == MASK_WORDS * 32);
+
+/// One bit per light slot of [`crate::SceneLighting::lights`].
+pub(crate) type LightMask = [u32; MASK_WORDS];
+
+/// Relative and absolute slack added to a light's range before binning.
+const RANGE_PAD: f32 = 1.0e-3;
+/// Slack, in tiles, added to both sides of a light's tile span.
+const TILE_PAD: f32 = 1.0e-2;
+/// Slack, in slices, added to both sides of a depth slice.
+const SLICE_PAD: f32 = 1.0e-2;
+
+/// Maps view depth to a slice: `floor(key(depth) * scale + bias)`, where `key` is `log2` for
+/// perspective cameras and the identity for orthographic ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DepthSlices {
+    scale: f32,
+    bias: f32,
+    log: bool,
+}
+
+impl DepthSlices {
+    fn fit(near: f32, far: f32, log: bool) -> Self {
+        let key = |d: f32| if log { d.log2() } else { d };
+        let span = key(far) - key(near);
+        if !span.is_finite() || span <= 1.0e-6 {
+            return Self {
+                scale: 0.0,
+                bias: 0.0,
+                log,
+            };
+        }
+        let scale = SLICES as f32 / span;
+        Self {
+            scale,
+            bias: -key(near) * scale,
+            log,
+        }
+    }
+
+    fn position(self, depth: f32) -> f32 {
+        let key = if self.log {
+            depth.max(1.0e-6).log2()
+        } else {
+            depth
+        };
+        key * self.scale + self.bias
+    }
+
+    fn depth_at(self, position: f32) -> f32 {
+        let key = (position - self.bias) / self.scale;
+        if self.log { key.exp2() } else { key }
+    }
+
+    /// Uniform encoding: `x` scale, `y` bias, `z` last slice index, `w` `1.0` for `log2` depth.
+    pub(crate) fn uniform(self) -> [f32; 4] {
+        [
+            self.scale,
+            self.bias,
+            (SLICES - 1) as f32,
+            if self.log { 1.0 } else { 0.0 },
+        ]
+    }
+}
+
+/// View-space projection terms shared by every light of one binning pass.
+#[derive(Clone, Copy, Debug)]
+struct Lens {
+    view: Mat4,
+    eye: Vec3,
+    forward: Vec3,
+    scale_x: f32,
+    scale_y: f32,
+    near: f32,
+    far: f32,
+    perspective: bool,
+}
+
+impl Lens {
+    fn from_camera(camera: &Camera) -> Option<Self> {
+        let (scale_x, scale_y, near, far, perspective) = match camera.projection {
+            Projection::Perspective {
+                fov_y_rad,
+                aspect,
+                near,
+                far,
+            } => {
+                let scale_y = 1.0 / (fov_y_rad * 0.5).tan();
+                (scale_y / aspect, scale_y, near, far, true)
+            }
+            Projection::Orthographic {
+                half_height,
+                aspect,
+                near,
+                far,
+            } => (
+                1.0 / (half_height * aspect),
+                1.0 / half_height,
+                near,
+                far,
+                false,
+            ),
+        };
+        let view = camera.view_matrix();
+        let valid = view.is_finite()
+            && scale_x.is_finite()
+            && scale_y.is_finite()
+            && scale_x > 0.0
+            && scale_y > 0.0
+            && near.is_finite()
+            && far.is_finite()
+            && far > near
+            && (!perspective || near > 0.0);
+        valid.then(|| Self {
+            view,
+            eye: camera.eye,
+            forward: camera.forward(),
+            scale_x,
+            scale_y,
+            near,
+            far,
+            perspective,
+        })
+    }
+
+    /// NDC interval covered by view-space `center ± radius` between depths `za <= zb`.
+    fn ndc_span(&self, center: f32, radius: f32, scale: f32, za: f32, zb: f32) -> (f32, f32) {
+        let (lo, hi) = (center - radius, center + radius);
+        if self.perspective {
+            let lo = if lo < 0.0 { lo / za } else { lo / zb };
+            let hi = if hi > 0.0 { hi / za } else { hi / zb };
+            (lo * scale, hi * scale)
+        } else {
+            (lo * scale, hi * scale)
+        }
+    }
+}
+
+/// A bounded light's range sphere in view space.
+#[derive(Clone, Copy, Debug)]
+struct ViewSphere {
+    light: usize,
+    x: f32,
+    y: f32,
+    depth: f32,
+    radius: f32,
+}
+
+/// Inclusive tile span covered by the unit-interval range `lo..=hi` on an axis of `tiles` tiles.
+fn tile_span(lo: f32, hi: f32, tiles: usize) -> Option<(usize, usize)> {
+    let lo = (lo * tiles as f32 - TILE_PAD).floor();
+    let hi = (hi * tiles as f32 + TILE_PAD).floor();
+    if lo.is_nan() || hi.is_nan() || lo > hi || hi < 0.0 || lo >= tiles as f32 {
+        return None;
+    }
+    Some((lo.max(0.0) as usize, (hi as usize).min(tiles - 1)))
+}
+
+fn mask_of_first(count: usize) -> LightMask {
+    let mut mask = [0; MASK_WORDS];
+    for light in 0..count.min(MAX_LIGHTS) {
+        mask[light / 32] |= 1 << (light % 32);
+    }
+    mask
+}
+
+/// World position and padded cutoff range of a light the grid can cull, or `None` for lights
+/// that reach every fragment (directional, hemisphere, unbounded or non-finite).
+fn range_sphere(light: &GpuLight) -> Option<(Vec3, f32)> {
+    let kind = light.pos_kind[3];
+    let range = light.dir_range[3];
+    let pos = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]);
+    let bounded = (0.5..2.5).contains(&kind) && range > 0.0 && range.is_finite() && pos.is_finite();
+    bounded.then_some((pos, range * (1.0 + RANGE_PAD) + RANGE_PAD))
+}
+
+/// `true` when `lights` holds at least one light that [`LightClusterGrid`] can cull.
+pub(crate) fn any_cullable(lights: &[GpuLight]) -> bool {
+    lights.iter().any(|l| range_sphere(l).is_some())
+}
+
+/// CPU cluster grid of per-cluster light masks, reused across frames.
+#[derive(Debug)]
+pub(crate) struct LightClusterGrid {
+    masks: Vec<LightMask>,
+    spheres: Vec<ViewSphere>,
+}
+
+impl Default for LightClusterGrid {
+    fn default() -> Self {
+        Self {
+            masks: vec![[0; MASK_WORDS]; TILES_X * TILES_Y * SLICES],
+            spheres: Vec::with_capacity(MAX_LIGHTS),
+        }
+    }
+}
+
+impl LightClusterGrid {
+    /// Masks in texel order: `x` = tile column, `y` = `slice * TILES_Y + tile row`.
+    pub(crate) fn masks(&self) -> &[LightMask] {
+        &self.masks
+    }
+
+    /// Rebuilds every cluster mask for `lights` (slots beyond [`MAX_LIGHTS`] are ignored) seen
+    /// from `camera`, returning the depth slicing the shader must use to address the masks.
+    pub(crate) fn bin(&mut self, camera: &Camera, lights: &[GpuLight]) -> DepthSlices {
+        let lights = &lights[..lights.len().min(MAX_LIGHTS)];
+        let Some(lens) = Lens::from_camera(camera) else {
+            self.masks.fill(mask_of_first(lights.len()));
+            return DepthSlices::default();
+        };
+
+        let mut everywhere = [0; MASK_WORDS];
+        let (mut nearest, mut farthest) = (f32::INFINITY, f32::NEG_INFINITY);
+        self.spheres.clear();
+        for (light, gpu_light) in lights.iter().enumerate() {
+            let view_sphere = range_sphere(gpu_light).and_then(|(pos, radius)| {
+                let v = lens.view.transform_point3(pos);
+                let depth = (pos - lens.eye).dot(lens.forward);
+                (v.is_finite() && depth.is_finite()).then_some(ViewSphere {
+                    light,
+                    x: v.x,
+                    y: v.y,
+                    depth,
+                    radius,
+                })
+            });
+            match view_sphere {
+                None => everywhere[light / 32] |= 1 << (light % 32),
+                Some(s) if s.depth + s.radius < lens.near || s.depth - s.radius > lens.far => {}
+                Some(s) => {
+                    nearest = nearest.min(s.depth - s.radius);
+                    farthest = farthest.max(s.depth + s.radius);
+                    self.spheres.push(s);
+                }
+            }
+        }
+
+        self.masks.fill(everywhere);
+        if self.spheres.is_empty() {
+            return DepthSlices::default();
+        }
+        let slices = DepthSlices::fit(
+            nearest.max(lens.near),
+            farthest.min(lens.far),
+            lens.perspective,
+        );
+        for i in 0..self.spheres.len() {
+            let sphere = self.spheres[i];
+            self.bin_sphere(&lens, slices, sphere);
+        }
+        slices
+    }
+
+    fn bin_sphere(&mut self, lens: &Lens, slices: DepthSlices, s: ViewSphere) {
+        let lo = (s.depth - s.radius).max(lens.near);
+        let hi = (s.depth + s.radius).min(lens.far);
+        let last = (SLICES - 1) as f32;
+        let (first_slice, last_slice) = if slices.scale > 0.0 {
+            (
+                (slices.position(lo) - SLICE_PAD).floor().clamp(0.0, last) as usize,
+                (slices.position(hi) + SLICE_PAD).floor().clamp(0.0, last) as usize,
+            )
+        } else {
+            (0, 0)
+        };
+        let (word, bit) = (s.light / 32, 1_u32 << (s.light % 32));
+
+        for slice in first_slice..=last_slice {
+            // The first and last slices also receive every fragment in front of or beyond the
+            // sliced depth range, so they stay open towards the clip planes.
+            let slab_near = if slice == 0 || slices.scale <= 0.0 {
+                lens.near
+            } else {
+                slices.depth_at(slice as f32 - SLICE_PAD)
+            };
+            let slab_far = if slice == SLICES - 1 || slices.scale <= 0.0 {
+                lens.far
+            } else {
+                slices.depth_at((slice + 1) as f32 + SLICE_PAD)
+            };
+            let (za, zb) = (slab_near.max(lo), slab_far.min(hi));
+            if za.is_nan() || zb.is_nan() || za > zb {
+                continue;
+            }
+            // Radius of the sphere's widest cross-section inside the slab.
+            let off_axis = (za - s.depth).max(s.depth - zb).max(0.0);
+            let cross2 = s.radius * s.radius - off_axis * off_axis;
+            if cross2 <= 0.0 {
+                continue;
+            }
+            let cross = cross2.sqrt();
+            let (x0, x1) = lens.ndc_span(s.x, cross, lens.scale_x, za, zb);
+            let (y0, y1) = lens.ndc_span(s.y, cross, lens.scale_y, za, zb);
+            let Some((tx0, tx1)) = tile_span(x0 * 0.5 + 0.5, x1 * 0.5 + 0.5, TILES_X) else {
+                continue;
+            };
+            let Some((ty0, ty1)) = tile_span(0.5 - y1 * 0.5, 0.5 - y0 * 0.5, TILES_Y) else {
+                continue;
+            };
+            for ty in ty0..=ty1 {
+                let row = (slice * TILES_Y + ty) * TILES_X;
+                for mask in &mut self.masks[row + tx0..=row + tx1] {
+                    mask[word] |= bit;
+                }
+            }
+        }
+    }
+}
+
+/// Cluster-mask texture and addressing terms bound by the lit forward passes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LightClusterBinding {
+    /// `Rgba32Uint` mask texture view (`@group(0) @binding(8)`).
+    pub(crate) view: wgpu::TextureView,
+    /// `xy` tiles per target pixel, `zw` last tile column and row.
+    pub(crate) grid: [f32; 4],
+    /// [`DepthSlices::uniform`].
+    pub(crate) slices: [f32; 4],
+}
+
+/// `@group(0) @binding(8)` layout entry of the cluster-mask texture.
+pub(crate) fn cluster_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Creates a `width × height` `Rgba32Uint` cluster-mask texture. Passes that are not culled bind
+/// a `1 × 1` one; its contents are never read because their uniforms disable the lookup.
+pub(crate) fn create_cluster_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("relic-light-clusters"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+/// GPU cluster masks owned by a [`crate::Renderer`], rebuilt only when the camera or the lights
+/// change.
+#[derive(Debug, Default)]
+pub(crate) struct LightClusters {
+    grid: LightClusterGrid,
+    gpu: Option<(wgpu::Texture, wgpu::TextureView)>,
+    slices: DepthSlices,
+    binned_camera: Option<Camera>,
+    binned_lights: Vec<GpuLight>,
+}
+
+impl LightClusters {
+    /// Bins `lights` for `camera` and uploads the masks, returning the binding for a target of
+    /// `target_size` pixels, or `None` when no light can be culled.
+    pub(crate) fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        lights: &[GpuLight],
+        target_size: [u32; 2],
+    ) -> Option<LightClusterBinding> {
+        let lights = &lights[..lights.len().min(MAX_LIGHTS)];
+        if !any_cullable(lights) {
+            return None;
+        }
+        let (width, height) = (TILES_X as u32, (TILES_Y * SLICES) as u32);
+        let (texture, view) = self
+            .gpu
+            .get_or_insert_with(|| create_cluster_texture(device, width, height));
+        if self.binned_camera != Some(*camera) || self.binned_lights != lights {
+            self.slices = self.grid.bin(camera, lights);
+            queue.write_texture(
+                texture.as_image_copy(),
+                bytemuck::cast_slice(self.grid.masks()),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * std::mem::size_of::<LightMask>() as u32),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
+            self.binned_camera = Some(*camera);
+            self.binned_lights.clear();
+            self.binned_lights.extend_from_slice(lights);
+        }
+        Some(LightClusterBinding {
+            view: view.clone(),
+            grid: [
+                TILES_X as f32 / target_size[0].max(1) as f32,
+                TILES_Y as f32 / target_size[1].max(1) as f32,
+                (TILES_X - 1) as f32,
+                (TILES_Y - 1) as f32,
+            ],
+            slices: self.slices.uniform(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

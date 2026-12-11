@@ -35,6 +35,7 @@ use relic_core::{
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxParams, SkyboxPass, TransmissionGrabChain};
+use crate::light_clusters::LightClusters;
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
     GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SceneLighting,
@@ -448,6 +449,10 @@ pub struct Renderer {
     hdr_output: bool,
     frame: u64,
     viewport: [f32; 2],
+    light_clusters: LightClusters,
+    light_culling: bool,
+    /// Target size of the frame being encoded; consumed by the next [`Self::prepare`].
+    cluster_target: Option<[u32; 2]>,
     box_capacity: usize,
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
@@ -529,6 +534,9 @@ impl Renderer {
             hdr_output: false,
             frame: 0,
             viewport: FALLBACK_VIEWPORT,
+            light_clusters: LightClusters::default(),
+            light_culling: true,
+            cluster_target: None,
             box_capacity,
             sphere_capacity,
             ribbon_vertex_capacity,
@@ -1580,7 +1588,8 @@ impl Renderer {
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
         let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-        let (lighting, shadow_frustums) = self.build_lighting(device, queue, scene, camera, fit);
+        let (lighting, shadow_frustums, clusters) =
+            self.build_lighting(device, queue, scene, camera, fit);
 
         if self.shadow_count > 0 {
             self.shadow_atlas.ensure_atlas(device);
@@ -1768,6 +1777,7 @@ impl Renderer {
             } else {
                 &lighting
             };
+            batch.pass.set_light_clusters(clusters.as_ref());
             batch.pass.upload_lit_ibl(
                 device,
                 queue,
@@ -1782,19 +1792,21 @@ impl Renderer {
         }
         if !self.vat_state.instances.is_empty() {
             let shared = Arc::clone(self.mesh_shared.resources());
-            self.vat_pass
-                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared))
-                .upload_lit_ibl(
-                    device,
-                    queue,
-                    camera,
-                    &lighting,
-                    shadow_view,
-                    shadow_sampler,
-                    ibl_env,
-                    grab_view,
-                    &self.vat_state.instances,
-                );
+            let vat_pass = self
+                .vat_pass
+                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared));
+            vat_pass.set_light_clusters(clusters.as_ref());
+            vat_pass.upload_lit_ibl(
+                device,
+                queue,
+                camera,
+                &lighting,
+                shadow_view,
+                shadow_sampler,
+                ibl_env,
+                grab_view,
+                &self.vat_state.instances,
+            );
         }
 
         // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
@@ -1814,21 +1826,21 @@ impl Renderer {
                 })
                 .collect();
             let shared = Arc::clone(self.mesh_shared.resources());
-            self.skinned_pass
-                .get_or_insert_with(|| {
-                    SkinnedMeshPass::with_shared_resources(device, formats, shared)
-                })
-                .prepare_lit_ibl(
-                    device,
-                    queue,
-                    camera,
-                    &lighting,
-                    shadow_view,
-                    shadow_sampler,
-                    ibl_env,
-                    grab_view,
-                    &skin_calls,
-                );
+            let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
+                SkinnedMeshPass::with_shared_resources(device, formats, shared)
+            });
+            skinned_pass.set_light_clusters(clusters.as_ref());
+            skinned_pass.prepare_lit_ibl(
+                device,
+                queue,
+                camera,
+                &lighting,
+                shadow_view,
+                shadow_sampler,
+                ibl_env,
+                grab_view,
+                &skin_calls,
+            );
         } else if let Some(skinned_pass) = &mut self.skinned_pass {
             skinned_pass.prepare_lit_ibl(
                 device,
@@ -2742,6 +2754,7 @@ impl Renderer {
     ) {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
+        self.cluster_target = Some([target.width(), target.height()]);
         self.prepare(device, queue, scene, camera);
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
