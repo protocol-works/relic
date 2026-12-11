@@ -2,6 +2,8 @@
 //! screen-space refractive transmission, split-sum IBL) + 16-tile 9-tap PCF CSM/point/spot shadow
 //! WGSL shader modules for [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
 
+use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
+
 pub(crate) const MESH_COMMON_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -28,6 +30,8 @@ struct Uniforms {
     ibl_params: vec4<f32>,
     csm_splits: vec4<f32>,
     camera_forward: vec4<f32>,
+    light_grid: vec4<f32>,
+    light_slices: vec4<f32>,
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
 };
@@ -118,7 +122,8 @@ fn vs_main(v: VertIn) -> VertOut {
 }
 "#;
 
-pub(crate) const MESH_FRAGMENT_WGSL: &str = r#"
+/// Fragment stage up to the light loop, which [`mesh_fragment_wgsl`] splices in.
+const MESH_FRAGMENT_HEAD_WGSL: &str = r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     return a2 / max(PI * denom * denom, 1e-12);
@@ -499,9 +504,11 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
 
-        let light_count = min(u32(u.counts.x), 128u);
-        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
-            let pos_kind = u.lights[i].pos_kind;
+"#;
+
+/// Shading of light slot `i`: the body of the loops that [`light_loops_wgsl`] generates, shared
+/// with [`crate::SkinnedMeshPass`].
+pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.lights[i].pos_kind;
             let kind = pos_kind.w;
 
             if kind < 0.5 {
@@ -639,8 +646,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
                     hemi_extra += mix(u.lights[i].spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
             }
-        }
+"#;
 
+/// Fragment stage after the light loop.
+const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         if rim_global > 0.0 && env_scale > 0.0 {
             let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
             let fill_ndotl = dot(n, fill_dir);
@@ -758,6 +767,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 }
 "#;
 
+/// The lit fragment stage shared by [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
+pub(crate) fn mesh_fragment_wgsl() -> String {
+    format!(
+        "{MESH_FRAGMENT_HEAD_WGSL}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}",
+        light_loops_wgsl(MESH_LIGHT_BODY_WGSL)
+    )
+}
+
 pub(crate) fn build_mesh_wgsl() -> String {
-    format!("{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{MESH_FRAGMENT_WGSL}")
+    format!(
+        "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
+        mesh_fragment_wgsl()
+    )
 }

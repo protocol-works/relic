@@ -98,7 +98,9 @@ impl Stats {
     }
 }
 
-fn build_synthetic_128_light_pbr_scene() -> (Scene, Camera, NodeId) {
+/// `ranged_lights` local-range point lights (`125` for the full 128-light scene) on top of the
+/// directional, shadow-casting point and spot lights.
+fn build_synthetic_128_light_pbr_scene(ranged_lights: u32) -> (Scene, Camera, NodeId) {
     let env = Arc::new(EnvironmentMap::sunset_sky(
         96,
         48,
@@ -177,7 +179,7 @@ fn build_synthetic_128_light_pbr_scene() -> (Scene, Camera, NodeId) {
         22.0,
         0.48,
     ));
-    for k in 0..125_u32 {
+    for k in 0..ranged_lights {
         let ring = (k % 5) as f32;
         let angle = (k as f32 / 125.0) * TAU * 5.0 + ring * 0.7;
         let radius = 2.6 + ring * 2.55;
@@ -204,13 +206,8 @@ fn build_synthetic_128_light_pbr_scene() -> (Scene, Camera, NodeId) {
     (scene, camera, outlined)
 }
 
-fn bench_postfx_and_128_light_pbr(
-    gpu: &GpuContext,
-    target: &OffscreenTarget,
-) -> Result<(Stats, Stats), Box<dyn Error>> {
-    let (scene, camera, _outlined) = build_synthetic_128_light_pbr_scene();
-    let mut renderer = Renderer::new(&gpu.device, target.formats());
-    let postfx = PostProcessConfig::new()
+fn pbr_bench_postfx() -> PostProcessConfig {
+    PostProcessConfig::new()
         .with_exposure(1.04)
         .with_bloom(
             BloomConfig::default()
@@ -219,13 +216,66 @@ fn bench_postfx_and_128_light_pbr(
         )
         .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
         .with_outline(OutlineConfig::gold(2.5))
-        .with_fxaa(true);
+        .with_fxaa(true)
+}
+
+/// The full PBR + PostFX frame of benchmark 2 with `ranged_lights` local point lights and
+/// clustered light culling on or off. With no local lights the scene keeps its shadowed point
+/// and spot lights, which have a range, so that frame still takes the culled path.
+fn bench_pbr_frame(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+    ranged_lights: u32,
+    light_culling: bool,
+) -> Result<Stats, Box<dyn Error>> {
+    let (scene, camera, _outlined) = build_synthetic_128_light_pbr_scene(ranged_lights);
+    let mut renderer = Renderer::new(&gpu.device, target.formats());
+    renderer.set_light_culling(light_culling);
     let mut composer = EffectComposer::with_config(
         &gpu.device,
         target.width(),
         target.height(),
         target.formats().samples,
-        postfx,
+        pbr_bench_postfx(),
+    );
+    let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
+        let t0 = Instant::now();
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench-pbr-variant"),
+            });
+        renderer.encode_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &scene,
+            &camera,
+            target,
+        );
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        if frame >= GPU_WARMUP_FRAMES {
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+    }
+    Ok(Stats::from_samples(&samples_ms))
+}
+
+fn bench_postfx_and_128_light_pbr(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+) -> Result<(Stats, Stats), Box<dyn Error>> {
+    let (scene, camera, _outlined) = build_synthetic_128_light_pbr_scene(125);
+    let mut renderer = Renderer::new(&gpu.device, target.formats());
+    let mut composer = EffectComposer::with_config(
+        &gpu.device,
+        target.width(),
+        target.height(),
+        target.formats().samples,
+        pbr_bench_postfx(),
     );
 
     // Warm up full scene + PostFX (populates HDR depth, HDR color, and outline mask).
@@ -917,6 +967,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "2. 128-Light PBR Grid (196 meshes, 9 shadows)+Post : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 pbr_ms.median, pbr_ms.mean, pbr_ms.p90
+            );
+            let unculled_ms = bench_pbr_frame(&gpu, &target, 125, false)?;
+            println!(
+                "   ├─ Same frame with light culling off            : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                unculled_ms.median, unculled_ms.mean, unculled_ms.p90
+            );
+            let few_ms = bench_pbr_frame(&gpu, &target, 0, true)?;
+            println!(
+                "   └─ Same frame with 3 lights, 2 of them culled   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                few_ms.median, few_ms.mean, few_ms.p90
             );
 
             let points_ms = bench_250k_points_pass(&gpu, &target)?;
