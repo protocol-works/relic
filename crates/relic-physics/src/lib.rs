@@ -54,6 +54,7 @@ pub mod bvh;
 pub mod collide;
 pub mod controls;
 pub mod joints;
+mod manifold;
 pub mod query;
 pub mod solver;
 pub mod spring;
@@ -62,7 +63,7 @@ pub mod world;
 pub use body::{BodyType, ColliderMaterial, PhysicsShape, RigidBody, RigidBodyId};
 pub use bvh::{CachedTriangle, TriBvhNode, TriMeshBvh};
 pub use collide::{
-    ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, closest_point_on_triangle,
+    ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, ManifoldPoints, closest_point_on_triangle,
     closest_points_segment_segment, collide_bodies, collide_shapes,
 };
 pub use controls::{

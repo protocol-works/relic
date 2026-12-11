@@ -8,14 +8,18 @@
 //!
 //! * [`Scene`] / [`Group`] / [`Mesh`] / [`SkinnedMesh`] / [`Sprite`] / [`LineSegments`] / [`Points`] — high-level scene containers built on [`SceneGraph`].
 //! * [`KeyframeTrack`] / [`AnimationClip`] / [`AnimationMixer`] / [`MorphTarget`] / [`Skeleton`] — deterministic keyframe animation, crossfading, morph shapes, and skeletal rigging.
+//! * [`parse_glb`] / [`GltfExporter`] / [`write_glb`] / [`encode_png`] / [`decode_png`] — zero-dependency glTF 2.0 / `.glb` import and export with embedded PNG textures.
+//! * [`parse_ply`] / [`PlyAsset`] / [`parse_splat`] / [`GaussianSplatCloud`] / [`SplatDepthSorter`] — Stanford `.ply` meshes and point clouds, 3D Gaussian Splatting `.ply` / `.splat` captures, and back-to-front splat sorting.
 //! * [`PerspectiveCamera`] / [`OrthographicCamera`] / [`Camera`] — projection & picking rays.
 //! * [`BoxGeometry`] / [`SphereGeometry`] / [`PlaneGeometry`] / [`CylinderGeometry`] / [`ConeGeometry`] / [`TorusGeometry`] / [`CapsuleGeometry`] — procedural [`Geometry`] & [`MeshData`].
+//! * [`Curve`] / [`CurvePath`] / [`CurveFrames`] / [`Path2D`] / [`Shape2D`] / [`ShapeGeometry`] / [`ExtrudeGeometry`] / [`TubeGeometry`] / [`LatheGeometry`] — Bézier, Catmull-Rom & elliptical curves with arc-length sampling and parallel-transport frames, hole-aware triangulated 2D shapes, and beveled extrusions, tubes & lathes.
+//! * [`Font`] / [`TextLayout`] / [`TextGeometry`] / [`SdfFontAtlas`] / [`SdfTextGeometry`] — dependency-free TrueType outline parsing, kerned multi-line layout, beveled extruded 3D lettering, and signed-distance-field label quads.
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/sheen, HDR IBL & custom shader appearance.
 //! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`Fog`] — scene lighting & atmosphere.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
 //! * [`TransformControls`] / [`DecalGeometry`] / [`BoxHelper`] / [`SkeletonHelper`] / [`LightHelper`] / [`BvhHelper`] / [`AnchorProjection`] — interactive 3D gizmos, BVH-projected surface decals, debug helpers, and depth-tested 3D-to-2D UI anchors.
-//! * [`SceneReconciler`] / [`SceneView`] / [`Node3d`] / [`Cx3d`] / [`Key3d`] — Rune-style declarative 3D view tree, keyed memoization, and pointer event dispatch.
+//! * [`SceneHost`] / [`Cx3d`] / [`NodeMut`] / [`Key3d`] / [`HitEvent`] — zero-allocation retained keyed-scene lifecycle, `O(1)` memoization, epoch-scoped pruning, and key-delegated pointer event dispatch.
 //! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
@@ -54,18 +58,32 @@ pub mod bvh;
 pub mod camera;
 pub mod color;
 pub mod cull;
+pub mod curve;
 pub mod decal;
 pub mod environment;
+pub mod extrude;
+pub mod font;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
+pub mod gltf_export;
+mod gltf_image;
+mod gltf_material;
 pub mod helpers;
 pub mod lod;
 pub mod material;
 pub mod math;
+#[cfg(test)]
+pub(crate) mod mesh_tests;
+pub mod ply;
+pub mod png;
 pub mod raycast;
 pub mod scene;
+pub mod shape;
 pub mod skin;
+pub mod splat;
+pub mod sweep;
+pub mod text;
 pub mod texture;
 pub mod view;
 pub mod world;
@@ -87,24 +105,37 @@ pub use assets::{
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
+pub use curve::{
+    ArcLengthTable, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,
+    CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, Curve, Curve2, Curve3, CurveFrames,
+    CurvePath, CurvePath2, CurvePath3, CurvePoint, DEFAULT_ARC_DIVISIONS, EllipseCurve, LineCurve,
+    LineCurve2, LineCurve3, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3,
+};
 pub use decal::{DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, decal_mesh};
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,
     parse_hdr, write_hdr,
 };
+pub use extrude::{
+    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, SweepOptions, extrude_along_mesh,
+    extrude_mesh,
+};
+pub use font::{Font, FontError, GlyphId, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
     cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
 pub use geometry_video::{
-    GeometryVideo, GeometryVideoConfig, GeometryVideoError, dct2_orthonormal, idct2_orthonormal,
-    pack_vat_position_texture, unpack_vat_position_texture, vat_carrier_mesh,
+    GeometryVideo, GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError,
+    dct2_orthonormal, idct2_orthonormal, pack_vat_position_texture, unpack_vat_position_texture,
+    vat_carrier_mesh,
 };
 pub use gizmo::{
     GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GizmoAxis,
     GizmoMode, GizmoSpace, TransformControls,
 };
+pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
@@ -112,25 +143,47 @@ pub use material::{
     MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
 };
+pub use ply::{
+    PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,
+    PlyPropertyType, PlyScalarType, load_ply_from_path, parse_ply, parse_ply_header,
+    parse_ply_with_options,
+};
+pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
     raycast_sphere, raycast_triangle,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use shape::{
+    DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
+    ShapePoints, shape_mesh, triangulate_polygon,
+};
 pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
     normalize_skin_weights,
 };
-pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
+pub use splat::{
+    GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
+    load_splats_from_path, parse_ply_splats, parse_splat,
+};
+pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
+pub use text::{
+    DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
+    SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,
+    sdf_text_mesh, text_mesh,
+};
+pub use texture::{
+    MAX_ANISOTROPY, Texture2D, TextureFilter, TextureId, TextureWrap, full_mip_level_count,
+    mip_extent,
+};
 pub use view::{
-    CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,
-    group3d, lines3d, lod3d, mesh3d, point_light3d, points3d, scene3d, shader_mesh3d, spot_light3d,
-    sprite3d, vat_mesh3d,
+    BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
+    OrbitSpec, PointerOutcome, SceneHost,
 };
 pub use world::{
-    AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points,
-    PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry,
-    VatSource,
+    AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, NodeMut,
+    Points, PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh,
+    VatMeshEntry, VatSource,
 };
 
 /// Re-export of the math library used throughout Relic's public API.

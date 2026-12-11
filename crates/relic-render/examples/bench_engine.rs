@@ -30,15 +30,18 @@ use std::time::Instant;
 #[cfg(feature = "compute")]
 use glam::Vec2;
 use glam::{Quat, Vec3};
+use relic_core::math::hash;
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, CylinderGeometry, DirectionalLight, EnvironmentConfig,
-    EnvironmentMap, Mesh, MeshData, NodeId, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
-    PointLight, Ray, Scene, SphereGeometry, SpotLight, StandardMaterial, TorusGeometry, Vertex,
+    EnvironmentMap, GaussianSplat, GaussianSplatCloud, Mesh, MeshData, NodeId, PerspectiveCamera,
+    PhysicalMaterial, PlaneGeometry, PointLight, Ray, Scene, SphereGeometry, SpotLight,
+    StandardMaterial, TorusGeometry, Vertex,
 };
 use relic_physics::{DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody};
 use relic_render::{
     BloomConfig, EffectComposer, GpuContext, OffscreenTarget, OutlineConfig, PointInstance,
-    PointsPass, PostProcessConfig, Renderer, SsaoConfig, TargetFormats,
+    PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort, SplatSortMode, SsaoConfig,
+    TargetFormats,
 };
 #[cfg(feature = "compute")]
 use relic_render::{
@@ -358,6 +361,94 @@ fn bench_250k_points_pass(
     }
 
     Ok(Stats::from_samples(&samples_ms))
+}
+
+/// One million anisotropic splats: frame time with a still camera (no sort), and the cost of
+/// one re-sort per sort path, each timed from `prepare` to the GPU finishing it.
+struct SplatReport {
+    still_frame: Stats,
+    cpu_sort: Stats,
+    gpu_sort: Option<Stats>,
+}
+
+fn bench_1m_splat_pass(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+) -> Result<SplatReport, Box<dyn Error>> {
+    const SPLAT_COUNT: i32 = 1_000_000;
+    let cloud = GaussianSplatCloud::from_splats(
+        (0..SPLAT_COUNT)
+            .map(|i| {
+                let unit = |salt| hash(i, salt) * 2.0 - 1.0;
+                let position = Vec3::new(unit(1), unit(2) * 0.5, unit(3)) * 6.0;
+                let scale = Vec3::new(0.01 + 0.03 * hash(i, 4), 0.01, 0.01 + 0.02 * hash(i, 5));
+                let rotation = Quat::from_euler(glam::EulerRot::XYZ, unit(6) * 3.0, unit(7), 0.0);
+                GaussianSplat::new(position, scale, rotation)
+                    .with_color([hash(i, 8), hash(i, 9), hash(i, 10)])
+                    .with_opacity(0.6)
+            })
+            .collect(),
+    );
+    let pass = SplatPass::new(&gpu.device, target.formats());
+    let viewport = [target.width() as f32, target.height() as f32];
+    let camera_at = |angle: f32| -> Camera {
+        PerspectiveCamera::new(0.80, target.aspect(), 0.2, 80.0)
+            .look_at(
+                Vec3::new(angle.sin() * 14.0, 5.0, angle.cos() * 14.0),
+                Vec3::ZERO,
+            )
+            .into()
+    };
+
+    // A new view direction every sample, so every `prepare` sorts.
+    let sort_samples = |mode: SplatSortMode| -> Result<Option<Stats>, Box<dyn Error>> {
+        let mut mesh = pass
+            .upload(&gpu.device, &gpu.queue, &cloud)?
+            .with_sort_mode(mode);
+        let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+        for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
+            let camera = camera_at(frame as f32 * 0.01);
+            let t0 = Instant::now();
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let sort = pass.prepare(&gpu.queue, &mut enc, &mut mesh, &camera, viewport);
+            gpu.queue.submit([enc.finish()]);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            if mode == SplatSortMode::Auto && sort != SplatSort::Gpu {
+                return Ok(None);
+            }
+            if frame >= GPU_WARMUP_FRAMES {
+                samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            }
+        }
+        Ok(Some(Stats::from_samples(&samples_ms)))
+    };
+    let cpu_sort = sort_samples(SplatSortMode::Cpu)?.unwrap_or(Stats::from_samples(&[]));
+    let gpu_sort = if pass.supports_gpu_sort() {
+        sort_samples(SplatSortMode::Auto)?
+    } else {
+        None
+    };
+
+    let mut mesh = pass.upload(&gpu.device, &gpu.queue, &cloud)?;
+    let camera = camera_at(0.0);
+    let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
+        let t0 = Instant::now();
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        pass.prepare(&gpu.queue, &mut enc, &mut mesh, &camera, viewport);
+        pass.draw(&mut target.begin(&mut enc, wgpu::Color::BLACK), &mesh);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        if frame >= GPU_WARMUP_FRAMES {
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+    }
+
+    Ok(SplatReport {
+        still_frame: Stats::from_samples(&samples_ms),
+        cpu_sort,
+        gpu_sort,
+    })
 }
 
 fn build_synthetic_concave_bowl(
@@ -795,6 +886,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(feature = "compute"))]
     let gpu_res = GpuContext::headless();
 
+    let mut splat_report = None;
     match gpu_res {
         Ok(gpu) => {
             let info = gpu.adapter.get_info();
@@ -859,6 +951,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "4. Compute (1.05M particles + 48x32 cloth)         : skipped (enable --features compute)"
             );
+
+            splat_report = Some(bench_1m_splat_pass(&gpu, &target)?);
         }
         Err(err) => println!("GPU benchmarks skipped: {err}"),
     }
@@ -874,6 +968,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         "6. CPU SAH BVH Raycast (10k rays vs {}-tri mesh): median {:8.2} ns/ray  | mean {:8.2} ns/ray  | p90 {:8.2} ns/ray  (hits={}/{})",
         tri_count, bvh_ns.median, bvh_ns.mean, bvh_ns.p90, bvh_hits, BVH_RAY_COUNT
     );
+
+    if let Some(splats) = splat_report {
+        println!(
+            "7. 1M SplatPass anisotropic splats, still camera   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+            splats.still_frame.median, splats.still_frame.mean, splats.still_frame.p90
+        );
+        println!(
+            "   ├─ Re-sort on the CPU (radix sort + upload)     : median {:8.3} ms/sort  | mean {:8.3} ms/sort  | p90 {:8.3} ms/sort",
+            splats.cpu_sort.median, splats.cpu_sort.mean, splats.cpu_sort.p90
+        );
+        match splats.gpu_sort {
+            Some(sort) => println!(
+                "   └─ Re-sort on the GPU (16-bit counting sort)    : median {:8.3} ms/sort  | mean {:8.3} ms/sort  | p90 {:8.3} ms/sort",
+                sort.median, sort.mean, sort.p90
+            ),
+            None => println!(
+                "   └─ Re-sort on the GPU                           : skipped (needs --features compute and a device that supports it)"
+            ),
+        }
+    }
 
     Ok(())
 }

@@ -6,13 +6,13 @@ file via `@AGENTS.md`; keep durable repository rules here.
 ## Crate layering
 
 ```text
-crates/relic-core/      GPU- & UI-free core (`glam` only): Scene, SceneView/El3d, SceneReconciler, PBR/IBL, loaders, gizmos, BVH
+crates/relic-core/      GPU- & UI-free core (`glam` only): keyed Scene, NodeMut, SceneHost/Cx3d, PBR/IBL, loaders, gizmos, BVH, curves/shapes/sweeps, TrueType fonts & 3D text
 crates/relic-physics/   GPU- & UI-free physics (`glam` + relic-core): deterministic PhysicsWorld, joints, queries, damped springs, SpringCamera, Map/Arcball/Fly camera rigs
 crates/relic-render/    wgpu renderer (`Features::empty()` default + opt-in `compute`): Renderer, ViewportPool, EffectComposer, IBL/CSM passes
 crates/relic/           standalone facade + `relic::prelude::*` (no logic)
-crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppExt, RelicCompositor, RelicElExt, ViewportSlot
+crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppExt, RelicCompositor, RelicElExt, Scene3d, Canvas3d, ViewportSlot
 examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics)
-examples/demo|hello|hero/  standalone winit / headless wgpu binaries
+examples/demo|geometry|hello|hero/  standalone winit / headless wgpu binaries
 examples/rune-embed/    isolated workspace hosting `rune-embed` (6-scene studio) and `examples/minimal_view.rs`
 scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), check-hygiene.sh, check-rune-pins.sh
 ```
