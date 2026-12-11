@@ -7,4 +7,4 @@ crates/relic-render/src/mesh.rs 1518
 crates/relic-render/src/post.rs 2361
 crates/relic-render/src/renderer.rs 3044
 examples/demo/src/main.rs 2012
-examples/rune-embed/src/main.rs 3706
+examples/rune-embed/src/main.rs 3585

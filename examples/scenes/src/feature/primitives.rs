@@ -181,7 +181,7 @@ impl FeatureScene for Primitives {
         ]
     }
 
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         match (control, input) {
             ("material", ControlInput::Choice(index)) if index < MATERIAL_NAMES.len() => {
                 self.material = index;

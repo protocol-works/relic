@@ -215,6 +215,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/scenes` (`CameraPreset::beside_menu`): with the HUD, each engine scene's home camera
   backs off 7% and shifts slightly right so nothing sits under the scene menu.
 
+### Added — Feature scenes for geometry, text, glTF export, splats & camera rigs
+
+- `examples/scenes`: five registry scenes with their own controls — **Geometry** (`geometry`:
+  bevel style, extrusion depth, tessellation detail), **Text** (`text`: word, depth, letter
+  spacing, bevel, SDF captions, per-letter wave), **glTF Export** (`gltf-export`: `.glb` or
+  `.gltf`, whole scene or one subtree, decoded copy beside the source), **Splats** (`splats`:
+  Gaussians or points, density, `.ply` or `.splat` codec, spin), and **Camera Rigs**
+  (`camera-rigs`: Orbit, Map, Arcball, Fly).
+- `FeatureScene` gains optional hooks: `configure(&HostSetup)` (HUD framing, splat support,
+  lettering font), `camera` + `gesture(Gesture)` for scene-owned cameras, and `splats()`
+  returning a `SplatLayer` for the host to draw. `FeatureDeck::for_host`, `with_system_font`,
+  and `find_system_font`.
+- `examples/rune-embed`: draws feature scenes' splat layers with `SplatPass` inside the scene
+  pass, routes viewport gestures and the turntable to scene-owned cameras, and takes
+  `--font FONT.ttf` for lettering. Choice controls show their hint line.
+- Text scene: a text field for your own lettering (up to 24 characters, scaled to fit the stage),
+  which now floats clear of the floor, descenders and bevel included.
+- glTF Export scene: **Export file…** saves the selected export and **Import .glb / .gltf…** loads
+  a file as the source, fitted onto its pad and round-tripped like the built-in scene.
+- Feature registry: `Control::text`, `open_file`, and `save_file`, `ControlInput::Text` / `File`,
+  `FeatureScene::export` and `status`. `rune-embed` renders them with a text field and the system
+  file dialogs, and gains `--set CONTROL=VALUE` to operate any control from the command line; a
+  setting that cannot be applied ends the run with a non-zero status. An imported file that
+  nests its nodes more than 64 deep, or in a loop, is refused with a status line.
+- Scene shortcuts continue past `9` with the primary modifier and a letter (`⌘A`, `⌘B`, `⌘C`;
+  `Ctrl` off macOS) in `rune-embed` and `demo` (`SceneShortcut`, `SceneKind::shortcut`,
+  `from_letter`).
+
 ### Fixed
 
 - `relic-render`: a wireframe mesh whose `Geometry::Custom` data was replaced could be drawn with

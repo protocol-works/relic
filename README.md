@@ -213,10 +213,23 @@ scenes from [`examples/scenes`](examples/scenes):
    click-to-fire ballistic cannonballs, and **1.05M** zero-copy WebGPU compute curl-noise particles +
    `48×32` PBD `GpuSpringCloth` flagpole banner (`[F3]` toggles live `RenderStats`).
 
-Single-topic **feature scenes** follow the six engine scenes in the scene menu (`[7]`–`[9]` /
-`--scene <id>`), starting with **`Primitives`** (`--scene primitives`). Each one is a module in
-[`examples/scenes/src/feature/`](examples/scenes/src/feature.rs) that declares its explanation and
-controls as data; see [Adding a feature scene](examples/README.md#adding-a-feature-scene).
+Single-topic **feature scenes** follow the six engine scenes in the scene menu (`--scene <id>`).
+Shortcuts continue past the number keys: the first three are on `[7]`–`[9]`, the next ones on
+`⌘A`, `⌘B`, `⌘C` (`Ctrl` off macOS):
+
+| Scene | `--scene` | Shows | Controls |
+|---|---|---|---|
+| **Primitives** | `primitives` | The built-in parametric solids | Material, roughness, wireframe, spin |
+| **Geometry** | `geometry` | Extruded and beveled outlines, lathe, tube, sweep | Bevel style, extrusion depth, detail, wireframe, spin |
+| **Text** | `text` | TrueType lettering extruded per letter, SDF labels | Your own text, depth, letter spacing, bevel, captions, per-letter wave |
+| **glTF Export** | `gltf-export` | A scene exported to glTF and decoded beside itself | `.glb` / `.gltf`, whole scene or one subtree, export to a file, import a `.glb` / `.gltf` as the source |
+| **Splats** | `splats` | A Gaussian splat cloud through the `.ply` / `.splat` codec | Gaussians or points, density, file format, spin |
+| **Camera Rigs** | `camera-rigs` | Orbit, Map, Arcball and Fly rigs over one plaza | Rig |
+
+Each one is a module in [`examples/scenes/src/feature/`](examples/scenes/src/feature.rs) that
+declares its explanation and controls as data; see
+[Adding a feature scene](examples/README.md#adding-a-feature-scene). The Text scene needs a font:
+`rune-embed --font FONT.ttf`, or the first common system font found.
 
 | Example | What it shows | Run |
 | --- | --- | --- |

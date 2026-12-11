@@ -41,10 +41,11 @@ pub mod tier2_lab;
 pub mod tier3_studio;
 pub mod tier4_arena;
 
-pub use catalog::SceneGroup;
+pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
-    Control, ControlInput, ControlKind, FEATURES, FeatureDeck, FeatureEntry, FeatureId,
-    FeatureInfo, FeatureScene, Primitives, Readout,
+    CameraRigs, Control, ControlInput, ControlKind, FEATURES, FeatureDeck, FeatureEntry, FeatureId,
+    FeatureInfo, FeatureScene, FileExport, GaussianSplats, Gesture, GltfRoundTrip, HostSetup,
+    Primitives, ProceduralGeometry, Readout, RigKind, SplatLayer, Typography, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

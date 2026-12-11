@@ -54,7 +54,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 mod scene_keys;
 mod stats;
 
-use scene_keys::digit_scene;
+use scene_keys::shortcut_scene;
 use stats::snapshot_from_gpu_stats;
 
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
@@ -519,7 +519,7 @@ impl DemoWorld {
             tier3: Tier3Studio::new(),
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
-            features: FeatureDeck::new(),
+            features: FeatureDeck::with_system_font(),
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
             frame_stats: FrameStats::new(),
@@ -1748,8 +1748,8 @@ impl ApplicationHandler for DemoApp {
                             self.world.toggle_turntable();
                         }
                     }
-                    PhysicalKey::Code(code) if digit_scene(code).is_some() => {
-                        if let Some(scene) = digit_scene(code) {
+                    PhysicalKey::Code(code) if shortcut_scene(code, self.modifiers).is_some() => {
+                        if let Some(scene) = shortcut_scene(code, self.modifiers) {
                             self.world.set_scene(scene);
                             self.refresh_window_title_now();
                         }

@@ -72,7 +72,8 @@ is Rune's native full-window snapshot flag directly.
 
 - **`1`..`6`** — switch between **`Sculpture`** (`1`), **`Materials`** (`2`), **`Raycast`** (`3`),
   **`PostFX`** (`4`), **`Studio`** (`5`), and **`Physics`** (`6`); **`7`..`9`** open the first
-  three feature scenes in registry order (**`Primitives`** is `7`).
+  three feature scenes in registry order (**`Primitives`** is `7`), and the scenes after the
+  ninth open on the primary modifier with a letter (**`⌘A`**, **`⌘B`**, …; `Ctrl` off macOS).
 - **Left-drag / Right-or-Shift-drag / Wheel** — damped `SpringCamera` orbit, pixel-locked pan (`P`
   toggles pan mode in `rune-embed`), and exponential zoom; **`0`** flies back to home framing;
   **`Space`** toggles turntable orbit (or fires a cannonball in **`Physics`**; **`U`** toggles
@@ -102,16 +103,37 @@ Adding one touches the scene crate only; neither host needs a change.
    summary, background color, and home camera.
 3. Add one `FeatureEntry` line to `FEATURES` in [`scenes/src/feature.rs`](scenes/src/feature.rs).
 
-The menu entry, number key (`7`–`9` in registry order), `--scene <id>`, camera framing, and the
-right-hand panel are derived from that. Controls are declared as data (`Control::slider`,
-`toggle`, `choice`, `action`) and arrive back through `apply(id, ControlInput)`.
+The menu entry, shortcut (`7`–`9` in registry order, then the primary modifier with `A`, `B`,
+`C`, …), `--scene <id>`, camera framing, and the right-hand panel are derived from that. Controls
+are declared as data (`Control::slider`, `toggle`, `choice`, `action`, `text`, `open_file`,
+`save_file`) and arrive back through `apply(id, ControlInput)`. A scene never opens a dialog
+itself: an `open_file` control receives the chosen path as `ControlInput::File`, a `save_file`
+control saves whatever `export(id)` returns, `status()` reports the outcome in the panel, and
+`file_failed()` tells an unattended host that the file was refused.
+`rune-embed --scene <id> --set CONTROL=VALUE` (repeatable) operates any control from the command
+line, which is how a control state is captured in a headless `--snap` / `--ui-snap`. A setting
+that names no control, carries a value the control does not take, or cannot be carried out (a
+file that cannot be written, or one the scene reports through `file_failed()`) ends the run with
+a non-zero status before the snapshot is written; settings before it have already taken effect.
 [`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
 tests build every registered scene, check that each declared control is well formed, apply
-every control, and send it out-of-range and non-finite input; the `rune-embed` panel test
+every control, send sliders and choices out-of-range and non-finite input, text fields over-long
+and control-character text, file controls unreadable paths, and every scene non-finite time
+steps; the `rune-embed` panel test
 operates every declared slider, toggle and choice through its widget and checks that each action
 has a button. A new scene is covered by both without new
 host tests.
 
-Not yet part of the trait: custom cameras, pointer gestures inside the viewport, and scene-owned
-GPU passes. The `winit` `demo` renders feature scenes and binds their number keys but has no
-control panel.
+Optional hooks, all with do-nothing defaults:
+
+- `configure(&HostSetup)` — called at startup (and again if that changes) with what the host provides: whether it has a
+  HUD (frame with `CameraPreset::beside_hud`), whether it draws splat layers, and a lettering
+  font if one was found.
+- `camera(aspect)` and `gesture(Gesture)` — a scene that owns its camera returns it and consumes
+  the viewport's orbit / pan / zoom gestures; otherwise the host's orbit camera is used.
+- `splats()` — a `SplatLayer` (cloud, transform, revision) for the host to draw with a
+  `SplatPass` inside the scene pass. The scene stays GPU-free.
+
+`rune-embed` implements all of these. The `winit` `demo` renders feature scenes and binds their
+shortcuts, with lettering in a system font, but has no control panel, always uses its orbit
+camera, and shows splats as their point preview.

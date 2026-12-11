@@ -6,13 +6,27 @@
 //! its camera framing) and declares its controls as data ([`Control`]), so a host can render a
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
+mod camera_rigs;
+mod geometry;
+mod gltf_export;
 mod primitives;
+mod splats;
+mod stage;
+mod text;
 
-use relic_core::Scene;
+use std::path::Path;
+
+use relic_core::glam::Mat4;
+use relic_core::{Camera, Font, GaussianSplatCloud, Scene};
 
 use crate::perf::CameraPreset;
 
+pub use camera_rigs::{CameraRigs, RigKind};
+pub use geometry::ProceduralGeometry;
+pub use gltf_export::GltfRoundTrip;
 pub use primitives::Primitives;
+pub use splats::GaussianSplats;
+pub use text::Typography;
 
 /// Static description of a feature scene, shown in menus and the info panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,10 +53,32 @@ pub struct FeatureEntry {
 }
 
 /// Every feature scene, in menu order. Add a scene by appending its entry here.
-pub const FEATURES: &[FeatureEntry] = &[FeatureEntry {
-    info: Primitives::INFO,
-    build: || Box::new(Primitives::new()),
-}];
+pub const FEATURES: &[FeatureEntry] = &[
+    FeatureEntry {
+        info: Primitives::INFO,
+        build: || Box::new(Primitives::new()),
+    },
+    FeatureEntry {
+        info: ProceduralGeometry::INFO,
+        build: || Box::new(ProceduralGeometry::new()),
+    },
+    FeatureEntry {
+        info: Typography::INFO,
+        build: || Box::new(Typography::new()),
+    },
+    FeatureEntry {
+        info: GltfRoundTrip::INFO,
+        build: || Box::new(GltfRoundTrip::new()),
+    },
+    FeatureEntry {
+        info: GaussianSplats::INFO,
+        build: || Box::new(GaussianSplats::new()),
+    },
+    FeatureEntry {
+        info: CameraRigs::INFO,
+        build: || Box::new(CameraRigs::new()),
+    },
+];
 
 /// Index of a feature scene in [`FEATURES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +142,20 @@ pub enum ControlKind {
     },
     /// A momentary button.
     Action,
+    /// A single line of text the user can edit.
+    Text {
+        /// Current text.
+        value: String,
+        /// Most characters the field accepts.
+        max_len: usize,
+    },
+    /// A button that asks the user for a file and sends it back as [`ControlInput::File`].
+    OpenFile {
+        /// Accepted file extensions, without the dot.
+        extensions: &'static [&'static str],
+    },
+    /// A button that saves the file from [`FeatureScene::export`] wherever the user chooses.
+    SaveFile,
 }
 
 /// One control a feature scene exposes, declared as data for the host to render.
@@ -116,7 +166,8 @@ pub struct Control {
     /// Display label.
     pub label: &'static str,
     /// One short line saying what the control does (may be empty). `rune-embed` shows it under
-    /// toggles only; sliders, choices and actions are drawn without it.
+    /// toggles and choices and as the placeholder of a text field; sliders and buttons are drawn
+    /// without it.
     pub hint: &'static str,
     /// Input kind and current value.
     pub kind: ControlKind,
@@ -164,7 +215,7 @@ impl Control {
         }
     }
 
-    /// Adds a one-line explanation. `rune-embed` shows it under toggles only.
+    /// Adds a one-line explanation. `rune-embed` shows it for toggles, choices and text fields.
     #[must_use]
     pub const fn with_hint(mut self, hint: &'static str) -> Self {
         self.hint = hint;
@@ -180,11 +231,53 @@ impl Control {
             kind: ControlKind::Action,
         }
     }
+
+    /// A one-line text field holding `value`, taking at most `max_len` characters.
+    pub fn text(
+        id: &'static str,
+        label: &'static str,
+        value: impl Into<String>,
+        max_len: usize,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            hint: "",
+            kind: ControlKind::Text {
+                value: value.into(),
+                max_len,
+            },
+        }
+    }
+
+    /// A button that opens a file with one of `extensions` and sends it to the scene.
+    pub const fn open_file(
+        id: &'static str,
+        label: &'static str,
+        extensions: &'static [&'static str],
+    ) -> Self {
+        Self {
+            id,
+            label,
+            hint: "",
+            kind: ControlKind::OpenFile { extensions },
+        }
+    }
+
+    /// A button that saves [`FeatureScene::export`]'s file.
+    pub const fn save_file(id: &'static str, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            hint: "",
+            kind: ControlKind::SaveFile,
+        }
+    }
 }
 
 /// A new value for a [`Control`], sent by the host when the user operates it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ControlInput {
+pub enum ControlInput<'a> {
     /// A slider moved to this value (hosts send values inside the declared range).
     Slider(f32),
     /// A toggle was set on or off.
@@ -193,6 +286,20 @@ pub enum ControlInput {
     Choice(usize),
     /// An action button was pressed.
     Action,
+    /// A text field now holds this text.
+    Text(&'a str),
+    /// The user picked this file for an [`ControlKind::OpenFile`] control. The scene reads it,
+    /// so files that refer to others next to them still load.
+    File(&'a Path),
+}
+
+/// A file a scene hands to the host to save (see [`FeatureScene::export`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileExport {
+    /// Suggested file name, extension included.
+    pub file_name: String,
+    /// The file's contents.
+    pub bytes: Vec<u8>,
 }
 
 /// A labeled figure a feature scene reports next to its controls (triangle counts, file sizes).
@@ -212,6 +319,88 @@ impl Readout {
             value: value.into(),
         }
     }
+}
+
+/// What the host running a feature scene provides, passed once to [`FeatureScene::configure`].
+#[derive(Clone, Copy, Default)]
+pub struct HostSetup<'a> {
+    /// The host shows a scene menu and control panel, so scenes that own their camera should
+    /// frame themselves with [`CameraPreset::beside_hud`].
+    pub hud: bool,
+    /// The host draws [`FeatureScene::splats`] with a Gaussian splat pass. When `false`, scenes
+    /// fall back to something the plain scene renderer can show.
+    pub draws_splats: bool,
+    /// A font for lettering, if the host found one (the repository ships none).
+    pub font: Option<&'a Font>,
+}
+
+impl std::fmt::Debug for HostSetup<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSetup")
+            .field("hud", &self.hud)
+            .field("draws_splats", &self.draws_splats)
+            .field("font", &self.font.is_some())
+            .finish()
+    }
+}
+
+/// Font files tried by [`find_system_font`], in order.
+const SYSTEM_FONTS: [&str; 8] = [
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/Library/Fonts/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "C:\\Windows\\Fonts\\arialbd.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+];
+
+/// Loads the first of a few common system fonts that exists, for hosts that were not given one.
+/// Reads a file, so call it at startup. Returns `None` on machines with none of the candidates.
+pub fn find_system_font() -> Option<Font> {
+    SYSTEM_FONTS
+        .iter()
+        .find_map(|path| relic_core::load_font_from_path(path).ok())
+}
+
+/// A viewport gesture, offered to the scene before the host applies it to its own orbit camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gesture {
+    /// A rotate drag of `(dx, dy)` pixels.
+    Orbit {
+        /// Horizontal pixels, positive to the right.
+        dx: f32,
+        /// Vertical pixels, positive downward.
+        dy: f32,
+    },
+    /// A pan drag of `(dx, dy)` pixels.
+    Pan {
+        /// Horizontal pixels, positive to the right.
+        dx: f32,
+        /// Vertical pixels, positive downward.
+        dy: f32,
+        /// Viewport height in pixels, for converting the drag to world units.
+        viewport_height: f32,
+    },
+    /// A wheel zoom by `factor` (`< 1` moves in).
+    Zoom {
+        /// Distance multiplier.
+        factor: f32,
+    },
+    /// Return to the home framing. The host always resets its own camera as well.
+    Home,
+}
+
+/// A Gaussian splat cloud the host should draw on top of [`FeatureScene::scene`].
+#[derive(Clone, Copy, Debug)]
+pub struct SplatLayer<'a> {
+    /// The splats, in the layer's local space.
+    pub cloud: &'a GaussianSplatCloud,
+    /// Local-to-world transform.
+    pub transform: Mat4,
+    /// Changes whenever `cloud` does, so the host knows to upload it again.
+    pub revision: u64,
 }
 
 /// A single-topic showcase scene a host can run generically.
@@ -241,13 +430,58 @@ pub trait FeatureScene {
     /// Applies `input` to the control named `control`. Unknown names, mismatched input kinds,
     /// non-finite slider values and choice indices past the last option are ignored; slider
     /// values outside the declared range are clamped to it.
-    fn apply(&mut self, control: &str, input: ControlInput) {
+    fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         let _ = (control, input);
+    }
+
+    /// The file a [`ControlKind::SaveFile`] control named `control` saves right now, or `None`
+    /// when there is nothing to save. Hosts call it when the button is pressed, not per frame.
+    fn export(&self, control: &str) -> Option<FileExport> {
+        let _ = control;
+        None
     }
 
     /// Figures to show next to the controls.
     fn readouts(&self) -> Vec<Readout> {
         Vec::new()
+    }
+
+    /// One line on the outcome of the last file action (what was imported, or why it failed),
+    /// shown with the controls.
+    fn status(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the last file a control was handed could not be used (the reason is in
+    /// [`Self::status`]). A host running unattended treats this as a failed run.
+    fn file_failed(&self) -> bool {
+        false
+    }
+
+    /// Tells the scene what its host provides. Called after construction, and again if what the
+    /// host provides changes (a host whose splat pass fails falls back to the point preview);
+    /// may build meshes and textures, so hosts never call it per frame.
+    fn configure(&mut self, host: &HostSetup<'_>) {
+        let _ = host;
+    }
+
+    /// The scene's own camera for a viewport of `aspect`, or `None` to use the host's orbit
+    /// camera framed by [`FeatureInfo::home`].
+    fn camera(&self, aspect: f32) -> Option<Camera> {
+        let _ = aspect;
+        None
+    }
+
+    /// Offers a viewport gesture to the scene. Returns `true` if the scene consumed it; on
+    /// `false` the host applies it to its own camera.
+    fn gesture(&mut self, gesture: Gesture) -> bool {
+        let _ = gesture;
+        false
+    }
+
+    /// A splat cloud for the host to draw over the scene, if there is one right now.
+    fn splats(&self) -> Option<SplatLayer<'_>> {
+        None
     }
 }
 
@@ -271,10 +505,32 @@ impl std::fmt::Debug for FeatureDeck {
 }
 
 impl FeatureDeck {
-    /// Builds every scene in [`FEATURES`].
+    /// Builds every scene in [`FEATURES`] for a host that provides nothing beyond rendering
+    /// [`FeatureScene::scene`].
     pub fn new() -> Self {
+        Self::for_host(&HostSetup::default())
+    }
+
+    /// Like [`Self::new`], with lettering set in [`find_system_font`]'s font when there is one.
+    pub fn with_system_font() -> Self {
+        let font = find_system_font();
+        Self::for_host(&HostSetup {
+            font: font.as_ref(),
+            ..HostSetup::default()
+        })
+    }
+
+    /// Builds every scene in [`FEATURES`] and configures each for `host`.
+    pub fn for_host(host: &HostSetup<'_>) -> Self {
         Self {
-            scenes: FEATURES.iter().map(|entry| (entry.build)()).collect(),
+            scenes: FEATURES
+                .iter()
+                .map(|entry| {
+                    let mut scene = (entry.build)();
+                    scene.configure(host);
+                    scene
+                })
+                .collect(),
         }
     }
 
@@ -336,6 +592,9 @@ mod tests {
                         ControlInput::Choice((selected + 1) % options.len())
                     }
                     ControlKind::Action => ControlInput::Action,
+                    ControlKind::Text { .. } => ControlInput::Text("Ab 1"),
+                    // File controls are exercised by the scenes that declare them.
+                    ControlKind::OpenFile { .. } | ControlKind::SaveFile => continue,
                 };
                 deck.get_mut(id).apply(control.id, input);
                 let after = deck.get(id).controls();
@@ -358,6 +617,9 @@ mod tests {
                         assert_eq!(*selected, sent, "{title}: {} ignored", control.id);
                     }
                     (ControlKind::Action, ControlInput::Action) => {}
+                    (ControlKind::Text { value, .. }, ControlInput::Text(sent)) => {
+                        assert_eq!(value, sent, "{title}: {} ignored", control.id);
+                    }
                     (kind, _) => panic!("{title}: {} changed kind to {kind:?}", control.id),
                 }
             }
@@ -395,7 +657,27 @@ mod tests {
                             options.len()
                         );
                     }
-                    ControlKind::Toggle { .. } | ControlKind::Action => {}
+                    ControlKind::Text { ref value, max_len } => {
+                        assert!(max_len > 0, "{title}: {name} accepts no text");
+                        assert!(
+                            value.chars().count() <= max_len,
+                            "{title}: {name} starts longer than its limit"
+                        );
+                    }
+                    ControlKind::OpenFile { extensions } => {
+                        assert!(
+                            !extensions.is_empty(),
+                            "{title}: {name} accepts no file type"
+                        );
+                        for extension in extensions {
+                            assert!(
+                                !extension.is_empty()
+                                    && extension.chars().all(|c| c.is_ascii_alphanumeric()),
+                                "{title}: {name} lists '{extension}', not a bare extension"
+                            );
+                        }
+                    }
+                    ControlKind::Toggle { .. } | ControlKind::Action | ControlKind::SaveFile => {}
                 }
             }
         }
@@ -437,7 +719,119 @@ mod tests {
                             .apply(name, ControlInput::Choice(usize::MAX));
                         assert_eq!(deck.get(id).controls(), before, "{title}: {name}");
                     }
-                    ControlKind::Toggle { .. } | ControlKind::Action => {}
+                    ControlKind::Toggle { .. }
+                    | ControlKind::Action
+                    | ControlKind::Text { .. }
+                    | ControlKind::OpenFile { .. }
+                    | ControlKind::SaveFile => {}
+                }
+            }
+        }
+    }
+
+    /// Text and file controls take whatever the user types or picks: text stays one line within
+    /// the declared limit, and a path that cannot be read changes nothing but the status.
+    #[test]
+    fn hostile_text_and_unreadable_files_leave_every_scene_well_formed() {
+        let mut deck = FeatureDeck::new();
+        let long = "x".repeat(10_000);
+        for id in FeatureId::all() {
+            let title = id.info().title;
+            for control in deck.get(id).controls() {
+                let name = control.id;
+                match control.kind {
+                    ControlKind::Text { max_len, .. } => {
+                        for sent in [
+                            long.as_str(),
+                            "a\nb\u{0}c\td",
+                            "\u{1F600}\u{301}\u{5d0}",
+                            "",
+                        ] {
+                            deck.get_mut(id).apply(name, ControlInput::Text(sent));
+                            let now = deck.get(id).controls();
+                            let Some(ControlKind::Text { value, .. }) =
+                                now.iter().find(|c| c.id == name).map(|c| &c.kind)
+                            else {
+                                panic!("{title}: {name} is no longer a text field");
+                            };
+                            assert!(value.chars().count() <= max_len, "{title}: {name}");
+                            assert!(
+                                !value.chars().any(char::is_control),
+                                "{title}: {name} kept a control character from {sent:?}"
+                            );
+                        }
+                    }
+                    ControlKind::OpenFile { .. } => {
+                        let before = deck.get(id).controls();
+                        let meshes = deck.get(id).scene().meshes().len();
+                        for path in ["", "no/such/file.bin", "."] {
+                            deck.get_mut(id)
+                                .apply(name, ControlInput::File(std::path::Path::new(path)));
+                            assert!(deck.get(id).status().is_some(), "{title}: {name} is silent");
+                        }
+                        assert_eq!(deck.get(id).controls(), before, "{title}: {name}");
+                        assert_eq!(deck.get(id).scene().meshes().len(), meshes);
+                    }
+                    ControlKind::SaveFile => {
+                        assert!(
+                            deck.get(id).export("no-such-control").is_none(),
+                            "{title}: exports for a control it does not have"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_system_font_deck_sets_its_lettering_in_the_font_it_finds() {
+        let found = find_system_font().is_some();
+        let deck = FeatureDeck::with_system_font();
+        let id = FeatureId::parse("text").expect("text is registered");
+        let font = deck
+            .get(id)
+            .readouts()
+            .into_iter()
+            .find(|readout| readout.label == "Font")
+            .expect("the Text scene reports its font");
+        assert_eq!(font.value != "None", found);
+    }
+
+    /// Every transform a scene shows stays finite whatever time step a host passes.
+    #[test]
+    fn a_non_finite_or_negative_time_step_never_reaches_a_transform() {
+        // A host that draws splats and has a font, so every scene shows all it can animate.
+        let font = find_system_font();
+        let mut deck = FeatureDeck::for_host(&HostSetup {
+            draws_splats: true,
+            font: font.as_ref(),
+            ..HostSetup::default()
+        });
+        for id in FeatureId::all() {
+            let title = id.info().title;
+            // Switch every animation on.
+            for control in deck.get(id).controls() {
+                if matches!(control.kind, ControlKind::Toggle { .. }) {
+                    deck.get_mut(id)
+                        .apply(control.id, ControlInput::Toggle(true));
+                }
+            }
+            for dt in [0.1, f32::INFINITY, f32::NAN, f32::NEG_INFINITY, -1.0, 0.1] {
+                deck.get_mut(id).step(dt);
+                let feature = deck.get(id);
+                let scene = feature.scene();
+                for mesh in scene.meshes() {
+                    assert!(
+                        scene.world_matrix(mesh.node).is_finite(),
+                        "{title}: a mesh transform is not finite after step({dt})"
+                    );
+                }
+                if let Some(layer) = feature.splats() {
+                    assert!(
+                        layer.transform.is_finite(),
+                        "{title}: splats after step({dt})"
+                    );
                 }
             }
         }
