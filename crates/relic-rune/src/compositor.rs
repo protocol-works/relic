@@ -92,6 +92,30 @@ impl<S: 'static> RelicConfig<S> {
     }
 
     /// Requests optional `wgpu::Features` when supported by the host adapter (`empty()` by default).
+    ///
+    /// Rune owns the device and enables the subset of `features` its adapter offers, so asking
+    /// can never fail and Relic keeps working without them.
+    ///
+    /// # Compressed textures
+    ///
+    /// Pass [`TEXTURE_COMPRESSION_FEATURES`](relic::render::TEXTURE_COMPRESSION_FEATURES) to keep
+    /// block-compressed textures (BC and ASTC, for example decoded from KTX2) compressed in GPU
+    /// memory; without the features every texture is uploaded as RGBA8:
+    ///
+    /// ```no_run
+    /// use relic_rune::prelude::*;
+    ///
+    /// # #[derive(Default)]
+    /// # struct AppState;
+    /// let config = RelicConfig::<AppState>::new().features(TEXTURE_COMPRESSION_FEATURES);
+    /// ```
+    ///
+    /// This is off by default because it has a cost on macOS: Rune's native Metal backend, the
+    /// default there, offers neither BC nor ASTC. When a compositor wants a feature that backend
+    /// lacks, Rune draws the **whole app** (2D UI included) with wgpu instead and reports a
+    /// one-time `GpuBackendFeatureFallback` diagnostic. Opt in when texture memory matters more
+    /// to your app than Rune's native renderer; on other platforms Rune already draws with wgpu
+    /// and the request is free.
     #[must_use]
     pub fn features(mut self, features: wgpu::Features) -> Self {
         self.features = features;

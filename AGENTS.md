@@ -19,7 +19,9 @@ scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), che
 
 - **`relic-core` and `relic-physics` never depend on `wgpu`, `winit`, `rune`, or any GPU/UI crate.**
 - **`relic-render` owns `wgpu`:** default builds require only `wgpu::Features::empty()`,
-  `Limits::downlevel_defaults()`, uniform buffers, and portable WGSL. Opt-in `--features compute`
+  `Limits::downlevel_defaults()`, uniform buffers, and portable WGSL. Using optional features an
+  adapter offers (for example texture compression) is allowed as long as it is opt-in and Relic
+  runs without them. Opt-in `--features compute`
   adds baseline WebGPU compute shaders & storage buffers (`GpuParticleSystem`, `GpuSpringCloth`) —
   still `wgpu::Features::empty()`, with runtime `supports_compute` graceful fallback.
 - **`relic-rune` is the sole Rune bridge** (excluded from the root workspace alongside
