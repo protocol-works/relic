@@ -53,6 +53,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   building it with a struct literal must add them or switch to `PostProcessConfig::new()` and the
   `with_*` builders.
 
+### Changed — BVH Raycast Performance
+
+- `relic-core` (`Bvh::raycast`, `MeshData::raycast`): rays now traverse a four-wide collapse of the
+  SAH tree, testing four child boxes and up to four leaf triangles per SIMD step, so a ray takes
+  far fewer unpredictable branches (`bench_engine` 10k rays against a 10k-triangle torus:
+  `196` → `167 ns/ray` median, `202` → `175` p90). The binary traversal still serves
+  axis-parallel rays and meshes edited since the tree was built.
+  - Both traversals agree on hit or miss. When a ray hits two triangles at near-equal distance
+    (overlapping coplanar triangles, or a ray through a shared edge or vertex) away from the
+    origin, which one is reported can differ and the distance can differ by floating-point
+    rounding.
+  - The wide tree is kept alongside the binary one, so a built `Bvh` uses a little over twice the
+    memory, and `Bvh::build` takes about 4% longer (`2.09` → `2.18 ms` median for that torus).
+  - `BvhTraverseStats::nodes_visited` counts four boxes per wide node visited.
+
 ### Changed — Physics Step & Splat Sort Performance
 
 - `relic-physics` (`PhysicsWorld::step`): the contact velocity solver keeps each contact
