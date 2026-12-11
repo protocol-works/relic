@@ -8,6 +8,7 @@
 //! storage buffers.
 
 mod shaders;
+mod shadow_shader;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -729,7 +730,7 @@ impl SkinnedMeshPass {
                 self.device
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("relic-skinned-shadow-shader"),
-                        source: wgpu::ShaderSource::Wgsl(shaders::SKINNED_SHADOW_WGSL.into()),
+                        source: wgpu::ShaderSource::Wgsl(shadow_shader::SKINNED_SHADOW_WGSL.into()),
                     })
             });
             let buffers = Self::vertex_buffers();

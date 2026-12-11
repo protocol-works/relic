@@ -646,49 +646,6 @@ impl Renderer {
         self.viewport = [width.max(1) as f32, height.max(1) as f32];
     }
 
-    /// Number of shadow-atlas slots rendered for the most recently prepared frame.
-    pub fn shadow_count(&self) -> usize {
-        self.shadow_count
-    }
-
-    /// Number of distinct hardware-instanced geometry batches currently cached.
-    pub fn cached_batch_count(&self) -> usize {
-        self.batches.len()
-    }
-
-    /// Number of scene textures currently uploaded to the GPU.
-    pub fn cached_texture_count(&self) -> usize {
-        self.textures.map.len()
-    }
-
-    /// Whether the `4096 × 4096` `Depth32Float` shadow atlas (`~64 MiB`) is currently allocated.
-    #[inline]
-    pub fn has_shadow_atlas(&self) -> bool {
-        self.shadow_atlas.has_atlas()
-    }
-
-    /// Whether the mipmapped HDR [`TransmissionGrabChain`] is currently allocated.
-    #[inline]
-    pub fn has_transmission_grab(&self) -> bool {
-        self.transmission_grab.is_some()
-    }
-
-    /// Number of lazily-compiled pipelines in the internal [`SkinnedMeshPass`].
-    #[inline]
-    pub fn compiled_skinned_pipeline_count(&self) -> usize {
-        self.skinned_pass
-            .as_ref()
-            .map_or(0, SkinnedMeshPass::compiled_pipeline_count)
-    }
-
-    /// Number of lazily-compiled pipelines in the internal [`VatMeshPass`].
-    #[inline]
-    pub fn compiled_vat_pipeline_count(&self) -> usize {
-        self.vat_pass
-            .as_ref()
-            .map_or(0, VatMeshPass::compiled_pipeline_count)
-    }
-
     /// Immediately frees transient GPU render targets (`ShadowAtlas` and `TransmissionGrabChain`).
     ///
     /// They are reallocated lazily on the next frame that actually renders shadows or
