@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Faster SSAO Blur
+
+- `relic-render` (`EffectComposer`): the SSAO pass stores the depth it worked at beside each
+  occlusion value, so the depth-aware blur reads one texel per tap instead of an occlusion texel
+  and a scene depth sample (`bench_engine` post-processing at `2560×1440`: `4.68` → `4.05 ms/frame`
+  median, `4.71` → `4.07` p90). The result is unchanged. The unblurred occlusion target grows
+  from one to four bytes per texel at half resolution.
+
 ### Changed — Faster Selection Outline
 
 - `relic-render` (`EffectComposer`): the selection outline finds each pixel's nearest silhouette
