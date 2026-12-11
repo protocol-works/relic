@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Camera Rigs
+
+- `relic-physics` (`MapControls`): ground-plane map camera. Primary drag pans with the grabbed
+  ground point pinned under the cursor, `zoom_at` zooms toward the ground point under the cursor,
+  secondary drag turns within pitch limits, and `pan_by` slides along the heading.
+- `relic-physics` (`ArcballControls`): quaternion arcball about a focus point with no fixed up
+  direction, so it turns through the poles without locking; the point grabbed at press follows
+  the cursor, with `roll_by`, view-plane pan, and clamped zoom.
+- `relic-physics` (`FlyControls`): free-flight camera driven by `FlyInput` thrust, look, roll, and
+  boost, with closed-form velocity and position integration (a straight path under steady thrust
+  does not depend on the step size) and an upright first-person mode (`with_upright`).
+- All three take plain `PointerEvent` / axis input, ease toward their goal, and report
+  `is_settled` so hosts can stop redrawing. Drags are explicit `MapDrag` / `ArcballDrag` state
+  machines. `relic-render` example `camera_rigs` renders a scripted tour of all three.
+
 ### Added — glTF 2.0 Export & PNG Codec
 
 - `relic-core` (`GltfExporter` / `write_glb`): serializes a `Scene`, or the subtrees selected with
@@ -170,6 +185,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The prelude carries `decode_image`, `image_decoder`, `Texture2DImageExt` and the types;
   `decode_png` and `decode_jpeg` are reached as `relic::image::decode_png` / `decode_jpeg`, since
   the prelude's `decode_png` is `relic-core`'s own non-interlaced decoder.
+
+### Fixed
+
+- `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
+  far from zero. Near the target a step became shorter than the float spacing, so the value
+  stopped a few increments short with a velocity that never decayed and `is_settled` stayed
+  false, which kept spring-driven views animating instead of idling.
 
 ### Changed
 
