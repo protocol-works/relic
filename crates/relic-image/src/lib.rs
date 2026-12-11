@@ -1,7 +1,8 @@
 //! # relic-image
 //!
 //! GPU-free image decoding for [Relic](https://github.com/protocol-works/relic): turns encoded
-//! **PNG** and **JPEG** files into [`relic_core::Texture2D`] values.
+//! **PNG** and **JPEG** files, and with the `ktx2` feature **KTX2** texture containers, into
+//! [`relic_core::Texture2D`] values.
 //!
 //! `relic-core` depends only on `glam`. It reads non-interlaced PNGs itself and leaves every
 //! other compressed image format to a caller-supplied [`relic_core::ImageDecoder`]. This crate is
@@ -24,7 +25,7 @@
 //! # }
 //! ```
 //!
-//! Every decoder returns tightly packed 8-bit RGBA flagged as sRGB color; call
+//! PNG and JPEG decode to tightly packed 8-bit RGBA flagged as sRGB color; call
 //! [`relic_core::Texture2D::with_srgb`]`(false)` for data maps such as normals or roughness (the
 //! glTF loaders do this for the maps that need it).
 //!
@@ -32,11 +33,22 @@
 //! chunks, embedded ICC profiles, and the EXIF orientation of a JPEG. Pixels come out as stored,
 //! in file order.
 //!
+//! ## KTX2 (`ktx2` feature)
+//!
+//! `decode_ktx2` reads 2D KTX2 files holding `R8G8B8(A8)`, BC1, BC3, BC4, BC5, BC7, or ASTC LDR
+//! (every 2D block footprint) data, with optional Zstandard or zlib level supercompression. Blocks
+//! are decoded to RGBA8 in software, so the result works on every GPU. The file's mip levels become
+//! the texture's precomputed mip chain, and its `VkFormat` decides whether the texture is sRGB.
+//! Cube maps, arrays, 3D textures, HDR formats, and Basis Universal payloads return
+//! [`ImageError::Unsupported`].
+//!
 //! ## Safety and untrusted input
 //!
 //! * `#![forbid(unsafe_code)]`, like every Relic crate. PNG uses the `png` crate and JPEG uses
 //!   `zune-jpeg` with its SIMD features disabled, the configuration in which both crates forbid
 //!   `unsafe` in their own code.
+//!   The KTX2 container is parsed by this crate; its block and stream decoders (`bcdec_rs`,
+//!   `astc-decode`, `miniz_oxide`, `ruzstd`) are safe Rust except for `ruzstd`'s output buffers.
 //! * Malformed, truncated, or unsupported files return [`ImageError`]. A JPEG counts as
 //!   truncated when its scans are not followed by an end-of-image marker; a PNG when its data
 //!   ends early.
@@ -60,13 +72,21 @@ use std::fmt;
 use relic_core::Texture2D;
 
 mod jpeg;
+#[cfg(feature = "ktx2")]
+mod ktx2;
 mod png;
 
 /// Default [`DecodeLimits::max_pixels`]: `67,108,864` pixels (an `8192 × 8192` image, `256 MiB` of
 /// decoded RGBA8; see the crate docs for the peak while decoding).
 pub const DEFAULT_MAX_PIXELS: u64 = 8192 * 8192;
 
-/// Encoded image container formats this crate decodes.
+/// The KTX2 file identifier, recognized by [`ImageFormat::sniff`] whether or not the `ktx2`
+/// feature is enabled.
+const KTX2_MAGIC: [u8; 12] = [
+    0xab, b'K', b'T', b'X', b' ', b'2', b'0', 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
+];
+
+/// Encoded image container formats this crate recognizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageFormat {
@@ -74,6 +94,8 @@ pub enum ImageFormat {
     Png,
     /// JPEG / JFIF (`image/jpeg`), baseline or progressive.
     Jpeg,
+    /// Khronos KTX 2.0 texture container (`image/ktx2`). Decoding requires the `ktx2` feature.
+    Ktx2,
 }
 
 impl ImageFormat {
@@ -83,6 +105,8 @@ impl ImageFormat {
             Some(Self::Png)
         } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
             Some(Self::Jpeg)
+        } else if bytes.starts_with(&KTX2_MAGIC) {
+            Some(Self::Ktx2)
         } else {
             None
         }
@@ -96,6 +120,8 @@ impl ImageFormat {
         } else if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg")
         {
             Some(Self::Jpeg)
+        } else if mime.eq_ignore_ascii_case("image/ktx2") {
+            Some(Self::Ktx2)
         } else {
             None
         }
@@ -106,6 +132,7 @@ impl ImageFormat {
         match self {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
+            Self::Ktx2 => "image/ktx2",
         }
     }
 }
@@ -166,6 +193,14 @@ pub enum ImageError {
     Png(String),
     /// The JPEG stream is malformed, truncated, or uses an unsupported feature.
     Jpeg(String),
+    /// The KTX2 container is malformed or truncated.
+    Ktx2(String),
+    /// The file is well-formed but uses something this build does not decode: a KTX2 layout or
+    /// pixel format outside the supported set, or a format whose cargo feature is disabled. The
+    /// string names what was unsupported.
+    Unsupported(String),
+    /// The image declares a zero width or height.
+    EmptyImage,
     /// The image has more pixels than [`DecodeLimits::max_pixels`] allows.
     TooLarge {
         /// Declared width in pixels.
@@ -183,6 +218,9 @@ impl fmt::Display for ImageError {
             Self::UnknownFormat => write!(f, "unrecognized image format"),
             Self::Png(e) => write!(f, "invalid PNG: {e}"),
             Self::Jpeg(e) => write!(f, "invalid JPEG: {e}"),
+            Self::Ktx2(e) => write!(f, "invalid KTX2: {e}"),
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::EmptyImage => write!(f, "image has zero width or height"),
             Self::TooLarge {
                 width,
                 height,
@@ -239,29 +277,74 @@ pub fn decode_jpeg_with_limits(
     jpeg::decode(bytes, limits)
 }
 
-/// Decodes a PNG or JPEG file, identified by its magic bytes, with [`DecodeLimits::default`].
+/// Decodes a KTX2 texture container into a [`Texture2D`] with [`DecodeLimits::default`].
+///
+/// Accepts 2D textures holding `R8G8B8(A8)`, BC1, BC3, BC4, BC5, BC7, or ASTC LDR data, optionally
+/// supercompressed per level with Zstandard or zlib. Block-compressed data is decoded to RGBA8 in
+/// software. The result differs from the PNG / JPEG decoders in two ways:
+///
+/// * **Mip levels** stored in the file become the texture's precomputed chain
+///   ([`Texture2D::mip_level_count`]) and nothing further is generated. A file with
+///   `levelCount = 0` asks for generated mipmaps and keeps [`Texture2D::generate_mipmaps`] on.
+/// * **Color space** follows the file's `VkFormat`: `*_SRGB` formats are flagged sRGB, `*_UNORM`
+///   formats linear.
+///
+/// BC4 decodes to `(r, 0, 0, 255)` and BC5 to `(r, g, 0, 255)`, matching what a GPU returns when
+/// sampling those formats.
+#[cfg(feature = "ktx2")]
+pub fn decode_ktx2(bytes: &[u8]) -> Result<Texture2D, ImageError> {
+    decode_ktx2_with_limits(bytes, DecodeLimits::default())
+}
+
+/// Decodes a KTX2 file like [`decode_ktx2`] under explicit [`DecodeLimits`], which apply to the
+/// base level.
+#[cfg(feature = "ktx2")]
+pub fn decode_ktx2_with_limits(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<Texture2D, ImageError> {
+    ktx2::decode(bytes, limits)
+}
+
+/// Decodes `bytes` as `format`.
+fn decode_as(
+    format: ImageFormat,
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<Texture2D, ImageError> {
+    match format {
+        ImageFormat::Png => png::decode(bytes, limits),
+        ImageFormat::Jpeg => jpeg::decode(bytes, limits),
+        #[cfg(feature = "ktx2")]
+        ImageFormat::Ktx2 => ktx2::decode(bytes, limits),
+        #[cfg(not(feature = "ktx2"))]
+        ImageFormat::Ktx2 => Err(ImageError::Unsupported(String::from(
+            "KTX2 decoding (enable the `ktx2` cargo feature of relic-image)",
+        ))),
+    }
+}
+
+/// Decodes a PNG, JPEG, or (with the `ktx2` feature) KTX2 file, identified by its magic bytes,
+/// with [`DecodeLimits::default`].
 pub fn decode_image(bytes: &[u8]) -> Result<Texture2D, ImageError> {
     decode_image_with_limits(bytes, DecodeLimits::default())
 }
 
-/// Decodes a PNG or JPEG file like [`decode_image`] under explicit [`DecodeLimits`].
+/// Decodes an image file like [`decode_image`] under explicit [`DecodeLimits`].
 pub fn decode_image_with_limits(
     bytes: &[u8],
     limits: DecodeLimits,
 ) -> Result<Texture2D, ImageError> {
-    match ImageFormat::sniff(bytes) {
-        Some(ImageFormat::Png) => png::decode(bytes, limits),
-        Some(ImageFormat::Jpeg) => jpeg::decode(bytes, limits),
-        None => Err(ImageError::UnknownFormat),
-    }
+    let format = ImageFormat::sniff(bytes).ok_or(ImageError::UnknownFormat)?;
+    decode_as(format, bytes, limits)
 }
 
 /// [`relic_core::ImageDecoder`] callback for the glTF / GLB loaders
 /// ([`relic_core::GltfLoadOptions::with_image_decoder`]).
 ///
 /// The format is taken from the file's magic bytes and `mime_type` is ignored, since exporters
-/// frequently mislabel images. Returns `None` for anything that is not a decodable PNG or JPEG so
-/// the loader can fall back to its built-in formats. A corrupt or over-limit file is `None` too:
+/// frequently mislabel images. Returns `None` for anything this crate cannot decode so the loader
+/// can fall back to its built-in formats. A corrupt or over-limit file is `None` too:
 /// the loader then tries its own decoders (which include a small non-interlaced PNG decoder with
 /// its own pixel budget, [`relic_core::GltfLoadOptions::with_max_image_pixels`]) and otherwise
 /// substitutes its placeholder texture without reporting an error.
@@ -294,7 +377,11 @@ pub trait Texture2DImageExt: Sized {
     /// Decodes a JPEG file (see [`decode_jpeg`]).
     fn from_jpeg_bytes(bytes: &[u8]) -> Result<Self, ImageError>;
 
-    /// Decodes a PNG or JPEG file identified by its magic bytes (see [`decode_image`]).
+    /// Decodes a KTX2 texture container (see [`decode_ktx2`]).
+    #[cfg(feature = "ktx2")]
+    fn from_ktx2_bytes(bytes: &[u8]) -> Result<Self, ImageError>;
+
+    /// Decodes an image file identified by its magic bytes (see [`decode_image`]).
     fn from_image_bytes(bytes: &[u8]) -> Result<Self, ImageError>;
 }
 
@@ -305,6 +392,11 @@ impl Texture2DImageExt for Texture2D {
 
     fn from_jpeg_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
         decode_jpeg(bytes)
+    }
+
+    #[cfg(feature = "ktx2")]
+    fn from_ktx2_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
+        decode_ktx2(bytes)
     }
 
     fn from_image_bytes(bytes: &[u8]) -> Result<Self, ImageError> {

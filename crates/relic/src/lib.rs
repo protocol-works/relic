@@ -343,6 +343,8 @@ pub mod prelude {
         sphere_mesh, text_mesh, torus_mesh, transform_aabb, triangulate_polygon, tube_mesh,
         unpack_vat_position_texture, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
+    #[cfg(feature = "ktx2")]
+    pub use relic_image::decode_ktx2;
     #[cfg(feature = "image")]
     pub use relic_image::{
         DecodeLimits, ImageError, ImageFormat, Texture2DImageExt, decode_image, image_decoder,

@@ -137,6 +137,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `TextMesh::omitted` report glyphs and letters that were left out.
 - `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
 
+### Added — KTX2 Texture Containers (`relic-image` `ktx2` Feature)
+
+- Opt-in `ktx2` feature on `relic-image` (and on the `relic` facade): `decode_ktx2` /
+  `Texture2D::from_ktx2_bytes` read 2D **KTX2** files holding `R8G8B8(A8)`, **BC1 / BC3 / BC4 /
+  BC5 / BC7**, or **ASTC LDR** (all fourteen 2D block footprints) data, with optional **Zstandard**
+  or **zlib** level supercompression. Blocks are decoded to RGBA8 in software, so the textures
+  work on every GPU. The file's mip levels become the texture's precomputed mip chain
+  (`levelCount = 0` leaves generation to the renderer) and its `VkFormat` selects sRGB or linear.
+  `decode_image` and `image_decoder` recognize KTX2 by its magic bytes. Cube maps, arrays, 3D
+  textures, HDR formats, and Basis Universal payloads return the new `ImageError::Unsupported`;
+  malformed containers return `ImageError::Ktx2`. `ImageFormat` and `ImageError` are now
+  `#[non_exhaustive]`.
+
 ### Added — `relic-image` Crate (PNG & JPEG Texture Decoding)
 
 - New GPU-free `relic-image` crate decoding **PNG** (every color type and bit depth, palette,
