@@ -379,7 +379,7 @@ fn bench_1m_splat_pass(
     let cloud = GaussianSplatCloud::from_splats(
         (0..SPLAT_COUNT)
             .map(|i| {
-                let unit = |salt| hash(i, salt) * 2.0 - 1.0;
+                let unit = |channel| hash(i, channel) * 2.0 - 1.0;
                 let position = Vec3::new(unit(1), unit(2) * 0.5, unit(3)) * 6.0;
                 let scale = Vec3::new(0.01 + 0.03 * hash(i, 4), 0.01, 0.01 + 0.02 * hash(i, 5));
                 let rotation = Quat::from_euler(glam::EulerRot::XYZ, unit(6) * 3.0, unit(7), 0.0);

@@ -29,13 +29,13 @@ pub fn ease_out_cubic(v: f32) -> f32 {
     1.0 - (1.0 - clamp01(v)).powi(3)
 }
 
-/// Deterministic pseudo-random number in `0.0..1.0` for an `(index, salt)` pair.
+/// Deterministic pseudo-random number in `0.0..1.0` for an `(index, channel)` pair.
 ///
 /// This is the classic `fract(sin(x) * 43758.5453)` shader hash: stable across
 /// platforms for the small integer inputs Relic uses, and free of global state.
 #[inline]
-pub fn hash(index: i32, salt: i32) -> f32 {
-    fract(((index as f32) * 127.1 + (salt as f32) * 311.7 + 0.5).sin() * 43_758.547)
+pub fn hash(index: i32, channel: i32) -> f32 {
+    fract(((index as f32) * 127.1 + (channel as f32) * 311.7 + 0.5).sin() * 43_758.547)
 }
 
 #[cfg(test)]
