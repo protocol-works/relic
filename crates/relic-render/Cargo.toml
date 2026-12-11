@@ -26,6 +26,7 @@ wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 
 [dev-dependencies]
 png.workspace = true
+relic-image = { workspace = true, features = ["ktx2"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/relic-core",
+    "crates/relic-image",
     "crates/relic-render",
     "crates/relic-physics",
     "crates/relic",
@@ -13,6 +14,7 @@ members = [
 ]
 default-members = [
     "crates/relic-core",
+    "crates/relic-image",
     "crates/relic-render",
     "crates/relic-physics",
     "crates/relic",
@@ -38,6 +40,7 @@ categories = ["graphics", "rendering", "game-development"]
 [workspace.dependencies]
 relic = { path = "crates/relic", version = "0.1.0-dev" }
 relic-core = { path = "crates/relic-core", version = "0.1.0-dev" }
+relic-image = { path = "crates/relic-image", version = "0.1.0-dev" }
 relic-physics = { path = "crates/relic-physics", version = "0.1.0-dev" }
 relic-render = { path = "crates/relic-render", version = "0.1.0-dev" }
 
@@ -47,6 +50,13 @@ png = "0.18"
 pollster = "1"
 wgpu = { version = "~30.0.1", default-features = false }
 winit = "0.30"
+# KTX2 decoding (`relic-image/ktx2`): block decoders, zlib / zstd level supercompression.
+astc-decode = "0.3"
+bcdec_rs = "0.2"
+miniz_oxide = "0.9"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+# SIMD features stay off: without them `zune-jpeg` builds under `#![forbid(unsafe_code)]`.
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

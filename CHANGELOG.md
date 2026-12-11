@@ -152,6 +152,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `TextMesh::omitted` report glyphs and letters that were left out.
 - `examples/geometry --font Font.ttf [--text TITLE]`: adds an extruded title and SDF captions.
 
+### Added — KTX2 Texture Containers (`relic-image` `ktx2` Feature)
+
+- Opt-in `ktx2` feature on `relic-image` (and on the `relic` facade): `decode_ktx2` /
+  `Texture2D::from_ktx2_bytes` read 2D **KTX2** files holding `R8G8B8(A8)`, **BC1 / BC3 / BC4 /
+  BC5 / BC7**, or **ASTC LDR** (all fourteen 2D block footprints) data, with optional **Zstandard**
+  or **zlib** level supercompression. Blocks are decoded to RGBA8 in software, so the textures
+  work on every GPU. The file's mip levels become the texture's precomputed mip chain
+  (`levelCount = 0` leaves generation to the renderer) and its `VkFormat` selects sRGB or linear.
+  `decode_image` and `image_decoder` recognize KTX2 by its magic bytes. Cube maps, arrays, 3D
+  textures, HDR formats, and Basis Universal payloads return the new `ImageError::Unsupported`;
+  malformed containers return `ImageError::Ktx2`. `ImageFormat` and `ImageError` are now
+  `#[non_exhaustive]`.
+
+### Added — `relic-image` Crate (PNG & JPEG Texture Decoding)
+
+- New GPU-free `relic-image` crate decoding **PNG** (every color type and bit depth, palette,
+  `tRNS`, Adam7 interlacing) and **JPEG** (baseline and progressive; grayscale, YCbCr, CMYK / YCCK)
+  files into sRGB RGBA8 `Texture2D`s: `decode_png`, `decode_jpeg`, `decode_image` (format from magic
+  bytes), the `Texture2DImageExt` trait (`Texture2D::from_png_bytes` / `from_jpeg_bytes` /
+  `from_image_bytes`), and `image_decoder`, a drop-in `ImageDecoder` for
+  `GltfLoadOptions::with_image_decoder` so glTF / GLB files with PNG or JPEG textures load without
+  custom code. `#![forbid(unsafe_code)]`, built on `png` and `zune-jpeg` (SIMD features off);
+  malformed input returns `ImageError` and `DecodeLimits` caps the decoded size (`8192 × 8192`
+  pixels by default) before allocation. `relic-core` stays `glam`-only. Re-exported as
+  `relic::image` and in the prelude behind the opt-in `image` feature of `relic`. New
+  `image_textures` example in `relic-render`. Truncated JPEGs (no end-of-image marker after the
+  scans), JPEGs whose first component is sampled more coarsely than another, and baseline JPEGs
+  stored one component per scan with vertical subsampling are rejected; palette PNGs with malformed
+  `PLTE` / `tRNS` chunks decode without panicking; `ImageFormat`, `ImageError` and `DecodeLimits`
+  are `#[non_exhaustive]`. Peak memory while decoding is two to three times the decoded RGBA8 size.
+  The prelude carries `decode_image`, `image_decoder`, `Texture2DImageExt` and the types;
+  `decode_png` and `decode_jpeg` are reached as `relic::image::decode_png` / `decode_jpeg`, since
+  the prelude's `decode_png` is `relic-core`'s own non-interlaced decoder.
+
 ### Fixed
 
 - `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
