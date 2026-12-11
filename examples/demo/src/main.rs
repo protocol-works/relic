@@ -38,9 +38,9 @@ use relic::prelude::*;
 #[cfg(feature = "compute")]
 use relic_example_scenes::{ARENA_FLOOR_Y, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE};
 use relic_example_scenes::{
-    DEFAULT_TIER2_EXPOSURE, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
-    MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture, RenderStatsSnapshot,
-    SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
+    DEFAULT_TIER2_EXPOSURE, FeatureDeck, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS,
+    MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture,
+    RenderStatsSnapshot, SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
     estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
     step_compute_particle_count, step_light_count, step_particle_count,
 };
@@ -51,8 +51,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+mod scene_keys;
+mod stats;
+
+use scene_keys::shortcut_scene;
+use stats::snapshot_from_gpu_stats;
+
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
-const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Studio) · [1..6] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Physics) · [Space] turntable / cannon (Physics) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
+const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Studio) · [1..9] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Physics) · [Space] turntable / cannon (Physics) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
 
 const ORBIT_SENSITIVITY: f32 = 0.0072;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -139,6 +145,14 @@ fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
             )
             .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
             .with_fxaa(true),
+        SceneKind::Feature(_) => PostProcessConfig::new()
+            .with_bloom(
+                BloomConfig::default()
+                    .with_threshold(0.95)
+                    .with_intensity(0.2),
+            )
+            .with_ssao(SsaoConfig::default().with_radius(0.45).with_intensity(0.9))
+            .with_fxaa(true),
     }
 }
 
@@ -169,23 +183,6 @@ const fn next_gizmo_mode(mode: GizmoMode) -> GizmoMode {
         GizmoMode::Translate => GizmoMode::Rotate,
         GizmoMode::Rotate => GizmoMode::Scale,
         GizmoMode::Scale => GizmoMode::Translate,
-    }
-}
-
-fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
-    RenderStatsSnapshot {
-        draw_calls: s.draw_calls,
-        instances: s.instances,
-        culled_meshes: s.culled_meshes,
-        active_lods: s.active_lods,
-        triangles: s.triangles,
-        active_lights: s.active_lights,
-        shadow_tiles: s.shadow_tiles,
-        particles: s.particles,
-        sprites: s.sprites,
-        lines: s.lines,
-        cached_batches: s.cached_batches,
-        cached_textures: s.cached_textures,
     }
 }
 
@@ -240,7 +237,7 @@ where
                 let s = next_val()?;
                 args.scene = SceneKind::parse(&s).ok_or_else(|| {
                     format!(
-                        "unknown --scene {s} (expected sculpture|materials|raycast|postfx|studio|physics)"
+                        "unknown --scene {s} (expected sculpture|materials|raycast|postfx|studio|physics or a feature scene id such as primitives)"
                     )
                 })?;
             }
@@ -295,7 +292,7 @@ where
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -495,6 +492,7 @@ struct DemoWorld {
     tier3: Tier3Studio,
     tier4: Tier4Arena,
     tier4_needs_gpu_reset: bool,
+    features: FeatureDeck,
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
     frame_stats: FrameStats,
@@ -521,6 +519,7 @@ impl DemoWorld {
             tier3: Tier3Studio::new(),
             tier4: Tier4Arena::new(),
             tier4_needs_gpu_reset: false,
+            features: FeatureDeck::with_system_font(),
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
             frame_stats: FrameStats::new(),
@@ -614,6 +613,7 @@ impl DemoWorld {
             SceneKind::Tier2Lab => &self.tier2.scene,
             SceneKind::Tier3Studio => &self.tier3.scene,
             SceneKind::Tier4Arena => &self.tier4.scene,
+            SceneKind::Feature(id) => self.features.get(id).scene(),
         }
     }
 
@@ -712,6 +712,7 @@ impl DemoWorld {
                 self.refresh_cpu_render_stats();
                 println!("physics: Arena reset");
             }
+            SceneKind::Feature(_) => {}
         }
     }
 
@@ -874,6 +875,7 @@ impl DemoWorld {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
+            SceneKind::Feature(_) => self.hovered_node = None,
         }
     }
 
@@ -973,6 +975,7 @@ impl DemoWorld {
                 self.refresh_cpu_render_stats();
                 1
             }
+            SceneKind::Feature(_) => 0,
         }
     }
 
@@ -990,8 +993,10 @@ impl DemoWorld {
         self.lab.step(dt, self.time);
         self.tier2.step(dt, self.time);
         self.tier3.step(dt, self.time, &cam);
-        if self.scene == SceneKind::Tier4Arena {
-            self.tier4.step(dt);
+        match self.scene {
+            SceneKind::Tier4Arena => self.tier4.step(dt),
+            SceneKind::Feature(id) => self.features.get_mut(id).step(dt),
+            _ => {}
         }
     }
 
@@ -1743,29 +1748,11 @@ impl ApplicationHandler for DemoApp {
                             self.world.toggle_turntable();
                         }
                     }
-                    PhysicalKey::Code(KeyCode::Digit1) => {
-                        self.world.set_scene(SceneKind::Sculpture);
-                        self.refresh_window_title_now();
-                    }
-                    PhysicalKey::Code(KeyCode::Digit2) => {
-                        self.world.set_scene(SceneKind::Materials);
-                        self.refresh_window_title_now();
-                    }
-                    PhysicalKey::Code(KeyCode::Digit3) => {
-                        self.world.set_scene(SceneKind::Tier1Lab);
-                        self.refresh_window_title_now();
-                    }
-                    PhysicalKey::Code(KeyCode::Digit4) => {
-                        self.world.set_scene(SceneKind::Tier2Lab);
-                        self.refresh_window_title_now();
-                    }
-                    PhysicalKey::Code(KeyCode::Digit5) => {
-                        self.world.set_scene(SceneKind::Tier3Studio);
-                        self.refresh_window_title_now();
-                    }
-                    PhysicalKey::Code(KeyCode::Digit6) => {
-                        self.world.set_scene(SceneKind::Tier4Arena);
-                        self.refresh_window_title_now();
+                    PhysicalKey::Code(code) if shortcut_scene(code, self.modifiers).is_some() => {
+                        if let Some(scene) = shortcut_scene(code, self.modifiers) {
+                            self.world.set_scene(scene);
+                            self.refresh_window_title_now();
+                        }
                     }
                     PhysicalKey::Code(KeyCode::KeyB) => {
                         let on = self.world.toggle_bloom();

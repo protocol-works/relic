@@ -11,9 +11,9 @@ crates/relic-physics/   GPU- & UI-free physics (`glam` + relic-core): determinis
 crates/relic-render/    wgpu renderer (`Features::empty()` default + opt-in `compute`): Renderer, ViewportPool, EffectComposer, IBL/CSM passes
 crates/relic/           standalone facade + `relic::prelude::*` (no logic)
 crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppExt, RelicCompositor, RelicElExt, Scene3d, Canvas3d, ViewportSlot
-examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics)
+examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics) + `feature` scene registry
 examples/demo|geometry|hello|hero/  standalone winit / headless wgpu binaries
-examples/rune-embed/    isolated workspace hosting `rune-embed` (6-scene studio) and `examples/minimal_view.rs`
+examples/rune-embed/    isolated workspace hosting `rune-embed` (6 engine scenes + registry feature scenes) and `examples/minimal_view.rs`
 scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), check-hygiene.sh, check-rune-pins.sh
 ```
 

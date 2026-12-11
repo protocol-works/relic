@@ -219,8 +219,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_png` and `decode_jpeg` are reached as `relic::image::decode_png` / `decode_jpeg`, since
   the prelude's `decode_png` is `relic-core`'s own non-interlaced decoder.
 
+### Added — Example scene registry
+
+- `examples/scenes`: `feature` registry of single-topic scenes (`FeatureScene`, `FeatureInfo`,
+  `FEATURES`, `FeatureDeck`) whose controls are declared as data (`Control`, `ControlInput`,
+  `Readout`), a scene `catalog` (`SceneKind::all`, `group`, `name`, `digit`, `from_digit`,
+  `SceneGroup`), `CameraPreset::beside_hud`, and a first registry scene, **Primitives**
+  (`--scene primitives`, `[7]`).
+- `examples/rune-embed`: right-hand panel generated from a feature scene's explanation, readouts,
+  and controls. `examples/demo` renders feature scenes on `[7]`–`[9]`.
+- `examples/scenes` (`CameraPreset::beside_menu`): with the HUD, each engine scene's home camera
+  backs off 7% and shifts slightly right so nothing sits under the scene menu.
+
+### Added — Feature scenes for geometry, text, glTF export, splats & camera rigs
+
+- `examples/scenes`: five registry scenes with their own controls — **Geometry** (`geometry`:
+  bevel style, extrusion depth, tessellation detail), **Text** (`text`: word, depth, letter
+  spacing, bevel, SDF captions, per-letter wave), **glTF Export** (`gltf-export`: `.glb` or
+  `.gltf`, whole scene or one subtree, decoded copy beside the source), **Splats** (`splats`:
+  Gaussians or points, density, `.ply` or `.splat` codec, spin), and **Camera Rigs**
+  (`camera-rigs`: Orbit, Map, Arcball, Fly).
+- `FeatureScene` gains optional hooks: `configure(&HostSetup)` (HUD framing, splat support,
+  lettering font), `camera` + `gesture(Gesture)` for scene-owned cameras, and `splats()`
+  returning a `SplatLayer` for the host to draw. `FeatureDeck::for_host`, `with_system_font`,
+  and `find_system_font`.
+- `examples/rune-embed`: draws feature scenes' splat layers with `SplatPass` inside the scene
+  pass, routes viewport gestures and the turntable to scene-owned cameras, and takes
+  `--font FONT.ttf` for lettering. Choice controls show their hint line.
+- Text scene: a text field for your own lettering (up to 24 characters, scaled to fit the stage),
+  which now floats clear of the floor, descenders and bevel included.
+- glTF Export scene: **Export file…** saves the selected export and **Import .glb / .gltf…** loads
+  a file as the source, fitted onto its pad and round-tripped like the built-in scene.
+- Feature registry: `Control::text`, `open_file`, and `save_file`, `ControlInput::Text` / `File`,
+  `FeatureScene::export` and `status`. `rune-embed` renders them with a text field and the system
+  file dialogs, and gains `--set CONTROL=VALUE` to operate any control from the command line; a
+  setting that cannot be applied ends the run with a non-zero status. An imported file that
+  nests its nodes more than 64 deep, or in a loop, is refused with a status line.
+- Scene shortcuts continue past `9` with the primary modifier and a letter (`⌘A`, `⌘B`, `⌘C`;
+  `Ctrl` off macOS) in `rune-embed` and `demo` (`SceneShortcut`, `SceneKind::shortcut`,
+  `from_letter`).
+
 ### Fixed
 
+- `relic-render`: a wireframe mesh whose `Geometry::Custom` data was replaced could be drawn with
+  the edges of a mesh that had been freed. The wireframe edge cache keys custom geometry by
+  address and now keeps the mesh alive while its entry exists, releasing it at the end of the
+  first frame in which nothing else holds it.
 - `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
   far from zero. Near the target a step became shorter than the float spacing, so the value
   stopped a few increments short with a velocity that never decayed and `is_settled` stayed
@@ -228,6 +272,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `examples/rune-embed`: the top scene tab bar is replaced by a grouped scene menu on the left
+  (**Engine** / **Features**). Scene menu element keys now follow `--scene` names
+  (`tab-raycast`, `tab-postfx`, `tab-studio`, `tab-physics`).
+- `examples/scenes`: `SceneKind` gains `Feature(FeatureId)`; `SceneKind::home_camera` and
+  `home_camera_with_hud` are no longer `const fn`.
 - glTF import derives `StandardMaterial::emissive` as peak `emissiveFactor` ÷ peak base color
   (Relic emits `color × emissive`), so dim-colored emitters keep their brightness, and honors
   `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a

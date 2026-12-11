@@ -26,11 +26,11 @@ examples (`demo`, `geometry`, `hello`, `hero`) render directly through `GpuConte
 
 | Example | What it teaches | Main APIs | Repo-root headless command |
 | --- | --- | --- | --- |
-| [`demo`](demo/src/main.rs) | Standalone 60–120fps `winit` + `wgpu` viewer driving all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) without a 2D UI framework, plus ~4 Hz window-title telemetry and deterministic `--snap` renders | `relic::prelude::*`, `GpuContext`, `OffscreenTarget`, `Renderer`, `EffectComposer`, `SpringCamera`, `GpuParticleSystem`, `GpuSpringCloth` | `cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png` |
+| [`demo`](demo/src/main.rs) | Standalone 60–120fps `winit` + `wgpu` viewer driving all 6 engine scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) and the registry feature scenes without a 2D UI framework, plus ~4 Hz window-title telemetry and deterministic `--snap` renders | `relic::prelude::*`, `GpuContext`, `OffscreenTarget`, `Renderer`, `EffectComposer`, `SpringCamera`, `GpuParticleSystem`, `GpuSpringCloth` | `cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png` |
 | [`hello`](hello/src/main.rs) | Minimal standalone headless `Scene` + `Renderer` 6-material studio showcase (`StandardMaterial` presets, PCF key-light shadows, and 3D `RibbonCurve` trails) written to PNG | `GpuContext::headless`, `OffscreenTarget`, `Scene`, `Mesh`, `StandardMaterial`, `RibbonCurve`, `PerspectiveCamera`, `Renderer::render` | `cargo run -p relic-example-hello --release -- --out target/hello.png` |
 | [`geometry`](geometry/src/main.rs) | Headless gallery of GPU-free procedural geometry: a beveled 5-point star, a chamfered gear plate with six bridged holes, a hollow lathed goblet, a seamless closed tube along a custom trefoil-knot `Curve`, a cubic-Bézier heart with an 8-segment rounded bevel, and a rounded rail swept along a Catmull-Rom spline on parallel-transport frames (`--yaw` orbits the camera). `--font Font.ttf [--text TITLE]` adds a beveled extruded title and a signed-distance-field caption per exhibit from any TrueType font | `Curve`, `CatmullRomCurve3`, `QuadraticBezierCurve2`, `Path2D`, `Shape2D`, `ShapeGeometry`, `ExtrudeGeometry`, `ExtrudeOptions`, `Bevel`, `TubeGeometry`, `LatheGeometry`, `Font`, `TextGeometry`, `TextOptions`, `SdfFontAtlas`, `SdfTextGeometry` | `cargo run -p relic-example-geometry --release -- --out target/geometry.png` |
 | [`hero`](hero/src/main.rs) | Headless 4× MSAA render of the 492-ingot 3D beveled liquid-gold **`RELIC`** poster sculpture (`--pulse` triggers a 3D blast + underdamped `SpringValue` shockwave) | `RelicSculpture`, `Scene::pick_screen`, `Renderer`, `OffscreenTarget::read_rgba` | `cargo run -p relic-example-hero --release -- --pulse --out target/hero-pulse.png` |
-| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
+| [`scenes`](scenes/src/lib.rs) | Shared GPU- and UI-free showcase scene library (`RelicSculpture`, `MaterialsStudio`, `Tier1Lab`, `Tier2Lab`, `Tier3Studio`, `Tier4Arena`), the `FeatureScene` registry and scene catalog, raycast/gizmo controllers, and rolling 60-frame `FrameStats` | `relic-core`, `relic-physics` (zero GPU or windowing dependencies) | `cargo test -p relic-example-scenes` |
 | [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | Self-contained `--release` Retina (`2560×1440` 4× MSAA + HDR `EffectComposer`) GPU & CPU benchmark suite reporting median, mean, and p90 `ms/frame`, `us/step`, and `ns/ray` across PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, 10k-ray SAH `Bvh`, and 1M-splat `SplatPass` frames and re-sorts | `EffectComposer`, `Renderer`, `PointsPass`, `GpuParticleSystem`, `GpuSpringCloth`, `PhysicsWorld`, `Bvh` | `cargo run -p relic-render --example bench_engine --features compute --release` |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | Headless tour of the three camera rigs: one town rendered side by side through `MapControls` (ground drag, cursor-anchored zoom, turn), `ArcballControls` (ball drag over the top, roll), and `FlyControls` (banking low pass), each driven by a scripted 60 Hz input sequence sampled at `--at SECONDS` | `MapControls`, `ArcballControls`, `FlyControls`, `FlyInput`, `PointerEvent` | `cargo run -p relic-render --example camera_rigs --release -- --out target/rigs.png --at 3.0` |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | Headless glTF export showcase: writes a textured, skinned, morphed, animated `Scene` to `.glb` with `GltfExporter`, loads it back with `parse_glb`, renders original and round trip side by side, and prints their pixel difference | `GltfExporter`, `write_glb`, `parse_glb`, `GltfAsset::instantiate_animated_into`, `AnimationMixer`, `encode_png` | `cargo run -p relic-render --example glb_round_trip --release -- --out target/glb_round_trip.png` |
@@ -71,7 +71,9 @@ is Rune's native full-window snapshot flag directly.
 ## Interactive keyboard & pointer controls (`demo` & `rune-embed`)
 
 - **`1`..`6`** — switch between **`Sculpture`** (`1`), **`Materials`** (`2`), **`Raycast`** (`3`),
-  **`PostFX`** (`4`), **`Studio`** (`5`), and **`Physics`** (`6`).
+  **`PostFX`** (`4`), **`Studio`** (`5`), and **`Physics`** (`6`); **`7`..`9`** open the first
+  three feature scenes in registry order (**`Primitives`** is `7`), and the scenes after the
+  ninth open on the primary modifier with a letter (**`⌘A`**, **`⌘B`**, …; `Ctrl` off macOS).
 - **Left-drag / Right-or-Shift-drag / Wheel** — damped `SpringCamera` orbit, pixel-locked pan (`P`
   toggles pan mode in `rune-embed`), and exponential zoom; **`0`** flies back to home framing;
   **`Space`** toggles turntable orbit (or fires a cannonball in **`Physics`**; **`U`** toggles
@@ -87,3 +89,51 @@ is Rune's native full-window snapshot flag directly.
   (`Studio`); **`[` / `]`** steps dynamic lights (`Raycast`), exposure (`PostFX`), skybox blur
   (`Studio`), or wind (`Physics`); **`-` / `=`** steps particle counts; **`F3`** toggles live
   `RenderStats` telemetry.
+
+## Adding a feature scene
+
+Feature scenes are single-topic demos listed under **Features** in the `rune-embed` scene menu.
+Adding one touches the scene crate only; neither host needs a change.
+
+1. Create `scenes/src/feature/<name>.rs` with a type that implements
+   [`FeatureScene`](scenes/src/feature.rs): return its `Scene`, and optionally `step(dt)`,
+   `is_animating()` (return `false` once at rest so the viewport idles), `controls()`, `apply()`,
+   and `readouts()`.
+2. Give it a `const INFO: FeatureInfo` — id (the `--scene` name), title, a two- or three-sentence
+   summary, background color, and home camera.
+3. Add one `FeatureEntry` line to `FEATURES` in [`scenes/src/feature.rs`](scenes/src/feature.rs).
+
+The menu entry, shortcut (`7`–`9` in registry order, then the primary modifier with `A`, `B`,
+`C`, …), `--scene <id>`, camera framing, and the right-hand panel are derived from that. Controls
+are declared as data (`Control::slider`, `toggle`, `choice`, `action`, `text`, `open_file`,
+`save_file`) and arrive back through `apply(id, ControlInput)`. A scene never opens a dialog
+itself: an `open_file` control receives the chosen path as `ControlInput::File`, a `save_file`
+control saves whatever `export(id)` returns, `status()` reports the outcome in the panel, and
+`file_failed()` tells an unattended host that the file was refused.
+`rune-embed --scene <id> --set CONTROL=VALUE` (repeatable) operates any control from the command
+line, which is how a control state is captured in a headless `--snap` / `--ui-snap`. A setting
+that names no control, carries a value the control does not take, or cannot be carried out (a
+file that cannot be written, or one the scene reports through `file_failed()`) ends the run with
+a non-zero status before the snapshot is written; settings before it have already taken effect.
+[`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
+tests build every registered scene, check that each declared control is well formed, apply
+every control, send sliders and choices out-of-range and non-finite input, text fields over-long
+and control-character text, file controls unreadable paths, and every scene non-finite time
+steps; the `rune-embed` panel test
+operates every declared slider, toggle and choice through its widget and checks that each action
+has a button. A new scene is covered by both without new
+host tests.
+
+Optional hooks, all with do-nothing defaults:
+
+- `configure(&HostSetup)` — called at startup (and again if that changes) with what the host provides: whether it has a
+  HUD (frame with `CameraPreset::beside_hud`), whether it draws splat layers, and a lettering
+  font if one was found.
+- `camera(aspect)` and `gesture(Gesture)` — a scene that owns its camera returns it and consumes
+  the viewport's orbit / pan / zoom gestures; otherwise the host's orbit camera is used.
+- `splats()` — a `SplatLayer` (cloud, transform, revision) for the host to draw with a
+  `SplatPass` inside the scene pass. The scene stays GPU-free.
+
+`rune-embed` implements all of these. The `winit` `demo` renders feature scenes and binds their
+shortcuts, with lettering in a system font, but has no control panel, always uses its orbit
+camera, and shows splats as their point preview.
