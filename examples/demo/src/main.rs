@@ -38,9 +38,9 @@ use relic::prelude::*;
 #[cfg(feature = "compute")]
 use relic_example_scenes::{ARENA_FLOOR_Y, TIER4_CLOTH_GRID, TIER4_CLOTH_SIZE};
 use relic_example_scenes::{
-    DEFAULT_TIER2_EXPOSURE, FeatureDeck, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS,
-    MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture,
-    RenderStatsSnapshot, SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
+    FeatureDeck, FrameStats, MAX_COMPUTE_PARTICLES, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES,
+    MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio, RelicSculpture, RenderStatsSnapshot,
+    SHATTER_BITE, SceneKind, Tier1Lab, Tier2Lab, Tier3Studio, Tier4Arena,
     estimate_scene_shadow_tiles, format_compact_u64, format_particle_count,
     step_compute_particle_count, step_light_count, step_particle_count,
 };
@@ -51,9 +51,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+mod postfx;
 mod scene_keys;
 mod stats;
 
+use postfx::{
+    LazyFx, default_postfx_for_scene, next_tone_mapping, scene_uses_postfx_by_default,
+    tone_mapping_label,
+};
 use scene_keys::shortcut_scene;
 use stats::snapshot_from_gpu_stats;
 
@@ -85,97 +90,8 @@ struct Args {
     fire_cannon: bool,
     fire_at_cloth: bool,
     postfx: Option<bool>,
+    fx: LazyFx,
     perf: bool,
-}
-
-fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
-    match scene {
-        SceneKind::Sculpture => PostProcessConfig::new()
-            .with_exposure(1.04)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.90)
-                    .with_intensity(0.28),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.42).with_intensity(0.95))
-            .with_fxaa(true),
-        SceneKind::Materials => PostProcessConfig::new()
-            .with_exposure(1.05)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.95)
-                    .with_intensity(0.26),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.50).with_intensity(1.05))
-            .with_fxaa(true),
-        SceneKind::Tier1Lab => PostProcessConfig::new()
-            .with_exposure(1.05)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.84)
-                    .with_intensity(0.38),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.10))
-            .with_fxaa(true),
-        SceneKind::Tier2Lab => PostProcessConfig::new()
-            .with_exposure(DEFAULT_TIER2_EXPOSURE)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.82)
-                    .with_intensity(0.46),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.62).with_intensity(1.30))
-            .with_fxaa(true),
-        SceneKind::Tier3Studio => PostProcessConfig::new()
-            .with_exposure(1.02)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.92)
-                    .with_intensity(0.32),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.55).with_intensity(1.15))
-            .with_outline(OutlineConfig::gold(2.5))
-            .with_fxaa(true),
-        SceneKind::Tier4Arena => PostProcessConfig::new()
-            .with_exposure(1.04)
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.76)
-                    .with_intensity(0.42),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.58).with_intensity(1.12))
-            .with_fxaa(true),
-        SceneKind::Feature(_) => PostProcessConfig::new()
-            .with_bloom(
-                BloomConfig::default()
-                    .with_threshold(0.95)
-                    .with_intensity(0.2),
-            )
-            .with_ssao(SsaoConfig::default().with_radius(0.45).with_intensity(0.9))
-            .with_fxaa(true),
-    }
-}
-
-const fn scene_uses_postfx_by_default(_scene: SceneKind) -> bool {
-    true
-}
-
-const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
-    match tm {
-        ToneMapping::Aces => ToneMapping::AgX,
-        ToneMapping::AgX => ToneMapping::Reinhard,
-        ToneMapping::Reinhard => ToneMapping::None,
-        ToneMapping::None => ToneMapping::Aces,
-    }
-}
-
-const fn tone_mapping_label(tm: ToneMapping) -> &'static str {
-    match tm {
-        ToneMapping::Aces => "ACES",
-        ToneMapping::AgX => "AgX",
-        ToneMapping::Reinhard => "Reinhard",
-        ToneMapping::None => "None",
-    }
 }
 
 const fn next_gizmo_mode(mode: GizmoMode) -> GizmoMode {
@@ -220,6 +136,7 @@ where
         fire_cannon: false,
         fire_at_cloth: false,
         postfx: None,
+        fx: LazyFx::default(),
         perf: false,
     };
     let mut it = argv.into_iter().map(Into::into);
@@ -249,6 +166,10 @@ where
             "--physics" | "--arena" | "--tier4" => args.scene = SceneKind::Tier4Arena,
             "--postfx" => args.postfx = Some(true),
             "--no-postfx" => args.postfx = Some(false),
+            "--contact-shadows" => args.fx.contact_shadows = true,
+            "--ssr" => args.fx.ssr = true,
+            "--smaa" => args.fx.smaa = true,
+            "--bokeh" => args.fx.bokeh_focus = Some(next_val()?.parse::<f32>()?),
             "--wireframe" => args.wireframe = true,
             "--no-shadows" => args.no_shadows = true,
             "--pulse" => args.pulse = true,
@@ -292,7 +213,7 @@ where
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--contact-shadows] [--ssr] [--bokeh FOCUS_DISTANCE] [--smaa] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -577,6 +498,7 @@ impl DemoWorld {
             self.set_scene(SceneKind::Materials);
             self.focus_swatch(idx, true);
         }
+        self.postfx_config = args.fx.apply(self.postfx_config);
         if let Some(postfx) = args.postfx {
             self.postfx_enabled = postfx;
         }
@@ -2231,6 +2153,19 @@ mod tests {
             );
         }
 
+        let lazy = parse_args_from(["--ssr", "--contact-shadows", "--smaa", "--bokeh", "6.5"])
+            .expect("lazy postfx CLI");
+        let mut lazy_world = DemoWorld::new(lazy.scene, false);
+        assert!(
+            !lazy_world.postfx_config.ssr.enabled,
+            "opt-in effects default off"
+        );
+        lazy_world.apply_cli(&lazy);
+        let lazy_cfg = lazy_world.active_postfx().expect("postfx on");
+        assert!(lazy_cfg.ssr.enabled && lazy_cfg.contact_shadows.enabled && lazy_cfg.smaa.enabled);
+        assert!(lazy_cfg.bokeh.enabled);
+        assert_eq!(lazy_cfg.bokeh.focus_distance, 6.5);
+
         let no_fx = parse_args_from(["--sculpture", "--no-postfx"]).expect("no-postfx CLI");
         assert_eq!(no_fx.postfx, Some(false));
         let mut plain_world = DemoWorld::new(no_fx.scene, false);
@@ -2275,7 +2210,7 @@ mod tests {
         assert_eq!(world.cycle_tone_mapping(), ToneMapping::Aces);
 
         let ev_up = world.step_exposure(true, false);
-        assert!(ev_up > DEFAULT_TIER2_EXPOSURE);
+        assert!(ev_up > relic_example_scenes::DEFAULT_TIER2_EXPOSURE);
         assert_eq!(world.crossfade_tier2_clip(), "Pulse");
         world.step(1.0 / 60.0, false);
 

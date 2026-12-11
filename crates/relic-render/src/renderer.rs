@@ -2803,54 +2803,6 @@ impl Renderer {
         queue.submit([cmd]);
     }
 
-    fn encode_outline_mask_if_needed(
-        &self,
-        composer: &mut EffectComposer,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        _scene: &Scene,
-        camera: &Camera,
-    ) -> bool {
-        let outline_cfg = composer.config().outline;
-        if !outline_cfg.enabled || outline_cfg.thickness_px <= 0.0 || !self.has_outlined_draws() {
-            composer.release_outline_attachments();
-            return false;
-        }
-        composer.prepare_outline_mask(device);
-        let outline_pipe = composer.outline_pipeline(device);
-        outline_pipe.upload_camera(queue, camera);
-        if !self.vat_state.outline_draws.is_empty()
-            && let Some(vat_pass) = &self.vat_pass
-        {
-            vat_pass.upload_outline_camera(queue, camera);
-        }
-        let Some(mut mask_pass) = composer.begin_outline_mask(encoder) else {
-            return false;
-        };
-        for (key, range) in &self.outline_mesh_draws {
-            if let Some(batch) = self.batches.get(key) {
-                outline_pipe.draw_instanced(&mut mask_pass, &batch.pass, range.clone());
-            }
-        }
-        if let Some(skinned_pass) = &self.skinned_pass {
-            for range in &self.outline_skinned_draws {
-                skinned_pass.draw_outline_mask_range(outline_pipe, &mut mask_pass, range.clone());
-            }
-        }
-        if let Some(vat_pass) = &self.vat_pass {
-            for d in &self.vat_state.outline_draws {
-                vat_pass.draw_outline_mask(
-                    &mut mask_pass,
-                    d.carrier,
-                    d.source_slot,
-                    d.range.clone(),
-                );
-            }
-        }
-        true
-    }
-
     /// Renders `scene` into `composer.hdr_target()` in linear HDR mode (`hdr_output = true`),
     /// stamps any visible [`Scene::outlined_nodes`] into `composer`'s silhouette mask, and
     /// executes `composer`'s SSAO, dual-filter HDR Bloom, Tone-Mapping, FXAA, and selection
@@ -2895,6 +2847,8 @@ impl Renderer {
         let cfg = *composer.config();
         let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
         let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
+        composer.set_contact_shadow_light(Some(scene.directional_light.direction));
+        let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
         self.encode_into_with_custom_draws_inner(
@@ -2904,10 +2858,11 @@ impl Renderer {
             scene,
             camera,
             composer.hdr_target(),
-            |r| ssao_active || (outline_enabled && r.has_outlined_draws()),
+            |r| ssao_active || depth_reader || (outline_enabled && r.has_outlined_draws()),
             custom_draws,
         );
         self.hdr_output = prev_hdr;
+        self.encode_ssr_surface_if_needed(composer, device, queue, encoder, camera);
 
         let stamped =
             self.encode_outline_mask_if_needed(composer, device, queue, encoder, scene, camera);
@@ -2948,6 +2903,7 @@ impl Renderer {
 
 mod edge_cache;
 mod lighting;
+mod postfx;
 mod skin_cache;
 mod stats;
 mod texture_cache;

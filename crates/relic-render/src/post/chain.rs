@@ -1,0 +1,378 @@
+//! Orchestrates [`EffectComposer`]'s lazy, opt-in stages: the HDR chain (contact shadows →
+//! screen-space reflections → depth of field) that runs between the scene render and bloom /
+//! tone mapping, and SMAA on the tone-mapped image.
+//!
+//! Each stage is created, compiled, and allocated only once its config enables it, and its
+//! screen-sized targets are freed as soon as it is disabled.
+
+use glam::Vec3;
+use relic_core::Camera;
+
+use super::EffectComposer;
+use super::bokeh::BokehStage;
+use super::contact::OcclusionStage;
+use super::smaa::SmaaStage;
+use super::ssr::SsrStage;
+use super::ssr_surface::SsrSurfacePipeline;
+use super::stage::StageCx;
+
+const OCCLUSION_BIT: u8 = 1;
+const SSR_BIT: u8 = 1 << 1;
+const BOKEH_BIT: u8 = 1 << 2;
+
+/// Lazily created stage state owned by [`EffectComposer`].
+#[derive(Debug, Default)]
+pub(super) struct LazyStages {
+    occlusion: Option<Box<OcclusionStage>>,
+    ssr: Option<Box<SsrStage>>,
+    bokeh: Option<Box<BokehStage>>,
+    smaa: Option<Box<SmaaStage>>,
+    /// World-space unit direction toward the key light for contact shadows.
+    light_dir: Option<Vec3>,
+    /// Whether the SSR surface prepass was prepared since the last [`EffectComposer::encode_post`].
+    ssr_surface_stamped: bool,
+    /// HDR chain stages that ran last frame.
+    mask: u8,
+    /// Set when an upstream view was reallocated and chain bind groups must be rebuilt.
+    dirty: bool,
+    /// Output of the last HDR chain stage, read by bloom and the tone-mapping composite.
+    pub(super) tail: Option<wgpu::TextureView>,
+    /// Whether the occlusion stage already multiplied ambient occlusion into the HDR color.
+    pub(super) ao_folded: bool,
+}
+
+impl LazyStages {
+    /// Frees every screen-sized lazy target after the HDR scene target was reallocated.
+    pub(super) fn invalidate(&mut self) {
+        if let Some(stage) = &mut self.occlusion {
+            stage.release();
+        }
+        if let Some(stage) = &mut self.ssr {
+            stage.release();
+        }
+        if let Some(stage) = &mut self.bokeh {
+            stage.release();
+        }
+        if let Some(stage) = &mut self.smaa {
+            stage.release();
+        }
+        self.tail = None;
+        self.mask = 0;
+        self.ao_folded = false;
+        self.dirty = true;
+    }
+
+    /// Estimated GPU bytes of every allocated lazy target.
+    pub(super) fn bytes(&self) -> u64 {
+        self.occlusion.as_ref().map_or(0, |s| s.bytes())
+            + self.ssr.as_ref().map_or(0, |s| s.bytes())
+            + self.bokeh.as_ref().map_or(0, |s| s.bytes())
+            + self.smaa.as_ref().map_or(0, |s| s.bytes())
+    }
+}
+
+impl EffectComposer {
+    /// Sets the world-space direction *toward* the key light used by contact shadows
+    /// ([`super::ContactShadowConfig`]), or `None` to disable the raymarch.
+    ///
+    /// [`crate::Renderer`] calls this each frame with the scene's primary directional light.
+    pub fn set_contact_shadow_light(&mut self, direction_to_light: Option<Vec3>) {
+        self.lazy.light_dir = direction_to_light
+            .map(Vec3::normalize_or_zero)
+            .filter(|d| *d != Vec3::ZERO);
+    }
+
+    /// Returns `true` when an enabled stage reads the scene depth buffer after the scene pass, so
+    /// the renderer must store depth instead of discarding it.
+    pub fn needs_scene_depth(&self) -> bool {
+        (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
+            || self.config.ssr.active()
+            || self.config.bokeh.active()
+    }
+
+    /// Lazily allocates the screen-space reflection surface prepass targets and compiles
+    /// [`SsrSurfacePipeline`]. Returns `false` (allocating nothing) while SSR is disabled.
+    ///
+    /// Call once per frame before [`Self::begin_ssr_surface`]; reflections are skipped on frames
+    /// where the prepass was not prepared.
+    pub fn prepare_ssr_surface(&mut self, device: &wgpu::Device) -> bool {
+        if !self.config.ssr.active() {
+            return false;
+        }
+        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+        self.lazy
+            .ssr
+            .get_or_insert_with(|| Box::new(SsrStage::new(device)))
+            .prepare_surface(device, w, h);
+        self.lazy.ssr_surface_stamped = true;
+        true
+    }
+
+    /// The compiled [`SsrSurfacePipeline`], or `None` before [`Self::prepare_ssr_surface`].
+    pub fn ssr_surface_pipeline(&self) -> Option<&SsrSurfacePipeline> {
+        self.lazy.ssr.as_ref().map(|s| s.surface_pipeline())
+    }
+
+    /// Begins the SSR surface prepass (view-space normal + roughness, specular color, depth),
+    /// clearing every pixel to "no reflection". Returns `None` before
+    /// [`Self::prepare_ssr_surface`].
+    pub fn begin_ssr_surface<'e>(
+        &'e self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> Option<wgpu::RenderPass<'e>> {
+        self.lazy.ssr.as_ref()?.begin_surface(encoder)
+    }
+
+    /// Returns `true` if the contact-shadow / occlusion-fold output target is allocated.
+    pub fn has_contact_shadow_attachments(&self) -> bool {
+        self.lazy
+            .occlusion
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` if any screen-space reflection target (surface prepass, Hi-Z, color
+    /// pyramid, output) is allocated.
+    pub fn has_ssr_attachments(&self) -> bool {
+        self.lazy.ssr.as_ref().is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` if the depth-of-field targets are allocated.
+    pub fn has_bokeh_attachments(&self) -> bool {
+        self.lazy
+            .bokeh
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` if the SMAA edge and weight targets are allocated.
+    pub fn has_smaa_attachments(&self) -> bool {
+        self.lazy.smaa.as_ref().is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` once any lazy stage (contact shadows, SSR, bokeh, SMAA) has been created
+    /// and compiled its pipelines. A composer whose config never enabled one returns `false`.
+    pub fn has_lazy_stage_pipelines(&self) -> bool {
+        self.lazy.occlusion.is_some()
+            || self.lazy.ssr.is_some()
+            || self.lazy.bokeh.is_some()
+            || self.lazy.smaa.is_some()
+    }
+
+    /// Frees the targets of every lazy stage the current config disables.
+    pub(super) fn release_disabled_lazy_stages(&mut self) {
+        let cfg = self.config;
+        let ssao = cfg.ssao.enabled && cfg.ssao.intensity > 0.0;
+        let hdr_reader = cfg.ssr.active() || cfg.bokeh.active();
+        if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
+            && let Some(stage) = &mut self.lazy.occlusion
+        {
+            stage.release();
+        }
+        if !cfg.ssr.active()
+            && let Some(stage) = &mut self.lazy.ssr
+        {
+            stage.release();
+        }
+        if !cfg.bokeh.active()
+            && let Some(stage) = &mut self.lazy.bokeh
+        {
+            stage.release();
+        }
+        if !cfg.smaa.enabled
+            && let Some(stage) = &mut self.lazy.smaa
+        {
+            stage.release();
+        }
+    }
+
+    /// Decides which HDR chain stages run this frame and allocates their targets and bind
+    /// groups. Must run after SSAO attachments are settled and before bloom / composite bind
+    /// groups are built, because both read [`LazyStages::tail`].
+    pub(super) fn prepare_hdr_chain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        run_ssao: bool,
+    ) {
+        let cfg = self.config;
+        let stamped = std::mem::take(&mut self.lazy.ssr_surface_stamped);
+        let contact = cfg.contact_shadows.active() && self.lazy.light_dir.is_some();
+        let ssr =
+            cfg.ssr.active() && stamped && self.lazy.ssr.as_ref().is_some_and(|s| s.has_surface());
+        let bokeh = cfg.bokeh.active();
+        let occlusion = contact || (run_ssao && (ssr || bokeh));
+        let mask = (u8::from(occlusion) * OCCLUSION_BIT)
+            | (u8::from(ssr) * SSR_BIT)
+            | (u8::from(bokeh) * BOKEH_BIT);
+
+        if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
+            stage.release();
+        }
+        if !ssr && let Some(stage) = &mut self.lazy.ssr {
+            stage.release();
+        }
+        if !bokeh && let Some(stage) = &mut self.lazy.bokeh {
+            stage.release();
+        }
+
+        // Only touch the depth view when a stage runs: the default config pays nothing here.
+        let depth = (mask != 0)
+            .then(|| self.hdr_target.depth_view().cloned())
+            .flatten();
+        let Some(depth) = depth else {
+            if self.lazy.tail.take().is_some() {
+                // Bloom and the composite fall back to the raw HDR scene color.
+                self.attachments.bloom = None;
+                self.attachments.composite_bg_dirty = true;
+            }
+            self.lazy.mask = 0;
+            self.lazy.ao_folded = false;
+            return;
+        };
+
+        let rebuild =
+            self.lazy.dirty || self.attachments.composite_bg_dirty || mask != self.lazy.mask;
+        let sampler = self.linear_sampler.clone();
+        let cx = StageCx {
+            device,
+            queue,
+            camera,
+            width: self.hdr_target.width(),
+            height: self.hdr_target.height(),
+            msaa: self.hdr_target.samples() > 1,
+            depth: &depth,
+            sampler: &sampler,
+            rebuild,
+        };
+        let mut color = self.hdr_target.resolve_view().clone();
+        if occlusion {
+            let ao = self
+                .attachments
+                .ssao
+                .as_ref()
+                .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_blur_view);
+            color = self
+                .lazy
+                .occlusion
+                .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
+                .prepare(&cx, &color, ao);
+        }
+        if ssr
+            && let Some(stage) = &mut self.lazy.ssr
+            && let Some(out) = stage.prepare(&cx, &color)
+        {
+            color = out;
+        }
+        if bokeh {
+            color = self
+                .lazy
+                .bokeh
+                .get_or_insert_with(|| Box::new(BokehStage::new(device)))
+                .prepare(&cx, &color);
+        }
+
+        if rebuild {
+            // Bloom's first downsample and the composite read the chain's final color.
+            self.lazy.tail = Some(color);
+            self.attachments.bloom = None;
+            self.attachments.composite_bg_dirty = true;
+        }
+        self.lazy.mask = mask;
+        self.lazy.dirty = false;
+        self.lazy.ao_folded = occlusion && run_ssao;
+    }
+
+    /// Records the HDR chain stages chosen by [`Self::prepare_hdr_chain`].
+    pub(super) fn encode_hdr_chain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+    ) {
+        let mask = self.lazy.mask;
+        let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
+            return;
+        };
+        let cx = StageCx {
+            device,
+            queue,
+            camera,
+            width: self.hdr_target.width(),
+            height: self.hdr_target.height(),
+            msaa: self.hdr_target.samples() > 1,
+            depth,
+            sampler: &self.linear_sampler,
+            rebuild: false,
+        };
+        if mask & OCCLUSION_BIT != 0
+            && let Some(stage) = &self.lazy.occlusion
+        {
+            stage.encode(
+                &cx,
+                encoder,
+                &self.config.contact_shadows,
+                self.lazy.light_dir,
+                self.lazy.ao_folded,
+            );
+        }
+        if mask & SSR_BIT != 0
+            && let Some(stage) = &self.lazy.ssr
+        {
+            stage.encode(&cx, encoder, &self.config.ssr);
+        }
+        if mask & BOKEH_BIT != 0
+            && let Some(stage) = &self.lazy.bokeh
+        {
+            stage.encode(&cx, encoder, &self.config.bokeh);
+        }
+    }
+
+    /// Allocates (or frees) the SMAA targets over the LDR intermediate. `ldr_replaced` is `true`
+    /// when that intermediate was reallocated this frame.
+    pub(super) fn prepare_smaa(
+        &mut self,
+        device: &wgpu::Device,
+        dst_format: wgpu::TextureFormat,
+        ldr_replaced: bool,
+    ) {
+        let ldr = self
+            .attachments
+            .fxaa
+            .as_ref()
+            .filter(|_| self.config.smaa.enabled);
+        let Some(ldr) = ldr else {
+            if let Some(stage) = &mut self.lazy.smaa {
+                stage.release();
+            }
+            return;
+        };
+        self.lazy
+            .smaa
+            .get_or_insert_with(|| Box::new(SmaaStage::new(device)))
+            .prepare(
+                device,
+                &self.linear_sampler,
+                &ldr.fxaa_ldr_view,
+                ldr.width,
+                ldr.height,
+                dst_format,
+                ldr_replaced,
+            );
+    }
+
+    /// Records the three SMAA passes from the LDR intermediate into `dst_view`.
+    pub(super) fn encode_smaa(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+    ) {
+        if let Some(stage) = &self.lazy.smaa {
+            stage.encode(queue, encoder, &self.config.smaa, dst_view, dst_format);
+        }
+    }
+}
