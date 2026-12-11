@@ -10,10 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed — Physics Contacts Reused Within a Step
 
 - `relic-physics` (`PhysicsWorld::step`): contacts are detected in full at the start of each step,
-  and later substeps detect them again only for bodies that have moved a few millimetres, reusing
-  the rest (`bench_engine` 200-body world: `853` → `743 us/step` median, `855` → `744` p90).
-  Fast bodies are still checked every substep, so a thin slab stops a falling sphere at the same
-  speeds as before. Simulations stay deterministic, but results differ from earlier versions.
+  and later substeps detect a body's contacts again only once it is about to have moved more than
+  a centimetre since they were last detected, reusing the rest (`bench_engine` 200-body world:
+  `846` → `763 us/step` median, `848` → `766` p90). A body that covers more than half a
+  centimetre per substep is still checked every substep, so a contact that begins mid-step goes
+  unseen for at most one substep of travel or one centimetre, whichever is larger. Simulations
+  stay deterministic, but results differ from earlier versions.
+- `PhysicsWorld::contact_manifolds` can now return a manifold detected earlier in the step than
+  the last substep; its points then describe the bodies as they were when it was detected.
 - `ContactRefresh` (`PhysicsWorld::contact_refresh`, `with_contact_refresh`) selects the behaviour:
   `MovedBodies` is the default, and `EverySubstep` restores the previous stepping bit for bit.
 - `bench_engine` reports the physics world under both settings.

@@ -10,8 +10,9 @@ use crate::collide::{ShapeQueryRef, collide_shapes_into_with_scratch};
 use crate::solver::POSITION_SLOP;
 
 /// How far any point of a body may travel within a step before [`ContactRefresh::MovedBodies`]
-/// detects that body's contacts again. It bounds how deep a contact that begins mid-step can get
-/// before it is seen, so it is kept near the penetration the solver tolerates anyway.
+/// detects that body's contacts again. A body is refreshed before the substep that would take
+/// it past this distance, so a contact that begins mid-step goes unseen for at most this much
+/// travel, or one substep's worth for a body faster than that.
 pub(super) const CONTACT_REFRESH_TRAVEL: f32 = 2.0 * POSITION_SLOP;
 
 /// The manifolds one candidate pair produced: `manifolds[start..end]`.
@@ -33,20 +34,28 @@ fn pair_key(a: RigidBodyId, b: RigidBodyId) -> u64 {
 pub(super) enum DetectScope {
     /// Every candidate pair.
     AllPairs,
-    /// Only pairs with a body that travelled more than [`CONTACT_REFRESH_TRAVEL`] since its
-    /// contacts were last detected; the other pairs keep the manifolds they have.
+    /// Only pairs with a body that the coming substep would take more than
+    /// [`CONTACT_REFRESH_TRAVEL`] from where its contacts were last detected; the other pairs
+    /// keep the manifolds they have.
     MovedBodies,
 }
 
 impl PhysicsWorld {
+    /// Whether body slot `index` is due for its contacts to be detected again: what it has
+    /// travelled since they were, plus what the coming substep will add, passes the limit.
+    #[inline]
+    fn needs_contact_refresh(travel: &[f32], expected_travel: &[f32], index: usize) -> bool {
+        let travelled = travel.get(index).copied().unwrap_or(0.0);
+        let expected = expected_travel.get(index).copied().unwrap_or(0.0);
+        travelled + expected > CONTACT_REFRESH_TRAVEL
+    }
+
     /// Whether this substep needs a [`DetectScope::MovedBodies`] pass.
     pub(super) fn any_body_needs_contact_refresh(&self) -> bool {
         self.contact_refresh == ContactRefresh::MovedBodies
-            && self
-                .scratch
-                .travel
-                .iter()
-                .any(|&travel| travel > CONTACT_REFRESH_TRAVEL)
+            && (0..self.scratch.travel.len()).any(|i| {
+                Self::needs_contact_refresh(&self.scratch.travel, &self.scratch.expected_travel, i)
+            })
     }
 
     /// Adds `distance` to how far body slot `index` has travelled since its contacts were last
@@ -66,6 +75,7 @@ impl PhysicsWorld {
             self.scratch.travel.clear();
         }
         self.scratch.travel.resize(slot_count, 0.0);
+        self.scratch.expected_travel.resize(slot_count, 0.0);
         self.scratch.bound_radius.clear();
         self.scratch.bound_radius.resize(slot_count, 0.0);
 
@@ -141,10 +151,11 @@ impl PhysicsWorld {
             let start = self.manifolds.len();
 
             let moved = |id: RigidBodyId| {
-                self.scratch
-                    .travel
-                    .get(id.index())
-                    .is_some_and(|&travel| travel > CONTACT_REFRESH_TRAVEL)
+                Self::needs_contact_refresh(
+                    &self.scratch.travel,
+                    &self.scratch.expected_travel,
+                    id.index(),
+                )
             };
             if scope == DetectScope::MovedBodies && !moved(id_a) && !moved(id_b) {
                 while self
@@ -177,7 +188,10 @@ impl PhysicsWorld {
                 ) else {
                     continue;
                 };
-                self.scratch.narrowphase_pairs += 1;
+                #[cfg(test)]
+                {
+                    self.scratch.narrowphase_pairs += 1;
+                }
                 collide_shapes_into_with_scratch(
                     ShapeQueryRef {
                         id: id_a,
@@ -210,9 +224,9 @@ impl PhysicsWorld {
         }
 
         // Every pair of a moved body was just detected, so its travel starts over.
-        for travel in &mut self.scratch.travel {
-            if *travel > CONTACT_REFRESH_TRAVEL {
-                *travel = 0.0;
+        for i in 0..self.scratch.travel.len() {
+            if Self::needs_contact_refresh(&self.scratch.travel, &self.scratch.expected_travel, i) {
+                self.scratch.travel[i] = 0.0;
             }
         }
 
@@ -228,8 +242,15 @@ impl PhysicsWorld {
 mod tests {
     use glam::Vec3;
 
-    use super::super::{ContactRefresh, PhysicsWorld};
+    use super::super::{ContactRefresh, PhysicsWorld, SlotArena};
     use crate::body::{PhysicsShape, RigidBody, RigidBodyId};
+    use crate::collide::ContactManifold;
+    use crate::joints::DistanceJoint;
+    use crate::manifold::{ContactPoint, ManifoldPoints};
+    use crate::solver::{
+        PreparedContacts, SolverVelBody, WarmStartCache, pre_step_contacts_into,
+        solve_contacts_velocity_iteration,
+    };
 
     const FRAME: f32 = 1.0 / 60.0;
 
@@ -292,10 +313,20 @@ mod tests {
         assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 2), 4);
     }
 
+    /// The pair of slot indices of every manifold the world currently holds, in solve order.
+    fn contact_pairs(world: &PhysicsWorld) -> Vec<(usize, usize)> {
+        world
+            .contact_manifolds()
+            .iter()
+            .map(|m| (m.body_a.index(), m.body_b.index()))
+            .collect()
+    }
+
     #[test]
     fn only_the_pairs_of_a_moving_body_are_detected_again() {
-        // A resting stack and, well away from it, a box sliding fast along the same floor. The
-        // slider's pair is tested every substep; the stack's three pairs once.
+        // Slots: floor 0, stacked boxes 1-3, a fast slider 4 well away from the stack, and a box
+        // 5 resting a millimetre beside the bottom of the stack: near enough to be a candidate
+        // pair with boxes 1 and 2, but not touching them, so those pairs hold no contacts.
         let (mut world, boxes) = stacked_boxes(ContactRefresh::MovedBodies);
         world.add_body(
             RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
@@ -303,9 +334,20 @@ mod tests {
                 .with_friction(0.0)
                 .with_velocity(Vec3::new(0.0, 0.0, 6.0)),
         );
-        assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 2), 3 + 4);
+        world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(1.001, 0.5, 0.0)
+                .with_restitution(0.0),
+        );
+        let touching = vec![(0, 1), (0, 4), (0, 5), (1, 2), (2, 3)];
 
-        // The stack kept the contacts it had: it is still standing where it was.
+        // One pass over all seven candidate pairs (the five touching ones and the two near
+        // misses), then only the slider's pair in each of the three later substeps.
+        assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 2), 7 + 3);
+
+        // The pairs that were not detected again kept exactly their own contacts: none lost,
+        // and none handed to a neighbouring pair that has no contacts of its own.
+        assert_eq!(contact_pairs(&world), touching);
         for (i, id) in boxes.iter().enumerate() {
             let body = world.body(*id).expect("stacked box");
             assert!(
@@ -313,5 +355,146 @@ mod tests {
                 "box {i}: {body:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_spinning_body_has_its_contacts_detected_in_every_substep() {
+        // A bar spinning flat on the floor does not travel, but its ends sweep 8 mm per substep:
+        // under the refresh distance in one substep, over it in two, so the bar must be detected
+        // again before each substep, and only its rotation says so.
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(10.0, 0.5, 10.0)))
+                .with_xyz(0.0, -0.5, 0.0)
+                .with_friction(0.0),
+        );
+        world.add_body(
+            RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(1.0, 0.1, 0.1)), 1.0)
+                .with_xyz(0.0, 0.1, 0.0)
+                .with_friction(0.0)
+                .with_angular_velocity(Vec3::new(0.0, 2.0, 0.0)),
+        );
+        assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 2), 4);
+    }
+
+    #[test]
+    fn a_body_pushed_out_of_an_overlap_has_its_contacts_detected_again() {
+        // A box starts 10 cm inside a wall with a second wall 3 cm behind it. It has no velocity:
+        // only position correction moves it, by more than those 3 cm in the first substep. That
+        // movement has to count, so the box is detected against the second wall within the step.
+        let mut world = PhysicsWorld::new().with_gravity(Vec3::ZERO);
+        let wall = PhysicsShape::box_shape(Vec3::new(0.5, 2.0, 2.0));
+        world.add_body(RigidBody::fixed(wall.clone()).with_xyz(-0.9, 0.0, 0.0));
+        world.add_body(RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0));
+        world.add_body(RigidBody::fixed(wall).with_xyz(1.03, 0.0, 0.0));
+
+        world.step(FRAME);
+        assert!(
+            contact_pairs(&world).contains(&(1, 2)),
+            "the box reached the second wall undetected: {:?}",
+            contact_pairs(&world)
+        );
+    }
+
+    #[test]
+    fn jointed_bodies_that_must_not_collide_stay_contact_free_through_partial_passes() {
+        // Two overlapping boxes joined with collisions between them switched off, falling fast
+        // enough that every substep runs a partial pass. They must never get a contact.
+        let mut world = PhysicsWorld::new();
+        let a = world
+            .add_body(RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0).with_xyz(0.0, 20.0, 0.0));
+        let b = world
+            .add_body(RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0).with_xyz(0.6, 20.0, 0.0));
+        for body in [a, b] {
+            if let Some(body) = world.body_mut(body) {
+                body.linear_velocity = Vec3::new(0.0, -6.0, 0.0);
+            }
+        }
+        world.add_distance_joint(
+            DistanceJoint::new(a, Vec3::ZERO, b, Vec3::ZERO, 0.6, 0.6)
+                .with_collide_connected(false),
+        );
+        for _ in 0..10 {
+            world.step(FRAME);
+            assert_eq!(world.active_contact_count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_reused_contact_is_solved_where_its_bodies_are_now() {
+        // A box was touching the floor at one corner when the contact was detected, and has
+        // since slid 0.3 along it. Solving the old manifold as a reused one must give the same
+        // result as solving a manifold detected at the box's current position, and not what
+        // the old world-space contact point would give.
+        let mut world = PhysicsWorld::new();
+        let floor = world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(10.0, 0.5, 10.0)))
+                .with_xyz(0.0, -0.5, 0.0),
+        );
+        let slid = Vec3::new(0.3, 0.0, 0.0);
+        let cube = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(slid.x, 0.5, 0.0)
+                .with_velocity(Vec3::new(0.0, -1.0, 0.0)),
+        );
+
+        let floor_local = Vec3::new(0.5, 0.5, 0.0);
+        let cube_local = Vec3::new(0.5, -0.5, 0.0);
+        let manifold = |cube_offset: Vec3| ContactManifold {
+            body_a: floor,
+            body_b: cube,
+            normal: Vec3::Y,
+            points: ManifoldPoints::from_slice(&[ContactPoint {
+                world_a: Vec3::new(0.5, 0.0, 0.0),
+                world_b: Vec3::new(0.5, 0.0, 0.0) + cube_offset,
+                local_a: floor_local,
+                local_b: cube_local,
+                penetration: 0.0,
+            }]),
+        };
+        let detected_earlier = manifold(Vec3::ZERO);
+        let detected_now = manifold(slid);
+
+        let mut solve = |manifold: ContactManifold, fresh: bool| {
+            let mut vel_bodies: Vec<SolverVelBody> = world
+                .slots
+                .iter()
+                .filter_map(|entry| entry.slot.as_ref())
+                .map(|slot| SolverVelBody {
+                    lin_vel: slot.body.linear_velocity,
+                    ang_vel: slot.body.angular_velocity,
+                    inv_mass: slot.body.solver_inv_mass(),
+                    inv_inertia: slot.body.solver_world_inv_inertia(),
+                })
+                .collect();
+            let mut prepared = PreparedContacts::default();
+            let arena = SlotArena(&mut world.slots);
+            pre_step_contacts_into(
+                &[manifold],
+                fresh,
+                &WarmStartCache::new(),
+                &arena,
+                &mut vel_bodies,
+                &mut prepared,
+            );
+            solve_contacts_velocity_iteration(&mut prepared, &mut vel_bodies, false);
+            vel_bodies[cube.index()].ang_vel
+        };
+
+        let reused = solve(detected_earlier, false);
+        let current = solve(detected_now, true);
+        let stale = solve(detected_earlier, true);
+        assert!(
+            reused.length() > 0.1,
+            "the corner contact spins the box: {reused:?}"
+        );
+        assert!(
+            (reused - current).length() < 1e-5,
+            "{reused:?} against {current:?}"
+        );
+        assert!(
+            (reused - stale).length() > 0.05,
+            "{reused:?} against {stale:?}"
+        );
     }
 }
