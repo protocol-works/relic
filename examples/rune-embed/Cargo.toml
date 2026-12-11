@@ -22,6 +22,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a9
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c", features = ["native-file-dialog"] }
 
+# The browser has no font files to read: the page hands the lettering font to the app as bytes.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }

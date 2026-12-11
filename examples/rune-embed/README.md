@@ -123,7 +123,8 @@ available).
 
 Lettering (the Text scene and the glTF Export captions) needs a TrueType font, and the repository
 ships none: pass `--font FONT.ttf`, or the first common system font found is used. Without one
-those scenes show no lettering.
+those scenes show no lettering. The browser build has no font files to read, so its page fetches
+Rune's `Inter-SemiBold.ttf` from beside it and hands the bytes to the app.
 
 ## Browser build (WebGPU) & GitHub Pages
 

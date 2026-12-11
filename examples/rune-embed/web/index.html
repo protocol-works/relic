@@ -42,7 +42,11 @@ if (!adapter) {
     explain('WebGPU is not available', needsWebGpu);
 } else {
     try {
-        const { default: init } = await import('./app.js');
+        // The Text and glTF Export scenes extrude lettering from a TrueType font, and a browser has
+        // no font files to read: hand the app Rune's Inter, which the build puts beside this page.
+        const font = fetch('./Inter-SemiBold.ttf').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+        const [{ default: init }, fontBytes] = await Promise.all([import('./app.js'), font]);
+        if (fontBytes) globalThis.RELIC_STUDIO_FONT = new Uint8Array(fontBytes);
         await init();
         if (!status.classList.contains('over')) status.remove();
     } catch (error) {
