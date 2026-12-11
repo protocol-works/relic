@@ -202,7 +202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `relic-render`: a wireframe mesh whose `Geometry::Custom` data was replaced could be drawn with
   the edges of a mesh that had been freed. The wireframe edge cache keys custom geometry by
-  address and now keeps the mesh alive while its entry exists.
+  address and now keeps the mesh alive while its entry exists, releasing it at the end of the
+  first frame in which nothing else holds it.
 - `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
   far from zero. Near the target a step became shorter than the float spacing, so the value
   stopped a few increments short with a velocity that never decayed and `is_settled` stayed

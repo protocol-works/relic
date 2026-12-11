@@ -15,7 +15,7 @@ struct Edges {
     /// The custom mesh the edges were read from. [`GeoKey::Custom`] is the mesh's address, so
     /// the mesh has to outlive the entry: once freed, a different mesh allocated at the same
     /// address would be drawn with these edges.
-    _source: Option<Arc<MeshData>>,
+    source: Option<Arc<MeshData>>,
     last_used: u64,
 }
 
@@ -37,7 +37,7 @@ impl EdgeCache {
             let mesh = base_mesh(geometry);
             Edges {
                 segments: Arc::from(mesh.unique_edges()),
-                _source: matches!(geometry, Geometry::Custom(_)).then_some(mesh),
+                source: matches!(geometry, Geometry::Custom(_)).then_some(mesh),
                 last_used: frame,
             }
         });
@@ -45,9 +45,18 @@ impl EdgeCache {
         Arc::clone(&entry.segments)
     }
 
-    /// Drops every entry whose last-drawn frame fails `fresh`.
+    /// Drops every entry whose last-drawn frame fails `fresh`, and every custom mesh nothing but
+    /// the cache still holds: its key cannot be asked for again, so keeping it would only pin the
+    /// mesh. A scene that rebuilds a wireframe mesh every frame therefore holds one mesh here,
+    /// not one per frame of the eviction horizon.
     pub(super) fn retain_fresh(&mut self, fresh: impl Fn(u64) -> bool) {
-        self.entries.retain(|_, edges| fresh(edges.last_used));
+        self.entries.retain(|_, edges| {
+            let orphaned = edges
+                .source
+                .as_ref()
+                .is_some_and(|mesh| Arc::strong_count(mesh) == 1);
+            fresh(edges.last_used) && !orphaned
+        });
     }
 }
 
@@ -85,12 +94,59 @@ mod tests {
         cache.edges(GeoKey::of(&geometry), &geometry, 0);
 
         // The scene replaces its geometry. The address the key was made from must stay taken
-        // for as long as the entry can be hit.
+        // for as long as the entry can be hit. This is the deterministic check of the fix; the
+        // replacement test below depends on the allocator reusing an address.
         drop(geometry);
         assert!(alive.upgrade().is_some());
 
         cache.retain_fresh(|_| false);
         assert!(alive.upgrade().is_none(), "eviction releases the mesh");
+    }
+
+    #[test]
+    fn eviction_keeps_what_was_drawn_recently_and_drops_the_rest() {
+        let mut cache = EdgeCache::default();
+        let (drawn, idle) = (fan(3), fan(4));
+        let drawn_geometry = Geometry::Custom(Arc::clone(&drawn));
+        let idle_geometry = Geometry::Custom(Arc::clone(&idle));
+        let first = cache.edges(GeoKey::of(&drawn_geometry), &drawn_geometry, 0);
+        cache.edges(GeoKey::of(&idle_geometry), &idle_geometry, 0);
+
+        // Only one of the two is drawn again before the horizon passes.
+        let hit = cache.edges(GeoKey::of(&drawn_geometry), &drawn_geometry, 10);
+        assert!(Arc::ptr_eq(&first, &hit));
+        cache.retain_fresh(|last_used| last_used >= 5);
+
+        let after = cache.edges(GeoKey::of(&drawn_geometry), &drawn_geometry, 11);
+        assert!(
+            Arc::ptr_eq(&first, &after),
+            "a mesh drawn again is not re-walked"
+        );
+        // The scene's handle plus `idle` itself; the cache let go of its own.
+        assert_eq!(Arc::strong_count(&idle), 2, "an idle mesh is released");
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_mesh_the_scene_dropped_is_released_at_the_next_eviction_pass() {
+        let mut cache = EdgeCache::default();
+        let kept = Geometry::Custom(fan(3));
+        let dropped = fan(4);
+        let alive = Arc::downgrade(&dropped);
+        let dropped = Geometry::Custom(dropped);
+        let first = cache.edges(GeoKey::of(&kept), &kept, 0);
+        cache.edges(GeoKey::of(&dropped), &dropped, 0);
+        drop(dropped);
+
+        // Both were drawn this frame, so neither is stale; only the one nobody can ask for
+        // again goes.
+        cache.retain_fresh(|_| true);
+        assert!(alive.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.edges(GeoKey::of(&kept), &kept, 1)
+        ));
+        assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]
@@ -103,6 +159,12 @@ mod tests {
             let geometry = Geometry::Custom(fan(triangles));
             let edges = cache.edges(GeoKey::of(&geometry), &geometry, frame);
             assert_eq!(edges.len(), 2 * usize::from(triangles) + 1, "frame {frame}");
+            // The renderer's end-of-frame pass, with nothing stale yet.
+            cache.retain_fresh(|_| true);
+            assert!(
+                cache.entries.len() <= 1,
+                "frame {frame}: replaced meshes pile up"
+            );
         }
     }
 
@@ -118,6 +180,6 @@ mod tests {
         let first = cache.edges(GeoKey::of(&torus), &torus, 0);
         let again = cache.edges(GeoKey::of(&torus.clone()), &torus, 1);
         assert!(Arc::ptr_eq(&first, &again));
-        assert!(cache.entries.values().all(|edges| edges._source.is_none()));
+        assert!(cache.entries.values().all(|edges| edges.source.is_none()));
     }
 }
