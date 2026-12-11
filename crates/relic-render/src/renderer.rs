@@ -602,22 +602,6 @@ impl Renderer {
         self.hdr_output
     }
 
-    /// Exact GPU draw, culling, LOD, triangle, light, particle, and cache statistics from the most
-    /// recently prepared frame.
-    #[inline]
-    pub fn stats(&self) -> RenderStats {
-        self.stats
-    }
-
-    /// Accumulates telemetry from zero-copy external GPU draws (such as opt-in WebGPU compute
-    /// `GpuParticleSystem` and `GpuSpringCloth`) into the current frame's [`RenderStats`].
-    #[inline]
-    pub fn add_external_stats(&mut self, draw_calls: u32, triangles: u64, particles: u32) {
-        self.stats.draw_calls = self.stats.draw_calls.saturating_add(draw_calls);
-        self.stats.triangles = self.stats.triangles.saturating_add(triangles);
-        self.stats.particles = self.stats.particles.saturating_add(particles);
-    }
-
     /// GPU Image-Based Lighting cache holding prefiltered specular & irradiance cubemaps and the
     /// shared `128 × 128` split-sum BRDF + Charlie sheen LUT.
     #[inline]
@@ -644,15 +628,6 @@ impl Renderer {
     /// target; call it yourself only when using [`Self::prepare`] + [`Self::draw`].
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.viewport = [width.max(1) as f32, height.max(1) as f32];
-    }
-
-    /// Immediately frees transient GPU render targets (`ShadowAtlas` and `TransmissionGrabChain`).
-    ///
-    /// They are reallocated lazily on the next frame that actually renders shadows or
-    /// transmissive materials.
-    pub fn release_transient_targets(&mut self) {
-        self.shadow_atlas.release_atlas();
-        self.transmission_grab = None;
     }
 
     #[inline]
