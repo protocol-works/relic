@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their cluster. Directional, hemisphere and unbounded lights still reach every fragment, and the
   image is unchanged. It needs no optional `wgpu` feature, storage buffer or compute shader, and
   the masks are rebuilt only when the camera or the lights change.
-  `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5): median `36.8` to `25.8`
-  ms/frame, p90 `38.3` to `26.9`.
+  `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5): median `37.8` to `30.6`
+  ms/frame, p90 `41.6` to `31.3`. With culling off the same frame costs about `42.1` ms, because
+  every light now tests its mask bit; with three lights the frame is unchanged within noise
+  (`13.8` to `14.0`).
 - `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
   pass always shade unculled. `RenderStats::clustered_lights` reports how many lights a frame
   binned (`0` when it was shaded unculled).
