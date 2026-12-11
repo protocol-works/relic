@@ -47,7 +47,7 @@ pub(crate) fn sweep_and_prune(
         return;
     }
 
-    proxies.sort_by(|a, b| {
+    proxies.sort_unstable_by(|a, b| {
         a.aabb
             .min
             .x
@@ -62,11 +62,12 @@ pub(crate) fn sweep_and_prune(
             if b.aabb.min.x > max_x {
                 break;
             }
-            if a.aabb.min.y > b.aabb.max.y
-                || a.aabb.max.y < b.aabb.min.y
-                || a.aabb.min.z > b.aabb.max.z
-                || a.aabb.max.z < b.aabb.min.z
-            {
+            // Non-short-circuiting `&` keeps this a single, well-predicted branch per candidate.
+            let overlaps_yz = (a.aabb.min.y <= b.aabb.max.y)
+                & (a.aabb.max.y >= b.aabb.min.y)
+                & (a.aabb.min.z <= b.aabb.max.z)
+                & (a.aabb.max.z >= b.aabb.min.z);
+            if !overlaps_yz {
                 continue;
             }
             if !should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping) {
@@ -81,7 +82,9 @@ pub(crate) fn sweep_and_prune(
         }
     }
 
-    out_pairs.sort_unstable();
+    // Live bodies have unique slot indices, so ordering by the packed index pair is the same as
+    // ordering by the full ids, with one integer comparison instead of four.
+    out_pairs.sort_unstable_by_key(|(a, b)| (u64::from(a.raw()) << 32) | u64::from(b.raw()));
 }
 
 #[inline]

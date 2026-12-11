@@ -19,7 +19,7 @@ use crate::query::{
     sweep_sphere_shape,
 };
 use crate::solver::{
-    BodyArenaAccess, PreparedManifold, SolverVelBody, WarmStartCache, pre_step_contacts_into,
+    BodyArenaAccess, PreparedContacts, SolverVelBody, WarmStartCache, pre_step_contacts_into,
     propagate_wake_across_links_with_scratch, refresh_warm_cache,
     solve_contacts_position_iteration, solve_contacts_velocity_iteration,
     update_island_sleeping_with_scratch,
@@ -222,7 +222,7 @@ struct PhysicsScratch {
     contact_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     vel_bodies: Vec<SolverVelBody>,
-    prepared_contacts: Vec<PreparedManifold>,
+    prepared_contacts: PreparedContacts,
     uf_parent: Vec<usize>,
     uf_awake_dynamic: Vec<bool>,
     uf_island_can_sleep: Vec<bool>,
