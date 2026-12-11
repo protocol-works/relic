@@ -291,6 +291,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `KHR_materials_emissive_strength`. `GlbBuilder` writes emitters brighter than `1.0` as a
   normalized `emissiveFactor` plus that extension, declares every material extension in
   `extensionsUsed`, and exports additive materials as `BLEND` instead of `OPAQUE`.
+- `relic-render` browser WebGPU portability: PBR and skinned mesh shaders index the shadow-slot
+  uniform array directly instead of a 16-way `switch`, which Chrome's WGSL pipeline shaded ~6× slower
+  (shadowed `2816×1546` 4× MSAA scenes: `2–6 FPS` → `60 FPS`; native `bench_engine` 128-light grid
+  `45.0` → `38.7 ms/frame`), and the `GpuParticleSystem` lattice hash parenthesizes mixed `*` / `^`
+  so strict WGSL parsers accept it. Rendered output is unchanged.
 - **Engine Memory, Bandwidth & CPU Performance Pass (`relic-core`, `relic-render`):**
   - *TBDR MSAA + Depth Discard (`OffscreenTarget`, `Renderer`):* `begin_load` now discards
     transient `4×` MSAA color on resolve, and `begin_with_msaa_and_depth_store` /

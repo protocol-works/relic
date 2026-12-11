@@ -279,25 +279,10 @@ fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
+// Index the uniform array directly. A 16-way `switch` returning the 80-byte slot by value is
+// accepted everywhere but makes browser WebGPU (Tint -> MSL) shade shadowed fragments ~6x slower.
 fn get_shadow_slot(idx: u32) -> ShadowSlot {
-    switch idx {
-        case 0u: { return u.shadows[0]; }
-        case 1u: { return u.shadows[1]; }
-        case 2u: { return u.shadows[2]; }
-        case 3u: { return u.shadows[3]; }
-        case 4u: { return u.shadows[4]; }
-        case 5u: { return u.shadows[5]; }
-        case 6u: { return u.shadows[6]; }
-        case 7u: { return u.shadows[7]; }
-        case 8u: { return u.shadows[8]; }
-        case 9u: { return u.shadows[9]; }
-        case 10u: { return u.shadows[10]; }
-        case 11u: { return u.shadows[11]; }
-        case 12u: { return u.shadows[12]; }
-        case 13u: { return u.shadows[13]; }
-        case 14u: { return u.shadows[14]; }
-        default: { return u.shadows[15]; }
-    }
+    return u.shadows[min(idx, 15u)];
 }
 
 fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f32 {
