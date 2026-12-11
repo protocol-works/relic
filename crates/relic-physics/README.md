@@ -10,6 +10,9 @@ Deterministic GPU-free rigid-body simulation and motion helpers for
   `sample_vehicle_wheel`, and `sync_to_scene`).
 * `SpringValue`, `SpringVec3`, and `SpringCamera` — 1D/3D damped springs and a spring-eased
   orbit/pan/zoom camera controller.
+* `MapControls`, `ArcballControls`, and `FlyControls` — a ground-plane map camera with
+  cursor-anchored pan and zoom, a free-rotation arcball with no pole to lock at, and a
+  free-flight camera, all driven by plain pointer and axis input.
 
 No clocks, no global RNG, no GPU required (`glam` + `relic-core` only, `#![forbid(unsafe_code)]`).
 

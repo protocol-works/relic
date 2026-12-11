@@ -10,6 +10,9 @@ use relic_core::Camera;
 
 const MAX_SUBSTEP: f32 = 1.0 / 240.0;
 const MAX_DT: f32 = 0.1;
+/// How close to its target, relative to the target's magnitude, a spring must be before a step
+/// that fails to move it counts as having arrived.
+const STALL_TOLERANCE: f32 = 1e-4;
 
 /// A 1D damped spring pulling `value` towards `target`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,12 +85,18 @@ impl SpringValue {
         }
         let steps = (dt / MAX_SUBSTEP).ceil().max(1.0) as u32;
         let h = dt / steps as f32;
+        let before = self.value;
         for _ in 0..steps {
             let accel = (self.target - self.value) * self.stiffness - self.velocity * self.damping;
             self.velocity += accel * h;
             self.value += self.velocity * h;
         }
-        if self.is_settled(1e-5) {
+        // Far from zero, the last stretch is shorter than the float spacing: `velocity * h` rounds
+        // away, the value stops just short, and the velocity never decays. A step that leaves the
+        // value untouched this close to the target has arrived.
+        let stalled = self.value.to_bits() == before.to_bits()
+            && (self.target - self.value).abs() <= STALL_TOLERANCE * self.target.abs().max(1.0);
+        if stalled || self.is_settled(1e-5) {
             self.snap(self.target);
         }
         self.value
@@ -159,12 +168,17 @@ impl SpringVec3 {
         }
         let steps = (dt / MAX_SUBSTEP).ceil().max(1.0) as u32;
         let h = dt / steps as f32;
+        let before = self.value;
         for _ in 0..steps {
             let accel = (self.target - self.value) * self.stiffness - self.velocity * self.damping;
             self.velocity += accel * h;
             self.value += self.velocity * h;
         }
-        if self.is_settled(1e-5) {
+        // See `SpringValue::step`: a step that cannot move the value any closer has arrived.
+        let reach = STALL_TOLERANCE * self.target.abs().max_element().max(1.0);
+        let stalled =
+            self.value == before && (self.target - self.value).abs().max_element() <= reach;
+        if stalled || self.is_settled(1e-5) {
             self.snap(self.target);
         }
         self.value
@@ -317,6 +331,24 @@ impl SpringCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn springs_far_from_the_origin_still_come_to_rest() {
+        // Near rest a step moves the value by less than half a float increment, so it used to
+        // stop a few increments short of the target with a small velocity that never decayed.
+        for magnitude in [1.0f32, 30.0, 500.0, 20_000.0, -4_000.0] {
+            let mut scalar = SpringValue::critical(magnitude, 70.0);
+            scalar.set_target(magnitude * 1.37);
+            let mut vector = SpringVec3::critical(Vec3::new(magnitude, 0.0, -magnitude), 70.0);
+            vector.set_target(Vec3::new(magnitude * 0.6, 2.0, magnitude));
+            for _ in 0..1200 {
+                scalar.step(1.0 / 60.0);
+                vector.step(1.0 / 60.0);
+            }
+            assert!(scalar.is_settled(0.0), "at {magnitude}: {scalar:?}");
+            assert!(vector.is_settled(0.0), "at {magnitude}: {vector:?}");
+        }
+    }
 
     #[test]
     fn critical_spring_settles_without_overshoot() {
