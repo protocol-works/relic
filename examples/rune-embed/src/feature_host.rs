@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     ControlInput, ControlKind, FeatureDeck, FeatureId, FeatureScene, Gesture, HostSetup, SceneKind,
-    find_system_font,
 };
 use relic_rune::prelude::*;
 
@@ -15,7 +14,7 @@ use super::{AppState, ORBIT_SENSITIVITY};
 
 static FONT: OnceLock<Option<relic::core::Font>> = OnceLock::new();
 
-/// Loads the lettering font once at startup: `path` if given, else the first system font found.
+/// Loads the lettering font once at startup: `path` if given, else [`default_font`].
 pub(crate) fn install_font(path: Option<&Path>) {
     let font = match path {
         Some(path) => match relic::core::load_font_from_path(path) {
@@ -25,9 +24,28 @@ pub(crate) fn install_font(path: Option<&Path>) {
                 None
             }
         },
-        None => find_system_font(),
+        None => default_font(),
     };
     let _ = FONT.set(font);
+}
+
+/// The font used when `--font` names none: the first common system font found.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_font() -> Option<relic::core::Font> {
+    relic_example_scenes::find_system_font()
+}
+
+/// The font used in the browser, which has no font files to read: the page fetches one and
+/// leaves its bytes in `globalThis.RELIC_STUDIO_FONT` (a `Uint8Array`) before it starts the app
+/// (`web/index.html`). `None` when the page left nothing or the bytes are not a font.
+#[cfg(target_arch = "wasm32")]
+fn default_font() -> Option<relic::core::Font> {
+    let value = js_sys::Reflect::get(&js_sys::global(), &"RELIC_STUDIO_FONT".into()).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let bytes = js_sys::Uint8Array::new(&value).to_vec();
+    relic::core::Font::from_bytes(bytes).ok()
 }
 
 static SETTINGS: OnceLock<Vec<String>> = OnceLock::new();

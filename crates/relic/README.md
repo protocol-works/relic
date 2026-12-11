@@ -1,28 +1,28 @@
 # relic
 
-The standalone facade crate for [Relic](https://github.com/protocol-works/relic) — a small,
-portable, Three.js-style embeddable 3D engine for Rust on `wgpu` + `glam`.
-
-`relic` re-exports [`relic-core`](../relic-core) (`relic::core`),
-[`relic-physics`](../relic-physics) (`relic::physics`), [`relic-render`](../relic-render)
-(`relic::render`), `relic::glam`, `relic::wgpu`, and a single-import prelude:
+The facade crate for [Relic](https://github.com/protocol-works/relic), a small, portable,
+Three.js-style 3D engine for Rust on `wgpu` + `glam`. It re-exports
+[`relic-core`](../relic-core), [`relic-physics`](../relic-physics) and
+[`relic-render`](../relic-render), plus `relic::glam` and `relic::wgpu`, behind one import:
 
 ```rust
 use relic::prelude::*;
 ```
 
-If you are embedding 3D viewports inside a **[Rune](https://github.com/anomalyco/rune)** desktop UI,
-depend on [`relic-rune`](../relic-rune/README.md) (`use relic_rune::prelude::*;`,
-`App::with_relic()`, and `.with_scene3d(key, |v: Scene3d<S>| ...)`) instead of wiring a custom
-Rune `Compositor` by hand.
+| Feature | Adds |
+| --- | --- |
+| `compute` | `GpuParticleSystem` and `GpuSpringCloth`, simulated in compute shaders |
+| `image` | PNG and JPEG decoding into `Texture2D` ([`relic-image`](../relic-image), as `relic::image`) |
+| `ktx2` | KTX2 texture containers; implies `image` |
 
-## Zero-Allocation Retained Keyed `Scene` + `SceneHost` (no GPU required for logic)
+Building a [Rune](https://github.com/anomalyco/rune) app? Use
+[`relic-rune`](../relic-rune/README.md), which drives everything below for you.
 
-Populate static 3D geometry once in `host.init_with(|cx| ...)` and mutate only `O(k)` changing
-nodes in place via `host.sync_with(&state, |s, cx| ...)` and the stack-only `NodeMut<'_>` cursor
-(`cx.upsert_mesh`, `cx.upsert_group`, `cx.upsert_vat_mesh`, `cx.node(key)`, `cx.prune_scope`),
-with `O(1)` memoized textures/meshes/environments, key-delegated `HitEvent` callbacks, and 3D→2D
-`AnchorProjection` pins:
+## A retained scene with `SceneHost`
+
+Build the scene once in `init_with`, then change only the nodes that move in `sync_with`. Nodes are
+addressed by stable keys, so a frame allocates nothing, and clicks arrive with the key that was hit.
+None of this needs a GPU.
 
 ```rust
 use relic::prelude::*;
@@ -110,76 +110,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For multi-viewport editors or custom window loops (`winit`, custom engines), `ViewportPool` and
-`EmbeddedViewport` manage per-slot `OffscreenTarget`s (automatically using a lightweight `1×`
-color-only LDR surface when HDR `EffectComposer` is active to avoid redundant outer `4×` MSAA +
-depth allocations), `EffectComposer`s, and zero-copy `BlitPass` draws on your frame
-`wgpu::CommandEncoder`. For Rune desktop apps, [`relic-rune`](../relic-rune/README.md) drives all
-of this automatically via `App::with_relic()`, `.with_scene3d(key, |v| ...)` / `canvas3d(key)`,
-`scene_anchor` + `anchor_pin`, and `occlude_orbit`.
+For custom window loops and multi-viewport editors, `EmbeddedViewport` and `ViewportPool` own the
+offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder`.
 
-## Three.js / R3F + Rune → Relic cheat sheet
+## Three.js → Relic
 
-| Three.js / R3F | Standalone `relic::prelude::*` | With Rune (`relic_rune::prelude::*`) |
-| --- | --- | --- |
-| `THREE.Scene` / `<Canvas>` | `Scene::new()` or `SceneHost::new()` | `.with_scene3d("main", \|v\| v.init(...).sync(...))` / `canvas3d("main")` |
-| `OrbitControls` | `SpringCamera` or `cx.orbit(target, dist)` | `v.orbit(target, dist)` (auto pointer drag/wheel + `fly_to`) |
-| `<Environment preset="..." />` | `scene.set_environment_preset(EnvPreset::StudioSoftbox)` | `cx.set_environment_preset(EnvPreset::StudioSoftbox)` in `.init` |
-| `THREE.Group` / `<group>` | `scene.upsert_group(key, transform)` | `cx.upsert_group(key, transform)` |
-| `THREE.Mesh` / `<mesh>` | `scene.upsert_mesh(key, geom, mat)` | `cx.upsert_mesh(key, geom, mat)` + `cx.node(key)` |
-| `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` | `StandardMaterial::gold()` / `from_hex(...)` |
-| `MeshPhysicalMaterial` | `PhysicalMaterial::refractive_glass(...)` / `clearcoat_paint(...)` | Same (`PhysicalMaterial::*`) |
-| `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` | `v.on_click(\|s, hit\| ...)` / `v.on_hover_change(...)` / `cx.is_hovered(key)` |
-| `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` | `cx.time()` (auto-drives Rune display link) |
-| 3D → 2D `<Html>` anchor | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` | `anchor_pin(scene_anchor("main", key, offset), [dx, dy], ...)` |
-| `EffectComposer` (Bloom/SSAO) | `EffectComposer` + `PostProcessConfig::default()` | Enabled by default (`App::with_relic()`) |
+| Three.js | Relic |
+| --- | --- |
+| `THREE.Scene` | `Scene::new()` or `SceneHost::new()` |
+| `OrbitControls` | `SpringCamera` or `cx.orbit(target, distance)` |
+| `scene.environment` | `scene.set_environment_preset(EnvPreset::StudioSoftbox)` |
+| `THREE.Group` | `scene.upsert_group(key, transform)` |
+| `THREE.Mesh` | `scene.upsert_mesh(key, geometry, material)` |
+| `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` |
+| `MeshPhysicalMaterial` | `PhysicalMaterial::refractive_glass(...)` / `clearcoat_paint(...)` |
+| `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |
+| `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` |
+| 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |
+| `EffectComposer` | `EffectComposer` + `PostProcessConfig::default()` |
 
-## Coordinate & color invariants
+The [`relic-rune` guide](../relic-rune/README.md#react-three-fiber--relic-rune) has the React Three
+Fiber version.
 
-- **Right-handed coordinates:** `+X` right, `+Y` up, `+Z` toward the viewer (default camera looks
-  along `-Z`).
-- **`[0, 1]` `wgpu` clip depth:** perspective and orthographic projections map `near..far` into
-  `0.0..=1.0`; screen space `[x, y]` starts at top-left `[0.0, 0.0]`.
-- **Linear RGB vs `*_hex(0xRRGGBB)` sRGB helpers:** raw `Vec3` / `[f32; 3]` color parameters on
-  materials, lights, and uniforms are **linear RGB**. Use `*_hex(0xRRGGBB)` constructors
-  (`StandardMaterial::from_hex`, `Scene::with_background`, `DirectionalLight::with_color_hex`) or
-  `srgb_to_linear(hex_rgb(0xRRGGBB))` when authoring sRGB hex colors (and
-  `relic_rune::rune_srgb_color(0xRRGGBB, alpha)` for 2D `rune::Color` values).
-- **Angles in radians:** `fov_y`, Euler/axis rotations, `OrbitSpec` `yaw`/`pitch`, and `SpotLight`
-  inner/outer cone angles are always in **radians**.
+## Conventions
 
-## 3 pitfalls to avoid
+Right-handed world (`+X` right, `+Y` up, `+Z` toward the viewer), clip depth `0..=1`, angles in
+radians. Raw color fields are linear RGB; constructors that take `0xRRGGBB` decode sRGB. Details in
+[ARCHITECTURE.md](../../ARCHITECTURE.md#conventions).
 
-1. **Populate static geometry in `.init` and memoize custom `MeshData` / `Texture2D` via `cx.mesh_with` / `cx.texture_with`:**
-   Do not rebuild static meshes, `.glb`/`.obj` assets, or `Texture2D` buffers from scratch in
-   `.sync`. `cx.mesh_with(key, || ...)` keeps a stable `Arc<MeshData>` pointer so `Renderer`'s GPU
-   vertex-buffer cache never re-uploads, and `cx.texture_with(key, || ...)` caches the `TextureId`
-   in `O(1)`.
-2. **Use stable keys (`Key3d::Indexed("tag", i)` or `("tag", i)`) and `cx.prune_scope` for dynamic lists:**
-   Give dynamic children stable keys such as `("node", item.id)` inside `cx.prune_scope("items", |cx| ...)`
-   so removed items are pruned automatically while retained nodes keep stable `NodeId`s, outlines,
-   and hover state with zero tree allocations.
-3. **Match Rune's `[patch.crates-io]` block at one `(git URL, rev)` in Rune workspaces:**
-   Standalone `relic` needs zero `[patch.crates-io]` entries (`wgpu ~30.0.1` + `glam 0.34` from
-   crates.io, `wgpu::Features::empty()`). When combining `relic` + `relic-rune` with `rune`, copy
-   Rune's exact `[patch.crates-io]` table at the **exact same `(git URL, rev)`** into your consumer
-   workspace root `Cargo.toml` (see [`crates/relic-rune/README.md`](../relic-rune/README.md)).
+## Two pitfalls
 
-## Closed-loop headless verification
+1. **Memoize assets.** Built-in shapes share cached GPU batches on their own. Wrap custom
+   `MeshData`, loaded `.glb` / `.obj` geometry and `Texture2D` construction in
+   `cx.mesh_with(key, || ...)` and `cx.texture_with(key, || ...)`, and never rebuild them in
+   `sync`: a new allocation is a new GPU upload.
+2. **Key dynamic lists.** Give list items stable keys such as `("item", item.id)` inside
+   `cx.prune_scope("items", |cx| ...)`. Removed items are pruned, and kept ones hold their
+   `NodeId`, outline and hover state.
 
-- **Zero-GPU unit tests:** `SceneHost`, `Scene::pick_screen`, `TransformControls`, and
-  `PhysicsWorld` run entirely on the CPU (`cargo test -p relic-core -p relic-physics`). In
-  `relic-rune` apps, pair Rune's `App::headless_runtime(size, env)` with `RelicCompositor` via
-  `App::headless_relic_runtime(size, env)` + `comp.step_headless(&mut rt, dt)`.
-- **Headless PNG & multi-timestamp CLI verification:** standalone binaries render deterministic PNGs
-  via `GpuContext::headless()` + `OffscreenTarget::read_rgba` (`--out` / `--snap`), while
-  `relic-rune` apps inherit Rune's `--list-scenes`, `--scene`, `--snap`, `--tree`, `--script`, and
-  `--strip` flags. Whenever physics, cloth, damped springs, or `cx.time()` motion are involved,
-  capture **multi-timestamp snapshots** (`--snap target/t0.png` and `--snap target/t3.png --at 3.0`)
-  and inspect both images to verify motion and stability.
+## Checking your work
 
-Enable optional zero-copy WebGPU compute (`1,000,000+` `GpuParticleSystem` & PBD `GpuSpringCloth`,
-still `wgpu::Features::empty()`) with `relic = { ..., features = ["compute"] }`.
+`SceneHost`, picking, gizmos and `PhysicsWorld` run on the CPU, so interaction logic is testable
+anywhere: `cargo test -p relic-core -p relic-physics`. For pixels, render through
+`GpuContext::headless()` and `OffscreenTarget::read_rgba` as above, and capture two timestamps when
+anything moves. Commands are in [examples/README.md](../../examples/README.md#headless-verification).
 
-See the [root README](../../README.md), [`ARCHITECTURE.md`](../../ARCHITECTURE.md), and
-[`examples/README.md`](../../examples/README.md). Licensed under MIT OR Apache-2.0.
+Licensed under MIT OR Apache-2.0.

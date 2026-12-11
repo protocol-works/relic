@@ -2643,6 +2643,7 @@ dependencies = [
 name = "relic-example-rune-embed"
 version = "0.1.0-dev"
 dependencies = [
+ "js-sys",
  "relic",
  "relic-example-scenes",
  "relic-rune",
