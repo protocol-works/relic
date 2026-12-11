@@ -289,15 +289,22 @@ impl<'a> ShaderDrawCall<'a> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ShaderModuleKey {
-    source: String,
-    is_fragment_only: bool,
+#[derive(Debug)]
+struct CachedShaderModule {
+    id: u64,
+    module: wgpu::ShaderModule,
+    last_used_frame: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
+struct CachedShaderPipeline {
+    pipeline: wgpu::RenderPipeline,
+    last_used_frame: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PipelineCacheKey {
-    module: ShaderModuleKey,
+    module_id: u64,
     pipeline_key: MeshPipelineKey,
 }
 
@@ -308,19 +315,26 @@ struct CachedMeshBuffers {
     index_count: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShaderTexBindKey {
+    sampler: wgpu::Sampler,
+    textures: [wgpu::TextureView; 4],
+}
+
 #[derive(Debug)]
 struct PooledModelSlot {
     buffer: wgpu::Buffer,
     default_bind_group: wgpu::BindGroup,
+    cached_custom_bg: Option<(ShaderTexBindKey, wgpu::BindGroup)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum PreparedBindGroup {
     PooledDefault(usize),
-    Custom(wgpu::BindGroup),
+    PooledCustom(usize),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct PreparedDraw {
     pipeline_key: PipelineCacheKey,
     mesh_id: u64,
@@ -329,8 +343,8 @@ struct PreparedDraw {
 
 /// Renders meshes with caller-supplied custom WGSL shaders, caching compiled pipelines per
 /// `(wgsl, is_fragment_only, MeshPipelineKey)` and static mesh buffers per `mesh_id`, while
-/// pooling per-draw [`RelicModel`] uniform buffers so multiple custom-shader draws in the same
-/// frame never overwrite each other's uniforms prior to [`wgpu::Queue::submit`].
+/// pooling per-draw [`RelicModel`] uniform buffers and custom texture bind groups so steady-state
+/// frames perform zero `String` or `wgpu::BindGroup` allocations.
 #[derive(Debug)]
 pub struct ShaderPass {
     formats: TargetFormats,
@@ -340,8 +354,11 @@ pub struct ShaderPass {
     pipeline_layout: wgpu::PipelineLayout,
     fallback_white: GpuTexture2D,
     fallback_uploaded: bool,
-    shader_modules: HashMap<ShaderModuleKey, wgpu::ShaderModule>,
-    pipelines: HashMap<PipelineCacheKey, wgpu::RenderPipeline>,
+    next_module_id: u64,
+    frame: u64,
+    fragment_modules: HashMap<String, CachedShaderModule>,
+    full_modules: HashMap<String, CachedShaderModule>,
+    pipelines: HashMap<PipelineCacheKey, CachedShaderPipeline>,
     meshes: HashMap<u64, CachedMeshBuffers>,
     model_pool: Vec<PooledModelSlot>,
     prepared: Vec<PreparedDraw>,
@@ -402,7 +419,10 @@ impl ShaderPass {
             pipeline_layout,
             fallback_white,
             fallback_uploaded: false,
-            shader_modules: HashMap::new(),
+            next_module_id: 1,
+            frame: 0,
+            fragment_modules: HashMap::new(),
+            full_modules: HashMap::new(),
             pipelines: HashMap::new(),
             meshes: HashMap::new(),
             model_pool: Vec::new(),
@@ -484,12 +504,38 @@ impl ShaderPass {
         self.meshes.remove(&mesh_id).is_some()
     }
 
+    /// Number of compiled [`wgpu::ShaderModule`]s currently cached.
+    #[inline]
+    pub fn cached_module_count(&self) -> usize {
+        self.fragment_modules.len() + self.full_modules.len()
+    }
+
+    /// Evicts cached shader modules, pipelines, and stale pooled custom texture bind groups not
+    /// used within the last `max_idle_frames` frames.
+    pub fn evict_stale(&mut self, frame: u64, max_idle_frames: u64) {
+        self.pipelines
+            .retain(|_, p| p.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        self.fragment_modules
+            .retain(|_, m| m.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        self.full_modules
+            .retain(|_, m| m.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        // Clear cached custom bind groups on slots beyond the active draw count so evicted
+        // TextureViews are not retained indefinitely.
+        for slot in self.model_pool.iter_mut().skip(self.prepared.len()) {
+            slot.cached_custom_bg = None;
+        }
+    }
+
     /// Clears all cached shader modules, render pipelines, and mesh buffers.
     pub fn clear_caches(&mut self) {
-        self.shader_modules.clear();
+        self.fragment_modules.clear();
+        self.full_modules.clear();
         self.pipelines.clear();
         self.meshes.clear();
         self.prepared.clear();
+        for slot in &mut self.model_pool {
+            slot.cached_custom_bg = None;
+        }
     }
 
     fn ensure_pool_slot(&mut self, device: &wgpu::Device, slot_index: usize) {
@@ -536,30 +582,67 @@ impl ShaderPass {
             self.model_pool.push(PooledModelSlot {
                 buffer,
                 default_bind_group,
+                cached_custom_bg: None,
             });
         }
     }
 
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, cache_key: &PipelineCacheKey) {
-        if self.pipelines.contains_key(cache_key) {
-            return;
-        }
-        if !self.shader_modules.contains_key(&cache_key.module) {
-            let full_wgsl = if cache_key.module.is_fragment_only {
-                format!("{SHADER_PRELUDE_WGSL}\n{}", cache_key.module.source)
+    fn ensure_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        wgsl: &str,
+        is_fragment_only: bool,
+        key: MeshPipelineKey,
+        frame: u64,
+    ) -> PipelineCacheKey {
+        let modules = if is_fragment_only {
+            &mut self.fragment_modules
+        } else {
+            &mut self.full_modules
+        };
+        let module_id = if let Some(existing) = modules.get_mut(wgsl) {
+            existing.last_used_frame = frame;
+            existing.id
+        } else {
+            let id = self.next_module_id;
+            self.next_module_id = self.next_module_id.wrapping_add(1).max(1);
+            let full_wgsl = if is_fragment_only {
+                format!("{SHADER_PRELUDE_WGSL}\n{wgsl}")
             } else {
-                cache_key.module.source.clone()
+                wgsl.to_owned()
             };
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-custom-wgsl-shader"),
                 source: wgpu::ShaderSource::Wgsl(full_wgsl.into()),
             });
-            self.shader_modules.insert(cache_key.module.clone(), shader);
-        }
-        let Some(shader) = self.shader_modules.get(&cache_key.module) else {
-            return;
+            modules.insert(
+                wgsl.to_owned(),
+                CachedShaderModule {
+                    id,
+                    module: shader,
+                    last_used_frame: frame,
+                },
+            );
+            id
         };
-        let key = cache_key.pipeline_key;
+
+        let cache_key = PipelineCacheKey {
+            module_id,
+            pipeline_key: key,
+        };
+        if let Some(existing) = self.pipelines.get_mut(&cache_key) {
+            existing.last_used_frame = frame;
+            return cache_key;
+        }
+
+        let modules_ref = if is_fragment_only {
+            &self.fragment_modules
+        } else {
+            &self.full_modules
+        };
+        let Some(shader) = modules_ref.get(wgsl).map(|m| &m.module) else {
+            return cache_key;
+        };
         let compare = if key.depth_write {
             wgpu::CompareFunction::Less
         } else {
@@ -601,7 +684,14 @@ impl ShaderPass {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert(cache_key.clone(), pipeline);
+        self.pipelines.insert(
+            cache_key,
+            CachedShaderPipeline {
+                pipeline,
+                last_used_frame: frame,
+            },
+        );
+        cache_key
     }
 
     /// Compiles any uncached custom WGSL pipelines, caches any uncached mesh vertex/index buffers,
@@ -613,6 +703,22 @@ impl ShaderPass {
         scene: &RelicScene,
         calls: &[ShaderDrawCall<'_>],
     ) {
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
+        self.prepare_stamped(device, queue, scene, calls, frame);
+    }
+
+    /// Like [`Self::prepare`], using caller-supplied `frame` for LRU cache stamping with
+    /// [`Self::evict_stale`].
+    pub fn prepare_stamped(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &RelicScene,
+        calls: &[ShaderDrawCall<'_>],
+        frame: u64,
+    ) {
+        self.frame = frame;
         if !self.fallback_uploaded {
             self.fallback_white
                 .update_rgba8(queue, &[255, 255, 255, 255]);
@@ -625,14 +731,8 @@ impl ShaderPass {
             if !self.meshes.contains_key(&call.mesh_id) {
                 self.upload_mesh(device, call.mesh_id, call.mesh);
             }
-            let cache_key = PipelineCacheKey {
-                module: ShaderModuleKey {
-                    source: call.wgsl.to_owned(),
-                    is_fragment_only: call.is_fragment_only,
-                },
-                pipeline_key: call.key,
-            };
-            self.ensure_pipeline(device, &cache_key);
+            let cache_key =
+                self.ensure_pipeline(device, call.wgsl, call.is_fragment_only, call.key, frame);
             self.ensure_pool_slot(device, slot_idx);
 
             let model = RelicModel::new(call.world, call.custom);
@@ -654,37 +754,54 @@ impl ShaderPass {
                 let t1 = call.textures[1].unwrap_or(white);
                 let t2 = call.textures[2].unwrap_or(white);
                 let t3 = call.textures[3].unwrap_or(white);
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("relic-shader-pass-custom-model-bg"),
-                    layout: &self.model_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.model_pool[slot_idx].buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(t0),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(t1),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(t2),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(t3),
-                        },
-                    ],
+                let slot = &mut self.model_pool[slot_idx];
+                let cache_hit = slot.cached_custom_bg.as_ref().is_some_and(|(k, _)| {
+                    k.sampler == *sampler
+                        && k.textures[0] == *t0
+                        && k.textures[1] == *t1
+                        && k.textures[2] == *t2
+                        && k.textures[3] == *t3
                 });
-                PreparedBindGroup::Custom(bg)
+                if !cache_hit {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("relic-shader-pass-custom-model-bg"),
+                        layout: &self.model_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slot.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(t0),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(t1),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(t2),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(t3),
+                            },
+                        ],
+                    });
+                    slot.cached_custom_bg = Some((
+                        ShaderTexBindKey {
+                            sampler: sampler.clone(),
+                            textures: [t0.clone(), t1.clone(), t2.clone(), t3.clone()],
+                        },
+                        bg,
+                    ));
+                }
+                PreparedBindGroup::PooledCustom(slot_idx)
             };
 
             self.prepared.push(PreparedDraw {
@@ -714,7 +831,7 @@ impl ShaderPass {
         }
         pass.set_bind_group(0, &self.scene_bg, &[]);
         for item in &self.prepared[start..end] {
-            let Some(pipeline) = self.pipelines.get(&item.pipeline_key) else {
+            let Some(cached_pipe) = self.pipelines.get(&item.pipeline_key) else {
                 continue;
             };
             let Some(mesh) = self.meshes.get(&item.mesh_id) else {
@@ -723,13 +840,16 @@ impl ShaderPass {
             if mesh.index_count == 0 {
                 continue;
             }
-            let model_bg = match &item.bind_group {
-                PreparedBindGroup::PooledDefault(slot) => {
-                    &self.model_pool[*slot].default_bind_group
+            let model_bg = match item.bind_group {
+                PreparedBindGroup::PooledDefault(slot) => &self.model_pool[slot].default_bind_group,
+                PreparedBindGroup::PooledCustom(slot) => {
+                    let Some((_, bg)) = &self.model_pool[slot].cached_custom_bg else {
+                        continue;
+                    };
+                    bg
                 }
-                PreparedBindGroup::Custom(bg) => bg,
             };
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&cached_pipe.pipeline);
             pass.set_bind_group(1, model_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
             pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);
@@ -859,5 +979,16 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
             right_px[2] > 180 && right_px[0] < 15,
             "right custom-shader draw must render blue uniform * tex0 * time, got {right_px:?}"
         );
+
+        // LRU eviction clears stale shader modules and pipelines once idle past max_idle_frames.
+        shader_pass.prepare_stamped(&gpu.device, &gpu.queue, &scene_uniforms, &calls, 10);
+        assert_eq!(shader_pass.cached_module_count(), 1);
+        assert_eq!(shader_pass.cached_pipeline_count(), 1);
+        shader_pass.evict_stale(20, 15);
+        assert_eq!(shader_pass.cached_module_count(), 1);
+        assert_eq!(shader_pass.cached_pipeline_count(), 1);
+        shader_pass.evict_stale(30, 15);
+        assert_eq!(shader_pass.cached_module_count(), 0);
+        assert_eq!(shader_pass.cached_pipeline_count(), 0);
     }
 }

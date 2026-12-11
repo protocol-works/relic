@@ -2,7 +2,8 @@
 //!
 //! [`write_glb`] serializes a whole [`Scene`] into a self-contained binary `.glb`;
 //! [`GltfExporter`] adds subtree selection, [`AnimationClip`] export, and texture encoding
-//! options. The output loads back through [`crate::parse_glb`] and opens in any glTF 2.0 viewer.
+//! options. The output loads back through [`crate::parse_glb`]; with the default PNG textures it
+//! is standard glTF 2.0 for other tools to read.
 //!
 //! ```
 //! use relic_core::{
@@ -36,7 +37,25 @@
 //!   [`crate::Texture2D`] embedded as PNG.
 //! * [`AnimationClip`] translation, rotation, scale, and morph-weight tracks.
 //!
-//! Identical materials, textures, skeletons, and unmorphed geometry are written once and shared.
+//! A material, skeleton, or unmorphed geometry that several nodes use is written once and shared,
+//! and so is a texture referenced through the same [`TextureId`].
+//!
+//! # Input glTF cannot hold
+//!
+//! The file stays valid when the scene holds values glTF forbids:
+//!
+//! * Rotations of nodes and rotation keyframes are normalized; a zero rotation becomes the
+//!   identity.
+//! * Material values glTF limits to `0..=1` are clamped (see
+//!   [`ImportedMaterial::from_standard_material`]).
+//! * Triangles that index past their mesh's vertices are left out, as are one or two indices
+//!   after the last whole triangle.
+//! * An animation track is skipped unless its key times are finite, not negative, and strictly
+//!   increasing, and so is a second track for a property of a node the clip already animates.
+//! * A skeleton that lists a bone twice, or a removed node, exports its mesh in bind pose
+//!   without a skin.
+//! * A skeleton whose bones share no parent gets one: every top-level node of the export moves
+//!   under an added identity node named `skeleton_root`.
 //!
 //! # What has no glTF equivalent
 //!
@@ -61,6 +80,7 @@ use crate::scene::NodeId;
 use crate::skin::{MorphTarget, Skeleton, SkinnedMeshEntry};
 use crate::texture::TextureId;
 use crate::world::Scene;
+use glam::Quat;
 
 #[cfg(test)]
 mod tests;
@@ -112,7 +132,8 @@ impl<'a> GltfExporter<'a> {
     ///
     /// Each selected root becomes a glTF scene root keeping its *local* transform. Skeleton joints
     /// living outside the selection are still exported, together with their ancestors, so skinned
-    /// meshes stay intact.
+    /// meshes stay intact; those nodes come without their own meshes. A selected root below such
+    /// an ancestor stays its descendant in the file instead of becoming a scene root.
     #[must_use]
     pub fn with_root(mut self, root: NodeId) -> Self {
         self.roots.push(root);
@@ -145,6 +166,9 @@ impl<'a> GltfExporter<'a> {
 
     /// When `true` (default), nodes with `visible = false` are left out along with their
     /// subtrees, since glTF has no visibility flag; `false` exports them as ordinary nodes.
+    ///
+    /// A hidden node that an exported skinned mesh uses as a joint is still written, as an empty
+    /// node without its meshes, along with its ancestors.
     #[must_use]
     pub const fn with_only_visible(mut self, only_visible: bool) -> Self {
         self.only_visible = only_visible;
@@ -198,11 +222,19 @@ impl<'a> GltfExporter<'a> {
 struct NodeSet {
     order: Vec<NodeId>,
     index: Vec<Option<usize>>,
+    /// How many leading nodes of `order` the selection walk reached. Later ones are joints, and
+    /// ancestors of joints, exported only to keep skins intact: they carry no renderables.
+    selected: usize,
 }
 
 impl NodeSet {
     fn get(&self, id: NodeId) -> Option<usize> {
         self.index.get(id.index()).copied().flatten()
+    }
+
+    /// Like [`Self::get`], but only for nodes the selection itself covers.
+    fn get_selected(&self, id: NodeId) -> Option<usize> {
+        self.get(id).filter(|&index| index < self.selected)
     }
 
     fn insert(&mut self, id: NodeId) {
@@ -252,6 +284,7 @@ impl NodeSet {
         let mut set = Self {
             order: Vec::new(),
             index: vec![None; slot_count],
+            selected: 0,
         };
         let mut stack: Vec<NodeId> = roots.into_iter().rev().collect();
         while let Some(id) = stack.pop() {
@@ -263,8 +296,9 @@ impl NodeSet {
             stack.extend(children[id.index()].iter().rev());
         }
 
+        set.selected = set.order.len();
         for entry in scene.skinned_meshes() {
-            if set.get(entry.node).is_none() {
+            if set.get_selected(entry.node).is_none() {
                 continue;
             }
             for &joint in &entry.skeleton.joints {
@@ -329,8 +363,24 @@ fn uv_transform(material: &StandardMaterial) -> [f32; 4] {
 }
 
 /// Bakes a material UV transform into `mesh`'s texture coordinates; `None` for empty geometry.
+///
+/// Only whole triangles whose indices all name a vertex are kept, since glTF allows no others.
 fn baked_mesh(mut mesh: MeshData, [su, sv, ou, ov]: [f32; 4]) -> Option<MeshData> {
-    if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+    let in_range = |triangle: &[u16; 3]| {
+        triangle
+            .iter()
+            .all(|&i| usize::from(i) < mesh.vertices.len())
+    };
+    let (triangles, rest) = mesh.indices.as_chunks::<3>();
+    if !rest.is_empty() || !triangles.iter().all(in_range) {
+        mesh.indices = triangles
+            .iter()
+            .filter(|t| in_range(t))
+            .flatten()
+            .copied()
+            .collect();
+    }
+    if mesh.indices.is_empty() {
         return None;
     }
     if [su, sv, ou, ov].map(f32::to_bits) != [1.0f32, 1.0, 0.0, 0.0].map(f32::to_bits) {
@@ -355,6 +405,19 @@ fn export_morph_targets(targets: &[MorphTarget], vertex_count: usize) -> Vec<Imp
             ImportedMorphTarget::new(target.name.clone(), positions).with_normal_deltas(normals)
         })
         .collect()
+}
+
+/// The unit quaternion glTF requires for `rotation`; the identity when it has no direction.
+fn unit_rotation(rotation: Quat) -> Quat {
+    let length = rotation.length();
+    if (length - 1.0).abs() <= 1e-6 {
+        // Already unit: dividing would only move the last bit and break exact round trips.
+        rotation
+    } else if length.is_finite() && length > 0.0 {
+        rotation / length
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 fn padded_weights(weights: &[f32], count: usize) -> Vec<f32> {
@@ -454,8 +517,8 @@ impl ExportState<'_> {
         Some(attachment)
     }
 
-    /// Exports `skeleton` as a glTF skin, or `None` when it is empty or references removed nodes
-    /// (the mesh then falls back to its static bind pose).
+    /// Exports `skeleton` as a glTF skin, or `None` when it is empty, references removed nodes, or
+    /// lists a joint twice, which glTF forbids (the mesh then falls back to its static bind pose).
     fn skin_index(&mut self, name: &str, skeleton: &Skeleton) -> Option<usize> {
         if let Some((_, index)) = self.skins.iter().find(|(known, _)| known == skeleton) {
             return Some(*index);
@@ -465,7 +528,8 @@ impl ExportState<'_> {
             .iter()
             .map(|&joint| self.nodes.get(joint))
             .collect::<Option<_>>()?;
-        if joints.is_empty() {
+        let repeated = |(slot, joint): (usize, &usize)| joints[..slot].contains(joint);
+        if joints.is_empty() || joints.iter().enumerate().any(repeated) {
             return None;
         }
         let index = self.builder.add_skin(ImportedSkin::new(
@@ -531,7 +595,7 @@ impl ExportState<'_> {
     fn attach_renderables(&mut self) {
         let scene = self.scene;
         for entry in scene.meshes() {
-            if let Some(node) = self.nodes.get(entry.node) {
+            if let Some(node) = self.nodes.get_selected(entry.node) {
                 let name = self.node_name(entry.node).to_owned();
                 let attachment = self.static_mesh(
                     &name,
@@ -544,14 +608,14 @@ impl ExportState<'_> {
             }
         }
         for entry in scene.skinned_meshes() {
-            if let Some(node) = self.nodes.get(entry.node) {
+            if let Some(node) = self.nodes.get_selected(entry.node) {
                 let name = self.node_name(entry.node).to_owned();
                 let attachment = self.skinned_mesh(&name, entry);
                 self.attach(node, attachment);
             }
         }
         for entry in scene.lods() {
-            if let Some(node) = self.nodes.get(entry.node)
+            if let Some(node) = self.nodes.get_selected(entry.node)
                 && let Some(finest) = entry.levels.first()
             {
                 let name = self.node_name(entry.node).to_owned();
@@ -567,13 +631,32 @@ impl ExportState<'_> {
         let node_count = self.nodes.order.len();
         let mut children: Vec<Vec<usize>> = vec![Vec::new(); node_count];
         let mut roots = Vec::new();
+        let mut parent_of = vec![None; node_count];
         for (index, &id) in self.nodes.order.iter().enumerate() {
             let parent = graph.node(id).and_then(|n| n.parent);
-            match parent.and_then(|p| self.nodes.get(p)) {
+            parent_of[index] = parent.and_then(|p| self.nodes.get(p));
+            match parent_of[index] {
                 Some(parent_index) => children[parent_index].push(index),
                 None => roots.push(index),
             }
         }
+        // glTF requires the joints of a skin to share a root node. Joint ancestors are appended
+        // after the nodes they parent, so each root is found by walking up, not in `order`.
+        let root_of = |mut index: usize| {
+            while let Some(parent) = parent_of[index] {
+                index = parent;
+            }
+            index
+        };
+        let split_skin = self.skins.iter().any(|(skeleton, _)| {
+            let mut joint_roots = skeleton
+                .joints
+                .iter()
+                .filter_map(|&joint| self.nodes.get(joint))
+                .map(root_of);
+            let first = joint_roots.next();
+            joint_roots.any(|root| Some(root) != first)
+        });
         for (extra, &(parent, _)) in self.extra_nodes.iter().enumerate() {
             children[parent].push(node_count + extra);
         }
@@ -589,8 +672,10 @@ impl ExportState<'_> {
             let Some(source) = graph.node(self.nodes.order[index]) else {
                 continue;
             };
-            let node = ImportedNode::new(source.name.clone(), source.transform)
-                .with_children(node_children);
+            let mut transform = source.transform;
+            transform.rotation = unit_rotation(transform.rotation);
+            let node =
+                ImportedNode::new(source.name.clone(), transform).with_children(node_children);
             self.builder
                 .add_node(with_attachment(node, self.attachments[index]));
         }
@@ -603,11 +688,23 @@ impl ExportState<'_> {
             self.builder
                 .add_node(with_attachment(node, Some(attachment)));
         }
+        if split_skin {
+            let common = ImportedNode::new("skeleton_root", crate::scene::Transform::IDENTITY);
+            roots = vec![self.builder.add_node(common.with_children(roots))];
+        }
         self.builder.set_root_nodes(roots);
     }
 
     fn channel(&self, track: &KeyframeTrack) -> Option<ImportedAnimationChannel> {
         let node = self.nodes.get(track.target.node())?;
+        // glTF key times are finite, not negative, and strictly increasing.
+        let times = &track.times;
+        if !times.first().is_some_and(|&t| t >= 0.0)
+            || !times.last().is_some_and(|t| t.is_finite())
+            || !times.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return None;
+        }
         let (property, values, components) = match (track.target, &track.values) {
             (TrackTarget::Translation(_), TrackValues::Vec3(values)) => (
                 ImportedChannelProperty::Translation,
@@ -643,9 +740,16 @@ impl ExportState<'_> {
             Interpolation::Linear => (ImportedInterpolation::Linear, 1),
             Interpolation::CubicSpline => (ImportedInterpolation::CubicSpline, 3),
         };
-        let values: Vec<f32> = values;
+        let mut values: Vec<f32> = values;
         let keys = track.times.len();
-        (keys > 0 && values.len() == keys * components * per_key).then(|| {
+        if property == ImportedChannelProperty::Rotation {
+            // Cubic-spline keys are `[in-tangent, value, out-tangent]`: only the value is a rotation.
+            let (quats, _) = values.as_chunks_mut::<4>();
+            for quat in quats.iter_mut().skip(per_key / 2).step_by(per_key) {
+                *quat = unit_rotation(Quat::from_array(*quat)).to_array();
+            }
+        }
+        (values.len() == keys * components * per_key).then(|| {
             ImportedAnimationChannel::new(
                 node,
                 property,
@@ -657,11 +761,17 @@ impl ExportState<'_> {
     }
 
     fn emit_clip(&mut self, clip: &AnimationClip) {
-        let channels: Vec<_> = clip
-            .tracks
-            .iter()
-            .filter_map(|track| self.channel(track))
-            .collect();
+        let mut channels: Vec<ImportedAnimationChannel> = Vec::new();
+        for channel in clip.tracks.iter().filter_map(|track| self.channel(track)) {
+            // glTF allows one channel per node property; the first track for it wins.
+            let target = (channel.target_node, channel.property);
+            if !channels
+                .iter()
+                .any(|known| (known.target_node, known.property) == target)
+            {
+                channels.push(channel);
+            }
+        }
         if !channels.is_empty() {
             self.builder
                 .add_animation(ImportedAnimation::new(clip.name.clone(), channels));

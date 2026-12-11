@@ -430,6 +430,28 @@ mod tests {
                             (value - expected).abs() < (max - min) * 0.03,
                             "{key}: dragged to ~{expected}, scene reports {value}"
                         );
+
+                        // Two positions half a track apart differ by half the declared range,
+                        // so the panel maps the track onto `min..=max` rather than `0..=1`.
+                        let mut at = [0.0_f32; 2];
+                        for (value, frac) in at.iter_mut().zip([0.25, 0.75]) {
+                            let x = rect[0] + rect[2] * frac;
+                            rt.pointer_down(x, y);
+                            rt.frame(1.0 / 60.0);
+                            rt.pointer_up(x, y);
+                            rt.frame(1.0 / 60.0);
+                            let ControlKind::Slider { value: now, .. } =
+                                kind_of(&rt, id, control.id)
+                            else {
+                                panic!("{key} is no longer a slider");
+                            };
+                            *value = now;
+                        }
+                        let travelled = at[1] - at[0];
+                        assert!(
+                            (travelled - (max - min) * 0.5).abs() < (max - min) * 0.01,
+                            "{key}: half the track moved the value by {travelled}"
+                        );
                     }
                     ControlKind::Toggle { on } => {
                         click(&mut rt, &key);
@@ -439,17 +461,22 @@ mod tests {
                         );
                     }
                     ControlKind::Choice { options, selected } => {
-                        let next = (selected + 1) % options.len();
-                        click(&mut rt, &format!("{key}-{next}"));
-                        assert_eq!(
-                            kind_of(&rt, id, control.id),
-                            ControlKind::Choice {
-                                options,
-                                selected: next
-                            }
-                        );
+                        // Every option, ending away from the starting one.
+                        for step in 1..=options.len() {
+                            let next = (selected + step + 1) % options.len();
+                            click(&mut rt, &format!("{key}-{next}"));
+                            assert_eq!(
+                                kind_of(&rt, id, control.id),
+                                ControlKind::Choice {
+                                    options,
+                                    selected: next
+                                },
+                                "{key}: option {next}"
+                            );
+                        }
                     }
-                    ControlKind::Action => click(&mut rt, &key),
+                    // Checked below, once every other control has been moved.
+                    ControlKind::Action => assert!(rt.find(&key).is_some(), "{key} has no button"),
                     // Typing has a test of its own below.
                     ControlKind::Text { .. } => assert!(rt.find(&key).is_some()),
                     ControlKind::SaveFile | ControlKind::OpenFile { .. } => {
@@ -462,6 +489,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_panel_shows_every_readout_and_its_reset_button_reaches_the_scene() {
+        let mut rt = runtime();
+        let id = FeatureId::parse("primitives").expect("primitives is registered");
+        click(&mut rt, &menu_key(SceneKind::Feature(id)));
+        for readout in rt.state.features.get(id).readouts() {
+            let key = format!("feature-readout-{}", readout.label.to_ascii_lowercase());
+            assert!(rt.find(&key).is_some(), "readout {key} is not shown");
+        }
+
+        let fresh = rt.state.features.get(id).controls();
+        click(&mut rt, &control_key(id, "wireframe"));
+        click(&mut rt, &control_key(id, "spin"));
+        assert_ne!(rt.state.features.get(id).controls(), fresh);
+        click(&mut rt, &control_key(id, "reset"));
+        assert_eq!(rt.state.features.get(id).controls(), fresh);
+    }
+
+    #[test]
+    fn the_host_renders_and_steps_the_feature_scene_that_is_shown() {
+        let mut rt = runtime();
+        let id = FeatureId::parse("primitives").expect("primitives is registered");
+        click(&mut rt, &menu_key(SceneKind::Feature(id)));
+        assert!(
+            std::ptr::eq(rt.state.active_scene(), rt.state.features.get(id).scene()),
+            "the viewport renders another scene"
+        );
+
+        let poses = |scene: &Scene| -> Vec<Mat4> {
+            scene
+                .meshes()
+                .iter()
+                .map(|mesh| scene.world_matrix(mesh.node))
+                .collect()
+        };
+        let before = poses(rt.state.active_scene());
+        assert!(!before.is_empty());
+        rt.state.step(0.1);
+        assert_ne!(
+            poses(rt.state.active_scene()),
+            before,
+            "the turntable did not advance"
+        );
     }
 
     #[test]

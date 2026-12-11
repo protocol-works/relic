@@ -15,9 +15,14 @@ categories.workspace = true
 [features]
 default = []
 compute = ["relic-render/compute"]
+# PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
+image = ["dep:relic-image"]
+# KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.
+ktx2 = ["image", "relic-image/ktx2"]
 
 [dependencies]
 relic-core.workspace = true
+relic-image = { workspace = true, optional = true }
 relic-physics.workspace = true
 relic-render.workspace = true
 

@@ -1,11 +1,11 @@
 //! # relic-rune
 //!
 //! First-class, modifier-based integration between [Relic](https://github.com/protocol-works/relic)
-//! 3D scenes and [Rune](https://github.com/anomalyco/rune) desktop UIs.
+//! zero-allocation retained keyed 3D scenes and [Rune](https://github.com/anomalyco/rune) desktop UIs.
 //!
 //! Upgrade any standard Rune application to `4×` MSAA + HDR 3D with two modifiers —
 //! [`.with_relic()`](RelicAppExt::with_relic) on [`rune::App`] and
-//! [`.with_scene3d(key, build)`](RelicElExt::with_scene3d) (or [`canvas3d`]) inside your single
+//! [`.with_scene3d(key, |v| ...)`](RelicElExt::with_scene3d) (or [`canvas3d`]) inside your single
 //! `view()` function:
 //!
 //! ```no_run
@@ -19,17 +19,23 @@
 //! fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
 //!     el().w_full()
 //!         .h_full()
-//!         .with_scene3d("main", |s: &AppState, cx| {
-//!             let t = cx.time();
-//!             scene3d()
-//!                 .environment_preset(EnvPreset::StudioSoftbox)
-//!                 .orbit(Vec3::ZERO, 5.5)
-//!                 .child(
-//!                     mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
-//!                         .rotation_y(t)
-//!                         .outlined(s.selected == 1)
-//!                         .on_click(|s: &mut AppState, _| s.selected ^= 1),
-//!                 )
+//!         .with_scene3d("main", |v: Scene3d<AppState>| {
+//!             v.orbit(Vec3::ZERO, 5.5)
+//!                 .init(|cx| {
+//!                     cx.set_environment_preset(EnvPreset::StudioSoftbox);
+//!                     cx.upsert_mesh("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold());
+//!                 })
+//!                 .sync(|s, cx| {
+//!                     let t = cx.time();
+//!                     if let Some(mut orb) = cx.node("orb") {
+//!                         orb.set_rotation_y(t).set_outlined(s.selected == 1);
+//!                     }
+//!                 })
+//!                 .on_click(|s, hit| {
+//!                     if hit.is_key("orb") {
+//!                         s.selected ^= 1;
+//!                     }
+//!                 })
 //!         })
 //! }
 //!
@@ -50,24 +56,25 @@ mod mailbox;
 pub use compositor::{RelicAppExt, RelicCompositor, RelicConfig, RelicFrame, eval_relic_frame};
 pub use elements::{
     Canvas3d, DEFAULT_CLICK_DRAG_THRESHOLD_PX, DEFAULT_ORBIT_SENSITIVITY,
-    DEFAULT_ZOOM_WHEEL_SENSITIVITY, RelicElExt, ViewportSlot, anchor_pin, canvas3d, occlude_orbit,
-    occlude_orbit_and_hover, rune_srgb_color, viewport_slot,
+    DEFAULT_ZOOM_WHEEL_SENSITIVITY, RelicElExt, Scene3d, ViewportSlot, anchor_pin, canvas3d,
+    occlude_orbit, occlude_orbit_and_hover, rune_srgb_color, viewport_slot,
 };
 pub use mailbox::{scene_anchor, scene_is_hovered, scene_stats, scene_window_anchor};
 pub use relic;
 pub use rune;
 
-/// Single-import prelude combining `relic::prelude::*` (`El3d`, `EnvPreset`, `scene3d`, `mesh3d`,
-/// `group3d`, `StandardMaterial`, `PhysicalMaterial`, `Geometry`, `Vec3`, ...), core Rune UI
-/// builders (`App`, `AppSpec`, `Cx`, `El`, `col`, `row`, `el`, `text`, `Color`, `Cursor`, ...), and
-/// `relic-rune`'s modifiers and HUD helpers (`RelicAppExt`, `RelicElExt`, `Canvas3d`, `canvas3d`,
-/// `occlude_orbit`, `anchor_pin`, `scene_anchor`, `rune_srgb_color`).
+/// Single-import prelude combining `relic::prelude::*` (`Scene`, `SceneHost`, `Cx3d`, `NodeMut`,
+/// `Key3d`, `HitEvent`, `EnvPreset`, `StandardMaterial`, `PhysicalMaterial`, `Geometry`, `Vec3`,
+/// ...), core Rune UI builders (`App`, `AppSpec`, `Cx`, `El`, `col`, `row`, `el`, `text`, `Color`,
+/// `Cursor`, ...), and `relic-rune`'s modifiers and HUD helpers (`RelicAppExt`, `RelicElExt`,
+/// `Scene3d`, `Canvas3d`, `canvas3d`, `occlude_orbit`, `anchor_pin`, `scene_anchor`,
+/// `rune_srgb_color`).
 pub mod prelude {
     pub use crate::{
-        Canvas3d, RelicAppExt, RelicCompositor, RelicConfig, RelicElExt, RelicFrame, ViewportSlot,
-        anchor_pin, canvas3d, eval_relic_frame, occlude_orbit, occlude_orbit_and_hover,
-        rune_srgb_color, scene_anchor, scene_is_hovered, scene_stats, scene_window_anchor,
-        viewport_slot,
+        Canvas3d, RelicAppExt, RelicCompositor, RelicConfig, RelicElExt, RelicFrame, Scene3d,
+        ViewportSlot, anchor_pin, canvas3d, eval_relic_frame, occlude_orbit,
+        occlude_orbit_and_hover, rune_srgb_color, scene_anchor, scene_is_hovered, scene_stats,
+        scene_window_anchor, viewport_slot,
     };
     pub use relic::prelude::*;
     pub use rune::{
@@ -78,6 +85,9 @@ pub mod prelude {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::prelude::*;
     use crate::DEFAULT_ORBIT_SENSITIVITY;
     use rune::compose::Compositor;
@@ -92,43 +102,50 @@ mod tests {
         hud_presses: usize,
     }
 
-    fn declarative_ui(s: &TestApp, _cx: &mut Cx<TestApp>) -> El {
-        let mut root = canvas3d("main", |s: &TestApp, _cx| {
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .orbit(Vec3::ZERO, 6.0)
-                .on_background_click(|s: &mut TestApp, _ray| s.bg_clicks += 1)
-                .child(
-                    group3d("cluster")
-                        .on_click(|s: &mut TestApp, _ev| {
-                            s.clicks += 10;
-                        })
-                        .child(
-                            mesh3d(
-                                ("orb", 0),
-                                SphereGeometry::new(0.85, 32),
-                                StandardMaterial::gold(),
-                            )
-                            .xyz(-1.4, 0.0, 0.0)
-                            .outlined(s.selected == Some(0))
-                            .on_hover_enter(|s: &mut TestApp, _| s.hover_enters += 1)
-                            .on_hover_leave(|s: &mut TestApp| s.hover_leaves += 1)
-                            .on_click(|s: &mut TestApp, _| {
-                                s.clicks += 1;
-                                s.selected = Some(0);
-                            }),
-                        )
-                        .child(
-                            mesh3d(
-                                ("orb", 1),
-                                SphereGeometry::new(0.85, 32),
-                                StandardMaterial::obsidian(),
-                            )
-                            .xyz(1.4, 0.0, 0.0),
-                        ),
+    fn retained_ui(s: &TestApp, _cx: &mut Cx<TestApp>) -> El {
+        let mut root = canvas3d::<TestApp>("main")
+            .orbit(Vec3::ZERO, 6.0)
+            .init(|cx| {
+                cx.set_environment_preset(EnvPreset::StudioSoftbox);
+                cx.upsert_group("cluster", Transform::IDENTITY);
+                cx.upsert_mesh_in(
+                    "cluster",
+                    ("orb", 0),
+                    SphereGeometry::new(0.85, 32),
+                    StandardMaterial::gold(),
                 )
-        })
-        .key("main-3d");
+                .set_xyz(-1.4, 0.0, 0.0);
+                cx.upsert_mesh_in(
+                    "cluster",
+                    ("orb", 1),
+                    SphereGeometry::new(0.85, 32),
+                    StandardMaterial::obsidian(),
+                )
+                .set_xyz(1.4, 0.0, 0.0);
+            })
+            .sync(|s, cx| {
+                if let Some(mut orb0) = cx.node(("orb", 0)) {
+                    orb0.set_outlined(s.selected == Some(0));
+                }
+            })
+            .on_background_click(|s, _ray| s.bg_clicks += 1)
+            .on_hover_change(|s, ev| match ev {
+                Some(hit) if hit.is_key(("orb", 0)) => s.hover_enters += 1,
+                _ => {
+                    if s.hover_enters > s.hover_leaves {
+                        s.hover_leaves += 1;
+                    }
+                }
+            })
+            .on_click(|s, hit| {
+                if hit.is_key(("orb", 0)) {
+                    s.clicks += 1;
+                    s.selected = Some(0);
+                } else if hit.has_ancestor("cluster") {
+                    s.clicks += 10;
+                }
+            })
+            .key("main-3d");
 
         if let Some(sel) = s.selected
             && let Some(pin) = anchor_pin(
@@ -166,10 +183,10 @@ mod tests {
     }
 
     #[test]
-    fn declarative_scene3d_click_bubbling_hover_cursor_orbit_occlusion_and_anchors() {
+    fn retained_scene3d_click_delegation_hover_cursor_orbit_occlusion_and_anchors() {
         let mut rt = Runtime::new(
             TestApp::default(),
-            declarative_ui,
+            retained_ui,
             (800.0, 600.0),
             Env::new(true, 2.0),
         );
@@ -187,7 +204,7 @@ mod tests {
             .project_to_screen(Vec3::new(1.4, 0.0, 0.0), 800.0, 600.0)
             .unwrap_or([0.0, 0.0]);
 
-        // 1. Hovering Orb #0 fires `on_hover_enter`, marks `scene_is_hovered`, and switches cursor.
+        // 1. Hovering Orb #0 fires `on_hover_change`, marks `scene_is_hovered`, and switches cursor.
         rt.pointer_move(left_proj[0], left_proj[1]);
         comp.step_headless(&mut rt, 1.0 / 60.0);
         assert_eq!(rt.state.hover_enters, 1);
@@ -196,7 +213,7 @@ mod tests {
         assert!(scene_is_hovered("main", "cluster"));
         assert_eq!(rt.cursor(), Cursor::Pointer);
 
-        // 2. Clicking Orb #0 fires leaf `.on_click`, updates state, and mounts 2D `anchor_pin` badge!
+        // 2. Clicking Orb #0 fires `.on_click`, updates state, and mounts 2D `anchor_pin` badge!
         rt.pointer_down(left_proj[0], left_proj[1]);
         rt.pointer_up(left_proj[0], left_proj[1]);
         comp.step_headless(&mut rt, 1.0 / 60.0);
@@ -215,18 +232,18 @@ mod tests {
         assert!((badge_rect[0] - (expected_anchor.screen[0] - 24.0)).abs() < 1.5);
         assert!((badge_rect[1] - (expected_anchor.screen[1] - 18.0)).abs() < 1.5);
 
-        // 3. Clicking Orb #1 (which has no leaf `.on_click`) bubbles up to `group3d("cluster")`!
+        // 3. Clicking Orb #1 delegates to `cluster` ancestor check in key-delegated `.on_click`!
         rt.pointer_move(right_proj[0], right_proj[1]);
         rt.pointer_down(right_proj[0], right_proj[1]);
         rt.pointer_up(right_proj[0], right_proj[1]);
         comp.step_headless(&mut rt, 1.0 / 60.0);
         assert_eq!(
             rt.state.hover_leaves, 1,
-            "leaving Orb #0 fired on_hover_leave"
+            "leaving Orb #0 fired on_hover_change"
         );
         assert_eq!(
             rt.state.clicks, 11,
-            "click on Orb #1 bubbled to parent group3d"
+            "click on Orb #1 matched ancestor key `cluster`"
         );
 
         // 4. Clicking empty background space fires `.on_background_click`.
@@ -293,6 +310,112 @@ mod tests {
     }
 
     #[test]
+    fn orbit_inertia_and_dead_air_pointer_move_skip_sync_and_ui_rebuilds() {
+        struct Counters {
+            view_runs: Rc<Cell<usize>>,
+            init_runs: Rc<Cell<usize>>,
+            sync_runs: Rc<Cell<usize>>,
+            clicks: usize,
+        }
+
+        let view_runs = Rc::new(Cell::new(0));
+        let init_runs = Rc::new(Cell::new(0));
+        let sync_runs = Rc::new(Cell::new(0));
+
+        let state = Counters {
+            view_runs: Rc::clone(&view_runs),
+            init_runs: Rc::clone(&init_runs),
+            sync_runs: Rc::clone(&sync_runs),
+            clicks: 0,
+        };
+
+        fn perf_view(s: &Counters, _cx: &mut Cx<Counters>) -> El {
+            s.view_runs.set(s.view_runs.get() + 1);
+            let init_c = Rc::clone(&s.init_runs);
+            let sync_c = Rc::clone(&s.sync_runs);
+            el().w_full()
+                .h_full()
+                .with_scene3d("perf-slot", move |v: Scene3d<Counters>| {
+                    v.orbit(Vec3::ZERO, 6.0)
+                        .init(move |cx| {
+                            init_c.set(init_c.get() + 1);
+                            cx.upsert_mesh(
+                                "orb",
+                                SphereGeometry::new(0.8, 24),
+                                StandardMaterial::gold(),
+                            );
+                        })
+                        .sync(move |st, cx| {
+                            sync_c.set(sync_c.get() + 1);
+                            if let Some(mut orb) = cx.node("orb") {
+                                orb.set_outlined(st.clicks > 0);
+                            }
+                        })
+                        .on_click(|st, hit| {
+                            if hit.is_key("orb") {
+                                st.clicks += 1;
+                            }
+                        })
+                })
+        }
+
+        let mut rt = Runtime::new(state, perf_view, (800.0, 600.0), Env::new(true, 1.0));
+        // Disable Rune's debug-only periodic `live_only` self-check so commit counts match release.
+        rt.check_live_only(false);
+        let mut comp = RelicCompositor::<Counters>::new();
+        comp.step_headless(&mut rt, 0.0);
+
+        assert_eq!(init_runs.get(), 1, ".init runs exactly once on mount");
+        assert_eq!(sync_runs.get(), 1, ".sync runs once on mount");
+        assert!(!comp.animating());
+
+        let views_after_mount = view_runs.get();
+
+        // 1. Dead-air PointerMove without any hover observer must NOT invoke `.sync` or rebuild 2D UI.
+        for i in 0..10 {
+            rt.pointer_move(40.0 + i as f32 * 5.0, 40.0);
+            comp.step_headless(&mut rt, 1.0 / 60.0);
+        }
+        assert_eq!(init_runs.get(), 1);
+        assert_eq!(
+            sync_runs.get(),
+            1,
+            "PointerMove with no hover observer must not invoke .sync"
+        );
+        assert_eq!(
+            view_runs.get(),
+            views_after_mount,
+            "PointerMove with no hover observer must not re-layout 2D UI"
+        );
+
+        // 2. Orbit drag + 20 damped camera inertia coast frames must NEVER call `.init`, `.sync`,
+        //    or re-evaluate Rune's 2D `view()`!
+        rt.pointer_down(200.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        for step in 1..=5 {
+            rt.pointer_move(200.0 + step as f32 * 18.0, 200.0);
+            comp.step_headless(&mut rt, 1.0 / 60.0);
+        }
+        rt.pointer_up(290.0, 200.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        assert!(comp.animating(), "orbit inertia is active");
+        for _ in 0..20 {
+            comp.step_headless(&mut rt, 1.0 / 60.0);
+        }
+        assert_eq!(init_runs.get(), 1);
+        assert_eq!(
+            sync_runs.get(),
+            1,
+            "pure orbit drag + inertia frames must invoke .sync 0 times"
+        );
+        assert_eq!(
+            view_runs.get(),
+            views_after_mount,
+            "pure orbit drag + inertia without 2D anchors must not rebuild Rune UI"
+        );
+    }
+
+    #[test]
     fn multi_slot_with_scene3d_split_panes_and_cx_time_liveness() {
         fn split_view(_s: &(), _cx: &mut Cx<()>) -> El {
             row()
@@ -301,28 +424,34 @@ mod tests {
                 .child(
                     el().grow(1.0)
                         .h_full()
-                        .with_scene3d("left-static", |_: &(), _cx| {
-                            scene3d().child(mesh3d(
-                                "cube",
-                                BoxGeometry::cube(1.0),
-                                StandardMaterial::gold(),
-                            ))
-                        })
-                        .orbit(Vec3::ZERO, 4.0),
+                        .with_scene3d("left-static", |v: Scene3d<()>| {
+                            v.orbit(Vec3::ZERO, 4.0).init(|cx| {
+                                cx.upsert_mesh(
+                                    "cube",
+                                    BoxGeometry::cube(1.0),
+                                    StandardMaterial::gold(),
+                                );
+                            })
+                        }),
                 )
                 .child(
                     el().grow(1.0)
                         .h_full()
-                        .with_scene3d("right-animated", |_: &(), cx| {
-                            let t = cx.time();
-                            scene3d().orbit(Vec3::new(0.0, 0.5, 0.0), 5.0).child(
-                                mesh3d(
-                                    "spinner",
-                                    BoxGeometry::cube(1.0),
-                                    StandardMaterial::obsidian(),
-                                )
-                                .rotation_y(t),
-                            )
+                        .with_scene3d("right-animated", |v: Scene3d<()>| {
+                            v.orbit(Vec3::new(0.0, 0.5, 0.0), 5.0)
+                                .init(|cx| {
+                                    cx.upsert_mesh(
+                                        "spinner",
+                                        BoxGeometry::cube(1.0),
+                                        StandardMaterial::obsidian(),
+                                    );
+                                })
+                                .sync(|_, cx| {
+                                    let t = cx.time();
+                                    if let Some(mut spinner) = cx.node("spinner") {
+                                        spinner.set_rotation_y(t);
+                                    }
+                                })
                         }),
                 )
         }
@@ -363,12 +492,14 @@ mod tests {
             let fx = s.focus_x;
             el().w_full()
                 .h_full()
-                .with_scene3d("fly-slot", move |_: &FlyState, _cx| {
-                    scene3d().orbit(Vec3::new(fx, 0.0, 0.0), 5.0).child(mesh3d(
-                        "target",
-                        SphereGeometry::new(0.5, 24),
-                        StandardMaterial::gold(),
-                    ))
+                .with_scene3d("fly-slot", move |v: Scene3d<FlyState>| {
+                    v.orbit(Vec3::new(fx, 0.0, 0.0), 5.0).init(|cx| {
+                        cx.upsert_mesh(
+                            "target",
+                            SphereGeometry::new(0.5, 24),
+                            StandardMaterial::gold(),
+                        );
+                    })
                 })
         }
 
@@ -413,15 +544,20 @@ mod tests {
                 .child(
                     el().w(400.0)
                         .h(400.0)
-                        .with_scene3d("decl-drag", |_: &DragApp, _cx| {
-                            scene3d().orbit(Vec3::ZERO, 5.0).child(
-                                mesh3d(
-                                    "orb",
-                                    SphereGeometry::new(0.8, 24),
-                                    StandardMaterial::gold(),
-                                )
-                                .on_click(|s: &mut DragApp, _| s.clicks += 1),
-                            )
+                        .with_scene3d("decl-drag", |v: Scene3d<DragApp>| {
+                            v.orbit(Vec3::ZERO, 5.0)
+                                .init(|cx| {
+                                    cx.upsert_mesh(
+                                        "orb",
+                                        SphereGeometry::new(0.8, 24),
+                                        StandardMaterial::gold(),
+                                    );
+                                })
+                                .on_click(|s, hit| {
+                                    if hit.is_key("orb") {
+                                        s.clicks += 1;
+                                    }
+                                })
                         }),
                 )
                 .child(
@@ -483,5 +619,279 @@ mod tests {
         assert_eq!(rt.state.gizmo_ends, 1);
         assert_eq!(rt.state.orbit_dx, 0.0);
         assert_eq!(rt.state.clicks, 0);
+    }
+
+    #[test]
+    fn bgra_swapchain_offscreen_layer_renders_non_black_frame0() {
+        use rune::compose::Frame;
+        use rune::render::{Gpu, Renderer};
+        use rune::wgpu;
+
+        #[derive(Default)]
+        struct LayerApp;
+
+        fn layer_view(_s: &LayerApp, _cx: &mut Cx<LayerApp>) -> El {
+            // `opacity(0.95)` forces Rune to composite the subtree through `ui.layer_format()`
+            // (`Rgba8UnormSrgb`), which differs from macOS Metal's `Bgra8UnormSrgb` swapchain.
+            el().w_full().h_full().opacity(0.95).with_scene3d(
+                "layer-orb",
+                |v: Scene3d<LayerApp>| {
+                    v.orbit(Vec3::ZERO, 3.6).init(|cx| {
+                        cx.set_background(0x050608);
+                        cx.set_ambient_light(AmbientLight::new(0xffffff, 1.2));
+                        cx.set_directional_light(DirectionalLight::new(
+                            Vec3::new(0.4, 0.7, 1.0),
+                            2.5,
+                        ));
+                        cx.upsert_mesh(
+                            "orb",
+                            SphereGeometry::new(1.1, 32),
+                            StandardMaterial::dielectric([0.95, 0.85, 0.6], 0.35),
+                        );
+                    })
+                },
+            )
+        }
+
+        let mut comp = RelicCompositor::<LayerApp>::new();
+        let Ok(gpu) = Gpu::try_with_features(Gpu::instance(), None, comp.features()) else {
+            return;
+        };
+
+        let swapchain_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let (w, h) = (320_u32, 240_u32);
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-rune-bgra-layer-test"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: swapchain_fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view_tex = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let row_bytes = (w * 4).div_ceil(256) * 256;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-rune-bgra-layer-readback"),
+            size: u64::from(row_bytes * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut rt = Runtime::new(
+            LayerApp,
+            layer_view,
+            (w as f32, h as f32),
+            Env::new(true, 1.0),
+        );
+        let mut ui = Renderer::new(&gpu.device, swapchain_fmt);
+        assert_ne!(
+            swapchain_fmt,
+            ui.layer_format(),
+            "test relies on swapchain format differing from Rune's offscreen layer format"
+        );
+        ui.attach_text(&mut rt.text.atlas);
+
+        rt.frame(1.0 / 60.0);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut frame = Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &view_tex,
+            format: swapchain_fmt,
+            size: (w, h),
+            dt: 1.0 / 60.0,
+            update_ms: 0.0,
+            rt: &mut rt,
+            ui: &mut ui,
+        };
+        comp.render(&mut frame);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ui.submit(&gpu.queue, encoder);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("readback channel").expect("readback map");
+        let mapped = slice.get_mapped_range().expect("mapped view");
+        let mut lit = 0usize;
+        for y in 0..h {
+            let row = (y * row_bytes) as usize;
+            for x in 0..w {
+                let off = row + (x * 4) as usize;
+                let (b, g, r) = (mapped[off], mapped[off + 1], mapped[off + 2]);
+                if r > 40 || g > 40 || b > 40 {
+                    lit += 1;
+                }
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        assert!(
+            lit > 1_000,
+            "3D viewport inside an offscreen layer on Bgra8UnormSrgb must render non-black on frame 0 (lit={lit})"
+        );
+    }
+
+    #[test]
+    fn orbit_and_on_tick_camera_changes_sync_anchor_pin_with_zero_frame_lag() {
+        #[derive(Default)]
+        struct AnchorSyncApp {
+            cam_x: f32,
+            tick_cam_x: Option<f32>,
+        }
+
+        fn anchor_view(s: &AnchorSyncApp, _cx: &mut Cx<AnchorSyncApp>) -> El {
+            let mut root =
+                el().w_full()
+                    .h_full()
+                    .with_scene3d("sync-vp", |v: Scene3d<AnchorSyncApp>| {
+                        let v = v.init(|cx| {
+                            cx.upsert_mesh(
+                                "beacon",
+                                SphereGeometry::new(0.5, 16),
+                                StandardMaterial::gold(),
+                            )
+                            .set_xyz(0.0, 0.4, 1.5);
+                        });
+                        if s.tick_cam_x.is_some() {
+                            v.sync(|st, cx| {
+                                let aspect = cx.aspect();
+                                cx.set_camera(Camera::perspective(
+                                    Vec3::new(st.cam_x, 0.5, 5.0),
+                                    Vec3::ZERO,
+                                    Vec3::Y,
+                                    45.0_f32.to_radians(),
+                                    aspect,
+                                    0.1,
+                                    100.0,
+                                ));
+                            })
+                        } else {
+                            v.orbit(Vec3::ZERO, 5.0)
+                        }
+                    });
+
+            if let Some(pin) = anchor_pin(
+                scene_anchor("sync-vp", "beacon", Vec3::ZERO),
+                [-20.0, -10.0],
+                |_| el().key("beacon-label").size(40.0, 20.0),
+            ) {
+                root = root.child(pin);
+            }
+            root
+        }
+
+        // 1. Orbit drag must move the 2D `anchor_pin` on the EXACT same frame (0-frame lag).
+        let (mut rt, mut comp) = App::new(AppSpec::new(
+            "Anchor Zero-Lag Orbit",
+            (800.0, 600.0),
+            AnchorSyncApp::default,
+            anchor_view,
+        ))
+        .headless_relic_runtime((800.0, 600.0), Env::new(true, 1.0));
+
+        comp.step_headless(&mut rt, 0.0);
+        let initial_anchor = scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("frame 0 anchor");
+        let (initial_rect, _) = rt.presented("beacon-label").expect("frame 0 beacon-label");
+        assert!((initial_rect[0] - (initial_anchor.screen[0] - 20.0)).abs() < 0.75);
+        assert!((initial_rect[1] - (initial_anchor.screen[1] - 10.0)).abs() < 0.75);
+
+        // Orbit drag horizontally: first move crosses drag threshold, second orbits significantly;
+        // on EVERY frame the 2D `anchor_pin` must match Frame N's projection with 0-frame lag.
+        rt.pointer_down(400.0, 300.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_move(440.0, 300.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        rt.pointer_move(660.0, 300.0);
+        comp.step_headless(&mut rt, 1.0 / 30.0);
+
+        let moved_anchor =
+            scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("orbit frame anchor");
+        assert!(
+            (moved_anchor.screen[0] - initial_anchor.screen[0]).abs() > 5.0,
+            "orbit drag must visibly shift projected 2D anchor (before={}, after={})",
+            initial_anchor.screen[0],
+            moved_anchor.screen[0]
+        );
+        let (moved_rect, _) = rt
+            .presented("beacon-label")
+            .expect("orbit frame beacon-label");
+        assert!(
+            (moved_rect[0] - (moved_anchor.screen[0] - 20.0)).abs() < 0.75
+                && (moved_rect[1] - (moved_anchor.screen[1] - 10.0)).abs() < 0.75,
+            "2D anchor_pin lagged behind Frame-N orbit projection: rect={moved_rect:?}, expected=[{}, {}]",
+            moved_anchor.screen[0] - 20.0,
+            moved_anchor.screen[1] - 10.0
+        );
+        drop((rt, comp));
+
+        // 2. `on_tick` camera change must also update `anchor_pin` on that exact frame (0-frame lag).
+        let cfg = RelicConfig::<AnchorSyncApp>::new().on_tick(|st, _dt| {
+            if let Some(target_x) = st.tick_cam_x {
+                st.cam_x = target_x;
+            }
+        });
+        let mut rt2 = Runtime::new(
+            AnchorSyncApp {
+                cam_x: 0.0,
+                tick_cam_x: Some(0.0),
+            },
+            anchor_view,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        let mut comp2 = RelicCompositor::with_config(cfg);
+        comp2.step_headless(&mut rt2, 0.0);
+        let before_anchor =
+            scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("initial tick anchor");
+
+        rt2.state.tick_cam_x = Some(2.0);
+        comp2.step_headless(&mut rt2, 1.0 / 60.0);
+        let after_anchor =
+            scene_anchor("sync-vp", "beacon", Vec3::ZERO).expect("moved tick anchor");
+        assert!(
+            (after_anchor.screen[0] - before_anchor.screen[0]).abs() > 20.0,
+            "camera shift must visibly move projected 2D anchor"
+        );
+        let (after_rect, _) = rt2
+            .presented("beacon-label")
+            .expect("moved tick beacon-label");
+        assert!(
+            (after_rect[0] - (after_anchor.screen[0] - 20.0)).abs() < 0.75
+                && (after_rect[1] - (after_anchor.screen[1] - 10.0)).abs() < 0.75,
+            "2D anchor_pin lagged behind Frame-N on_tick camera shift: rect={after_rect:?}, expected=[{}, {}]",
+            after_anchor.screen[0] - 20.0,
+            after_anchor.screen[1] - 10.0
+        );
     }
 }

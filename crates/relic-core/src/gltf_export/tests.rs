@@ -14,6 +14,8 @@ use crate::skin::SkinnedMesh;
 use crate::texture::{Texture2D, TextureFilter, TextureWrap};
 use crate::world::{Mesh, MeshEntry};
 
+mod strict;
+
 fn round_trip(scene: &Scene) -> GltfAsset {
     parse_glb(&write_glb(scene)).expect("exported .glb parses")
 }

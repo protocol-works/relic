@@ -219,7 +219,7 @@ impl Typography {
                 .with_size(size)
                 .with_align(TextAlign::Center);
             let node = self.scene.add(
-                Mesh::new(SdfTextGeometry::new(line, font, &atlas, &options), ink)
+                Mesh::new(SdfTextGeometry::new(line, &atlas, &options), ink)
                     .with_xyz(0.0, height, -0.4),
             );
             self.scene.set_visible(node, self.show_captions);
@@ -304,11 +304,11 @@ impl FeatureScene for Typography {
                 retyped = text != self.text;
                 self.text = text;
             }
-            ("depth", ControlInput::Slider(value)) => {
+            ("depth", ControlInput::Slider(value)) if value.is_finite() => {
                 self.depth = value.clamp(DEPTH_RANGE.0, DEPTH_RANGE.1);
                 self.recipe.depth = snap(self.depth, DEPTH_STEP);
             }
-            ("spacing", ControlInput::Slider(value)) => {
+            ("spacing", ControlInput::Slider(value)) if value.is_finite() => {
                 self.spacing = value.clamp(SPACING_RANGE.0, SPACING_RANGE.1);
                 self.recipe.spacing = snap(self.spacing, SPACING_STEP);
             }

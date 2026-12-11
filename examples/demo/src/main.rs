@@ -237,7 +237,7 @@ where
                 let s = next_val()?;
                 args.scene = SceneKind::parse(&s).ok_or_else(|| {
                     format!(
-                        "unknown --scene {s} (expected sculpture|materials|raycast|postfx|studio|physics)"
+                        "unknown --scene {s} (expected sculpture|materials|raycast|postfx|studio|physics or a feature scene id such as primitives)"
                     )
                 })?;
             }

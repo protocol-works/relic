@@ -186,6 +186,7 @@ pub struct TransformControls {
     pub active_axis: Option<GizmoAxis>,
     drag: Option<DragSession>,
     scene_handles: Option<GizmoSceneHandles>,
+    last_synced_visual: Option<(GizmoMode, Option<GizmoAxis>)>,
 }
 
 impl Default for TransformControls {
@@ -210,6 +211,7 @@ impl TransformControls {
             active_axis: None,
             drag: None,
             scene_handles: None,
+            last_synced_visual: None,
         }
     }
 
@@ -796,37 +798,41 @@ impl TransformControls {
             tf.visible = true;
         }
 
-        scene.set_visible(handles.translate_group, self.mode == GizmoMode::Translate);
-        scene.set_visible(handles.rotate_group, self.mode == GizmoMode::Rotate);
-        scene.set_visible(handles.scale_group, self.mode == GizmoMode::Scale);
-
         let hi = self.active_axis.or(self.hovered_axis);
-        match self.mode {
-            GizmoMode::Translate => {
-                set_gizmo_solid_material(scene, handles.translate_x_shaft, GizmoAxis::X, hi);
-                set_gizmo_solid_material(scene, handles.translate_x_cone, GizmoAxis::X, hi);
-                set_gizmo_solid_material(scene, handles.translate_y_shaft, GizmoAxis::Y, hi);
-                set_gizmo_solid_material(scene, handles.translate_y_cone, GizmoAxis::Y, hi);
-                set_gizmo_solid_material(scene, handles.translate_z_shaft, GizmoAxis::Z, hi);
-                set_gizmo_solid_material(scene, handles.translate_z_cone, GizmoAxis::Z, hi);
-                set_gizmo_quad_material(scene, handles.translate_xy_quad, GizmoAxis::XY, hi);
-                set_gizmo_quad_material(scene, handles.translate_xz_quad, GizmoAxis::XZ, hi);
-                set_gizmo_quad_material(scene, handles.translate_yz_quad, GizmoAxis::YZ, hi);
+        let visual_state = (self.mode, hi);
+        if self.last_synced_visual != Some(visual_state) {
+            scene.set_visible(handles.translate_group, self.mode == GizmoMode::Translate);
+            scene.set_visible(handles.rotate_group, self.mode == GizmoMode::Rotate);
+            scene.set_visible(handles.scale_group, self.mode == GizmoMode::Scale);
+
+            match self.mode {
+                GizmoMode::Translate => {
+                    set_gizmo_solid_material(scene, handles.translate_x_shaft, GizmoAxis::X, hi);
+                    set_gizmo_solid_material(scene, handles.translate_x_cone, GizmoAxis::X, hi);
+                    set_gizmo_solid_material(scene, handles.translate_y_shaft, GizmoAxis::Y, hi);
+                    set_gizmo_solid_material(scene, handles.translate_y_cone, GizmoAxis::Y, hi);
+                    set_gizmo_solid_material(scene, handles.translate_z_shaft, GizmoAxis::Z, hi);
+                    set_gizmo_solid_material(scene, handles.translate_z_cone, GizmoAxis::Z, hi);
+                    set_gizmo_quad_material(scene, handles.translate_xy_quad, GizmoAxis::XY, hi);
+                    set_gizmo_quad_material(scene, handles.translate_xz_quad, GizmoAxis::XZ, hi);
+                    set_gizmo_quad_material(scene, handles.translate_yz_quad, GizmoAxis::YZ, hi);
+                }
+                GizmoMode::Rotate => {
+                    set_gizmo_solid_material(scene, handles.rotate_x_ring, GizmoAxis::X, hi);
+                    set_gizmo_solid_material(scene, handles.rotate_y_ring, GizmoAxis::Y, hi);
+                    set_gizmo_solid_material(scene, handles.rotate_z_ring, GizmoAxis::Z, hi);
+                }
+                GizmoMode::Scale => {
+                    set_gizmo_solid_material(scene, handles.scale_x_shaft, GizmoAxis::X, hi);
+                    set_gizmo_solid_material(scene, handles.scale_x_box, GizmoAxis::X, hi);
+                    set_gizmo_solid_material(scene, handles.scale_y_shaft, GizmoAxis::Y, hi);
+                    set_gizmo_solid_material(scene, handles.scale_y_box, GizmoAxis::Y, hi);
+                    set_gizmo_solid_material(scene, handles.scale_z_shaft, GizmoAxis::Z, hi);
+                    set_gizmo_solid_material(scene, handles.scale_z_box, GizmoAxis::Z, hi);
+                    set_gizmo_solid_material(scene, handles.scale_xyz_box, GizmoAxis::XYZ, hi);
+                }
             }
-            GizmoMode::Rotate => {
-                set_gizmo_solid_material(scene, handles.rotate_x_ring, GizmoAxis::X, hi);
-                set_gizmo_solid_material(scene, handles.rotate_y_ring, GizmoAxis::Y, hi);
-                set_gizmo_solid_material(scene, handles.rotate_z_ring, GizmoAxis::Z, hi);
-            }
-            GizmoMode::Scale => {
-                set_gizmo_solid_material(scene, handles.scale_x_shaft, GizmoAxis::X, hi);
-                set_gizmo_solid_material(scene, handles.scale_x_box, GizmoAxis::X, hi);
-                set_gizmo_solid_material(scene, handles.scale_y_shaft, GizmoAxis::Y, hi);
-                set_gizmo_solid_material(scene, handles.scale_y_box, GizmoAxis::Y, hi);
-                set_gizmo_solid_material(scene, handles.scale_z_shaft, GizmoAxis::Z, hi);
-                set_gizmo_solid_material(scene, handles.scale_z_box, GizmoAxis::Z, hi);
-                set_gizmo_solid_material(scene, handles.scale_xyz_box, GizmoAxis::XYZ, hi);
-            }
+            self.last_synced_visual = Some(visual_state);
         }
 
         Some(handles.root)
@@ -847,6 +853,7 @@ impl TransformControls {
         {
             return existing;
         }
+        self.last_synced_visual = None;
 
         let root = scene.add_group(GIZMO_ROOT_NAME, Transform::IDENTITY);
 

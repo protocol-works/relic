@@ -442,7 +442,7 @@ impl FeatureScene for GltfRoundTrip {
         let options = TextOptions::default()
             .with_size(0.34)
             .with_align(TextAlign::Center);
-        let label = |text: &str| SdfTextGeometry::new(text, font, &atlas, &options);
+        let label = |text: &str| SdfTextGeometry::new(text, &atlas, &options);
         self.captions = Some(Captions {
             source: label("Source scene"),
             copy: label("Decoded copy"),

@@ -37,7 +37,12 @@ impl Curve<Vec3> for Ring {
 #[test]
 fn straight_capped_tube_is_a_closed_prism() {
     let path = LineCurve3::new(Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 2.0, 0.0));
-    let mesh = tube_mesh(&path, 4, 0.5, 16, false, true);
+    let mesh = tube_mesh(
+        &path,
+        &TubeOptions::new(0.5)
+            .with_tubular_segments(4)
+            .with_radial_segments(16),
+    );
     assert_closed_solid(&mesh);
     assert_eq!(mesh.vertices.len(), 5 * 17 + 2 * 18);
     assert_close(signed_volume(&mesh), polygon_area(0.5, 16) * 3.0, 1e-4);
@@ -60,7 +65,13 @@ fn straight_capped_tube_is_a_closed_prism() {
 #[test]
 fn open_ended_tube_leaves_two_boundary_loops() {
     let path = LineCurve3::new(Vec3::ZERO, Vec3::X);
-    let mesh = tube_mesh(&path, 2, 0.25, 12, false, false);
+    let mesh = tube_mesh(
+        &path,
+        &TubeOptions::new(0.25)
+            .with_tubular_segments(2)
+            .with_radial_segments(12)
+            .with_capped(false),
+    );
     assert_well_formed(&mesh);
     assert_faces_match_normals(&mesh);
     assert_eq!(mesh.vertices.len(), 3 * 13);
@@ -70,11 +81,22 @@ fn open_ended_tube_leaves_two_boundary_loops() {
         "one open rim of 12 edges per end"
     );
 
-    let Geometry::Custom(open) = TubeGeometry::open(&path, 2, 0.25, 12) else {
+    let Geometry::Custom(open) = TubeGeometry::new(
+        &path,
+        &TubeOptions::new(0.25)
+            .with_tubular_segments(2)
+            .with_radial_segments(12)
+            .with_capped(false),
+    ) else {
         panic!("tubes are custom meshes");
     };
     assert_eq!(*open, mesh);
-    let Geometry::Custom(capped) = TubeGeometry::new(&path, 2, 0.25, 12, false) else {
+    let Geometry::Custom(capped) = TubeGeometry::new(
+        &path,
+        &TubeOptions::new(0.25)
+            .with_tubular_segments(2)
+            .with_radial_segments(12),
+    ) else {
         panic!("tubes are custom meshes");
     };
     assert_watertight(&capped);
@@ -82,7 +104,13 @@ fn open_ended_tube_leaves_two_boundary_loops() {
 
 #[test]
 fn closed_tube_around_a_circle_is_a_torus() {
-    let mesh = tube_mesh(&Ring { radius: 2.0 }, 128, 0.5, 24, true, true);
+    let mesh = tube_mesh(
+        &Ring { radius: 2.0 },
+        &TubeOptions::new(0.5)
+            .with_tubular_segments(128)
+            .with_radial_segments(24)
+            .with_closed(true),
+    );
     assert_closed_solid(&mesh);
     assert_eq!(mesh.vertices.len(), 129 * 25, "closed tubes carry no caps");
     let torus = 2.0 * PI * PI * 2.0 * 0.25;
@@ -118,7 +146,12 @@ fn tubes_do_not_twist_through_inflections() {
         Vec3::new(2.0, 0.0, 0.0),
     );
     let (tubular, radial) = (60_usize, 8_usize);
-    let mesh = tube_mesh(&s_curve, tubular as u32, 0.2, radial as u32, false, true);
+    let mesh = tube_mesh(
+        &s_curve,
+        &TubeOptions::new(0.2)
+            .with_tubular_segments(tubular as u32)
+            .with_radial_segments(radial as u32),
+    );
     assert_closed_solid(&mesh);
     // The first spoke of every ring keeps pointing the same way relative to its neighbor.
     for ring in 0..tubular {
@@ -137,7 +170,14 @@ fn closed_tube_along_a_space_knot_is_seamless() {
         Vec3::new(0.0, -0.8, -1.5),
     ])
     .with_closed(true);
-    let mesh = tube_mesh(&knot, 96, 0.15, 10, true, false);
+    let mesh = tube_mesh(
+        &knot,
+        &TubeOptions::new(0.15)
+            .with_tubular_segments(96)
+            .with_radial_segments(10)
+            .with_closed(true)
+            .with_capped(false),
+    );
     assert_closed_solid(&mesh);
     assert_close(
         signed_volume(&mesh),
@@ -149,12 +189,22 @@ fn closed_tube_along_a_space_knot_is_seamless() {
 #[test]
 fn tube_resolution_is_clamped_to_fit_u16_indices() {
     let path = LineCurve3::new(Vec3::ZERO, Vec3::Z);
-    let huge = tube_mesh(&path, 1_000_000, 1.0, 1_000, false, true);
+    let huge = tube_mesh(
+        &path,
+        &TubeOptions::new(1.0)
+            .with_tubular_segments(1_000_000)
+            .with_radial_segments(1_000),
+    );
     assert!(huge.vertices.len() <= usize::from(u16::MAX));
     assert!(huge.vertices.len() > 60_000);
     assert_watertight(&huge);
 
-    let tiny = tube_mesh(&path, 0, 0.5, 0, false, true);
+    let tiny = tube_mesh(
+        &path,
+        &TubeOptions::new(0.5)
+            .with_tubular_segments(0)
+            .with_radial_segments(0),
+    );
     assert_closed_solid(&tiny);
     assert_eq!(
         tiny.vertices.len(),
@@ -171,7 +221,7 @@ fn lathed_rectangle_is_a_hard_edged_cylinder() {
         Vec2::new(1.0, 2.0),
         Vec2::new(0.0, 2.0),
     ];
-    let mesh = lathe_mesh(&profile, 32, 0.0, TAU);
+    let mesh = lathe_mesh(&profile, &LatheOptions::new(32));
     assert_closed_solid(&mesh);
     assert_close(signed_volume(&mesh), polygon_area(1.0, 32) * 2.0, 1e-4);
     // Three profile edges x two rows each (all corners are 90° creases) x 33 meridians.
@@ -187,7 +237,7 @@ fn lathed_rectangle_is_a_hard_edged_cylinder() {
             assert!(n.dot(Vec3::new(pos.x, 0.0, pos.z).normalize()) > 0.9999);
         }
     }
-    let Geometry::Custom(shared) = LatheGeometry::new(&profile, 32) else {
+    let Geometry::Custom(shared) = LatheGeometry::new(&profile, &LatheOptions::new(32)) else {
         panic!("lathes are custom meshes");
     };
     assert_eq!(*shared, mesh);
@@ -204,7 +254,7 @@ fn lathed_semicircle_is_a_smooth_sphere() {
             Vec2::new(if i == 0 || i == stacks { 0.0 } else { cos }, sin)
         })
         .collect();
-    let mesh = lathe_mesh(&profile, 48, 0.0, TAU);
+    let mesh = lathe_mesh(&profile, &LatheOptions::new(48));
     assert_closed_solid(&mesh);
     assert_eq!(
         mesh.vertices.len(),
@@ -226,7 +276,7 @@ fn lathed_semicircle_is_a_smooth_sphere() {
 #[test]
 fn partial_lathe_sweeps_from_plus_z_toward_plus_x() {
     let profile = [Vec2::new(0.5, 0.0), Vec2::new(1.0, 1.0)];
-    let mesh = lathe_mesh(&profile, 16, 0.0, PI);
+    let mesh = lathe_mesh(&profile, &LatheOptions::new(16).with_arc(0.0, PI));
     assert_well_formed(&mesh);
     assert_faces_match_normals(&mesh);
     assert!(
@@ -246,7 +296,9 @@ fn partial_lathe_sweeps_from_plus_z_toward_plus_x() {
     assert_eq!(mesh.vertices[0].uv, [0.0, 0.0]);
     assert_eq!(mesh.vertices[2 * 17 - 1].uv, [1.0, 1.0]);
 
-    let Geometry::Custom(shared) = LatheGeometry::partial(&profile, 16, 0.0, PI) else {
+    let Geometry::Custom(shared) =
+        LatheGeometry::new(&profile, &LatheOptions::new(16).with_arc(0.0, PI))
+    else {
         panic!("lathes are custom meshes");
     };
     assert_eq!(*shared, mesh);
@@ -254,9 +306,9 @@ fn partial_lathe_sweeps_from_plus_z_toward_plus_x() {
 
 #[test]
 fn lathe_sanitizes_degenerate_profiles() {
-    assert!(lathe_mesh(&[], 16, 0.0, TAU).is_empty());
-    assert!(lathe_mesh(&[Vec2::ONE], 16, 0.0, TAU).is_empty());
-    assert!(lathe_mesh(&[Vec2::ONE, Vec2::ONE], 16, 0.0, TAU).is_empty());
+    assert!(lathe_mesh(&[], &LatheOptions::new(16)).is_empty());
+    assert!(lathe_mesh(&[Vec2::ONE], &LatheOptions::new(16)).is_empty());
+    assert!(lathe_mesh(&[Vec2::ONE, Vec2::ONE], &LatheOptions::new(16)).is_empty());
 
     // Negative radii clamp onto the axis, repeats collapse, and too few segments clamp up.
     let profile = [
@@ -265,7 +317,7 @@ fn lathe_sanitizes_degenerate_profiles() {
         Vec2::new(1.0, 0.0),
         Vec2::new(0.0, 1.5),
     ];
-    let cone = lathe_mesh(&profile, 1, 0.0, TAU);
+    let cone = lathe_mesh(&profile, &LatheOptions::new(1));
     assert_closed_solid(&cone);
     assert_close(signed_volume(&cone), polygon_area(1.0, 3) * 1.5 / 3.0, 1e-4);
 }
@@ -278,8 +330,104 @@ fn lathe_resolution_is_clamped_to_fit_u16_indices() {
             Vec2::new((t * PI).sin(), t)
         })
         .collect();
-    let mesh = lathe_mesh(&profile, 1_000_000, 0.0, TAU);
+    let mesh = lathe_mesh(&profile, &LatheOptions::new(1_000_000));
     assert!(mesh.vertices.len() <= usize::from(u16::MAX));
     assert!(mesh.vertices.len() > 30_000);
     assert_watertight(&mesh);
+}
+
+#[test]
+fn tube_caps_map_the_disc_onto_the_unit_square() {
+    let path = LineCurve3::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 2.0));
+    let mesh = tube_mesh(&path, &TubeOptions::new(0.5).with_radial_segments(16));
+    let cap: Vec<&Vertex> = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.normal[2] > 0.999)
+        .collect();
+    assert_eq!(cap.len(), 16 + 2);
+    assert_eq!(
+        cap[0].uv,
+        [0.5, 0.5],
+        "the hub sits in the middle of the texture"
+    );
+    for rim in &cap[1..] {
+        let uv = Vec2::from(rim.uv) - Vec2::splat(0.5);
+        assert_close(uv.length(), 0.5, 1e-5);
+        // The texture is laid flat on the cap: UV offsets follow the rim's own direction.
+        let across = Vec2::new(rim.pos[0], rim.pos[1]) / 0.5;
+        assert!(
+            uv.normalize().dot(across).abs() > 0.999
+                || uv.normalize().perp_dot(across).abs() > 0.999
+        );
+    }
+}
+
+#[test]
+fn tube_options_default_to_three_js_parameters() {
+    let options = TubeOptions::default();
+    assert_eq!(options, TubeOptions::new(1.0));
+    assert_eq!((options.tubular_segments, options.radial_segments), (64, 8));
+    assert!(options.capped && !options.closed);
+    assert_eq!(options.with_radius(2.0).radius, 2.0);
+}
+
+#[test]
+fn lathe_sweeps_backward_for_a_negative_arc_and_ignores_non_finite_input() {
+    let profile = [Vec2::new(0.5, 0.0), Vec2::new(1.0, 1.0)];
+    // A quarter turn back from +X covers the same surface as a quarter turn forward from +Z.
+    let forward = lathe_mesh(&profile, &LatheOptions::new(8).with_arc(0.0, PI / 2.0));
+    let backward = lathe_mesh(
+        &profile,
+        &LatheOptions::new(8).with_arc(PI / 2.0, -PI / 2.0),
+    );
+    assert_eq!(forward.vertices.len(), backward.vertices.len());
+    for (a, b) in forward.vertices.iter().zip(&backward.vertices) {
+        assert!((Vec3::from(a.pos) - Vec3::from(b.pos)).length() < 1e-5);
+    }
+    assert_eq!(forward.indices, backward.indices);
+
+    let default = lathe_mesh(&profile, &LatheOptions::default());
+    let sanitized = lathe_mesh(
+        &[profile[0], Vec2::new(f32::NAN, 0.5), profile[1]],
+        &LatheOptions::default()
+            .with_arc(f32::NAN, f32::INFINITY)
+            .with_crease_angle(f32::NAN),
+    );
+    assert_eq!(sanitized, default);
+    assert_eq!(default.vertices.len(), 2 * 33, "32 steps by default");
+    for arc in [f32::NAN, f32::NEG_INFINITY] {
+        let options = LatheOptions::default().with_arc(0.0, arc);
+        assert_eq!(lathe_mesh(&profile, &options), default);
+    }
+}
+
+#[test]
+fn tube_falls_back_to_a_unit_radius_for_a_non_finite_one() {
+    let path = LineCurve3::new(Vec3::ZERO, Vec3::Y);
+    let unit = tube_mesh(&path, &TubeOptions::new(1.0));
+    for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(tube_mesh(&path, &TubeOptions::new(radius)), unit);
+    }
+}
+
+#[test]
+fn lathe_crease_angle_decides_which_profile_corners_stay_sharp() {
+    // A 45 degree bend in the profile: hard under the default 30 degree crease, smooth at 60.
+    let profile = [
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(2.0, 2.0),
+    ];
+    let hard = lathe_mesh(&profile, &LatheOptions::new(8));
+    let smooth = lathe_mesh(
+        &profile,
+        &LatheOptions::new(8).with_crease_angle(60.0_f32.to_radians()),
+    );
+    assert_eq!(
+        hard.vertices.len(),
+        4 * 9,
+        "the bend is split into two rows"
+    );
+    assert_eq!(smooth.vertices.len(), 3 * 9, "the bend shares one row");
 }

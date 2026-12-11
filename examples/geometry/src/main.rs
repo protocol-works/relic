@@ -198,7 +198,7 @@ fn add_typography(scene: &mut Scene, font: &Font, title: &str, captions: &[(&'st
         .with_align(TextAlign::Center);
     for &(label, x) in captions {
         scene.add(
-            Mesh::new(SdfTextGeometry::new(label, font, &atlas, &caption), ink)
+            Mesh::new(SdfTextGeometry::new(label, &atlas, &caption), ink)
                 // Pulled slightly toward the center so the outermost captions stay in frame.
                 .with_xyz(x * 0.94, 0.06, 1.86)
                 .with_rotation(Quat::from_rotation_x(-0.75)),
@@ -286,14 +286,20 @@ fn build_gallery(typography: Option<(&Font, &str)>) -> (Scene, Vec<(&'static str
     place(
         &mut scene,
         "Lathed Goblet",
-        LatheGeometry::new(&goblet_profile(), 64),
+        LatheGeometry::new(&goblet_profile(), &LatheOptions::new(64)),
         StandardMaterial::copper(),
         Vec3::new(-0.9, 0.0, 0.2),
         upright,
     );
 
     // Closed tube along a trefoil knot on twist-free frames.
-    let knot = TubeGeometry::new(&TrefoilKnot { scale: 0.27 }, 220, 0.085, 14, true);
+    let knot = TubeGeometry::new(
+        &TrefoilKnot { scale: 0.27 },
+        &TubeOptions::new(0.085)
+            .with_tubular_segments(220)
+            .with_radial_segments(14)
+            .with_closed(true),
+    );
     place(
         &mut scene,
         "Trefoil Tube",
@@ -333,10 +339,7 @@ fn build_gallery(typography: Option<(&Font, &str)>) -> (Scene, Vec<(&'static str
     let rail = ExtrudeGeometry::along(
         &Shape2D::rounded_rect(0.34, 0.12, 0.05),
         &spine,
-        false,
-        &ExtrudeOptions::default()
-            .with_steps(120)
-            .with_curve_segments(6),
+        &SweepOptions::new(120).with_curve_segments(6),
     );
     place(
         &mut scene,

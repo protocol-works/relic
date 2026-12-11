@@ -4040,6 +4040,16 @@ mod tests {
         assert!(parse_cli(args(&["--particles", "250001"])).is_err());
         let ui = parse_cli(args(&["--ui-snap", "ui.png", "--scene", "2", "--perf"])).expect("ok");
         assert_eq!(ui.ui_snap.as_deref(), Some("ui.png"));
+        assert_eq!(
+            build_rune_args(&ui),
+            args(&["--scene", "materials", "--snap", "ui.png"])
+        );
+        // Rune only knows the engine scenes by name; a feature scene is opened as the initial
+        // state and must not be forwarded, or Rune rejects the name.
+        let feature =
+            parse_cli(args(&["--scene", "primitives", "--ui-snap", "ui.png"])).expect("ok");
+        assert!(matches!(feature.scene, Some(SceneKind::Feature(_))));
+        assert_eq!(build_rune_args(&feature), args(&["--snap", "ui.png"]));
         assert_eq!((ui.snap, ui.scene), (None, Some(SceneKind::Materials)));
         assert!(ui.perf);
         assert_eq!(

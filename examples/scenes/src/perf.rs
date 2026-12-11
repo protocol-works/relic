@@ -753,6 +753,62 @@ mod tests {
         assert_eq!(format_compact_u64(1_500_000), "1.50M");
     }
 
+    /// Where the subject lands on screen: its offset along camera right, as a fraction of the
+    /// camera distance (positive is right of center).
+    fn subject_offset(original: CameraPreset, moved: CameraPreset) -> f32 {
+        let right = Vec3::new(original.yaw.cos(), 0.0, -original.yaw.sin());
+        (original.focus - moved.focus).dot(right) / moved.distance
+    }
+
+    #[test]
+    fn hud_framings_back_off_and_move_the_subject_clear_of_the_panels() {
+        let home = CameraPreset {
+            focus: Vec3::new(0.4, 1.0, -0.3),
+            yaw: 0.6,
+            pitch: 0.2,
+            distance: 10.0,
+            fov_y: 0.6,
+        };
+
+        // Scene menu on the left only: a little farther back, subject a little right of center.
+        let menu = home.beside_menu();
+        assert!((menu.distance - 10.7).abs() < 1e-4);
+        assert!((subject_offset(home, menu) - 0.034).abs() < 1e-4);
+
+        // Menu on the left and a wider panel on the right: farther back, subject left of center.
+        let hud = home.beside_hud();
+        assert!((hud.distance - 12.0).abs() < 1e-4);
+        assert!((subject_offset(home, hud) + 0.055).abs() < 1e-4);
+
+        for moved in [menu, hud] {
+            assert_eq!(moved.focus.y, home.focus.y, "the subject keeps its height");
+            assert_eq!(
+                (moved.yaw, moved.pitch, moved.fov_y),
+                (home.yaw, home.pitch, home.fov_y)
+            );
+        }
+    }
+
+    #[test]
+    fn engine_scenes_frame_beside_the_menu_and_feature_scenes_beside_both_panels() {
+        for scene in SceneKind::all() {
+            let framed = scene.home_camera_with_hud(true);
+            match scene {
+                SceneKind::Feature(id) => {
+                    assert_eq!(framed, id.info().home.beside_hud(), "{}", scene.name());
+                    assert_eq!(scene.home_camera(), id.info().home);
+                }
+                _ => {
+                    let card = scene.full_bleed_or_card_home(true);
+                    assert_eq!(framed, card.beside_menu(), "{}", scene.name());
+                    assert_ne!(framed, card, "{} ignores the menu", scene.name());
+                    // The `winit` demo has no panels and keeps the full-bleed framing.
+                    assert_eq!(scene.home_camera(), scene.full_bleed_or_card_home(false));
+                }
+            }
+        }
+    }
+
     #[test]
     fn scene_kind_labels_and_aliases_are_descriptive_and_backwards_compatible() {
         assert_eq!(SceneKind::Sculpture.label(), "Sculpture");

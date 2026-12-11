@@ -22,9 +22,24 @@ mod tests;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Largest pixel count [`decode_png`] accepts (`2^26`, e.g. `8192 × 8192`), bounding the
-/// decompression buffer a hostile header can request.
+/// Largest pixel count [`decode_png`] accepts for one image (`2^26`, e.g. `8192 × 8192`).
+///
+/// This bounds a single call. The result is at most 256 MiB of RGBA8, but the call peaks higher:
+/// a scratch buffer of up to eight bytes per pixel (16-bit RGBA) lives until it returns, and the
+/// output is briefly held twice while it moves into the [`Texture2D`]. One `8192 × 8192` 16-bit
+/// RGBA image was measured at about 1 GiB. It does not bound a caller decoding many images; the
+/// glTF loader adds a per-asset budget for that ([`crate::GltfLoadOptions::max_image_pixels`]).
 pub const MAX_PNG_PIXELS: usize = 1 << 26;
+
+/// Pixel count a PNG's header declares, without validating or decoding anything else.
+pub(crate) fn png_pixel_count(bytes: &[u8]) -> Option<usize> {
+    let header = bytes.strip_prefix(&SIGNATURE)?.get(4..16)?;
+    let [b'I', b'H', b'D', b'R', w0, w1, w2, w3, h0, h1, h2, h3] = *header else {
+        return None;
+    };
+    let width = u32::from_be_bytes([w0, w1, w2, w3]) as usize;
+    width.checked_mul(u32::from_be_bytes([h0, h1, h2, h3]) as usize)
+}
 
 const CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -169,7 +184,7 @@ struct PngImage<'a> {
     data: Vec<u8>,
 }
 
-fn read_chunks(bytes: &[u8]) -> Option<PngImage<'_>> {
+fn read_chunks(bytes: &[u8], max_pixels: usize) -> Option<PngImage<'_>> {
     let mut rest = bytes.strip_prefix(&SIGNATURE)?;
     let mut image: Option<PngImage<'_>> = None;
     loop {
@@ -192,10 +207,7 @@ fn read_chunks(bytes: &[u8]) -> Option<PngImage<'_>> {
                     2 | 4 | 6 => matches!(depth, 8 | 16),
                     _ => false,
                 };
-                if !depth_ok
-                    || width == 0
-                    || height == 0
-                    || width.checked_mul(height)? > MAX_PNG_PIXELS
+                if !depth_ok || width == 0 || height == 0 || width.checked_mul(height)? > max_pixels
                 {
                     return None;
                 }
@@ -250,7 +262,13 @@ fn to_u8(value: u16, depth: u8) -> u8 {
 /// for malformed, truncated, Adam7-interlaced, or oversized (more than [`MAX_PNG_PIXELS`] pixels)
 /// input. Chunk CRCs and the zlib Adler-32 are not verified.
 pub fn decode_png(bytes: &[u8]) -> Option<Texture2D> {
-    let image = read_chunks(bytes)?;
+    decode_png_within(bytes, MAX_PNG_PIXELS)
+}
+
+/// [`decode_png`] that also refuses images of more than `max_pixels` pixels, before anything is
+/// decompressed. Limits above [`MAX_PNG_PIXELS`] are capped to it.
+pub(crate) fn decode_png_within(bytes: &[u8], max_pixels: usize) -> Option<Texture2D> {
+    let image = read_chunks(bytes, max_pixels.min(MAX_PNG_PIXELS))?;
     let (width, height, depth) = (image.width, image.height, image.depth);
     let channels: usize = match image.color_type {
         0 | 3 => 1,

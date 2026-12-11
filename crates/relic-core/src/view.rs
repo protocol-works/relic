@@ -1,15 +1,16 @@
-//! Rune-style declarative 3D view tree ([`SceneView`], [`Node3d`], [`Cx3d`], [`CameraView`]) and
-//! stateful keyed scene-graph reconciler ([`SceneReconciler`]).
+//! Zero-allocation retained keyed [`Scene`] host ([`SceneHost`]), build context ([`Cx3d`]),
+//! and key-delegated 3D interaction primitives ([`Key3d`], [`HitEvent`], [`CameraView`],
+//! [`OrbitSpec`]).
 //!
-//! Build reactive 3D scenes as pure functions `fn(&S, &mut Cx3d<'_>) -> SceneView<S>` with stable
-//! [`Key3d`] node identity, `O(1)` memoized procedural [`Texture2D`]s and [`MeshData`] buffers,
-//! hierarchical [`PointLight`] / [`SpotLight`] parenting, 3D pointer hover/click bubbling, and
-//! keyed 3D-to-2D UI [`AnchorProjection`]s — without manual [`NodeId`] bookkeeping.
+//! Instead of allocating a throwaway virtual 3D tree every frame, scenes populate static geometry
+//! once in [`SceneHost::init_with`] and mutate only the `O(k)` changing nodes in place via
+//! [`SceneHost::sync_with`] and [`NodeMut`] — with `O(1)` memoized textures/meshes/environments,
+//! epoch-based [`Cx3d::prune_scope`] dynamic lists, key-delegated hover/click events, and
+//! 3D-to-2D UI [`AnchorProjection`] lookups.
 //!
 //! ```
 //! use relic_core::{
-//!     BoxGeometry, Cx3d, Key3d, SceneReconciler, SceneView, SphereGeometry, StandardMaterial,
-//!     group3d, mesh3d, point_light3d, scene3d, PointLight,
+//!     BoxGeometry, Key3d, SceneHost, SphereGeometry, StandardMaterial, Transform,
 //! };
 //! use glam::Vec3;
 //!
@@ -18,65 +19,58 @@
 //!     clicks: u32,
 //! }
 //!
-//! fn view(state: &AppState, cx: &mut Cx3d<'_>) -> SceneView<AppState> {
-//!     let hovered = cx.is_hovered("orb");
-//!     let mat = if hovered {
-//!         StandardMaterial::amber_core()
-//!     } else {
-//!         StandardMaterial::gold()
-//!     };
-//!     scene3d()
-//!         .background(0x07080b)
-//!         .perspective_look_at(Vec3::new(0.0, 1.5, 5.0), Vec3::new(0.0, 0.8, 0.0), 0.65)
-//!         .child(
-//!             group3d("pedestal")
-//!                 .xyz(0.0, 0.3, 0.0)
-//!                 .child(mesh3d("base", BoxGeometry::new(1.4, 0.3, 1.4), StandardMaterial::obsidian()))
-//!                 .child(
-//!                     mesh3d("orb", SphereGeometry::new(0.6, 32), mat)
-//!                         .xyz(0.0, 0.5 + state.clicks as f32 * 0.05, 0.0)
-//!                         .on_click(|s: &mut AppState, _ev| s.clicks += 1),
-//!                 )
-//!                 .child(point_light3d(
-//!                     "accent",
-//!                     PointLight::new(Vec3::new(1.2, 1.5, 1.0), 0xffc46b, 2.5, 8.0),
-//!                 )),
-//!         )
-//! }
-//!
 //! let mut state = AppState::default();
-//! let mut reconciler = SceneReconciler::new();
-//! reconciler.set_viewport_size(800.0, 600.0);
-//! reconciler.reconcile_with(&state, view);
-//! assert_eq!(reconciler.click(&mut state, 400.0, 300.0), Some(Key3d::from("orb")));
+//! let mut host = SceneHost::<AppState>::new();
+//! host.set_viewport_size(800.0, 600.0);
+//! host.on_click(|s, hit| {
+//!     if hit.is_key("orb") {
+//!         s.clicks += 1;
+//!     }
+//! });
+//! host.init_with(|cx| {
+//!     cx.set_background(0x07080b);
+//!     cx.perspective_look_at(Vec3::new(0.0, 1.5, 5.0), Vec3::new(0.0, 0.8, 0.0), 0.65);
+//!     cx.upsert_group("pedestal", Transform::from_xyz(0.0, 0.3, 0.0));
+//!     cx.upsert_mesh_in(
+//!         "pedestal",
+//!         "base",
+//!         BoxGeometry::new(1.4, 0.3, 1.4),
+//!         StandardMaterial::obsidian(),
+//!     );
+//!     cx.upsert_mesh_in(
+//!         "pedestal",
+//!         "orb",
+//!         SphereGeometry::new(0.6, 32),
+//!         StandardMaterial::gold(),
+//!     )
+//!     .set_xyz(0.0, 0.5, 0.0);
+//! });
+//! host.sync_with(&state, |s, cx| {
+//!     if let Some(mut orb) = cx.node("orb") {
+//!         orb.set_xyz(0.0, 0.5 + s.clicks as f32 * 0.05, 0.0);
+//!     }
+//! });
+//! assert_eq!(host.click(&mut state, 400.0, 300.0), Some(Key3d::from("orb")));
 //! assert_eq!(state.clicks, 1);
 //! ```
 
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use glam::{EulerRot, Quat, Vec2, Vec3};
+use glam::{Vec2, Vec3};
 
 use crate::camera::{Camera, Ray};
-use crate::color::{hex_rgb, srgb_to_linear};
-use crate::environment::{EnvPreset, EnvironmentConfig, EnvironmentMap};
+use crate::environment::EnvironmentMap;
 use crate::geometry::{Geometry, MeshData};
 use crate::lod::Lod;
-use crate::material::{
-    AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial, SpotLight,
-    StandardMaterial,
-};
+use crate::material::{ShaderMaterial, StandardMaterial};
 use crate::scene::{NodeId, Transform};
-use crate::skin::MorphTarget;
 use crate::texture::{Texture2D, TextureId};
-use crate::world::{
-    AnchorProjection, LineSegments, Mesh, Points, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh,
-    VatMeshEntry, VatSource,
-};
+use crate::world::{AnchorProjection, LineSegments, NodeMut, Points, Scene, Sprite, VatSource};
 
 const DEFAULT_VIEWPORT_WIDTH: f32 = 1280.0;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 720.0;
@@ -85,23 +79,45 @@ mod types;
 
 pub use types::{CameraView, HitEvent, Key3d, OrbitSpec};
 
-/// Declarative 3D build context passed to `fn(&S, &mut Cx3d<'_>) -> SceneView<S>` during
-/// [`SceneReconciler::reconcile_with`].
+/// Type-erased shared click/hover hit handler stored on [`SceneHost`].
+pub type HitHandler<S> = Rc<dyn Fn(&mut S, HitEvent)>;
+
+/// Type-erased shared hover-change handler stored on [`SceneHost`].
+pub type HoverChangeHandler<S> = Rc<dyn Fn(&mut S, Option<HitEvent>)>;
+
+/// Type-erased shared background-click handler stored on [`SceneHost`].
+pub type BackgroundClickHandler<S> = Rc<dyn Fn(&mut S, Ray)>;
+
+#[derive(Default)]
+struct PruneScope {
+    epoch: u64,
+    keys: HashMap<Key3d, u64>,
+}
+
+/// Retained 3D mutation context passed to [`SceneHost::init_with`] and [`SceneHost::sync_with`].
 ///
-/// Provides logical viewport sizing, elapsed animation clock (`cx.time()`), `O(1)` content-addressed
-/// and key-memoized [`Texture2D`] / [`MeshData`] registration, hover state queries, and 3D-to-2D
-/// [`AnchorProjection`] lookups.
+/// Dereferences directly to [`Scene`] so callers mutate retained nodes in place with zero
+/// intermediate virtual tree allocations, while adding viewport sizing, elapsed animation clock
+/// tracking (`cx.time()`), `O(1)` memoized textures/meshes/environments, epoch-based
+/// [`Self::prune_scope`] dynamic collections, hover queries, and 3D-to-2D [`AnchorProjection`]
+/// lookups.
 pub struct Cx3d<'a> {
     scene: &'a mut Scene,
-    camera: Camera,
+    camera_view: &'a mut CameraView,
+    camera: &'a mut Camera,
+    camera_override: Option<Camera>,
+    orbit_spec: &'a mut Option<OrbitSpec>,
+    has_explicit_camera: &'a mut bool,
     viewport_size: Vec2,
     elapsed_time: f32,
     time_requested: Cell<bool>,
+    hover_observed: Cell<bool>,
     textures_by_content_id: &'a mut HashMap<u64, TextureId>,
     memo_textures: &'a mut HashMap<Key3d, TextureId>,
     memo_meshes: &'a mut HashMap<Key3d, Arc<MeshData>>,
     memo_environments: &'a mut HashMap<Key3d, EnvironmentMap>,
-    key_to_node: &'a HashMap<Key3d, NodeId>,
+    prune_scopes: &'a mut HashMap<Key3d, PruneScope>,
+    active_scopes: Vec<(Key3d, u64)>,
     hovered_key: Option<&'a Key3d>,
     hovered_chain: &'a [Key3d],
 }
@@ -116,7 +132,35 @@ impl fmt::Debug for Cx3d<'_> {
     }
 }
 
+impl Deref for Cx3d<'_> {
+    type Target = Scene;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.scene
+    }
+}
+
+impl DerefMut for Cx3d<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scene
+    }
+}
+
 impl Cx3d<'_> {
+    /// Read-only access to the retained [`Scene`].
+    #[inline]
+    pub fn scene(&self) -> &Scene {
+        self.scene
+    }
+
+    /// Direct mutable access to the retained [`Scene`].
+    #[inline]
+    pub fn scene_mut(&mut self) -> &mut Scene {
+        self.scene
+    }
+
     /// Current logical viewport `[width, height]` in pixels.
     #[inline]
     pub fn viewport_size(&self) -> Vec2 {
@@ -129,19 +173,62 @@ impl Cx3d<'_> {
         self.viewport_size.x.max(1.0) / self.viewport_size.y.max(1.0)
     }
 
-    /// Elapsed animation clock in seconds managed by the owning [`SceneReconciler`].
+    /// Active resolved [`Camera`] for this viewport.
+    #[inline]
+    pub fn camera(&self) -> Camera {
+        *self.camera
+    }
+
+    /// Sets an explicit [`Camera`], [`crate::PerspectiveCamera`], [`crate::OrthographicCamera`],
+    /// or viewport-aspect-aware [`CameraView`] on the owning [`SceneHost`].
+    pub fn set_camera(&mut self, camera: impl Into<CameraView>) -> &mut Self {
+        *self.camera_view = camera.into();
+        *self.has_explicit_camera = true;
+        *self.camera = self.camera_view.resolve(self.aspect());
+        self
+    }
+
+    /// Configures an auto-aspect perspective look-at camera (`up = Vec3::Y`, `near = 0.1`,
+    /// `far = 100.0`).
+    pub fn perspective_look_at(&mut self, eye: Vec3, target: Vec3, fov_y: f32) -> &mut Self {
+        self.set_camera(CameraView::perspective_look_at(eye, target, fov_y))
+    }
+
+    /// Configures an auto-aspect orthographic look-at camera (`up = Vec3::Y`, `near = 0.1`,
+    /// `far = 100.0`).
+    pub fn orthographic_look_at(&mut self, eye: Vec3, target: Vec3, half_height: f32) -> &mut Self {
+        self.set_camera(CameraView::orthographic_look_at(eye, target, half_height))
+    }
+
+    /// Configures an interactive damped orbit camera framing `spec` on the owning [`SceneHost`].
+    pub fn set_orbit(&mut self, spec: OrbitSpec) -> &mut Self {
+        *self.orbit_spec = Some(spec);
+        if !*self.has_explicit_camera {
+            *self.camera_view = spec.to_camera_view();
+            *self.camera = self
+                .camera_override
+                .unwrap_or_else(|| self.camera_view.resolve(self.aspect()));
+        }
+        self
+    }
+
+    /// Shorthand for [`Self::set_orbit`]`(OrbitSpec::new(target, distance))`.
+    pub fn orbit(&mut self, target: Vec3, distance: f32) -> &mut Self {
+        self.set_orbit(OrbitSpec::new(target, distance))
+    }
+
+    /// Elapsed animation clock in seconds managed by the owning [`SceneHost`].
     ///
-    /// Reading `cx.time()` marks this view frame as continuously animated
-    /// ([`SceneReconciler::uses_continuous_time`]), allowing UI compositors such as `relic-rune`
-    /// to keep their display link active at `60–120 FPS` automatically while idle scenes that do
-    /// not call `cx.time()` rest at `0%` GPU usage.
+    /// Reading `cx.time()` marks this slot as continuously animated
+    /// ([`SceneHost::uses_continuous_time`]), allowing UI compositors such as `relic-rune` to keep
+    /// their display link running automatically while static scenes rest at `0%` GPU usage.
     #[inline]
     pub fn time(&self) -> f32 {
         self.time_requested.set(true);
         self.elapsed_time
     }
 
-    /// Registers `tex` in the reconciler's [`Scene`], deduplicating by [`Texture2D::content_id`] in
+    /// Registers `tex` in the retained [`Scene`], deduplicating by [`Texture2D::content_id`] in
     /// `O(1)` so repeated frames reuse the same [`TextureId`] without duplicating texture slots.
     pub fn texture(&mut self, tex: &Texture2D) -> TextureId {
         let cid = tex.content_id();
@@ -155,8 +242,8 @@ impl Cx3d<'_> {
 
     /// Memoizes procedural or loaded [`Texture2D`] construction by [`Key3d`].
     ///
-    /// `init` runs **only once** on the first frame `key` is requested; every subsequent frame
-    /// returns the cached [`TextureId`] in `O(1)` without invoking `init`.
+    /// `init` runs **only once** on the first call for `key`; every subsequent call returns the
+    /// cached [`TextureId`] in `O(1)` without invoking `init`.
     pub fn texture_with(
         &mut self,
         key: impl Into<Key3d>,
@@ -194,9 +281,9 @@ impl Cx3d<'_> {
 
     /// Memoizes custom procedural or loaded [`MeshData`] construction by [`Key3d`].
     ///
-    /// `init` runs **only once** on the first frame `key` is requested, and the returned
-    /// [`Arc<MeshData>`] preserves an identical [`Arc::as_ptr`] across frames so `relic-render`'s
-    /// GPU vertex buffer cache stays hot with zero re-uploads.
+    /// `init` runs **only once** for `key`, and the returned [`Arc<MeshData>`] preserves an
+    /// identical [`Arc::as_ptr`] across frames so `relic-render`'s GPU vertex buffer cache stays
+    /// hot with zero re-uploads.
     pub fn mesh_with(
         &mut self,
         key: impl Into<Key3d>,
@@ -228,868 +315,304 @@ impl Cx3d<'_> {
     }
 
     /// Projects `local_offset` in `key`'s local coordinate space into 2D logical `[x, y]` viewport
-    /// coordinates using the latest reconciled scene, active camera, and viewport dimensions.
-    ///
-    /// Returns `None` if `key` has not been reconciled yet or if the projected point lies behind
-    /// the camera / outside the `0.0..=1.0` clip depth range.
+    /// coordinates using the retained scene, active camera, and viewport dimensions.
     pub fn anchor(&self, key: impl Into<Key3d>, local_offset: Vec3) -> Option<AnchorProjection> {
-        let key = key.into();
-        let &node = self.key_to_node.get(&key)?;
-        self.scene.project_node_anchor(
-            &self.camera,
-            node,
+        self.scene.project_key_anchor(
+            self.camera,
+            key,
             local_offset,
             self.viewport_size.x,
             self.viewport_size.y,
         )
     }
 
-    /// Returns `true` if `key` (or a pickable descendant inside `key`'s [`group3d`] subtree) is
-    /// currently hovered by the pointer.
+    /// Returns `true` if `key` (or a pickable descendant inside `key`'s group subtree) is currently
+    /// hovered by the pointer.
+    ///
+    /// Calling this method marks this slot as observing hover state so compositors enable pointer
+    /// hover picking automatically.
     pub fn is_hovered(&self, key: impl Into<Key3d>) -> bool {
+        self.hover_observed.set(true);
         let key = key.into();
         self.hovered_chain.contains(&key)
     }
 
-    /// Declarative key of the leaf 3D node currently under the pointer, if any.
+    /// Key of the leaf 3D node currently under the pointer, if any.
+    ///
+    /// Calling this method marks this slot as observing hover state.
     #[inline]
     pub fn hovered_key(&self) -> Option<&Key3d> {
+        self.hover_observed.set(true);
         self.hovered_key
     }
-}
 
-type HitCallback<S> = Rc<dyn Fn(&mut S, HitEvent)>;
-type LeaveCallback<S> = Rc<dyn Fn(&mut S)>;
-type BackgroundClickCallback<S> = Rc<dyn Fn(&mut S, Ray)>;
-
-struct NodeCallbacks<S> {
-    on_click: Option<HitCallback<S>>,
-    on_hover: Option<HitCallback<S>>,
-    on_hover_enter: Option<HitCallback<S>>,
-    on_hover_leave: Option<LeaveCallback<S>>,
-}
-
-impl<S> Default for NodeCallbacks<S> {
-    fn default() -> Self {
-        Self {
-            on_click: None,
-            on_hover: None,
-            on_hover_enter: None,
-            on_hover_leave: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MeshPayload {
-    geometry: Geometry,
-    material: StandardMaterial,
-    shader: Option<ShaderMaterial>,
-    morph_targets: Arc<[MorphTarget]>,
-    morph_weights: Vec<f32>,
-}
-
-#[derive(Clone, Debug)]
-struct LodPayload {
-    material: StandardMaterial,
-    levels: Vec<(f32, Geometry)>,
-    hysteresis: f32,
-}
-
-#[derive(Clone, Debug)]
-struct VatPayload {
-    source: VatSource,
-    subdivision: u32,
-    material: StandardMaterial,
-    double_sided: bool,
-}
-
-#[derive(Clone, Debug)]
-enum NodePayload {
-    Group,
-    Mesh(Box<MeshPayload>),
-    Vat(Box<VatPayload>),
-    Lod(Box<LodPayload>),
-    Sprite(Box<Sprite>),
-    Lines(LineSegments),
-    Points(Points),
-    PointLight(PointLight),
-    SpotLight(SpotLight),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReconciledKind {
-    Group,
-    Mesh,
-    Vat,
-    Lod,
-    Sprite,
-    Lines,
-    Points,
-    PointLight,
-    SpotLight,
-}
-
-impl NodePayload {
-    const fn kind(&self) -> ReconciledKind {
-        match self {
-            Self::Group => ReconciledKind::Group,
-            Self::Mesh(_) => ReconciledKind::Mesh,
-            Self::Vat(_) => ReconciledKind::Vat,
-            Self::Lod(_) => ReconciledKind::Lod,
-            Self::Sprite(_) => ReconciledKind::Sprite,
-            Self::Lines(_) => ReconciledKind::Lines,
-            Self::Points(_) => ReconciledKind::Points,
-            Self::PointLight(_) => ReconciledKind::PointLight,
-            Self::SpotLight(_) => ReconciledKind::SpotLight,
-        }
-    }
-}
-
-/// Declarative keyed 3D scene node constructed via [`group3d`], [`mesh3d`], [`shader_mesh3d`],
-/// [`lod3d`], [`sprite3d`], [`lines3d`], [`points3d`], [`point_light3d`], or [`spot_light3d`].
-pub struct Node3d<S = ()> {
-    key: Key3d,
-    name: Option<String>,
-    transform: Transform,
-    pickable: bool,
-    cast_shadow: bool,
-    receive_shadow: bool,
-    frustum_culled: bool,
-    outlined: bool,
-    payload: NodePayload,
-    children: Vec<Node3d<S>>,
-    callbacks: NodeCallbacks<S>,
-}
-
-impl<S> fmt::Debug for Node3d<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Node3d")
-            .field("key", &self.key)
-            .field("name", &self.name)
-            .field("transform", &self.transform)
-            .field("pickable", &self.pickable)
-            .field("cast_shadow", &self.cast_shadow)
-            .field("receive_shadow", &self.receive_shadow)
-            .field("frustum_culled", &self.frustum_culled)
-            .field("outlined", &self.outlined)
-            .field("kind", &self.payload.kind())
-            .field("children_len", &self.children.len())
-            .finish()
-    }
-}
-
-impl<S> Node3d<S> {
-    fn new(key: Key3d, payload: NodePayload) -> Self {
-        Self {
-            key,
-            name: None,
-            transform: Transform::IDENTITY,
-            pickable: true,
-            cast_shadow: true,
-            receive_shadow: true,
-            frustum_culled: true,
-            outlined: false,
-            payload,
-            children: Vec::new(),
-            callbacks: NodeCallbacks::default(),
-        }
-    }
-
-    /// Stable identity key of this 3D view node.
-    #[inline]
-    pub fn key(&self) -> &Key3d {
-        &self.key
-    }
-
-    /// Appends a child [`Node3d`] under this node's transform hierarchy.
-    #[must_use]
-    pub fn child(mut self, child: Node3d<S>) -> Self {
-        self.children.push(child);
-        self
-    }
-
-    /// Appends an iterator of child [`Node3d`]s under this node's transform hierarchy.
-    #[must_use]
-    pub fn children(mut self, children: impl IntoIterator<Item = Node3d<S>>) -> Self {
-        self.children.extend(children);
-        self
-    }
-
-    /// Attaches blend-shape [`MorphTarget`]s and blend `weights` when this node is a [`mesh3d`] or
-    /// [`shader_mesh3d`].
-    #[must_use]
-    pub fn morph_targets(
-        mut self,
-        targets: impl Into<Arc<[MorphTarget]>>,
-        weights: Vec<f32>,
-    ) -> Self {
-        if let NodePayload::Mesh(mesh) = &mut self.payload {
-            mesh.morph_targets = targets.into();
-            mesh.morph_weights = weights;
-        }
-        self
-    }
-
-    /// Updates blend-shape morph `weights` when this node is a [`mesh3d`] or [`shader_mesh3d`].
-    #[must_use]
-    pub fn morph_weights(mut self, weights: Vec<f32>) -> Self {
-        if let NodePayload::Mesh(mesh) = &mut self.payload {
-            mesh.morph_weights = weights;
-        }
-        self
-    }
-
-    /// Adds a distance detail tier (`min_distance >= 0.0`) when this node is a [`lod3d`].
-    #[must_use]
-    pub fn level(mut self, min_distance: f32, geometry: impl Into<Geometry>) -> Self {
-        if let NodePayload::Lod(lod) = &mut self.payload {
-            lod.levels.push((min_distance, geometry.into()));
-        }
-        self
-    }
-
-    /// Sets the switching distance deadband (`>= 0.0`) when this node is a [`lod3d`].
-    #[must_use]
-    pub fn hysteresis(mut self, deadband: f32) -> Self {
-        if let NodePayload::Lod(lod) = &mut self.payload {
-            lod.hysteresis = if deadband.is_finite() {
-                deadband.max(0.0)
-            } else {
-                0.0
-            };
-        }
-        self
-    }
-
-    /// Sets the playback timestamp in seconds when this node is a [`vat_mesh3d`] backed by a
-    /// [`crate::GeometryVideo`].
-    #[must_use]
-    pub fn time(mut self, time: f32) -> Self {
-        if let NodePayload::Vat(vat) = &mut self.payload {
-            vat.source = vat.source.clone().with_time(time);
-        }
-        self
-    }
-
-    /// Sets the retained 2D-DCT spatial frequency fraction (`0.0..=1.0`) when this node is a
-    /// [`vat_mesh3d`] backed by a [`crate::GeometryVideo`].
-    #[must_use]
-    pub fn frequency_cutoff(mut self, cutoff: f32) -> Self {
-        if let NodePayload::Vat(vat) = &mut self.payload {
-            vat.source = vat.source.clone().with_frequency_cutoff(cutoff);
-        }
-        self
-    }
-
-    /// Sets the Catmull-Rom bicubic render subdivision factor (`1..=4`) when this node is a
-    /// [`vat_mesh3d`].
-    #[must_use]
-    pub fn subdivision(mut self, subdivision: u32) -> Self {
-        if let NodePayload::Vat(vat) = &mut self.payload {
-            vat.subdivision = subdivision.clamp(1, 4);
-        }
-        self
-    }
-
-    /// Controls double-sided rendering (`true` by default on [`vat_mesh3d`]).
-    #[must_use]
-    pub fn double_sided(mut self, double_sided: bool) -> Self {
-        match &mut self.payload {
-            NodePayload::Vat(vat) => vat.double_sided = double_sided,
-            NodePayload::Mesh(mesh) => mesh.material.double_sided = double_sided,
-            NodePayload::Lod(lod) => lod.material.double_sided = double_sided,
-            _ => {}
-        }
-        self
-    }
-
-    /// Sets an explicit debug label on the reconciled [`crate::SceneNode`].
-    #[must_use]
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Replaces the local [`Transform`] relative to this node's parent.
-    #[must_use]
-    pub fn transform(mut self, transform: Transform) -> Self {
-        self.transform = transform;
-        self
-    }
-
-    /// Sets the local 3D translation relative to this node's parent.
-    #[must_use]
-    pub fn position(mut self, position: Vec3) -> Self {
-        self.transform.position = position;
-        self
-    }
-
-    /// Sets the local `(x, y, z)` translation relative to this node's parent.
-    #[must_use]
-    pub fn xyz(mut self, x: f32, y: f32, z: f32) -> Self {
-        self.transform.position = Vec3::new(x, y, z);
-        self
-    }
-
-    /// Sets the local orientation quaternion relative to this node's parent.
-    #[must_use]
-    pub fn rotation(mut self, rotation: Quat) -> Self {
-        self.transform.rotation = rotation;
-        self
-    }
-
-    /// Sets the local rotation around `+X` in radians.
-    #[must_use]
-    pub fn rotation_x(mut self, rad: f32) -> Self {
-        self.transform.rotation = Quat::from_rotation_x(rad);
-        self
-    }
-
-    /// Sets the local rotation around `+Y` in radians.
-    #[must_use]
-    pub fn rotation_y(mut self, rad: f32) -> Self {
-        self.transform.rotation = Quat::from_rotation_y(rad);
-        self
-    }
-
-    /// Sets the local rotation around `+Z` in radians.
-    #[must_use]
-    pub fn rotation_z(mut self, rad: f32) -> Self {
-        self.transform.rotation = Quat::from_rotation_z(rad);
-        self
-    }
-
-    /// Sets the local orientation from intrinsic `(rx, ry, rz)` Euler angles in radians.
-    #[must_use]
-    pub fn rotation_euler(mut self, rx: f32, ry: f32, rz: f32) -> Self {
-        self.transform.rotation = Quat::from_euler(EulerRot::XYZ, rx, ry, rz);
-        self
-    }
-
-    /// Sets non-uniform local `(sx, sy, sz)` scale.
-    #[must_use]
-    pub fn scale(mut self, scale: Vec3) -> Self {
-        self.transform.scale = scale;
-        self
-    }
-
-    /// Sets uniform local scale `s` across all three axes.
-    #[must_use]
-    pub fn uniform_scale(mut self, s: f32) -> Self {
-        self.transform.scale = Vec3::splat(s);
-        self
-    }
-
-    /// Controls visibility of this node and its entire descendant subtree.
-    #[must_use]
-    pub fn visible(mut self, visible: bool) -> Self {
-        self.transform.visible = visible;
-        self
-    }
-
-    /// Controls whether [`Scene::pick`] and [`SceneReconciler`] pointer queries test this node.
-    #[must_use]
-    pub fn pickable(mut self, pickable: bool) -> Self {
-        self.pickable = pickable;
-        self
-    }
-
-    /// Controls whether this node casts shadows into shadow maps.
-    #[must_use]
-    pub fn cast_shadow(mut self, cast_shadow: bool) -> Self {
-        self.cast_shadow = cast_shadow;
-        self
-    }
-
-    /// Controls whether this node receives shadows from shadow-casting lights.
-    #[must_use]
-    pub fn receive_shadow(mut self, receive_shadow: bool) -> Self {
-        self.receive_shadow = receive_shadow;
-        self
-    }
-
-    /// Controls whether camera frustum culling may skip this node when offscreen.
-    #[must_use]
-    pub fn frustum_culled(mut self, frustum_culled: bool) -> Self {
-        self.frustum_culled = frustum_culled;
-        self
-    }
-
-    /// Marks or unmarks this node (and any mesh descendants if a group) for post-processing
-    /// selection outline rendering.
-    #[must_use]
-    pub fn outlined(mut self, outlined: bool) -> Self {
-        self.outlined = outlined;
-        self
-    }
-
-    /// Registers a click callback invoked by [`SceneReconciler::click`] when this node (or a
-    /// descendant without its own click handler) is clicked.
-    #[must_use]
-    pub fn on_click(mut self, handler: impl Fn(&mut S, HitEvent) + 'static) -> Self {
-        self.callbacks.on_click = Some(Rc::new(handler));
-        self
-    }
-
-    /// Registers a continuous hover callback invoked on [`SceneReconciler::pointer_move`] while
-    /// this node (or a descendant without its own hover handler) is under the pointer.
-    #[must_use]
-    pub fn on_hover(mut self, handler: impl Fn(&mut S, HitEvent) + 'static) -> Self {
-        self.callbacks.on_hover = Some(Rc::new(handler));
-        self
-    }
-
-    /// Registers a callback invoked once when the pointer enters this node (or its subtree).
-    #[must_use]
-    pub fn on_hover_enter(mut self, handler: impl Fn(&mut S, HitEvent) + 'static) -> Self {
-        self.callbacks.on_hover_enter = Some(Rc::new(handler));
-        self
-    }
-
-    /// Registers a callback invoked once when the pointer leaves this node (and its subtree).
-    #[must_use]
-    pub fn on_hover_leave(mut self, handler: impl Fn(&mut S) + 'static) -> Self {
-        self.callbacks.on_hover_leave = Some(Rc::new(handler));
-        self
-    }
-}
-
-/// Creates a declarative transform group node (`THREE.Group` analogue) identified by `key`.
-pub fn group3d<S>(key: impl Into<Key3d>) -> Node3d<S> {
-    Node3d::new(key.into(), NodePayload::Group)
-}
-
-/// Creates a declarative PBR-shaded 3D mesh node identified by `key`.
-pub fn mesh3d<S>(
-    key: impl Into<Key3d>,
-    geometry: impl Into<Geometry>,
-    material: impl Into<StandardMaterial>,
-) -> Node3d<S> {
-    Node3d::new(
-        key.into(),
-        NodePayload::Mesh(Box::new(MeshPayload {
-            geometry: geometry.into(),
-            material: material.into(),
-            shader: None,
-            morph_targets: Arc::from([]),
-            morph_weights: Vec::new(),
-        })),
-    )
-}
-
-/// Creates a declarative custom-WGSL [`ShaderMaterial`] 3D mesh node identified by `key`.
-pub fn shader_mesh3d<S>(
-    key: impl Into<Key3d>,
-    geometry: impl Into<Geometry>,
-    shader: ShaderMaterial,
-) -> Node3d<S> {
-    Node3d::new(
-        key.into(),
-        NodePayload::Mesh(Box::new(MeshPayload {
-            geometry: geometry.into(),
-            material: StandardMaterial::default(),
-            shader: Some(shader),
-            morph_targets: Arc::from([]),
-            morph_weights: Vec::new(),
-        })),
-    )
-}
-
-/// Creates a declarative zero-compute Catmull-Rom bicubic [`VatMesh`] node identified by `key`
-/// from either an `Arc<GeometryVideo>` or a [`VatSource::Texture`].
-///
-/// Defaults to `subdivision = 2` and `double_sided = true`; chain [`.time(t)`](Node3d::time),
-/// [`.frequency_cutoff(c)`](Node3d::frequency_cutoff), and [`.subdivision(k)`](Node3d::subdivision)
-/// to drive playback declaratively.
-pub fn vat_mesh3d<S>(
-    key: impl Into<Key3d>,
-    source: impl Into<VatSource>,
-    material: impl Into<StandardMaterial>,
-) -> Node3d<S> {
-    Node3d::new(
-        key.into(),
-        NodePayload::Vat(Box::new(VatPayload {
-            source: source.into(),
-            subdivision: 2,
-            material: material.into(),
-            double_sided: true,
-        })),
-    )
-}
-
-/// Creates a declarative discrete distance Level-of-Detail ([`Lod`]) node identified by `key`.
-///
-/// Chain [`.level(min_distance, geometry)`](Node3d::level) to populate its detail tiers.
-pub fn lod3d<S>(key: impl Into<Key3d>, material: impl Into<StandardMaterial>) -> Node3d<S> {
-    Node3d::new(
-        key.into(),
-        NodePayload::Lod(Box::new(LodPayload {
-            material: material.into(),
-            levels: Vec::new(),
-            hysteresis: 0.0,
-        })),
-    )
-}
-
-/// Creates a declarative camera-facing [`Sprite`] billboard node identified by `key`, inheriting
-/// `sprite.transform`, `sprite.pickable`, and `sprite.frustum_culled` as initial node settings.
-pub fn sprite3d<S>(key: impl Into<Key3d>, sprite: Sprite) -> Node3d<S> {
-    let transform = sprite.transform;
-    let pickable = sprite.pickable;
-    let frustum_culled = sprite.frustum_culled;
-    let mut node = Node3d::new(key.into(), NodePayload::Sprite(Box::new(sprite)));
-    node.transform = transform;
-    node.pickable = pickable;
-    node.frustum_culled = frustum_culled;
-    node
-}
-
-/// Creates a declarative 3D [`LineSegments`] node identified by `key`, inheriting
-/// `lines.transform` as its initial local transform.
-pub fn lines3d<S>(key: impl Into<Key3d>, lines: LineSegments) -> Node3d<S> {
-    let transform = lines.transform;
-    let mut node = Node3d::new(key.into(), NodePayload::Lines(lines));
-    node.transform = transform;
-    node
-}
-
-/// Creates a declarative instanced 3D [`Points`] particle-cloud node identified by `key`,
-/// inheriting `points.transform` as its initial local transform.
-pub fn points3d<S>(key: impl Into<Key3d>, points: Points) -> Node3d<S> {
-    let transform = points.transform;
-    let mut node = Node3d::new(key.into(), NodePayload::Points(points));
-    node.transform = transform;
-    node
-}
-
-/// Creates a declarative [`PointLight`] node identified by `key`.
-///
-/// During reconciliation, `light.position` is transformed by any ancestor [`group3d`] (and local
-/// node) world matrix, and hidden subtrees suppress the light automatically.
-pub fn point_light3d<S>(key: impl Into<Key3d>, light: PointLight) -> Node3d<S> {
-    Node3d::new(key.into(), NodePayload::PointLight(light))
-}
-
-/// Creates a declarative [`SpotLight`] node identified by `key`.
-///
-/// During reconciliation, `light.position` is transformed and `light.direction` is rotated by any
-/// ancestor [`group3d`] (and local node) world matrix, and hidden subtrees suppress the light.
-pub fn spot_light3d<S>(key: impl Into<Key3d>, light: SpotLight) -> Node3d<S> {
-    Node3d::new(key.into(), NodePayload::SpotLight(light))
-}
-
-/// Ergonomic Rune-style alias for a declarative 3D scene element ([`Node3d`]).
-pub type El3d<S = ()> = Node3d<S>;
-
-/// Complete declarative description of a 3D [`Scene`] and [`CameraView`] for one frame,
-/// constructed with [`scene3d`].
-pub struct SceneView<S = ()> {
-    background: [f32; 3],
-    ambient_light: AmbientLight,
-    hemisphere_light: Option<HemisphereLight>,
-    directional_light: DirectionalLight,
-    extra_directional_lights: Vec<DirectionalLight>,
-    fog: Option<Fog>,
-    environment: Option<EnvironmentConfig>,
-    environment_intensity: f32,
-    box_bevel: f32,
-    explicit_time: Option<f32>,
-    camera: CameraView,
-    has_explicit_camera: bool,
-    orbit: Option<OrbitSpec>,
-    ribbons: Vec<RibbonCurve>,
-    children: Vec<Node3d<S>>,
-    on_background_click: Option<BackgroundClickCallback<S>>,
-}
-
-impl<S> fmt::Debug for SceneView<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SceneView")
-            .field("background", &self.background)
-            .field("camera", &self.camera)
-            .field("orbit", &self.orbit)
-            .field("time", &self.explicit_time)
-            .field("ribbons_len", &self.ribbons.len())
-            .field("children_len", &self.children.len())
-            .finish()
-    }
-}
-
-impl<S> Default for SceneView<S> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<S> SceneView<S> {
-    /// Creates an empty declarative scene view matching [`Scene::new`] studio defaults.
-    pub fn new() -> Self {
-        Self {
-            background: srgb_to_linear(hex_rgb(0x07080b)),
-            ambient_light: AmbientLight::default(),
-            hemisphere_light: None,
-            directional_light: DirectionalLight::default(),
-            extra_directional_lights: Vec::new(),
-            fog: None,
-            environment: None,
-            environment_intensity: 1.0,
-            box_bevel: 0.14,
-            explicit_time: None,
-            camera: CameraView::default(),
-            has_explicit_camera: false,
-            orbit: None,
-            ribbons: Vec::new(),
-            children: Vec::new(),
-            on_background_click: None,
-        }
-    }
-
-    /// Sets the background clear color from an sRGB `0xRRGGBB` hex literal.
-    #[must_use]
-    pub fn background(mut self, hex_srgb: u32) -> Self {
-        self.background = srgb_to_linear(hex_rgb(hex_srgb));
-        self
-    }
-
-    /// Sets an already-linear RGB background clear color.
-    #[must_use]
-    pub fn background_linear(mut self, linear_rgb: [f32; 3]) -> Self {
-        self.background = linear_rgb;
-        self
-    }
-
-    /// Sets the uniform [`AmbientLight`].
-    #[must_use]
-    pub fn ambient_light(mut self, light: AmbientLight) -> Self {
-        self.ambient_light = light;
-        self
-    }
-
-    /// Sets the two-color sky/ground [`HemisphereLight`].
-    #[must_use]
-    pub fn hemisphere_light(mut self, light: HemisphereLight) -> Self {
-        self.hemisphere_light = Some(light);
-        self
-    }
-
-    /// Sets the primary [`DirectionalLight`].
-    #[must_use]
-    pub fn directional_light(mut self, light: DirectionalLight) -> Self {
-        self.directional_light = light;
-        self
-    }
-
-    /// Appends an additional secondary [`DirectionalLight`].
-    #[must_use]
-    pub fn extra_directional_light(mut self, light: DirectionalLight) -> Self {
-        self.extra_directional_lights.push(light);
-        self
-    }
-
-    /// Configures linear distance [`Fog`].
-    #[must_use]
-    pub fn fog(mut self, fog: Fog) -> Self {
-        self.fog = Some(fog);
-        self
-    }
-
-    /// Configures an HDR equirectangular [`EnvironmentConfig`] (or [`EnvironmentMap`]) for IBL
-    /// reflections and skybox rendering.
-    #[must_use]
-    pub fn environment(mut self, env: impl Into<EnvironmentConfig>) -> Self {
-        self.environment = Some(env.into());
-        self
-    }
-
-    /// Configures one of Relic's memoized procedural HDR [`EnvPreset`]s (`StudioSoftbox`, `Sunset`,
-    /// or `Nebula`) for instant Image-Based Lighting and HDR skybox reflections.
-    #[must_use]
-    pub fn environment_preset(mut self, preset: EnvPreset) -> Self {
-        let prev_blur = self.environment.as_ref().map(|e| e.background_blur);
-        let mut cfg = preset.config();
-        if let Some(blur) = prev_blur {
-            cfg = cfg.with_background_blur(blur);
-        }
-        self.environment = Some(cfg);
-        self
-    }
-
-    /// Adjusts the HDR skybox mip blur factor (`0.0..=1.0`) when an [`EnvironmentConfig`] or
-    /// [`EnvPreset`] is configured.
-    #[must_use]
-    pub fn skybox_blur(mut self, blur: f32) -> Self {
-        if let Some(cfg) = &mut self.environment {
-            cfg.background_blur = if blur.is_finite() {
-                blur.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-        }
-        self
-    }
-
-    /// Sets studio specular / environment reflection multiplier (`1.0` = default).
-    #[must_use]
-    pub fn environment_intensity(mut self, intensity: f32) -> Self {
-        self.environment_intensity = if intensity.is_finite() {
-            intensity.max(0.0)
-        } else {
-            1.0
-        };
-        self
-    }
-
-    /// Sets box-edge bevel highlight strength (`0.0` disables; default `0.14`).
-    #[must_use]
-    pub fn box_bevel(mut self, bevel: f32) -> Self {
-        self.box_bevel = if bevel.is_finite() {
-            bevel.max(0.0)
-        } else {
-            0.0
-        };
-        self
-    }
-
-    /// Sets the animation clock in seconds forwarded to shaders and ribbons, overriding the
-    /// reconciler's automatic elapsed clock.
-    #[must_use]
-    pub fn time(mut self, time: f32) -> Self {
-        self.explicit_time = Some(if time.is_finite() { time } else { 0.0 });
-        self
-    }
-
-    /// Sets an explicit [`Camera`] (or [`crate::PerspectiveCamera`] / [`crate::OrthographicCamera`]).
-    #[must_use]
-    pub fn camera(mut self, camera: impl Into<Camera>) -> Self {
-        self.camera = CameraView::Explicit(camera.into());
-        self.has_explicit_camera = true;
-        self
-    }
-
-    /// Sets a viewport-aspect-aware [`CameraView`].
-    #[must_use]
-    pub fn camera_view(mut self, camera_view: CameraView) -> Self {
-        self.camera = camera_view;
-        self.has_explicit_camera = true;
-        self
-    }
-
-    /// Configures an auto-aspect perspective look-at camera (`up = Vec3::Y`, `near = 0.1`,
-    /// `far = 100.0`).
-    #[must_use]
-    pub fn perspective_look_at(mut self, eye: Vec3, target: Vec3, fov_y: f32) -> Self {
-        self.camera = CameraView::perspective_look_at(eye, target, fov_y);
-        self.has_explicit_camera = true;
-        self
-    }
-
-    /// Configures an auto-aspect orthographic look-at camera (`up = Vec3::Y`, `near = 0.1`,
-    /// `far = 100.0`).
-    #[must_use]
-    pub fn orthographic_look_at(mut self, eye: Vec3, target: Vec3, half_height: f32) -> Self {
-        self.camera = CameraView::orthographic_look_at(eye, target, half_height);
-        self.has_explicit_camera = true;
-        self
-    }
-
-    /// Configures an interactive damped orbit camera framing `target` at `distance` world units.
+    /// Leaf-to-root chain of bound [`Key3d`]s currently under the pointer.
     ///
-    /// When no explicit camera has been set on this [`SceneView`], this also configures an
-    /// auto-aspect perspective fallback camera matching [`OrbitSpec::new(target, distance)`].
-    #[must_use]
-    pub fn orbit(self, target: Vec3, distance: f32) -> Self {
-        self.orbit_with(OrbitSpec::new(target, distance))
+    /// Calling this method marks this slot as observing hover state.
+    #[inline]
+    pub fn hovered_chain(&self) -> &[Key3d] {
+        self.hover_observed.set(true);
+        self.hovered_chain
     }
 
-    /// Configures an interactive damped orbit camera with custom initial [`OrbitSpec`] parameters.
-    #[must_use]
-    pub fn orbit_with(mut self, spec: OrbitSpec) -> Self {
-        self.orbit = Some(spec);
-        if !self.has_explicit_camera {
-            self.camera = spec.to_camera_view();
+    /// Runs `build(cx)` inside an epoch-tracked pruning scope identified by `scope`.
+    ///
+    /// Every key upserted or accessed via [`Self::node`] / [`Self::touch`] inside `build` is
+    /// stamped with the new epoch in `O(1)` with zero intermediate tree allocations; any key that
+    /// belonged to `scope` on an earlier run and was not visited during `build` is automatically
+    /// removed from [`Scene`] on exit.
+    pub fn prune_scope<R>(
+        &mut self,
+        scope: impl Into<Key3d>,
+        build: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let scope_key = scope.into();
+        let epoch = {
+            let entry = self.prune_scopes.entry(scope_key.clone()).or_default();
+            entry.epoch = entry.epoch.wrapping_add(1).max(1);
+            entry.epoch
+        };
+        self.active_scopes.push((scope_key.clone(), epoch));
+        let result = build(self);
+        let _ = self.active_scopes.pop();
+
+        let mut stale = Vec::new();
+        if let Some(entry) = self.prune_scopes.get_mut(&scope_key) {
+            entry.keys.retain(|key, seen| {
+                if *seen == epoch {
+                    true
+                } else {
+                    stale.push(key.clone());
+                    false
+                }
+            });
         }
-        self
+        for key in stale {
+            let _ = self.scene.remove_key(key);
+        }
+        result
     }
 
-    /// Declarative [`OrbitSpec`] configured on this view, if any.
     #[inline]
-    pub fn orbit_spec(&self) -> Option<OrbitSpec> {
-        self.orbit
+    fn touch_active_scope(&mut self, key: &Key3d) {
+        if let Some((scope_key, epoch)) = self.active_scopes.last()
+            && let Some(scope) = self.prune_scopes.get_mut(scope_key)
+        {
+            if let Some(seen) = scope.keys.get_mut(key) {
+                *seen = *epoch;
+            } else {
+                scope.keys.insert(key.clone(), *epoch);
+            }
+        }
     }
 
-    /// Returns `true` if an explicit camera (`camera`, `camera_view`, `perspective_look_at`, or
-    /// `orthographic_look_at`) was set on this view.
+    /// Explicitly marks `key` as alive in the innermost active [`Self::prune_scope`].
     #[inline]
-    pub fn has_explicit_camera(&self) -> bool {
-        self.has_explicit_camera
+    pub fn touch(&mut self, key: impl Into<Key3d>) {
+        if !self.active_scopes.is_empty() {
+            let key = key.into();
+            self.touch_active_scope(&key);
+        }
     }
 
-    /// Appends a glowing 3D [`RibbonCurve`].
-    #[must_use]
-    pub fn ribbon(mut self, ribbon: RibbonCurve) -> Self {
-        self.ribbons.push(ribbon);
-        self
+    /// Opens a zero-allocation [`NodeMut`] cursor for `key` in `O(1)`, marking `key` alive if
+    /// called inside [`Self::prune_scope`].
+    #[inline]
+    pub fn node(&mut self, key: impl Into<Key3d>) -> Option<NodeMut<'_>> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.node_mut(key)
     }
 
-    /// Appends an iterator of 3D [`RibbonCurve`]s.
-    #[must_use]
-    pub fn ribbons(mut self, ribbons: impl IntoIterator<Item = RibbonCurve>) -> Self {
-        self.ribbons.extend(ribbons);
-        self
+    /// Scope-aware wrapper around [`Scene::upsert_group`].
+    pub fn upsert_group(&mut self, key: impl Into<Key3d>, transform: Transform) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_group(key, transform)
     }
 
-    /// Appends a root [`Node3d`] to the scene hierarchy.
-    #[must_use]
-    pub fn child(mut self, child: Node3d<S>) -> Self {
-        self.children.push(child);
-        self
+    /// Scope-aware wrapper around [`Scene::upsert_group_in`].
+    pub fn upsert_group_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        transform: Transform,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_group_in(parent_key, key, transform)
     }
 
-    /// Appends an iterator of root [`Node3d`]s to the scene hierarchy.
-    #[must_use]
-    pub fn children(mut self, children: impl IntoIterator<Item = Node3d<S>>) -> Self {
-        self.children.extend(children);
-        self
+    /// Scope-aware wrapper around [`Scene::upsert_mesh`].
+    pub fn upsert_mesh(
+        &mut self,
+        key: impl Into<Key3d>,
+        geometry: impl Into<Geometry>,
+        material: impl Into<StandardMaterial>,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_mesh(key, geometry, material)
     }
 
-    /// Registers a callback fired by [`SceneReconciler::click`] when a click ray misses all
-    /// visible, pickable 3D objects in the scene.
-    #[must_use]
-    pub fn on_background_click(mut self, handler: impl Fn(&mut S, Ray) + 'static) -> Self {
-        self.on_background_click = Some(Rc::new(handler));
-        self
+    /// Scope-aware wrapper around [`Scene::upsert_mesh_in`].
+    pub fn upsert_mesh_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        geometry: impl Into<Geometry>,
+        material: impl Into<StandardMaterial>,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene
+            .upsert_mesh_in(parent_key, key, geometry, material)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_shader_mesh`].
+    pub fn upsert_shader_mesh(
+        &mut self,
+        key: impl Into<Key3d>,
+        geometry: impl Into<Geometry>,
+        shader: ShaderMaterial,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_shader_mesh(key, geometry, shader)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_shader_mesh_in`].
+    pub fn upsert_shader_mesh_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        geometry: impl Into<Geometry>,
+        shader: ShaderMaterial,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene
+            .upsert_shader_mesh_in(parent_key, key, geometry, shader)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_vat_mesh`].
+    pub fn upsert_vat_mesh(
+        &mut self,
+        key: impl Into<Key3d>,
+        source: impl Into<VatSource>,
+        material: impl Into<StandardMaterial>,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_vat_mesh(key, source, material)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_vat_mesh_in`].
+    pub fn upsert_vat_mesh_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        source: impl Into<VatSource>,
+        material: impl Into<StandardMaterial>,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene
+            .upsert_vat_mesh_in(parent_key, key, source, material)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_lod`].
+    pub fn upsert_lod(&mut self, key: impl Into<Key3d>, lod: Lod) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_lod(key, lod)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_lod_in`].
+    pub fn upsert_lod_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        lod: Lod,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_lod_in(parent_key, key, lod)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_sprite`].
+    pub fn upsert_sprite(&mut self, key: impl Into<Key3d>, sprite: Sprite) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_sprite(key, sprite)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_sprite_in`].
+    pub fn upsert_sprite_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        sprite: Sprite,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_sprite_in(parent_key, key, sprite)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_lines`].
+    pub fn upsert_lines(&mut self, key: impl Into<Key3d>, lines: LineSegments) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_lines(key, lines)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_lines_in`].
+    pub fn upsert_lines_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        lines: LineSegments,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_lines_in(parent_key, key, lines)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_points`].
+    pub fn upsert_points(&mut self, key: impl Into<Key3d>, points: Points) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_points(key, points)
+    }
+
+    /// Scope-aware wrapper around [`Scene::upsert_points_in`].
+    pub fn upsert_points_in(
+        &mut self,
+        parent_key: impl Into<Key3d>,
+        key: impl Into<Key3d>,
+        points: Points,
+    ) -> NodeMut<'_> {
+        let key = key.into();
+        self.touch_active_scope(&key);
+        self.scene.upsert_points_in(parent_key, key, points)
     }
 }
 
-/// Creates a new declarative [`SceneView`] with Relic's default studio lighting and background.
-#[inline]
-pub fn scene3d<S>() -> SceneView<S> {
-    SceneView::new()
+/// Outcome returned by [`SceneHost::dispatch_pointer_move`] and [`SceneHost::dispatch_click`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerOutcome {
+    /// Intersected 3D node payload, if the pointer ray hit a visible pickable object.
+    pub hit: Option<HitEvent>,
+    /// `true` if the hovered 3D node or key changed during this pointer event.
+    pub hover_changed: bool,
+    /// `true` if a registered user callback was invoked on `&mut S`.
+    pub callback_fired: bool,
 }
 
-#[derive(Clone, Copy)]
-struct NodeAttrs {
-    transform: Transform,
-    pickable: bool,
-    cast_shadow: bool,
-    receive_shadow: bool,
-    frustum_culled: bool,
-    outlined: bool,
-}
-
-struct ReconciledRecord<S> {
-    node: NodeId,
-    kind: ReconciledKind,
-    parent_key: Option<Key3d>,
-    seen_frame: u64,
-    callbacks: NodeCallbacks<S>,
-}
-
-/// Stateful reconciler maintaining a persistent [`Scene`], memoized [`Texture2D`] / [`MeshData`]
-/// caches, stable `Key3d ↔ NodeId` bindings, active [`Camera`], and pointer hover/click state
-/// across declarative [`SceneView`] frames.
-pub struct SceneReconciler<S = ()> {
+/// GPU-free, Rune-free retained 3D scene host owning a persistent keyed [`Scene`], resolved
+/// [`Camera`] / [`OrbitSpec`], animation clock, `O(1)` asset memoization caches, epoch-based
+/// pruning scopes, hover tracking, and key-delegated interaction handlers.
+pub struct SceneHost<S = ()> {
     scene: Scene,
     camera_view: CameraView,
     camera: Camera,
@@ -1098,40 +621,44 @@ pub struct SceneReconciler<S = ()> {
     has_explicit_camera: bool,
     viewport_size: Vec2,
     elapsed_time: f32,
-    used_time_last_reconcile: bool,
+    used_time_in_init: bool,
+    used_time_in_sync: bool,
+    hover_observed_in_init: bool,
+    hover_observed_in_sync: bool,
     textures_by_content_id: HashMap<u64, TextureId>,
     memo_textures: HashMap<Key3d, TextureId>,
     memo_meshes: HashMap<Key3d, Arc<MeshData>>,
     memo_environments: HashMap<Key3d, EnvironmentMap>,
-    records: HashMap<Key3d, ReconciledRecord<S>>,
-    key_to_node: HashMap<Key3d, NodeId>,
-    node_to_key: HashMap<NodeId, Key3d>,
+    prune_scopes: HashMap<Key3d, PruneScope>,
+    hovered_node: Option<NodeId>,
     hovered_key: Option<Key3d>,
     hovered_chain: Vec<Key3d>,
-    on_background_click: Option<BackgroundClickCallback<S>>,
-    reconcile_frame: u64,
+    on_click: Option<HitHandler<S>>,
+    on_background_click: Option<BackgroundClickHandler<S>>,
+    on_hover: Option<HitHandler<S>>,
+    on_hover_change: Option<HoverChangeHandler<S>>,
 }
 
-impl<S> fmt::Debug for SceneReconciler<S> {
+impl<S> fmt::Debug for SceneHost<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SceneReconciler")
+        f.debug_struct("SceneHost")
             .field("viewport_size", &self.viewport_size)
             .field("camera", &self.camera)
-            .field("node_count", &self.records.len())
+            .field("key_count", &self.scene.key_count())
             .field("hovered_key", &self.hovered_key)
-            .field("reconcile_frame", &self.reconcile_frame)
+            .field("uses_continuous_time", &self.uses_continuous_time())
             .finish()
     }
 }
 
-impl<S> Default for SceneReconciler<S> {
+impl<S> Default for SceneHost<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S> SceneReconciler<S> {
-    /// Creates a new reconciler owning an empty [`Scene`] at a `1280 × 720` default logical
+impl<S> SceneHost<S> {
+    /// Creates a new retained scene host with an empty [`Scene`] at a `1280 × 720` default logical
     /// viewport size.
     pub fn new() -> Self {
         let viewport_size = Vec2::new(DEFAULT_VIEWPORT_WIDTH, DEFAULT_VIEWPORT_HEIGHT);
@@ -1147,18 +674,22 @@ impl<S> SceneReconciler<S> {
             has_explicit_camera: false,
             viewport_size,
             elapsed_time: 0.0,
-            used_time_last_reconcile: false,
+            used_time_in_init: false,
+            used_time_in_sync: false,
+            hover_observed_in_init: false,
+            hover_observed_in_sync: false,
             textures_by_content_id: HashMap::new(),
             memo_textures: HashMap::new(),
             memo_meshes: HashMap::new(),
             memo_environments: HashMap::new(),
-            records: HashMap::new(),
-            key_to_node: HashMap::new(),
-            node_to_key: HashMap::new(),
+            prune_scopes: HashMap::new(),
+            hovered_node: None,
             hovered_key: None,
             hovered_chain: Vec::new(),
+            on_click: None,
             on_background_click: None,
-            reconcile_frame: 0,
+            on_hover: None,
+            on_hover_change: None,
         }
     }
 
@@ -1183,19 +714,21 @@ impl<S> SceneReconciler<S> {
         }
     }
 
-    /// Advances the reconciler's elapsed animation clock by `dt` seconds (clamping negative or
-    /// non-finite deltas to `0.0`).
+    /// Advances the host's elapsed animation clock by `dt` seconds (clamping negative or non-finite
+    /// deltas to `0.0`) and forwards it to [`Scene::time`].
     #[inline]
     pub fn advance_time(&mut self, dt: f32) {
         if dt.is_finite() && dt > 0.0 {
             self.elapsed_time += dt;
+            self.scene.time = self.elapsed_time;
         }
     }
 
-    /// Sets the reconciler's elapsed animation clock in seconds.
+    /// Sets the host's elapsed animation clock in seconds and forwards it to [`Scene::time`].
     #[inline]
     pub fn set_time(&mut self, time: f32) {
         self.elapsed_time = if time.is_finite() { time } else { 0.0 };
+        self.scene.time = self.elapsed_time;
     }
 
     /// Current elapsed animation clock in seconds.
@@ -1204,28 +737,53 @@ impl<S> SceneReconciler<S> {
         self.elapsed_time
     }
 
-    /// Returns `true` if the most recent [`Self::reconcile_with`] build called [`Cx3d::time`].
+    /// Returns `true` if [`Self::init_with`] or the most recent [`Self::sync_with`] called
+    /// [`Cx3d::time`].
     #[inline]
     pub fn uses_continuous_time(&self) -> bool {
-        self.used_time_last_reconcile
+        self.used_time_in_init || self.used_time_in_sync
+    }
+
+    /// Returns `true` if any key-delegated hover handler (`on_hover` or `on_hover_change`) is
+    /// currently registered on this host.
+    #[inline]
+    pub fn has_hover_handlers(&self) -> bool {
+        self.on_hover.is_some() || self.on_hover_change.is_some()
+    }
+
+    /// Returns `true` if any key-delegated click handler (`on_click` or `on_background_click`) is
+    /// currently registered on this host.
+    #[inline]
+    pub fn has_click_handlers(&self) -> bool {
+        self.on_click.is_some() || self.on_background_click.is_some()
+    }
+
+    /// Returns `true` if this host has hover handlers OR `.init`/`.sync` queried [`Cx3d::is_hovered`]
+    /// / [`Cx3d::hovered_key`] / [`Cx3d::hovered_chain`].
+    ///
+    /// Compositors use this flag to skip 3D raycasts on `PointerMove` when nothing observes hover.
+    #[inline]
+    pub fn observes_hover(&self) -> bool {
+        self.hover_observed_in_init || self.hover_observed_in_sync || self.has_hover_handlers()
     }
 
     /// Overrides the active [`Camera`] (for example from a UI host's damped orbit `SpringCamera`)
-    /// so subsequent [`Self::pointer_move`], [`Self::click`], [`Self::project_anchor`], and render
-    /// queries all share the exact interactive camera.
+    /// so pointer queries, [`Self::project_anchor`], and rendering share the exact interactive
+    /// camera.
     #[inline]
     pub fn set_camera_override(&mut self, camera: Option<Camera>) {
         self.camera_override = camera;
         self.camera = camera.unwrap_or_else(|| self.camera_view.resolve(self.aspect()));
     }
 
-    /// Latest [`OrbitSpec`] declared on the reconciled [`SceneView`], if any.
+    /// Latest [`OrbitSpec`] configured via [`Cx3d::orbit`] / [`Cx3d::set_orbit`], if any.
     #[inline]
     pub fn orbit_spec(&self) -> Option<OrbitSpec> {
         self.orbit_spec
     }
 
-    /// Returns `true` if the latest reconciled [`SceneView`] set an explicit camera.
+    /// Returns `true` if [`Cx3d::set_camera`], [`Cx3d::perspective_look_at`], or
+    /// [`Cx3d::orthographic_look_at`] configured an explicit camera.
     #[inline]
     pub fn has_explicit_camera(&self) -> bool {
         self.has_explicit_camera
@@ -1243,497 +801,173 @@ impl<S> SceneReconciler<S> {
         self.viewport_size.x.max(1.0) / self.viewport_size.y.max(1.0)
     }
 
-    /// Builds a [`SceneView`] via `build(state, &mut cx)` and reconciles it into [`Self::scene`],
-    /// returning the updated `(&Scene, Camera)` pair ready for rendering.
-    pub fn reconcile_with(
+    /// Registers a key-delegated click handler invoked when [`Self::click`] hits a 3D object.
+    pub fn on_click(&mut self, handler: impl Fn(&mut S, HitEvent) + 'static) -> &mut Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// Registers a handler invoked when [`Self::click`] misses all visible pickable 3D objects.
+    pub fn on_background_click(&mut self, handler: impl Fn(&mut S, Ray) + 'static) -> &mut Self {
+        self.on_background_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// Registers a continuous hover handler invoked on [`Self::pointer_move`] while a 3D object is
+    /// under the pointer.
+    pub fn on_hover(&mut self, handler: impl Fn(&mut S, HitEvent) + 'static) -> &mut Self {
+        self.on_hover = Some(Rc::new(handler));
+        self
+    }
+
+    /// Registers a hover-transition handler invoked whenever the hovered 3D node changes
+    /// (`Some(hit)` on enter/switch, `None` when leaving all pickable geometry).
+    pub fn on_hover_change(
         &mut self,
-        state: &S,
-        build: impl FnOnce(&S, &mut Cx3d<'_>) -> SceneView<S>,
-    ) -> (&Scene, Camera) {
-        let (view, used_time) = {
+        handler: impl Fn(&mut S, Option<HitEvent>) + 'static,
+    ) -> &mut Self {
+        self.on_hover_change = Some(Rc::new(handler));
+        self
+    }
+
+    /// Replaces or clears (`None`) the key-delegated click handler.
+    pub fn set_on_click(&mut self, handler: Option<HitHandler<S>>) {
+        self.on_click = handler;
+    }
+
+    /// Replaces or clears (`None`) the background-click handler.
+    pub fn set_on_background_click(&mut self, handler: Option<BackgroundClickHandler<S>>) {
+        self.on_background_click = handler;
+    }
+
+    /// Replaces or clears (`None`) the continuous hover handler.
+    pub fn set_on_hover(&mut self, handler: Option<HitHandler<S>>) {
+        self.on_hover = handler;
+    }
+
+    /// Replaces or clears (`None`) the hover-change handler.
+    pub fn set_on_hover_change(&mut self, handler: Option<HoverChangeHandler<S>>) {
+        self.on_hover_change = handler;
+    }
+
+    fn run_cx(&mut self, f: impl FnOnce(&mut Cx3d<'_>)) -> (bool, bool) {
+        self.scene.time = self.elapsed_time;
+        let (used_time, hover_observed) = {
             let mut cx = Cx3d {
                 scene: &mut self.scene,
-                camera: self.camera,
+                camera_view: &mut self.camera_view,
+                camera: &mut self.camera,
+                camera_override: self.camera_override,
+                orbit_spec: &mut self.orbit_spec,
+                has_explicit_camera: &mut self.has_explicit_camera,
                 viewport_size: self.viewport_size,
                 elapsed_time: self.elapsed_time,
                 time_requested: Cell::new(false),
+                hover_observed: Cell::new(false),
                 textures_by_content_id: &mut self.textures_by_content_id,
                 memo_textures: &mut self.memo_textures,
                 memo_meshes: &mut self.memo_meshes,
                 memo_environments: &mut self.memo_environments,
-                key_to_node: &self.key_to_node,
+                prune_scopes: &mut self.prune_scopes,
+                active_scopes: Vec::new(),
                 hovered_key: self.hovered_key.as_ref(),
                 hovered_chain: &self.hovered_chain,
             };
-            let built = build(state, &mut cx);
-            (built, cx.time_requested.get())
+            f(&mut cx);
+            (cx.time_requested.get(), cx.hover_observed.get())
         };
-        self.used_time_last_reconcile = used_time;
-        self.reconcile_inner(view)
+        self.reconcile_hovered_after_mutation();
+        (used_time, hover_observed)
     }
 
-    /// Reconciles an already-built [`SceneView`] into [`Self::scene`], preserving [`NodeId`]s for
-    /// matching keys, removing unreferenced nodes, transforming hierarchical lights, and resolving
-    /// [`Self::camera`].
-    pub fn reconcile(&mut self, view: SceneView<S>) -> (&Scene, Camera) {
-        self.used_time_last_reconcile = false;
-        self.reconcile_inner(view)
-    }
-
-    fn reconcile_inner(&mut self, view: SceneView<S>) -> (&Scene, Camera) {
-        self.reconcile_frame = self.reconcile_frame.wrapping_add(1).max(1);
-        let frame = self.reconcile_frame;
-
-        self.scene.background = view.background;
-        self.scene.ambient_light = view.ambient_light;
-        self.scene.hemisphere_light = view.hemisphere_light;
-        self.scene.directional_light = view.directional_light;
-        self.scene.fog = view.fog;
-        self.scene.environment = view.environment;
-        self.scene.environment_intensity = view.environment_intensity;
-        self.scene.box_bevel = view.box_bevel;
-        self.scene.time = view.explicit_time.unwrap_or(self.elapsed_time);
-
-        self.scene.clear_extra_lights();
-        for light in view.extra_directional_lights {
-            self.scene.add_directional_light(light);
-        }
-
-        self.scene.clear_ribbons();
-        for ribbon in view.ribbons {
-            self.scene.add_ribbon(ribbon);
-        }
-
-        self.on_background_click = view.on_background_click;
-        self.orbit_spec = view.orbit;
-        self.has_explicit_camera = view.has_explicit_camera;
-        self.camera_view = view.camera;
-        self.camera = match self.camera_override {
-            Some(over) if !view.has_explicit_camera => over,
-            _ => self.camera_view.resolve(self.aspect()),
-        };
-
-        let mut outlined = Vec::new();
-        for child in view.children {
-            self.reconcile_node(child, None, None, frame, &mut outlined);
-        }
-
-        // Remove every node whose key did not appear in this frame's SceneView.
-        let mut stale_nodes = Vec::new();
-        self.records.retain(|key, rec| {
-            let keep = rec.seen_frame == frame;
-            if !keep {
-                stale_nodes.push((key.clone(), rec.node));
-            }
-            keep
-        });
-        for (key, node) in stale_nodes {
-            self.key_to_node.remove(&key);
-            self.node_to_key.remove(&node);
-            self.scene.remove_node(node);
-        }
-
-        self.scene.set_outlined_nodes(outlined);
-
-        // Keep hovered ancestor chain aligned with the reconciled hierarchy (or clear if despawned).
-        if let Some(hk) = self.hovered_key.clone() {
-            if self.records.contains_key(&hk) {
-                self.hovered_chain = self.ancestor_chain(&hk);
+    fn reconcile_hovered_after_mutation(&mut self) {
+        if let Some(node) = self.hovered_node {
+            if self.scene.graph().node(node).is_some() {
+                self.hovered_key = self.scene.key_of(node).cloned();
+                self.hovered_chain = self.scene.ancestor_keys(node);
             } else {
+                self.hovered_node = None;
                 self.hovered_key = None;
                 self.hovered_chain.clear();
             }
         }
+    }
 
+    /// Runs a one-time initialization pass `init(&mut cx)` directly against the retained [`Scene`].
+    pub fn init_with(&mut self, init: impl FnOnce(&mut Cx3d<'_>)) -> (&Scene, Camera) {
+        let (used_time, hover_observed) = self.run_cx(init);
+        self.used_time_in_init = used_time;
+        self.hover_observed_in_init = hover_observed;
         (&self.scene, self.camera)
     }
 
-    fn reconcile_node(
+    /// Runs an `O(k)` state-synchronization pass `sync(state, &mut cx)` directly against the
+    /// retained [`Scene`].
+    pub fn sync_with(
         &mut self,
-        node3d: Node3d<S>,
-        parent_node: Option<NodeId>,
-        parent_key: Option<&Key3d>,
-        frame: u64,
-        outlined: &mut Vec<NodeId>,
-    ) {
-        let desired_kind = node3d.payload.kind();
-        let label_cow = match &node3d.name {
-            Some(explicit) => Cow::Borrowed(explicit.as_str()),
-            None => node3d.key.default_label(),
-        };
-
-        let existing = self.records.get(&node3d.key).map(|r| (r.node, r.kind));
-        let can_reuse = existing.is_some_and(|(existing_node, existing_kind)| {
-            existing_kind == desired_kind
-                && self
-                    .scene
-                    .graph_mut()
-                    .set_parent(existing_node, parent_node)
-        });
-
-        let attrs = NodeAttrs {
-            transform: node3d.transform,
-            pickable: node3d.pickable,
-            cast_shadow: node3d.cast_shadow,
-            receive_shadow: node3d.receive_shadow,
-            frustum_culled: node3d.frustum_culled,
-            outlined: node3d.outlined,
-        };
-
-        let node_id = if let (true, Some((existing_node, _))) = (can_reuse, existing) {
-            self.scene
-                .graph_mut()
-                .set_name(existing_node, label_cow.as_ref());
-            if let Some(t) = self.scene.transform_mut(existing_node) {
-                *t = attrs.transform;
-            }
-            self.update_existing_payload(existing_node, &label_cow, attrs, node3d.payload);
-            existing_node
-        } else {
-            if let Some((old_node, _)) = existing {
-                self.node_to_key.remove(&old_node);
-                self.scene.remove_node(old_node);
-            }
-            let created = self.create_node_with_payload(
-                parent_node,
-                label_cow.into_owned(),
-                attrs,
-                node3d.payload,
-            );
-            self.key_to_node.insert(node3d.key.clone(), created);
-            self.node_to_key.insert(created, node3d.key.clone());
-            created
-        };
-
-        if node3d.outlined {
-            outlined.push(node_id);
-        }
-
-        let key = node3d.key;
-        self.records.insert(
-            key.clone(),
-            ReconciledRecord {
-                node: node_id,
-                kind: desired_kind,
-                parent_key: parent_key.cloned(),
-                seen_frame: frame,
-                callbacks: node3d.callbacks,
-            },
-        );
-
-        for child in node3d.children {
-            self.reconcile_node(child, Some(node_id), Some(&key), frame, outlined);
-        }
+        state: &S,
+        sync: impl FnOnce(&S, &mut Cx3d<'_>),
+    ) -> (&Scene, Camera) {
+        let (used_time, hover_observed) = self.run_cx(|cx| sync(state, cx));
+        self.used_time_in_sync = used_time;
+        self.hover_observed_in_sync = hover_observed;
+        (&self.scene, self.camera)
     }
 
-    fn update_existing_payload(
-        &mut self,
-        node_id: NodeId,
-        label: &str,
-        attrs: NodeAttrs,
-        payload: NodePayload,
-    ) {
-        match payload {
-            NodePayload::Group => {}
-            NodePayload::Mesh(mp) => {
-                let mesh = Mesh {
-                    name: String::new(),
-                    geometry: mp.geometry,
-                    material: mp.material,
-                    shader: mp.shader,
-                    morph_targets: mp.morph_targets,
-                    morph_weights: mp.morph_weights,
-                    transform: attrs.transform,
-                    pickable: attrs.pickable,
-                    cast_shadow: attrs.cast_shadow,
-                    receive_shadow: attrs.receive_shadow,
-                    frustum_culled: attrs.frustum_culled,
-                };
-                self.scene.update_mesh_on_node(node_id, mesh);
-            }
-            NodePayload::Vat(vp) => {
-                if let Some(entry) = self.scene.vat_mesh_mut(node_id) {
-                    *entry = VatMeshEntry {
-                        node: node_id,
-                        source: vp.source,
-                        subdivision: vp.subdivision.clamp(1, 4),
-                        material: vp.material,
-                        double_sided: vp.double_sided,
-                        pickable: attrs.pickable,
-                        cast_shadow: attrs.cast_shadow,
-                        receive_shadow: attrs.receive_shadow,
-                        frustum_culled: attrs.frustum_culled,
-                        outlined: attrs.outlined,
-                    };
-                }
-            }
-            NodePayload::Lod(lp) => {
-                let mut lod = Lod::new(lp.material)
-                    .with_name(label)
-                    .with_transform(attrs.transform)
-                    .with_hysteresis(lp.hysteresis)
-                    .with_pickable(attrs.pickable)
-                    .with_cast_shadow(attrs.cast_shadow)
-                    .with_receive_shadow(attrs.receive_shadow)
-                    .with_frustum_culled(attrs.frustum_culled);
-                for (min_dist, geom) in lp.levels {
-                    lod.push_level(min_dist, geom);
-                }
-                if let Some(entry) = self.scene.lod_mut(node_id) {
-                    *entry = lod.into_entry(node_id);
-                }
-            }
-            NodePayload::Sprite(sprite) => {
-                if let Some(entry) = self.scene.sprite_mut(node_id) {
-                    *entry = SpriteEntry {
-                        node: node_id,
-                        size: sprite.size,
-                        color: sprite.color,
-                        texture: sprite.texture,
-                        uv_rect: sprite.uv_rect,
-                        rotation_2d: sprite.rotation_2d,
-                        blend_mode: sprite.blend_mode,
-                        depth_write: sprite.depth_write,
-                        cylindrical: sprite.cylindrical,
-                        pickable: attrs.pickable,
-                        frustum_culled: attrs.frustum_culled,
-                    };
-                }
-            }
-            NodePayload::Lines(mut lines) => {
-                let even_len = lines.vertices.len() & !1;
-                lines.vertices.truncate(even_len);
-                if let Some(entry) = self.scene.lines_mut(node_id) {
-                    entry.vertices = lines.vertices;
-                    entry.blend_mode = lines.blend_mode;
-                    entry.depth_write = lines.depth_write;
-                }
-            }
-            NodePayload::Points(points) => {
-                if let Some(entry) = self.scene.points_mut(node_id) {
-                    entry.positions = points.positions;
-                    entry.colors = points.colors;
-                    entry.sizes = points.sizes;
-                    entry.material = points.material;
-                }
-            }
-            NodePayload::PointLight(light) => {
-                self.emit_world_point_light(node_id, light);
-            }
-            NodePayload::SpotLight(light) => {
-                self.emit_world_spot_light(node_id, light);
-            }
-        }
-    }
-
-    fn create_node_with_payload(
-        &mut self,
-        parent: Option<NodeId>,
-        name: String,
-        attrs: NodeAttrs,
-        payload: NodePayload,
-    ) -> NodeId {
-        match payload {
-            NodePayload::Group => match parent {
-                Some(p) => self.scene.add_group_to(p, name, attrs.transform),
-                None => self.scene.add_group(name, attrs.transform),
-            },
-            NodePayload::Mesh(mp) => {
-                let mesh = Mesh {
-                    name,
-                    geometry: mp.geometry,
-                    material: mp.material,
-                    shader: mp.shader,
-                    morph_targets: mp.morph_targets,
-                    morph_weights: mp.morph_weights,
-                    transform: attrs.transform,
-                    pickable: attrs.pickable,
-                    cast_shadow: attrs.cast_shadow,
-                    receive_shadow: attrs.receive_shadow,
-                    frustum_culled: attrs.frustum_culled,
-                };
-                match parent {
-                    Some(p) => self.scene.add_mesh_to(p, mesh),
-                    None => self.scene.add_mesh(mesh),
-                }
-            }
-            NodePayload::Vat(vp) => {
-                let vat = VatMesh {
-                    name,
-                    source: vp.source,
-                    subdivision: vp.subdivision.clamp(1, 4),
-                    material: vp.material,
-                    double_sided: vp.double_sided,
-                    transform: attrs.transform,
-                    pickable: attrs.pickable,
-                    cast_shadow: attrs.cast_shadow,
-                    receive_shadow: attrs.receive_shadow,
-                    frustum_culled: attrs.frustum_culled,
-                    outlined: attrs.outlined,
-                };
-                match parent {
-                    Some(p) => self.scene.add_vat_mesh_to(p, vat),
-                    None => self.scene.add_vat_mesh(vat),
-                }
-            }
-            NodePayload::Lod(lp) => {
-                let mut lod = Lod::new(lp.material)
-                    .with_name(name)
-                    .with_transform(attrs.transform)
-                    .with_hysteresis(lp.hysteresis)
-                    .with_pickable(attrs.pickable)
-                    .with_cast_shadow(attrs.cast_shadow)
-                    .with_receive_shadow(attrs.receive_shadow)
-                    .with_frustum_culled(attrs.frustum_culled);
-                for (min_dist, geom) in lp.levels {
-                    lod.push_level(min_dist, geom);
-                }
-                match parent {
-                    Some(p) => self.scene.add_lod_to(p, lod),
-                    None => self.scene.add_lod(lod),
-                }
-            }
-            NodePayload::Sprite(mut sprite) => {
-                sprite.name = name;
-                sprite.transform = attrs.transform;
-                sprite.pickable = attrs.pickable;
-                sprite.frustum_culled = attrs.frustum_culled;
-                match parent {
-                    Some(p) => self.scene.add_sprite_to(p, *sprite),
-                    None => self.scene.add_sprite(*sprite),
-                }
-            }
-            NodePayload::Lines(mut lines) => {
-                lines.name = name;
-                lines.transform = attrs.transform;
-                match parent {
-                    Some(p) => self.scene.add_lines_to(p, lines),
-                    None => self.scene.add_lines(lines),
-                }
-            }
-            NodePayload::Points(mut points) => {
-                points.name = name;
-                points.transform = attrs.transform;
-                match parent {
-                    Some(p) => self.scene.add_points_to(p, points),
-                    None => self.scene.add_points(points),
-                }
-            }
-            NodePayload::PointLight(light) => {
-                let node_id = match parent {
-                    Some(p) => self.scene.add_group_to(p, name, attrs.transform),
-                    None => self.scene.add_group(name, attrs.transform),
-                };
-                self.emit_world_point_light(node_id, light);
-                node_id
-            }
-            NodePayload::SpotLight(light) => {
-                let node_id = match parent {
-                    Some(p) => self.scene.add_group_to(p, name, attrs.transform),
-                    None => self.scene.add_group(name, attrs.transform),
-                };
-                self.emit_world_spot_light(node_id, light);
-                node_id
-            }
-        }
-    }
-
-    fn emit_world_point_light(&mut self, node_id: NodeId, mut light: PointLight) {
-        if !self.scene.graph().world_visible(node_id) {
-            return;
-        }
-        let world = self.scene.world_matrix(node_id);
-        light.position = world.transform_point3(light.position);
-        self.scene.add_point_light(light);
-    }
-
-    fn emit_world_spot_light(&mut self, node_id: NodeId, mut light: SpotLight) {
-        if !self.scene.graph().world_visible(node_id) {
-            return;
-        }
-        let world = self.scene.world_matrix(node_id);
-        light.position = world.transform_point3(light.position);
-        let transformed_dir = world.transform_vector3(light.direction);
-        light.direction = if transformed_dir.length_squared() > 1e-12 {
-            transformed_dir.normalize()
-        } else {
-            let (_, rot, _) = world.to_scale_rotation_translation();
-            (rot * light.direction).normalize_or(light.direction)
-        };
-        self.scene.add_spot_light(light);
-    }
-
-    fn ancestor_chain(&self, start: &Key3d) -> Vec<Key3d> {
-        let mut chain = Vec::new();
-        let max_depth = self.records.len().saturating_add(1);
-        let mut current = Some(start.clone());
-        while let Some(key) = current {
-            if chain.len() >= max_depth {
-                break;
-            }
-            let next = self.records.get(&key).and_then(|r| r.parent_key.clone());
-            chain.push(key);
-            current = next;
-        }
-        chain
-    }
-
-    /// Underlying reconciled [`Scene`].
+    /// Underlying retained [`Scene`].
     #[inline]
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
 
-    /// Mutable access to the underlying [`Scene`] (for imperative overlays such as
-    /// [`crate::TransformControls::sync_to_scene`] or [`crate::AnimationMixer::update`]).
+    /// Mutable access to the underlying retained [`Scene`].
     #[inline]
     pub fn scene_mut(&mut self) -> &mut Scene {
         &mut self.scene
     }
 
-    /// Active [`Camera`] resolved during the most recent reconciliation or viewport resize.
+    /// Active [`Camera`] resolved for this host.
     #[inline]
     pub fn camera(&self) -> Camera {
         self.camera
     }
 
-    /// Looks up the current [`NodeId`] bound to `key`, if present in the latest reconciled view.
+    /// Looks up the current [`NodeId`] bound to `key` in `O(1)`.
     #[inline]
-    pub fn node_id(&self, key: &Key3d) -> Option<NodeId> {
-        self.key_to_node.get(key).copied()
+    pub fn node_id(&self, key: impl Into<Key3d>) -> Option<NodeId> {
+        self.scene.node_id_of(key)
     }
 
-    /// Looks up the [`Key3d`] bound to `node`, if `node` belongs to the latest reconciled view.
+    /// Looks up the [`Key3d`] bound to `node` in `O(1)`.
     #[inline]
     pub fn key_of(&self, node: NodeId) -> Option<&Key3d> {
-        self.node_to_key.get(&node)
+        self.scene.key_of(node)
     }
 
-    /// Declarative key of the leaf 3D node currently hovered by the pointer, if any.
+    /// Key of the leaf 3D node currently hovered by the pointer, if any.
     #[inline]
     pub fn hovered_key(&self) -> Option<&Key3d> {
         self.hovered_key.as_ref()
     }
 
-    /// Returns `true` if `key` (or a pickable descendant inside `key`'s [`group3d`] subtree) is
-    /// currently hovered by the pointer.
+    /// [`NodeId`] of the leaf 3D node currently hovered by the pointer, if any.
+    #[inline]
+    pub fn hovered_node(&self) -> Option<NodeId> {
+        self.hovered_node
+    }
+
+    /// Returns `true` if `key` (or a pickable descendant inside `key`'s group subtree) is currently
+    /// hovered by the pointer.
     #[inline]
     pub fn is_hovered(&self, key: impl Into<Key3d>) -> bool {
         let key = key.into();
         self.hovered_chain.contains(&key)
     }
 
-    /// Leaf-to-root chain of declarative keys currently hovered by the pointer (empty when no 3D
-    /// object is hovered).
+    /// Leaf-to-root chain of bound [`Key3d`]s currently hovered by the pointer.
     #[inline]
     pub fn hovered_chain(&self) -> &[Key3d] {
         &self.hovered_chain
-    }
-
-    /// Current `Key3d -> NodeId` lookup table from the latest reconciled [`SceneView`].
-    #[inline]
-    pub fn key_map(&self) -> &HashMap<Key3d, NodeId> {
-        &self.key_to_node
     }
 
     /// Projects `local_offset` in `key`'s local coordinate space into 2D logical `[x, y]` viewport
@@ -1743,161 +977,126 @@ impl<S> SceneReconciler<S> {
         key: impl Into<Key3d>,
         local_offset: Vec3,
     ) -> Option<AnchorProjection> {
-        let key = key.into();
-        let node = self.node_id(&key)?;
-        self.scene.project_node_anchor(
+        self.scene.project_key_anchor(
             &self.camera,
-            node,
+            key,
             local_offset,
             self.viewport_size.x,
             self.viewport_size.y,
         )
     }
 
-    /// Raycasts [`Self::scene`] at logical viewport coordinates `(x, y)`, updating hover state,
-    /// firing [`Node3d::on_hover_leave`] / [`Node3d::on_hover_enter`] across entered and exited
-    /// subtrees, and firing [`Node3d::on_hover`] on the nearest interactive target.
-    ///
-    /// Returns the hovered leaf [`Key3d`], or `None` when `(x, y)` misses all pickable 3D objects.
+    fn build_hit_event(&self, x: f32, y: f32) -> Option<HitEvent> {
+        let vp = self.viewport_size;
+        let hit = self.scene.pick_screen(&self.camera, x, y, vp.x, vp.y)?;
+        let node = hit.tag;
+        let key = self.scene.key_of(node).cloned();
+        let ancestor_keys = self.scene.ancestor_keys(node);
+        Some(HitEvent {
+            key,
+            ancestor_keys,
+            node,
+            hit,
+            pointer: Vec2::new(x, y),
+            viewport_size: vp,
+        })
+    }
+
+    /// Raycasts [`Self::scene`] at logical viewport coordinates `(x, y)`, updates hover tracking,
+    /// invokes [`Self::on_hover_change`] when the hovered node/key changes and [`Self::on_hover`]
+    /// while hovering an object, and returns a [`PointerOutcome`].
+    pub fn dispatch_pointer_move(&mut self, state: &mut S, x: f32, y: f32) -> PointerOutcome {
+        let hit_event = self.build_hit_event(x, y);
+        let new_node = hit_event.as_ref().map(|e| e.node);
+        let new_key = hit_event.as_ref().and_then(|e| e.key.clone());
+        let hover_changed = self.hovered_node != new_node || self.hovered_key != new_key;
+
+        if hover_changed {
+            self.hovered_node = new_node;
+            self.hovered_key = new_key;
+            self.hovered_chain = hit_event
+                .as_ref()
+                .map_or_else(Vec::new, |e| e.ancestor_keys.clone());
+        }
+
+        let mut callback_fired = false;
+        if hover_changed && let Some(cb) = self.on_hover_change.clone() {
+            cb(state, hit_event.clone());
+            callback_fired = true;
+        }
+        if let Some(ev) = hit_event.clone()
+            && let Some(cb) = self.on_hover.clone()
+        {
+            cb(state, ev);
+            callback_fired = true;
+        }
+
+        PointerOutcome {
+            hit: hit_event,
+            hover_changed,
+            callback_fired,
+        }
+    }
+
+    /// Convenience wrapper over [`Self::dispatch_pointer_move`] returning the hovered leaf
+    /// [`Key3d`], if any.
     pub fn pointer_move(&mut self, state: &mut S, x: f32, y: f32) -> Option<Key3d> {
-        let vp = self.viewport_size;
-        let pointer = Vec2::new(x, y);
-        let resolved = self
-            .scene
-            .pick_screen(&self.camera, x, y, vp.x, vp.y)
-            .and_then(|hit| {
-                let key = self.node_to_key.get(&hit.tag)?.clone();
-                Some((key, hit.tag, hit))
-            });
-
-        let new_chain = match &resolved {
-            Some((leaf_key, _, _)) => self.ancestor_chain(leaf_key),
-            None => Vec::new(),
-        };
-        let old_chain = std::mem::take(&mut self.hovered_chain);
-
-        let mut leave_cbs = Vec::new();
-        for old_key in &old_chain {
-            if !new_chain.contains(old_key)
-                && let Some(cb) = self
-                    .records
-                    .get(old_key)
-                    .and_then(|r| r.callbacks.on_hover_leave.clone())
-            {
-                leave_cbs.push(cb);
-            }
-        }
-
-        let mut enter_cbs = Vec::new();
-        for new_key in &new_chain {
-            if !old_chain.contains(new_key)
-                && let Some(cb) = self
-                    .records
-                    .get(new_key)
-                    .and_then(|r| r.callbacks.on_hover_enter.clone())
-            {
-                enter_cbs.push(cb);
-            }
-        }
-
-        let hover_cb = new_chain.iter().find_map(|k| {
-            self.records
-                .get(k)
-                .and_then(|r| r.callbacks.on_hover.clone())
-        });
-
-        self.hovered_key = resolved.as_ref().map(|(k, _, _)| k.clone());
-        self.hovered_chain = new_chain;
-
-        for cb in leave_cbs {
-            cb(state);
-        }
-
-        if let Some((ref leaf_key, node, hit)) = resolved {
-            let event = HitEvent {
-                key: leaf_key.clone(),
-                node,
-                hit,
-                pointer,
-                viewport_size: vp,
-            };
-            for cb in enter_cbs {
-                cb(state, event.clone());
-            }
-            if let Some(cb) = hover_cb {
-                cb(state, event);
-            }
-        }
-
-        resolved.map(|(k, _, _)| k)
+        self.dispatch_pointer_move(state, x, y)
+            .hit
+            .and_then(|e| e.key)
     }
 
-    /// Clears current pointer hover state, firing [`Node3d::on_hover_leave`] on any currently
-    /// hovered node and its ancestors.
-    pub fn pointer_leave(&mut self, state: &mut S) {
-        let old_chain = std::mem::take(&mut self.hovered_chain);
+    /// Clears current hover state, invoking [`Self::on_hover_change`]`(state, None)` if a node was
+    /// previously hovered. Returns `true` if hover state changed.
+    pub fn dispatch_pointer_leave(&mut self, state: &mut S) -> bool {
+        if self.hovered_node.is_none() && self.hovered_key.is_none() {
+            return false;
+        }
+        self.hovered_node = None;
         self.hovered_key = None;
-
-        let mut leave_cbs = Vec::new();
-        for old_key in &old_chain {
-            if let Some(cb) = self
-                .records
-                .get(old_key)
-                .and_then(|r| r.callbacks.on_hover_leave.clone())
-            {
-                leave_cbs.push(cb);
-            }
+        self.hovered_chain.clear();
+        if let Some(cb) = self.on_hover_change.clone() {
+            cb(state, None);
         }
-        for cb in leave_cbs {
-            cb(state);
-        }
+        true
     }
 
-    /// Raycasts [`Self::scene`] at logical viewport coordinates `(x, y)` and dispatches
-    /// [`Node3d::on_click`] on the hit node (bubbling up to the nearest ancestor [`group3d`] with
-    /// [`Node3d::on_click`] if the leaf has none), or fires [`SceneView::on_background_click`]
-    /// when the ray misses all pickable 3D objects.
-    ///
-    /// Returns the hit leaf [`Key3d`], or `None` on a background miss.
-    pub fn click(&mut self, state: &mut S, x: f32, y: f32) -> Option<Key3d> {
-        let vp = self.viewport_size;
-        let pointer = Vec2::new(x, y);
-        let resolved = self
-            .scene
-            .pick_screen(&self.camera, x, y, vp.x, vp.y)
-            .and_then(|hit| {
-                let key = self.node_to_key.get(&hit.tag)?.clone();
-                Some((key, hit.tag, hit))
-            });
+    /// Convenience wrapper over [`Self::dispatch_pointer_leave`].
+    pub fn pointer_leave(&mut self, state: &mut S) {
+        let _ = self.dispatch_pointer_leave(state);
+    }
 
-        match resolved {
-            Some((leaf_key, node, hit)) => {
-                let chain = self.ancestor_chain(&leaf_key);
-                let click_cb = chain.iter().find_map(|k| {
-                    self.records
-                        .get(k)
-                        .and_then(|r| r.callbacks.on_click.clone())
-                });
-                if let Some(cb) = click_cb {
-                    let event = HitEvent {
-                        key: leaf_key.clone(),
-                        node,
-                        hit,
-                        pointer,
-                        viewport_size: vp,
-                    };
-                    cb(state, event);
+    /// Raycasts [`Self::scene`] at logical viewport coordinates `(x, y)` and invokes
+    /// [`Self::on_click`] on a hit or [`Self::on_background_click`] on a miss.
+    pub fn dispatch_click(&mut self, state: &mut S, x: f32, y: f32) -> PointerOutcome {
+        let hit_event = self.build_hit_event(x, y);
+        let mut callback_fired = false;
+        match &hit_event {
+            Some(ev) => {
+                if let Some(cb) = self.on_click.clone() {
+                    cb(state, ev.clone());
+                    callback_fired = true;
                 }
-                Some(leaf_key)
             }
             None => {
-                if let Some(bg_cb) = self.on_background_click.clone() {
+                if let Some(cb) = self.on_background_click.clone() {
+                    let vp = self.viewport_size;
                     let ray = self.camera.screen_ray(x, y, vp.x, vp.y);
-                    bg_cb(state, ray);
+                    cb(state, ray);
+                    callback_fired = true;
                 }
-                None
             }
         }
+        PointerOutcome {
+            hit: hit_event,
+            hover_changed: false,
+            callback_fired,
+        }
+    }
+
+    /// Convenience wrapper over [`Self::dispatch_click`] returning the hit leaf [`Key3d`], if any.
+    pub fn click(&mut self, state: &mut S, x: f32, y: f32) -> Option<Key3d> {
+        self.dispatch_click(state, x, y).hit.and_then(|e| e.key)
     }
 }
 
@@ -1906,13 +1105,17 @@ mod tests {
     use std::cell::Cell;
     use std::f32::consts::FRAC_PI_2;
 
+    use glam::Quat;
+
     use super::*;
     use crate::camera::Projection;
+    use crate::environment::EnvPreset;
     use crate::geometry::{BoxGeometry, SphereGeometry, box_mesh};
-    use crate::world::PointsMaterial;
+    use crate::material::StandardMaterial;
+    use crate::world::{PointsMaterial, VatSource};
 
     #[test]
-    fn key3d_conversions_ordering_and_reconciliation_keep_node_ids_and_memos_stable() {
+    fn key3d_conversions_native_indexing_memos_and_prune_scope_work() {
         #[derive(Default)]
         struct SimState {
             frame: usize,
@@ -1938,13 +1141,19 @@ mod tests {
             frame: 0,
             spawn_extra: true,
         };
-        let mut reconciler = SceneReconciler::<SimState>::new();
-        reconciler.set_viewport_size(1000.0, 500.0);
+        let mut host = SceneHost::<SimState>::new();
+        host.set_viewport_size(1000.0, 500.0);
 
         let mut prev_hero_id = None;
         let mut prev_custom_ptr = None;
         let mut prev_tex_id = None;
         let mut prev_shared_tex_id = None;
+
+        host.init_with(|cx| {
+            cx.set_background(0x050608);
+            cx.perspective_look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 0.7);
+            cx.upsert_group("stage", Transform::IDENTITY);
+        });
 
         for step in 0..10 {
             state.frame = step;
@@ -1953,7 +1162,7 @@ mod tests {
             let mesh_counter = Rc::clone(&mesh_inits);
             let shared_ref = &shared_tex;
 
-            reconciler.reconcile_with(&state, |s, cx| {
+            host.sync_with(&state, |s, cx| {
                 let proc_tex = cx.texture_with("checker", || {
                     tex_counter.set(tex_counter.get() + 1);
                     Texture2D::uv_grid(16, 4, 1, 0xffaa00, 0x101218)
@@ -1984,34 +1193,27 @@ mod tests {
                 let mat = StandardMaterial::gold()
                     .with_albedo_map(proc_tex)
                     .with_roughness(0.1 + s.frame as f32 * 0.05);
-                let mut root = group3d("stage").child(
-                    mesh3d("hero", Geometry::from_shared(custom_mesh), mat)
-                        .xyz(s.frame as f32 * 0.25, 0.0, 0.0)
-                        .outlined(s.frame % 3 == 0),
-                );
-                if s.spawn_extra {
-                    for i in 0..4 {
-                        root = root.child(
-                            mesh3d(
+                cx.upsert_mesh_in("stage", "hero", Geometry::from_shared(custom_mesh), mat)
+                    .set_xyz(s.frame as f32 * 0.25, 0.0, 0.0)
+                    .set_outlined(s.frame % 3 == 0);
+
+                cx.prune_scope("dynamic-orbs", |cx| {
+                    if s.spawn_extra {
+                        for i in 0..4 {
+                            cx.upsert_mesh_in(
+                                "stage",
                                 ("orb", i),
                                 SphereGeometry::new(0.4, 16),
                                 StandardMaterial::chrome(),
                             )
-                            .xyz(0.0, 2.0 + i as f32, 0.0),
-                        );
+                            .set_xyz(0.0, 2.0 + i as f32, 0.0);
+                        }
                     }
-                }
-                scene3d()
-                    .background(0x050608)
-                    .perspective_look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 0.7)
-                    .time(s.frame as f32 * 0.1)
-                    .child(root)
+                });
             });
 
-            let hero_id = reconciler
-                .node_id(&Key3d::from("hero"))
-                .expect("hero NodeId present");
-            assert_eq!(reconciler.key_of(hero_id), Some(&Key3d::from("hero")));
+            let hero_id = host.node_id("hero").expect("hero NodeId present");
+            assert_eq!(host.key_of(hero_id), Some(&Key3d::from("hero")));
             if let Some(prev_id) = prev_hero_id {
                 assert_eq!(
                     hero_id, prev_id,
@@ -2021,371 +1223,327 @@ mod tests {
             prev_hero_id = Some(hero_id);
 
             let expected_meshes = if state.spawn_extra { 5 } else { 1 };
-            assert_eq!(reconciler.scene().meshes().len(), expected_meshes);
-            // stage group + hero + optional 4 orbs (zero leaked graph nodes!).
-            assert_eq!(reconciler.scene().graph().len(), 1 + expected_meshes);
+            assert_eq!(host.scene().meshes().len(), expected_meshes);
+            assert_eq!(host.scene().graph().len(), 1 + expected_meshes);
 
             let orb_ray = Ray::new(Vec3::new(0.0, 2.0, 5.0), Vec3::NEG_Z);
             if state.spawn_extra {
-                assert!(reconciler.scene().pick(&orb_ray).is_some());
+                assert!(host.scene().pick(&orb_ray).is_some());
             } else {
                 assert!(
-                    reconciler.scene().pick(&orb_ray).is_none(),
-                    "despawned mesh3d must stop raycast-picking immediately"
+                    host.scene().pick(&orb_ray).is_none(),
+                    "pruned mesh must stop raycast-picking immediately"
                 );
-                assert!(reconciler.node_id(&Key3d::from(("orb", 0_usize))).is_none());
+                assert!(host.node_id(("orb", 0_usize)).is_none());
             }
         }
 
-        assert_eq!(
-            tex_inits.get(),
-            1,
-            "texture_with init must run exactly once"
-        );
-        assert_eq!(mesh_inits.get(), 1, "mesh_with init must run exactly once");
-        assert_eq!(
-            reconciler.scene().textures().len(),
-            2,
-            "cx.texture_with and cx.texture must never duplicate Scene textures across frames"
-        );
+        assert_eq!(tex_inits.get(), 1, "texture_with init must run once");
+        assert_eq!(mesh_inits.get(), 1, "mesh_with init must run once");
+        assert_eq!(host.scene().textures().len(), 2);
     }
 
     #[test]
-    fn hierarchical_group3d_transforms_meshes_point_lights_and_spot_lights() {
-        let mut reconciler = SceneReconciler::<()>::new();
-        let view = scene3d()
-            .child(
-                group3d("rig")
-                    .xyz(10.0, 2.0, 0.0)
-                    .rotation_y(FRAC_PI_2)
-                    .child(
-                        mesh3d(
-                            "child-box",
-                            BoxGeometry::cube(1.0),
-                            StandardMaterial::ceramic(),
-                        )
-                        .xyz(3.0, 0.0, 0.0),
-                    )
-                    .child(point_light3d(
-                        "lamp",
-                        PointLight::new(Vec3::new(2.0, 1.0, 0.0), 0xffaa44, 4.0, 12.0),
-                    ))
-                    .child(spot_light3d(
-                        "beam",
-                        SpotLight::new(
-                            Vec3::new(1.0, 0.0, 0.0),
-                            Vec3::X,
-                            0x66ccff,
-                            5.0,
-                            18.0,
-                            0.45,
-                        ),
-                    )),
-            )
-            .child(group3d("hidden-rig").visible(false).child(point_light3d(
-                "hidden-lamp",
-                PointLight::new(Vec3::ZERO, 0xff0000, 3.0, 5.0),
-            )));
-
-        let _ = reconciler.reconcile(view);
-
-        // +X rotated +90° around +Y becomes -Z, plus parent translation (10, 2, 0).
-        let box_id = reconciler
-            .node_id(&Key3d::from("child-box"))
-            .expect("child-box node");
-        let scene = reconciler.scene();
-        assert!(
-            scene
-                .world_position(box_id)
-                .distance(Vec3::new(10.0, 2.0, -3.0))
-                < 1e-4
-        );
-
-        assert_eq!(
-            scene.point_lights().len(),
-            1,
-            "hidden group3d must suppress descendant lights"
-        );
-        let point = scene.point_lights()[0];
-        assert!(
-            point.position.distance(Vec3::new(10.0, 3.0, -2.0)) < 1e-4,
-            "point light position {:?} expected (10, 3, -2)",
-            point.position
-        );
-
-        assert_eq!(scene.spot_lights().len(), 1);
-        let spot = scene.spot_lights()[0];
-        assert!(
-            spot.position.distance(Vec3::new(10.0, 2.0, -1.0)) < 1e-4,
-            "spot light position {:?} expected (10, 2, -1)",
-            spot.position
-        );
-        assert!(
-            spot.direction.distance(Vec3::NEG_Z) < 1e-4,
-            "spot light direction {:?} expected -Z after +90° Y parent rotation",
-            spot.direction
-        );
-    }
-
-    #[test]
-    fn pointer_hover_lifecycle_click_bubbling_background_click_auto_aspect_and_anchors_work() {
+    fn key_delegated_hover_click_ancestors_background_and_anchors_work() {
         #[derive(Default)]
         struct UiState {
             events: Vec<String>,
             bg_rays: usize,
-            observed_anchor: Option<AnchorProjection>,
-            leaf_hovered_in_view: bool,
-            group_hovered_in_view: bool,
-        }
-
-        fn build_view(s: &UiState, cx: &mut Cx3d<'_>) -> SceneView<UiState> {
-            let _ = s;
-            scene3d::<UiState>()
-                .perspective_look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 0.8)
-                .on_background_click(|st, ray| {
-                    assert!(ray.dir.z < -0.5);
-                    st.bg_rays += 1;
-                    st.events.push(String::from("bg_click"));
-                })
-                .child(
-                    mesh3d(
-                        "left",
-                        SphereGeometry::new(0.7, 24),
-                        StandardMaterial::gold(),
-                    )
-                    .xyz(-1.5, 0.0, 0.0)
-                    .on_hover_enter(|st: &mut UiState, ev| {
-                        st.events.push(format!("enter:{}", ev.key));
-                    })
-                    .on_hover(|st: &mut UiState, ev| {
-                        st.events.push(format!("hover:{}", ev.key));
-                    })
-                    .on_hover_leave(|st: &mut UiState| {
-                        st.events.push(String::from("leave:left"));
-                    })
-                    .on_click(|st: &mut UiState, ev| {
-                        st.events.push(format!("click:{}", ev.key));
-                    }),
-                )
-                .child(
-                    group3d("right-group")
-                        .xyz(1.5, 0.0, 0.0)
-                        .on_hover_enter(|st: &mut UiState, ev| {
-                            st.events.push(format!("group_enter:{}", ev.key));
-                        })
-                        .on_hover_leave(|st: &mut UiState| {
-                            st.events.push(String::from("group_leave"));
-                        })
-                        .on_click(|st: &mut UiState, ev| {
-                            st.events.push(format!("group_bubble:{}", ev.key));
-                        })
-                        .child(mesh3d(
-                            "right-leaf",
-                            BoxGeometry::cube(1.2),
-                            StandardMaterial::chrome(),
-                        )),
-                )
-                .child(
-                    // Exercise remaining declarative node builders in the same reconciled scene.
-                    group3d("aux")
-                        .xyz(0.0, -20.0, 0.0)
-                        .pickable(false)
-                        .child(
-                            lod3d("aux-lod", StandardMaterial::obsidian())
-                                .level(0.0, SphereGeometry::new(0.2, 8))
-                                .level(10.0, BoxGeometry::cube(0.2))
-                                .pickable(false),
-                        )
-                        .child(
-                            shader_mesh3d(
-                                "aux-shader",
-                                BoxGeometry::cube(0.2),
-                                ShaderMaterial::from_fragment("@fragment fn fs_main() {}"),
-                            )
-                            .pickable(false),
-                        )
-                        .child(
-                            sprite3d("aux-sprite", Sprite::from_hex(0.2, 0.2, 0xffffff, 0.5))
-                                .pickable(false),
-                        )
-                        .child(lines3d("aux-lines", LineSegments::axes(0.5)))
-                        .child(points3d(
-                            "aux-points",
-                            Points::new(vec![Vec3::ZERO], PointsMaterial::default()),
-                        )),
-                )
-                .time(cx.aspect())
         }
 
         let mut state = UiState::default();
-        let mut reconciler = SceneReconciler::new();
-        reconciler.set_viewport_size(1200.0, 600.0);
-        reconciler.reconcile_with(&state, build_view);
-
-        // 1. CameraView::Perspective resolved aspect automatically to 1200 / 600 = 2.0.
-        match reconciler.camera().projection {
-            Projection::Perspective { aspect, .. } => {
-                assert!(
-                    (aspect - 2.0).abs() < 1e-5,
-                    "expected aspect 2.0, got {aspect}"
-                );
+        let mut host = SceneHost::<UiState>::new();
+        host.set_viewport_size(1200.0, 600.0);
+        host.on_background_click(|st, ray| {
+            assert!(ray.dir.z < -0.5);
+            st.bg_rays += 1;
+            st.events.push(String::from("bg_click"));
+        })
+        .on_hover_change(|st, ev| match ev {
+            Some(hit) => st.events.push(format!(
+                "hover_change:{}",
+                hit.key
+                    .as_ref()
+                    .map_or_else(|| String::from("none"), ToString::to_string)
+            )),
+            None => st.events.push(String::from("hover_change:none")),
+        })
+        .on_hover(|st, ev| {
+            if ev.is_key("left") {
+                st.events.push(String::from("hover:left"));
             }
+        })
+        .on_click(|st, ev| {
+            if ev.is_key("left") {
+                st.events.push(String::from("click:left"));
+            } else if ev.has_ancestor("right-group") {
+                st.events.push(format!(
+                    "group_click:{}",
+                    ev.key
+                        .as_ref()
+                        .map_or_else(|| String::from("none"), ToString::to_string)
+                ));
+            }
+        });
+
+        host.init_with(|cx| {
+            cx.perspective_look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 0.8);
+            cx.upsert_mesh(
+                "left",
+                SphereGeometry::new(0.7, 24),
+                StandardMaterial::gold(),
+            )
+            .set_xyz(-1.5, 0.0, 0.0);
+            cx.upsert_group("right-group", Transform::from_xyz(1.5, 0.0, 0.0));
+            cx.upsert_mesh_in(
+                "right-group",
+                "right-leaf",
+                BoxGeometry::cube(1.2),
+                StandardMaterial::chrome(),
+            );
+            cx.upsert_group("aux", Transform::from_xyz(0.0, -20.0, 0.0));
+            cx.upsert_lod_in(
+                "aux",
+                "aux-lod",
+                Lod::new(StandardMaterial::obsidian())
+                    .with_level(0.0, SphereGeometry::new(0.2, 8))
+                    .with_level(10.0, BoxGeometry::cube(0.2))
+                    .with_pickable(false),
+            );
+            cx.upsert_shader_mesh_in(
+                "aux",
+                "aux-shader",
+                BoxGeometry::cube(0.2),
+                ShaderMaterial::from_fragment("@fragment fn fs_main() {}"),
+            )
+            .set_pickable(false);
+            cx.upsert_sprite_in(
+                "aux",
+                "aux-sprite",
+                Sprite::from_hex(0.2, 0.2, 0xffffff, 0.5).with_pickable(false),
+            );
+            cx.upsert_lines_in("aux", "aux-lines", LineSegments::axes(0.5));
+            cx.upsert_points_in(
+                "aux",
+                "aux-points",
+                Points::new(vec![Vec3::ZERO], PointsMaterial::default()),
+            );
+        });
+
+        match host.camera().projection {
+            Projection::Perspective { aspect, .. } => assert!((aspect - 2.0).abs() < 1e-5),
             Projection::Orthographic { .. } => panic!("expected perspective camera"),
         }
-        // Also verify CameraView::Orthographic resolves half_height & aspect cleanly.
-        let ortho = CameraView::orthographic_look_at(Vec3::Z * 5.0, Vec3::ZERO, 3.0).resolve(2.0);
-        match ortho.projection {
-            Projection::Orthographic {
-                half_height,
-                aspect,
-                ..
-            } => {
-                assert!((half_height - 3.0).abs() < 1e-5);
-                assert!((aspect - 2.0).abs() < 1e-5);
-            }
-            Projection::Perspective { .. } => panic!("expected orthographic camera"),
-        }
 
-        // 2. Project screen coordinates of "left" and "right-leaf" via project_anchor.
-        let left_anchor = reconciler
+        let left_anchor = host
             .project_anchor("left", Vec3::ZERO)
             .expect("left anchor");
-        let right_anchor = reconciler
+        let right_anchor = host
             .project_anchor("right-leaf", Vec3::ZERO)
             .expect("right anchor");
         assert!(!left_anchor.occluded);
         assert!(!right_anchor.occluded);
 
-        // 3. Hover enter -> continuous hover -> direct leaf click on "left".
         let [lx, ly] = left_anchor.screen;
         assert_eq!(
-            reconciler.pointer_move(&mut state, lx, ly),
+            host.pointer_move(&mut state, lx, ly),
             Some(Key3d::from("left"))
         );
-        assert_eq!(reconciler.hovered_key(), Some(&Key3d::from("left")));
-        assert_eq!(
-            reconciler.pointer_move(&mut state, lx + 1.0, ly),
-            Some(Key3d::from("left"))
-        );
-        assert_eq!(
-            reconciler.click(&mut state, lx, ly),
-            Some(Key3d::from("left"))
-        );
-        assert_eq!(
-            state.events,
-            vec!["enter:left", "hover:left", "hover:left", "click:left"]
-        );
-        state.events.clear();
-
-        // 4. Move directly from "left" onto "right-leaf": fires leave on "left", enter on
-        //    "right-group", marks both "right-leaf" and "right-group" hovered in Cx3d, and bubbles
-        //    click from "right-leaf" up to "right-group"!
-        let [rx, ry] = right_anchor.screen;
-        assert_eq!(
-            reconciler.pointer_move(&mut state, rx, ry),
-            Some(Key3d::from("right-leaf"))
-        );
-        reconciler.reconcile_with(&state, |s, cx| {
-            let _ = s;
-            assert!(cx.is_hovered("right-leaf"));
-            assert!(cx.is_hovered("right-group"));
-            assert!(!cx.is_hovered("left"));
-            assert!(cx.anchor("left", Vec3::Y * 0.5).is_some());
-            build_view(s, cx)
-        });
-        state.leaf_hovered_in_view = true;
-        state.group_hovered_in_view = true;
-        assert!(state.leaf_hovered_in_view && state.group_hovered_in_view);
-
-        assert_eq!(
-            reconciler.click(&mut state, rx, ry),
-            Some(Key3d::from("right-leaf"))
-        );
+        assert_eq!(host.hovered_key(), Some(&Key3d::from("left")));
+        let repeat = host.dispatch_pointer_move(&mut state, lx + 1.0, ly);
+        assert!(!repeat.hover_changed);
+        assert!(repeat.callback_fired);
+        assert_eq!(host.click(&mut state, lx, ly), Some(Key3d::from("left")));
         assert_eq!(
             state.events,
             vec![
-                "leave:left",
-                "group_enter:right-leaf",
-                "group_bubble:right-leaf"
+                "hover_change:left",
+                "hover:left",
+                "hover:left",
+                "click:left"
             ]
         );
         state.events.clear();
 
-        // 5. Pointer leave & background click miss.
-        reconciler.pointer_leave(&mut state);
-        assert_eq!(reconciler.hovered_key(), None);
-        assert_eq!(reconciler.click(&mut state, 4.0, 4.0), None);
-        assert_eq!(state.bg_rays, 1);
-        assert_eq!(state.events, vec!["group_leave", "bg_click"]);
-
-        // Read back anchor inside Cx3d as well.
-        let mut anchor_in_cx = None;
-        reconciler.reconcile_with(&state, |s, cx| {
-            anchor_in_cx = cx.anchor("right-leaf", Vec3::ZERO);
-            build_view(s, cx)
+        let [rx, ry] = right_anchor.screen;
+        assert_eq!(
+            host.pointer_move(&mut state, rx, ry),
+            Some(Key3d::from("right-leaf"))
+        );
+        host.sync_with(&state, |_, cx| {
+            assert!(cx.is_hovered("right-leaf"));
+            assert!(cx.is_hovered("right-group"));
+            assert!(!cx.is_hovered("left"));
+            assert_eq!(cx.anchor("right-leaf", Vec3::ZERO), Some(right_anchor));
         });
-        state.observed_anchor = anchor_in_cx;
-        assert_eq!(state.observed_anchor, Some(right_anchor));
+        assert_eq!(
+            host.click(&mut state, rx, ry),
+            Some(Key3d::from("right-leaf"))
+        );
+        assert_eq!(
+            state.events,
+            vec!["hover_change:right-leaf", "group_click:right-leaf"]
+        );
+        state.events.clear();
+
+        host.pointer_leave(&mut state);
+        assert_eq!(host.hovered_key(), None);
+        assert_eq!(host.click(&mut state, 4.0, 4.0), None);
+        assert_eq!(state.bg_rays, 1);
+        assert_eq!(state.events, vec!["hover_change:none", "bg_click"]);
     }
 
     #[test]
-    fn el3d_cx_time_env_preset_memoization_and_orbit_spec_work_cleanly() {
-        let mut reconciler = SceneReconciler::<()>::new();
-        reconciler.set_viewport_size(1000.0, 500.0);
-
-        // Static view that does NOT read cx.time() reports uses_continuous_time() == false.
-        reconciler.reconcile_with(&(), |_, _cx| {
-            let elem: El3d = mesh3d(
-                "orb",
-                crate::SphereGeometry::new(0.5, 16),
-                StandardMaterial::gold(),
-            );
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .skybox_blur(0.25)
-                .orbit(Vec3::new(0.0, 1.0, 0.0), 5.0)
-                .child(elem)
-        });
-        assert!(!reconciler.uses_continuous_time());
-        assert_eq!(
-            reconciler.orbit_spec(),
-            Some(OrbitSpec::new(Vec3::new(0.0, 1.0, 0.0), 5.0))
-        );
-        assert!(!reconciler.has_explicit_camera());
-
-        let env_cfg = reconciler.scene().environment().cloned();
-        assert!(env_cfg.is_some());
-        if let Some(cfg) = env_cfg {
-            assert!((cfg.background_blur - 0.25).abs() < 1e-6);
-            assert!(Arc::ptr_eq(&cfg.map, &EnvPreset::StudioSoftbox.map()));
-        }
-        for preset in EnvPreset::ALL {
-            assert!(Arc::ptr_eq(&preset.map(), &preset.map()));
-            assert_eq!(preset.map().content_id(), preset.config().map.content_id());
-            assert!(!preset.label().is_empty());
+    fn retained_ten_thousand_static_meshes_and_three_moving_nodes_stay_ok_and_o1() {
+        struct BenchState {
+            phase: f32,
         }
 
-        // Advancing time and reading cx.time() marks uses_continuous_time() == true and forwards clock.
-        reconciler.advance_time(0.5);
-        reconciler.advance_time(0.25);
-        reconciler.reconcile_with(&(), |_, cx| {
-            let t = cx.time();
-            scene3d().child(
-                mesh3d(
-                    "orb",
-                    crate::SphereGeometry::new(0.5, 16),
+        const STATIC_COUNT: usize = 10_000;
+        const MOVING_COUNT: usize = 3;
+
+        let mut host = SceneHost::<BenchState>::new();
+        host.set_viewport_size(1280.0, 720.0);
+
+        let init_runs = Rc::new(Cell::new(0_usize));
+        let init_runs_c = Rc::clone(&init_runs);
+        host.init_with(|cx| {
+            init_runs_c.set(init_runs_c.get() + 1);
+            cx.set_environment_preset(EnvPreset::StudioSoftbox)
+                .set_skybox_blur(0.25);
+            cx.orbit(Vec3::ZERO, 12.0);
+            let box_geom = BoxGeometry::cube(0.2);
+            let mat = StandardMaterial::obsidian();
+            for i in 0..STATIC_COUNT {
+                let x = (i % 100) as f32 * 0.5;
+                let z = (i / 100) as f32 * 0.5;
+                cx.upsert_mesh(("static", i), box_geom.clone(), mat)
+                    .set_xyz(x, 0.0, z);
+            }
+            for i in 0..MOVING_COUNT {
+                cx.upsert_mesh(
+                    ("mover", i),
+                    SphereGeometry::new(0.4, 16),
                     StandardMaterial::gold(),
                 )
-                .xyz(0.0, t, 0.0),
-            )
+                .set_xyz(i as f32 * 2.0, 1.0, 0.0);
+            }
         });
-        assert!(reconciler.uses_continuous_time());
-        assert!((reconciler.time() - 0.75).abs() < 1e-6);
-        assert!((reconciler.scene().time - 0.75).abs() < 1e-6);
+
+        assert_eq!(init_runs.get(), 1);
+        assert_eq!(host.scene().meshes().len(), STATIC_COUNT + MOVING_COUNT);
+        assert!(!host.uses_continuous_time());
+        assert!(!host.observes_hover());
+
+        // Capture exact NodeIds & transforms of sampled static meshes before sync frames.
+        let static_0 = host.node_id(("static", 0_usize)).expect("static 0");
+        let static_mid = host.node_id(("static", 5_000_usize)).expect("static 5000");
+        let static_last = host
+            .node_id(("static", STATIC_COUNT - 1))
+            .expect("static last");
+        let static_mid_pos = host.scene().world_position(static_mid);
+
+        // Run 20 O(k) sync frames updating ONLY the 3 moving nodes in place.
+        let mut state = BenchState { phase: 0.0 };
+        for step in 1..=20 {
+            state.phase = step as f32 * 0.25;
+            host.sync_with(&state, |s, cx| {
+                for i in 0..MOVING_COUNT {
+                    if let Some(mut m) = cx.node(("mover", i)) {
+                        m.set_xyz(i as f32 * 2.0, 1.0 + s.phase, 0.0)
+                            .set_outlined(i == 1);
+                    }
+                }
+            });
+        }
+
+        // Static meshes were never recreated, removed, or moved, and total node count stayed exact.
+        assert_eq!(init_runs.get(), 1);
+        assert_eq!(host.scene().meshes().len(), STATIC_COUNT + MOVING_COUNT);
+        assert_eq!(host.node_id(("static", 0_usize)), Some(static_0));
+        assert_eq!(host.node_id(("static", 5_000_usize)), Some(static_mid));
+        assert_eq!(
+            host.node_id(("static", STATIC_COUNT - 1)),
+            Some(static_last)
+        );
+        assert_eq!(host.scene().world_position(static_mid), static_mid_pos);
+
+        let mover1 = host.node_id(("mover", 1_usize)).expect("mover 1");
+        assert!(
+            host.scene()
+                .world_position(mover1)
+                .distance(Vec3::new(2.0, 6.0, 0.0))
+                < 1e-5
+        );
+        assert!(host.scene().is_outlined(mover1));
+
+        // Pure camera orbit override updates camera without touching any scene nodes.
+        let orbited_cam = OrbitSpec::new(Vec3::ZERO, 14.0)
+            .with_angles(1.1, 0.4)
+            .to_camera_view()
+            .resolve(host.aspect());
+        host.set_camera_override(Some(orbited_cam));
+        assert_eq!(host.camera(), orbited_cam);
+        assert_eq!(host.scene().meshes().len(), STATIC_COUNT + MOVING_COUNT);
     }
 
     #[test]
-    fn vat_mesh3d_reconciles_picks_and_dynamic_texture_replaces_in_place() {
+    fn remove_node_cleans_up_descendant_keys_and_clear_resets_scene() {
+        let mut scene = Scene::new().with_environment_preset(EnvPreset::Nebula);
+        scene.set_skybox_blur(0.4);
+        assert!(
+            scene
+                .environment()
+                .is_some_and(|e| (e.background_blur - 0.4).abs() < 1e-6)
+        );
+
+        let rig_id = scene
+            .upsert_group(
+                "rig",
+                Transform::from_xyz(10.0, 2.0, 0.0).with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+            )
+            .id();
+        let child_id = scene
+            .upsert_mesh_in(
+                "rig",
+                "child-box",
+                BoxGeometry::cube(1.0),
+                StandardMaterial::gold(),
+            )
+            .set_xyz(3.0, 0.0, 0.0)
+            .id();
+        assert!(
+            scene
+                .world_position(child_id)
+                .distance(Vec3::new(10.0, 2.0, -3.0))
+                < 1e-4
+        );
+        assert_eq!(
+            scene.ancestor_keys(child_id),
+            vec![Key3d::from("child-box"), Key3d::from("rig")]
+        );
+
+        // Removing parent group removes descendant mesh and cleans up both keys!
+        assert!(scene.remove_node(rig_id));
+        assert_eq!(scene.node_id_of("rig"), None);
+        assert_eq!(scene.node_id_of("child-box"), None);
+        assert_eq!(scene.key_of(child_id), None);
+        assert!(scene.meshes().is_empty());
+        assert!(scene.graph().is_empty());
+
+        // Re-populate and verify Scene::clear cleans up all keys and nodes.
+        scene.upsert_mesh("a", BoxGeometry::cube(1.0), StandardMaterial::chrome());
+        scene.upsert_mesh("b", SphereGeometry::new(0.5, 16), StandardMaterial::gold());
+        assert_eq!(scene.key_count(), 2);
+        scene.clear();
+        assert_eq!(scene.key_count(), 0);
+        assert_eq!(scene.node_id_of("a"), None);
+        assert!(scene.meshes().is_empty());
+        assert!(scene.graph().is_empty());
+    }
+
+    #[test]
+    fn vat_mesh_upsert_setters_and_dynamic_texture_replace_in_place() {
         use crate::geometry_video::{GeometryVideo, GeometryVideoConfig};
 
         let frame: Vec<Vec3> = (0..16)
@@ -2399,80 +1557,50 @@ mod tests {
             GeometryVideo::encode(4, 4, &[frame], GeometryVideoConfig::new()).expect("video"),
         );
 
-        #[derive(Default)]
-        struct BannerState {
-            selected: bool,
-            cutoff: f32,
+        let mut host = SceneHost::<f32>::new();
+        host.set_viewport_size(800.0, 600.0);
+        host.init_with(|cx| {
+            cx.perspective_look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.75);
+            cx.upsert_vat_mesh("cloth", Arc::clone(&video), StandardMaterial::gold());
+        });
+
+        let mut first_tex = None;
+        for step in 0..3 {
+            let cutoff = 0.25 + step as f32 * 0.35;
+            host.advance_time(0.1);
+            host.sync_with(&cutoff, |&cut, cx| {
+                let t = cx.time();
+                let preview = cx.dynamic_texture("pip", video.decode_rgb_preview_texture(t, cut));
+                if let Some(prev) = first_tex {
+                    assert_eq!(preview, prev, "dynamic_texture must reuse one TextureId");
+                }
+                first_tex = Some(preview);
+                if let Some(mut cloth) = cx.node("cloth") {
+                    cloth
+                        .set_vat_time(t)
+                        .set_vat_frequency_cutoff(cut)
+                        .set_vat_subdivision(3)
+                        .set_outlined(true);
+                }
+            });
         }
 
-        let mut state = BannerState {
-            selected: false,
-            cutoff: 1.0,
-        };
-        let mut reconciler = SceneReconciler::<BannerState>::new();
-        reconciler.set_viewport_size(800.0, 600.0);
-
-        let vid = Arc::clone(&video);
-        reconciler.reconcile_with(&state, |s, cx| {
-            let pip = cx.dynamic_texture("pip", vid.decode_rgb_preview_texture(0.0, s.cutoff));
-            scene3d()
-                .perspective_look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.7)
-                .child(
-                    vat_mesh3d(
-                        "banner",
-                        Arc::clone(&vid),
-                        StandardMaterial::gold().with_albedo_map(pip),
-                    )
-                    .time(0.0)
-                    .frequency_cutoff(s.cutoff)
-                    .subdivision(3)
-                    .outlined(s.selected)
-                    .on_click(|st: &mut BannerState, _| st.selected = true),
-                )
-        });
-        let banner_node = reconciler
-            .node_id(&Key3d::from("banner"))
-            .expect("banner node");
-        assert_eq!(reconciler.scene().textures().len(), 1);
-        assert_eq!(reconciler.scene().vat_meshes().len(), 1);
-        assert_eq!(reconciler.scene().vat_meshes()[0].subdivision, 3);
-
-        // Clicking center of viewport hits the reconciled vat_mesh3d surface!
+        assert!(host.uses_continuous_time());
+        assert_eq!(host.scene().textures().len(), 1);
+        assert_eq!(host.scene().vat_meshes().len(), 1);
+        let entry = &host.scene().vat_meshes()[0];
+        assert_eq!(entry.subdivision, 3);
+        assert!(entry.outlined);
+        assert!(matches!(
+            entry.source,
+            VatSource::Video {
+                frequency_cutoff,
+                ..
+            } if (frequency_cutoff - 0.95).abs() < 1e-4
+        ));
         assert_eq!(
-            reconciler.click(&mut state, 400.0, 300.0),
-            Some(Key3d::from("banner"))
+            host.click(&mut 1.0, 400.0, 300.0),
+            Some(Key3d::from("cloth"))
         );
-        assert!(state.selected);
-
-        // Updating cutoff and re-reconciling preserves NodeId and replaces dynamic_texture in place!
-        state.cutoff = 0.25;
-        let vid2 = Arc::clone(&video);
-        reconciler.reconcile_with(&state, |s, cx| {
-            let pip = cx.dynamic_texture("pip", vid2.decode_rgb_preview_texture(0.0, s.cutoff));
-            scene3d()
-                .perspective_look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.7)
-                .child(
-                    vat_mesh3d(
-                        "banner",
-                        Arc::clone(&vid2),
-                        StandardMaterial::gold().with_albedo_map(pip),
-                    )
-                    .time(0.1)
-                    .frequency_cutoff(s.cutoff)
-                    .subdivision(4)
-                    .outlined(s.selected),
-                )
-        });
-        assert_eq!(
-            reconciler.node_id(&Key3d::from("banner")),
-            Some(banner_node)
-        );
-        assert_eq!(
-            reconciler.scene().textures().len(),
-            1,
-            "dynamic_texture must reuse its single TextureId slot across frames"
-        );
-        assert!(reconciler.scene().is_outlined(banner_node));
-        assert_eq!(reconciler.scene().vat_meshes()[0].subdivision, 4);
     }
 }

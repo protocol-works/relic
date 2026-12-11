@@ -13,10 +13,15 @@ pub enum FillRule {
     /// contours are not supported.
     #[default]
     EvenOdd,
-    /// Winding direction decides, as in TrueType glyphs and SVG's default fill: contours wound
-    /// like the largest contour are solid, and contours wound the other way are holes of the
-    /// smallest solid enclosing them. Solid contours may overlap each other — each becomes its
-    /// own shape, and together they cover the union.
+    /// Winding direction decides, as in TrueType glyphs: contours wound like the largest contour
+    /// are solid, and contours wound the other way are holes of the smallest solid enclosing
+    /// them. Solid contours may overlap each other — each becomes its own shape, and together
+    /// they cover the union.
+    ///
+    /// This matches the non-zero winding rule for outlines drawn the way font tools emit them
+    /// (every hole wound against the solid around it). It is not a general non-zero fill: a
+    /// reverse-wound contour nested inside another reverse-wound contour stays a hole, where
+    /// strict winding arithmetic would fill it.
     NonZero,
 }
 

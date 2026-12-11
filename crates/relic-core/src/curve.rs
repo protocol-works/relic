@@ -162,7 +162,13 @@ pub trait Curve<V: CurvePoint>: Debug + Send + Sync {
         divisions.max(1)
     }
 
-    /// `divisions + 1` points at equal steps of the curve parameter `t`.
+    /// The curve flattened into a polyline with `divisions` chords per curved segment.
+    ///
+    /// A single curve yields `divisions + 1` points at equal steps of `t`. Composite curves
+    /// ([`CurvePath`], [`crate::Path2D`]) flatten every segment at its own [`Self::resolution`]
+    /// and merge coincident joints, so they yield at most `self.resolution(divisions) + 1`
+    /// points (a straight segment contributes only its end points). Use [`Self::spaced_points`]
+    /// when the count has to be exact.
     fn points(&self, divisions: u32) -> Vec<V> {
         let divisions = divisions.max(1);
         (0..=divisions)

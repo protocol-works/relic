@@ -5,8 +5,8 @@ mod shapes;
 
 use relic_core::glam::{Quat, Vec3};
 use relic_core::{
-    Bevel, ExtrudeGeometry, ExtrudeOptions, Geometry, LatheGeometry, Mesh, NodeId, Scene, Shape2D,
-    StandardMaterial, TubeGeometry,
+    Bevel, ExtrudeGeometry, ExtrudeOptions, Geometry, LatheGeometry, LatheOptions, Mesh, NodeId,
+    Scene, Shape2D, StandardMaterial, SweepOptions, TubeGeometry, TubeOptions,
 };
 
 use super::{Control, ControlInput, FeatureInfo, FeatureScene, Readout, stage};
@@ -151,15 +151,18 @@ impl Solid {
             // A profile spun around the Y axis, hollow bowl included.
             Self::Goblet => LatheGeometry::new(
                 &shapes::goblet_profile(detail.pick([5, 12, 20])),
-                detail.pick([14, 40, 72]),
+                &LatheOptions::new(detail.pick([14, 40, 72])),
             ),
             // A closed tube on twist-free frames.
             Self::Trefoil => TubeGeometry::new(
                 &shapes::TrefoilKnot { scale: 0.27 },
-                detail.pick([60, 140, 240]),
-                0.085,
-                detail.pick([6, 10, 16]),
-                true,
+                &TubeOptions {
+                    tubular_segments: detail.pick([60, 140, 240]),
+                    radius: 0.085,
+                    radial_segments: detail.pick([6, 10, 16]),
+                    closed: true,
+                    ..TubeOptions::default()
+                },
             ),
             Self::Heart => ExtrudeGeometry::new(
                 &shapes::heart_shape(),
@@ -169,10 +172,11 @@ impl Solid {
             Self::Rail => ExtrudeGeometry::along(
                 &Shape2D::rounded_rect(0.34, 0.12, 0.05),
                 &shapes::rail_spine(),
-                false,
-                &ExtrudeOptions::default()
-                    .with_steps(detail.pick([24, 64, 120]))
-                    .with_curve_segments(detail.pick([2, 4, 6])),
+                &SweepOptions {
+                    steps: detail.pick([24, 64, 120]),
+                    curve_segments: detail.pick([2, 4, 6]),
+                    ..SweepOptions::default()
+                },
             ),
         }
     }
@@ -330,7 +334,7 @@ impl FeatureScene for ProceduralGeometry {
             ("bevel", ControlInput::Choice(index)) if index < BevelStyle::ALL.len() => {
                 recipe.bevel = BevelStyle::ALL[index];
             }
-            ("depth", ControlInput::Slider(value)) => {
+            ("depth", ControlInput::Slider(value)) if value.is_finite() => {
                 self.depth = value.clamp(DEPTH_RANGE.0, DEPTH_RANGE.1);
                 recipe.depth = snap_depth(self.depth);
             }

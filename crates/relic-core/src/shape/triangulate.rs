@@ -10,6 +10,20 @@
 //! input edge then appears as exactly one triangle edge, so extruded walls weld to their caps
 //! without T-junctions.
 //!
+//! Cost: compact outlines clip in close to linear time, and every hole adds one pass over the
+//! outer ring for its bridge (a square plate with 3 600 triangular holes takes about a second
+//! in a release build). Outlines that wind around themselves cost more the tighter they are
+//! wound, because few of their corners are ears at any one time: a spiral band of 20 000 points
+//! takes well under a second with up to 50 turns but over half a minute with 200.
+//!
+//! A ring no ear can be clipped from is split along a diagonal, found by trying pairs of its
+//! vertices, and each half is clipped in turn. Nothing bounds that search. On a ring that
+//! crosses itself all over it is cubic: about a third of a second for 1 200 points, 18 seconds
+//! for 5 000, over a minute for 8 000. A ring that touches itself at many vertices (shapes
+//! joined corner to corner and drawn as one outline) is split once per shared vertex, each
+//! split one call deeper than the last: 1 000 unit squares take about 3 seconds, 2 000 half a
+//! minute, and 3 000 overflow a 2 MB thread stack.
+//!
 //! All predicates run in `f64` over a doubly linked ring of nodes stored in one arena `Vec`.
 
 use glam::Vec2;
@@ -82,7 +96,21 @@ impl Grid {
 ///
 /// Returns counter-clockwise triangles (in a `+Y`-up plane) indexing the flattened point list
 /// `contour ++ holes[0] ++ holes[1] ++ …`. Ring winding is detected automatically, so rings may
-/// be supplied in either orientation. Rings with fewer than three points contribute nothing.
+/// be supplied in either orientation. A contour with fewer than three points yields nothing. A
+/// hole with fewer than three points encloses nothing and is not supported: its points may or
+/// may not come out as triangle corners.
+///
+/// Rings are expected not to cross or touch themselves or each other. Such input is still
+/// triangulated best-effort, but without a guarantee that every part is covered or that
+/// triangles do not overlap, and nothing bounds the work it takes. In a release build a ring
+/// that crosses itself all over takes about a third of a second at 1 200 points and over a
+/// minute at 8 000. Shapes joined corner to corner and drawn as one ring take about 3 seconds
+/// for 1 000 unit squares, half a minute for 2 000, and recurse once per shared corner, so
+/// 3 000 overflow a 2 MB thread stack: draw them as separate outlines.
+///
+/// Well-formed outlines take close to linear time unless they wind tightly around themselves
+/// (a spiral band of 20 000 points and 200 turns needs over half a minute). Triangulate large
+/// or untrusted outlines off the frame loop.
 pub fn triangulate_polygon(contour: &[Vec2], holes: &[Vec<Vec2>]) -> Vec<[u32; 3]> {
     let point_count = contour.len() + holes.iter().map(Vec::len).sum::<usize>();
     let mut earcut = Earcut {

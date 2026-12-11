@@ -4,6 +4,7 @@ use glam::{Mat3, Quat, Vec2, Vec3};
 use relic_core::Camera;
 
 use super::arcball::unit;
+use super::step_dt;
 
 /// Largest pitch, in radians, the camera may reach in upright mode.
 const UPRIGHT_PITCH_LIMIT: f32 = 1.5;
@@ -117,9 +118,11 @@ impl FlyControls {
     /// Advances the camera by `dt` seconds under `input`.
     ///
     /// Velocity eases toward the commanded velocity exponentially and position is integrated in
-    /// closed form, so for steady input the path does not depend on how `dt` is subdivided.
+    /// closed form, so under steady thrust with no look or roll input the path does not depend on
+    /// how `dt` is subdivided. Turning is applied once at the start of each step, so a turning
+    /// path does depend on the step size. A `dt` that is negative or not finite is skipped.
     pub fn step(&mut self, input: &FlyInput, dt: f32) {
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let dt = step_dt(dt);
         self.turn(input, dt);
 
         let thrust = Vec3::new(input.thrust.x, input.thrust.y, -input.thrust.z);

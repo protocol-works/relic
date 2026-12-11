@@ -27,7 +27,7 @@ use relic_core::color::srgb_to_linear;
 use relic_core::math::hash;
 use relic_core::{
     AmbientLight, BoxGeometry, DirectionalLight, GaussianSplat, GaussianSplatCloud, Mesh,
-    PerspectiveCamera, PlyAsset, PlyFormat, PointsMaterial, Scene, SplatDepthSorter,
+    PerspectiveCamera, PlyAsset, PlyError, PlyFormat, PointsMaterial, Scene, SplatDepthSorter,
     StandardMaterial, parse_ply, parse_ply_header, parse_ply_splats, parse_splat,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
@@ -287,8 +287,13 @@ fn file_scene(
     aspect: f32,
 ) -> Result<(Scene, PerspectiveCamera), Box<dyn Error>> {
     let bytes = std::fs::read(path)?;
-    let is_ply = bytes.starts_with(b"ply");
-    let is_splat = !is_ply || parse_ply_header(&bytes)?.is_gaussian_splat();
+    // Anything without the PLY magic line is taken as `.splat` records.
+    let header = match parse_ply_header(&bytes) {
+        Err(PlyError::InvalidMagic) => None,
+        header => Some(header?),
+    };
+    let is_ply = header.is_some();
+    let is_splat = header.is_none_or(|header| header.is_gaussian_splat());
     let mut scene = studio();
 
     if is_splat {

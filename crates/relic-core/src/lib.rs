@@ -19,7 +19,7 @@
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
 //! * [`TransformControls`] / [`DecalGeometry`] / [`BoxHelper`] / [`SkeletonHelper`] / [`LightHelper`] / [`BvhHelper`] / [`AnchorProjection`] — interactive 3D gizmos, BVH-projected surface decals, debug helpers, and depth-tested 3D-to-2D UI anchors.
-//! * [`SceneReconciler`] / [`SceneView`] / [`Node3d`] / [`Cx3d`] / [`Key3d`] — Rune-style declarative 3D view tree, keyed memoization, and pointer event dispatch.
+//! * [`SceneHost`] / [`Cx3d`] / [`NodeMut`] / [`Key3d`] / [`HitEvent`] — zero-allocation retained keyed-scene lifecycle, `O(1)` memoization, epoch-scoped pruning, and key-delegated pointer event dispatch.
 //! * [`color`] and [`math`] — sRGB ↔ linear helpers, easing, and deterministic hashing.
 //!
 //! ```
@@ -67,6 +67,7 @@ pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
 pub mod gltf_export;
+mod gltf_image;
 mod gltf_material;
 pub mod helpers;
 pub mod lod;
@@ -116,17 +117,19 @@ pub use environment::{
     parse_hdr, write_hdr,
 };
 pub use extrude::{
-    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, extrude_along_mesh, extrude_mesh,
+    Bevel, DEFAULT_CREASE_ANGLE, ExtrudeGeometry, ExtrudeOptions, SweepOptions, extrude_along_mesh,
+    extrude_mesh,
 };
-pub use font::{Font, FontError, GlyphOutline, GlyphPoint, load_font_from_path};
+pub use font::{Font, FontError, GlyphId, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
     cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
 };
 pub use geometry_video::{
-    GeometryVideo, GeometryVideoConfig, GeometryVideoError, dct2_orthonormal, idct2_orthonormal,
-    pack_vat_position_texture, unpack_vat_position_texture, vat_carrier_mesh,
+    GeometryVideo, GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError,
+    dct2_orthonormal, idct2_orthonormal, pack_vat_position_texture, unpack_vat_position_texture,
+    vat_carrier_mesh,
 };
 pub use gizmo::{
     GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GizmoAxis,
@@ -152,8 +155,8 @@ pub use raycast::{
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use shape::{
-    DEFAULT_CURVE_SEGMENTS, FillRule, Path2D, Shape2D, ShapeGeometry, ShapePoints, shape_mesh,
-    triangulate_polygon,
+    DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
+    ShapePoints, shape_mesh, triangulate_polygon,
 };
 pub use skin::{
     MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
@@ -163,22 +166,24 @@ pub use splat::{
     GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
     load_splats_from_path, parse_ply_splats, parse_splat,
 };
-pub use sweep::{LatheGeometry, TubeGeometry, lathe_mesh, tube_mesh};
+pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
-    SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextOptions, sdf_text_mesh,
-    text_mesh,
+    SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,
+    sdf_text_mesh, text_mesh,
 };
-pub use texture::{Texture2D, TextureFilter, TextureId, TextureWrap};
+pub use texture::{
+    MAX_ANISOTROPY, Texture2D, TextureFilter, TextureId, TextureWrap, full_mip_level_count,
+    mip_extent,
+};
 pub use view::{
-    CameraView, Cx3d, El3d, HitEvent, Key3d, Node3d, OrbitSpec, SceneReconciler, SceneView,
-    group3d, lines3d, lod3d, mesh3d, point_light3d, points3d, scene3d, shader_mesh3d, spot_light3d,
-    sprite3d, vat_mesh3d,
+    BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
+    OrbitSpec, PointerOutcome, SceneHost,
 };
 pub use world::{
-    AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, Points,
-    PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry,
-    VatSource,
+    AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, NodeMut,
+    Points, PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh,
+    VatMeshEntry, VatSource,
 };
 
 /// Re-export of the math library used throughout Relic's public API.

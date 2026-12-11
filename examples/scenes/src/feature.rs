@@ -165,7 +165,9 @@ pub struct Control {
     pub id: &'static str,
     /// Display label.
     pub label: &'static str,
-    /// One short line saying what the control does (may be empty).
+    /// One short line saying what the control does (may be empty). `rune-embed` shows it under
+    /// toggles and choices and as the placeholder of a text field; sliders and buttons are drawn
+    /// without it.
     pub hint: &'static str,
     /// Input kind and current value.
     pub kind: ControlKind,
@@ -213,7 +215,7 @@ impl Control {
         }
     }
 
-    /// Adds a one-line explanation shown with the control.
+    /// Adds a one-line explanation. `rune-embed` shows it for toggles, choices and text fields.
     #[must_use]
     pub const fn with_hint(mut self, hint: &'static str) -> Self {
         self.hint = hint;
@@ -425,8 +427,9 @@ pub trait FeatureScene {
         Vec::new()
     }
 
-    /// Applies `input` to the control named `control`. Unknown names and mismatched input kinds
-    /// are ignored; out-of-range values are clamped.
+    /// Applies `input` to the control named `control`. Unknown names, mismatched input kinds,
+    /// non-finite slider values and choice indices past the last option are ignored; slider
+    /// values outside the declared range are clamped to it.
     fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         let _ = (control, input);
     }
@@ -614,6 +617,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A host draws controls straight from the declaration, so a scene must not declare one the
+    /// host cannot draw: an empty or inverted slider range, a value outside it, a choice with no
+    /// options.
+    #[test]
+    fn every_declared_control_is_well_formed() {
+        let deck = FeatureDeck::new();
+        for id in FeatureId::all() {
+            let title = id.info().title;
+            for control in deck.get(id).controls() {
+                let name = control.id;
+                assert!(!name.is_empty() && !control.label.is_empty(), "{title}");
+                match control.kind {
+                    ControlKind::Slider { value, min, max } => {
+                        assert!(
+                            value.is_finite() && min.is_finite() && max.is_finite(),
+                            "{title}: {name} has a non-finite value or range"
+                        );
+                        assert!(min < max, "{title}: {name} has an empty or inverted range");
+                        assert!(
+                            (min..=max).contains(&value),
+                            "{title}: {name} starts at {value}, outside {min}..={max}"
+                        );
+                    }
+                    ControlKind::Choice { options, selected } => {
+                        assert!(!options.is_empty(), "{title}: {name} has no options");
+                        assert!(
+                            selected < options.len(),
+                            "{title}: {name} selects option {selected} of {}",
+                            options.len()
+                        );
+                    }
+                    ControlKind::Toggle { .. }
+                    | ControlKind::Action
+                    | ControlKind::Text { .. }
+                    | ControlKind::OpenFile { .. }
+                    | ControlKind::SaveFile => {}
+                }
+            }
+        }
+    }
+
+    /// The `apply` contract for input a host did not sanitize: sliders clamp to their declared
+    /// range, and non-finite values and choices past the last option change nothing.
+    #[test]
+    fn out_of_range_and_non_finite_inputs_never_leave_the_declared_range() {
+        let mut deck = FeatureDeck::new();
+        for id in FeatureId::all() {
+            let title = id.info().title;
+            for control in deck.get(id).controls() {
+                let name = control.id;
+                match control.kind {
+                    ControlKind::Slider { min, max, .. } => {
+                        for (sent, expected) in [(min - 1.0, min), (max + 1.0, max)] {
+                            deck.get_mut(id).apply(name, ControlInput::Slider(sent));
+                            assert_eq!(
+                                slider_value(&deck, id, name),
+                                expected,
+                                "{title}: {name} did not clamp {sent}"
+                            );
+                        }
+                        for sent in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                            deck.get_mut(id).apply(name, ControlInput::Slider(sent));
+                            assert_eq!(
+                                slider_value(&deck, id, name),
+                                max,
+                                "{title}: {name} accepted {sent}"
+                            );
+                        }
+                    }
+                    ControlKind::Choice { options, .. } => {
+                        let before = deck.get(id).controls();
+                        deck.get_mut(id)
+                            .apply(name, ControlInput::Choice(options.len()));
+                        deck.get_mut(id)
+                            .apply(name, ControlInput::Choice(usize::MAX));
+                        assert_eq!(deck.get(id).controls(), before, "{title}: {name}");
+                    }
+                    ControlKind::Toggle { .. }
+                    | ControlKind::Action
+                    | ControlKind::Text { .. }
+                    | ControlKind::OpenFile { .. }
+                    | ControlKind::SaveFile => {}
+                }
+            }
+        }
+    }
+
+    fn slider_value(deck: &FeatureDeck, id: FeatureId, name: &str) -> f32 {
+        deck.get(id)
+            .controls()
+            .into_iter()
+            .find_map(|c| match c.kind {
+                ControlKind::Slider { value, .. } if c.id == name => Some(value),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no slider {name}"))
     }
 
     #[test]

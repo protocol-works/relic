@@ -50,7 +50,7 @@ use crate::raycast::Aabb;
 use crate::world::{Points, PointsMaterial};
 
 pub(crate) use body::{BodyReader, Want};
-pub(crate) use header::parse_header;
+pub(crate) use header::{has_magic, parse_header};
 
 /// Error returned when reading a `.ply` or `.splat` file fails.
 #[derive(Clone, Debug, PartialEq, Eq)]

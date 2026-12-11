@@ -325,6 +325,36 @@ fn path_commands_chain_into_one_outline() {
 }
 
 #[test]
+fn moving_the_pen_after_drawing_keeps_the_outline_connected() {
+    // A path is one outline, so a later `move_to` draws: flattening, length, and sampling must
+    // all agree on where the outline runs.
+    let path = Path2D::new()
+        .move_to(Vec2::ZERO)
+        .line_to(Vec2::X)
+        .move_to(Vec2::new(1.0, 3.0))
+        .line_to(Vec2::new(5.0, 3.0));
+    assert_eq!(path.curve_path().len(), 3);
+    assert_eq!(
+        path.flatten(1),
+        [
+            Vec2::ZERO,
+            Vec2::X,
+            Vec2::new(1.0, 3.0),
+            Vec2::new(5.0, 3.0)
+        ]
+    );
+    assert_close(path.length(), 1.0 + 3.0 + 4.0, 1e-5);
+    assert!((path.point_at(0.5) - Vec2::new(1.0, 3.0)).length() < 1e-4);
+
+    // Before anything is drawn it only places the pen.
+    let start = Path2D::new()
+        .move_to(Vec2::ONE)
+        .move_to(Vec2::new(2.0, 0.0));
+    assert!(start.is_empty());
+    assert_eq!(start.cursor(), Vec2::new(2.0, 0.0));
+}
+
+#[test]
 fn arcs_join_the_pen_with_a_straight_segment() {
     let path = Path2D::new()
         .move_to(Vec2::ZERO)
@@ -419,11 +449,86 @@ fn shape_mesh_is_flat_front_facing_and_respects_holes() {
 
 #[test]
 fn shape_mesh_decimates_to_fit_u16_indices() {
-    let dense = Shape2D::circle(1.0);
-    let mesh = shape_mesh(&dense, 60_000);
+    let ring: Vec<Vec2> = (0..100_000)
+        .map(|i| Vec2::from_angle(i as f32 / 100_000.0 * TAU))
+        .collect();
+    let mesh = shape_mesh(&Shape2D::from_points(&ring), 1);
     assert!(mesh.vertices.len() <= usize::from(u16::MAX));
     assert!(mesh.vertices.len() > 20_000);
     assert_close(surface_area(&mesh), PI, 1e-3);
+}
+
+#[test]
+fn oversized_resolution_requests_are_clamped() {
+    // Unclamped, these would try to allocate billions of points (or overflow the corner count).
+    let circle = Shape2D::circle(1.0);
+    let clamped = circle.extract_points(MAX_CURVE_SEGMENTS);
+    assert_eq!(circle.extract_points(u32::MAX), clamped);
+    assert!(clamped.point_count() <= 2 * MAX_CURVE_SEGMENTS as usize);
+    assert_eq!(
+        circle.outline().flatten(u32::MAX),
+        circle.outline().flatten(MAX_CURVE_SEGMENTS)
+    );
+
+    let star = Shape2D::star(1.0, 0.5, u32::MAX).extract_points(1);
+    assert_eq!(star.point_count(), 65_534);
+    let polygon = Shape2D::regular_polygon(1.0, u32::MAX).extract_points(1);
+    assert_eq!(polygon.point_count(), 65_535);
+}
+
+#[test]
+fn decimation_drops_the_smallest_holes_once_no_ring_can_spare_a_point() {
+    // Square holes cannot be thinned (half a square is a line), so the only way to shed points
+    // is to give up holes, smallest first.
+    let mut plate = Shape2D::rect(10.0, 4.0);
+    for (x, side) in [(-3.0, 0.5), (-1.0, 2.0), (1.0, 1.0), (3.0, 1.5)] {
+        plate.add_hole(Path2D::rect(Vec2::new(x, 0.0), Vec2::splat(side)));
+    }
+    let mut points = plate.extract_points(1);
+    assert_eq!(points.point_count(), 20);
+
+    points.decimate_to(13);
+    assert_eq!(points.contour().len(), 4);
+    let mut kept: Vec<f32> = points
+        .holes()
+        .iter()
+        .map(|hole| -ring_signed_area(hole) as f32)
+        .collect();
+    kept.sort_by(f32::total_cmp);
+    assert_eq!(kept, [2.25, 4.0], "the two largest holes survive");
+    assert_exact_cover(&points);
+
+    points.decimate_to(0);
+    assert_eq!(
+        points.point_count(),
+        4,
+        "the contour itself is never dropped"
+    );
+}
+
+#[test]
+fn decimation_drops_small_holes_rather_than_coarsen_the_few_detailed_ones() {
+    // Ten small square holes and one large round one. Most hole points are in the squares,
+    // which cannot be thinned, so the points have to come from dropping squares: grinding the
+    // one round hole down would change its shape for the sake of a handful of points.
+    let mut plate = Shape2D::rect(30.0, 4.0);
+    plate.add_hole(Path2D::circle(Vec2::new(-13.0, 0.0), 1.0));
+    for i in 0..10 {
+        let center = Vec2::new(-9.0 + 2.0 * i as f32, 0.0);
+        plate.add_hole(Path2D::rect(center, Vec2::splat(0.5)));
+    }
+    let mut points = plate.extract_points(3);
+    let round = points.holes().iter().map(Vec::len).max().expect("holes");
+    assert!(
+        (6..40).contains(&round),
+        "the round hole has {round} points"
+    );
+
+    points.decimate_to(points.point_count() - 8);
+    assert_eq!(points.holes().len(), 9, "two squares are dropped");
+    assert_eq!(points.holes().iter().map(Vec::len).max(), Some(round));
+    assert_eq!(points.contour().len(), 4);
+    assert_exact_cover(&points);
 }
 
 #[test]

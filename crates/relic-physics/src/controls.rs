@@ -78,6 +78,43 @@ pub enum PointerEvent {
     Release,
 }
 
+impl PointerEvent {
+    /// Whether the event's cursor position, if it carries one, is finite. The rigs drop events
+    /// that fail this, so one bad sample from a host cannot poison a drag.
+    fn has_finite_cursor(self) -> bool {
+        match self {
+            Self::Press { cursor, .. } | Self::Move { cursor } => cursor.is_finite(),
+            Self::Release => true,
+        }
+    }
+}
+
+/// Smallest eye distance a rig allows, in world units.
+const MIN_DISTANCE: f32 = 1e-3;
+
+/// The time a rig advances by for a `step(dt)` call: `dt` when it is finite and positive,
+/// otherwise zero, so a bad frame time skips the step instead of poisoning the pose.
+fn step_dt(dt: f32) -> f32 {
+    if dt.is_finite() { dt.max(0.0) } else { 0.0 }
+}
+
+/// `limits` in ascending order with both ends inside `range`, which makes the result safe to
+/// pass to `f32::clamp` whatever a host wrote into a public limit field. A NaN bound counts as
+/// no bound on that side: it is replaced by the matching end of `range`.
+fn ordered_limits((a, b): (f32, f32), range: (f32, f32)) -> (f32, f32) {
+    let a = if a.is_nan() { range.0 } else { a };
+    let b = if b.is_nan() { range.1 } else { b };
+    (
+        a.min(b).clamp(range.0, range.1),
+        a.max(b).clamp(range.0, range.1),
+    )
+}
+
+/// Distance limits as [`ordered_limits`], never closer than [`MIN_DISTANCE`].
+fn distance_range(limits: (f32, f32)) -> (f32, f32) {
+    ordered_limits(limits, (MIN_DISTANCE, f32::INFINITY))
+}
+
 /// Near and far clip distances for a camera `distance` away from what it looks at.
 fn clip_planes(distance: f32) -> (f32, f32) {
     let d = distance.max(0.1);
