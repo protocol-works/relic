@@ -3,12 +3,15 @@
 use glam::{Vec2, Vec3};
 use relic_core::Camera;
 
-use super::{PointerButton, PointerEvent, clip_planes};
+use super::{PointerButton, PointerEvent, clip_planes, distance_range, ordered_limits, step_dt};
 use crate::{SpringValue, SpringVec3};
 
 /// Ground hits farther than this many camera distances away are ignored: near the horizon one
 /// pixel spans an unbounded stretch of ground.
 const MAX_REACH: f32 = 60.0;
+
+/// Pitch range, in radians, that keeps the eye above the ground and off the vertical.
+const PITCH_RANGE: (f32, f32) = (0.01, 1.56);
 
 /// Phase of a pointer drag on [`MapControls`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -88,9 +91,11 @@ pub struct MapControls {
     pub distance: SpringValue,
     /// Vertical field of view in radians.
     pub fov_y: f32,
-    /// Pitch limits `(min, max)` in radians; both stay strictly between `0` and `π/2`.
+    /// Pitch limits `(min, max)` in radians. Read in either order and kept inside `0.01..=1.56`,
+    /// so the eye stays above the ground and never looks exactly straight down.
     pub pitch_limits: (f32, f32),
-    /// Distance limits `(min, max)` in world units.
+    /// Distance limits `(min, max)` in world units. Read in either order, and never closer than
+    /// `1e-3`.
     pub distance_limits: (f32, f32),
     /// Radians turned per pixel of secondary drag.
     pub rotate_speed: f32,
@@ -119,9 +124,9 @@ impl MapControls {
     /// Sets the starting yaw and pitch in radians (pitch is clamped to the limits).
     #[must_use]
     pub fn with_yaw_pitch(mut self, yaw: f32, pitch: f32) -> Self {
+        let (lo, hi) = ordered_limits(self.pitch_limits, PITCH_RANGE);
         self.yaw.snap(yaw);
-        self.pitch
-            .snap(pitch.clamp(self.pitch_limits.0, self.pitch_limits.1));
+        self.pitch.snap(pitch.clamp(lo, hi));
         self
     }
 
@@ -133,11 +138,10 @@ impl MapControls {
     }
 
     /// Sets `(min, max)` pitch limits in radians, kept inside `0.01..=1.56` so the camera stays
-    /// above the ground and never looks exactly straight down.
+    /// above the ground and never looks exactly straight down. A NaN bound counts as no bound on that side.
     #[must_use]
     pub fn with_pitch_limits(mut self, min: f32, max: f32) -> Self {
-        let lo = min.min(max).clamp(0.01, 1.56);
-        let hi = min.max(max).clamp(0.01, 1.56);
+        let (lo, hi) = ordered_limits((min, max), PITCH_RANGE);
         self.pitch_limits = (lo, hi);
         self.pitch.snap(self.pitch.target.clamp(lo, hi));
         self
@@ -146,8 +150,7 @@ impl MapControls {
     /// Sets `(min, max)` distance limits in world units.
     #[must_use]
     pub fn with_distance_limits(mut self, min: f32, max: f32) -> Self {
-        let lo = min.min(max).max(1e-3);
-        let hi = min.max(max).max(lo);
+        let (lo, hi) = distance_range((min, max));
         self.distance_limits = (lo, hi);
         self.distance.snap(self.distance.target.clamp(lo, hi));
         self
@@ -172,8 +175,12 @@ impl MapControls {
         self.drag
     }
 
-    /// Feeds a pointer event. `viewport` is the viewport size in pixels.
+    /// Feeds a pointer event. `viewport` is the viewport size in pixels. An event whose cursor
+    /// is not finite is ignored.
     pub fn pointer(&mut self, event: PointerEvent, viewport: Vec2) {
+        if !event.has_finite_cursor() {
+            return;
+        }
         let (drag, effect) = self
             .drag
             .transition(event, |cursor| self.ground_point(cursor, viewport));
@@ -216,7 +223,7 @@ impl MapControls {
 
     /// Multiplies the distance by `factor`, clamped to [`Self::distance_limits`].
     pub fn zoom_by(&mut self, factor: f32) {
-        let (lo, hi) = self.distance_limits;
+        let (lo, hi) = distance_range(self.distance_limits);
         self.distance.target = (self.distance.target * factor.max(0.0)).clamp(lo, hi);
     }
 
@@ -230,13 +237,14 @@ impl MapControls {
 
     /// Adds `(d_yaw, d_pitch)` radians (pitch is clamped to [`Self::pitch_limits`]).
     pub fn rotate_by(&mut self, d_yaw: f32, d_pitch: f32) {
+        let (lo, hi) = ordered_limits(self.pitch_limits, PITCH_RANGE);
         self.yaw.target += d_yaw;
-        self.pitch.target =
-            (self.pitch.target + d_pitch).clamp(self.pitch_limits.0, self.pitch_limits.1);
+        self.pitch.target = (self.pitch.target + d_pitch).clamp(lo, hi);
     }
 
-    /// Advances the easing by `dt` seconds.
+    /// Advances the easing by `dt` seconds. A `dt` that is negative or not finite is skipped.
     pub fn step(&mut self, dt: f32) {
+        let dt = step_dt(dt);
         self.focus.step(dt);
         self.yaw.step(dt);
         self.pitch.step(dt);

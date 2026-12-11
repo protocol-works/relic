@@ -3,7 +3,7 @@
 use glam::{Quat, Vec2, Vec3};
 use relic_core::Camera;
 
-use super::{PointerButton, PointerEvent, clip_planes};
+use super::{PointerButton, PointerEvent, clip_planes, distance_range, step_dt};
 use crate::{SpringValue, SpringVec3};
 
 /// Phase of a pointer drag on [`ArcballControls`].
@@ -106,7 +106,8 @@ pub struct ArcballControls {
     pub distance: SpringValue,
     /// Vertical field of view in radians.
     pub fov_y: f32,
-    /// Distance limits `(min, max)` in world units.
+    /// Distance limits `(min, max)` in world units. Read in either order, and never closer than
+    /// `1e-3`.
     pub distance_limits: (f32, f32),
     /// How fast the orientation closes on its goal, per second (`0` turns easing off).
     pub responsiveness: f32,
@@ -157,8 +158,7 @@ impl ArcballControls {
     /// Sets `(min, max)` distance limits in world units.
     #[must_use]
     pub fn with_distance_limits(mut self, min: f32, max: f32) -> Self {
-        let lo = min.min(max).max(1e-3);
-        let hi = min.max(max).max(lo);
+        let (lo, hi) = distance_range((min, max));
         self.distance_limits = (lo, hi);
         self.distance.snap(self.distance.target.clamp(lo, hi));
         self
@@ -179,8 +179,12 @@ impl ArcballControls {
         self.drag
     }
 
-    /// Feeds a pointer event. `viewport` is the viewport size in pixels.
+    /// Feeds a pointer event. `viewport` is the viewport size in pixels. An event whose cursor
+    /// is not finite is ignored.
     pub fn pointer(&mut self, event: PointerEvent, viewport: Vec2) {
+        if !event.has_finite_cursor() {
+            return;
+        }
         let (drag, effect) = self.drag.transition(event, self.goal, viewport);
         self.drag = drag;
         match effect {
@@ -203,7 +207,7 @@ impl ArcballControls {
 
     /// Multiplies the distance by `factor`, clamped to [`Self::distance_limits`].
     pub fn zoom_by(&mut self, factor: f32) {
-        let (lo, hi) = self.distance_limits;
+        let (lo, hi) = distance_range(self.distance_limits);
         self.distance.target = (self.distance.target * factor.max(0.0)).clamp(lo, hi);
     }
 
@@ -216,25 +220,25 @@ impl ArcballControls {
         self.focus.target += offset;
     }
 
-    /// Advances the easing by `dt` seconds.
+    /// Advances the easing by `dt` seconds. A `dt` that is negative or not finite is skipped.
     pub fn step(&mut self, dt: f32) {
+        let dt = step_dt(dt);
         self.focus.step(dt);
         self.distance.step(dt);
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let blend = if self.responsiveness > 0.0 {
             1.0 - (-self.responsiveness * dt).exp()
         } else {
             1.0
         };
         self.orientation = unit(self.orientation.slerp(self.goal, blend));
-        if self.orientation.angle_between(self.goal) < 1e-4 {
+        if remaining_angle(self.orientation, self.goal) < 1e-4 {
             self.orientation = self.goal;
         }
     }
 
     /// Whether the camera has reached its goal pose within `eps`.
     pub fn is_settled(&self, eps: f32) -> bool {
-        self.orientation.angle_between(self.goal) <= eps
+        (self.orientation == self.goal || remaining_angle(self.orientation, self.goal) <= eps)
             && self.focus.is_settled(eps)
             && self.distance.is_settled(eps)
     }
@@ -257,6 +261,16 @@ impl ArcballControls {
             far,
         )
     }
+}
+
+/// Angle in radians of the rotation that takes `from` to `to`.
+///
+/// `Quat::angle_between` goes through `acos` of the dot product, which cannot tell angles below
+/// about `7e-4` from zero: two equal quaternions whose length rounds a hair under one read as that
+/// far apart. `atan2` of the delta's vector and scalar parts keeps full precision near zero.
+fn remaining_angle(from: Quat, to: Quat) -> f32 {
+    let delta = from.conjugate() * to;
+    2.0 * delta.xyz().length().atan2(delta.w.abs())
 }
 
 /// Normalizes `q`, falling back to the identity for a zero or non-finite quaternion.

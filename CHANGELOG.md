@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   direction, so it turns through the poles without locking; the point grabbed at press follows
   the cursor, with `roll_by`, view-plane pan, and clamped zoom.
 - `relic-physics` (`FlyControls`): free-flight camera driven by `FlyInput` thrust, look, roll, and
-  boost, with closed-form integration (the path does not depend on frame rate) and an upright
-  first-person mode (`with_upright`).
+  boost, with closed-form velocity and position integration (a straight path under steady thrust
+  does not depend on the step size) and an upright first-person mode (`with_upright`).
 - All three take plain `PointerEvent` / axis input, ease toward their goal, and report
   `is_settled` so hosts can stop redrawing. Drags are explicit `MapDrag` / `ArcballDrag` state
   machines. `relic-render` example `camera_rigs` renders a scripted tour of all three.

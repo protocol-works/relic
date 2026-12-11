@@ -33,7 +33,7 @@ fn settle_arcball(arcball: &mut ArcballControls) {
     for _ in 0..600 {
         arcball.step(1.0 / 60.0);
     }
-    assert!(arcball.is_settled(1e-3), "{arcball:?}");
+    assert!(arcball.is_settled(1e-4), "{arcball:?}");
 }
 
 /// Where `world` lands on screen for the settled camera, in pixels.
@@ -237,6 +237,167 @@ fn map_eases_to_its_goal_and_then_rests() {
     }
     assert!(map.is_settled(1e-4));
     assert!((map.yaw.value - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn map_is_unsettled_while_any_one_component_is_moving() {
+    // A host stops redrawing on `is_settled`, so each spring has to keep it awake on its own.
+    let rest = MapControls::new(Vec3::ZERO, 20.0);
+    assert!(rest.is_settled(1e-4));
+
+    let mut turning = rest;
+    turning.rotate_by(0.5, 0.0);
+    assert!(!turning.is_settled(1e-4), "yaw alone");
+
+    let mut tilting = rest;
+    tilting.rotate_by(0.0, 0.3);
+    assert!(!tilting.is_settled(1e-4), "pitch alone");
+
+    let mut zooming = rest;
+    zooming.zoom_by(0.5);
+    assert!(!zooming.is_settled(1e-4), "distance alone");
+
+    let mut panning = rest;
+    panning.pan_by(3.0, 0.0);
+    assert!(!panning.is_settled(1e-4), "focus alone");
+}
+
+#[test]
+fn map_ignores_ground_hits_beyond_its_reach() {
+    // Just under the horizon one pixel spans hundreds of units of ground; a pan or zoom anchored
+    // there would fling the view away.
+    let mut map = MapControls::new(Vec3::ZERO, 10.0).with_yaw_pitch(0.0, 0.25);
+    let near_horizon = Vec2::new(640.0, 128.0);
+    let ray = map
+        .camera(ASPECT)
+        .screen_ray(near_horizon.x, near_horizon.y, VIEWPORT.x, VIEWPORT.y);
+    let distance = ray
+        .intersect_plane(Vec3::Y, 0.0)
+        .expect("the cursor is below the horizon");
+    assert!(distance > 60.0 * 10.0, "hit {distance} units away");
+
+    assert_eq!(map.ground_point(near_horizon, VIEWPORT), None);
+    map.pointer(
+        press(PointerButton::Primary, near_horizon.x, near_horizon.y),
+        VIEWPORT,
+    );
+    assert_eq!(map.drag(), MapDrag::Idle, "nothing close enough to hold");
+    assert!(
+        map.ground_point(Vec2::new(640.0, 200.0), VIEWPORT)
+            .is_some()
+    );
+}
+
+#[test]
+fn map_starting_pitch_is_clamped_to_the_limits() {
+    let steep = MapControls::new(Vec3::ZERO, 10.0).with_yaw_pitch(0.0, 3.0);
+    assert!(
+        (steep.pitch.value - 1.5).abs() < 1e-6,
+        "{}",
+        steep.pitch.value
+    );
+
+    let flat = MapControls::new(Vec3::ZERO, 10.0).with_yaw_pitch(0.0, -1.0);
+    assert!(
+        (flat.pitch.value - 0.2).abs() < 1e-6,
+        "{}",
+        flat.pitch.value
+    );
+    assert!(flat.eye().y > 0.0, "the eye starts above the ground");
+}
+
+#[test]
+fn map_skips_time_steps_that_are_not_finite_and_positive() {
+    // One bad frame time from a host must not poison the pose for good.
+    let mut map = MapControls::new(Vec3::ZERO, 20.0);
+    map.rotate_by(0.4, 0.1);
+    map.zoom_by(0.5);
+    map.pan_by(2.0, 1.0);
+    let before = map;
+
+    for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+        map.step(dt);
+        assert_eq!(map, before, "step({dt}) changed the rig");
+    }
+    settle_map(&mut map);
+    assert!(map.camera(ASPECT).view_matrix().is_finite());
+}
+
+#[test]
+fn map_drops_pointer_events_with_a_non_finite_cursor() {
+    let mut map = MapControls::new(Vec3::ZERO, 20.0);
+    map.pointer(press(PointerButton::Secondary, 600.0, 300.0), VIEWPORT);
+    let rotating = MapDrag::Rotating {
+        last: Vec2::new(600.0, 300.0),
+    };
+
+    for bad in [f32::NAN, f32::INFINITY] {
+        map.pointer(move_to(bad, 300.0), VIEWPORT);
+        map.pointer(press(PointerButton::Primary, 640.0, bad), VIEWPORT);
+        assert_eq!(
+            map.drag(),
+            rotating,
+            "the drag carries on from the last good cursor"
+        );
+        assert!(map.yaw.target.is_finite() && map.pitch.target.is_finite());
+    }
+
+    map.pointer(move_to(500.0, 300.0), VIEWPORT);
+    assert!(
+        (map.yaw.target - 0.5).abs() < 1e-6,
+        "100 px left of the last good cursor, got {}",
+        map.yaw.target
+    );
+}
+
+#[test]
+fn map_limits_written_in_any_order_never_panic() {
+    // The limit fields are public, so nothing stops a host from writing them backwards.
+    let mut map = MapControls::new(Vec3::ZERO, 20.0);
+    map.pitch_limits = (1.2, 0.3);
+    map.rotate_by(0.0, 5.0);
+    assert!((map.pitch.target - 1.2).abs() < 1e-6);
+    map.rotate_by(0.0, -5.0);
+    assert!((map.pitch.target - 0.3).abs() < 1e-6);
+
+    map.distance_limits = (50.0, 5.0);
+    map.zoom_by(100.0);
+    assert!((map.distance.target - 50.0).abs() < 1e-6);
+    map.zoom_by(1e-6);
+    assert!((map.distance.target - 5.0).abs() < 1e-6);
+
+    let mut backwards = MapControls::new(Vec3::ZERO, 20.0);
+    backwards.pitch_limits = (1.2, 0.3);
+    assert!((backwards.with_yaw_pitch(0.0, 2.0).pitch.value - 1.2).abs() < 1e-6);
+
+    // Out-of-range limits are pulled in: the eye stays above the ground, off the vertical, and
+    // at least `1e-3` from the focus.
+    map.pitch_limits = (-1.0, 9.0);
+    map.rotate_by(0.0, 9.0);
+    assert!((map.pitch.target - 1.56).abs() < 1e-6);
+    map.rotate_by(0.0, -18.0);
+    assert!((map.pitch.target - 0.01).abs() < 1e-6);
+    map.distance_limits = (0.0, 10.0);
+    map.zoom_by(0.0);
+    assert!((map.distance.target - 1e-3).abs() < 1e-9);
+
+    // A NaN bound means no bound on that side; it does not drag the other bound along.
+    let open_below = MapControls::new(Vec3::ZERO, 20.0).with_distance_limits(f32::NAN, 50.0);
+    assert!((open_below.distance.value - 20.0).abs() < 1e-6);
+    assert!((open_below.distance_limits.1 - 50.0).abs() < 1e-6);
+    let open_above = MapControls::new(Vec3::ZERO, 20.0).with_pitch_limits(0.5, f32::NAN);
+    assert_eq!(open_above.pitch_limits, (0.5, 1.56));
+
+    let no_bounds = MapControls::new(Vec3::ZERO, 20.0).with_pitch_limits(f32::NAN, f32::NAN);
+    assert_eq!(no_bounds.pitch_limits, (0.01, 1.56));
+    assert!(no_bounds.pitch.value.is_finite());
+    let mut no_field = MapControls::new(Vec3::ZERO, 20.0);
+    no_field.pitch_limits = (f32::NAN, f32::NAN);
+    no_field.distance_limits = (f32::NAN, f32::NAN);
+    no_field.rotate_by(0.0, 0.1);
+    no_field.zoom_by(0.5);
+    assert!((no_field.pitch.target - 1.0).abs() < 1e-6);
+    assert!((no_field.distance.target - 10.0).abs() < 1e-6);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -461,6 +622,117 @@ fn arcball_easing_is_independent_of_step_size_and_comes_to_rest() {
     );
 }
 
+#[test]
+fn arcball_comes_to_rest_from_any_orientation() {
+    // Hosts idle on `is_settled(1e-4)`. A unit quaternion whose length rounds just under one must
+    // not read as a residual angle, or the view redraws forever.
+    for i in 0..600 {
+        let t = i as f32;
+        let start = Quat::from_euler(glam::EulerRot::YXZ, t * 0.731, t * 0.377, t * 0.193);
+        let turn = Quat::from_euler(glam::EulerRot::XYZ, t * 0.211, -t * 0.587, t * 0.449);
+
+        let mut arcball = ArcballControls::new(Vec3::ZERO, 5.0).with_orientation(start);
+        assert!(arcball.is_settled(0.0), "a new rig is at rest (pose {i})");
+
+        arcball.rotate_by(turn);
+        for _ in 0..600 {
+            arcball.step(1.0 / 60.0);
+        }
+        assert!(arcball.is_settled(1e-4), "pose {i}: {arcball:?}");
+        assert!(arcball.is_settled(0.0), "pose {i} snapped onto its goal");
+    }
+}
+
+#[test]
+fn arcball_is_unsettled_while_any_one_component_is_moving() {
+    let rest = ArcballControls::new(Vec3::ZERO, 10.0);
+    assert!(rest.is_settled(1e-4));
+
+    let mut turning = rest;
+    turning.rotate_by(Quat::from_rotation_y(0.5));
+    assert!(!turning.is_settled(1e-4), "orientation alone");
+
+    let mut zooming = rest;
+    zooming.zoom_by(0.5);
+    assert!(!zooming.is_settled(1e-4), "distance alone");
+
+    let mut panning = rest;
+    panning.pan_pixels(80.0, 0.0, VIEWPORT.y);
+    assert!(!panning.is_settled(1e-4), "focus alone");
+}
+
+#[test]
+fn arcball_rotation_is_applied_in_camera_space() {
+    // Yawed a quarter turn, the eye sits on world +X. A pitch about the camera's own right axis
+    // lifts the eye off that axis; the same rotation about world +X would leave it where it is.
+    let mut arcball = ArcballControls::new(Vec3::ZERO, 10.0).with_yaw_pitch(FRAC_PI_2, 0.0);
+    arcball.responsiveness = 0.0;
+    assert!(arcball.eye().abs_diff_eq(Vec3::new(10.0, 0.0, 0.0), 1e-5));
+
+    arcball.rotate_by(Quat::from_rotation_x(-0.5));
+    arcball.step(1.0 / 60.0);
+    let expected = Vec3::new(0.5f32.cos(), 0.5f32.sin(), 0.0) * 10.0;
+    assert!(
+        arcball.eye().abs_diff_eq(expected, 1e-4),
+        "{}",
+        arcball.eye()
+    );
+}
+
+#[test]
+fn arcball_skips_time_steps_that_are_not_finite_and_positive() {
+    let mut arcball = ArcballControls::new(Vec3::ZERO, 10.0);
+    arcball.rotate_by(Quat::from_rotation_y(0.8));
+    arcball.zoom_by(0.5);
+    arcball.pan_pixels(40.0, -25.0, VIEWPORT.y);
+    let before = arcball;
+
+    for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+        arcball.step(dt);
+        assert_eq!(arcball, before, "step({dt}) changed the rig");
+    }
+    settle_arcball(&mut arcball);
+    assert!(arcball.camera(ASPECT).view_matrix().is_finite());
+}
+
+#[test]
+fn arcball_drops_pointer_events_with_a_non_finite_cursor() {
+    let mut arcball = ArcballControls::new(Vec3::ZERO, 10.0);
+    arcball.pointer(press(PointerButton::Secondary, 100.0, 100.0), VIEWPORT);
+    let panning = ArcballDrag::Panning {
+        last: Vec2::new(100.0, 100.0),
+    };
+
+    for bad in [f32::NAN, f32::INFINITY] {
+        arcball.pointer(move_to(bad, 100.0), VIEWPORT);
+        arcball.pointer(press(PointerButton::Primary, 640.0, bad), VIEWPORT);
+        assert_eq!(
+            arcball.drag(),
+            panning,
+            "the drag carries on from the last good cursor"
+        );
+        assert_eq!(arcball.focus.target, Vec3::ZERO);
+        assert_eq!(arcball.goal_orientation(), Quat::IDENTITY);
+    }
+
+    arcball.pointer(move_to(172.0, 100.0), VIEWPORT);
+    assert!(arcball.focus.target.x < 0.0 && arcball.focus.target.is_finite());
+}
+
+#[test]
+fn arcball_distance_limits_written_in_any_order_never_panic() {
+    let mut arcball = ArcballControls::new(Vec3::ZERO, 20.0);
+    arcball.distance_limits = (50.0, 5.0);
+    arcball.zoom_by(100.0);
+    assert!((arcball.distance.target - 50.0).abs() < 1e-6);
+    arcball.zoom_by(1e-6);
+    assert!((arcball.distance.target - 5.0).abs() < 1e-6);
+
+    arcball.distance_limits = (f32::NAN, f32::NAN);
+    arcball.zoom_by(2.0);
+    assert!((arcball.distance.target - 10.0).abs() < 1e-6);
+}
+
 // ---------------------------------------------------------------------------------------------
 // FlyControls
 // ---------------------------------------------------------------------------------------------
@@ -517,7 +789,8 @@ fn fly_thrust_moves_along_the_camera_axes() {
 }
 
 #[test]
-fn fly_path_does_not_depend_on_the_frame_rate() {
+fn fly_straight_path_does_not_depend_on_the_step_size() {
+    // Steady thrust with no look or roll: the one case the closed-form integration makes exact.
     let input = thrust(0.3, -0.2, 1.0);
     let mut coarse = FlyControls::new(Vec3::ZERO, Vec3::new(1.0, 0.5, -2.0));
     let mut fine = coarse;
@@ -659,4 +932,25 @@ fn fly_upright_mode_keeps_a_level_horizon_and_clamps_pitch() {
     let levelled = rolled.with_upright(true);
     assert!(levelled.forward().abs_diff_eq(forward, 1e-5));
     assert!((levelled.orientation() * Vec3::X).y.abs() < 1e-5);
+}
+
+#[test]
+fn fly_ignores_look_and_thrust_that_are_not_finite() {
+    let mut fly = FlyControls::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 2.0, -1.0));
+    let before = fly;
+
+    for bad in [f32::NAN, f32::INFINITY] {
+        fly.step(
+            &FlyInput {
+                look: Vec2::new(bad, 12.0),
+                ..FlyInput::default()
+            },
+            1.0 / 60.0,
+        );
+        assert_eq!(fly.orientation(), before.orientation(), "look {bad}");
+
+        fly.step(&thrust(0.0, bad, 1.0), 1.0 / 60.0);
+        assert_eq!(fly.position, before.position, "thrust {bad}");
+        assert_eq!(fly.velocity, Vec3::ZERO);
+    }
 }
