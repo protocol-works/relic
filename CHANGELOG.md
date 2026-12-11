@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Physics Contacts Reused Within a Step
+
+- `relic-physics` (`PhysicsWorld::step`): contacts are detected in full at the start of each step,
+  and later substeps detect them again only for bodies that have moved a few millimetres, reusing
+  the rest (`bench_engine` 200-body world: `853` → `743 us/step` median, `855` → `744` p90).
+  Fast bodies are still checked every substep, so a thin slab stops a falling sphere at the same
+  speeds as before. Simulations stay deterministic, but results differ from earlier versions.
+- `ContactRefresh` (`PhysicsWorld::contact_refresh`, `with_contact_refresh`) selects the behaviour:
+  `MovedBodies` is the default, and `EverySubstep` restores the previous stepping bit for bit.
+- `bench_engine` reports the physics world under both settings.
+
 ### Added — Lazy Contact Shadows, SSR, Depth of Field & SMAA
 
 - `EffectComposer` gains four opt-in stages, each off by default in `PostProcessConfig`. A stage

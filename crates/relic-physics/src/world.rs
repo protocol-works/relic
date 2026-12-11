@@ -8,12 +8,9 @@ use glam::{Mat3, Quat, Vec3};
 use relic_core::{Aabb, MeshData, Ray, Scene};
 
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
-use crate::broadphase::{BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune};
+use crate::broadphase::BroadphaseProxy;
 use crate::bvh::TriMeshBvh;
-use crate::collide::{
-    ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into,
-    collide_shapes_into_with_scratch,
-};
+use crate::collide::{ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into};
 use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
 use crate::query::{
     CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample, raycast_shape,
@@ -25,6 +22,10 @@ use crate::solver::{
     solve_contacts_position_iteration, solve_contacts_velocity_iteration,
     update_island_sleeping_with_scratch,
 };
+
+mod detect;
+
+use detect::{DetectScope, PairSpan};
 
 #[derive(Clone, Debug)]
 struct BodySlot {
@@ -227,6 +228,16 @@ struct PhysicsScratch {
     uf_parent: Vec<usize>,
     uf_awake_dynamic: Vec<bool>,
     uf_island_can_sleep: Vec<bool>,
+    /// Per body slot: distance travelled since the body's contacts were last detected.
+    travel: Vec<f32>,
+    /// Per body slot: how far the body reaches from its origin, for travel due to rotation.
+    bound_radius: Vec<f32>,
+    /// Manifolds of the previous detection pass, and which pair each run of them belongs to.
+    prev_manifolds: Vec<ContactManifold>,
+    pair_spans: Vec<PairSpan>,
+    prev_pair_spans: Vec<PairSpan>,
+    /// Pairs handed to the narrowphase since the world was created.
+    narrowphase_pairs: u64,
 }
 
 impl Clone for PhysicsScratch {
@@ -239,6 +250,23 @@ impl std::fmt::Debug for PhysicsScratch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PhysicsScratch").finish_non_exhaustive()
     }
+}
+
+/// How often [`PhysicsWorld::step`] detects contacts within a step.
+///
+/// Every step starts with a full detection pass. The setting decides what the later substeps do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactRefresh {
+    /// Later substeps detect contacts again only for bodies that have moved a few millimetres
+    /// since their contacts were last detected, and reuse the rest, carrying each contact point
+    /// along with its bodies. Resting piles skip most collision detection, fast bodies are still
+    /// checked every substep, and a contact that begins mid-step is seen before it is more than
+    /// about a centimetre deep.
+    #[default]
+    MovedBodies,
+    /// Every substep detects all contacts again. The most accurate setting and the costliest:
+    /// the broadphase and narrowphase run once per substep whether or not anything moved.
+    EverySubstep,
 }
 
 /// Deterministic 3D rigid-body physics world.
@@ -257,6 +285,8 @@ pub struct PhysicsWorld {
     pub velocity_iterations: u32,
     /// Number of nonlinear position-projection iterations per substep (`4` by default).
     pub position_iterations: u32,
+    /// How often contacts are detected within a step ([`ContactRefresh::MovedBodies`] by default).
+    pub contact_refresh: ContactRefresh,
 
     slots: Vec<BodyArenaEntry>,
     free_body_slots: Vec<u32>,
@@ -285,6 +315,7 @@ impl PhysicsWorld {
             max_substeps: 8,
             velocity_iterations: 10,
             position_iterations: 4,
+            contact_refresh: ContactRefresh::default(),
             slots: Vec::new(),
             free_body_slots: Vec::new(),
             live_bodies: 0,
@@ -335,6 +366,12 @@ impl PhysicsWorld {
     }
 
     #[inline]
+    /// Sets how often contacts are detected; see [`ContactRefresh`].
+    pub fn with_contact_refresh(mut self, contact_refresh: ContactRefresh) -> Self {
+        self.contact_refresh = contact_refresh;
+        self
+    }
+
     fn slot_ref(&self, id: RigidBodyId) -> Option<&BodySlot> {
         let entry = self.slots.get(id.index())?;
         if entry.generation != id.generation() {
@@ -571,8 +608,10 @@ impl PhysicsWorld {
             }
         }
 
+        let mut detect_all = true;
         for _ in 0..substeps {
-            self.step_substep(h);
+            let woke_a_body = self.step_substep(h, detect_all);
+            detect_all = woke_a_body || self.contact_refresh == ContactRefresh::EverySubstep;
         }
 
         // Clear external force and torque accumulators after integrating across all substeps of `dt`.
@@ -586,7 +625,20 @@ impl PhysicsWorld {
         substeps
     }
 
-    fn step_substep(&mut self, h: f32) {
+    /// Number of dynamic bodies currently asleep.
+    fn sleeping_body_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.slot.as_ref())
+            .filter(|slot| slot.body.sleeping)
+            .count()
+    }
+
+    /// Advances one substep of `h` seconds. With `detect_all`, every contact is found afresh
+    /// first; otherwise only bodies that moved enough are detected again. Returns whether a
+    /// sleeping body woke, which means pairs that were skipped while both bodies slept need
+    /// detecting.
+    fn step_substep(&mut self, h: f32, detect_all: bool) -> bool {
         // 1. Semi-implicit Euler velocity integration & exponential damping.
         for entry in &mut self.slots {
             let Some(slot) = &mut entry.slot else {
@@ -610,97 +662,14 @@ impl PhysicsWorld {
         }
 
         // 2. Deterministic `+X` sweep-and-prune broadphase + narrowphase contact generation.
-        self.scratch.proxies.clear();
-        self.scratch.proxies.reserve(self.live_bodies);
-        let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
-        for (i, entry) in self.slots.iter_mut().enumerate() {
-            let Some(slot) = &mut entry.slot else {
-                continue;
-            };
-            let mut aabb = slot.world_aabb();
-            aabb.min -= margin;
-            aabb.max += margin;
-            self.scratch.proxies.push(BroadphaseProxy {
-                id: RigidBodyId::from_parts(i as u32, entry.generation),
-                body_type: slot.body.body_type,
-                sleeping: slot.body.sleeping,
-                aabb,
-            });
-        }
-
-        sweep_and_prune(&mut self.scratch.proxies, &mut self.scratch.candidate_pairs);
-
-        self.scratch.disabled_joint_pairs.clear();
-        self.scratch.joint_pairs.clear();
-        if self.live_joints > 0 {
-            for j in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
-                let (ja, jb) = j.bodies();
-                self.scratch.joint_pairs.push((ja, jb));
-                if j.disables_collision() {
-                    let pair = if ja < jb { (ja, jb) } else { (jb, ja) };
-                    self.scratch.disabled_joint_pairs.push(pair);
-                }
-            }
-            if self.scratch.disabled_joint_pairs.len() > 1 {
-                self.scratch.disabled_joint_pairs.sort_unstable();
-                self.scratch.disabled_joint_pairs.dedup();
-            }
-        }
-
-        self.manifolds.clear();
-        let has_disabled_joints = !self.scratch.disabled_joint_pairs.is_empty();
-        for idx in 0..self.scratch.candidate_pairs.len() {
-            let (id_a, id_b) = self.scratch.candidate_pairs[idx];
-            if has_disabled_joints
-                && self
-                    .scratch
-                    .disabled_joint_pairs
-                    .binary_search(&(id_a, id_b))
-                    .is_ok()
-            {
-                continue;
-            }
-            let (Some(sa), Some(sb)) = (
-                self.slots
-                    .get(id_a.index())
-                    .filter(|e| e.generation == id_a.generation())
-                    .and_then(|e| e.slot.as_ref()),
-                self.slots
-                    .get(id_b.index())
-                    .filter(|e| e.generation == id_b.generation())
-                    .and_then(|e| e.slot.as_ref()),
-            ) else {
-                continue;
-            };
-            collide_shapes_into_with_scratch(
-                ShapeQueryRef {
-                    id: id_a,
-                    shape: &sa.body.shape,
-                    pos: sa.body.position,
-                    rot: sa.body.rotation,
-                    bvh: sa.valid_cached_bvh(),
-                    world_aabb: sa.cached_unpadded_aabb(),
-                },
-                ShapeQueryRef {
-                    id: id_b,
-                    shape: &sb.body.shape,
-                    pos: sb.body.position,
-                    rot: sb.body.rotation,
-                    bvh: sb.valid_cached_bvh(),
-                    world_aabb: sb.cached_unpadded_aabb(),
-                },
-                &mut self.manifolds,
-                &mut self.scratch.tri_scratch,
-            );
+        if detect_all {
+            self.detect_contacts(DetectScope::AllPairs);
+        } else if self.any_body_needs_contact_refresh() {
+            self.detect_contacts(DetectScope::MovedBodies);
         }
 
         // 3. Propagate wake across active contacts and joints.
-        self.scratch.contact_pairs.clear();
-        self.scratch.contact_pairs.reserve(self.manifolds.len());
-        for m in &self.manifolds {
-            self.scratch.contact_pairs.push((m.body_a, m.body_b));
-        }
-
+        let asleep_before = self.sleeping_body_count();
         {
             let mut arena = SlotArena(&mut self.slots);
             propagate_wake_across_links_with_scratch(
@@ -713,7 +682,15 @@ impl PhysicsWorld {
                 &mut self.scratch.uf_island_can_sleep,
             );
         }
+        let woke_a_body = self.sleeping_body_count() < asleep_before;
 
+        self.solve_substep(h, detect_all);
+        woke_a_body
+    }
+
+    /// Solves and integrates one substep against the current manifolds. `fresh_contacts` says
+    /// all of them were detected at the bodies' current positions.
+    fn solve_substep(&mut self, h: f32, fresh_contacts: bool) {
         // 4. Precompute flat body velocity & world inverse-inertia state once per substep, then
         //    pre-step contacts (warm-starting) and joints.
         self.scratch.vel_bodies.clear();
@@ -741,6 +718,7 @@ impl PhysicsWorld {
             let arena = SlotArena(&mut self.slots);
             pre_step_contacts_into(
                 &self.manifolds,
+                fresh_contacts,
                 &self.warm_cache,
                 &arena,
                 &mut self.scratch.vel_bodies,
@@ -838,26 +816,27 @@ impl PhysicsWorld {
             );
         }
 
-        // 6. Position and quaternion orientation integration (`dq = 0.5 * Quat(w, 0) * q`).
-        for entry in &mut self.slots {
+        // 6. Position and quaternion orientation integration (`dq = 0.5 * Quat(w, 0) * q`),
+        //    noting how far each body's surface can have moved.
+        for (i, entry) in self.slots.iter_mut().enumerate() {
             let Some(slot) = &mut entry.slot else {
                 continue;
             };
             let b = &mut slot.body;
-            match b.body_type {
-                BodyType::Dynamic if !b.sleeping => {
-                    b.position += b.linear_velocity * h;
-                    let w = b.angular_velocity;
-                    let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rotation;
-                    b.rotation = normalize_quat_safe(b.rotation + dq * (0.5 * h));
-                }
-                BodyType::Kinematic => {
-                    b.position += b.linear_velocity * h;
-                    let w = b.angular_velocity;
-                    let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rotation;
-                    b.rotation = normalize_quat_safe(b.rotation + dq * (0.5 * h));
-                }
-                _ => {}
+            let moves = match b.body_type {
+                BodyType::Dynamic => !b.sleeping,
+                BodyType::Kinematic => true,
+                BodyType::Static => false,
+            };
+            if moves {
+                b.position += b.linear_velocity * h;
+                let w = b.angular_velocity;
+                let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0) * b.rotation;
+                b.rotation = normalize_quat_safe(b.rotation + dq * (0.5 * h));
+
+                let reach = self.scratch.bound_radius.get(i).copied().unwrap_or(0.0);
+                let speed = b.linear_velocity.length() + w.length() * reach;
+                Self::add_travel(&mut self.scratch.travel, i, speed * h);
             }
         }
 

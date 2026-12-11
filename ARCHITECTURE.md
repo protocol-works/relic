@@ -118,6 +118,8 @@ inertia, `cx.time()` readers and simulations settle, so an idle app draws nothin
 `PhysicsWorld` steps rigid bodies in fixed sub-steps: sweep-and-prune broadphase, contact manifolds
 for sphere, box, capsule and BVH-backed triangle-mesh shapes, a warm-started Projected Gauss-Seidel
 velocity solver with Baumgarte position correction, distance and hinge joints, and island sleeping.
+Contacts are detected in full at the start of a step; later sub-steps detect them again only for
+bodies that have moved (`ContactRefresh`).
 The same inputs give bit-identical results. Queries (`raycast`, `sweep_sphere`, `move_character`,
 `sample_vehicle_wheel`) read the world, and `sync_to_scene` writes poses back to a `Scene`.
 

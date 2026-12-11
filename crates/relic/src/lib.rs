@@ -351,11 +351,11 @@ pub mod prelude {
     };
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterMoveResult,
-        ColliderMaterial, ContactManifold, ContactPoint, DistanceJoint, FlyControls, FlyInput,
-        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
-        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
-        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
+        ColliderMaterial, ContactManifold, ContactPoint, ContactRefresh, DistanceJoint,
+        FlyControls, FlyInput, HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag,
+        POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton,
+        PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit,
+        TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
         closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     pub use relic_render::wgpu;
