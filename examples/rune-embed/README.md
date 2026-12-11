@@ -54,6 +54,8 @@ just build-web                                              # build only (`./scr
 
 `scripts/web-build.sh [OUT_DIR] [--dev | --opt | --names]` runs the `scripts/web-build.sh` of the
 pinned Rune revision and adds [`web/index.html`](web/index.html), which asks for a WebGPU adapter
-before fetching the wasm and explains a missing one. `.github/workflows/pages.yml` builds the site
-on every push and pull request and deploys `main` to GitHub Pages (enable **Settings → Pages →
-Source: GitHub Actions** once). The page needs WebGPU: a current Chrome, Edge or Safari.
+before fetching the wasm and explains a missing one. A browser has no system fonts to read, so the
+page also fetches Rune's `Inter-SemiBold.ttf` from beside it and hands the bytes to the app as the
+lettering font. `.github/workflows/pages.yml` builds the site on every push and pull request and
+deploys `main` to GitHub Pages (enable **Settings → Pages → Source: GitHub Actions** once). The
+page needs WebGPU: a current Chrome, Edge or Safari.

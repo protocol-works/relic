@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/rune-embed` enables Rune's `native-file-dialog` feature on desktop targets only (Rune
   rejects it on `wasm32`); in the browser the glTF Export file buttons report that no dialog is
   available.
+- The browser page fetches Rune's `Inter-SemiBold.ttf` and hands it to the app at startup, so the
+  Text scene and the glTF Export captions show lettering there too (a browser has no system font
+  files to read).
 
 ### Added — Composable GPU Context Options
 
