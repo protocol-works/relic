@@ -427,6 +427,10 @@ fn compressed_levels_built_for_another_image_size_are_not_uploaded() {
     assert!(upload(16, 4, &wide));
     assert!(!upload(16, 4, &square));
     assert!(!upload(8, 8, &wide));
+    // Only the height differs.
+    assert!(!upload(8, 4, &square));
+    // Only the width differs.
+    assert!(!upload(16, 8, &square));
     gpu.queue.submit([]);
 }
 

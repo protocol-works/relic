@@ -443,14 +443,22 @@ impl Texture2D {
     /// A chain built by [`Self::with_cpu_mipmaps`] is rebuilt for the new flag, because it decides
     /// how colors are averaged. Levels supplied with [`Self::with_mip_levels`] are kept as they
     /// are.
+    ///
+    /// Block-compressed levels ([`Self::compressed`]) are kept, except when such a rebuild
+    /// happens under a compressed chain of more than one level: its smaller levels hold the old
+    /// chain, so it is dropped like in [`Self::with_cpu_mipmaps`].
     #[must_use]
     pub fn with_srgb(mut self, srgb: bool) -> Self {
         let rebuild = self.mips_from_cpu_filter && self.srgb != srgb;
         self.srgb = srgb;
         self.content_id = next_content_id();
         if rebuild {
-            // The blocks do not depend on the flag, so they survive the rebuild.
-            let compressed = self.compressed.take();
+            // A single compressed level does not depend on the flag and survives the rebuild.
+            // Further levels hold the chain being replaced, so a longer payload is dropped.
+            let compressed = self
+                .compressed
+                .take()
+                .filter(|compressed| compressed.level_count() == 1);
             let mut rebuilt = self.with_cpu_mipmaps();
             rebuilt.compressed = compressed;
             rebuilt
@@ -936,11 +944,20 @@ mod tests {
         // CPU-filtered chain underneath them.
         assert!(tex.clone().with_srgb(false).compressed().is_some());
         assert!(tex.clone().with_anisotropy(8).compressed().is_some());
-        let cpu_chain = Texture2D::from_rgba8(8, 4, vec![9; 8 * 4 * 4])
-            .with_cpu_mipmaps()
+        let cpu_chain = Texture2D::from_rgba8(8, 4, vec![9; 8 * 4 * 4]).with_cpu_mipmaps();
+        let one_level = cpu_chain
+            .clone()
             .try_with_compressed(CompressedFormat::Bc3, [vec![1_u8; 32]])
             .expect("valid chain");
-        assert!(cpu_chain.with_srgb(false).compressed().is_some());
+        assert!(one_level.clone().with_srgb(false).compressed().is_some());
+        // Setting the flag it already has rebuilds nothing.
+        assert!(one_level.with_srgb(true).compressed().is_some());
+        // Smaller compressed levels hold the chain that the rebuild replaces.
+        let two_levels = cpu_chain
+            .try_with_compressed(CompressedFormat::Bc3, [vec![1_u8; 32], vec![2; 16]])
+            .expect("valid chain");
+        assert!(two_levels.clone().with_srgb(true).compressed().is_some());
+        assert!(two_levels.with_srgb(false).compressed().is_none());
     }
 
     #[test]
@@ -957,6 +974,13 @@ mod tests {
         // An empty image has an empty level 0, which must not pass for a valid one.
         assert!(none(CompressedFormat::Bc3, 0, 4));
         assert!(none(CompressedFormat::Bc3, 4, 0));
+        // Mip extents clamp to one texel, so one block would otherwise fit a zero-sized image.
+        assert!(
+            CompressedTexture::try_new(CompressedFormat::Bc3, 0, 4, [vec![0_u8; 16]]).is_none()
+        );
+        assert!(
+            CompressedTexture::try_new(CompressedFormat::Bc3, 4, 0, [vec![0_u8; 16]]).is_none()
+        );
 
         // The variant's fields are public, so footprints `astc` refuses can still be written.
         let zero = CompressedFormat::Astc {

@@ -123,7 +123,7 @@ impl CompressedFormat {
 
     /// Byte length of a `width × height` image in this format (partial blocks at the right and
     /// bottom edges are stored whole). Saturates at `usize::MAX` for sizes no buffer can hold,
-    /// and is `0` for a format that is not [`Self::is_valid`].
+    /// and is `0` for an [`Self::Astc`] value built with a zero block size.
     #[inline]
     pub const fn level_byte_len(self, width: u32, height: u32) -> usize {
         let (bw, bh) = self.block_dimensions();
