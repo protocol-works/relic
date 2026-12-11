@@ -60,7 +60,7 @@ software, so the result works on every GPU:
   parsed by this crate. Its block decoders ([`bcdec_rs`](https://crates.io/crates/bcdec_rs),
   [`astc-decode`](https://crates.io/crates/astc-decode)) and zlib inflater
   ([`miniz_oxide`](https://crates.io/crates/miniz_oxide)) contain no `unsafe`; the Zstandard
-  decoder ([`ruzstd`](https://crates.io/crates/ruzstd)) uses `unsafe` in its ring buffer.
+  decoder ([`ruzstd`](https://crates.io/crates/ruzstd)) uses `unsafe` in its output buffers.
 * Malformed, truncated, or unsupported files return `ImageError`. A JPEG without an end-of-image
   marker counts as truncated. Decoding is meant never to panic: the test suite cuts its small
   fixtures short at every length (the large one at intervals) and flips bytes throughout them,
@@ -73,9 +73,9 @@ software, so the result works on every GPU:
 * Gamma, color-profile and EXIF orientation metadata is ignored.
 
 The `relic` facade re-exports this crate as `relic::image` (and its main items in
-`relic::prelude`) behind its opt-in `image` feature; its `ktx2` feature adds KTX2 support. `decode_png` and `decode_jpeg` are not in the
-prelude: `relic-core` has a small PNG codec of its own for glTF export, and the prelude's
-`decode_png` is that one (non-interlaced files only, `None` on failure). Use
-`relic::image::decode_png` or `decode_image` for the full decoder.
+`relic::prelude`) behind its opt-in `image` feature; its `ktx2` feature adds KTX2 support.
+`decode_png` and `decode_jpeg` are not in the prelude: `relic-core` has a small PNG codec of its
+own for glTF export, and the prelude's `decode_png` is that one (non-interlaced files only, `None`
+on failure). Use `relic::image::decode_png` or `decode_image` for the full decoder.
 
 Licensed under MIT OR Apache-2.0.

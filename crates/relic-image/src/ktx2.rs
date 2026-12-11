@@ -225,7 +225,11 @@ impl<'a> Container<'a> {
             SCHEME_ZSTD => {
                 let decoder = ruzstd::decoding::StreamingDecoder::new(data)
                     .map_err(|e| err(format!("level {level}: {e}")))?;
-                let mut out = Vec::with_capacity(expected);
+                // Reserved without panicking: under a raised limit `expected` is only what the
+                // header claims, and may be more than can be allocated.
+                let mut out = Vec::new();
+                out.try_reserve_exact(expected)
+                    .map_err(|_| err(format!("level {level} is too large to allocate")))?;
                 // One byte past `expected` is enough to notice an oversized stream without
                 // letting it grow the buffer further.
                 decoder
@@ -263,7 +267,9 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
             .level_len(w, h)
             .ok_or_else(|| err("level size overflows"))?;
         let data = container.inflate(level, expected)?;
-        decoded.push(decode_level(container.codec, &data, w, h));
+        let rgba =
+            decode_level(container.codec, data, w, h).ok_or_else(|| err("level size overflows"))?;
+        decoded.push(rgba);
     }
 
     let mut decoded = decoded.into_iter();
@@ -277,22 +283,27 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
 }
 
 /// Decodes one uncompressed level (`data.len() == codec.level_len(width, height)`) to RGBA8.
-fn decode_level(codec: Codec, data: &[u8], width: u32, height: u32) -> Vec<u8> {
+/// `None` when the RGBA8 size does not fit in `usize`.
+fn decode_level(codec: Codec, data: Cow<'_, [u8]>, width: u32, height: u32) -> Option<Vec<u8>> {
+    let data = match codec {
+        // An inflated level is already the pixel buffer; only a borrowed one is copied.
+        Codec::Rgba8 => return Some(data.into_owned()),
+        _ => &*data,
+    };
     match codec {
-        Codec::Rgba8 => data.to_vec(),
+        Codec::Rgba8 => None,
         Codec::Rgb8 => {
-            let mut rgba = Vec::with_capacity(data.len() / 3 * 4);
+            let mut rgba = Vec::with_capacity((data.len() / 3).checked_mul(4)?);
             for &[r, g, b] in data.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[r, g, b, 255]);
             }
-            rgba
+            Some(rgba)
         }
         Codec::Astc {
             width: bw,
             height: bh,
         } => decode_blocks(data, width, height, codec.block(), |block, out| {
             let footprint = astc_decode::Footprint::new(u32::from(bw), u32::from(bh));
-            out.fill(ASTC_ERROR_COLOR);
             let legal = <&[u8; 16]>::try_from(block).is_ok_and(|block| {
                 astc_decode::astc_decode_block(block, footprint, |x, y, color| {
                     if let Some(texel) = out.get_mut((y * u32::from(bw) + x) as usize) {
@@ -351,12 +362,12 @@ fn decode_blocks(
     height: u32,
     (block_w, block_h, block_bytes): (u32, u32, usize),
     mut decode_block: impl FnMut(&[u8], &mut [[u8; 4]]),
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let blocks_x = width.div_ceil(block_w) as usize;
     let (width, height) = (width as usize, height as usize);
     let (block_w, block_h) = (block_w as usize, block_h as usize);
 
-    let mut out = vec![0_u8; width * height * 4];
+    let mut out = vec![0_u8; width.checked_mul(height)?.checked_mul(4)?];
     let mut texels = vec![[0_u8; 4]; block_w * block_h];
     for (index, block) in data.chunks_exact(block_bytes).enumerate() {
         decode_block(block, &mut texels);
@@ -378,5 +389,5 @@ fn decode_blocks(
             }
         }
     }
-    out
+    Some(out)
 }

@@ -48,7 +48,7 @@
 //!   `zune-jpeg` with its SIMD features disabled, the configuration in which both crates forbid
 //!   `unsafe` in their own code.
 //!   The KTX2 container is parsed by this crate; its block and stream decoders (`bcdec_rs`,
-//!   `astc-decode`, `miniz_oxide`, `ruzstd`) are safe Rust except for `ruzstd`'s ring buffer.
+//!   `astc-decode`, `miniz_oxide`, `ruzstd`) are safe Rust except for `ruzstd`'s output buffers.
 //! * Malformed, truncated, or unsupported files return [`ImageError`]. A JPEG counts as
 //!   truncated when its scans are not followed by an end-of-image marker; a PNG when its data
 //!   ends early.
