@@ -16,7 +16,7 @@ use crate::mesh::{GpuLight, MAX_LIGHTS};
 
 mod wgsl;
 
-pub(crate) use wgsl::LIGHT_CLUSTER_WGSL;
+pub(crate) use wgsl::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
 
 /// Screen tiles per row of the cluster grid.
 pub(crate) const TILES_X: usize = 24;

@@ -255,7 +255,7 @@ fn culled_and_unculled_many_light_frames_match() {
 }
 
 #[test]
-fn moving_the_camera_or_a_light_rebuilds_the_cluster_masks() {
+fn one_renderer_follows_camera_light_and_culling_changes() {
     let Some(gpu) = gpu() else { return };
     let cameras = cameras();
     let (first, second) = (&cameras[0].1, &cameras[1].1);
@@ -282,4 +282,17 @@ fn moving_the_camera_or_a_light_rebuilds_the_cluster_masks() {
         max <= 1,
         "light move: stale masks changed a channel by {max}"
     );
+
+    // Turning culling off and on again on the same renderer swaps the mask binding both ways.
+    renderer.set_light_culling(false);
+    renderer.render(&gpu.device, &gpu.queue, &moved_lights, second, &target);
+    assert_eq!(renderer.stats().clustered_lights, 0);
+    let (max, _) = difference(&read(&gpu, &target), &reference, 0);
+    assert!(max <= 1, "culling off: a channel changed by {max}");
+
+    renderer.set_light_culling(true);
+    renderer.render(&gpu.device, &gpu.queue, &moved_lights, second, &target);
+    assert_eq!(renderer.stats().clustered_lights, 122);
+    let (max, _) = difference(&read(&gpu, &target), &reference, 0);
+    assert!(max <= 1, "culling back on: a channel changed by {max}");
 }
