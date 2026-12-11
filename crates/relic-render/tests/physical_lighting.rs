@@ -541,6 +541,7 @@ fn a_skinned_mesh_in_bind_pose_is_shaded_like_the_same_plain_mesh() {
             .with_iridescence(1.0, 1.6)
             .with_iridescence_thickness(200.0, 480.0),
         matte(),
+        StandardMaterial::tinted_glass(0x2fd0a0, 0.6),
     ];
     for material in materials {
         // Both draws use the same triangles, so only the shader copy can tell them apart.
