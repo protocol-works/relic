@@ -1,21 +1,18 @@
 # relic-rune
 
-First-class, zero-copy integration between [Relic](https://github.com/protocol-works/relic) 3D
-scenes and [Rune](https://github.com/anomalyco/rune) desktop UIs.
+Zero-copy [Relic](https://github.com/protocol-works/relic) 3D viewports inside
+[Rune](https://github.com/anomalyco/rune) UIs.
 
-`relic-rune` upgrades any standard Rune application to `4×` MSAA + HDR 3D with two modifiers —
-[`App::with_relic()`](src/compositor.rs) and [`.with_scene3d(key, |v: Scene3d<S>| ...)`](src/elements.rs)
-(or [`canvas3d`](src/elements.rs)) inside your normal `view()` function — with zero CPU pixel
-readback, zero per-frame scene-tree allocations (`.init` once + `O(k)` `.sync`), automatic
-multi-slot HiDPI [`ViewportPool`](../relic-render) management, damped
-[`SpringCamera`](../relic-physics) orbit controls, key-delegated 3D raycast hover/click dispatch,
-and projected 2D HUD anchor pins.
+Two modifiers upgrade a Rune app: [`App::with_relic()`](src/compositor.rs) and
+[`.with_scene3d(key, ...)`](src/elements.rs) on any element in your `view()`. The viewport is
+composited under Rune's 2D layer with no pixel readback, the scene is retained (`init` once, `sync`
+in place), and the app rests at 0% GPU once motion settles.
 
 ## Quickstart
 
-Start from a single import: `use relic_rune::prelude::*;` (see
-[`examples/rune-embed/examples/minimal_view.rs`](../../examples/rune-embed/examples/minimal_view.rs)
-for a complete runnable app):
+One import, `use relic_rune::prelude::*;`, brings in Relic's prelude, the Rune primitives and the
+modifiers. [`minimal_view.rs`](../../examples/rune-embed/examples/minimal_view.rs) is this app,
+runnable:
 
 ```rust
 use relic_rune::prelude::*;
@@ -98,40 +95,28 @@ fn main() {
 }
 ```
 
-## Core API surface
+## API
 
-- **`use relic_rune::prelude::*;`** — re-exports `relic::prelude::*` (`Scene`, `SceneHost`,
-  `Cx3d`, `NodeMut`, `Key3d`, `HitEvent`, `StandardMaterial`, `PhysicalMaterial`, `EnvPreset`,
-  `Vec3`, `Quat`, ...), core Rune UI primitives (`App`, `AppSpec`, `Cx`, `El`, `Env`, `Runtime`,
-  `col`, `row`, `el`, `text`, `Color`, `Cursor`), and `relic-rune` modifiers (`Scene3d`,
-  `Canvas3d`, `canvas3d`).
-- **`App::with_relic()` / `App::with_relic_config(RelicConfig)`** — attaches `RelicCompositor<S>`
-  (`4×` MSAA + HDR Bloom, SSAO, ACES Tone Mapping, FXAA, and gold selection outlines for
-  `.set_outlined(true)` nodes). Use `RelicConfig::new().on_tick(...).is_animating(...).on_frame(...)`
-  for simulation hooks or hybrid retained/compute passes (`viewport_slot(slot)`).
-- **`.with_scene3d(key, |v: Scene3d<S>| ...)` & `canvas3d::<S>(key)`** — mounts one or many
-  independent retained 3D viewports inside any Rune flex/grid/split-pane layout with `.init` (runs
-  once on mount), `.sync` (`O(k)` delta updates, skipped completely on pure `.orbit` camera
-  drag/inertia frames), and key-delegated `.on_click` / `.on_background_click` / `.on_hover` /
-  `.on_hover_change` (skipping `PointerMove` raycasts completely when no hover observer is active).
-- **`.orbit(target, distance)`** — attaches a damped interactive `SpringCamera` rig (left-drag
-  orbits, right/middle/Shift-drag pans, scroll wheel zooms). Updating `target` or `distance` from
-  `AppState` triggers a smooth damped `SpringCamera::fly_to` automatically.
-- **`cx.set_environment_preset(EnvPreset)`** — configures split-sum GPU cubemap IBL and an optional
-  blurred HDR skybox (`EnvPreset::StudioSoftbox`, `Sunset`, `Nebula`, or custom `.hdr` maps
-  via `cx.environment_with`).
-- **`cx.time()`** — returns elapsed seconds for the slot and marks the slot as actively animated.
-  Scenes that do not call `cx.time()` automatically rest at `0%` GPU once camera springs settle.
-- **`cx.anchor(node_key, local_offset)` & `scene_anchor` + `anchor_pin`** — projects a 3D node point
-  into logical `[x, y]` coordinates with line-of-sight `occluded` detection. Inside `.init`/`.sync`,
-  call `cx.anchor(node_key, offset)`; in your 2D Rune `view()`, pair
-  `scene_anchor(viewport_key, node_key, offset)` (or `scene_window_anchor` for offset split panes)
-  with `anchor_pin(anchor, [dx, dy], |proj| ...)`.
-- **`occlude_orbit(panel)`** (and `occlude_orbit_and_hover`) — absorbs pointer move, drag, and wheel
-  events on floating 2D HUD cards so interacting with 2D controls never orbits or zooms the 3D
-  camera underneath.
+- **`App::with_relic()`** attaches the compositor with 4× MSAA and HDR post-processing on.
+  `App::with_relic_config(RelicConfig::new()...)` adds `on_tick`, `is_animating` and `on_frame`
+  hooks for simulations and custom GPU passes.
+- **`.with_scene3d(key, |v| ...)`** / **`canvas3d(key)`** mounts a viewport in any Rune layout, as
+  many as you like. `.init` runs once on mount; `.sync` updates nodes in place and is skipped on
+  pure camera frames. `.on_click`, `.on_background_click`, `.on_hover` and `.on_hover_change`
+  receive the key that was hit.
+- **`.orbit(target, distance)`** adds a damped orbit camera: left-drag orbits, right-, middle- or
+  Shift-drag pans, the wheel zooms. Changing `target` or `distance` from state flies there.
+- **`cx.set_environment_preset(EnvPreset)`** sets image-based lighting and an optional skybox;
+  `cx.environment_with` loads a custom `.hdr`.
+- **`cx.time()`** returns the slot's elapsed seconds and marks it animating. A scene that never
+  calls it stops drawing once the camera settles.
+- **`anchor_pin(scene_anchor(viewport, node, offset), [dx, dy], |proj| ...)`** pins a 2D element to
+  a 3D point, with `proj.occluded` telling you when the point is hidden. Use `scene_window_anchor`
+  for viewports offset inside split panes.
+- **`occlude_orbit(panel)`** (and `occlude_orbit_and_hover`) stops pointer input on a floating HUD
+  panel from reaching the camera underneath.
 
-## Three.js / R3F + Rune → Relic cheat sheet
+## React Three Fiber → relic-rune
 
 | Three.js / React Three Fiber | Relic + `relic-rune` |
 | --- | --- |
@@ -148,38 +133,16 @@ fn main() {
 | `<Html position={[0, 1, 0]}>` | `anchor_pin(scene_anchor("main", "node", Vec3::Y), [dx, dy], \|proj\| ...)` |
 | `<EffectComposer><Bloom /><SSAO /></EffectComposer>` | Enabled by default (`4×` MSAA + HDR Bloom/SSAO/ACES/FXAA); override via `.post_processing(...)` |
 
-## Coordinate & color invariants
+Conventions (right-handed, `+Y` up, radians, linear RGB with sRGB-decoding `*_hex` constructors)
+are in [ARCHITECTURE.md](../../ARCHITECTURE.md#conventions); for 2D Rune colors use
+`rune_srgb_color(0xRRGGBB, alpha)`. The [two scene pitfalls](../relic/README.md#two-pitfalls)
+(memoize assets, key dynamic lists) apply here unchanged.
 
-- **Right-handed world coordinates:** `+X` right, `+Y` up, `+Z` toward the viewer (cameras look down
-  `-Z` by default).
-- **`wgpu` `[0, 1]` clip depth:** projection matrices map near..far to `0.0..=1.0`; 2D viewport and
-  anchor coordinates use a top-left `[0.0, 0.0]` origin in logical layout points.
-- **Linear RGB on the GPU vs sRGB hex helpers:** raw `Vec3` / `[f32; 3]` color fields on materials
-  and lights are **linear RGB**. Pass `0xRRGGBB` sRGB literals to `*_hex` helpers
-  (`StandardMaterial::from_hex`, `PhysicalMaterial::clearcoat_paint`, `Scene::with_background`,
-  `AmbientLight::new`, `PointLight::new`) or convert with `srgb_to_linear(hex_rgb(0xRRGGBB))`. For
-  2D `rune::Color` fills/borders, use **`rune_srgb_color(0xRRGGBB, alpha)`**.
-- **Angles in radians:** all rotations (`.rotation_x/y/z`, `Quat::from_rotation_*`), vertical
-  `fov_y`, `OrbitSpec` `yaw`/`pitch`, and `SpotLight` cone angles are in **radians**.
+## Depending on Rune
 
-## 3 pitfalls to avoid
-
-1. **Memoize procedural or loaded `MeshData` and `Texture2D` with `cx.mesh_with` / `cx.texture_with`:**
-   Built-in parametric shapes (`SphereGeometry`, `BoxGeometry`, `TorusGeometry`, ...) automatically
-   share cached GPU batches. For custom `MeshData`, `.glb`/`.obj` geometry, or procedural/decoded
-   `Texture2D` maps, always wrap construction in `cx.mesh_with("key", || ...)` and
-   `cx.texture_with("key", || ...)` (and `cx.environment_with` for custom HDR maps) so `init` runs
-   once instead of rebuilding and re-uploading GPU buffers on every `view` commit.
-2. **Use stable keys (`("tag", i)` or `Key3d::Indexed("tag", i)`) and `cx.prune_scope` for dynamic lists:**
-   `Scene` natively indexes `Key3d ↔ NodeId` in `O(1)`. Pass zero-allocation tuple keys like
-   `cx.upsert_mesh(("orb", i), ...)` (or domain IDs `("entity", item.id)`) inside
-   `cx.prune_scope("items", |cx| ...)` so dynamic additions/removals prune cleanly without rebuilding
-   static nodes.
-3. **Copy Rune's exact `[patch.crates-io]` block at one matching `(git URL, rev)` into your root `Cargo.toml`:**
-   Cargo ignores `[patch.crates-io]` sections declared inside dependencies, and treats any differing
-   `(git URL, rev)` pair as a separate crate graph (either compiling two incompatible copies of Rune
-   or warning `Patch ... was not used`). Pin `relic-rune`, `rune`, and every Rune patch to one
-   identical `(git URL, rev)` in your application's workspace root `Cargo.toml`:
+Cargo ignores `[patch.crates-io]` sections inside dependencies, and treats any differing
+`(git URL, rev)` pair as a separate crate. Pin `rune` and every Rune patch to the one rev
+`relic-rune` uses, in your workspace root `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -198,6 +161,9 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "7f5
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7f51fc9cb8a300eeba1a959a92e6afc4ef2f046c" }
 ```
+
+`scripts/check-rune-pins.sh` checks this for the repository's own manifests. Standalone `relic`
+needs no patches.
 
 ## Optional GPU features: compressed textures
 
@@ -218,18 +184,11 @@ is not on by default: enable it when texture memory matters more to your app tha
 renderer. Where Rune already draws with wgpu the request is free. `scene_stats(key)` reports
 `compressed_textures` and `texture_bytes`, so the saving can be measured.
 
-## Closed-loop headless verification for coding agents
+## Testing without a GPU
 
-Agents building apps with `relic-rune` should verify both **interaction logic** (zero-GPU unit
-tests) and **rendered pixels across time** (headless CLI snapshots):
-
-### 1. Zero-GPU unit tests (`App::headless_relic_runtime` / `App::headless_runtime`)
-
-Rune's `App::headless_runtime(size: (f32, f32), env: Env) -> Runtime<S>` builds the full layout,
-accessibility, and input runtime without opening a window or touching a GPU. Pair it with
-`RelicCompositor::step_headless(&mut rt, dt)` (or use `App::headless_relic_runtime` in one call) to
-test 3D raycast clicks, hover enter/leave bubbling, `.orbit(...)` camera springs, `occlude_orbit`
-HUD cards, and 2D `anchor_pin` layout rects in milliseconds:
+`App::headless_relic_runtime` builds Rune's layout, accessibility and input runtime with the Relic
+compositor attached, with no window and no device. Clicks, hover, camera springs and anchor pins
+are testable in milliseconds:
 
 ```rust
 use relic_rune::prelude::*;
@@ -257,28 +216,11 @@ fn clicking_3d_orb_selects_it_and_mounts_2d_anchor_badge() {
 }
 ```
 
-### 2. Visual CLI verification & multi-timestamp snapshots
+## Headless snapshots
 
-Every `App::new(...).with_relic().run()` binary inherits Rune's deterministic headless CLI in debug
-builds (and in `--release` builds when `relic-rune/tooling` or `rune/tooling` is enabled):
-
-```bash
-# Discover registered AppSpec::scenes without opening a window:
-cargo run --manifest-path examples/rune-embed/Cargo.toml -- --list-scenes
-
-# Dump laid-out 2D + effect-slot rectangles and Accessibility JSON:
-cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- --tree target/minimal-tree.json
-
-# Multi-timestamp PNG snapshots — ALWAYS compare t = 0s and t = 3.0s when cx.time(),
-# damped camera springs, rigid-body PhysicsWorld, or GPU cloth/particles are active:
-cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- \
-    --snap target/minimal-t0.png
-cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view -- \
-    --snap target/minimal-t3.png --at 3.0
-
-# Replay timestamped pointer/key JSON scripts into a contact-sheet filmstrip:
-#   my-app --script scripts/orbit.json --frames 24 --every 4 --strip target/orbit-strip.png
-```
-
-Capturing both `t0.png` and `t3.png --at 3.0` catches broken time plumbing, diverged physics/cloth
-integration, clipped HUD badges during animation, and views that fail to settle cleanly.
+Every `App::new(...).with_relic().run()` binary inherits Rune's headless CLI (`--list-scenes`,
+`--scene`, `--snap`, `--at`, `--tree`, `--script`, `--strip`) in debug builds, and in release with
+the `tooling` feature. Compare `--snap t0.png` with `--snap t3.png --at 3.0` whenever `cx.time()`,
+springs, physics or cloth are active: it catches broken time plumbing, diverging simulations and
+views that never settle. Commands are in
+[examples/README.md](../../examples/README.md#headless-verification).
