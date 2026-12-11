@@ -13,9 +13,9 @@
 //!
 //! | Module | Crate | GPU? |
 //! |--------|-------|------|
-//! | [`core`] | `relic-core` — `Scene`, declarative `SceneView` / `SceneReconciler` (`scene3d`, `group3d`, `mesh3d`, `vat_mesh3d`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
-//! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, and `SpringCamera` | no |
-//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
+//! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
+//! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, `SpringCamera`, and the `MapControls` / `ArcballControls` / `FlyControls` camera rigs | no |
+//! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
 //!
@@ -39,9 +39,11 @@
 //! );
 //! ```
 //!
-//! Or build reactive 3D scenes declaratively as pure functions of state with [`scene3d`](core::scene3d)
-//! and [`SceneReconciler`](core::SceneReconciler) — with keyed node identity, memoized procedural
-//! textures/meshes, hierarchical lights, hover/click handlers, and 3D-to-2D UI anchors:
+//! Or drive a zero-allocation retained keyed [`Scene`](core::Scene) with
+//! [`SceneHost`](core::SceneHost) and [`Cx3d`](core::Cx3d) — populating static geometry once in
+//! [`SceneHost::init_with`](core::SceneHost::init_with), mutating only `O(k)` changing nodes in
+//! place via [`SceneHost::sync_with`](core::SceneHost::sync_with) and [`NodeMut`](core::NodeMut),
+//! and handling clicks via key-delegated [`HitEvent`](core::HitEvent) callbacks:
 //!
 //! ```
 //! use relic::prelude::*;
@@ -51,34 +53,44 @@
 //!     selected: bool,
 //! }
 //!
-//! fn view(s: &StudioState, cx: &mut Cx3d<'_>) -> SceneView<StudioState> {
-//!     let checker = cx.texture_with("floor", || Texture2D::checkerboard(64, 8, 0x2a2f3a, 0x14171d));
-//!     let mat = if s.selected || cx.is_hovered("orb") {
-//!         StandardMaterial::amber_core()
-//!     } else {
-//!         StandardMaterial::gold().with_albedo_map(checker)
-//!     };
-//!     scene3d()
-//!         .background(0x07080b)
-//!         .perspective_look_at(Vec3::new(0.0, 1.4, 4.5), Vec3::new(0.0, 0.6, 0.0), 0.65)
-//!         .child(
-//!             group3d("pedestal")
-//!                 .child(mesh3d("plinth", BoxGeometry::new(1.4, 0.3, 1.4), StandardMaterial::obsidian()))
-//!                 .child(
-//!                     mesh3d("orb", SphereGeometry::new(0.6, 32), mat)
-//!                         .xyz(0.0, 0.75, 0.0)
-//!                         .outlined(s.selected)
-//!                         .on_click(|st: &mut StudioState, _ev| st.selected = !st.selected),
-//!                 ),
-//!         )
-//! }
-//!
 //! let mut state = StudioState::default();
-//! let mut reconciler = SceneReconciler::new();
-//! reconciler.set_viewport_size(1280.0, 720.0);
-//! reconciler.reconcile_with(&state, view);
-//! let pin = reconciler.project_anchor("orb", Vec3::ZERO).expect("orb projects");
-//! assert_eq!(reconciler.click(&mut state, pin.screen[0], pin.screen[1]), Some(Key3d::from("orb")));
+//! let mut host = SceneHost::<StudioState>::new();
+//! host.set_viewport_size(1280.0, 720.0);
+//! host.on_click(|st, hit| {
+//!     if hit.is_key("orb") {
+//!         st.selected = !st.selected;
+//!     }
+//! });
+//! host.init_with(|cx| {
+//!     let checker = cx.texture_with("floor", || Texture2D::checkerboard(64, 8, 0x2a2f3a, 0x14171d));
+//!     cx.set_background(0x07080b);
+//!     cx.perspective_look_at(Vec3::new(0.0, 1.4, 4.5), Vec3::new(0.0, 0.6, 0.0), 0.65);
+//!     cx.upsert_group("pedestal", Transform::IDENTITY);
+//!     cx.upsert_mesh_in(
+//!         "pedestal",
+//!         "plinth",
+//!         BoxGeometry::new(1.4, 0.3, 1.4),
+//!         StandardMaterial::obsidian(),
+//!     );
+//!     cx.upsert_mesh_in(
+//!         "pedestal",
+//!         "orb",
+//!         SphereGeometry::new(0.6, 32),
+//!         StandardMaterial::gold().with_albedo_map(checker),
+//!     )
+//!     .set_xyz(0.0, 0.75, 0.0);
+//! });
+//! host.sync_with(&state, |s, cx| {
+//!     let highlight = s.selected || cx.is_hovered("orb");
+//!     if let Some(mut orb) = cx.node("orb") {
+//!         orb.set_outlined(s.selected);
+//!         if highlight {
+//!             orb.set_material(StandardMaterial::amber_core());
+//!         }
+//!     }
+//! });
+//! let pin = host.project_anchor("orb", Vec3::ZERO).expect("orb projects");
+//! assert_eq!(host.click(&mut state, pin.screen[0], pin.screen[1]), Some(Key3d::from("orb")));
 //! assert!(state.selected);
 //! ```
 //!
@@ -158,7 +170,9 @@
 //! // renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
 //! ```
 //!
-//! Tier-2 scenes add Wavefront `.obj`/`.mtl` and glTF 2.0 / `.glb` loaders, skeletal skinning,
+//! Tier-2 scenes add Wavefront `.obj`/`.mtl`, glTF 2.0 / `.glb`, and Stanford `.ply` / Gaussian
+//! `.splat` loaders, `GltfExporter` /
+//! `write_glb` export, skeletal skinning,
 //! morph targets, `AnimationMixer`, 3-tier `Lod`, `Frustum` culling, SAH `Bvh` picking, and HDR
 //! `EffectComposer` post-processing:
 //!
@@ -181,6 +195,10 @@
 //!     mixer.play(clip);
 //! }
 //! mixer.update(1.0 / 60.0, &mut scene);
+//!
+//! // Any scene (or subtree) serializes back out to a self-contained `.glb` with PNG textures.
+//! let exported = GltfExporter::new().with_clips(mixer.clips()).write_glb(&scene);
+//! std::fs::write("scene.glb", exported)?;
 //!
 //! scene.add_lod(
 //!     Lod::new(StandardMaterial::gold())
@@ -261,6 +279,10 @@
 #![warn(missing_docs)]
 
 pub use relic_core as core;
+/// PNG / JPEG decoding into [`core::Texture2D`] (the `relic-image` crate; requires the `image`
+/// cargo feature).
+#[cfg(feature = "image")]
+pub use relic_image as image;
 pub use relic_physics as physics;
 pub use relic_render as render;
 
@@ -273,46 +295,68 @@ pub mod prelude {
     pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
     pub use relic_core::{
         Aabb, AabbHit, ActionId, AmbientLight, AnchorProjection, AnimationAction, AnimationClip,
-        AnimationMixer, AssetError, BlendMode, BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats,
-        BvhTraverseStats, Camera, CameraView, CapsuleGeometry, ClipId, Collider, ColliderShape,
-        ConeGeometry, CubicKeyframes, CubicMorphValues, Cx3d, CylinderGeometry,
-        DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, DirectionalLight, El3d,
-        EnvPreset, EnvironmentConfig, EnvironmentMap, Fog, Frustum, FrustumPlane,
+        AnimationMixer, ArcLengthTable, AssetError, BackgroundClickHandler, Bevel, BlendMode,
+        BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats, BvhTraverseStats, Camera, CameraView,
+        CapsuleGeometry, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,
+        ClipId, Collider, ColliderShape, ConeGeometry, CubicBezierCurve, CubicBezierCurve2,
+        CubicBezierCurve3, CubicKeyframes, CubicMorphValues, Curve, Curve2, Curve3, CurveFrames,
+        CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d, CylinderGeometry,
+        DEFAULT_ARC_DIVISIONS, DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS,
+        DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_TEXT_CURVE_SEGMENTS, DecalGeometry, DecalProjector,
+        DirectionalLight, EllipseCurve, EnvPreset, EnvironmentConfig, EnvironmentMap,
+        ExtrudeGeometry, ExtrudeOptions, FillRule, Fog, Font, FontError, Frustum, FrustumPlane,
         GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z,
-        Geometry, GeometryVideo, GeometryVideoConfig, GeometryVideoError, GizmoAxis, GizmoMode,
-        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions,
-        GltfSceneInstance, Group, HemisphereLight, HitEvent, ImageDecoder, ImportedAlphaMode,
+        GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo, GeometryVideoConfig,
+        GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode, GizmoSpace,
+        GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
+        GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline, GlyphPoint, Group,
+        HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder, ImportedAlphaMode,
         ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
         ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
         ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, Interpolation, Key3d,
-        KeyframeTrack, LightHelper, LineEntry, LineSegments, LineVertexData, Lod, LodEntry,
-        LodLevel, LoopMode, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, Material, Mesh, MeshData,
-        MeshEntry, MeshPhysicalMaterial, MorphTarget, Node3d, NodeId, ObjAsset, ObjObject,
-        ObjSubmesh, OrbitSpec, OrthographicCamera, PerspectiveCamera, PhysicalMaterial,
-        PlaneGeometry, PointLight, Points, PointsEntry, PointsMaterial, Projection, Ray, RayHit,
-        Raycaster, RibbonCurve, Scene, SceneGraph, SceneNode, SceneReconciler, SceneView,
-        ShaderMaterial, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry, SphereGeometry,
-        SpotLight, Sprite, SpriteEntry, StandardMaterial, Texture2D, TextureFilter, TextureId,
-        TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls,
-        TriangleHit, VatMesh, VatMeshEntry, VatSource, Vertex, bounding_sphere_of_aabb, box_mesh,
-        capsule_mesh, cone_mesh, cubemap_face_direction, cylinder_mesh, dct2_orthonormal,
-        decal_mesh, evaluate_morph_vertices, group3d, idct2_orthonormal, lines3d,
-        load_glb_from_path, load_glb_from_path_with_options, load_gltf_from_path,
-        load_gltf_from_path_with_options, load_hdr_from_path, load_obj_from_path, lod3d, mesh3d,
-        normalize_skin_weights, pack_vat_position_texture, parse_glb, parse_glb_with_options,
-        parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl,
-        parse_obj, parse_obj_with_mtl, plane_mesh, point_light3d, points3d, raycast_aabb,
-        raycast_aabb_distance, raycast_sphere, raycast_triangle, scene3d, shader_mesh3d,
-        sphere_mesh, spot_light3d, sprite3d, torus_mesh, transform_aabb,
-        unpack_vat_position_texture, vat_carrier_mesh, vat_mesh3d, write_hdr, write_obj,
+        KeyframeTrack, LatheGeometry, LatheOptions, LayoutGlyph, LightHelper, LineCurve,
+        LineCurve2, LineCurve3, LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel,
+        LoopMode, MAX_ANISOTROPY, MAX_CURVE_SEGMENTS, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
+        Material, Mesh, MeshData, MeshEntry, MeshPhysicalMaterial, MorphTarget, NodeId, NodeMut,
+        ObjAsset, ObjObject, ObjSubmesh, OrbitSpec, OrthographicCamera, Path2D, PerspectiveCamera,
+        PhysicalMaterial, PlaneGeometry, PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions,
+        PointLight, PointerOutcome, Points, PointsEntry, PointsMaterial, Projection,
+        QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster,
+        RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig, SdfFontAtlas,
+        SdfGlyph, SdfTextGeometry, ShaderMaterial, Shape2D, ShapeGeometry, ShapePoints, Skeleton,
+        SkeletonHelper, SkinnedMesh, SkinnedMeshEntry, SphereGeometry, SplatDepthSorter, SpotLight,
+        Sprite, SpriteEntry, StandardMaterial, SweepOptions, TextAlign, TextGeometry, TextGlyph,
+        TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId, TextureWrap,
+        TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls, TriangleHit,
+        TubeGeometry, TubeOptions, VatMesh, VatMeshEntry, VatSource, Vertex,
+        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cone_mesh, cubemap_face_direction,
+        cylinder_mesh, dct2_orthonormal, decal_mesh, decode_png, encode_png,
+        evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, full_mip_level_count,
+        idct2_orthonormal, lathe_mesh, load_font_from_path, load_glb_from_path,
+        load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
+        load_hdr_from_path, load_obj_from_path, load_ply_from_path, load_splats_from_path,
+        mip_extent, normalize_skin_weights, pack_vat_position_texture, parse_glb,
+        parse_glb_with_options, parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver,
+        parse_hdr, parse_mtl, parse_obj, parse_obj_with_mtl, parse_ply, parse_ply_header,
+        parse_ply_splats, parse_ply_with_options, parse_splat, plane_mesh, raycast_aabb,
+        raycast_aabb_distance, raycast_sphere, raycast_triangle, sdf_text_mesh, shape_mesh,
+        sphere_mesh, text_mesh, torus_mesh, transform_aabb, triangulate_polygon, tube_mesh,
+        unpack_vat_position_texture, vat_carrier_mesh, write_glb, write_hdr, write_obj,
+    };
+    #[cfg(feature = "ktx2")]
+    pub use relic_image::decode_ktx2;
+    #[cfg(feature = "image")]
+    pub use relic_image::{
+        DecodeLimits, ImageError, ImageFormat, Texture2DImageExt, decode_image, image_decoder,
     };
     pub use relic_physics::{
-        BodyType, CachedTriangle, CharacterMoveResult, ColliderMaterial, ContactManifold,
-        ContactPoint, DistanceJoint, HingeJoint, JointId, MAX_MANIFOLD_POINTS, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, RigidBody, RigidBodyId,
-        SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh,
-        WheelSuspensionSample, closest_point_on_triangle, closest_points_segment_segment,
-        collide_bodies, collide_shapes,
+        ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterMoveResult,
+        ColliderMaterial, ContactManifold, ContactPoint, DistanceJoint, FlyControls, FlyInput,
+        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
+        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
+        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
+        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
+        closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     pub use relic_render::wgpu;
     pub use relic_render::{
@@ -323,12 +367,13 @@ pub mod prelude {
         IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE, IblCache,
         IblEnvironment, InstanceData, InstancedMeshPass, Lighting, LineBlend, LinePass,
         LineUniforms, LineVertex, MAX_BLOOM_MIPS, MAX_GPU_JOINTS, MAX_LIGHTS, MAX_SHADOW_MAPS,
-        MaterialBindGroup, MeshPipelineKey, OUTLINE_MASK_FORMAT, OffscreenTarget, OutlineConfig,
-        OutlineMaskPipeline, PointInstance, PointsPass, PointsUniforms, PostProcessConfig,
-        PrimBlendMode, RelicModel, RelicScene, RenderError, RenderStats, Renderer, RibbonPass,
-        RibbonVertex, SHADER_PRELUDE_WGSL, SHADOW_ATLAS_SIZE, SceneLighting, SceneRenderer,
-        SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass, ShadowTile,
-        SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass, SkyboxParams, SkyboxPass,
+        MaterialBindGroup, MeshPipelineKey, MipGenerator, OUTLINE_MASK_FORMAT, OffscreenTarget,
+        OutlineConfig, OutlineMaskPipeline, PointInstance, PointsPass, PointsUniforms,
+        PostProcessConfig, PrimBlendMode, RelicModel, RelicScene, RenderError, RenderStats,
+        Renderer, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADOW_ATLAS_SIZE, SceneLighting,
+        SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass,
+        ShadowTile, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass, SkyboxParams,
+        SkyboxPass, SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, SplatUniforms,
         SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, TRANSMISSION_GRAB_MIPS,
         TargetFormats, ToneMapping, TransmissionGrabChain, VatCarrierKey, VatMeshPass, VatUniforms,
         ViewportPool, csm_directional_matrices, directional_shadow_matrix,

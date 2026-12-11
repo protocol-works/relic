@@ -1,4 +1,5 @@
-//! Minimal declarative Relic 3D + Rune UI example (`~50` lines, pure domain `AppState`).
+//! Minimal retained keyed Relic 3D + Rune UI example (`~50` lines, pure domain `AppState`,
+//! zero per-frame scene-tree allocations).
 //!
 //! Run interactively:
 //!   `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view`
@@ -22,37 +23,48 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut stage = el()
         .w_full()
         .h_full()
-        .with_scene3d("main", |s: &AppState, cx| {
-            let t = cx.time();
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .skybox_blur(0.32)
-                .directional_light(
-                    DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
-                        .with_cast_shadow(true),
-                )
-                .child(
-                    mesh3d(
+        .with_scene3d("main", |v: Scene3d<AppState>| {
+            v.orbit(Vec3::new(0.0, 0.05, 0.0), 5.6)
+                .init(|cx| {
+                    cx.set_environment_preset(EnvPreset::StudioSoftbox)
+                        .set_skybox_blur(0.32)
+                        .set_directional_light(
+                            DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
+                                .with_cast_shadow(true),
+                        );
+                    cx.upsert_mesh(
                         "pedestal",
                         CylinderGeometry::new(3.4, 3.6, 0.24, 64),
                         StandardMaterial::obsidian().with_roughness(0.24),
                     )
-                    .xyz(0.0, -0.78, 0.0),
-                )
-                .children(ORBS.iter().enumerate().map(|(i, &(_, hex, metal, rough))| {
-                    let x = (i as f32 - 1.0) * 1.95;
-                    let y = 0.12 + (t * 1.8 + i as f32 * 1.3).sin() * 0.14;
-                    let mat = StandardMaterial::from_hex(hex)
-                        .with_metallic(metal)
-                        .with_roughness(rough)
-                        .with_clearcoat(0.65, 0.10);
-                    mesh3d(("orb", i), SphereGeometry::new(0.68, 48), mat)
-                        .xyz(x, y, 0.0)
-                        .outlined(s.selected == i)
-                        .on_click(move |s: &mut AppState, _| s.selected = i)
-                }))
-        })
-        .orbit(Vec3::new(0.0, 0.05, 0.0), 5.6);
+                    .set_xyz(0.0, -0.78, 0.0);
+
+                    for (i, &(_, hex, metal, rough)) in ORBS.iter().enumerate() {
+                        let x = (i as f32 - 1.0) * 1.95;
+                        let mat = StandardMaterial::from_hex(hex)
+                            .with_metallic(metal)
+                            .with_roughness(rough)
+                            .with_clearcoat(0.65, 0.10);
+                        cx.upsert_mesh(("orb", i), SphereGeometry::new(0.68, 48), mat)
+                            .set_xyz(x, 0.12, 0.0);
+                    }
+                })
+                .sync(|s, cx| {
+                    let t = cx.time();
+                    for i in 0..ORBS.len() {
+                        let x = (i as f32 - 1.0) * 1.95;
+                        let y = 0.12 + (t * 1.8 + i as f32 * 1.3).sin() * 0.14;
+                        if let Some(mut orb) = cx.node(("orb", i)) {
+                            orb.set_xyz(x, y, 0.0).set_outlined(s.selected == i);
+                        }
+                    }
+                })
+                .on_click(|s, hit| {
+                    if let Some(i) = hit.indexed_usize("orb") {
+                        s.selected = i;
+                    }
+                })
+        });
 
     if let Some(badge) = anchor_pin(
         scene_anchor("main", ("orb", s.selected), Vec3::new(0.0, 0.86, 0.0)),
@@ -92,7 +104,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
 fn main() {
     App::new(AppSpec::new(
-        "Relic × Rune — Minimal Declarative 3D View",
+        "Relic × Rune — Minimal Retained 3D View",
         (1280.0, 720.0),
         AppState::default,
         view,

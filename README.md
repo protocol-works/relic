@@ -5,7 +5,7 @@
 <h1 align="center">Relic</h1>
 
 <p align="center">
-  <b>A small, portable, Three.js-style embeddable 3D engine for Rust — declarative <code>SceneView</code> &amp; retained scene graph, PBR &amp; IBL materials, raycasting, automatic instancing, rigid-body physics, and zero-copy Rune UI viewports on <code>wgpu</code> + <code>glam</code>.</b>
+  <b>A small, portable, Three.js-style embeddable 3D engine for Rust — zero-allocation retained keyed <code>Scene</code> &amp; <code>SceneHost</code>, PBR &amp; IBL materials, raycasting, automatic instancing, rigid-body physics, and zero-copy Rune UI viewports on <code>wgpu</code> + <code>glam</code>.</b>
 </p>
 
 <p align="center">
@@ -22,11 +22,11 @@ scenes actually need — without an ECS, an asset pipeline, or a mandatory windo
 
 | Crate | Role | GPU / UI? |
 | --- | --- | --- |
-| [`relic-core`](crates/relic-core) | Declarative `SceneView` / `El3d` (`scene3d`, `group3d`, `mesh3d`) + stateful `SceneReconciler`, Three.js-style `Scene`, `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, parametric & custom `Geometry`, `StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`, `alpha_cutoff`, `ao_map`), HDR `EnvironmentMap` (`EnvPreset`, `.hdr` RGBE), custom WGSL `ShaderMaterial`, `AnimationMixer`, `MorphTarget`, 64-joint `Skeleton`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `TransformControls` 3D gizmos, debug helpers, BVH `DecalGeometry`, `AnchorProjection` 3D→2D pins, `Frustum` culling, and 12-bin SAH `Bvh` picking | No (`glam` only) |
-| [`relic-physics`](crates/relic-physics) | Deterministic fixed-substep `PhysicsWorld` rigid-body engine (`Sphere`, 4-point SAT `Box`, `Capsule`, `O(log N)` BVH concave `TriMesh`, PGS friction solver, `DistanceJoint`, `HingeJoint`, raycast / sweep / character / vehicle queries, `sync_to_scene`), plus 1D/3D damped springs (`SpringValue`, `SpringVec3`) and `SpringCamera` | No (`glam` + `relic-core`) |
+| [`relic-core`](crates/relic-core) | Zero-allocation retained keyed `Scene` (`Key3d ↔ NodeId`, `NodeMut`, `upsert_mesh`, `upsert_vat_mesh`, `upsert_group`) + `SceneHost` / `Cx3d` (`.init_with`, `.sync_with`, `prune_scope`, key-delegated `HitEvent`), Three.js-style `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`, `Points`, parametric & custom `Geometry`, `Curve` / `CurvePath` / `Shape2D` paths with beveled `ExtrudeGeometry`, `TubeGeometry` & `LatheGeometry`, TrueType `Font` → extruded `TextGeometry` & SDF `SdfFontAtlas` labels, `StandardMaterial` & `PhysicalMaterial` (`clearcoat_paint`, `refractive_glass`, `diamond`, `velvet`, `alpha_cutoff`, `ao_map`), HDR `EnvironmentMap` (`EnvPreset`, `.hdr` RGBE), custom WGSL `ShaderMaterial`, `AnimationMixer`, `MorphTarget`, 64-joint `Skeleton`, `.obj`/`.mtl` & glTF 2.0 / `.glb` loaders, `TransformControls` 3D gizmos, debug helpers, BVH `DecalGeometry`, `AnchorProjection` 3D→2D pins, `Frustum` culling, and 12-bin SAH `Bvh` picking | No (`glam` only) |
+| [`relic-physics`](crates/relic-physics) | Deterministic fixed-substep `PhysicsWorld` rigid-body engine (`Sphere`, 4-point SAT `Box`, `Capsule`, `O(log N)` BVH concave `TriMesh`, PGS friction solver, `DistanceJoint`, `HingeJoint`, raycast / sweep / character / vehicle queries, `sync_to_scene`), plus 1D/3D damped springs (`SpringValue`, `SpringVec3`) and `SpringCamera`, `MapControls` / `ArcballControls` / `FlyControls` camera rigs | No (`glam` + `relic-core`) |
 | [`relic-render`](crates/relic-render) | Hardware-instanced `Renderer` & `EffectComposer` (SSAO, 5-mip Jimenez Bloom, ACES/AgX/Reinhard `ToneMapping`, FXAA 3.11, `OutlineConfig` selection silhouettes), multi-slot `ViewportPool` & zero-copy `EmbeddedViewport`, split-sum `IblCache` & `SkyboxPass`, 2-pass screen-space Snell refraction (`TransmissionGrabChain`), 128-light PBR, 16-tile `4096²` PCF `ShadowAtlas` (4-cascade CSM + spot + 6-face `PointLight` + cutout), `SkinnedMeshPass`, default `wgpu::Features::empty()`, and opt-in `compute` (**1,000,000+ `GpuParticleSystem`** & PBD **`GpuSpringCloth`**) | `wgpu` (`Features::empty()`) |
 | [`relic`](crates/relic) | Standalone facade crate with `use relic::prelude::*;` ([guide](crates/relic/README.md)) | Re-exports above |
-| [`relic-rune`](crates/relic-rune) | First-class modifier bridge for [Rune](https://github.com/anomalyco/rune) UIs: `use relic_rune::prelude::*;`, `App::with_relic()`, `.with_scene3d(key, \|s, cx\| ...)` / `canvas3d(...)`, damped `.orbit(target, distance)`, `scene_anchor` + `anchor_pin`, and `occlude_orbit` ([guide](crates/relic-rune/README.md)) | `relic` + `rune` |
+| [`relic-rune`](crates/relic-rune) | First-class modifier bridge for [Rune](https://github.com/anomalyco/rune) UIs: `use relic_rune::prelude::*;`, `App::with_relic()`, `.with_scene3d(key, \|v\| v.orbit(...).init(...).sync(...).on_click(...))` / `canvas3d(...)`, `scene_anchor` + `anchor_pin`, and `occlude_orbit` ([guide](crates/relic-rune/README.md)) | `relic` + `rune` |
 
 Every default pass needs only `wgpu::Features::empty()` and plain uniform buffers (with opt-in
 `--features compute` adding baseline WebGPU compute shaders & storage buffers — still
@@ -80,8 +80,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Using with Rune (`crates/relic-rune`)
 
 Upgrade any [Rune](https://github.com/anomalyco/rune) app to zero-copy `4×` MSAA + HDR 3D with two
-modifiers — `App::with_relic()` and `.with_scene3d(key, |s, cx| ...)` — while keeping `AppState`
-100% pure domain state (no `Compositor` boilerplate, manual `DeviceKey` tracking, or `last_drag`
+modifiers — `App::with_relic()` and `.with_scene3d(key, |v: Scene3d<S>| ...)` (`.init` once +
+`O(k)` `.sync` + key-delegated `.on_click`) — while keeping `AppState` 100% pure domain state (no
+`Compositor` boilerplate, manual `DeviceKey` tracking, per-frame tree allocations, or `last_drag`
 fields):
 
 ```rust
@@ -96,22 +97,28 @@ fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut stage = el()
         .w_full()
         .h_full()
-        .with_scene3d("main", |s: &AppState, cx| {
-            let t = cx.time();
-            scene3d()
-                .environment_preset(EnvPreset::StudioSoftbox)
-                .directional_light(
-                    DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
-                        .with_cast_shadow(true),
-                )
-                .child(
-                    mesh3d("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold())
-                        .rotation_y(t)
-                        .outlined(s.selected == 1)
-                        .on_click(|s: &mut AppState, _| s.selected ^= 1),
-                )
-        })
-        .orbit(Vec3::ZERO, 5.5);
+        .with_scene3d("main", |v: Scene3d<AppState>| {
+            v.orbit(Vec3::ZERO, 5.5)
+                .init(|cx| {
+                    cx.set_environment_preset(EnvPreset::StudioSoftbox)
+                        .set_directional_light(
+                            DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.42), 1.35)
+                                .with_cast_shadow(true),
+                        );
+                    cx.upsert_mesh("orb", SphereGeometry::new(0.8, 48), StandardMaterial::gold());
+                })
+                .sync(|s, cx| {
+                    let t = cx.time();
+                    if let Some(mut orb) = cx.node("orb") {
+                        orb.set_rotation_y(t).set_outlined(s.selected == 1);
+                    }
+                })
+                .on_click(|s, hit| {
+                    if hit.is_key("orb") {
+                        s.selected ^= 1;
+                    }
+                })
+        });
 
     if let Some(badge) = anchor_pin(
         scene_anchor("main", "orb", Vec3::new(0.0, 1.0, 0.0)),
@@ -158,7 +165,9 @@ viewports, the Three.js / R3F → Relic cheat sheet, `[patch.crates-io]` setup, 
   glass & additive draws, fragment-only or full custom `ShaderMaterial`, `Sprite`, `LineSegments`,
   `Points`, and `RibbonCurve`.
 - **Assets, skeletal animation, LOD & HDR PostFX:** zero-dependency `.glb` / glTF 2.0, `.obj`/`.mtl`,
-  and Radiance `.hdr` (`RGBE`) loaders, 64-joint GPU `SkinnedMeshPass` & `MorphTarget`s,
+  Stanford `.ply` (ASCII / binary meshes & point clouds), 3D Gaussian Splatting `.ply` / `.splat`
+  (`GaussianSplatCloud`, `SplatDepthSorter`), and Radiance `.hdr` (`RGBE`) loaders, `GltfExporter` / `write_glb(&Scene)` `.glb` export with
+  embedded PNG textures (`encode_png` / `decode_png`), 64-joint GPU `SkinnedMeshPass` & `MorphTarget`s,
   `AnimationMixer` crossfades, distance-switched `Lod` instancing, `Frustum` culling, and
   `EffectComposer` (SSAO, 5-mip Jimenez Bloom, ACES / AgX / Reinhard tone mapping, FXAA 3.11, and
   anti-aliased `OutlineConfig` selection silhouettes).
@@ -206,13 +215,18 @@ scenes from [`examples/scenes`](examples/scenes):
 
 | Example | What it shows | Run |
 | --- | --- | --- |
-| [`minimal_view`](examples/rune-embed/examples/minimal_view.rs) | ~50-line declarative `relic_rune::prelude::*` starter (`App::with_relic`, `.with_scene3d`, `.orbit`, `cx.time()`, `EnvPreset`, `.outlined`, `scene_anchor` + `anchor_pin`, `occlude_orbit`, headless `--snap`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
+| [`minimal_view`](examples/rune-embed/examples/minimal_view.rs) | ~50-line retained keyed-`Scene` `relic_rune::prelude::*` starter (`App::with_relic`, `.with_scene3d`, `.orbit`, `.init`, `.sync`, `.on_click`, `cx.time()`, `EnvPreset`, `set_outlined`, `scene_anchor` + `anchor_pin`, `occlude_orbit`, headless `--snap`) | `cargo run --manifest-path examples/rune-embed/Cargo.toml --example minimal_view` |
 | [`rune-embed`](examples/rune-embed) | Full 6-scene Relic × Rune 3D studio (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) with floating glass HUDs, `--list-scenes`, `--ui-snap`, and `--tree` | `just rune-embed` |
 | [`demo`](examples/demo) | Native `winit` + `wgpu` 60–120fps viewer across all 6 scenes (`Sculpture`, `Materials`, `Raycast`, `PostFX`, `Studio`, `Physics`) + `--snap PATH` | `just demo` |
 | [`hello`](examples/hello) | Headless 6-material `Scene` + `Renderer` studio showcase (`StandardMaterial` presets, PCF shadows + `RibbonCurve`) → PNG | `just hello` |
+| [`geometry`](examples/geometry) | Headless gallery of procedural curve, shape & sweep geometry (beveled `ExtrudeGeometry` star, gear & Bézier heart, `LatheGeometry` goblet, closed `TubeGeometry` trefoil knot, spline-swept rail; `--font Font.ttf` adds an extruded `TextGeometry` title and SDF captions) → PNG | `just geometry` |
 | [`hero`](examples/hero) | Headless 4× MSAA render of the 492-ingot liquid-gold **`RELIC`** sculpture (`--pulse` blasts a 3D cluster) → PNG | `just hero` |
 | [`scenes`](examples/scenes) | Shared GPU/UI-free showcase scene suite (`1..=6`), gizmo/anchor controllers, and 60-frame `FrameStats` + `RenderStatsSnapshot` | `cargo test -p relic-example-scenes` |
-| [`bench_engine`](crates/relic-render/examples/bench_engine.rs) | Repeatable `--release` Retina (`2560×1440` 4× MSAA + HDR PostFX) GPU & CPU benchmark suite (PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, 10k-ray SAH `Bvh`) | `cargo run -p relic-render --example bench_engine --features compute --release` |
+| [`bench_engine`](crates/relic-render/examples/bench_engine.rs) | Repeatable `--release` Retina (`2560×1440` 4× MSAA + HDR PostFX) GPU & CPU benchmark suite (PostFX, 128-light PBR, 250k points, 1.05M compute + PBD cloth, 200-body `PhysicsWorld`, 10k-ray SAH `Bvh`, 1M-splat `SplatPass`) | `cargo run -p relic-render --example bench_engine --features compute --release` |
+| [`camera_rigs`](crates/relic-render/examples/camera_rigs.rs) | Headless tour of `MapControls`, `ArcballControls`, and `FlyControls`: one town rendered through each rig after a scripted 60 Hz input sequence (`--at SECONDS`) → PNG | `cargo run -p relic-render --example camera_rigs --release -- --out target/rigs.png --at 3.0` |
+| [`glb_round_trip`](crates/relic-render/examples/glb_round_trip.rs) | Headless `GltfExporter` showcase: exports a textured, skinned, morphed, animated `Scene` to `.glb`, re-imports it with `parse_glb`, and renders original and round trip side by side → PNG | `cargo run -p relic-render --example glb_round_trip --release -- --out target/glb_round_trip.png` |
+| [`ply_viewer`](crates/relic-render/examples/ply_viewer.rs) | Headless `.ply` / `.splat` viewer: renders a file as a lit mesh, a colored point cloud, or depth-sorted Gaussian splat discs; without a file it round-trips one of each through its format → PNG | `cargo run -p relic-render --example ply_viewer --release -- [FILE] --out target/ply_viewer.png` |
+| [`splat_viewer`](crates/relic-render/examples/splat_viewer.rs) | Headless 3D Gaussian splat viewer: a `.ply` / `.splat` capture or a procedural cloud rendered through `SplatPass` (anisotropic, depth-sorted, depth-tested against meshes) beside the isotropic point preview → PNG | `cargo run -p relic-render --example splat_viewer --release -- --out target/splats.png` |
 
 See [`examples/README.md`](examples/README.md) for every scene's headless `--snap` command and
 keyboard controls.
@@ -242,8 +256,8 @@ coding agent when building a 3D app or Rune viewport:
 ```text
 Build this 3D feature with Relic + Rune (`relic_rune::prelude::*`).
 Before writing code, read:
-1. crates/relic-rune/README.md (or crates/relic/README.md for standalone wgpu apps) — single-import prelude, App::with_relic(), .with_scene3d(key, |s, cx| ...), .orbit(target, distance), coordinate/sRGB invariants, and the 3 pitfalls (cx.mesh_with / cx.texture_with memoization, stable ("tag", i) loop keys, and matching Rune [patch.crates-io] rev).
-2. examples/rune-embed/examples/minimal_view.rs and examples/README.md — reference declarative 3D + 2D anchor_pin + occlude_orbit patterns and headless CLI commands.
+1. crates/relic-rune/README.md (or crates/relic/README.md for standalone wgpu apps) — single-import prelude, App::with_relic(), .with_scene3d(key, |v: Scene3d<S>| v.orbit(...).init(...).sync(...).on_click(...)), coordinate/sRGB invariants, and the 3 pitfalls (cx.mesh_with / cx.texture_with memoization, stable ("tag", i) keys + cx.prune_scope, and matching Rune [patch.crates-io] rev).
+2. examples/rune-embed/examples/minimal_view.rs and examples/README.md — reference retained 3D + 2D anchor_pin + occlude_orbit patterns and headless CLI commands.
 
 Verify your changes in a closed loop before finishing:
 - Add a zero-GPU interaction test using `App::headless_relic_runtime` (built on Rune's `App::headless_runtime` + `RelicCompositor::step_headless`) covering 3D clicks/hover/anchors.

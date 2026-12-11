@@ -7,21 +7,47 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Quat, Vec3};
 use relic_core::{Aabb, MeshData, NodeId, transform_aabb};
 
-/// Stable handle identifying a [`RigidBody`] inside a [`crate::PhysicsWorld`].
+use crate::bvh::TriMeshBvh;
+
+/// Stable generational handle identifying a [`RigidBody`] inside a [`crate::PhysicsWorld`].
+///
+/// Recycled arena slots increment their generation counter so stale handles never alias newly
+/// spawned bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RigidBodyId(pub(crate) u32);
+pub struct RigidBodyId {
+    index: u32,
+    generation: u32,
+}
 
 impl RigidBodyId {
+    /// Sentinel handle guaranteed never to match any live body slot.
+    pub(crate) const SENTINEL: Self = Self {
+        index: u32::MAX,
+        generation: u32::MAX,
+    };
+
+    /// Constructs a handle from raw `(index, generation)` components.
+    #[inline]
+    pub(crate) const fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
     /// Raw zero-based arena slot index of this rigid body.
     #[inline]
     pub const fn raw(self) -> u32 {
-        self.0
+        self.index
     }
 
     /// Arena slot index converted to `usize`.
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        self.index as usize
+    }
+
+    /// Monotonic generation counter for the arena slot referenced by this handle.
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.generation
     }
 }
 
@@ -271,6 +297,17 @@ impl PhysicsShape {
 
     /// Tight world-space [`Aabb`] enclosing this shape at `(position, rotation)`.
     pub fn world_aabb(&self, position: Vec3, rotation: Quat) -> Aabb {
+        self.world_aabb_with_bvh(position, rotation, None)
+    }
+
+    /// Tight world-space [`Aabb`] enclosing this shape at `(position, rotation)`, reusing a
+    /// precomputed [`TriMeshBvh`] root AABB in `O(1)` for [`Self::TriMesh`] when available.
+    pub(crate) fn world_aabb_with_bvh(
+        &self,
+        position: Vec3,
+        rotation: Quat,
+        cached_bvh: Option<&TriMeshBvh>,
+    ) -> Aabb {
         let rot = normalize_quat_safe(rotation);
         match self {
             Self::Sphere { radius } => {
@@ -298,13 +335,19 @@ impl PhysicsShape {
                     max: p0.max(p1) + r,
                 }
             }
-            Self::TriMesh { mesh, scale } => match mesh.local_aabb() {
-                Some(local) => {
-                    let world = Mat4::from_scale_rotation_translation(*scale, rot, position);
-                    transform_aabb(local, world)
+            Self::TriMesh { mesh, scale } => {
+                let local = match cached_bvh {
+                    Some(bvh) => bvh.root_aabb(),
+                    None => mesh.local_aabb(),
+                };
+                match local {
+                    Some(local) => {
+                        let world = Mat4::from_scale_rotation_translation(*scale, rot, position);
+                        transform_aabb(local, world)
+                    }
+                    None => Aabb::from_center_half(position, Vec3::ZERO),
                 }
-                None => Aabb::from_center_half(position, Vec3::ZERO),
-            },
+            }
         }
     }
 }
