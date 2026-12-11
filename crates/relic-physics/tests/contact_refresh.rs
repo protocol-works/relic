@@ -1,5 +1,6 @@
-//! Both [`ContactRefresh`] settings must give the same physical behaviour: reusing contacts
-//! within a step is an optimization, not a looser simulation.
+//! Where the two [`ContactRefresh`] settings must give the same physical behaviour. Reusing
+//! contacts lets a contact go unseen for up to a centimetre of travel, so the settings can
+//! differ for geometry thinner than that at low speed; these tests cover what must not differ.
 
 use relic_physics::glam::Vec3;
 use relic_physics::{ContactRefresh, PhysicsShape, PhysicsWorld, RigidBody};

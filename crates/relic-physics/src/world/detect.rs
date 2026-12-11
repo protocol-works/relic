@@ -12,7 +12,8 @@ use crate::solver::POSITION_SLOP;
 /// How far any point of a body may travel within a step before [`ContactRefresh::MovedBodies`]
 /// detects that body's contacts again. A body is refreshed before the substep that would take
 /// it past this distance, so a contact that begins mid-step goes unseen for at most this much
-/// travel, or one substep's worth for a body faster than that.
+/// travel plus one substep's worth. The prediction uses the velocity before the solver runs, so
+/// an impulse in that substep can add to it.
 pub(super) const CONTACT_REFRESH_TRAVEL: f32 = 2.0 * POSITION_SLOP;
 
 /// The manifolds one candidate pair produced: `manifolds[start..end]`.
@@ -311,6 +312,43 @@ mod tests {
                 .with_velocity(Vec3::new(6.0, 0.0, 0.0)),
         );
         assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 2), 4);
+    }
+
+    #[test]
+    fn a_slow_body_is_still_refreshed_when_a_fast_one_shares_the_step() {
+        // Two separate sliders on one floor. The fast one is detected in all four substeps. The
+        // slow one covers 4 mm per substep, so it is due once more, before the third substep:
+        // its travel must neither be cleared by the fast body's passes nor left to pile up.
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(50.0, 0.5, 10.0)))
+                .with_xyz(0.0, -0.5, 0.0)
+                .with_friction(0.0),
+        );
+        for (z, speed) in [(-3.0, 6.0), (3.0, 1.0)] {
+            world.add_body(
+                RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                    .with_xyz(0.0, 0.5, z)
+                    .with_friction(0.0)
+                    .with_velocity(Vec3::new(speed, 0.0, 0.0)),
+            );
+        }
+        assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 2), 4 + 2);
+    }
+
+    #[test]
+    fn a_fast_kinematic_body_has_its_contacts_detected_in_every_substep() {
+        // A kinematic body is moved by its velocity, not by forces, and counts as moving too.
+        // At 2 units/s it covers 8 mm per substep: due before every substep, but only if both
+        // the travel it has made and the travel it is about to make are counted.
+        let mut world = PhysicsWorld::new().with_gravity(Vec3::ZERO);
+        world.add_body(RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0));
+        world.add_body(
+            RigidBody::kinematic(PhysicsShape::cube(0.5))
+                .with_xyz(0.0, 1.0005, 0.0)
+                .with_velocity(Vec3::new(2.0, 0.0, 0.0)),
+        );
+        assert_eq!(narrowphase_pairs_in_one_frame(&mut world, 0), 4);
     }
 
     /// The pair of slot indices of every manifold the world currently holds, in solve order.

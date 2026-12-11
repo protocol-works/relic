@@ -266,8 +266,9 @@ pub enum ContactRefresh {
     /// than a centimetre since they were last detected, and reuse the rest, carrying each contact
     /// point along with its bodies. Resting piles skip most collision detection. A body that
     /// covers more than half a centimetre per substep is still checked every substep, so a
-    /// contact that begins mid-step goes unseen for at most one substep of travel or one
-    /// centimetre, whichever is larger.
+    /// contact that begins mid-step goes unseen for at most a centimetre plus one substep of
+    /// travel. Geometry thinner than about a centimetre can therefore be passed at low speed
+    /// where [`Self::EverySubstep`] would stop the body.
     #[default]
     MovedBodies,
     /// Every substep detects all contacts again. The most accurate setting and the costliest:
