@@ -1,20 +1,16 @@
 # relic-physics
 
-Deterministic GPU-free rigid-body simulation and motion helpers for
-[Relic](https://github.com/protocol-works/relic):
+Deterministic, GPU-free simulation and motion for
+[Relic](https://github.com/protocol-works/relic). No clocks and no global RNG: `dt` is always an
+argument. Depends on `glam` and `relic-core`, with `#![forbid(unsafe_code)]`.
 
-* `PhysicsWorld` — fixed-substep (`<= 1/240 s`) rigid-body & collision engine (`RigidBody`,
-  `PhysicsShape::{Sphere, Box, Capsule, TriMesh}`, `+X` sweep-and-prune, exact 4-point SAT `Box` &
-  `O(log N)` BVH concave `TriMesh` manifolds, warm-started PGS friction & Baumgarte position
-  solvers, `DistanceJoint`, `HingeJoint`, `raycast`, `sweep_sphere`, `move_character`,
-  `sample_vehicle_wheel`, and `sync_to_scene`).
-* `SpringValue`, `SpringVec3`, and `SpringCamera` — 1D/3D damped springs and a spring-eased
-  orbit/pan/zoom camera controller.
-* `MapControls`, `ArcballControls`, and `FlyControls` — a ground-plane map camera with
-  cursor-anchored pan and zoom, a free-rotation arcball with no pole to lock at, and a
-  free-flight camera, all driven by plain pointer and axis input.
+- **`PhysicsWorld`:** fixed-substep rigid bodies with sphere, box, capsule and concave triangle-mesh
+  shapes, a friction solver, `DistanceJoint` and `HingeJoint`, and queries (`raycast`,
+  `sweep_sphere`, `move_character`, `sample_vehicle_wheel`). `sync_to_scene` writes poses to a
+  `Scene`.
+- **Springs:** `SpringValue` and `SpringVec3` damped springs, and `SpringCamera`, a spring-eased
+  orbit, pan and zoom controller.
+- **Camera rigs:** `MapControls` (ground-plane pan and cursor-anchored zoom), `ArcballControls`
+  (free rotation with no pole), and `FlyControls`, all driven by plain pointer and axis input.
 
-No clocks, no global RNG, no GPU required (`glam` + `relic-core` only, `#![forbid(unsafe_code)]`).
-
-See the [crate docs](https://docs.rs/relic-physics) and [ARCHITECTURE.md](../../ARCHITECTURE.md).
-Licensed under MIT OR Apache-2.0.
+See [ARCHITECTURE.md](../../ARCHITECTURE.md#physics-and-compute). Licensed under MIT OR Apache-2.0.

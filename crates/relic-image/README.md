@@ -32,7 +32,7 @@ let normal = Texture2D::from_image_bytes(&std::fs::read("normal.jpg")?)?.with_sr
 ## KTX2 (`ktx2` feature)
 
 ```toml
-relic-image = { version = "0.1.0-dev", features = ["ktx2"] }
+relic-image = { git = "https://github.com/protocol-works/relic", features = ["ktx2"] }
 ```
 
 `decode_ktx2` / `Texture2D::from_ktx2_bytes` read 2D KTX2 files and decode them to RGBA8 in
