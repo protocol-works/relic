@@ -33,7 +33,8 @@ pub struct BvhStats {
 /// Per-ray traversal counters returned by [`Bvh::raycast_with_stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BvhTraverseStats {
-    /// Number of BVH node bounding boxes tested during traversal.
+    /// Number of BVH node bounding boxes tested during traversal. The four-wide traversal tests
+    /// boxes four at a time and counts all four, including lanes a node leaves unused.
     pub nodes_visited: u32,
     /// Number of leaf triangles tested with exact Möller–Trumbore intersection.
     pub triangles_tested: u32,
@@ -272,7 +273,7 @@ fn clamp_barycentrics(raw_u: f32, raw_v: f32) -> (f32, f32) {
 }
 
 /// The closest triangle found so far for one ray, and how to test a leaf against it. Shared by
-/// the binary and the four-wide traversal so both pick the same winner.
+/// the binary and the four-wide traversal so both apply the same closest-hit and tie-break rule.
 struct LeafTester<'a> {
     bvh: &'a Bvh,
     vertices: &'a [Vertex],

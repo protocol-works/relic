@@ -3,6 +3,15 @@
 //! A binary tree costs one hard-to-predict branch per node a ray visits. Collapsing it so each
 //! node holds up to four children, with their boxes stored one coordinate per SIMD lane, tests
 //! four boxes in the time of one and roughly halves the depth a ray descends.
+//!
+//! The wide tree is a second copy of the hierarchy and of the leaf triangles, kept next to the
+//! binary tree, so a built [`Bvh`] uses a little over twice the memory it would without it.
+//!
+//! Both traversals agree on whether a ray hits. When a ray hits two triangles at near-equal
+//! distance (overlapping coplanar triangles, or a ray through a shared edge or vertex), which one
+//! is reported can depend on the order leaves are visited, which differs between the trees, and
+//! the reported distance can then differ by floating-point rounding. This shows up for geometry
+//! away from the origin, where the fixed slab padding is rounded away.
 
 use glam::{Vec3, Vec4};
 
@@ -103,7 +112,8 @@ struct Lane {
 impl WideNode {
     fn from_lanes(lanes: &[Lane]) -> Self {
         // A box at infinity fails the slab test for every ray, so traversal never has to ask
-        // whether a lane is in use.
+        // whether a lane is in use. Its entry distance is `+inf` at best, so this relies on the
+        // test's strict `near < best_t`: relaxing that to `<=` would let empty lanes through.
         let empty = Lane {
             min: Vec3::splat(f32::INFINITY),
             max: Vec3::splat(f32::INFINITY),
@@ -133,14 +143,20 @@ pub(super) fn collapse(nodes: &[BvhNode], leaf_tris: &[LeafTri]) -> WideTree {
     if nodes.is_empty() {
         return tree;
     }
+    let packet_count: usize = nodes
+        .iter()
+        .map(|node| (node.tri_count as usize).div_ceil(WIDTH))
+        .sum();
+    tree.packets.reserve_exact(packet_count);
     tree.nodes.reserve(nodes.len() / 3 + 1);
-    tree.packets.reserve(leaf_tris.len() / 2);
     tree.nodes.push(WideNode::from_lanes(&[]));
     fill(nodes, leaf_tris, 0, 0, &mut tree);
+    // The tree lives as long as the mesh, so give back what the node estimate over-reserved.
+    tree.nodes.shrink_to_fit();
     tree
 }
 
-/// Writes the wide node for the binary subtree at `binary_idx` into `out[slot]`.
+/// Writes the wide node for the binary subtree at `binary_idx` into `tree.nodes[slot]`.
 fn fill(
     nodes: &[BvhNode],
     leaf_tris: &[LeafTri],
@@ -224,7 +240,7 @@ fn fill(
     }
 }
 
-/// Nearest-first traversal of `nodes` for a ray with no axis-parallel direction component.
+/// Nearest-first traversal of `tree` for a ray with no axis-parallel direction component.
 ///
 /// `origin` and `inv_dir` are the ray origin and the reciprocal of its direction; `root_t` is the
 /// ray's entry distance into the whole tree.
@@ -239,22 +255,18 @@ pub(super) fn traverse(
     let nodes = tree.nodes.as_slice();
     let dir = tester.ray.dir;
     let dir4 = [Vec4::splat(dir.x), Vec4::splat(dir.y), Vec4::splat(dir.z)];
-    let origin4 = [
-        Vec4::splat(origin.x),
-        Vec4::splat(origin.y),
-        Vec4::splat(origin.z),
-    ];
     // With flipped winding the scalar test swaps the edges and then the barycentrics back.
     let flipped = tester.flip_winding && tester.cull_backfaces;
     let det_eps = Vec4::splat(DET_EPS);
     let bary_lo = Vec4::splat(-BARY_EPS);
     let bary_hi = Vec4::splat(1.0 + BARY_EPS);
 
-    let (ox, oy, oz) = (
+    let origin4 = [
         Vec4::splat(origin.x),
         Vec4::splat(origin.y),
         Vec4::splat(origin.z),
-    );
+    ];
+    let [ox, oy, oz] = origin4;
     let (ix, iy, iz) = (
         Vec4::splat(inv_dir.x),
         Vec4::splat(inv_dir.y),
@@ -277,10 +289,13 @@ pub(super) fn traverse(
             let Some(packets) = tree.packets.get(first..first + packet_count as usize) else {
                 continue;
             };
+            // A leaf is a single packet unless the builder emits one larger than `WIDTH`
+            // triangles, which it only does at a depth this tree is never collapsed from.
             for packet in packets {
                 tester.triangles_tested += packet.len;
                 // Möller–Trumbore on four triangles at once, with the same operations in the
-                // same order as the scalar test so both produce identical results.
+                // same order as the scalar test so both compute the same distance and
+                // barycentrics for a triangle.
                 let (e1, e2) = if flipped {
                     (packet.e2, packet.e1)
                 } else {
@@ -371,7 +386,7 @@ mod tests {
     use glam::Vec3;
 
     use super::super::Bvh;
-    use super::WideTree;
+    use super::{MAX_COLLAPSE_DEPTH, WIDTH, WideTree};
     use crate::camera::Ray;
     use crate::geometry::{TorusGeometry, Vertex};
     use crate::math::hash;
@@ -387,8 +402,27 @@ mod tests {
             .collect()
     }
 
-    /// Every ray returns the same hit, bit for bit, from the wide tree as from the binary tree.
-    fn assert_wide_matches_binary(vertices: &[Vertex], indices: &[u16], rays: &[Ray]) {
+    /// The twelve nested triangles of the tie-break tests: one plane at height `z`, sharing a
+    /// centroid, so a ray through the middle hits several at exactly the same distance.
+    fn nested_coplanar_triangles(z: f32) -> (Vec<Vertex>, Vec<u16>) {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for i in 0..12_u16 {
+            let size = 0.4 + 0.1 * f32::from(i);
+            for (x, y) in [(-size, -size), (2.0 * size, -size), (-size, 2.0 * size)] {
+                vertices.push(Vertex {
+                    pos: [x, y, z],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                });
+            }
+            indices.extend([i * 3, i * 3 + 1, i * 3 + 2]);
+        }
+        (vertices, indices)
+    }
+
+    /// The same tree with and without its wide collapse.
+    fn wide_and_binary(vertices: &[Vertex], indices: &[u16]) -> (Bvh, Bvh) {
         let wide = Bvh::build(vertices, indices);
         assert!(
             !wide.wide.is_empty(),
@@ -396,50 +430,114 @@ mod tests {
         );
         let mut binary = wide.clone();
         binary.wide = WideTree::default();
+        (wide, binary)
+    }
+
+    /// Every ray returns the same hit, bit for bit, from the wide tree as from the binary tree.
+    fn assert_wide_matches_binary(vertices: &[Vertex], indices: &[u16], rays: &[Ray]) {
+        let (wide, binary) = wide_and_binary(vertices, indices);
 
         let mut hits = 0;
         for ray in rays {
             for (double_sided, flip_winding) in [(false, false), (true, false), (false, true)] {
                 let cast = |bvh: &Bvh| {
                     bvh.raycast_inner(vertices, indices, ray, double_sided, flip_winding)
-                        .0
                 };
-                let (from_wide, from_binary) = (cast(&wide), cast(&binary));
+                let ((from_wide, wide_stats), (from_binary, _)) = (cast(&wide), cast(&binary));
                 assert_eq!(
                     from_wide, from_binary,
                     "double_sided={double_sided} flip_winding={flip_winding} ray={ray:?}"
                 );
-                hits += usize::from(from_wide.is_some());
+                if from_wide.is_some() {
+                    hits += 1;
+                    // A hit needs at least one triangle test, and one wide node's four boxes on
+                    // top of the root box every cast counts.
+                    assert!(wide_stats.triangles_tested > 0);
+                    assert!(wide_stats.nodes_visited > WIDTH as u32);
+                }
             }
         }
         assert!(hits > rays.len() / 4, "the rays exercise real hits: {hits}");
     }
 
     #[test]
-    fn wide_traversal_returns_exactly_the_binary_traversal_hits() {
+    fn wide_traversal_returns_exactly_the_binary_traversal_hits_for_a_mesh_at_the_origin() {
         let mesh = TorusGeometry::new(1.0, 0.35, 24, 32).to_mesh_data();
         assert_wide_matches_binary(&mesh.vertices, &mesh.indices, &rays_around(600, 2.5));
     }
 
     #[test]
-    fn coplanar_overlapping_triangles_break_ties_like_the_binary_traversal() {
-        // Twelve nested triangles in one plane with a shared centroid: every ray through the
-        // middle hits several at exactly the same distance, and the lowest face index must win
-        // whichever packet lane or leaf it sits in.
+    fn tied_coplanar_hits_near_the_origin_pick_the_same_triangle_as_the_binary_traversal() {
+        // Near the origin the slab padding keeps every tied leaf alive in both trees, so the
+        // lowest face index must win whichever packet lane or leaf it sits in.
+        let (vertices, indices) = nested_coplanar_triangles(0.0);
+        assert_wide_matches_binary(&vertices, &indices, &rays_around(300, 3.0));
+    }
+
+    #[test]
+    fn tied_coplanar_hits_far_from_the_origin_agree_on_the_surface_within_rounding() {
+        // At this height the absolute slab padding is rounded away, so a tied leaf can be pruned
+        // and the two trees may report different triangles of the tie, with distances that differ
+        // by rounding. That limit is accepted; what must hold is that both hit, at the same point
+        // of the surface to within rounding.
+        let (vertices, indices) = nested_coplanar_triangles(100.0);
+        let (wide, binary) = wide_and_binary(&vertices, &indices);
+
+        let mut hits = 0;
+        for i in 0..300 {
+            let unit = |channel| hash(i, channel) * 2.0 - 1.0;
+            let origin = Vec3::new(unit(1) * 3.0, unit(2) * 3.0, 103.0);
+            let target = Vec3::new(unit(3) * 0.8, unit(4) * 0.8, 100.0);
+            let ray = Ray::new(origin, (target - origin).normalize_or(Vec3::NEG_Z));
+            let from_wide = wide.raycast(&vertices, &indices, &ray, true);
+            let from_binary = binary.raycast(&vertices, &indices, &ray, true);
+            match (from_wide, from_binary) {
+                (Some(w), Some(b)) => {
+                    hits += 1;
+                    assert!((w.distance - b.distance).abs() <= 1e-4, "{w:?} {b:?}");
+                    assert!((w.point - b.point).length() <= 1e-3, "{w:?} {b:?}");
+                }
+                (None, None) => {}
+                (w, b) => panic!("one traversal missed: wide={w:?} binary={b:?} ray={ray:?}"),
+            }
+        }
+        assert!(hits > 100, "the rays exercise real hits: {hits}");
+    }
+
+    #[test]
+    fn trees_deeper_than_the_collapse_limit_keep_the_binary_traversal() {
+        // The wide traversal's stack is sized for `MAX_COLLAPSE_DEPTH`. Triangles spaced by
+        // powers of eight make the builder peel them off one at a time into a tree deeper
+        // than that, which must not be collapsed and must still raycast correctly.
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        for i in 0..12_u16 {
-            let size = 0.4 + 0.1 * f32::from(i);
-            for (x, y) in [(-size, -size), (2.0 * size, -size), (-size, 2.0 * size)] {
+        for i in 0..40_u16 {
+            let x = 8.0_f32.powi(i32::from(i) - 20);
+            let size = x * 0.1;
+            for (dx, dy) in [(0.0, 0.0), (size, 0.0), (0.0, size)] {
                 vertices.push(Vertex {
-                    pos: [x, y, 0.0],
+                    pos: [x + dx, dy, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0, 0.0],
                 });
             }
             indices.extend([i * 3, i * 3 + 1, i * 3 + 2]);
         }
-        assert_wide_matches_binary(&vertices, &indices, &rays_around(300, 3.0));
+        let bvh = Bvh::build(&vertices, &indices);
+        assert!(
+            bvh.stats().max_depth > MAX_COLLAPSE_DEPTH,
+            "depth {}",
+            bvh.stats().max_depth
+        );
+        assert!(bvh.wide.is_empty(), "too deep to collapse");
+
+        // A slanted ray (no axis-parallel component) into triangle 25.
+        let x = 8.0_f32.powi(5);
+        let target = Vec3::new(x * 1.03, x * 0.03, 0.0);
+        let origin = target + Vec3::new(x * 0.01, x * 0.02, x);
+        let ray = Ray::new(origin, (target - origin).normalize());
+        let hit = bvh.raycast(&vertices, &indices, &ray, true);
+        assert_eq!(hit.map(|h| h.face_index), Some(25), "{hit:?}");
     }
 
     #[test]
@@ -456,14 +554,16 @@ mod tests {
         );
 
         // Vertices moved after the build: the wide tree's triangle copies are stale, so the cast
-        // reads the live vertices through the binary tree and sees the shifted surface.
+        // reads the live vertices through the binary tree and sees the shifted surface. The ray
+        // has no zero direction component, so only the stale-mesh check keeps it off the wide
+        // tree.
         let mut moved = mesh.clone();
         for v in &mut moved.vertices {
             v.pos[2] += 0.25;
         }
         let slanted = Ray::new(
             Vec3::new(1.0, 0.01, 5.0),
-            Vec3::new(0.001, 0.0, -1.0).normalize(),
+            Vec3::new(0.001, 0.002, -1.0).normalize(),
         );
         let before = bvh.raycast(&mesh.vertices, &mesh.indices, &slanted, false);
         let after = bvh.raycast(&moved.vertices, &moved.indices, &slanted, false);
