@@ -19,7 +19,7 @@ fn light_cluster_mask(frag_xy: vec2<f32>, world_pos: vec3<f32>) -> vec4<u32> {
 /// WGSL that runs `body` (the shading of light slot `i`) for the lights of a fragment.
 ///
 /// It emits two loops and picks one per fragment. A pass without cluster masks
-/// (`light_slices.z == 0`) keeps the plain loop over every light, so it pays nothing for culling.
+/// (`light_slices.z == 0`) keeps the plain loop over every light.
 /// A culled pass visits only the set bits of its cluster mask, in ascending slot order.
 pub(crate) fn light_loops_wgsl(body: &str) -> String {
     format!(

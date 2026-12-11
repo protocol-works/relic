@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the masks are rebuilt only when the camera or the lights change.
   `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5): median `38.8` to `26.2`
   ms/frame, p90 `39.8` to `27.0`. Passes without cluster masks keep the plain loop over every
-  light, so the same frame with culling off stays at `main`'s cost (`38.8` to `39.2`); with three
-  lights it goes from `13.9` to `14.8`. `bench_engine` reports both cases under line 2.
+  light, so the same frame with culling off stays at `main`'s cost (`38.8` to `39.2`). With only
+  three lights, two of them with a range and so still culled, the frame goes from `13.9` to
+  `14.8`, at the edge of run-to-run noise. `bench_engine` reports both cases under line 2.
 - `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
   pass always shade unculled. `RenderStats::clustered_lights` reports how many lights a frame
   binned (`0` when it was shaded unculled).

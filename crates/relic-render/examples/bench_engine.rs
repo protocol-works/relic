@@ -218,7 +218,8 @@ fn pbr_bench_postfx() -> PostProcessConfig {
 }
 
 /// The full PBR + PostFX frame of benchmark 2 with `ranged_lights` local point lights and
-/// clustered light culling on or off, for the cases culling must not slow down.
+/// clustered light culling on or off. With no local lights the scene keeps its shadowed point
+/// and spot lights, which have a range, so that frame still takes the culled path.
 fn bench_pbr_frame(
     gpu: &GpuContext,
     target: &OffscreenTarget,
@@ -970,7 +971,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             let few_ms = bench_pbr_frame(&gpu, &target, 0, true)?;
             println!(
-                "   └─ Same frame with 3 lights (no local lights)   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                "   └─ Same frame with 3 lights, 2 of them culled   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 few_ms.median, few_ms.mean, few_ms.p90
             );
 
