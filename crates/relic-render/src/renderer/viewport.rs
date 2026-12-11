@@ -38,11 +38,33 @@ impl EmbeddedViewport {
 
     /// Creates an embedded 3D viewport with explicit offscreen [`TargetFormats`].
     pub fn with_formats(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_formats_and_post(device, formats, None)
+    }
+
+    /// Creates an embedded 3D viewport with explicit offscreen [`TargetFormats`] and initial
+    /// [`PostProcessConfig`].
+    ///
+    /// When `post_config.is_some()`, the internal [`Renderer`] is initialized directly with HDR
+    /// `Rgba16Float` scene formats so Frame 1 renders with zero pipeline discard/recompilation.
+    pub fn with_formats_and_post(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        post_config: Option<PostProcessConfig>,
+    ) -> Self {
+        let initial_scene_formats = if post_config.is_some() {
+            TargetFormats {
+                color: wgpu::TextureFormat::Rgba16Float,
+                depth: DEPTH_FORMAT,
+                samples: formats.samples.clamp(1, 4),
+            }
+        } else {
+            formats
+        };
         Self {
             formats,
-            renderer: Renderer::new(device, formats),
+            renderer: Renderer::new(device, initial_scene_formats),
             blit: BlitPass::new(device),
-            post_config: None,
+            post_config,
             composer: None,
             surface: None,
         }
@@ -81,8 +103,16 @@ impl EmbeddedViewport {
     /// ACES/AgX/Reinhard Tone Mapping, Exposure, and FXAA) on this viewport.
     pub fn set_post_processing(&mut self, config: Option<PostProcessConfig>) {
         self.post_config = config;
-        if let (Some(cfg), Some(comp)) = (config, &mut self.composer) {
-            comp.set_config(cfg);
+        match config {
+            Some(cfg) => {
+                if let Some(comp) = &mut self.composer {
+                    comp.set_config(cfg);
+                }
+            }
+            None => {
+                // Release unused HDR MSAA/SSAO/Bloom targets immediately when PostFX is disabled.
+                self.composer = None;
+            }
         }
     }
 
@@ -98,18 +128,50 @@ impl EmbeddedViewport {
         self.post_config.as_mut()
     }
 
+    /// Read-only access to the underlying [`Renderer`].
+    #[inline]
+    pub fn renderer(&self) -> &Renderer {
+        &self.renderer
+    }
+
     /// Mutable access to the underlying [`Renderer`].
     pub fn renderer_mut(&mut self) -> &mut Renderer {
         &mut self.renderer
     }
 
-    /// Currently allocated [`OffscreenTarget`], if at least one frame has been encoded.
+    /// Currently allocated [`OffscreenTarget`], if screen-sized offscreen targets are resident.
     pub fn target(&self) -> Option<&OffscreenTarget> {
         self.surface.as_ref().map(|(t, _)| t)
     }
 
-    /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`), reallocating and
-    /// rebinding its [`BlitSource`] only when dimensions change.
+    /// Returns `true` when screen-sized offscreen render targets are currently resident (i.e. at
+    /// least one frame has been encoded since creation or the last [`Self::release_targets`]).
+    #[inline]
+    pub fn has_targets(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    /// Releases screen-sized offscreen color, MSAA, depth, and post-processing target textures
+    /// while keeping all compiled [`Renderer`], [`BlitPass`], and [`EffectComposer`] GPU
+    /// pipelines warm for zero-stall re-entry on the next [`Self::encode_frame`].
+    pub fn release_targets(&mut self) {
+        self.surface = None;
+        if let Some(composer) = &mut self.composer {
+            composer.release_targets();
+        }
+        self.renderer.release_transient_targets();
+    }
+
+    /// Ensures a [`BlitPass`] pipeline is compiled for `destination_format` so subsequent
+    /// [`Self::blit`] calls into surfaces or offscreen UI layers of that format never drop.
+    pub fn prepare_blit(&mut self, device: &wgpu::Device, destination_format: wgpu::TextureFormat) {
+        self.blit.prepare(device, destination_format);
+    }
+
+    /// Ensures the offscreen target is `(width, height)` (clamped to `>= 1`) in the optimal mode
+    /// for [`Self::post_processing`] — a lightweight `1×` color-only surface when HDR
+    /// post-processing is active (avoiding redundant outer `4×` MSAA color + depth buffers) or a
+    /// full MSAA + depth [`OffscreenTarget`] when rendering directly without post-processing.
     pub fn ensure_target(
         &mut self,
         device: &wgpu::Device,
@@ -117,14 +179,24 @@ impl EmbeddedViewport {
         height: u32,
     ) -> &OffscreenTarget {
         let (w, h) = (width.max(1), height.max(1));
+        let color_only = self.post_config.is_some();
         match &mut self.surface {
             Some((target, source)) => {
-                if target.ensure_size(device, w, h) {
+                let reallocated = if color_only {
+                    target.ensure_color_only(device, w, h, self.formats.color)
+                } else {
+                    target.ensure_full(device, w, h, self.formats)
+                };
+                if reallocated {
                     *source = self.blit.bind(device, target.resolve_view());
                 }
             }
             None => {
-                let target = OffscreenTarget::new(device, w, h, self.formats);
+                let target = if color_only {
+                    OffscreenTarget::new_color_only(device, w, h, self.formats.color)
+                } else {
+                    OffscreenTarget::new(device, w, h, self.formats)
+                };
                 let source = self.blit.bind(device, target.resolve_view());
                 self.surface = Some((target, source));
             }
@@ -205,13 +277,14 @@ impl EmbeddedViewport {
                 custom_draws,
             );
         } else {
-            self.renderer.encode_into_with_custom_draws(
+            self.renderer.encode_into_with_custom_draws_inner(
                 device,
                 queue,
                 encoder,
                 scene,
                 camera,
                 target,
+                |_| false,
                 custom_draws,
             );
         }
@@ -348,16 +421,35 @@ impl ViewportPool {
             .unwrap_or(self.default_post_config)
     }
 
-    /// Number of GPU-allocated viewport slots currently held in the pool.
+    /// Number of GPU-allocated viewport slots currently held in the pool (including idle slots
+    /// whose screen-sized render targets were released via [`Self::evict_unused`] while keeping
+    /// compiled pipelines warm).
     #[inline]
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Number of viewport slots currently holding resident screen-sized offscreen render targets.
+    #[inline]
+    pub fn active_target_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|entry| entry.viewport.has_targets())
+            .count()
     }
 
     /// Returns `true` if `slot` currently holds an allocated [`EmbeddedViewport`].
     #[inline]
     pub fn has_slot(&self, slot: u32) -> bool {
         self.slots.contains_key(&slot)
+    }
+
+    /// Returns `true` if `slot` currently holds resident screen-sized offscreen render targets.
+    #[inline]
+    pub fn has_slot_targets(&self, slot: u32) -> bool {
+        self.slots
+            .get(&slot)
+            .is_some_and(|entry| entry.viewport.has_targets())
     }
 
     /// Read-only access to `slot`'s [`EmbeddedViewport`], if already allocated on the GPU.
@@ -373,8 +465,7 @@ impl ViewportPool {
         let effective_post = self.slot_post_processing(slot);
         let frame = self.frame;
         let entry = self.slots.entry(slot).or_insert_with(|| {
-            let mut viewport = EmbeddedViewport::with_formats(device, formats);
-            viewport.set_post_processing(effective_post);
+            let viewport = EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             ViewportSlotEntry {
                 viewport,
                 last_used_frame: frame,
@@ -393,13 +484,17 @@ impl ViewportPool {
         }
     }
 
-    /// Evicts every GPU viewport slot that has not been encoded within the last `max_idle_frames`
-    /// frames (`frame - last_used_frame > max_idle_frames`).
+    /// Releases screen-sized offscreen render targets on every viewport slot that has not been
+    /// encoded within the last `max_idle_frames` frames (`frame - last_used_frame > max_idle_frames`),
+    /// while keeping each slot's compiled [`Renderer`], [`BlitPass`], and [`EffectComposer`]
+    /// pipelines warm for instant re-entry (use [`Self::release_gpu`] to drop slots completely).
     pub fn evict_unused(&mut self, max_idle_frames: u64) {
         let current_frame = self.frame;
-        self.slots.retain(|_, entry| {
-            current_frame.saturating_sub(entry.last_used_frame) <= max_idle_frames
-        });
+        for entry in self.slots.values_mut() {
+            if current_frame.saturating_sub(entry.last_used_frame) > max_idle_frames {
+                entry.viewport.release_targets();
+            }
+        }
     }
 
     /// Lazily allocates/resizes `slot` to `pixel_size` and encodes `scene` from `camera` (including
@@ -462,6 +557,18 @@ impl ViewportPool {
                 custom_draws,
             );
         }
+    }
+
+    /// Ensures `slot`'s [`BlitPass`] has a pipeline compiled for `destination_format` (for
+    /// example a UI compositor's offscreen layer format in addition to the main swapchain format).
+    pub fn prepare_slot_blit(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        destination_format: wgpu::TextureFormat,
+    ) {
+        self.viewport_mut(device, slot)
+            .prepare_blit(device, destination_format);
     }
 
     /// Composites `slot`'s most recently encoded 3D texture into `rect = [x, y, w, h]` (physical
@@ -527,5 +634,217 @@ impl ViewportPool {
     /// post-processing defaults/overrides for future frames.
     pub fn release_gpu(&mut self) {
         self.slots.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relic_core::glam::Vec3;
+    use relic_core::{PerspectiveCamera, Scene, SphereGeometry, StandardMaterial};
+
+    use super::*;
+    use crate::GpuContext;
+
+    #[test]
+    fn embedded_viewport_skips_redundant_msaa_and_depth_when_postfx_is_active() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (w, h) = (128_u32, 96_u32);
+        let mut scene = Scene::new().with_background(0x000000);
+        scene.upsert_mesh(
+            "orb",
+            SphereGeometry::new(0.8, 24),
+            StandardMaterial::emissive_hex(0xffcb52, 2.0),
+        );
+        let cam = PerspectiveCamera::new(0.7, w as f32 / h as f32, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO)
+            .into_camera();
+
+        // 1. With PostFX enabled, outer target is 1x color-only (no 4x MSAA color or 4x depth!).
+        let mut vp = EmbeddedViewport::new(&gpu.device);
+        vp.set_post_processing(Some(PostProcessConfig::default()));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        vp.encode_frame(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &scene,
+            &cam,
+            w,
+            h,
+            vp.formats().color,
+        );
+        gpu.queue.submit([enc.finish()]);
+
+        let post_target = vp.target().expect("allocated postfx output target");
+        assert!(
+            !post_target.has_msaa(),
+            "PostFX outer target must not allocate 4x MSAA"
+        );
+        assert!(
+            !post_target.has_depth(),
+            "PostFX outer target must not allocate 4x depth"
+        );
+        assert_eq!(post_target.samples(), 1);
+        assert!(post_target.depth_view().is_none());
+        let color_only_bytes = post_target.estimated_gpu_bytes();
+        assert_eq!(color_only_bytes, u64::from(w) * u64::from(h) * 4);
+        let rgba = post_target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback color-only target");
+        let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+        assert!(rgba[center_idx] > 100, "center orb pixel should be bright");
+
+        // 2. Disabling PostFX lazily upgrades outer target to full 4x MSAA + 4x depth.
+        vp.set_post_processing(None);
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        vp.encode_frame(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc2,
+            &scene,
+            &cam,
+            w,
+            h,
+            vp.formats().color,
+        );
+        gpu.queue.submit([enc2.finish()]);
+
+        let direct_target = vp.target().expect("allocated direct target");
+        assert!(direct_target.has_msaa());
+        assert!(direct_target.has_depth());
+        assert_eq!(direct_target.samples(), 4);
+        let full_bytes = direct_target.estimated_gpu_bytes();
+        assert_eq!(full_bytes, color_only_bytes * 9);
+
+        // 3. Re-enabling PostFX downgrades outer target back to lightweight 1x color-only.
+        vp.set_post_processing(Some(PostProcessConfig::default()));
+        let shrunk = vp.ensure_target(&gpu.device, w, h);
+        assert!(!shrunk.has_msaa());
+        assert!(!shrunk.has_depth());
+        assert_eq!(shrunk.estimated_gpu_bytes(), color_only_bytes);
+    }
+
+    #[test]
+    fn lazy_targets_pipelines_and_hdr_initial_viewport_avoid_unnecessary_gpu_work() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (w, h) = (96_u32, 64_u32);
+        let cam = PerspectiveCamera::new(0.7, w as f32 / h as f32, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
+            .into_camera();
+
+        // ViewportPool creates PostFX-enabled viewports directly in HDR Rgba16Float format
+        // so Frame 1 incurs zero Renderer pipeline discard/recompilation.
+        let mut pool = ViewportPool::new();
+        {
+            let vp = pool.viewport_mut(&gpu.device, 1);
+            assert_eq!(
+                vp.renderer().formats().color,
+                wgpu::TextureFormat::Rgba16Float
+            );
+            assert!(!vp.renderer().has_shadow_atlas());
+            assert!(!vp.renderer().has_transmission_grab());
+            assert_eq!(vp.renderer().compiled_skinned_pipeline_count(), 0);
+            assert_eq!(vp.renderer().compiled_vat_pipeline_count(), 0);
+        }
+
+        // Plain opaque scene without shadows/transmission/skinning/VAT leaves lazy targets &
+        // specialized pipelines completely unallocated.
+        let mut plain_scene = Scene::new().with_background(0x10141c);
+        plain_scene.upsert_mesh(
+            "cube",
+            relic_core::BoxGeometry::cube(1.0),
+            StandardMaterial::from_hex(0x4488ff),
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            1,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &plain_scene,
+            &cam,
+            (w, h),
+            pool.formats().color,
+        );
+        gpu.queue.submit([enc.finish()]);
+        {
+            let r = pool.viewport(1).expect("slot 1").renderer();
+            assert!(!r.has_shadow_atlas());
+            assert!(!r.has_transmission_grab());
+            assert_eq!(r.compiled_skinned_pipeline_count(), 0);
+            assert_eq!(r.compiled_vat_pipeline_count(), 0);
+        }
+
+        // Adding a shadow-casting directional light + transmissive orb lazily allocates both,
+        // and release_transient_targets() frees them immediately.
+        let mut sun = relic_core::DirectionalLight::new(Vec3::new(-1.0, -1.0, -1.0), 2.0);
+        sun.cast_shadow = true;
+        plain_scene.add_directional_light(sun);
+        plain_scene.upsert_mesh(
+            "lens",
+            SphereGeometry::new(0.4, 16),
+            StandardMaterial::from_hex(0xffffff).with_transmission(0.95, 1.5),
+        );
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            1,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc2,
+            &plain_scene,
+            &cam,
+            (w, h),
+            pool.formats().color,
+        );
+        gpu.queue.submit([enc2.finish()]);
+        {
+            let vp = pool.viewport_mut(&gpu.device, 1);
+            assert!(vp.has_targets());
+            assert!(vp.renderer().has_shadow_atlas());
+            assert!(vp.renderer().has_transmission_grab());
+            assert!(
+                vp.composer
+                    .as_ref()
+                    .is_some_and(EffectComposer::has_active_targets)
+            );
+            vp.release_targets();
+            assert!(!vp.has_targets());
+            assert!(!vp.renderer().has_shadow_atlas());
+            assert!(!vp.renderer().has_transmission_grab());
+            let comp = vp.composer.as_ref().expect("warm composer retained");
+            assert!(!comp.has_active_targets());
+            assert_eq!((comp.width(), comp.height()), (1, 1));
+            assert_eq!(comp.estimated_post_attachment_bytes(), 0);
+        }
+
+        // Re-encoding after warm target release reallocates targets and restores active status.
+        let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            1,
+            &gpu.device,
+            &gpu.queue,
+            &mut enc3,
+            &plain_scene,
+            &cam,
+            (w, h),
+            pool.formats().color,
+        );
+        gpu.queue.submit([enc3.finish()]);
+        {
+            let vp = pool.viewport(1).expect("slot 1");
+            assert!(vp.has_targets());
+            assert!(vp.renderer().has_shadow_atlas());
+            assert!(vp.renderer().has_transmission_grab());
+            let comp = vp.composer.as_ref().expect("composer active again");
+            assert!(comp.has_active_targets());
+            assert_eq!((comp.width(), comp.height()), (w, h));
+        }
     }
 }

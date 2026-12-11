@@ -6,15 +6,16 @@ use std::fmt;
 
 use relic::prelude::{
     Camera, Key3d, OrbitSpec, OutlineConfig, PostProcessConfig, RenderStats, Renderer, Scene,
-    SceneReconciler, SpringCamera, TargetFormats, Vec2, Vec3, ViewportPool, wgpu,
+    SceneHost, SpringCamera, TargetFormats, Vec2, Vec3, ViewportPool, wgpu,
 };
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::{App, Env, Runtime};
 
 use crate::elements::DEFAULT_ORBIT_SENSITIVITY;
 use crate::mailbox::{
-    SceneBuildFn, SlotInput, clear_slots_runtime_state, is_declarative_slot, lookup_slot_key,
-    publish_slot_snapshot, pull_slot_frame,
+    SceneInitFn, SceneSlotSpec, SceneSyncFn, SlotInput, clear_slots_runtime_state,
+    is_retained_slot, lookup_slot_key, prune_evicted_slots, publish_slot_snapshot, pull_slot_frame,
+    pull_ui_sync_registration,
 };
 
 /// Idle frame eviction horizon for unmounted GPU viewport slots (`~2` seconds at `60 FPS`).
@@ -59,7 +60,7 @@ impl<S: 'static> Default for RelicConfig<S> {
 
 impl<S: 'static> RelicConfig<S> {
     /// Creates a default configuration with `4×` MSAA [`TargetFormats::default`], HDR
-    /// [`PostProcessConfig::default`] (including gold selection outlines for `.outlined(true)`
+    /// [`PostProcessConfig::default`] (including gold selection outlines for `.set_outlined(true)`
     /// nodes), and `wgpu::Features::empty()`.
     pub fn new() -> Self {
         let mut post = PostProcessConfig::default();
@@ -98,7 +99,7 @@ impl<S: 'static> RelicConfig<S> {
     }
 
     /// Registers a per-frame simulation callback `(state, dt_seconds)` invoked before 3D slots are
-    /// reconciled and encoded.
+    /// synchronized and encoded.
     #[must_use]
     pub fn on_tick(mut self, hook: impl FnMut(&mut S, f32) + 'static) -> Self {
         self.on_tick = Some(Box::new(hook));
@@ -138,33 +139,32 @@ struct MountedSlotInfo {
     data: [f32; 4],
 }
 
-fn collect_mounted_slots<S: 'static>(rt: &Runtime<S>) -> Vec<MountedSlotInfo> {
-    rt.effect_slots()
-        .filter_map(|slot| {
-            if slot.rect[2] <= 1.0 || slot.rect[3] <= 1.0 {
-                return None;
-            }
-            let scale = if slot.scale.is_finite() && slot.scale > 0.0 {
-                slot.scale
-            } else {
-                1.0
-            };
-            let logical_rect = [
-                slot.rect[0] / scale,
-                slot.rect[1] / scale,
-                (slot.rect[2] / scale).max(1.0),
-                (slot.rect[3] / scale).max(1.0),
-            ];
-            let px_w = (slot.rect[2].round() as u32).clamp(1, 8192);
-            let px_h = (slot.rect[3].round() as u32).clamp(1, 8192);
-            Some(MountedSlotInfo {
-                mark: slot.mark,
-                logical_rect,
-                pixel_size: (px_w, px_h),
-                data: slot.data,
-            })
+fn collect_mounted_slots_into<S: 'static>(rt: &Runtime<S>, out: &mut Vec<MountedSlotInfo>) {
+    out.clear();
+    out.extend(rt.effect_slots().filter_map(|slot| {
+        if slot.rect[2] <= 1.0 || slot.rect[3] <= 1.0 {
+            return None;
+        }
+        let scale = if slot.scale.is_finite() && slot.scale > 0.0 {
+            slot.scale
+        } else {
+            1.0
+        };
+        let logical_rect = [
+            slot.rect[0] / scale,
+            slot.rect[1] / scale,
+            (slot.rect[2] / scale).max(1.0),
+            (slot.rect[3] / scale).max(1.0),
+        ];
+        let px_w = (slot.rect[2].round() as u32).clamp(1, 8192);
+        let px_h = (slot.rect[3].round() as u32).clamp(1, 8192);
+        Some(MountedSlotInfo {
+            mark: slot.mark,
+            logical_rect,
+            pixel_size: (px_w, px_h),
+            data: slot.data,
         })
-        .collect()
+    }));
 }
 
 /// Per-frame GPU context passed to [`RelicConfig::on_frame`] for hybrid retained scenes, multi-slot
@@ -176,6 +176,7 @@ pub struct RelicFrame<'a> {
     queue: &'a wgpu::Queue,
     encoder: &'a mut wgpu::CommandEncoder,
     surface_format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
     pool: &'a mut ViewportPool,
     mounted_slots: &'a [MountedSlotInfo],
     animating: bool,
@@ -316,31 +317,64 @@ impl<'a> RelicFrame<'a> {
             self.surface_format,
             custom_draws,
         );
+        if self.layer_format != self.surface_format {
+            self.pool
+                .prepare_slot_blit(slot, self.device, self.layer_format);
+        }
         self.pool.slot_stats(slot)
     }
 }
 
-struct DeclarativeSlotState<S: 'static> {
-    reconciler: SceneReconciler<S>,
-    builder: Option<SceneBuildFn<S>>,
+struct RetainedSlotState<S: 'static> {
+    host: SceneHost<S>,
+    init_fn: Option<SceneInitFn>,
+    sync_fn: Option<SceneSyncFn<S>>,
     orbit_rig: Option<SpringCamera>,
     authored_orbit: Option<OrbitSpec>,
+    spec_orbit: Option<OrbitSpec>,
     postfx_override: Option<Option<PostProcessConfig>>,
-    has_reconciled: bool,
+    ui_observes_hover: bool,
+    ui_queries_3d_projection: bool,
+    last_published_vp: Option<[f32; 16]>,
+    last_published_rect: Option<[f32; 4]>,
+    initialized: bool,
     last_seen_epoch: u64,
 }
 
-impl<S: 'static> Default for DeclarativeSlotState<S> {
+impl<S: 'static> Default for RetainedSlotState<S> {
     fn default() -> Self {
         Self {
-            reconciler: SceneReconciler::new(),
-            builder: None,
+            host: SceneHost::new(),
+            init_fn: None,
+            sync_fn: None,
             orbit_rig: None,
             authored_orbit: None,
+            spec_orbit: None,
             postfx_override: None,
-            has_reconciled: false,
+            ui_observes_hover: false,
+            ui_queries_3d_projection: false,
+            last_published_vp: None,
+            last_published_rect: None,
+            initialized: false,
             last_seen_epoch: 0,
         }
+    }
+}
+
+impl<S: 'static> RetainedSlotState<S> {
+    fn apply_spec(
+        &mut self,
+        spec: SceneSlotSpec<S>,
+        el_postfx_override: Option<Option<PostProcessConfig>>,
+    ) {
+        self.spec_orbit = spec.orbit;
+        self.postfx_override = el_postfx_override.or(spec.postfx_override);
+        self.init_fn = spec.init;
+        self.sync_fn = spec.sync;
+        self.host.set_on_click(spec.on_click);
+        self.host.set_on_background_click(spec.on_background_click);
+        self.host.set_on_hover(spec.on_hover);
+        self.host.set_on_hover_change(spec.on_hover_change);
     }
 }
 
@@ -375,17 +409,25 @@ fn decode_effect_data_orbit(data: [f32; 4]) -> Option<OrbitSpec> {
     }
 }
 
+struct ReconcileOutcome {
+    needs_ui_sync: bool,
+    any_animating: bool,
+    any_ui_tracks_3d: bool,
+}
+
 /// Multi-slot Relic 3D compositor implementing [`rune::compose::Compositor<S>`].
 ///
-/// Automatically discovers declarative [`.with_scene3d(...)`](crate::RelicElExt::with_scene3d) and
-/// [`canvas3d`](crate::canvas3d) elements each frame, drives damped per-slot [`SpringCamera`] orbit
-/// controls and [`SceneReconciler`] pointer callbacks, encodes offscreen 4× MSAA + HDR
-/// [`ViewportPool`] passes, and blits them into Rune's painter stream.
+/// Automatically discovers retained [`.with_scene3d(...)`](crate::RelicElExt::with_scene3d) and
+/// [`canvas3d`](crate::canvas3d) elements each frame, runs `.init` once on mount, runs `.sync`
+/// only when state/view/time changes (skipping `.sync` completely on pure `.orbit(...)` camera
+/// drag/inertia frames), skips hover raycasts when no hover observer is active, encodes offscreen
+/// 4× MSAA + HDR [`ViewportPool`] passes, and blits them into Rune's painter stream.
 pub struct RelicCompositor<S: 'static> {
     config: RelicConfig<S>,
     device_key: Option<DeviceKey>,
     pool: ViewportPool,
-    slots: HashMap<u32, DeclarativeSlotState<S>>,
+    slots: HashMap<u32, RetainedSlotState<S>>,
+    mounted_scratch: Vec<MountedSlotInfo>,
     epoch: u64,
     active: bool,
 }
@@ -418,6 +460,7 @@ struct GpuEncodeCtx<'a> {
     queue: &'a wgpu::Queue,
     encoder: &'a mut wgpu::CommandEncoder,
     surface_format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
 }
 
 impl<S: 'static> RelicCompositor<S> {
@@ -436,6 +479,7 @@ impl<S: 'static> RelicCompositor<S> {
             device_key: None,
             pool,
             slots: HashMap::new(),
+            mounted_scratch: Vec::new(),
             epoch: 0,
             active: false,
         }
@@ -453,13 +497,13 @@ impl<S: 'static> RelicCompositor<S> {
         &mut self.pool
     }
 
-    /// Active [`Camera`] resolved for the declarative 3D viewport `viewport_key`, if mounted.
+    /// Active [`Camera`] resolved for the retained 3D viewport `viewport_key`, if mounted.
     pub fn slot_camera(&self, viewport_key: impl Into<Key3d>) -> Option<Camera> {
         let slot = lookup_slot_key(&viewport_key.into())?;
-        self.slots.get(&slot).map(|s| s.reconciler.camera())
+        self.slots.get(&slot).map(|s| s.host.camera())
     }
 
-    /// Damped [`SpringCamera`] orbit rig owned by the declarative 3D viewport `viewport_key`, if
+    /// Damped [`SpringCamera`] orbit rig owned by the retained 3D viewport `viewport_key`, if
     /// `.orbit(...)` is active on that slot.
     pub fn slot_orbit_rig(&self, viewport_key: impl Into<Key3d>) -> Option<&SpringCamera> {
         let slot = lookup_slot_key(&viewport_key.into())?;
@@ -467,34 +511,78 @@ impl<S: 'static> RelicCompositor<S> {
     }
 
     /// Evaluates one frame of Rune UI layout, 3D input routing, damped `.orbit(...)` camera
-    /// springs, declarative [`relic::prelude::SceneView`] reconciliation, and 2D
-    /// [`crate::scene_anchor`] projections headlessly on `rt` without requiring a GPU device or
-    /// window.
+    /// springs, retained [`SceneHost`] synchronization, and 2D [`crate::scene_anchor`] projections
+    /// headlessly on `rt` without requiring a GPU device or window.
     pub fn step_headless(&mut self, rt: &mut Runtime<S>, dt: f32) {
         let clean_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         rt.frame(f64::from(clean_dt));
 
         self.epoch = self.epoch.wrapping_add(1).max(1);
-        if let Some(on_tick) = &mut self.config.on_tick {
+        let on_tick_ran = if let Some(on_tick) = &mut self.config.on_tick {
             on_tick(&mut rt.state, clean_dt);
-        }
+            true
+        } else {
+            false
+        };
 
-        let mounted = collect_mounted_slots(rt);
-        let (needs_ui_sync, slots_animating) =
-            self.reconcile_mounted_slots(&mut rt.state, &mounted, clean_dt, None);
+        let mut mounted = std::mem::take(&mut self.mounted_scratch);
+        collect_mounted_slots_into(rt, &mut mounted);
+        let outcome =
+            self.reconcile_mounted_slots(&mut rt.state, &mounted, clean_dt, on_tick_ran, None);
 
         let custom_anim = self
             .config
             .is_animating
             .as_ref()
             .is_some_and(|pred| pred(&rt.state));
-        self.active = slots_animating || custom_anim;
+        self.active = outcome.any_animating || custom_anim;
 
-        if needs_ui_sync {
+        if outcome.needs_ui_sync {
             rt.invalidate();
             rt.frame(0.0);
-        } else if self.active {
+            self.consume_ui_sync_registrations(&mounted);
+        } else if self.active && (outcome.any_ui_tracks_3d || custom_anim) {
             rt.invalidate();
+        }
+        self.mounted_scratch = mounted;
+    }
+
+    fn consume_ui_sync_registrations(&mut self, mounted: &[MountedSlotInfo]) {
+        for info in mounted {
+            if !is_retained_slot(info.mark) {
+                continue;
+            }
+            let (spec, el_postfx, obs_hover, queries_proj) =
+                pull_ui_sync_registration::<S>(info.mark);
+            if let Some(slot_state) = self.slots.get_mut(&info.mark) {
+                if let Some(spec) = spec {
+                    slot_state.apply_spec(spec, el_postfx);
+                    slot_state.ui_observes_hover = obs_hover;
+                    slot_state.ui_queries_3d_projection = queries_proj;
+                } else {
+                    slot_state.ui_observes_hover |= obs_hover;
+                    slot_state.ui_queries_3d_projection |= queries_proj;
+                }
+                let effective_orbit = slot_state
+                    .spec_orbit
+                    .or_else(|| decode_effect_data_orbit(info.data))
+                    .or_else(|| slot_state.host.orbit_spec());
+                if let Some(target_orbit) = effective_orbit
+                    && !slot_state.host.has_explicit_camera()
+                    && let Some(rig) = &mut slot_state.orbit_rig
+                    && slot_state.authored_orbit != Some(target_orbit)
+                {
+                    rig.fov_y = target_orbit.fov_y;
+                    rig.fly_to(
+                        target_orbit.target,
+                        target_orbit.yaw,
+                        target_orbit.pitch,
+                        target_orbit.distance,
+                    );
+                    slot_state.authored_orbit = Some(target_orbit);
+                    self.active |= rig_is_moving(rig);
+                }
+            }
         }
     }
 
@@ -503,14 +591,16 @@ impl<S: 'static> RelicCompositor<S> {
         state: &mut S,
         mounted: &[MountedSlotInfo],
         dt: f32,
+        on_tick_ran: bool,
         mut gpu_ctx: Option<GpuEncodeCtx<'_>>,
-    ) -> (bool, bool) {
+    ) -> ReconcileOutcome {
         let mut needs_ui_sync = false;
         let mut any_animating = false;
+        let mut any_ui_tracks_3d = false;
         let current_epoch = self.epoch;
 
         for info in mounted {
-            if !is_declarative_slot(info.mark) {
+            if !is_retained_slot(info.mark) {
                 continue;
             }
             let pulled = pull_slot_frame::<S>(info.mark);
@@ -518,51 +608,58 @@ impl<S: 'static> RelicCompositor<S> {
             slot_state.last_seen_epoch = current_epoch;
 
             if let Some(returned_scene) = pulled.returned_scene {
-                *slot_state.reconciler.scene_mut() = returned_scene;
+                *slot_state.host.scene_mut() = returned_scene;
             }
-            if let Some(new_builder) = pulled.builder {
-                slot_state.builder = Some(new_builder);
+            if let Some(spec) = pulled.spec {
+                slot_state.apply_spec(spec, pulled.el_postfx_override);
+            } else if let Some(el_postfx) = pulled.el_postfx_override {
+                slot_state.postfx_override = Some(el_postfx);
             }
-            if let Some(postfx_ov) = pulled.postfx_override {
-                slot_state.postfx_override = Some(postfx_ov);
+            if pulled.view_dirty {
+                slot_state.ui_observes_hover = pulled.ui_observes_hover;
+                slot_state.ui_queries_3d_projection = pulled.ui_queries_3d_projection;
+            } else {
+                slot_state.ui_observes_hover |= pulled.ui_observes_hover;
+                slot_state.ui_queries_3d_projection |= pulled.ui_queries_3d_projection;
             }
-
-            let Some(builder) = slot_state.builder.as_ref() else {
-                continue;
-            };
 
             let [ox, oy, lw, lh] = info.logical_rect;
             let aspect = lw.max(1.0) / lh.max(1.0);
-            slot_state.reconciler.set_viewport_size(lw, lh);
-            slot_state.reconciler.advance_time(dt);
+            slot_state.host.set_viewport_size(lw, lh);
+            slot_state.host.advance_time(dt);
 
-            let el_orbit = pulled
-                .canvas_orbit
+            let el_orbit = slot_state
+                .spec_orbit
                 .or_else(|| decode_effect_data_orbit(info.data));
 
-            // First-mount bootstrap so 3D meshes and authored `.orbit(...)` exist before dispatching
-            // any initial-frame click/hover input and so Frame-0 2D `scene_anchor` pins mount immediately.
-            if !slot_state.has_reconciled {
-                slot_state
-                    .reconciler
-                    .reconcile_with(state, |s, cx| builder(s, cx));
-                let initial_orbit = el_orbit.or_else(|| slot_state.reconciler.orbit_spec());
+            // 1. First-mount bootstrap: run `.init` ONCE and initial `.sync` ONCE before
+            //    dispatching any initial-frame input so Frame-0 anchors and picking work.
+            let mut synced_this_frame = false;
+            if !slot_state.initialized {
+                if let Some(init_fn) = slot_state.init_fn.as_ref() {
+                    slot_state.host.init_with(|cx| init_fn(cx));
+                }
+                if let Some(sync_fn) = slot_state.sync_fn.as_ref() {
+                    slot_state.host.sync_with(state, |s, cx| sync_fn(s, cx));
+                }
+                let initial_orbit = el_orbit.or_else(|| slot_state.host.orbit_spec());
                 if let Some(spec) = initial_orbit
-                    && !slot_state.reconciler.has_explicit_camera()
+                    && !slot_state.host.has_explicit_camera()
                 {
                     let rig = make_orbit_rig(spec);
                     slot_state
-                        .reconciler
+                        .host
                         .set_camera_override(Some(rig.camera(aspect)));
                     slot_state.orbit_rig = Some(rig);
                     slot_state.authored_orbit = Some(spec);
                 }
-                slot_state.has_reconciled = true;
+                slot_state.initialized = true;
+                synced_this_frame = true;
                 needs_ui_sync = true;
             }
 
-            // Apply queued orbit/pan/zoom gestures before stepping the SpringCamera for this frame.
-            let mut had_pointer_events = false;
+            // 2. Apply queued orbit/pan/zoom gestures and step damped `SpringCamera`.
+            let mut has_pointer_events = false;
             for ev in &pulled.inputs {
                 match *ev {
                     SlotInput::Orbit { dx, dy } => {
@@ -586,7 +683,7 @@ impl<S: 'static> RelicCompositor<S> {
                     SlotInput::PointerMove { .. }
                     | SlotInput::PointerLeave
                     | SlotInput::Click { .. } => {
-                        had_pointer_events = true;
+                        has_pointer_events = true;
                     }
                 }
             }
@@ -594,50 +691,74 @@ impl<S: 'static> RelicCompositor<S> {
             if let Some(rig) = &mut slot_state.orbit_rig {
                 rig.step(dt);
                 slot_state
-                    .reconciler
+                    .host
                     .set_camera_override(Some(rig.camera(aspect)));
             }
 
-            if had_pointer_events {
+            // 3. Process pointer events strictly gated by active hover/click observers:
+            //    - Zero raycasts on PointerMove when no hover observer is active.
+            //    - Trigger `needs_ui_sync` only when hovered target changed or a callback fired.
+            let mut state_or_hover_changed = false;
+            if has_pointer_events {
+                let hover_active = slot_state.host.observes_hover() || slot_state.ui_observes_hover;
+                let click_active = slot_state.host.has_click_handlers();
                 for ev in pulled.inputs {
                     match ev {
                         SlotInput::PointerMove { x, y, w, h } => {
-                            slot_state.reconciler.set_viewport_size(w, h);
-                            slot_state.reconciler.pointer_move(state, x, y);
+                            if hover_active {
+                                slot_state.host.set_viewport_size(w, h);
+                                let outcome = slot_state.host.dispatch_pointer_move(state, x, y);
+                                if outcome.hover_changed || outcome.callback_fired {
+                                    state_or_hover_changed = true;
+                                    needs_ui_sync = true;
+                                }
+                            }
                         }
                         SlotInput::PointerLeave => {
-                            slot_state.reconciler.pointer_leave(state);
+                            if slot_state.host.dispatch_pointer_leave(state) {
+                                state_or_hover_changed = true;
+                                needs_ui_sync = true;
+                            }
                         }
                         SlotInput::Click { x, y, w, h } => {
-                            slot_state.reconciler.set_viewport_size(w, h);
-                            slot_state.reconciler.click(state, x, y);
+                            if click_active {
+                                slot_state.host.set_viewport_size(w, h);
+                                let outcome = slot_state.host.dispatch_click(state, x, y);
+                                if outcome.callback_fired {
+                                    state_or_hover_changed = true;
+                                    needs_ui_sync = true;
+                                }
+                            }
                         }
                         SlotInput::Orbit { .. }
                         | SlotInput::Pan { .. }
                         | SlotInput::Zoom { .. } => {}
                     }
                 }
-                slot_state.reconciler.set_viewport_size(lw, lh);
-                needs_ui_sync = true;
+                slot_state.host.set_viewport_size(lw, lh);
             }
 
-            // Reconcile the latest `SceneView<S>` against current `state`.
-            let Some(builder) = slot_state.builder.as_ref() else {
-                continue;
-            };
-            slot_state
-                .reconciler
-                .reconcile_with(state, |s, cx| builder(s, cx));
+            // 4. Run `.sync` ONLY when needed (skipped on pure `.orbit` drag/inertia frames when
+            //    no UI rebuild / state mutation occurred and `!uses_continuous_time()`).
+            let should_sync = (!synced_this_frame
+                && (pulled.view_dirty
+                    || state_or_hover_changed
+                    || on_tick_ran
+                    || slot_state.host.uses_continuous_time()))
+                || (synced_this_frame && state_or_hover_changed);
+            if should_sync && let Some(sync_fn) = slot_state.sync_fn.as_ref() {
+                slot_state.host.sync_with(state, |s, cx| sync_fn(s, cx));
+            }
 
-            // Synchronize orbit rig if `.orbit(...)` was added, updated, or removed.
-            let effective_orbit = el_orbit.or_else(|| slot_state.reconciler.orbit_spec());
+            // 5. Synchronize orbit rig if `.orbit(...)` was added, updated, or removed.
+            let effective_orbit = el_orbit.or_else(|| slot_state.host.orbit_spec());
             match effective_orbit {
-                Some(spec) if !slot_state.reconciler.has_explicit_camera() => {
+                Some(spec) if !slot_state.host.has_explicit_camera() => {
                     match &mut slot_state.orbit_rig {
                         None => {
                             let rig = make_orbit_rig(spec);
                             slot_state
-                                .reconciler
+                                .host
                                 .set_camera_override(Some(rig.camera(aspect)));
                             slot_state.orbit_rig = Some(rig);
                             slot_state.authored_orbit = Some(spec);
@@ -649,7 +770,7 @@ impl<S: 'static> RelicCompositor<S> {
                                 slot_state.authored_orbit = Some(spec);
                             }
                             slot_state
-                                .reconciler
+                                .host
                                 .set_camera_override(Some(rig.camera(aspect)));
                         }
                     }
@@ -657,50 +778,88 @@ impl<S: 'static> RelicCompositor<S> {
                 _ => {
                     slot_state.orbit_rig = None;
                     slot_state.authored_orbit = None;
-                    slot_state.reconciler.set_camera_override(None);
+                    slot_state.host.set_camera_override(None);
                 }
             }
 
-            let slot_moving = slot_state.reconciler.uses_continuous_time()
+            let slot_moving = slot_state.host.uses_continuous_time()
                 || slot_state.orbit_rig.as_ref().is_some_and(rig_is_moving);
             any_animating |= slot_moving;
+            if slot_moving && slot_state.ui_queries_3d_projection {
+                any_ui_tracks_3d = true;
+            }
 
+            // 6. Encode 3D frame on GPU.
             let mut recorded_stats = None;
             if let Some(gpu) = &mut gpu_ctx {
                 match slot_state.postfx_override {
                     Some(ov) => self.pool.set_slot_post_processing(info.mark, ov),
                     None => self.pool.clear_slot_post_processing_override(info.mark),
                 }
-                let camera = slot_state.reconciler.camera();
+                let camera = slot_state.host.camera();
                 self.pool.encode_slot(
                     info.mark,
                     gpu.device,
                     gpu.queue,
                     gpu.encoder,
-                    slot_state.reconciler.scene(),
+                    slot_state.host.scene(),
                     &camera,
                     info.pixel_size,
                     gpu.surface_format,
                 );
+                if gpu.layer_format != gpu.surface_format {
+                    self.pool
+                        .prepare_slot_blit(info.mark, gpu.device, gpu.layer_format);
+                }
                 recorded_stats = self.pool.slot_stats(info.mark);
             }
 
-            let camera = slot_state.reconciler.camera();
-            let key_map = slot_state.reconciler.key_map().clone();
-            let hovered_chain = slot_state.reconciler.hovered_chain().to_vec();
+            // 7. Zero-copy publish of lent `Scene` (including native `Key3d <-> NodeId` table!).
+            let camera = slot_state.host.camera();
+            let vp_cols = camera.view_proj().to_cols_array();
+            let rect_now = [ox, oy, lw, lh];
+            let projection_changed = slot_state.last_published_vp.is_none_or(|prev| {
+                prev.iter()
+                    .zip(vp_cols.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-6)
+            }) || slot_state.last_published_rect.is_none_or(|prev| {
+                prev.iter()
+                    .zip(rect_now.iter())
+                    .any(|(a, b)| (a - b).abs() > 0.25)
+            });
+            slot_state.last_published_vp = Some(vp_cols);
+            slot_state.last_published_rect = Some(rect_now);
+
+            let on_tick_moved = should_sync
+                && on_tick_ran
+                && self
+                    .config
+                    .is_animating
+                    .as_ref()
+                    .is_none_or(|pred| pred(state));
+            if slot_state.ui_queries_3d_projection
+                && (projection_changed || slot_moving || on_tick_moved)
+            {
+                needs_ui_sync = true;
+            }
+
+            let hovered_any = slot_state.host.hovered_node().is_some();
+            let host_observes_hover = slot_state.host.observes_hover();
+            let hovered_chain = slot_state.host.hovered_chain().to_vec();
             publish_slot_snapshot(
                 info.mark,
-                slot_state.reconciler.scene_mut(),
+                slot_state.host.scene_mut(),
                 camera,
                 Vec2::new(ox, oy),
                 Vec2::new(lw, lh),
-                key_map,
-                hovered_chain,
+                hovered_any,
+                host_observes_hover,
+                &hovered_chain,
                 recorded_stats,
             );
         }
 
-        // Evict long-unmounted declarative slot reconcilers.
+        // Evict long-unmounted retained slot hosts and prune them from the mailbox.
         let mut evicted_marks = Vec::new();
         self.slots.retain(|&mark, s| {
             let keep = current_epoch.saturating_sub(s.last_seen_epoch) <= IDLE_SLOT_EVICT_FRAMES;
@@ -710,19 +869,23 @@ impl<S: 'static> RelicCompositor<S> {
             keep
         });
         if !evicted_marks.is_empty() {
-            clear_slots_runtime_state(evicted_marks);
+            prune_evicted_slots(evicted_marks);
         }
 
-        (needs_ui_sync, any_animating)
+        ReconcileOutcome {
+            needs_ui_sync,
+            any_animating,
+            any_ui_tracks_3d,
+        }
     }
-}
-
-impl<S: 'static> Compositor<S> for RelicCompositor<S> {
-    fn features(&self) -> wgpu::Features {
-        self.config.features
-    }
-
-    fn render(&mut self, f: &mut Frame<'_, S>) {
+    /// Reconciles mounted retained 3D slots, encodes their offscreen GPU passes (preparing both
+    /// `f.format` and `f.ui.layer_format()` for blitting), runs [`RelicConfig::on_frame`], evicts
+    /// idle slot targets, and performs any required Frame-0 UI sync without running Rune's final
+    /// `f.ui.prepare` / `f.ui.draw_with` pass.
+    ///
+    /// Use this when composing `RelicCompositor` alongside another custom compositor inside a
+    /// single shared `f.ui.draw_with` pass (blitting retained slots via [`Self::pool`]).
+    pub fn prepare_frame(&mut self, f: &mut Frame<'_, S>) {
         if self.device_key != Some(f.device_key()) {
             self.device_key = Some(f.device_key());
             self.pool.release_gpu();
@@ -737,20 +900,27 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
         let dt = (f.dt as f32).max(0.0);
         let scale = f.rt.env.scale.max(1.0);
 
-        if let Some(on_tick) = &mut self.config.on_tick {
+        let on_tick_ran = if let Some(on_tick) = &mut self.config.on_tick {
             on_tick(&mut f.rt.state, dt);
-        }
+            true
+        } else {
+            false
+        };
 
-        let mounted = collect_mounted_slots(f.rt);
-        let (needs_ui_sync, slots_animating) = self.reconcile_mounted_slots(
+        let layer_format = f.ui.layer_format();
+        let mut mounted = std::mem::take(&mut self.mounted_scratch);
+        collect_mounted_slots_into(f.rt, &mut mounted);
+        let outcome = self.reconcile_mounted_slots(
             &mut f.rt.state,
             &mounted,
             dt,
+            on_tick_ran,
             Some(GpuEncodeCtx {
                 device: f.device,
                 queue: f.queue,
                 encoder: f.encoder,
                 surface_format: f.format,
+                layer_format,
             }),
         );
 
@@ -763,6 +933,7 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
                 queue: f.queue,
                 encoder: f.encoder,
                 surface_format: f.format,
+                layer_format,
                 pool: &mut self.pool,
                 mounted_slots: &mounted,
                 animating: false,
@@ -778,14 +949,28 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
             .is_animating
             .as_ref()
             .is_some_and(|pred| pred(&f.rt.state));
-        self.active = slots_animating || frame_hook_animating || pred_animating;
+        self.active = outcome.any_animating || frame_hook_animating || pred_animating;
 
-        if needs_ui_sync {
+        if outcome.needs_ui_sync {
             f.rt.invalidate();
             f.rt.frame(0.0);
-        } else if self.active {
+            self.consume_ui_sync_registrations(&mounted);
+        } else if self.active
+            && (outcome.any_ui_tracks_3d || frame_hook_animating || pred_animating)
+        {
             f.rt.invalidate();
         }
+        self.mounted_scratch = mounted;
+    }
+}
+
+impl<S: 'static> Compositor<S> for RelicCompositor<S> {
+    fn features(&self) -> wgpu::Features {
+        self.config.features
+    }
+
+    fn render(&mut self, f: &mut Frame<'_, S>) {
+        self.prepare_frame(f);
 
         let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
         f.ui.set_fade_stops(f.rt.fade_stops());
@@ -821,7 +1006,7 @@ impl<S: 'static> Compositor<S> for RelicCompositor<S> {
 /// Convenience helper advancing a standalone [`RelicCompositor`] by one headless frame (`dt`
 /// seconds) against `rt`.
 ///
-/// For multi-frame tests that assert stateful hover enter/leave transitions or cumulative damped
+/// For multi-frame tests that assert stateful hover transitions or cumulative damped
 /// [`SpringCamera`] orbit motion across frames, retain a [`RelicCompositor::new`] instance and call
 /// [`RelicCompositor::step_headless`] repeatedly.
 pub fn eval_relic_frame<S: 'static>(rt: &mut Runtime<S>, dt: f32) {
@@ -846,8 +1031,8 @@ pub trait RelicAppExt<S: 'static> {
 
     /// Builds a zero-GPU `(Runtime<S>, RelicCompositor<S>)` test harness via
     /// [`App::headless_runtime`] so unit tests can drive pointer, keyboard, damped `.orbit(...)`
-    /// camera springs, declarative [`relic::prelude::SceneView`] reconciliation, and 2D
-    /// [`crate::scene_anchor`] pins via [`RelicCompositor::step_headless`].
+    /// camera springs, retained [`SceneHost`] synchronization, and 2D [`crate::scene_anchor`] pins
+    /// via [`RelicCompositor::step_headless`].
     #[must_use]
     fn headless_relic_runtime(self, size: (f32, f32), env: Env)
     -> (Runtime<S>, RelicCompositor<S>);

@@ -102,40 +102,53 @@ fn srgb_decode_table() -> &'static [f32; 256] {
     TABLE.get_or_init(|| std::array::from_fn(|i| srgb_channel_to_linear(i as f32 / 255.0)))
 }
 
-/// Box-filters a tightly packed RGBA8 image from `(sw, sh)` down to `(dw, dh)`. Color channels are
-/// averaged in linear light when `srgb` is set; alpha is always averaged as stored.
+/// Source texels that destination texel `i` covers along one axis when `src_len` texels are
+/// reduced to `dst_len`: the first one, and the share of the destination's footprint that it and
+/// the next two take up. Halving covers two texels exactly; an odd source length covers three,
+/// the outer ones in part.
+fn axis_footprint(i: usize, src_len: usize, dst_len: usize) -> (usize, [f32; 3]) {
+    let first = i * src_len / dst_len;
+    let weights = std::array::from_fn(|k| {
+        let texel = first + k;
+        let lo = (i * src_len).max(texel * dst_len);
+        let hi = ((i + 1) * src_len).min((texel + 1) * dst_len);
+        hi.saturating_sub(lo) as f32 / src_len as f32
+    });
+    (first, weights)
+}
+
+/// Box-filters a tightly packed RGBA8 image from `(sw, sh)` down to its next mip level
+/// `(dw, dh)`, weighting every source texel by the area of it the destination texel covers.
+/// Color channels are averaged in linear light when `srgb` is set; alpha is always averaged as
+/// stored.
 fn downsample_rgba8(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), srgb: bool) -> Vec<u8> {
     let table = srgb_decode_table();
     let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    let span = |i: usize, src_len: usize, dst_len: usize| {
-        let start = i * src_len / dst_len;
-        let end = ((i + 1) * src_len)
-            .div_ceil(dst_len)
-            .clamp(start + 1, src_len);
-        start..end
-    };
+    let columns: Vec<_> = (0..dw).map(|x| axis_footprint(x, sw, dw)).collect();
     let mut out = Vec::with_capacity(dw * dh * 4);
     for y in 0..dh {
-        let rows = span(y, sh, dh);
-        for x in 0..dw {
-            let cols = span(x, sw, dw);
+        let (first_row, row_weights) = axis_footprint(y, sh, dh);
+        for &(first_col, col_weights) in &columns {
             let mut sum = [0.0_f32; 4];
-            for sy in rows.clone() {
-                for sx in cols.clone() {
+            for (sy, wy) in (first_row..).zip(row_weights) {
+                for (sx, wx) in (first_col..).zip(col_weights) {
+                    let weight = wx * wy;
+                    if weight <= 0.0 {
+                        continue;
+                    }
                     let px = &src[(sy * sw + sx) * 4..][..4];
                     for c in 0..3 {
-                        sum[c] += if srgb {
-                            table[px[c] as usize]
-                        } else {
-                            f32::from(px[c]) / 255.0
-                        };
+                        sum[c] += weight
+                            * if srgb {
+                                table[px[c] as usize]
+                            } else {
+                                f32::from(px[c]) / 255.0
+                            };
                     }
-                    sum[3] += f32::from(px[3]) / 255.0;
+                    sum[3] += weight * f32::from(px[3]) / 255.0;
                 }
             }
-            let inv = 1.0 / (rows.len() * cols.len()) as f32;
-            for (c, total) in sum.into_iter().enumerate() {
-                let mean = total * inv;
+            for (c, mean) in sum.into_iter().enumerate() {
                 let encoded = if srgb && c < 3 {
                     linear_channel_to_srgb(mean)
                 } else {
@@ -161,6 +174,18 @@ fn downsample_rgba8(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), srgb
 /// supplied with [`Self::with_mip_levels`] or built on the CPU with [`Self::with_cpu_mipmaps`] is
 /// uploaded as-is instead. [`TextureFilter::Nearest`] textures always sample the base level.
 /// Anisotropic filtering is opt-in per texture via [`Self::with_anisotropy`].
+///
+/// A chain adds about a third to the GPU memory of a square texture, and up to as much again as
+/// the base level for a one-texel-wide strip. A texture that is replaced every frame has its chain rebuilt
+/// every frame; opt out with [`Self::with_generate_mipmaps`] for such textures.
+///
+/// Color and alpha are averaged separately (straight alpha). Where transparent texels border
+/// opaque ones, the color stored under the transparent texels blends into the lower levels, and
+/// the opaque area of an alpha cutout shrinks with distance.
+///
+/// The renderer samples all of a material's maps with the sampler of the first map it has
+/// (albedo, then normal, roughness, emissive, occlusion), so that map's wrap mode, filter and
+/// anisotropy apply to the others.
 #[derive(Clone, Debug)]
 pub struct Texture2D {
     width: u32,
@@ -168,6 +193,8 @@ pub struct Texture2D {
     rgba: Arc<[u8]>,
     /// Precomputed mip levels `1..`, each tightly packed RGBA8 at [`mip_extent`] of that level.
     mips: Arc<[Arc<[u8]>]>,
+    /// Whether `mips` came from [`Self::with_cpu_mipmaps`] and so follows the transfer flag.
+    mips_from_cpu_filter: bool,
     generate_mipmaps: bool,
     anisotropy: u8,
     srgb: bool,
@@ -184,6 +211,7 @@ impl PartialEq for Texture2D {
             && self.wrap == other.wrap
             && self.filter == other.filter
             && self.generate_mipmaps == other.generate_mipmaps
+            && self.mips_from_cpu_filter == other.mips_from_cpu_filter
             && self.anisotropy == other.anisotropy
             && (self.content_id == other.content_id
                 || ((Arc::ptr_eq(&self.rgba, &other.rgba) || self.rgba[..] == other.rgba[..])
@@ -212,6 +240,7 @@ impl Texture2D {
             height,
             rgba: Arc::from(bytes),
             mips: Arc::from([]),
+            mips_from_cpu_filter: false,
             generate_mipmaps: true,
             anisotropy: 1,
             srgb: true,
@@ -247,6 +276,7 @@ impl Texture2D {
             height: 1,
             rgba: Arc::from(rgba.as_slice()),
             mips: Arc::from([]),
+            mips_from_cpu_filter: false,
             generate_mipmaps: true,
             anisotropy: 1,
             srgb,
@@ -395,11 +425,20 @@ impl Texture2D {
     }
 
     /// Replaces the sRGB transfer flag and refreshes [`Self::content_id`].
+    ///
+    /// A chain built by [`Self::with_cpu_mipmaps`] is rebuilt for the new flag, because it decides
+    /// how colors are averaged. Levels supplied with [`Self::with_mip_levels`] are kept as they
+    /// are.
     #[must_use]
     pub fn with_srgb(mut self, srgb: bool) -> Self {
+        let rebuild = self.mips_from_cpu_filter && self.srgb != srgb;
         self.srgb = srgb;
         self.content_id = next_content_id();
-        self
+        if rebuild {
+            self.with_cpu_mipmaps()
+        } else {
+            self
+        }
     }
 
     /// Supplies precomputed mip levels `1..` (each a tightly packed RGBA8 image sized
@@ -427,6 +466,7 @@ impl Texture2D {
             stored.push(Arc::from(bytes));
         }
         self.mips = Arc::from(stored);
+        self.mips_from_cpu_filter = false;
         self.content_id = next_content_id();
         Some(self)
     }
@@ -447,12 +487,13 @@ impl Texture2D {
         })
     }
 
-    /// Builds the full mip chain down to `1 × 1` on the CPU with a box filter (averaging color in
-    /// linear light for sRGB textures), stores it as the precomputed chain, and refreshes
-    /// [`Self::content_id`].
+    /// Builds the full mip chain down to `1 × 1` on the CPU with an area-weighted box filter
+    /// (averaging color in linear light for sRGB textures), stores it as the precomputed chain,
+    /// and refreshes [`Self::content_id`].
     ///
-    /// The result is deterministic across platforms; use it where bit-exact mips matter or to
-    /// avoid GPU mip generation on upload.
+    /// The result does not depend on the GPU or its driver; use it where reproducible mips
+    /// matter or to avoid GPU mip generation on upload. The renderer's own generator applies the
+    /// same filter and agrees to within rounding.
     #[must_use]
     pub fn with_cpu_mipmaps(mut self) -> Self {
         let count = full_mip_level_count(self.width, self.height);
@@ -466,6 +507,7 @@ impl Texture2D {
             size = next;
         }
         self.mips = Arc::from(levels);
+        self.mips_from_cpu_filter = true;
         self.content_id = next_content_id();
         self
     }
@@ -484,6 +526,8 @@ impl Texture2D {
     ///
     /// Applies to [`TextureFilter::Linear`] textures only, and is limited to what the GPU
     /// supports. Higher ratios keep surfaces sharp at grazing angles at a higher sampling cost.
+    /// Within a material it takes effect through the first map the material has (see the type
+    /// docs).
     #[must_use]
     pub fn with_anisotropy(mut self, anisotropy: u8) -> Self {
         self.anisotropy = anisotropy.clamp(1, MAX_ANISOTROPY);
@@ -670,6 +714,76 @@ mod tests {
             MAX_ANISOTROPY
         );
         assert_ne!(tex.clone().with_anisotropy(16), tex);
+
+        // Every change the GPU copy depends on must re-upload.
+        for changed in [
+            tex.clone().with_anisotropy(16),
+            tex.clone().with_cpu_mipmaps(),
+            tex.clone().with_mip_levels([vec![
+                0_u8;
+                (tex.width() / 2 * (tex.height() / 2) * 4) as usize
+            ]]),
+            tex.clone().with_srgb(false),
+        ] {
+            assert_ne!(changed.content_id(), id);
+        }
+    }
+
+    #[test]
+    fn cpu_mipmaps_weight_odd_sized_levels_by_covered_area() {
+        let strip = |lit: usize| {
+            let mut bytes = vec![0_u8; 5 * 4];
+            bytes[lit * 4..lit * 4 + 4].fill(255);
+            let tex = Texture2D::from_linear_rgba8(5, 1, bytes).with_cpu_mipmaps();
+            let level = tex.mip_level(1).expect("level 1");
+            [level[0], level[4]]
+        };
+        // Five texels become two: each covers two whole texels and half of the middle one, so a
+        // lit texel contributes 2/5 where it is whole and 1/5 to each side where it is shared.
+        assert_eq!(strip(0), [102, 0]);
+        assert_eq!(strip(1), [102, 0]);
+        assert_eq!(strip(2), [51, 51]);
+        assert_eq!(strip(3), [0, 102]);
+        assert_eq!(strip(4), [0, 102]);
+
+        // Three by three becomes one texel: the plain mean of all nine.
+        let bytes: Vec<u8> = (0..9_u8).flat_map(|i| [i * 10, 0, 0, 255]).collect();
+        let tex = Texture2D::from_linear_rgba8(3, 3, bytes).with_cpu_mipmaps();
+        assert_eq!(tex.mip_level(1), Some(&[40, 0, 0, 255][..]));
+
+        // A wide odd strip keeps a lone bright texel's energy instead of tripling it.
+        let mut bytes = vec![0_u8; 255 * 4];
+        bytes[127 * 4..128 * 4].fill(255);
+        let tex = Texture2D::from_linear_rgba8(255, 1, bytes).with_cpu_mipmaps();
+        let level = tex.mip_level(1).expect("level 1");
+        let total: u32 = level
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| u32::from(px[0]))
+            .sum();
+        assert!(
+            total.abs_diff(127) <= 2,
+            "half the lit texel's 255, got {total}"
+        );
+    }
+
+    #[test]
+    fn changing_the_transfer_flag_rebuilds_a_cpu_chain_and_keeps_supplied_levels() {
+        // Averaged as sRGB the checker's top level is 188; as linear data it is 128.
+        let checker = Texture2D::checkerboard(2, 2, 0xffffff, 0x000000).with_cpu_mipmaps();
+        assert_eq!(checker.mip_level(1), Some(&[188, 188, 188, 255][..]));
+        let linear = checker.clone().with_srgb(false);
+        assert_eq!(linear.mip_level(1), Some(&[128, 128, 128, 255][..]));
+        assert_eq!(
+            linear,
+            Texture2D::checkerboard(2, 2, 0xffffff, 0x000000)
+                .with_srgb(false)
+                .with_cpu_mipmaps()
+        );
+
+        let supplied = checker.with_mip_levels([vec![7_u8; 4]]).with_srgb(false);
+        assert_eq!(supplied.mip_level(1), Some(&[7_u8; 4][..]));
     }
 
     #[test]
