@@ -1,0 +1,256 @@
+//! Shared PBR mesh bind-group layouts, fallback textures, dummy IBL/shadow resources, and
+//! on-demand pipeline caches shared across [`super::InstancedMeshPass`] batches (as well as
+//! [`crate::SkinnedMeshPass`] and [`crate::VatMeshPass`] fallback resources).
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::ibl::{DummyIbl, sampled_cube_entry};
+use crate::shadow::{
+    create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
+};
+use crate::texture::{DefaultTextures, sampled_texture_entry};
+
+use super::{GpuVertex, INSTANCE_ATTRS, InstanceData, MeshPipelineKey, VERTEX_ATTRS, wgsl};
+
+#[derive(Debug)]
+pub(crate) struct SharedMeshResources {
+    pub(crate) device: wgpu::Device,
+    pub(crate) scene_bgl: wgpu::BindGroupLayout,
+    pub(crate) defaults: DefaultTextures,
+    dummy_ibl: OnceLock<DummyIbl>,
+    _dummy_shadow_texture: wgpu::Texture,
+    dummy_shadow_view: wgpu::TextureView,
+    dummy_shadow_sampler: wgpu::Sampler,
+    dummy_shadow_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
+    layout: wgpu::PipelineLayout,
+    shader: OnceLock<wgpu::ShaderModule>,
+}
+
+impl SharedMeshResources {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-mesh-scene-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                sampled_cube_entry(4),
+                sampled_cube_entry(5),
+                sampled_texture_entry(6),
+                sampled_texture_entry(7),
+            ],
+        });
+        let defaults = DefaultTextures::from_device(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-mesh-pl"),
+            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout)],
+            immediate_size: 0,
+        });
+        let (dummy_shadow_texture, dummy_shadow_view) =
+            create_depth_texture(device, "relic-mesh-dummy-shadow", 1);
+        let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
+        let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-mesh-dummy-shadow-init"),
+        });
+        record_depth_clear_pass(
+            &mut init_enc,
+            &dummy_shadow_view,
+            "relic-mesh-dummy-shadow-clear",
+        );
+
+        Self {
+            device: device.clone(),
+            scene_bgl,
+            defaults,
+            dummy_ibl: OnceLock::new(),
+            _dummy_shadow_texture: dummy_shadow_texture,
+            dummy_shadow_view,
+            dummy_shadow_sampler,
+            dummy_shadow_init_cmd: Mutex::new(Some(init_enc.finish())),
+            layout,
+            shader: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn dummy_ibl(&self) -> &DummyIbl {
+        self.dummy_ibl.get_or_init(|| DummyIbl::new(&self.device))
+    }
+
+    pub(crate) fn create_default_scene_bg(
+        &self,
+        label: &str,
+        uniform_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let dummy_ibl = self.dummy_ibl();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.scene_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.dummy_shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(dummy_ibl.irradiance_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(dummy_ibl.prefiltered_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(dummy_ibl.brdf_lut_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
+                },
+            ],
+        })
+    }
+
+    fn shader(&self) -> &wgpu::ShaderModule {
+        self.shader.get_or_init(|| {
+            let mesh_wgsl = wgsl::build_mesh_wgsl();
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-mesh-shader"),
+                    source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
+                })
+        })
+    }
+
+    pub(crate) fn flush_fallback_init(&self, queue: &wgpu::Queue) {
+        self.defaults.ensure_uploaded_shared(queue);
+        if let Some(dummy_ibl) = self.dummy_ibl.get() {
+            dummy_ibl.ensure_initialized_shared(queue);
+        }
+        let cmd = match self.dummy_shadow_init_cmd.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(cmd) = cmd {
+            queue.submit([cmd]);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SharedMeshPipelines {
+    resources: Arc<SharedMeshResources>,
+    formats: TargetFormats,
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
+}
+
+impl SharedMeshPipelines {
+    pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_resources(Arc::new(SharedMeshResources::new(device)), formats)
+    }
+
+    pub(crate) fn with_resources(
+        resources: Arc<SharedMeshResources>,
+        formats: TargetFormats,
+    ) -> Self {
+        Self {
+            resources,
+            formats,
+            pipelines: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resources(&self) -> &Arc<SharedMeshResources> {
+        &self.resources
+    }
+
+    pub(crate) fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
+        let idx = key.index();
+        self.pipelines[idx].get_or_init(|| {
+            let shader = self.resources.shader();
+            let buffers = [
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &VERTEX_ATTRS,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<InstanceData>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &INSTANCE_ATTRS,
+                }),
+            ];
+            let compare = if key.depth_write {
+                wgpu::CompareFunction::Less
+            } else {
+                wgpu::CompareFunction::LessEqual
+            };
+            let cull_mode = if key.double_sided {
+                None
+            } else {
+                Some(wgpu::Face::Back)
+            };
+            self.resources
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-mesh-pipeline"),
+                    layout: Some(&self.resources.layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: self.formats.depth_state(key.depth_write, compare),
+                    multisample: self.formats.multisample(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
+    }
+}

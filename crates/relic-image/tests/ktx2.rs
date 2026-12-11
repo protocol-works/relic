@@ -363,6 +363,26 @@ fn bc_blocks_decode_to_the_pixels_an_independent_decoder_produces() {
         assert_levels_match(&tex, &[rgba], tolerance, name);
     }
 
+    // BC1 with color0 <= color1 has a fourth palette entry that is transparent black in the
+    // RGBA variants and opaque black in the RGB ones. All 16 texels here select that entry.
+    let punch_through = [0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    for (vk_format, expected) in [
+        (131, [0, 0, 0, 255]),
+        (132, [0, 0, 0, 255]),
+        (133, [0, 0, 0, 0]),
+        (134, [0, 0, 0, 0]),
+    ] {
+        let file = ktx2_file(
+            vk_format,
+            (4, 4),
+            1,
+            SCHEME_NONE,
+            &[Level::raw(&punch_through)],
+        );
+        let tex = decode_ktx2(&file).unwrap_or_else(|e| panic!("bc1 format {vk_format}: {e}"));
+        assert_eq!(tex.rgba(), expected.repeat(16), "bc1 format {vk_format}");
+    }
+
     // BC4 is the first (red) half of each BC5 block; it decodes to `(r, 0, 0, 255)`.
     let bc5_blocks: &[u8] = include_bytes!("fixtures/bc5-16x8.blocks");
     let bc5_rgba: &[u8] = include_bytes!("fixtures/bc5-16x8.rgba");
@@ -391,12 +411,72 @@ fn bc_blocks_decode_to_the_pixels_an_independent_decoder_produces() {
 }
 
 #[test]
+fn every_supported_format_is_flagged_with_its_own_color_space() {
+    // A renderer samples an sRGB-flagged texture through a decoding view, so a wrong flag shows
+    // as washed-out color or as a darkened normal or roughness map. One 4 × 4 level per format;
+    // the pixels are covered elsewhere.
+    let formats: [(u32, usize, bool); 14] = [
+        (VK_RGB8_UNORM, 48, false),
+        (29, 48, true),
+        (VK_RGBA8_UNORM, 64, false),
+        (VK_RGBA8_SRGB, 64, true),
+        (131, 8, false),
+        (VK_BC1_RGB_SRGB, 8, true),
+        (133, 8, false),
+        (134, 8, true),
+        (137, 16, false),
+        (VK_BC3_SRGB, 16, true),
+        (VK_BC4_UNORM, 8, false),
+        (VK_BC5_UNORM, 16, false),
+        (145, 16, false),
+        (VK_BC7_SRGB, 16, true),
+    ];
+    let astc = (0..28).map(|i| (VK_ASTC_4X4_UNORM + i, 16, i % 2 == 1));
+    for (vk_format, level_bytes, srgb) in formats.into_iter().chain(astc) {
+        let data = vec![0x5a_u8; level_bytes];
+        let file = ktx2_file(vk_format, (4, 4), 1, SCHEME_NONE, &[Level::raw(&data)]);
+        let tex = decode_ktx2(&file).unwrap_or_else(|e| panic!("format {vk_format}: {e}"));
+        assert_eq!(tex.srgb(), srgb, "format {vk_format}");
+        assert_eq!(tex.rgba().len(), 64, "format {vk_format}");
+    }
+}
+
+#[test]
+fn a_level_too_large_to_allocate_is_an_error_under_a_raised_limit() {
+    // With the pixel limit lifted, the header alone decides how much a zstd level reserves.
+    let frame = ruzstd::encoding::compress_to_vec(
+        [0_u8; 8].as_slice(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    let file = ktx2_file(
+        131,
+        (4, 4),
+        1,
+        SCHEME_ZSTD,
+        &[Level {
+            stored: frame,
+            uncompressed_len: 8,
+        }],
+    );
+    let file = patch_u32(
+        &patch_u32(&file, OFFSET_WIDTH, u32::MAX),
+        OFFSET_HEIGHT,
+        u32::MAX,
+    );
+    let limits = DecodeLimits::new().with_max_pixels(u64::MAX);
+    assert!(matches!(
+        decode_ktx2_with_limits(&file, limits),
+        Err(ImageError::Ktx2(_))
+    ));
+}
+
+#[test]
 fn zstd_and_zlib_supercompressed_levels_decode_like_uncompressed_ones() {
     let reference = decode_ktx2(&bc3_file()).expect("uncompressed");
     let raw = bc3_levels();
 
-    // Level 0 was compressed by the reference zstd implementation (with a content checksum); the
-    // smaller levels are compressed here.
+    // Level 0 was compressed by the reference zstd implementation; the smaller levels are
+    // compressed here. (Its content checksum is not verified: `ruzstd` is built without `hash`.)
     let mut zstd: Vec<Level> = raw
         .iter()
         .map(|level| Level {
@@ -439,7 +519,7 @@ fn zstd_and_zlib_supercompressed_levels_decode_like_uncompressed_ones() {
         );
     }
 
-    // A stream that inflates to more than its level holds is rejected instead of buffered.
+    // A stream that inflates to more than its level holds is rejected.
     let mut bomb = zstd;
     bomb[0].stored = ruzstd::encoding::compress_to_vec(
         vec![0_u8; 4 << 20].as_slice(),
@@ -620,6 +700,30 @@ fn block_compressed_files_keep_their_blocks_for_gpu_upload() {
         kept(VK_BC1_RGB_SRGB, (4, 4), &four_color),
         (Some(CompressedFormat::Bc1), vec![255, 255, 255, 255])
     );
+}
+
+#[test]
+fn an_illegal_astc_block_decodes_to_the_error_color_not_to_its_neighbour() {
+    // Block mode bits of zero are reserved, so an all-zero block is illegal. The specification
+    // gives such a block the error color; it must not show the block decoded before it.
+    let mut blocks = astc_solid_block([255, 0, 0, 255]).to_vec();
+    blocks.extend_from_slice(&[0_u8; 16]);
+    let file = ktx2_file(
+        VK_ASTC_4X4_UNORM,
+        (8, 4),
+        1,
+        SCHEME_NONE,
+        &[Level::raw(&blocks)],
+    );
+    let tex = decode_ktx2(&file).expect("astc");
+    for (i, texel) in tex.rgba().as_chunks::<4>().0.iter().enumerate() {
+        let expected = if i % 8 < 4 {
+            [255, 0, 0, 255]
+        } else {
+            [255, 0, 255, 255]
+        };
+        assert_eq!(*texel, expected, "texel {i}");
+    }
 }
 
 #[test]

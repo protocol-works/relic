@@ -21,7 +21,10 @@ let normal = Texture2D::from_image_bytes(&std::fs::read("normal.jpg")?)?.with_sr
 ```
 
 * **PNG** — every color type and bit depth (palette, grayscale, 16-bit, `tRNS`), Adam7 interlacing.
-* **JPEG** — baseline and progressive; grayscale, YCbCr, and CMYK / YCCK sources.
+* **JPEG** — baseline and progressive; grayscale, YCbCr, and CMYK / YCCK sources. Two layouts
+  that encoders do not write by default are refused, because the underlying decoder gets them
+  wrong: a first component sampled more coarsely than another, and a baseline frame stored
+  one component per scan with vertical subsampling.
 * PNG and JPEG output is tightly packed 8-bit RGBA flagged as sRGB color. Call `.with_srgb(false)`
   for data maps such as normals and roughness.
 * `decode_image` / `Texture2D::from_image_bytes` pick the format from the file's magic bytes.
@@ -60,13 +63,22 @@ software, so the result works on every GPU:
   parsed by this crate. Its block decoders ([`bcdec_rs`](https://crates.io/crates/bcdec_rs),
   [`astc-decode`](https://crates.io/crates/astc-decode)) and zlib inflater
   ([`miniz_oxide`](https://crates.io/crates/miniz_oxide)) contain no `unsafe`; the Zstandard
-  decoder ([`ruzstd`](https://crates.io/crates/ruzstd)) uses `unsafe` in its ring buffer.
-* Malformed, truncated, or unsupported files return `ImageError`. The test suite decodes every
-  prefix and every single-byte corruption of its fixtures to check that nothing panics.
+  decoder ([`ruzstd`](https://crates.io/crates/ruzstd)) uses `unsafe` in its output buffers.
+* Malformed, truncated, or unsupported files return `ImageError`. A JPEG without an end-of-image
+  marker counts as truncated. Decoding is meant never to panic: the test suite cuts its small
+  fixtures short at every length (the large one at intervals) and flips bytes throughout them,
+  with PNG checksums repaired so the damage reaches the chunk parsers.
 * `DecodeLimits` caps the decoded size before any pixel buffer is allocated (`8192 × 8192` pixels
-  by default); use the `*_with_limits` functions to change it.
+  by default); use the `*_with_limits` functions to change it. Within the cap, memory follows the
+  size a file declares, and a few kilobytes can validly declare the full cap. Peak memory while
+  decoding is two to three times the decoded RGBA8 size, up to about `700 MiB` at the default cap,
+  so lower the cap for untrusted files.
+* Gamma, color-profile and EXIF orientation metadata is ignored.
 
 The `relic` facade re-exports this crate as `relic::image` (and its main items in
 `relic::prelude`) behind its opt-in `image` feature; its `ktx2` feature adds KTX2 support.
+`decode_png` and `decode_jpeg` are not in the prelude: `relic-core` has a small PNG codec of its
+own for glTF export, and the prelude's `decode_png` is that one (non-interlaced files only, `None`
+on failure). Use `relic::image::decode_png` or `decode_image` for the full decoder.
 
 Licensed under MIT OR Apache-2.0.

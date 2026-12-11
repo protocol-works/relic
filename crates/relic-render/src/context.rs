@@ -24,6 +24,13 @@ pub enum RenderError {
     Readback(String),
     /// The operation does not support this texture format.
     UnsupportedFormat(wgpu::TextureFormat),
+    /// A Gaussian splat cloud has more splats than one mesh can hold on this device.
+    SplatCapacity {
+        /// Splats in the cloud.
+        splats: usize,
+        /// Most splats a mesh can hold.
+        capacity: usize,
+    },
 }
 
 impl fmt::Display for RenderError {
@@ -33,6 +40,10 @@ impl fmt::Display for RenderError {
             Self::RequestDevice(e) => write!(f, "failed to create GPU device: {e}"),
             Self::Readback(e) => write!(f, "GPU readback failed: {e}"),
             Self::UnsupportedFormat(fmt_) => write!(f, "unsupported texture format {fmt_:?}"),
+            Self::SplatCapacity { splats, capacity } => write!(
+                f,
+                "splat cloud has {splats} splats but a mesh holds at most {capacity} on this device"
+            ),
         }
     }
 }

@@ -14,6 +14,7 @@ use crate::animation::{
 };
 use crate::color::srgb_to_linear;
 use crate::geometry::{Geometry, MeshData, Vertex};
+use crate::gltf_image::decode_image_bytes;
 use crate::material::{BlendMode, StandardMaterial};
 use crate::scene::{NodeId, Transform};
 use crate::skin::{MorphTarget, Skeleton, SkinnedMesh};
@@ -1339,6 +1340,10 @@ pub struct GltfLoadOptions {
     /// When `true` (default), undecoded compressed images fall back to a `1 × 1` opaque white
     /// [`Texture2D`] so material texture bindings remain usable without an external image crate.
     pub fallback_white_texture: bool,
+    /// Pixels the built-in PNG decoder may produce across all images of one asset (default
+    /// [`Self::DEFAULT_MAX_IMAGE_PIXELS`]). A PNG larger than what is left of this budget is not
+    /// decoded and is handled like any other undecodable image.
+    pub max_image_pixels: usize,
 }
 
 impl Default for GltfLoadOptions {
@@ -1348,13 +1353,28 @@ impl Default for GltfLoadOptions {
 }
 
 impl GltfLoadOptions {
-    /// Default options (`image_decoder = None`, `fallback_white_texture = true`).
+    /// Default [`Self::max_image_pixels`]: `2^27` pixels, 512 MiB of decoded RGBA8 kept (for
+    /// example thirty-two `2048 × 2048` textures); loading peaks above that while decoding.
+    pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 1 << 27;
+
+    /// Default options (`image_decoder = None`, `fallback_white_texture = true`,
+    /// `max_image_pixels = DEFAULT_MAX_IMAGE_PIXELS`).
     #[inline]
     pub const fn new() -> Self {
         Self {
             image_decoder: None,
             fallback_white_texture: true,
+            max_image_pixels: Self::DEFAULT_MAX_IMAGE_PIXELS,
         }
+    }
+
+    /// Sets [`Self::max_image_pixels`], which limits PNG decoding only: lower it for untrusted
+    /// files, raise it for assets with more embedded PNG pixels than the default allows.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_image_pixels(mut self, pixels: usize) -> Self {
+        self.max_image_pixels = pixels;
+        self
     }
 
     /// Supplies a custom [`ImageDecoder`] callback for compressed PNG/JPEG textures.
@@ -1392,7 +1412,7 @@ fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn decode_raw_rgba8(bytes: &[u8]) -> Option<Texture2D> {
+pub(crate) fn decode_raw_rgba8(bytes: &[u8]) -> Option<Texture2D> {
     // Format A: "RGBA" + u32 width_le + u32 height_le + width * height * 4 bytes.
     if bytes.len() >= 12 && bytes.get(0..4) == Some(b"RGBA") {
         let w = read_u32_le(bytes, 4)?;
@@ -1422,7 +1442,7 @@ fn decode_raw_rgba8(bytes: &[u8]) -> Option<Texture2D> {
     None
 }
 
-fn decode_uncompressed_bmp(bytes: &[u8]) -> Option<Texture2D> {
+pub(crate) fn decode_uncompressed_bmp(bytes: &[u8]) -> Option<Texture2D> {
     if bytes.len() < 54 || bytes.get(0..2) != Some(b"BM") {
         return None;
     }
@@ -1475,7 +1495,7 @@ fn decode_uncompressed_bmp(bytes: &[u8]) -> Option<Texture2D> {
     Texture2D::try_from_rgba8(width, height, rgba)
 }
 
-fn decode_uncompressed_tga(bytes: &[u8]) -> Option<Texture2D> {
+pub(crate) fn decode_uncompressed_tga(bytes: &[u8]) -> Option<Texture2D> {
     if bytes.len() < 18 {
         return None;
     }
@@ -1527,41 +1547,6 @@ fn decode_uncompressed_tga(bytes: &[u8]) -> Option<Texture2D> {
         }
     }
     Texture2D::try_from_rgba8(width, height, rgba)
-}
-
-fn decode_image_bytes(
-    bytes: &[u8],
-    mime_type: Option<&str>,
-    options: GltfLoadOptions,
-) -> Option<Texture2D> {
-    if let Some(decoder) = options.image_decoder
-        && let Some(tex) = decoder(bytes, mime_type)
-    {
-        return Some(tex);
-    }
-    if matches!(mime_type, Some("image/x-rgba8" | "application/x-rgba8"))
-        && let Some(tex) = decode_raw_rgba8(bytes)
-    {
-        return Some(tex);
-    }
-    if bytes.get(0..4) == Some(b"RGBA")
-        && let Some(tex) = decode_raw_rgba8(bytes)
-    {
-        return Some(tex);
-    }
-    if let Some(tex) = decode_uncompressed_bmp(bytes) {
-        return Some(tex);
-    }
-    if (matches!(mime_type, Some("image/tga" | "image/x-tga")) || mime_type.is_none())
-        && let Some(tex) = decode_uncompressed_tga(bytes)
-    {
-        return Some(tex);
-    }
-    if options.fallback_white_texture && !bytes.is_empty() {
-        Some(Texture2D::solid_rgba8([255, 255, 255, 255], true))
-    } else {
-        None
-    }
 }
 
 fn encode_raw_rgba8_image(tex: &Texture2D) -> Vec<u8> {
@@ -1832,81 +1817,6 @@ impl ImportedMaterial {
         self.sheen_color_factor = color;
         self.sheen_roughness_factor = roughness.clamp(0.0, 1.0);
         self
-    }
-
-    /// Converts this glTF PBR material into Relic's [`StandardMaterial`], binding scene [`TextureId`]s.
-    pub fn to_standard_material(&self, textures: &[Option<TextureId>]) -> StandardMaterial {
-        let color = [
-            self.base_color_factor[0].max(0.0),
-            self.base_color_factor[1].max(0.0),
-            self.base_color_factor[2].max(0.0),
-        ];
-        let metallic = self.metallic_factor.clamp(0.0, 1.0);
-        let roughness = self.roughness_factor.clamp(0.04, 1.0);
-        let emissive = self.emissive_factor[0]
-            .max(self.emissive_factor[1])
-            .max(self.emissive_factor[2])
-            .max(0.0);
-
-        let mut mat = StandardMaterial::new(color, metallic, roughness)
-            .with_emissive(emissive)
-            .with_double_sided(self.double_sided)
-            .with_normal_scale(self.normal_scale)
-            .with_ao_intensity(self.occlusion_strength)
-            .with_clearcoat(self.clearcoat_factor, self.clearcoat_roughness_factor)
-            .with_transmission(self.transmission_factor, self.ior)
-            .with_thickness(self.thickness_factor)
-            .with_sheen_linear(
-                self.sheen_factor,
-                self.sheen_roughness_factor,
-                [
-                    self.sheen_color_factor[0].max(0.0),
-                    self.sheen_color_factor[1].max(0.0),
-                    self.sheen_color_factor[2].max(0.0),
-                ],
-            );
-
-        match self.alpha_mode {
-            ImportedAlphaMode::Opaque => {}
-            ImportedAlphaMode::Mask => {
-                mat = mat.with_alpha_cutoff(self.alpha_cutoff);
-            }
-            ImportedAlphaMode::Blend => {
-                mat = mat.transparent(self.base_color_factor[3].clamp(0.0, 1.0));
-            }
-        }
-
-        if let Some(id) = self
-            .base_color_texture
-            .and_then(|i| textures.get(i).copied().flatten())
-        {
-            mat.albedo_map = Some(id);
-        }
-        if let Some(id) = self
-            .metallic_roughness_texture
-            .and_then(|i| textures.get(i).copied().flatten())
-        {
-            mat.roughness_map = Some(id);
-        }
-        if let Some(id) = self
-            .normal_texture
-            .and_then(|i| textures.get(i).copied().flatten())
-        {
-            mat.normal_map = Some(id);
-        }
-        if let Some(id) = self
-            .occlusion_texture
-            .and_then(|i| textures.get(i).copied().flatten())
-        {
-            mat.ao_map = Some(id);
-        }
-        if let Some(id) = self
-            .emissive_texture
-            .and_then(|i| textures.get(i).copied().flatten())
-        {
-            mat.emissive_map = Some(id);
-        }
-        mat
     }
 }
 
@@ -3571,6 +3481,7 @@ fn decode_gltf_root(
 
     // 4. Images
     let mut images: Vec<ImportedImage> = Vec::new();
+    let mut pixel_budget = options.max_image_pixels;
     if let Some(imgs_val) = root.get("images") {
         let imgs_arr = imgs_val
             .as_array()
@@ -3611,7 +3522,8 @@ fn decode_gltf_root(
                 Vec::new()
             };
 
-            let texture = decode_image_bytes(&bytes, mime_type.as_deref(), options);
+            let mime = mime_type.as_deref();
+            let texture = decode_image_bytes(&bytes, mime, options, &mut pixel_budget);
             images.push(ImportedImage {
                 name,
                 mime_type,
@@ -3776,6 +3688,11 @@ fn decode_gltf_root(
                         .and_then(JsonValue::as_f32)
                         .unwrap_or(0.0)
                         .max(0.0);
+                }
+                if let Some(es) = exts.get("KHR_materials_emissive_strength") {
+                    let strength = es.get("emissiveStrength").and_then(JsonValue::as_f32);
+                    let strength = strength.unwrap_or(1.0).max(0.0);
+                    mat.emissive_factor = mat.emissive_factor.map(|c| c * strength);
                 }
                 if let Some(sh) = exts.get("KHR_materials_sheen") {
                     let explicit_factor = sh.get("sheenFactor").and_then(JsonValue::as_f32);
@@ -4652,38 +4569,7 @@ impl GlbBuilder {
         name: impl Into<String>,
         mat: &StandardMaterial,
     ) -> usize {
-        let alpha_mode = if mat.blend_mode == BlendMode::Alpha
-            || (mat.opacity < 0.999 && !mat.is_alpha_masked())
-        {
-            ImportedAlphaMode::Blend
-        } else if mat.is_alpha_masked() {
-            ImportedAlphaMode::Mask
-        } else {
-            ImportedAlphaMode::Opaque
-        };
-        let mut imported = ImportedMaterial::new(name)
-            .with_base_color([mat.color[0], mat.color[1], mat.color[2], mat.opacity])
-            .with_metallic_roughness(mat.metallic, mat.roughness)
-            .with_emissive(
-                [
-                    mat.color[0] * mat.emissive,
-                    mat.color[1] * mat.emissive,
-                    mat.color[2] * mat.emissive,
-                ],
-                None,
-            )
-            .with_alpha_mode(alpha_mode)
-            .with_double_sided(mat.double_sided)
-            .with_clearcoat(mat.clearcoat, mat.clearcoat_roughness)
-            .with_transmission(mat.transmission)
-            .with_ior(mat.ior)
-            .with_thickness(mat.thickness)
-            .with_sheen(mat.sheen, mat.sheen_color, mat.sheen_roughness);
-        imported.occlusion_strength = mat.ao_intensity;
-        if alpha_mode == ImportedAlphaMode::Mask {
-            imported = imported.with_alpha_cutoff(mat.alpha_cutoff);
-        }
-        self.add_material(imported)
+        self.add_material(ImportedMaterial::from_standard_material(name, mat))
     }
 
     /// Appends a single-primitive static [`MeshData`] and returns its glTF mesh index.
@@ -4947,6 +4833,7 @@ impl GlbBuilder {
 
         // 2. Materials
         let mut materials_json = Vec::with_capacity(self.materials.len());
+        let mut extensions_used: Vec<String> = Vec::new();
         for mat in &self.materials {
             let mut pbr_fields = vec![
                 format!(
@@ -4963,6 +4850,8 @@ impl GlbBuilder {
                 pbr_fields.push(format!("\"metallicRoughnessTexture\":{{\"index\":{idx}}}"));
             }
 
+            // glTF caps `emissiveFactor` at 1.0; brighter emitters carry the excess as a strength.
+            let emissive_strength = mat.emissive_factor.iter().fold(1.0f32, |m, &c| m.max(c));
             let alpha_str = match mat.alpha_mode {
                 ImportedAlphaMode::Opaque => "OPAQUE",
                 ImportedAlphaMode::Mask => "MASK",
@@ -4973,7 +4862,7 @@ impl GlbBuilder {
                 format!("\"pbrMetallicRoughness\":{{{}}}", pbr_fields.join(",")),
                 format!(
                     "\"emissiveFactor\":{}",
-                    fmt_json_f32_slice(&mat.emissive_factor)
+                    fmt_json_f32_slice(&mat.emissive_factor.map(|c| c / emissive_strength))
                 ),
                 format!("\"alphaMode\":\"{alpha_str}\""),
                 format!("\"doubleSided\":{}", mat.double_sided),
@@ -5000,6 +4889,12 @@ impl GlbBuilder {
                 m_fields.push(format!("\"emissiveTexture\":{{\"index\":{idx}}}"));
             }
             let mut ext_fields = Vec::new();
+            if emissive_strength > 1.0 {
+                ext_fields.push(format!(
+                    "\"KHR_materials_emissive_strength\":{{\"emissiveStrength\":{}}}",
+                    fmt_json_f32(emissive_strength),
+                ));
+            }
             if mat.clearcoat_factor > 1e-6 {
                 ext_fields.push(format!(
                     "\"KHR_materials_clearcoat\":{{\"clearcoatFactor\":{},\"clearcoatRoughnessFactor\":{}}}",
@@ -5034,6 +4929,11 @@ impl GlbBuilder {
                     fmt_json_f32_slice(&scaled_sheen),
                     fmt_json_f32(mat.sheen_roughness_factor),
                 ));
+            }
+            for name in ext_fields.iter().filter_map(|f| f.split('"').nth(1)) {
+                if !extensions_used.iter().any(|used| used == name) {
+                    extensions_used.push(name.to_owned());
+                }
             }
             if !ext_fields.is_empty() {
                 m_fields.push(format!("\"extensions\":{{{}}}", ext_fields.join(",")));
@@ -5091,13 +4991,16 @@ impl GlbBuilder {
                     attr_fields.push(format!("\"WEIGHTS_0\":{w_acc}"));
                 }
 
-                let mut idx_bytes = Vec::with_capacity(prim.mesh.indices.len() * 2);
+                // glTF reserves the largest value of an index type, so index 65 535 needs 32 bits.
+                let wide = prim.mesh.indices.contains(&u16::MAX);
+                let mut idx_bytes = Vec::with_capacity(prim.mesh.indices.len() * 4);
                 for &idx in &prim.mesh.indices {
-                    idx_bytes.extend_from_slice(&idx.to_le_bytes());
+                    let bytes = u32::from(idx).to_le_bytes();
+                    idx_bytes.extend_from_slice(if wide { &bytes } else { &bytes[..2] });
                 }
                 let idx_acc = writer.push_acc_raw(
                     &idx_bytes,
-                    COMPONENT_U16,
+                    if wide { COMPONENT_U32 } else { COMPONENT_U16 },
                     prim.mesh.indices.len(),
                     "SCALAR",
                     Some(34963),
@@ -5278,6 +5181,10 @@ impl GlbBuilder {
         let mut top = vec![String::from(
             "\"asset\":{\"version\":\"2.0\",\"generator\":\"relic-core\"}",
         )];
+        if !extensions_used.is_empty() {
+            let quoted: Vec<String> = extensions_used.iter().map(|e| json_quote(e)).collect();
+            top.push(format!("\"extensionsUsed\":[{}]", quoted.join(",")));
+        }
         if !writer.bin.is_empty() {
             if embed_data_uri {
                 let b64 = encode_base64(&writer.bin);

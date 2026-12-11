@@ -4,6 +4,7 @@
 //! ([`DefaultTextures`], [`MaterialBindGroup`]).
 
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use relic_core::{
     CompressedFormat, MAX_ANISOTROPY, TextureFilter, TextureWrap, full_mip_level_count, mip_extent,
@@ -639,7 +640,7 @@ pub struct DefaultTextures {
     pub white_linear: GpuTexture2D,
     /// Pre-built `@group(1)` bind group binding all five default fallback maps.
     pub default_bind_group: wgpu::BindGroup,
-    uploaded: bool,
+    uploaded: AtomicBool,
 }
 
 impl DefaultTextures {
@@ -715,7 +716,7 @@ impl DefaultTextures {
             flat_normal,
             white_linear,
             default_bind_group,
-            uploaded: false,
+            uploaded: AtomicBool::new(false),
         }
     }
 
@@ -728,13 +729,16 @@ impl DefaultTextures {
 
     /// Uploads the `1 × 1` fallback texels once if created via [`Self::from_device`].
     pub fn ensure_uploaded(&mut self, queue: &wgpu::Queue) {
-        if self.uploaded {
+        self.ensure_uploaded_shared(queue);
+    }
+
+    pub(crate) fn ensure_uploaded_shared(&self, queue: &wgpu::Queue) {
+        if self.uploaded.swap(true, Ordering::AcqRel) {
             return;
         }
         self.white_srgb.update_rgba8(queue, &[255, 255, 255, 255]);
         self.flat_normal.update_rgba8(queue, &[128, 128, 255, 255]);
         self.white_linear.update_rgba8(queue, &[255, 255, 255, 255]);
-        self.uploaded = true;
     }
 
     /// Pre-built `@group(1)` bind group binding all five default fallback maps.

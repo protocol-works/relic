@@ -724,15 +724,33 @@ impl GeometryVideo {
     }
 
     /// Decodes `time` and packs normalized `16-bit` `(X, Y, Z)` positions into a dual-tile
+    /// **`(2 * cols) × rows`** linear RGBA8 byte buffer using reusable `scratch` buffers with zero
+    /// steady-state heap allocations, returning `(width, height)` (`(2 * cols, rows)`):
+    /// * Left tile `[0..cols, 0..rows]`: high bytes `(Xh, Yh, Zh, 255)`
+    /// * Right tile `[cols..2*cols, 0..rows]`: low bytes `(Xl, Yl, Zl, 255)`
+    pub fn decode_vat_rgba8_into(
+        &self,
+        time: f32,
+        frequency_cutoff: f32,
+        scratch: &mut GeometryVideoDecodeScratch,
+        out_rgba: &mut Vec<u8>,
+    ) -> (u32, u32) {
+        self.decode_normalized_planes_with_scratch(time, frequency_cutoff, scratch);
+        pack_normalized_planes_vat_rgba8_into(self.cols, self.rows, &scratch.norm_planes, out_rgba)
+    }
+
+    /// Decodes `time` and packs normalized `16-bit` `(X, Y, Z)` positions into a dual-tile
     /// **`(2 * cols) × rows`** linear (`srgb = false`, [`TextureFilter::Nearest`],
     /// [`TextureWrap::ClampToEdge`]) [`Texture2D`] for zero-compute `VatMeshPass` playback:
     /// * Left tile `[0..cols, 0..rows]`: high bytes `(Xh, Yh, Zh, 255)`
     /// * Right tile `[cols..2*cols, 0..rows]`: low bytes `(Xl, Yl, Zl, 255)`
     pub fn decode_vat_texture(&self, time: f32, frequency_cutoff: f32) -> Texture2D {
-        let n = (self.cols as usize) * (self.rows as usize);
-        let mut norm_planes = [vec![0.0_f32; n], vec![0.0_f32; n], vec![0.0_f32; n]];
-        self.decode_normalized_planes(time, frequency_cutoff, &mut norm_planes);
-        pack_normalized_planes_vat_texture(self.cols, self.rows, &norm_planes)
+        let mut scratch = GeometryVideoDecodeScratch::new();
+        let mut rgba = Vec::new();
+        let (w, h) = self.decode_vat_rgba8_into(time, frequency_cutoff, &mut scratch, &mut rgba);
+        Texture2D::from_linear_rgba8(w, h, rgba)
+            .with_filter(TextureFilter::Nearest)
+            .with_wrap(TextureWrap::ClampToEdge)
     }
 
     /// Decodes a `cols × rows` sRGB `(R, G, B) = normalized (X, Y, Z)` visual inspection texture
@@ -859,16 +877,56 @@ impl GeometryVideo {
         let w = self.cols as usize;
         let h = self.rows as usize;
         let n = w * h;
+        let mut dct_dense = vec![0.0_f32; n];
+        let mut row_scratch = vec![0.0_f32; w];
+        self.decode_normalized_planes_inner(
+            time,
+            frequency_cutoff,
+            &mut dct_dense,
+            &mut row_scratch,
+            out_planes,
+        );
+    }
+
+    fn decode_normalized_planes_with_scratch(
+        &self,
+        time: f32,
+        frequency_cutoff: f32,
+        scratch: &mut GeometryVideoDecodeScratch,
+    ) {
+        let w = self.cols as usize;
+        let h = self.rows as usize;
+        let n = w * h;
+        scratch.dct_dense.resize(n, 0.0);
+        scratch.row_scratch.resize(w, 0.0);
+        for plane in &mut scratch.norm_planes {
+            plane.resize(n, 0.0);
+        }
+        self.decode_normalized_planes_inner(
+            time,
+            frequency_cutoff,
+            &mut scratch.dct_dense,
+            &mut scratch.row_scratch,
+            &mut scratch.norm_planes,
+        );
+    }
+
+    fn decode_normalized_planes_inner(
+        &self,
+        time: f32,
+        frequency_cutoff: f32,
+        dct_dense: &mut [f32],
+        row_scratch: &mut [f32],
+        out_planes: &mut [Vec<f32>; 3],
+    ) {
+        let n = (self.cols as usize) * (self.rows as usize);
         let (u_lim, v_lim) = self.cutoff_limits(frequency_cutoff);
         let (fa, fb, alpha) = self.resolve_frame_blend(time);
         let w_a = 1.0 - alpha;
         let w_b = alpha;
 
-        let mut dct_dense = vec![0.0_f32; n];
-        let mut row_scratch = vec![0.0_f32; w];
-
         for (ch, out_plane) in out_planes.iter_mut().enumerate() {
-            dct_dense.fill(0.0);
+            dct_dense[..n].fill(0.0);
             if fa == fb || w_b <= 1e-6 {
                 for &(idx, val) in &self.frames_dct[fa][ch] {
                     dct_dense[idx as usize] = val;
@@ -883,8 +941,24 @@ impl GeometryVideo {
             }
             out_plane.resize(n, 0.0);
             self.basis
-                .inverse_windowed(&dct_dense, u_lim, v_lim, &mut row_scratch, out_plane);
+                .inverse_windowed(&dct_dense[..n], u_lim, v_lim, row_scratch, out_plane);
         }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation steady-state [`GeometryVideo`] decoding via
+/// [`GeometryVideo::decode_vat_rgba8_into`].
+#[derive(Clone, Debug, Default)]
+pub struct GeometryVideoDecodeScratch {
+    norm_planes: [Vec<f32>; 3],
+    dct_dense: Vec<f32>,
+    row_scratch: Vec<f32>,
+}
+
+impl GeometryVideoDecodeScratch {
+    /// Creates empty reusable decode scratch buffers (capacities grow lazily on first decode).
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -974,15 +1048,19 @@ pub fn unpack_vat_position_texture(
     true
 }
 
-fn pack_normalized_planes_vat_texture(
+fn pack_normalized_planes_vat_rgba8_into(
     cols: u32,
     rows: u32,
     norm_planes: &[Vec<f32>; 3],
-) -> Texture2D {
+    rgba: &mut Vec<u8>,
+) -> (u32, u32) {
     let w = cols as usize;
     let h = rows as usize;
     let tex_w = w * 2;
-    let mut rgba = vec![255_u8; tex_w * h * 4];
+    let byte_len = tex_w * h * 4;
+    if rgba.len() != byte_len {
+        rgba.resize(byte_len, 255);
+    }
 
     for r in 0..h {
         for c in 0..w {
@@ -995,17 +1073,17 @@ fn pack_normalized_planes_vat_texture(
             rgba[hi_off] = (qx >> 8) as u8;
             rgba[hi_off + 1] = (qy >> 8) as u8;
             rgba[hi_off + 2] = (qz >> 8) as u8;
+            rgba[hi_off + 3] = 255;
 
             let lo_off = (r * tex_w + (w + c)) * 4;
             rgba[lo_off] = (qx & 0xff) as u8;
             rgba[lo_off + 1] = (qy & 0xff) as u8;
             rgba[lo_off + 2] = (qz & 0xff) as u8;
+            rgba[lo_off + 3] = 255;
         }
     }
 
-    Texture2D::from_linear_rgba8(tex_w as u32, h as u32, rgba)
-        .with_filter(TextureFilter::Nearest)
-        .with_wrap(TextureWrap::ClampToEdge)
+    (tex_w as u32, h as u32)
 }
 
 /// Builds a subdivided `(u, v)` carrier [`MeshData`] over a `cols × rows` control grid with
@@ -1409,5 +1487,30 @@ mod tests {
         let carrier = vat_carrier_mesh(4, 4, 2);
         assert_eq!(carrier.vertices.len(), 7 * 7);
         assert_eq!(carrier.triangle_count(), 6 * 6 * 2);
+    }
+
+    #[test]
+    fn decode_vat_rgba8_into_matches_decode_vat_texture_and_reuses_buffers() {
+        let frames = synthetic_traveling_cloth(12, 8, 10, 30.0);
+        let vid = GeometryVideo::encode(12, 8, &frames, GeometryVideoConfig::new().with_fps(30.0))
+            .expect("encode");
+        let mut scratch = GeometryVideoDecodeScratch::new();
+        let mut rgba = Vec::new();
+
+        let expected0 = vid.decode_vat_texture(0.05, 1.0);
+        let (w0, h0) = vid.decode_vat_rgba8_into(0.05, 1.0, &mut scratch, &mut rgba);
+        assert_eq!((w0, h0), (expected0.width(), expected0.height()));
+        assert_eq!(rgba.as_slice(), expected0.rgba());
+
+        let rgba_cap = rgba.capacity();
+        let dct_cap = scratch.dct_dense.capacity();
+
+        // Subsequent decodes reuse the exact same heap allocations without reallocating.
+        let expected1 = vid.decode_vat_texture(0.18, 0.6);
+        let (w1, h1) = vid.decode_vat_rgba8_into(0.18, 0.6, &mut scratch, &mut rgba);
+        assert_eq!((w1, h1), (expected1.width(), expected1.height()));
+        assert_eq!(rgba.as_slice(), expected1.rgba());
+        assert_eq!(rgba.capacity(), rgba_cap);
+        assert_eq!(scratch.dct_dense.capacity(), dct_cap);
     }
 }
