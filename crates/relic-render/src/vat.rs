@@ -21,7 +21,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
-use crate::light_clusters::LightClusterBinding;
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, LightClusterBinding};
 use crate::mesh::{
     INSTANCE_ATTRS, InstanceData, Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey,
     SceneLighting, SharedMeshResources,
@@ -783,7 +783,7 @@ impl VatMeshPass {
                         resource: wgpu::BindingResource::TextureView(active_grab),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 8,
+                        binding: LIGHT_CLUSTER_BINDING,
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
                 ],

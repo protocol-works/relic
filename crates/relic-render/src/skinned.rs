@@ -21,7 +21,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
-use crate::light_clusters::LightClusterBinding;
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, LightClusterBinding};
 use crate::mesh::{Lighting, MeshPipelineKey, MeshUniforms, SceneLighting, SharedMeshResources};
 use crate::shadow::MAX_SHADOW_MAPS;
 use crate::texture::DefaultTextures;
@@ -1117,7 +1117,7 @@ impl SkinnedMeshPass {
                         resource: wgpu::BindingResource::TextureView(active_grab),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 8,
+                        binding: LIGHT_CLUSTER_BINDING,
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
                 ],

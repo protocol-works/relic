@@ -3,7 +3,7 @@
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, DirectionalLight, Frustum, Scene};
 
-use crate::light_clusters::LightClusterBinding;
+use crate::light_clusters::{LightClusterBinding, cullable_count};
 use crate::mesh::{GpuLight, MAX_LIGHTS, SceneLighting};
 use crate::shadow::{
     MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
@@ -51,6 +51,7 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
         fit: Option<(Vec3, f32)>,
+        target_size: Option<[u32; 2]>,
     ) -> (
         SceneLighting,
         [Frustum; MAX_SHADOW_MAPS],
@@ -233,13 +234,16 @@ impl Renderer {
         self.shadow_count = count;
 
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
-        let clusters = match self.cluster_target.take() {
+        let clusters = match target_size {
             Some(size) if self.light_culling => {
                 self.light_clusters
                     .update(device, queue, camera, &lighting.lights, size)
             }
             _ => None,
         };
+        if clusters.is_some() {
+            self.stats.clustered_lights = cullable_count(&lighting.lights) as u32;
+        }
         (lighting, shadow_frustums, clusters)
     }
 

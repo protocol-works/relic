@@ -54,6 +54,17 @@ impl Sequence {
 
 /// The cluster a fragment at world position `p` reads, mirroring `light_cluster_mask` in WGSL.
 fn cluster_of(camera: &Camera, slices: DepthSlices, p: Vec3) -> Option<usize> {
+    cluster_of_with_key_error(camera, slices, p, 0)
+}
+
+/// [`cluster_of`] with the depth key moved by `steps` representable values, standing in for a
+/// GPU whose `log2` or dot product rounds differently from the CPU's.
+fn cluster_of_with_key_error(
+    camera: &Camera,
+    slices: DepthSlices,
+    p: Vec3,
+    steps: i32,
+) -> Option<usize> {
     let clip = camera.view_proj() * p.extend(1.0);
     if clip.w <= 0.0 {
         return None;
@@ -66,11 +77,18 @@ fn cluster_of(camera: &Camera, slices: DepthSlices, p: Vec3) -> Option<usize> {
     let ty = ((0.5 - ndc.y * 0.5) * TILES_Y as f32).clamp(0.0, (TILES_Y - 1) as f32) as usize;
     let depth = (p - camera.eye).dot(camera.forward());
     let [scale, bias, last, log] = slices.uniform();
-    let key = if log > 0.5 {
+    let mut key = if log > 0.5 {
         depth.max(1.0e-6).log2()
     } else {
         depth
     };
+    for _ in 0..steps.abs() {
+        key = if steps > 0 {
+            key.next_up()
+        } else {
+            key.next_down()
+        };
+    }
     let slice = (key * scale + bias).clamp(0.0, last) as usize;
     Some((slice * TILES_Y + ty) * TILES_X + tx)
 }
@@ -238,8 +256,8 @@ fn unbounded_and_non_finite_lights_reach_every_cluster() {
         point(Vec3::new(f32::NAN, 1.0, 0.0), 3.0),
         point(Vec3::new(2.0, 1.0, 0.0), 1.0),
     ];
-    assert!(any_cullable(&lights));
-    assert!(!any_cullable(&lights[..2]));
+    assert_eq!(cullable_count(&lights), 1);
+    assert_eq!(cullable_count(&lights[..2]), 0);
     let (grid, _, _) = assert_conservative(&camera, &lights);
     let total = grid.masks().len();
     assert_eq!(clusters_with(&grid, 0), total);
@@ -253,14 +271,42 @@ fn degenerate_camera_keeps_every_light_in_every_cluster() {
     let camera = Camera::perspective(Vec3::Y * 5.0, Vec3::ZERO, Vec3::Y, 0.8, 1.5, 0.1, 50.0);
     let lights = [point(Vec3::new(2.0, 1.0, 0.0), 1.0), point(Vec3::ZERO, 2.0)];
     let mut grid = LightClusterGrid::default();
-    let slices = grid.bin(&camera, &lights);
-    if slices == DepthSlices::default() {
-        assert!(grid.masks().iter().all(|m| *m == [0b11, 0, 0, 0]));
-    } else {
-        assert_conservative(&camera, &lights);
-    }
+    assert_eq!(grid.bin(&camera, &lights), DepthSlices::default());
+    assert!(grid.masks().iter().all(|m| *m == [0b11, 0, 0, 0]));
 
     let inverted = Camera::perspective(Vec3::Z * 5.0, Vec3::ZERO, Vec3::Y, 0.8, 1.5, 10.0, 1.0);
     assert_eq!(grid.bin(&inverted, &lights), DepthSlices::default());
     assert!(grid.masks().iter().all(|m| *m == [0b11, 0, 0, 0]));
+}
+
+#[test]
+fn thin_distant_depth_range_survives_shader_rounding_of_the_depth_key() {
+    // One small light far away, magnified to span several tiles: its whole depth range is a tiny
+    // fraction of its distance, so slices cut that finely would be thinner than the depth key's
+    // rounding error, and a fragment landing one slice off would read a narrower tile span.
+    let lenses = [
+        Camera::perspective(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y, 0.0004, 1.5, 0.5, 10_000.0),
+        Camera::orthographic(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y, 1.0, 1.5, 0.5, 10_000.0),
+    ];
+    for camera in lenses {
+        let center = Vec3::new(0.0, 0.0, -5000.0);
+        let lights = [point(center, 0.5)];
+        let mut grid = LightClusterGrid::default();
+        let slices = grid.bin(&camera, &lights);
+        let mut seq = Sequence(0x51ed_270b);
+        let mut visible = 0;
+        for _ in 0..4000 {
+            let p = center + seq.in_unit_ball() * 0.5;
+            for steps in [-4, 4] {
+                if let Some(cluster) = cluster_of_with_key_error(&camera, slices, p, steps) {
+                    visible += 1;
+                    assert!(
+                        has(&grid.masks()[cluster], 0),
+                        "light missing {steps} key steps away from {p}"
+                    );
+                }
+            }
+        }
+        assert!(visible > 4000, "only {visible} visible samples");
+    }
 }

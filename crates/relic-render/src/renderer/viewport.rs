@@ -620,6 +620,7 @@ impl ViewportPool {
             total.active_lods = total.active_lods.saturating_add(s.active_lods);
             total.triangles = total.triangles.saturating_add(s.triangles);
             total.active_lights = total.active_lights.saturating_add(s.active_lights);
+            total.clustered_lights = total.clustered_lights.saturating_add(s.clustered_lights);
             total.shadow_tiles = total.shadow_tiles.saturating_add(s.shadow_tiles);
             total.particles = total.particles.saturating_add(s.particles);
             total.sprites = total.sprites.saturating_add(s.sprites);

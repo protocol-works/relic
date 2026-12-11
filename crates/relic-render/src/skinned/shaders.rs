@@ -500,11 +500,11 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var found_dir = false;
 
         let light_count = min(u32(u.counts.x), 128u);
-        var cluster_lights = light_cluster_mask(in.clip_pos.xy, in.world_pos);
-        loop {
-            let i = pop_cluster_light(&cluster_lights);
-            if i >= light_count {
-                break;
+        // Skip the lights that the fragment's cluster mask rules out.
+        let cluster_mask = light_cluster_mask(in.clip_pos.xy, in.world_pos);
+        for (var i: u32 = 0u; i < light_count; i = i + 1u) {
+            if ((cluster_mask[i >> 5u] >> (i & 31u)) & 1u) == 0u {
+                continue;
             }
             let pos_kind = u.lights[i].pos_kind;
             let kind = pos_kind.w;

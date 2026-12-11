@@ -25,6 +25,9 @@ pub struct RenderStats {
     pub triangles: u64,
     /// Active dynamic lights uploaded to the shader (`0..=128`).
     pub active_lights: u32,
+    /// Point and spot lights binned into light clusters, so fragments out of their reach skip
+    /// them (`0` when the frame was shaded without clustered culling).
+    pub clustered_lights: u32,
     /// Active PCF shadow-atlas tiles rendered (`0..=16`).
     pub shadow_tiles: u32,
     /// Visible GPU point-cloud particle instances submitted.

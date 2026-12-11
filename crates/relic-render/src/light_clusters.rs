@@ -37,6 +37,10 @@ const RANGE_PAD: f32 = 1.0e-3;
 const TILE_PAD: f32 = 1.0e-2;
 /// Slack, in slices, added to both sides of a depth slice.
 const SLICE_PAD: f32 = 1.0e-2;
+/// Rounding steps by which the shader's depth key may differ from the one computed here.
+const KEY_ERROR_STEPS: f32 = 8.0;
+/// `@group(0)` binding of the cluster-mask texture in the lit forward shaders.
+pub(crate) const LIGHT_CLUSTER_BINDING: u32 = 8;
 
 /// Maps view depth to a slice: `floor(key(depth) * scale + bias)`, where `key` is `log2` for
 /// perspective cameras and the identity for orthographic ones.
@@ -58,7 +62,11 @@ impl DepthSlices {
                 log,
             };
         }
-        let scale = SLICES as f32 / span;
+        // Slices thinner than the key's rounding error would let the shader land in a slice the
+        // binning did not pad for, so a thin, distant depth range uses fewer of them.
+        let key_error =
+            KEY_ERROR_STEPS * f32::EPSILON * (key(near).abs().max(key(far).abs()) + 2.0);
+        let scale = (SLICES as f32 / span).min(SLICE_PAD / key_error);
         Self {
             scale,
             bias: -key(near) * scale,
@@ -202,9 +210,10 @@ fn range_sphere(light: &GpuLight) -> Option<(Vec3, f32)> {
     bounded.then_some((pos, range * (1.0 + RANGE_PAD) + RANGE_PAD))
 }
 
-/// `true` when `lights` holds at least one light that [`LightClusterGrid`] can cull.
-pub(crate) fn any_cullable(lights: &[GpuLight]) -> bool {
-    lights.iter().any(|l| range_sphere(l).is_some())
+/// Number of lights in `lights` that [`LightClusterGrid`] can cull.
+pub(crate) fn cullable_count(lights: &[GpuLight]) -> usize {
+    let lights = &lights[..lights.len().min(MAX_LIGHTS)];
+    lights.iter().filter(|l| range_sphere(l).is_some()).count()
 }
 
 /// CPU cluster grid of per-cluster light masks, reused across frames.
@@ -339,7 +348,7 @@ impl LightClusterGrid {
 /// Cluster-mask texture and addressing terms bound by the lit forward passes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LightClusterBinding {
-    /// `Rgba32Uint` mask texture view (`@group(0) @binding(8)`).
+    /// `Rgba32Uint` mask texture view, bound at [`LIGHT_CLUSTER_BINDING`].
     pub(crate) view: wgpu::TextureView,
     /// `xy` tiles per target pixel, `zw` last tile column and row.
     pub(crate) grid: [f32; 4],
@@ -347,10 +356,10 @@ pub(crate) struct LightClusterBinding {
     pub(crate) slices: [f32; 4],
 }
 
-/// `@group(0) @binding(8)` layout entry of the cluster-mask texture.
-pub(crate) fn cluster_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+/// Bind-group layout entry of the cluster-mask texture.
+pub(crate) fn cluster_texture_entry() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
-        binding,
+        binding: LIGHT_CLUSTER_BINDING,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Uint,
@@ -409,7 +418,7 @@ impl LightClusters {
         target_size: [u32; 2],
     ) -> Option<LightClusterBinding> {
         let lights = &lights[..lights.len().min(MAX_LIGHTS)];
-        if !any_cullable(lights) {
+        if cullable_count(lights) == 0 {
             return None;
         }
         let (width, height) = (TILES_X as u32, (TILES_Y * SLICES) as u32);

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::ibl::{DummyIbl, sampled_cube_entry};
-use crate::light_clusters::{cluster_texture_entry, create_cluster_texture};
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create_cluster_texture};
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
 };
@@ -62,7 +62,7 @@ impl SharedMeshResources {
                 sampled_cube_entry(5),
                 sampled_texture_entry(6),
                 sampled_texture_entry(7),
-                cluster_texture_entry(8),
+                cluster_texture_entry(),
             ],
         });
         let defaults = DefaultTextures::from_device(device);
@@ -153,7 +153,7 @@ impl SharedMeshResources {
                     resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 8,
+                    binding: LIGHT_CLUSTER_BINDING,
                     resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
                 },
             ],

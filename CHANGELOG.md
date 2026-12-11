@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5): median `36.8` to `25.8`
   ms/frame, p90 `38.3` to `26.9`.
 - `Renderer::set_light_culling(false)` turns it off; `prepare` + `draw` into a caller-owned render
-  pass always shade unculled.
+  pass always shade unculled. `RenderStats::clustered_lights` reports how many lights a frame
+  binned (`0` when it was shaded unculled).
 
 ### Added — Lazy Contact Shadows, SSR, Depth of Field & SMAA
 

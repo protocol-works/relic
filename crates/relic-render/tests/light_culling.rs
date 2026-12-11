@@ -1,15 +1,18 @@
-//! Clustered light culling must not change the image: a many-light scene rendered through
-//! `Renderer` with culling on and off resolves to the same pixels.
+//! Clustered light culling must not change the image: a many-light scene with instanced, skinned
+//! and VAT meshes rendered through `Renderer` with culling on and off resolves to the same pixels.
 //!
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
+use std::sync::Arc;
+
 use relic_core::glam::Vec3;
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, HemisphereLight, Mesh, OrthographicCamera,
-    PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PointLight, Scene, SphereGeometry,
-    SpotLight, StandardMaterial,
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, GeometryVideo, GeometryVideoConfig,
+    HemisphereLight, Mesh, OrthographicCamera, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
+    PointLight, Scene, Skeleton, SkinnedMesh, SphereGeometry, SpotLight, StandardMaterial, VatMesh,
+    box_mesh,
 };
-use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{GpuContext, OffscreenTarget, RenderStats, Renderer, TargetFormats};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 200;
@@ -24,9 +27,26 @@ fn gpu() -> Option<GpuContext> {
     }
 }
 
-/// Floor and a grid of opaque, refractive and translucent props; `ranged_lights` adds the
-/// cutoff-range point lights that clustered culling bins.
-fn many_light_scene(ranged_lights: bool) -> Scene {
+/// A static two-frame wave sheet, the smallest input a VAT mesh accepts.
+fn wave_video() -> Arc<GeometryVideo> {
+    let (cols, rows) = (8_u32, 6_u32);
+    let frame = |lift: f32| -> Vec<Vec3> {
+        (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (c as f32, r as f32)))
+            .map(|(c, r)| Vec3::new(c * 0.4 - 1.4, lift * (c * 0.9).sin(), r * 0.4 - 1.0))
+            .collect()
+    };
+    let frames = [frame(0.2), frame(0.25)];
+    Arc::new(
+        GeometryVideo::encode(cols, rows, &frames, GeometryVideoConfig::new())
+            .expect("encode the VAT test video"),
+    )
+}
+
+/// Floor, a grid of opaque, refractive and translucent props, one skinned mesh and one VAT
+/// mesh. `ranged_lights` adds the cutoff-range point lights that clustered culling bins, with
+/// their `x` positions scaled by the given factor (`None` leaves them out).
+fn many_light_scene(ranged_lights: Option<f32>) -> Scene {
     let mut scene = Scene::new()
         .with_background(0x05070c)
         .with_ambient_light(AmbientLight::new(0xb8c8ff, 0.05))
@@ -64,13 +84,34 @@ fn many_light_scene(ranged_lights: bool) -> Scene {
         }
     }
 
+    // One mesh through each of the other two lit passes, which carry their own shader plumbing.
+    let pillar = box_mesh(Vec3::new(0.7, 2.2, 0.7));
+    let vertex_count = pillar.vertices.len();
+    scene.add_skinned_mesh(
+        SkinnedMesh::new(
+            pillar,
+            vec![[0; 4]; vertex_count],
+            vec![[1.0, 0.0, 0.0, 0.0]; vertex_count],
+            Skeleton::new(Vec::new(), Vec::new()),
+            StandardMaterial::dielectric_hex(0xe8e2d0, 0.45),
+        )
+        .with_xyz(-1.2, 1.1, 1.2),
+    );
+    scene.add_vat_mesh(
+        VatMesh::new(
+            wave_video(),
+            StandardMaterial::dielectric_hex(0xd9d0c0, 0.6),
+        )
+        .with_subdivision(2)
+        .with_xyz(1.2, 2.0, 1.2),
+    );
+
     // Lights the grid cannot cull (unbounded point) or bins as spheres (spot, shadowed point).
-    scene.add_point_light(PointLight::new(
-        Vec3::new(-9.0, 6.0, -9.0),
-        0xffffff,
-        6.0,
-        0.0,
-    ));
+    // `PointLight::new` clamps the range above zero; a zero range is the unbounded falloff.
+    scene.add_point_light(PointLight {
+        range: 0.0,
+        ..PointLight::new(Vec3::new(-9.0, 6.0, -9.0), 0xffffff, 6.0, 1.0)
+    });
     scene.add_point_light(
         PointLight::new(Vec3::new(0.5, 3.0, 1.0), 0xffb347, 4.0, 12.0).with_cast_shadow(true),
     );
@@ -82,14 +123,18 @@ fn many_light_scene(ranged_lights: bool) -> Scene {
         20.0,
         0.45,
     ));
-    if ranged_lights {
+    if let Some(x_scale) = ranged_lights {
         for k in 0..120_u32 {
             let ring = (k % 5) as f32;
             let angle = k as f32 * 0.262 + ring * 0.7;
             let radius = 1.5 + ring * 2.3;
             let color = [0x38bdf8, 0xffb347, 0x5ef2a8, 0xf472b6][(k % 4) as usize];
             scene.add_point_light(PointLight::new(
-                Vec3::new(angle.cos() * radius, 1.0 + 0.3 * ring, angle.sin() * radius),
+                Vec3::new(
+                    angle.cos() * radius * x_scale,
+                    1.0 + 0.3 * ring,
+                    angle.sin() * radius,
+                ),
                 color,
                 1.6,
                 2.5 + (k % 3) as f32 * 0.8,
@@ -99,28 +144,41 @@ fn many_light_scene(ranged_lights: bool) -> Scene {
     scene
 }
 
+fn formats(samples: u32) -> TargetFormats {
+    TargetFormats {
+        samples,
+        ..TargetFormats::default()
+    }
+}
+
+fn read(gpu: &GpuContext, target: &OffscreenTarget) -> Vec<u8> {
+    target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("readback of the resolved target")
+}
+
+/// Renders `scene` twice with a fresh renderer (the second frame reuses the cached masks and
+/// bind groups) and returns the pixels and the last frame's stats.
 fn render(
     gpu: &GpuContext,
     samples: u32,
     scene: &Scene,
     camera: &Camera,
     light_culling: bool,
-) -> Vec<u8> {
-    let formats = TargetFormats {
-        samples,
-        ..TargetFormats::default()
-    };
-    let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT, formats);
-    let mut renderer = Renderer::new(&gpu.device, formats);
+) -> (Vec<u8>, RenderStats) {
+    let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT, formats(samples));
+    let mut renderer = Renderer::new(&gpu.device, formats(samples));
     assert!(renderer.light_culling(), "culling is on by default");
     renderer.set_light_culling(light_culling);
-    // Two frames: the second reuses the cached masks and bind groups.
     for _ in 0..2 {
         renderer.render(&gpu.device, &gpu.queue, scene, camera, &target);
     }
-    target
-        .read_rgba(&gpu.device, &gpu.queue)
-        .expect("readback of the resolved target")
+    assert!(
+        renderer.compiled_skinned_pipeline_count() > 0
+            && renderer.compiled_vat_pipeline_count() > 0,
+        "the scene must draw through the skinned and VAT passes"
+    );
+    (read(gpu, &target), renderer.stats())
 }
 
 /// Largest per-channel difference and the number of pixels differing by more than `threshold`.
@@ -136,11 +194,9 @@ fn difference(a: &[u8], b: &[u8], threshold: u8) -> (u8, usize) {
     (max, count)
 }
 
-#[test]
-fn culled_and_unculled_many_light_frames_match() {
-    let Some(gpu) = gpu() else { return };
+fn cameras() -> [(&'static str, Camera); 3] {
     let aspect = WIDTH as f32 / HEIGHT as f32;
-    let cameras = [
+    [
         (
             "perspective",
             PerspectiveCamera::new(0.82, aspect, 0.2, 90.0)
@@ -159,14 +215,28 @@ fn culled_and_unculled_many_light_frames_match() {
                 .look_at(Vec3::new(8.0, 10.0, 12.0), Vec3::ZERO)
                 .into_camera(),
         ),
-    ];
-    let scene = many_light_scene(true);
-    let without_ranged = many_light_scene(false);
+    ]
+}
+
+#[test]
+fn culled_and_unculled_many_light_frames_match() {
+    let Some(gpu) = gpu() else { return };
+    let cameras = cameras();
+    let scene = many_light_scene(Some(1.0));
+    let without_ranged = many_light_scene(None);
 
     for samples in [1, 4] {
         for (name, camera) in &cameras {
-            let culled = render(&gpu, samples, &scene, camera, true);
-            let unculled = render(&gpu, samples, &scene, camera, false);
+            let (culled, culled_stats) = render(&gpu, samples, &scene, camera, true);
+            let (unculled, unculled_stats) = render(&gpu, samples, &scene, camera, false);
+            // 120 ranged point lights, the shadowed point light and the spot light are binned;
+            // without this the comparison below would also pass with culling silently off.
+            assert_eq!(
+                culled_stats.clustered_lights, 122,
+                "{name}: culling is active"
+            );
+            assert_eq!(unculled_stats.clustered_lights, 0, "{name}: culling is off");
+            assert_eq!(culled_stats.active_lights, unculled_stats.active_lights);
             let (max, _) = difference(&culled, &unculled, 0);
             assert!(
                 max <= 1,
@@ -174,7 +244,7 @@ fn culled_and_unculled_many_light_frames_match() {
             );
 
             // The culled frame must still carry the ranged lights' contribution.
-            let dim = render(&gpu, samples, &without_ranged, camera, true);
+            let (dim, _) = render(&gpu, samples, &without_ranged, camera, true);
             let (_, lit_by_ranged) = difference(&culled, &dim, 8);
             assert!(
                 lit_by_ranged > (WIDTH * HEIGHT / 8) as usize,
@@ -182,4 +252,34 @@ fn culled_and_unculled_many_light_frames_match() {
             );
         }
     }
+}
+
+#[test]
+fn moving_the_camera_or_a_light_rebuilds_the_cluster_masks() {
+    let Some(gpu) = gpu() else { return };
+    let cameras = cameras();
+    let (first, second) = (&cameras[0].1, &cameras[1].1);
+    let scene = many_light_scene(Some(1.0));
+    let moved_lights = many_light_scene(Some(-0.6));
+
+    let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT, formats(1));
+    let mut renderer = Renderer::new(&gpu.device, formats(1));
+    renderer.render(&gpu.device, &gpu.queue, &scene, first, &target);
+
+    // Masks binned for the first camera would drop lights from the second camera's frame.
+    renderer.render(&gpu.device, &gpu.queue, &scene, second, &target);
+    let (reference, _) = render(&gpu, 1, &scene, second, false);
+    let (max, _) = difference(&read(&gpu, &target), &reference, 0);
+    assert!(
+        max <= 1,
+        "camera move: stale masks changed a channel by {max}"
+    );
+
+    renderer.render(&gpu.device, &gpu.queue, &moved_lights, second, &target);
+    let (reference, _) = render(&gpu, 1, &moved_lights, second, false);
+    let (max, _) = difference(&read(&gpu, &target), &reference, 0);
+    assert!(
+        max <= 1,
+        "light move: stale masks changed a channel by {max}"
+    );
 }

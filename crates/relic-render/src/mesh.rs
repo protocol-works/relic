@@ -20,7 +20,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::TargetFormats;
 use crate::ibl::IblEnvironment;
-use crate::light_clusters::LightClusterBinding;
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, LightClusterBinding};
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE};
 use crate::texture::DefaultTextures;
 
@@ -846,7 +846,7 @@ impl MeshUniforms {
         }
     }
 
-    /// Addresses `clusters` from the shader (`None` keeps the unculled light loop).
+    /// Copies the grid addressing of `clusters` into the uniforms.
     pub(crate) fn with_light_clusters(mut self, clusters: Option<&LightClusterBinding>) -> Self {
         if let Some(clusters) = clusters {
             self.light_grid = clusters.grid;
@@ -1310,7 +1310,7 @@ impl InstancedMeshPass {
                         resource: wgpu::BindingResource::TextureView(active_grab),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 8,
+                        binding: LIGHT_CLUSTER_BINDING,
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
                 ],

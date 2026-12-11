@@ -451,8 +451,6 @@ pub struct Renderer {
     viewport: [f32; 2],
     light_clusters: LightClusters,
     light_culling: bool,
-    /// Target size of the frame being encoded; consumed by the next [`Self::prepare`].
-    cluster_target: Option<[u32; 2]>,
     box_capacity: usize,
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
@@ -536,7 +534,6 @@ impl Renderer {
             viewport: FALLBACK_VIEWPORT,
             light_clusters: LightClusters::default(),
             light_culling: true,
-            cluster_target: None,
             box_capacity,
             sphere_capacity,
             ribbon_vertex_capacity,
@@ -719,6 +716,19 @@ impl Renderer {
         queue: &wgpu::Queue,
         scene: &Scene,
         camera: &Camera,
+    ) {
+        self.prepare_for(device, queue, scene, camera, None);
+    }
+
+    /// [`Self::prepare`] for a frame drawn into a full target of `target_size` pixels, which
+    /// lets the light clusters map fragment coordinates to tiles (`None` shades unculled).
+    fn prepare_for(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        target_size: Option<[u32; 2]>,
     ) {
         self.frame += 1;
         let frame = self.frame;
@@ -1546,7 +1556,7 @@ impl Renderer {
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
         let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
         let (lighting, shadow_frustums, clusters) =
-            self.build_lighting(device, queue, scene, camera, fit);
+            self.build_lighting(device, queue, scene, camera, fit, target_size);
 
         if self.shadow_count > 0 {
             self.shadow_atlas.ensure_atlas(device);
@@ -2711,8 +2721,8 @@ impl Renderer {
     ) {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
-        self.cluster_target = Some([target.width(), target.height()]);
-        self.prepare(device, queue, scene, camera);
+        let size = [target.width(), target.height()];
+        self.prepare_for(device, queue, scene, camera, Some(size));
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
             r: f64::from(scene.background[0]),
