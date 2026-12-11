@@ -153,7 +153,7 @@ impl FeatureScene for Primitives {
     }
 
     fn step(&mut self, dt: f32) {
-        if self.spin && dt > 0.0 {
+        if self.spin && dt > 0.0 && dt.is_finite() {
             self.angle = (self.angle + dt * SPIN_RATE).rem_euclid(std::f32::consts::TAU);
             self.sync_rotation();
         }
@@ -187,7 +187,7 @@ impl FeatureScene for Primitives {
                 self.material = index;
                 self.roughness = material_preset(index).roughness;
             }
-            ("roughness", ControlInput::Slider(value)) => {
+            ("roughness", ControlInput::Slider(value)) if value.is_finite() => {
                 self.roughness = value.clamp(ROUGHNESS_RANGE.0, ROUGHNESS_RANGE.1);
             }
             ("wireframe", ControlInput::Toggle(on)) => self.wireframe = on,
@@ -222,6 +222,25 @@ mod tests {
             .find(|mesh| mesh.node == node)
             .map(|mesh| mesh.material)
             .expect("solid mesh")
+    }
+
+    #[test]
+    fn a_non_finite_time_step_or_roughness_leaves_the_scene_as_it_was() {
+        let mut scene = Primitives::new();
+        scene.step(0.25);
+        let (angle, roughness) = (scene.angle, scene.roughness);
+        for dt in [f32::INFINITY, f32::NAN, -1.0] {
+            scene.step(dt);
+        }
+        assert_eq!(scene.angle.to_bits(), angle.to_bits());
+        for value in [f32::NAN, f32::INFINITY] {
+            scene.apply("roughness", ControlInput::Slider(value));
+        }
+        assert_eq!(scene.roughness.to_bits(), roughness.to_bits());
+        for &node in &scene.solids {
+            assert!(scene.scene.world_matrix(node).is_finite());
+        }
+        assert!(material_of(&scene, 0).roughness.is_finite());
     }
 
     #[test]
