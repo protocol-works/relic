@@ -16,6 +16,7 @@ mod cloth;
 mod cloth_wgsl;
 mod colliders;
 mod particles;
+mod trimesh_stamp;
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};

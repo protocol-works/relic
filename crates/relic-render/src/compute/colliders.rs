@@ -1,13 +1,13 @@
 //! Shared GPU rigid-body primitive bank (`<= 16 KiB` uniform) and world-space concave `TriMesh`
 //! SAH BVH collider synchronization for [`super::GpuParticleSystem`] and [`super::GpuSpringCloth`].
 
-use std::sync::Arc;
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Quat, Vec3};
 use relic_core::MeshData;
 use relic_physics::{BodyType, CachedTriangle, PhysicsShape, PhysicsWorld, RigidBody, TriMeshBvh};
 use wgpu::util::DeviceExt;
+
+use super::trimesh_stamp::TriMeshFingerprint;
 
 /// Maximum number of rigid-body primitive colliders (`Sphere`, `Box`, `Capsule`) packed into the
 /// hardware-broadcast `<= 16 KiB` uniform collider bank per compute dispatch (`10,288` bytes).
@@ -276,18 +276,6 @@ pub(super) struct GpuPrimitiveBank {
     pub(super) slots: [GpuPrimitiveSlot; MAX_GPU_COLLIDER_PRIMITIVES],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TriMeshBodyStamp {
-    mesh_ptr: usize,
-    vertex_count: usize,
-    index_count: usize,
-    pos_bits: [u32; 3],
-    rot_bits: [u32; 4],
-    scale_bits: [u32; 3],
-    friction_bits: u32,
-    restitution_bits: u32,
-}
-
 #[derive(Debug)]
 pub(super) struct GpuColliderState {
     pub(super) bvh_nodes_buf: wgpu::Buffer,
@@ -297,8 +285,7 @@ pub(super) struct GpuColliderState {
     pub(super) bvh_tri_count: u32,
     pub(super) primitive_count: u32,
     bank_shadow: Box<GpuPrimitiveBank>,
-    trimesh_fingerprint: Option<Vec<TriMeshBodyStamp>>,
-    stamps_scratch: Vec<TriMeshBodyStamp>,
+    trimesh_fingerprint: TriMeshFingerprint,
     pub(super) bvh_upload_generations: u64,
 }
 
@@ -319,8 +306,7 @@ impl GpuColliderState {
             bvh_tri_count: 0,
             primitive_count: 0,
             bank_shadow,
-            trimesh_fingerprint: None,
-            stamps_scratch: Vec::new(),
+            trimesh_fingerprint: TriMeshFingerprint::default(),
             bvh_upload_generations: 0,
         }
     }
@@ -540,7 +526,7 @@ impl GpuColliderState {
         queue: &wgpu::Queue,
         mesh: &MeshData,
     ) -> bool {
-        self.trimesh_fingerprint = None;
+        self.trimesh_fingerprint.clear();
         let tri_cap = mesh.indices.len() / 3;
         let mut world_tris = Vec::with_capacity(tri_cap);
         let mut tri_materials = Vec::with_capacity(tri_cap);
@@ -580,7 +566,7 @@ impl GpuColliderState {
     }
 
     pub(super) fn clear_colliders(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        self.trimesh_fingerprint = None;
+        self.trimesh_fingerprint.clear();
         self.primitive_count = 0;
         self.bank_shadow.union_min = [0.0; 4];
         self.bank_shadow.union_max = [0.0; 4];
@@ -602,88 +588,61 @@ impl GpuColliderState {
         queue: &wgpu::Queue,
         world: &PhysicsWorld,
     ) -> bool {
-        self.stamps_scratch.clear();
-        for (_id, body) in world.bodies() {
-            if let PhysicsShape::TriMesh { mesh, scale } = &body.shape {
-                self.stamps_scratch.push(TriMeshBodyStamp {
-                    mesh_ptr: Arc::as_ptr(mesh) as usize,
-                    vertex_count: mesh.vertices.len(),
-                    index_count: mesh.indices.len(),
-                    pos_bits: [
-                        body.position.x.to_bits(),
-                        body.position.y.to_bits(),
-                        body.position.z.to_bits(),
-                    ],
-                    rot_bits: [
-                        body.rotation.x.to_bits(),
-                        body.rotation.y.to_bits(),
-                        body.rotation.z.to_bits(),
-                        body.rotation.w.to_bits(),
-                    ],
-                    scale_bits: [scale.x.to_bits(), scale.y.to_bits(), scale.z.to_bits()],
-                    friction_bits: body.friction.to_bits(),
-                    restitution_bits: body.restitution.to_bits(),
-                });
-            }
-        }
-
         let mut reallocated_bvh = false;
-        if self.trimesh_fingerprint.as_deref() != Some(self.stamps_scratch.as_slice()) {
-            if self.stamps_scratch.is_empty() && self.bvh_node_count == 0 && self.bvh_tri_count == 0
-            {
-                self.trimesh_fingerprint = Some(Vec::new());
-            } else {
-                let mut world_tris = Vec::new();
-                let mut tri_materials = Vec::new();
-                for (_id, body) in world.bodies() {
-                    let PhysicsShape::TriMesh { mesh, scale } = &body.shape else {
-                        continue;
-                    };
-                    if !(body.position.is_finite() && scale.is_finite()) {
-                        continue;
-                    };
-                    let rot = safe_unit_quat(body.rotation);
-                    let flip_winding = scale.x * scale.y * scale.z < 0.0;
-                    let friction = body.friction.max(0.0);
-                    let restitution = body.restitution.clamp(0.0, 1.0);
+        // Nothing to rebuild when there is no trimesh body and no BVH left over from earlier ones.
+        if self.trimesh_fingerprint.changed(world)
+            && !(self.trimesh_fingerprint.is_empty()
+                && self.bvh_node_count == 0
+                && self.bvh_tri_count == 0)
+        {
+            let mut world_tris = Vec::new();
+            let mut tri_materials = Vec::new();
+            for (_id, body) in world.bodies() {
+                let PhysicsShape::TriMesh { mesh, scale } = &body.shape else {
+                    continue;
+                };
+                if !(body.position.is_finite() && scale.is_finite()) {
+                    continue;
+                };
+                let rot = safe_unit_quat(body.rotation);
+                let flip_winding = scale.x * scale.y * scale.z < 0.0;
+                let friction = body.friction.max(0.0);
+                let restitution = body.restitution.clamp(0.0, 1.0);
 
-                    for idx_tri in mesh.indices.as_chunks::<3>().0 {
-                        let (Some(va), Some(vb), Some(vc)) = (
-                            mesh.vertices.get(idx_tri[0] as usize),
-                            mesh.vertices.get(idx_tri[1] as usize),
-                            mesh.vertices.get(idx_tri[2] as usize),
-                        ) else {
-                            continue;
-                        };
-                        let wa = body.position + rot * (Vec3::from(va.pos) * *scale);
-                        let raw_b = body.position + rot * (Vec3::from(vb.pos) * *scale);
-                        let raw_c = body.position + rot * (Vec3::from(vc.pos) * *scale);
-                        let (wb, wc) = if flip_winding {
-                            (raw_c, raw_b)
-                        } else {
-                            (raw_b, raw_c)
-                        };
-                        if !(wa.is_finite() && wb.is_finite() && wc.is_finite()) {
-                            continue;
-                        }
-                        if (wb - wa).cross(wc - wa).length_squared() <= 1e-12 {
-                            continue;
-                        }
-                        let face_index = world_tris.len() as u32;
-                        world_tris.push(CachedTriangle {
-                            face_index,
-                            a: wa,
-                            b: wb,
-                            c: wc,
-                        });
-                        tri_materials.push((friction, restitution));
+                for idx_tri in mesh.indices.as_chunks::<3>().0 {
+                    let (Some(va), Some(vb), Some(vc)) = (
+                        mesh.vertices.get(idx_tri[0] as usize),
+                        mesh.vertices.get(idx_tri[1] as usize),
+                        mesh.vertices.get(idx_tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    let wa = body.position + rot * (Vec3::from(va.pos) * *scale);
+                    let raw_b = body.position + rot * (Vec3::from(vb.pos) * *scale);
+                    let raw_c = body.position + rot * (Vec3::from(vc.pos) * *scale);
+                    let (wb, wc) = if flip_winding {
+                        (raw_c, raw_b)
+                    } else {
+                        (raw_b, raw_c)
+                    };
+                    if !(wa.is_finite() && wb.is_finite() && wc.is_finite()) {
+                        continue;
                     }
+                    if (wb - wa).cross(wc - wa).length_squared() <= 1e-12 {
+                        continue;
+                    }
+                    let face_index = world_tris.len() as u32;
+                    world_tris.push(CachedTriangle {
+                        face_index,
+                        a: wa,
+                        b: wb,
+                        c: wc,
+                    });
+                    tri_materials.push((friction, restitution));
                 }
-                let new_fingerprint = self.stamps_scratch.clone();
-                self.upload_world_bvh(device, world_tris, &tri_materials);
-                self.trimesh_fingerprint = Some(new_fingerprint);
-                reallocated_bvh = true;
             }
+            self.upload_world_bvh(device, world_tris, &tri_materials);
+            reallocated_bvh = true;
         }
 
         self.pack_primitives(

@@ -50,6 +50,7 @@ use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 use crate::vat::VatMeshPass;
+use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
 use vat_encode::{
     AssignedVatCaster, DecodedVideoVatCache, VatDraw, VatFrameState, VatItem, push_outline_vat_draw,
@@ -275,15 +276,6 @@ struct CachedMorphedMesh {
     mesh: Arc<MeshData>,
 }
 
-/// Cached GPU skinning buffer registration for a [`SkinnedMeshEntry`].
-#[derive(Debug)]
-struct CachedSkinGpu {
-    mesh_id: u64,
-    base_ptr: usize,
-    morph_generation: u64,
-    tri_count: u64,
-}
-
 /// A cached GPU value tagged with the frame it was last referenced in.
 #[derive(Debug)]
 struct Cached<T> {
@@ -494,8 +486,7 @@ pub struct Renderer {
     batches: HashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
     morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
-    skinned_meshes: HashMap<NodeId, Cached<CachedSkinGpu>>,
-    next_skinned_mesh_id: u64,
+    skinned_meshes: SkinCache,
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
     material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
@@ -576,8 +567,7 @@ impl Renderer {
             batches: HashMap::new(),
             batch_order: Vec::new(),
             morphed_meshes: HashMap::new(),
-            skinned_meshes: HashMap::new(),
-            next_skinned_mesh_id: 1,
+            skinned_meshes: SkinCache::default(),
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
             material_bgs: HashMap::new(),
@@ -2200,71 +2190,27 @@ impl Renderer {
         entry: &SkinnedMeshEntry,
         frame: u64,
     ) -> (u64, u64) {
-        let base_ptr = Arc::as_ptr(&entry.base_mesh) as usize;
-        let tri_count = (entry.base_mesh.indices.len() / 3) as u64;
-        let formats = self.formats;
-
-        if let Some(cached) = self.skinned_meshes.get_mut(&entry.node) {
-            cached.last_used = frame;
-            let mesh_id = cached.value.mesh_id;
-            if cached.value.base_ptr != base_ptr {
+        let slot = self.skinned_meshes.sync(entry, frame);
+        if slot.upload != SkinUpload::None {
+            let formats = self.formats;
+            let shared = Arc::clone(self.mesh_shared.resources());
+            let pass = self.skinned_pass.get_or_insert_with(|| {
+                SkinnedMeshPass::with_shared_resources(device, formats, shared)
+            });
+            let mesh = &entry.base_mesh;
+            if slot.upload == SkinUpload::Mesh && !entry.has_active_morphs() {
+                pass.upload_mesh_data(device, slot.mesh_id, mesh, &entry.joints, &entry.weights);
+            } else {
                 entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-                let gpu_verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
-                let shared = Arc::clone(self.mesh_shared.resources());
-                self.skinned_pass
-                    .get_or_insert_with(|| {
-                        SkinnedMeshPass::with_shared_resources(device, formats, shared)
-                    })
-                    .upload_mesh(device, mesh_id, &gpu_verts, &entry.base_mesh.indices);
-                cached.value.base_ptr = base_ptr;
-                cached.value.morph_generation = entry.morph_generation;
-                cached.value.tri_count = tri_count;
-            } else if cached.value.morph_generation != entry.morph_generation {
-                entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-                let gpu_verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
-                let shared = Arc::clone(self.mesh_shared.resources());
-                self.skinned_pass
-                    .get_or_insert_with(|| {
-                        SkinnedMeshPass::with_shared_resources(device, formats, shared)
-                    })
-                    .update_mesh_vertices(device, queue, mesh_id, &gpu_verts);
-                cached.value.morph_generation = entry.morph_generation;
+                let verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
+                if slot.upload == SkinUpload::Mesh {
+                    pass.upload_mesh(device, slot.mesh_id, &verts, &mesh.indices);
+                } else {
+                    pass.update_mesh_vertices(device, queue, slot.mesh_id, &verts);
+                }
             }
-            return (mesh_id, cached.value.tri_count);
         }
-
-        let mesh_id = self.next_skinned_mesh_id;
-        self.next_skinned_mesh_id += 1;
-        let shared = Arc::clone(self.mesh_shared.resources());
-        let skinned_pass = self
-            .skinned_pass
-            .get_or_insert_with(|| SkinnedMeshPass::with_shared_resources(device, formats, shared));
-        if entry.has_active_morphs() {
-            entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-            let gpu_verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
-            skinned_pass.upload_mesh(device, mesh_id, &gpu_verts, &entry.base_mesh.indices);
-        } else {
-            skinned_pass.upload_mesh_data(
-                device,
-                mesh_id,
-                &entry.base_mesh,
-                &entry.joints,
-                &entry.weights,
-            );
-        }
-        self.skinned_meshes.insert(
-            entry.node,
-            Cached::new(
-                CachedSkinGpu {
-                    mesh_id,
-                    base_ptr,
-                    morph_generation: entry.morph_generation,
-                    tri_count,
-                },
-                frame,
-            ),
-        );
-        (mesh_id, tri_count)
+        (slot.mesh_id, slot.tri_count)
     }
 
     fn ensure_shader_mesh(&mut self, key: GeoKey, geometry: &Geometry, frame: u64) {
@@ -2527,12 +2473,10 @@ impl Renderer {
             .retain(|key, b| key.is_persistent() || fresh(b.last_used));
         self.morphed_meshes.retain(|_, m| fresh(m.last_used));
         let skinned_pass = &mut self.skinned_pass;
-        self.skinned_meshes.retain(|_, s| {
-            let keep = fresh(s.last_used);
-            if !keep && let Some(sp) = skinned_pass.as_mut() {
-                sp.remove_mesh(s.value.mesh_id);
+        self.skinned_meshes.retain_fresh(fresh, |mesh_id| {
+            if let Some(sp) = skinned_pass.as_mut() {
+                sp.remove_mesh(mesh_id);
             }
-            keep
         });
         self.textures.map.retain(|_, t| fresh(t.last_used));
         self.video_vat_cache.evict_stale(frame);
@@ -3038,6 +2982,7 @@ impl Renderer {
 }
 
 mod lighting;
+mod skin_cache;
 mod stats;
 mod texture_cache;
 mod vat_encode;
