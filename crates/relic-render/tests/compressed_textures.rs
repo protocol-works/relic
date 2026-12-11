@@ -11,7 +11,7 @@ use relic_image::decode_ktx2;
 use relic_render::{
     BlitPass, GpuContext, GpuContextOptions, GpuTexture2D, GpuTextureDesc, MipGenerator,
     OffscreenTarget, RenderStats, Renderer, TEXTURE_COMPRESSION_FEATURES, TargetFormats,
-    supported_texture_compression, supports_compressed_format,
+    ViewportPool, supported_texture_compression, supports_compressed_format,
 };
 
 /// A `320 × 180` sRGB BC3 file with nine zstd-compressed mip levels.
@@ -574,6 +574,13 @@ fn each_context_option_changes_only_what_it_names() {
     assert_eq!(compute.device.features(), wgpu::Features::empty());
     assert!(storage_buffers(&compute) > storage_buffers(&plain));
 
+    // The compute shorthand is the compute option and nothing else.
+    #[cfg(feature = "compute")]
+    if let Ok(shorthand) = GpuContext::headless_compute() {
+        assert_eq!(shorthand.device.features(), wgpu::Features::empty());
+        assert_eq!(shorthand.device.limits(), compute.device.limits());
+    }
+
     // Texture compression adds features and leaves the limits alone.
     let Some(compressed) = compression_gpu() else {
         return;
@@ -591,8 +598,8 @@ const POSTER_RGBA8_BYTES: u64 = 76_763 * 4;
 /// Bytes of the single-level `4 × 4` RGBA8 texture drawn next to the poster.
 const SWATCH_BYTES: u64 = 4 * 4 * 4;
 
-/// Renders the poster (which carries BC3 levels) next to a plain RGBA8 texture.
-fn stats_of_a_mixed_scene(gpu: &GpuContext) -> RenderStats {
+/// The poster (which carries BC3 levels) next to a plain RGBA8 texture, and a camera on both.
+fn mixed_scene() -> (Scene, relic_core::Camera) {
     let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xffffff, 1.0));
     let swatch =
         Texture2D::checkerboard(4, 2, 0xffffff, 0x202020).with_filter(TextureFilter::Nearest);
@@ -606,11 +613,16 @@ fn stats_of_a_mixed_scene(gpu: &GpuContext) -> RenderStats {
             .with_position(Vec3::new(x, 0.0, 0.0)),
         );
     }
-    let formats = TargetFormats::default();
-    let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
     let camera = PerspectiveCamera::new(0.9, 1.0, 0.1, 100.0)
         .look_at(Vec3::new(0.0, 4.0, 4.0), Vec3::ZERO)
         .into_camera();
+    (scene, camera)
+}
+
+fn stats_of_a_mixed_scene(gpu: &GpuContext) -> RenderStats {
+    let (scene, camera) = mixed_scene();
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
     let mut renderer = Renderer::new(&gpu.device, formats);
     renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
     renderer.stats()
@@ -638,4 +650,57 @@ fn render_stats_count_compressed_textures_and_the_memory_they_save() {
         assert_eq!(stats.compressed_textures, 0);
         assert_eq!(stats.texture_bytes, POSTER_RGBA8_BYTES + SWATCH_BYTES);
     }
+}
+
+#[test]
+fn a_viewport_pool_totals_texture_memory_over_the_slots_it_drew() {
+    let Some(gpu) = compression_gpu() else { return };
+    let (scene, camera) = mixed_scene();
+    let mut pool = ViewportPool::new();
+    pool.begin_frame();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    for slot in [1, 2] {
+        pool.encode_slot(
+            slot,
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &camera,
+            (64, 64),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+    }
+    gpu.queue.submit([encoder.finish()]);
+
+    // Each slot owns a renderer with its own texture cache, so the pool holds both copies.
+    let one = pool.slot_stats(1).expect("slot 1");
+    assert_eq!(one.cached_textures, 2);
+    assert!(one.texture_bytes > 0);
+    let total = pool.total_stats();
+    assert_eq!(total.cached_textures, 4);
+    assert_eq!(total.texture_bytes, 2 * one.texture_bytes);
+    assert_eq!(total.compressed_textures, 2 * one.compressed_textures);
+    if supports_compressed_format(&gpu.device, CompressedFormat::Bc3) {
+        assert_eq!(total.compressed_textures, 2);
+    }
+}
+
+#[test]
+fn byte_size_counts_blocks_along_each_axis_of_a_non_square_footprint() {
+    let Some(gpu) = compression_gpu() else { return };
+    let astc = CompressedFormat::astc(8, 6).expect("footprint");
+    if !supports_compressed_format(&gpu.device, astc) {
+        eprintln!("skipping: adapter has no ASTC texture compression");
+        return;
+    }
+    // 16 x 24 texels in 8 x 6 blocks: two across, four down, 16 bytes each.
+    let blocks = vec![0_u8; 2 * 4 * astc.block_bytes()];
+    let texture = Texture2D::from_linear_rgba8(16, 24, vec![0; 16 * 24 * 4])
+        .with_generate_mipmaps(false)
+        .try_with_compressed(astc, [blocks])
+        .expect("astc level");
+    let uploaded = MipGenerator::new().upload(&gpu.device, &gpu.queue, "astc-8x6", &texture);
+    assert_eq!(uploaded.compressed_format(), Some(astc));
+    assert_eq!(uploaded.byte_size(), 2 * 4 * 16);
 }

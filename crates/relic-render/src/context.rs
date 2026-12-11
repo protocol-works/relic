@@ -399,3 +399,25 @@ pub(crate) fn color_target(
         write_mask: wgpu::ColorWrites::ALL,
     })]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::GpuContextOptions;
+
+    #[test]
+    fn each_option_is_set_and_cleared_on_its_own() {
+        let none = GpuContextOptions::new();
+        assert_eq!(none, GpuContextOptions::default());
+        assert!(!none.compute() && !none.texture_compression());
+
+        let compute = none.with_compute(true);
+        assert!(compute.compute() && !compute.texture_compression());
+        let compressed = none.with_texture_compression(true);
+        assert!(!compressed.compute() && compressed.texture_compression());
+
+        // `false` turns an option back off, as `with_texture_compression(!decoded)` relies on.
+        let both = compute.with_texture_compression(true);
+        assert_eq!(both.with_compute(false), compressed);
+        assert_eq!(both.with_texture_compression(false), compute);
+    }
+}

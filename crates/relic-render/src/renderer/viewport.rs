@@ -605,7 +605,8 @@ impl ViewportPool {
     }
 
     /// Sums [`RenderStats`] (`draw_calls`, `instances`, `triangles`, `particles`, etc.) across all
-    /// active slots encoded during the current frame.
+    /// active slots encoded during the current frame. Slots that were not encoded this frame
+    /// are left out, including the textures they still hold.
     pub fn total_stats(&self) -> RenderStats {
         let mut total = RenderStats::default();
         for entry in self.slots.values() {

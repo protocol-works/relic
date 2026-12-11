@@ -39,8 +39,9 @@ pub struct RenderStats {
     /// texels. Stays `0` unless the device enables texture-compression features
     /// ([`crate::TEXTURE_COMPRESSION_FEATURES`]) and a scene texture carries compressed levels.
     pub compressed_textures: u32,
-    /// GPU memory held by the cached 2D textures, in bytes, over every mip level
-    /// ([`crate::GpuTexture2D::byte_size`]).
+    /// Texel data of the cached scene 2D textures, in bytes, over every mip level
+    /// ([`crate::GpuTexture2D::byte_size`]). It leaves out default textures, IBL maps, the
+    /// shadow atlas and render targets, and is the logical size, not what the driver allocates.
     pub texture_bytes: u64,
 }
 

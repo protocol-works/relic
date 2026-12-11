@@ -41,8 +41,11 @@ making larger changes.
 - **No unsafe code.** Every crate declares `#![forbid(unsafe_code)]`. Use
   `bytemuck` derives for GPU buffer layouts instead of manual transmutes.
 - **Portable GPU usage.** Relic must run on every `wgpu` backend (Vulkan,
-  Metal, DX12, GL/WebGPU). Request `wgpu::Features::empty()` and default
-  limits; do not depend on optional features or raised limits.
+  Metal, DX12, GL/WebGPU). Library defaults request `wgpu::Features::empty()`
+  and default limits; do not depend on optional features or raised limits. An
+  optional feature may only be requested through an explicit opt-in API, masked
+  with what the adapter offers, with a tested path for adapters without it
+  (see `AGENTS.md`).
 - **No platform-specific APIs.** No Metal-only (or Vulkan/DX12-only) code
   paths, extensions, or shader tricks. Shaders are portable WGSL.
 - **No warnings.** Clippy runs with `-D warnings` and rustdoc with
