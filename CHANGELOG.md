@@ -252,11 +252,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `relic-render`: a skinned mesh whose `SkinnedMeshEntry::base_mesh` was replaced could keep
   being drawn with the vertex and index buffers of the mesh it replaced. The renderer told the
   two apart by address, which the new mesh can inherit from the freed one; it now holds the
-  uploaded mesh and compares handles. The GPU buffers of a skinned mesh whose base mesh the
-  scene dropped are released at the end of that frame instead of 240 frames later.
+  uploaded mesh and compares handles. The GPU buffers of a skinned mesh whose base mesh nothing
+  else holds any more are released at the end of that frame instead of 240 frames later.
 - `relic-render` (`compute`): `GpuParticleSystem` / `GpuSpringCloth::sync_physics_world` could
   keep colliding against a removed `TriMesh` body's triangles when a body with a rebuilt mesh of
-  the same size was added in its place, for the same address-reuse reason.
+  the same size was added in its place, for the same address-reuse reason. The systems now hold
+  the `TriMesh` meshes of the last sync until the next `sync_physics_world` or `clear_colliders`.
 - `SpringValue` / `SpringVec3` (and with them `SpringCamera`) now come to rest when their value is
   far from zero. Near the target a step became shorter than the float spacing, so the value
   stopped a few increments short with a velocity that never decayed and `is_settled` stayed

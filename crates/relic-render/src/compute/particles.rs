@@ -1114,10 +1114,13 @@ impl GpuParticleSystem {
     /// Synchronizes all `PhysicsShape::TriMesh` and primitive (`Sphere`, `Box`, `Capsule`) rigid
     /// bodies from `world`.
     ///
-    /// `TriMesh` bodies are fingerprinted by `(Arc pointer, vertex/index counts, pose, scale,
+    /// `TriMesh` bodies are fingerprinted by `(mesh handle, vertex/index counts, pose, scale,
     /// material)`: the unified world-space SAH BVH and compute bind group are rebuilt **only**
     /// when a `TriMesh` changes, while moving primitive rigid bodies stream every frame via
     /// `queue.write_buffer` with zero allocations.
+    ///
+    /// The fingerprint holds the `TriMesh` meshes of the last sync, so they stay alive until the
+    /// next call or [`Self::clear_colliders`], even if `world` is dropped first.
     pub fn sync_physics_world(
         &mut self,
         device: &wgpu::Device,

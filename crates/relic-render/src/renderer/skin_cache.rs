@@ -97,7 +97,8 @@ impl SkinCache {
 
     /// Drops every entry whose last-drawn frame fails `fresh`, and every entry whose mesh nothing
     /// but the cache still holds (its skinned mesh was removed or given another mesh, so these
-    /// buffers cannot be drawn again). `released` receives the mesh id of each dropped entry.
+    /// buffers cannot be drawn again). A mesh something else still holds, such as a second
+    /// skinned mesh sharing it or a loaded asset, waits for `fresh` instead. `released` receives the mesh id of each dropped entry.
     pub(super) fn retain_fresh(
         &mut self,
         fresh: impl Fn(u64) -> bool,
@@ -256,8 +257,12 @@ mod tests {
         let alive = base_mesh(&scene, dropped);
         let mut cache = SkinCache::default();
         let idle_id = sync(&mut cache, &scene, idle, 0).mesh_id;
-        let kept_id = sync(&mut cache, &scene, kept, 10).mesh_id;
+        // `kept` was first drawn long ago too; being drawn again is what keeps it.
+        let kept_id = sync(&mut cache, &scene, kept, 0).mesh_id;
+        assert_eq!(sync(&mut cache, &scene, kept, 10).mesh_id, kept_id);
         let dropped_id = sync(&mut cache, &scene, dropped, 10).mesh_id;
+        // Each skinned mesh has buffers of its own.
+        assert!(idle_id != kept_id && kept_id != dropped_id && idle_id != dropped_id);
         // The scene lets go of one mesh and never draws that skinned mesh again.
         if let Some(entry) = scene.skinned_mesh_mut(dropped) {
             entry.base_mesh = Arc::new(strip(6));
@@ -273,5 +278,254 @@ mod tests {
 
         let again = sync(&mut cache, &scene, kept, 11);
         assert_eq!((again.mesh_id, again.upload), (kept_id, SkinUpload::None));
+
+        // Clearing forgets everything: the next draw uploads again.
+        cache.clear();
+        assert_eq!(sync(&mut cache, &scene, kept, 12).upload, SkinUpload::Mesh);
+    }
+
+    /// What the renderer does with the cache's decisions, checked on a GPU frame.
+    mod wiring {
+        use relic_core::glam::Vec3;
+        use relic_core::{AmbientLight, Camera, MorphTarget, PerspectiveCamera};
+
+        use super::super::super::Renderer;
+        use super::*;
+        use crate::{GpuContext, OffscreenTarget, TargetFormats};
+
+        const SIZE: (u32, u32) = (160, 96);
+
+        fn gpu() -> Option<GpuContext> {
+            GpuContext::headless()
+                .inspect_err(|e| eprintln!("skipping GPU test: {e}"))
+                .ok()
+        }
+
+        /// A quad from `x0` to `x1`, facing the camera.
+        fn quad(x0: f32, x1: f32) -> MeshData {
+            both(&[(x0, x1)])
+        }
+
+        /// One quad per `(x0, x1)` span in a single mesh.
+        fn both(spans: &[(f32, f32)]) -> MeshData {
+            let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+            for &(x0, x1) in spans {
+                let first = vertices.len() as u16;
+                for (x, y) in [(x0, -1.0), (x1, -1.0), (x1, 1.0), (x0, 1.0)] {
+                    vertices.push(Vertex {
+                        pos: [x, y, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        uv: [0.0, 0.0],
+                    });
+                }
+                indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+            }
+            MeshData::new(vertices, indices)
+        }
+
+        const LEFT: (f32, f32) = (-2.0, -0.5);
+        const RIGHT: (f32, f32) = (0.5, 2.0);
+
+        fn lit_scene() -> Scene {
+            Scene::new()
+                .with_background(0x000000)
+                .with_ambient_light(AmbientLight::new(0xffffff, 1.0))
+        }
+
+        fn add_unculled(scene: &mut Scene, skin: SkinnedMesh) -> NodeId {
+            let node = scene.add_skinned_mesh(skin);
+            if let Some(entry) = scene.skinned_mesh_mut(node) {
+                entry.frustum_culled = false;
+            }
+            node
+        }
+
+        fn skin(mesh: MeshData) -> SkinnedMesh {
+            let vertex_count = mesh.vertices.len();
+            SkinnedMesh::new(
+                mesh,
+                vec![[0; 4]; vertex_count],
+                vec![[1.0, 0.0, 0.0, 0.0]; vertex_count],
+                Skeleton::new(Vec::new(), Vec::new()),
+                StandardMaterial::default(),
+            )
+        }
+
+        fn camera(target: &OffscreenTarget) -> Camera {
+            PerspectiveCamera::new(0.75, target.aspect(), 0.1, 60.0)
+                .look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO)
+                .into_camera()
+        }
+
+        /// Whether anything is drawn in the left and in the right half of the frame.
+        fn lit_halves(
+            gpu: &GpuContext,
+            renderer: &mut Renderer,
+            scene: &Scene,
+            target: &OffscreenTarget,
+        ) -> (bool, bool) {
+            renderer.render(&gpu.device, &gpu.queue, scene, &camera(target), target);
+            let rgba = target
+                .read_rgba(&gpu.device, &gpu.queue)
+                .unwrap_or_default();
+            assert!(!rgba.is_empty(), "the frame could not be read back");
+            let width = SIZE.0 as usize;
+            let (mut left, mut right) = (0, 0);
+            for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+                if pixel[..3].iter().any(|&channel| channel > 12) {
+                    if i % width < width / 2 {
+                        left += 1;
+                    } else {
+                        right += 1;
+                    }
+                }
+            }
+            (left > 50, right > 50)
+        }
+
+        fn replace_mesh(scene: &mut Scene, node: NodeId, mesh: MeshData) {
+            if let Some(entry) = scene.skinned_mesh_mut(node) {
+                // Dropped before the new one is allocated, so its address is free to reuse.
+                entry.base_mesh = Arc::new(MeshData::default());
+                entry.base_mesh = Arc::new(mesh);
+            }
+        }
+
+        #[test]
+        fn the_frame_after_a_base_mesh_is_replaced_draws_the_replacement() {
+            let Some(gpu) = gpu() else { return };
+            let formats = TargetFormats::default();
+            let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, formats);
+            let mut renderer = Renderer::new(&gpu.device, formats);
+            let mut scene = lit_scene();
+            let node = add_unculled(&mut scene, skin(quad(LEFT.0, LEFT.1)));
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (true, false)
+            );
+            for swap in 0..8 {
+                let on_right = swap % 2 == 0;
+                let span = if on_right { RIGHT } else { LEFT };
+                replace_mesh(&mut scene, node, quad(span.0, span.1));
+                assert_eq!(
+                    lit_halves(&gpu, &mut renderer, &scene, &target),
+                    (!on_right, on_right),
+                    "swap {swap}"
+                );
+            }
+            // A replacement with more vertices and indices gets buffers of its own size.
+            replace_mesh(&mut scene, node, both(&[LEFT, RIGHT]));
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (true, true)
+            );
+        }
+
+        /// A morph that moves every vertex of a `vertex_count` mesh by `dx`.
+        fn slide(vertex_count: usize, dx: f32) -> Vec<MorphTarget> {
+            vec![MorphTarget {
+                name: "slide".into(),
+                position_deltas: vec![[dx, 0.0, 0.0]; vertex_count],
+                normal_deltas: Vec::new(),
+            }]
+        }
+
+        #[test]
+        fn a_morphed_mesh_is_drawn_morphed_from_its_first_frame_and_after_replacement() {
+            let Some(gpu) = gpu() else { return };
+            let formats = TargetFormats::default();
+            let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, formats);
+            let mut renderer = Renderer::new(&gpu.device, formats);
+            let mut scene = lit_scene();
+            // The base quad is on the left; the active morph slides it to the right.
+            let morphed = skin(quad(LEFT.0, LEFT.1))
+                .with_morph_targets(slide(4, RIGHT.0 - LEFT.0), vec![1.0]);
+            let node = add_unculled(&mut scene, morphed);
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (false, true),
+                "the first upload already carries the morph"
+            );
+
+            // Replaced while morphs are active by a mesh with twice the vertices and indices:
+            // the old index buffer would draw only its first quad.
+            if let Some(entry) = scene.skinned_mesh_mut(node) {
+                entry.base_mesh = Arc::new(both(&[LEFT, RIGHT]));
+                entry.morph_targets = Arc::from(slide(8, 0.01));
+                entry.joints = vec![[0; 4]; 8].into();
+                entry.weights = vec![[1.0, 0.0, 0.0, 0.0]; 8].into();
+            }
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn buffers_of_a_removed_skinned_mesh_are_released_that_frame() {
+            let Some(gpu) = gpu() else { return };
+            let formats = TargetFormats::default();
+            let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, formats);
+            let mut renderer = Renderer::new(&gpu.device, formats);
+            let mut scene = lit_scene();
+            let kept = add_unculled(&mut scene, skin(quad(LEFT.0, LEFT.1)));
+            let removed = add_unculled(&mut scene, skin(quad(RIGHT.0, RIGHT.1)));
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (true, true)
+            );
+            let id_of = |renderer: &Renderer, node: NodeId| {
+                renderer
+                    .skinned_meshes
+                    .entries
+                    .get(&node)
+                    .map(|e| e.mesh_id)
+            };
+            let has = |renderer: &Renderer, id: Option<u64>| {
+                id.zip(renderer.skinned_pass.as_ref())
+                    .is_some_and(|(id, pass)| pass.has_mesh(id))
+            };
+            let (kept_id, removed_id) = (id_of(&renderer, kept), id_of(&renderer, removed));
+            assert!(has(&renderer, kept_id) && has(&renderer, removed_id));
+
+            assert!(scene.remove_node(removed));
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (true, false)
+            );
+            assert!(
+                has(&renderer, kept_id),
+                "a mesh still drawn keeps its buffers"
+            );
+            assert!(
+                !has(&renderer, removed_id),
+                "the removed mesh's buffers are freed"
+            );
+            assert_eq!(id_of(&renderer, removed), None);
+        }
+
+        #[test]
+        fn a_target_format_change_uploads_skinned_meshes_again() {
+            let Some(gpu) = gpu() else { return };
+            let formats = TargetFormats::default();
+            let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, formats);
+            let mut renderer = Renderer::new(&gpu.device, formats);
+            let mut scene = lit_scene();
+            add_unculled(&mut scene, skin(quad(LEFT.0, LEFT.1)));
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &target),
+                (true, false)
+            );
+            // Another sample count rebuilds the skinned pass, which starts with no buffers.
+            let other = TargetFormats {
+                samples: if formats.samples == 1 { 4 } else { 1 },
+                ..formats
+            };
+            let retarget = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, other);
+            assert_eq!(
+                lit_halves(&gpu, &mut renderer, &scene, &retarget),
+                (true, false)
+            );
+        }
     }
 }
