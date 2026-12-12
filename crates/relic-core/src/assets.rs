@@ -1875,7 +1875,8 @@ impl ImportedMorphTarget {
 /// Decoded glTF 2.0 triangle primitive chunk (`<= 65535` vertices) with aligned skinning and morph attributes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportedPrimitive {
-    /// Indexed triangle mesh (`u16` indices).
+    /// Indexed triangle mesh (`u16` indices). A `TEXCOORD_1` set is kept as its
+    /// [`MeshData::lightmap_uvs`].
     pub mesh: MeshData,
     /// Optional index into [`GltfAsset::materials`].
     pub material: Option<usize>,
@@ -3701,6 +3702,21 @@ fn decode_gltf_root(
                     None => vec![[0.0, 0.0]; v_count],
                 };
 
+                // The second UV set is where a baked lightmap is unwrapped.
+                let lightmap_uvs = match attrs.get("TEXCOORD_1").and_then(JsonValue::as_usize) {
+                    Some(uv_acc) => {
+                        let decoded = read_accessor_vec2(&buffers, &views, &accessors, uv_acc)?;
+                        if decoded.len() != v_count {
+                            return Err(AssetError::InvalidAccessor(format!(
+                                "TEXCOORD_1 count {} != POSITION count {v_count}",
+                                decoded.len()
+                            )));
+                        }
+                        decoded
+                    }
+                    None => Vec::new(),
+                };
+
                 let normals = match attrs.get("NORMAL").and_then(JsonValue::as_usize) {
                     Some(norm_acc) => {
                         let decoded = read_accessor_vec3(&buffers, &views, &accessors, norm_acc)?;
@@ -3797,6 +3813,7 @@ fn decode_gltf_root(
                 let material = p_obj.get("material").and_then(JsonValue::as_usize);
                 let split_chunks = split_imported_primitive(
                     vertices,
+                    lightmap_uvs,
                     tri_indices,
                     material,
                     skin_joints,
@@ -4774,6 +4791,11 @@ impl GlbBuilder {
                     format!("\"NORMAL\":{norm_acc}"),
                     format!("\"TEXCOORD_0\":{uv_acc}"),
                 ];
+                if prim.mesh.has_lightmap_uvs() {
+                    let uv1_f = prim.mesh.lightmap_uvs.as_flattened();
+                    let uv1_acc = writer.push_acc_f32(uv1_f, "VEC2", 2, false, Some(34962));
+                    attr_fields.push(format!("\"TEXCOORD_1\":{uv1_acc}"));
+                }
 
                 if !prim.skin_joints.is_empty() {
                     let mut j_bytes = Vec::with_capacity(prim.skin_joints.len() * 8);
@@ -5623,6 +5645,7 @@ mod tests {
         )];
         let split_skinned = split_imported_primitive(
             synth_verts,
+            Vec::new(),
             synth_tris,
             Some(0),
             synth_joints,

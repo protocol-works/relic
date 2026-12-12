@@ -409,6 +409,23 @@ fn identical_geometry_and_materials_are_written_once() {
 }
 
 #[test]
+fn lightmap_uvs_survive_export_and_reimport_into_a_scene() {
+    let lightmap_uvs = vec![[0.5, 0.25], [0.75, 0.25], [0.75, 0.5], [0.5, 0.5]];
+    let baked = plane_mesh(1.0, 1.0).with_lightmap_uvs(lightmap_uvs.clone());
+    let mut scene = Scene::new();
+    // A UV transform is baked into the first UV set; the lightmap unwrap must not move.
+    let tiled = StandardMaterial::ceramic().with_uv_scale(4.0, 2.0);
+    scene.add_mesh(Mesh::new(Geometry::custom(baked), tiled).with_name("baked"));
+    scene.add_mesh(Mesh::new(PlaneGeometry::new(1.0, 1.0), tiled).with_name("plain"));
+
+    let restored = reimport(&scene);
+    let baked = mesh_named(&restored, "baked").geometry.to_mesh_data();
+    assert_eq!(baked.lightmap_uvs, lightmap_uvs);
+    let plain = mesh_named(&restored, "plain").geometry.to_mesh_data();
+    assert!(!plain.has_lightmap_uvs());
+}
+
+#[test]
 fn uv_transforms_are_baked_into_texture_coordinates() {
     let mut scene = Scene::new();
     let map = scene.add_texture(Texture2D::checkerboard(8, 2, 0xffffff, 0x000000));
