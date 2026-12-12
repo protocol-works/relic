@@ -88,7 +88,7 @@ struct OutlineUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: OutlineUniforms;
-@group(0) @binding(2) var outline_mask_tex: texture_2d<f32>;
+@group(0) @binding(2) var outline_span_tex: texture_2d<f32>;
 @group(0) @binding(3) var outline_depth_tex: texture_depth_2d;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
@@ -96,11 +96,16 @@ fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     return clamp(px, vec2<i32>(0), max_px);
 }
 
+// Horizontal offset to the nearest mask pixel in the row of `px`, as written by the span pass:
+// `0` when there is none in reach, otherwise the offset plus `SPAN_BIAS`.
+fn load_span(px: vec2<i32>) -> i32 {
+    return i32(textureLoad(outline_span_tex, px, 0).r * 255.0 + 0.5);
+}
+
 @fragment
 fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     let px = clamp_px(vec2<i32>(in.uv * u.params.xy));
-    let center_mask = textureLoad(outline_mask_tex, px, 0).r;
-    if center_mask >= 0.5 {
+    if load_span(px) == SPAN_BIAS {
         discard;
     }
 
@@ -111,26 +116,23 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     var min_dist2 = max_dist2;
     var nearest_px = px;
 
+    // The nearest mask pixel overall is the nearest one of some row, so one span per row in
+    // reach is enough. Rows are visited top to bottom and only a strictly nearer pixel replaces
+    // the current one.
     for (var dy: i32 = -search_r; dy <= search_r; dy = dy + 1) {
         let dy2 = dy * dy;
         if f32(dy2) >= min_dist2 {
             continue;
         }
-        for (var dx: i32 = -search_r; dx <= search_r; dx = dx + 1) {
-            let d2_i = dx * dx + dy2;
-            if d2_i == 0 {
-                continue;
-            }
-            let d2 = f32(d2_i);
-            if d2 >= min_dist2 {
-                continue;
-            }
-            let tap_px = clamp_px(px + vec2<i32>(dx, dy));
-            let tap_mask = textureLoad(outline_mask_tex, tap_px, 0).r;
-            if tap_mask >= 0.5 {
-                min_dist2 = d2;
-                nearest_px = tap_px;
-            }
+        let span = load_span(clamp_px(px + vec2<i32>(0, dy)));
+        if span == 0 {
+            continue;
+        }
+        let dx = span - SPAN_BIAS;
+        let d2 = f32(dx * dx + dy2);
+        if d2 < min_dist2 {
+            min_dist2 = d2;
+            nearest_px = clamp_px(px + vec2<i32>(dx, dy));
         }
     }
 

@@ -5,7 +5,8 @@ Deterministic, GPU-free simulation and motion for
 argument. Depends on `glam` and `relic-core`, with `#![forbid(unsafe_code)]`.
 
 - **`PhysicsWorld`:** fixed-substep rigid bodies with sphere, box, capsule and concave triangle-mesh
-  shapes, a friction solver, `DistanceJoint` and `HingeJoint`, and queries (`raycast`,
+  shapes, a friction solver, `DistanceJoint` and `HingeJoint`, `ContactRefresh` to trade collision
+  detection cost against detecting every substep, and queries (`raycast`,
   `sweep_sphere`, `move_character`, `sample_vehicle_wheel`). `sync_to_scene` writes poses to a
   `Scene`.
 - **Springs:** `SpringValue` and `SpringVec3` damped springs, and `SpringCamera`, a spring-eased

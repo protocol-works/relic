@@ -37,7 +37,9 @@ use relic_core::{
     PhysicalMaterial, PlaneGeometry, PointLight, Ray, Scene, SphereGeometry, SpotLight,
     StandardMaterial, TorusGeometry, Vertex,
 };
-use relic_physics::{DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody};
+use relic_physics::{
+    ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
+};
 use relic_render::{
     BloomConfig, EffectComposer, GpuContext, OffscreenTarget, OutlineConfig, PointInstance,
     PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort, SplatSortMode, SsaoConfig,
@@ -829,12 +831,13 @@ fn build_synthetic_200_body_physics_world(
     (world, bob)
 }
 
-fn bench_cpu_physics_world() -> (Stats, usize, u64) {
+fn bench_cpu_physics_world(contact_refresh: ContactRefresh) -> (Stats, usize, u64) {
     let dt = 1.0_f32 / 60.0;
     let bowl = Arc::new(build_synthetic_concave_bowl(3.4, 6.8, -1.75, 32));
 
     // Warmup run.
     let (mut warm_world, _) = build_synthetic_200_body_physics_world(&bowl);
+    warm_world.contact_refresh = contact_refresh;
     let body_count = warm_world.body_count();
     for _ in 0..PHYSICS_STEPS_PER_TRIAL {
         black_box(warm_world.step(black_box(dt)));
@@ -845,6 +848,7 @@ fn bench_cpu_physics_world() -> (Stats, usize, u64) {
 
     for trial in 0..PHYSICS_TRIALS {
         let (mut world, bob) = build_synthetic_200_body_physics_world(&bowl);
+        world.contact_refresh = contact_refresh;
         let t0 = Instant::now();
         for _ in 0..PHYSICS_STEPS_PER_TRIAL {
             black_box(world.step(black_box(dt)));
@@ -1021,11 +1025,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         Err(err) => println!("GPU benchmarks skipped: {err}"),
     }
 
-    let (phys_us, body_count, phys_checksum) = bench_cpu_physics_world();
-    println!(
-        "5. CPU PhysicsWorld ({} bodies, 300 steps=1200 sub): median {:8.2} us/step | mean {:8.2} us/step | p90 {:8.2} us/step (checksum={:#018x})",
-        body_count, phys_us.median, phys_us.mean, phys_us.p90, phys_checksum
-    );
+    for (label, contact_refresh) in [
+        ("5. CPU PhysicsWorld", ContactRefresh::MovedBodies),
+        ("5b. ..contacts every substep", ContactRefresh::EverySubstep),
+    ] {
+        let (phys_us, body_count, phys_checksum) = bench_cpu_physics_world(contact_refresh);
+        println!(
+            "{label} ({body_count} bodies, 300 steps=1200 sub): median {:8.2} us/step | mean {:8.2} us/step | p90 {:8.2} us/step (checksum={phys_checksum:#018x})",
+            phys_us.median, phys_us.mean, phys_us.p90
+        );
+    }
 
     let (bvh_ns, tri_count, bvh_hits) = bench_cpu_sah_bvh_raycast();
     println!(
