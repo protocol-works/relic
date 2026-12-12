@@ -47,9 +47,9 @@ pub use ssr_surface::SsrSurfacePipeline;
 
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{
-    BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL, OUTLINE_MASK_INSTANCED_WGSL,
-    OUTLINE_MASK_SKINNED_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
-    SSAO_DEPTH_MSAA_DECL,
+    AO_RAW_FORMAT, BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL,
+    OUTLINE_MASK_INSTANCED_WGSL, OUTLINE_MASK_SKINNED_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL,
+    SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
 };
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
@@ -422,7 +422,7 @@ impl SsaoPipelines {
             &ssao_pl,
             &ssao_shader,
             "fs_ssao",
-            AO_COLOR_FORMAT,
+            AO_RAW_FORMAT,
             None,
         );
         let blur_pipeline = create_fullscreen_pipeline(
@@ -928,7 +928,7 @@ impl EffectComposer {
             .depth_view()
             .unwrap_or_else(|| unreachable!());
         let (ao_raw_tex, ao_raw_view) =
-            create_2d_attachment(device, "relic-ssao-raw", ao_w, ao_h, AO_COLOR_FORMAT);
+            create_2d_attachment(device, "relic-ssao-raw", ao_w, ao_h, AO_RAW_FORMAT);
         let (ao_blur_tex, ao_blur_view) =
             create_2d_attachment(device, "relic-ssao-blur", ao_w, ao_h, AO_COLOR_FORMAT);
         let ssao_pipes = self.active_ssao_pipelines(device);
@@ -1189,7 +1189,7 @@ impl EffectComposer {
     pub fn estimated_post_attachment_bytes(&self) -> u64 {
         let mut total = 0_u64;
         if let Some(s) = &self.attachments.ssao {
-            total += u64::from(s.width) * u64::from(s.height) * 2;
+            total += u64::from(s.width) * u64::from(s.height) * 5;
         }
         if let Some(b) = &self.attachments.bloom {
             for m in &b.bloom_mips {
