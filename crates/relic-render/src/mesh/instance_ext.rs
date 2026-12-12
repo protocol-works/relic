@@ -99,6 +99,15 @@ impl InstanceData {
         self
     }
 
+    /// Places the mesh's lightmap UVs inside the lightmap bound with its material:
+    /// `uv * scale + offset` (see [`relic_core::Lightmap`]).
+    #[inline]
+    #[must_use]
+    pub fn with_lightmap_transform(mut self, scale: [f32; 2], offset: [f32; 2]) -> Self {
+        self.lightmap_transform = [scale[0], scale[1], offset[0], offset[1]];
+        self
+    }
+
     /// Stretches the specular highlight by `anisotropy` (`0.0..=1.0`) along the UV tangent
     /// turned `rotation` radians counter-clockwise.
     #[inline]

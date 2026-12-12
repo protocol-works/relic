@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Lightmaps
+
+- `Lightmap` (`Mesh::with_lightmap`, `NodeMut::set_lightmap`): light baked into a texture and
+  added to the diffuse light a `StandardMaterial` mesh receives. `with_uv_rect` places a mesh
+  inside a shared atlas, so meshes that share one geometry still batch into one draw, and
+  `with_intensity` restores the range of an eight-bit bake. Changing the intensity rewrites one
+  uniform in place.
+- `MeshData::lightmap_uvs` (`with_lightmap_uvs`): a second UV set for the lightmap. It is
+  uploaded as its own vertex stream once the mesh is lightmapped, so a second UV set costs
+  nothing before that. A lightmapped mesh without one is read through its first UV set.
+- `relic-render` example `lightmap`: one room lit at runtime and by baked lightmaps.
+- Cost for scenes without lightmaps: the lit mesh shader reads one more texture per fragment,
+  about 1–2% of a `bench_engine` PBR frame.
+
+### Changed — Mesh & Instance Layout (Breaking)
+
+- `Mesh` and `MeshEntry` (`lightmap`) and `InstanceData` (`lightmap_transform`, now 192 bytes)
+  gained a field; struct literals need it. A standalone `InstancedMeshPass` drawn with a
+  lightmapped bind group needs `ensure_lightmap_uvs` first. The `@group(1)` material layout of
+  `DefaultTextures` gained the lightmap texture, uniform and sampler at bindings `6..=8`
+  (`DefaultTextures::create_lightmapped_material_bind_group`, `LightmapBinding`,
+  `LightmapParams`).
+
 ### Added — InstancedMesh
 
 - `InstancedMesh` (`Scene::add_instanced_mesh`, `Scene::upsert_instanced_mesh`,

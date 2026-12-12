@@ -11,6 +11,7 @@ use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvironmentConfig;
 use crate::geometry::{Geometry, MeshData};
+use crate::lightmap::Lightmap;
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
@@ -57,6 +58,8 @@ pub struct Mesh {
     pub frustum_culled: bool,
     /// Reflection probe that lights this mesh instead of the scene environment.
     pub env_probe: Option<CubeCameraId>,
+    /// Baked light this mesh receives (see [`Lightmap`]).
+    pub lightmap: Option<Lightmap>,
 }
 
 impl Mesh {
@@ -75,6 +78,7 @@ impl Mesh {
             receive_shadow: true,
             frustum_culled: true,
             env_probe: None,
+            lightmap: None,
         }
     }
 
@@ -82,17 +86,8 @@ impl Mesh {
     pub fn from_shader(geometry: Geometry, shader: ShaderMaterial) -> Self {
         Self {
             name: String::from("shader_mesh"),
-            geometry,
-            material: StandardMaterial::default(),
             shader: Some(shader),
-            morph_targets: Arc::from([]),
-            morph_weights: Vec::new(),
-            transform: Transform::IDENTITY,
-            pickable: true,
-            cast_shadow: true,
-            receive_shadow: true,
-            frustum_culled: true,
-            env_probe: None,
+            ..Self::new(geometry, StandardMaterial::default())
         }
     }
 
@@ -221,6 +216,8 @@ pub struct MeshEntry {
     pub frustum_culled: bool,
     /// Reflection probe that lights this mesh instead of the scene environment.
     pub env_probe: Option<CubeCameraId>,
+    /// Baked light this mesh receives (see [`Lightmap`]).
+    pub lightmap: Option<Lightmap>,
     pub(crate) morph_max_deltas: Arc<[Vec3]>,
 }
 
@@ -269,7 +266,7 @@ impl MeshEntry {
             &self.morph_weights,
             &mut vertices,
         );
-        Some(MeshData::new(vertices, base.indices))
+        Some(MeshData::new(vertices, base.indices).with_lightmap_uvs(base.lightmap_uvs))
     }
 }
 
@@ -558,6 +555,7 @@ impl Scene {
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
             env_probe: mesh.env_probe,
+            lightmap: mesh.lightmap,
             morph_max_deltas,
         });
         self.set_node_attachment(node, Some(NodeAttachment::Mesh(idx)));

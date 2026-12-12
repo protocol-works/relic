@@ -14,7 +14,10 @@ use crate::shadow::{
 };
 use crate::texture::{DefaultTextures, sampled_texture_entry};
 
-use super::{GpuVertex, INSTANCE_ATTRS, InstanceData, MeshPipelineKey, VERTEX_ATTRS, wgsl};
+use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
+use super::{
+    GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey, VERTEX_ATTRS, wgsl,
+};
 
 #[derive(Debug)]
 pub(crate) struct SharedMeshResources {
@@ -29,6 +32,7 @@ pub(crate) struct SharedMeshResources {
     dummy_shadow_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
     _dummy_clusters_texture: wgpu::Texture,
     dummy_clusters_view: wgpu::TextureView,
+    no_lightmap_uvs: wgpu::Buffer,
     layout: wgpu::PipelineLayout,
     shader: OnceLock<wgpu::ShaderModule>,
 }
@@ -101,6 +105,7 @@ impl SharedMeshResources {
             dummy_shadow_init_cmd: Mutex::new(Some(init_enc.finish())),
             _dummy_clusters_texture: dummy_clusters_texture,
             dummy_clusters_view,
+            no_lightmap_uvs: lightmap_uv::create_empty_buffer(device),
             layout,
             shader: OnceLock::new(),
         }
@@ -114,6 +119,12 @@ impl SharedMeshResources {
     #[inline]
     pub(crate) fn ltc_lut(&self) -> &LtcLut {
         &self.ltc_lut
+    }
+
+    /// Zeroed lightmap UV stream for batches whose mesh has none.
+    #[inline]
+    pub(crate) fn no_lightmap_uvs(&self) -> &wgpu::Buffer {
+        &self.no_lightmap_uvs
     }
 
     /// Placeholder cluster-mask view for passes that visit every light.
@@ -244,6 +255,11 @@ impl SharedMeshPipelines {
                     array_stride: std::mem::size_of::<InstanceData>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &INSTANCE_ATTRS,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: LIGHTMAP_UV_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &LIGHTMAP_UV_ATTRS,
                 }),
             ];
             let compare = if key.depth_write {
