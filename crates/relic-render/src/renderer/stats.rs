@@ -14,9 +14,11 @@ use super::{GeoBatch, GeoKey, Renderer, SkinnedItem, SortedDraw, TransmissiveDra
 pub struct RenderStats {
     /// Actual GPU `draw` / `draw_indexed` invocations across shadow and main camera passes.
     pub draw_calls: u32,
-    /// Visible rendered mesh, skinned-mesh, custom-shader, and LOD instances in the camera pass.
+    /// Visible rendered mesh, skinned-mesh, custom-shader, and LOD instances in the camera pass,
+    /// with every drawn instance of an [`relic_core::InstancedMesh`].
     pub instances: u32,
-    /// Camera-frustum-culled mesh, skinned-mesh, LOD, and sprite objects skipped this frame.
+    /// Camera-frustum-culled mesh, skinned-mesh, LOD, and sprite objects skipped this frame,
+    /// with every culled instance of an [`relic_core::InstancedMesh`].
     pub culled_meshes: u32,
     /// Visible [`relic_core::LodEntry`] objects evaluated and rendered in the camera pass.
     pub active_lods: u32,
@@ -48,6 +50,9 @@ pub struct RenderStats {
     /// ([`crate::GpuTexture2D::byte_size`]). It leaves out default textures, IBL maps, the
     /// shadow atlas and render targets, and is the logical size, not what the driver allocates.
     pub texture_bytes: u64,
+    /// Instances of [`relic_core::InstancedMesh`] nodes written to their retained GPU buffers
+    /// this frame: `0` while nothing changed, the rewritten chunks after a few instances moved.
+    pub uploaded_instances: u32,
     /// Offscreen views drawn ahead of the main view this frame: render targets, mirror
     /// reflections and reflection-probe faces. Their draw calls and triangles are included in
     /// [`Self::draw_calls`] and [`Self::triangles`].
