@@ -106,6 +106,8 @@ enum GeoKey {
     Custom(usize),
     /// Per-node morphed unskinned mesh updated in place only when `morph_generation` changes.
     Morphed(NodeId),
+    /// Per-node mesh lit by a reflection probe: a batch binds one environment.
+    Probed(NodeId),
 }
 
 impl GeoKey {
@@ -503,6 +505,7 @@ pub struct Renderer {
     sprite_instances: Vec<SpriteInstance>,
     point_instances: Vec<PointInstance>,
     ribbon_verts: Vec<RibbonVertex>,
+    offscreen: offscreen::OffscreenViews,
     stats: RenderStats,
 }
 
@@ -586,6 +589,7 @@ impl Renderer {
             sprite_instances: Vec::new(),
             point_instances: Vec::new(),
             ribbon_verts: Vec::with_capacity(1024),
+            offscreen: offscreen::OffscreenViews::default(),
             stats: RenderStats::default(),
         }
     }
@@ -629,6 +633,8 @@ impl Renderer {
     /// Sets the physical viewport size in pixels used for constant-pixel-size
     /// [`relic_core::Points`] (`size_attenuation = false`).
     ///
+    /// [`relic_core::Reflector`] mirrors size their reflection from it too.
+    ///
     /// [`Self::encode_into`] (and everything built on it) sets this automatically from the
     /// target; call it yourself only when using [`Self::prepare`] + [`Self::draw`].
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
@@ -651,6 +657,7 @@ impl Renderer {
             return;
         }
         self.formats = formats;
+        self.offscreen.release(&mut self.textures);
         self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources(
             Arc::clone(self.mesh_shared.resources()),
             formats,
@@ -681,6 +688,9 @@ impl Renderer {
     /// Evaluates `scene` from `camera` and uploads every uniform, instance, vertex, texture, and
     /// shadow-slot buffer to the GPU while computing exact [`RenderStats`].
     ///
+    /// The scene's offscreen views that are due (render targets, reflection probes, mirrors) are
+    /// drawn and submitted to `queue` here, ahead of the frame they appear in.
+    ///
     /// When using your own render pass, call [`Self::encode_shadows`] on the frame encoder
     /// *before* beginning the pass and [`Self::draw`] inside it; or use [`Self::render`] /
     /// [`Self::encode`] / [`Self::encode_into`] / [`Self::render_with_composer`] for one-call
@@ -692,6 +702,7 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
     ) {
+        self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, None);
     }
 
@@ -705,7 +716,8 @@ impl Renderer {
         camera: &Camera,
         target_size: Option<[u32; 2]>,
     ) {
-        self.frame += 1;
+        // Offscreen views are drawn within the frame of the main view that follows them.
+        self.frame += u64::from(self.offscreen.pass.is_none());
         let frame = self.frame;
         self.shadow_atlas.ensure_initialized(queue);
         self.mesh_shared
@@ -755,7 +767,8 @@ impl Renderer {
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
-            if !scene.graph().world_visible(entry.node) {
+            let probe = offscreen::live_probe(scene, entry);
+            if !scene.graph().world_visible(entry.node) || self.offscreen.hides(probe) {
                 continue;
             }
             let world = world_of(entry.node);
@@ -772,6 +785,8 @@ impl Renderer {
                     entry.geometry.local_aabb(),
                 ),
             };
+            let plain = entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
+            let key = self.probed_key(entry.node, probe, key, plain);
             let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
@@ -1710,11 +1725,17 @@ impl Renderer {
                 continue;
             }
             let batch_lighting;
+            let probe_env = self.offscreen.probe_env(key);
             let lighting_ref = if batch.bevel {
                 batch_lighting = SceneLighting {
                     bevel: scene.box_bevel,
                     ..lighting.clone()
                 };
+                &batch_lighting
+            } else if probe_env.is_some() {
+                batch_lighting = lighting
+                    .clone()
+                    .with_ibl(scene.environment_intensity.max(0.0), 0.0);
                 &batch_lighting
             } else {
                 &lighting
@@ -1727,7 +1748,7 @@ impl Renderer {
                 lighting_ref,
                 shadow_view,
                 shadow_sampler,
-                ibl_env,
+                probe_env.or(ibl_env),
                 grab_view,
                 &batch.instances,
             );
@@ -2374,6 +2395,7 @@ impl Renderer {
             }
         });
         self.textures.map.retain(|_, t| fresh(t.last_used));
+        self.offscreen.evict(fresh, &mut self.textures);
         self.video_vat_cache.evict_stale(frame);
         self.material_bgs.retain(|_, b| fresh(b.last_used));
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));
@@ -2408,206 +2430,6 @@ impl Renderer {
         if let Some(vat_pass) = &mut self.vat_pass {
             vat_pass.evict_stale(frame, EVICT_AFTER_FRAMES, self.vat_state.sources.len());
         }
-    }
-
-    /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when
-    /// no light casts shadows), rendering both instanced static/LOD/morphed casters and
-    /// [`SkinnedMeshPass`] skeletal casters culled per shadow slot.
-    ///
-    /// [`Self::encode_into`] calls this automatically; when driving [`Self::prepare`] +
-    /// [`Self::draw`] yourself, call it on the frame encoder *before* beginning the render pass
-    /// that calls [`Self::draw`].
-    pub fn encode_shadows(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ActiveShadowPipe {
-            None,
-            DepthOnly,
-            Cutout(bool),
-        }
-
-        self.shadow_atlas.ensure_dummy_cleared(encoder);
-        let count = self.shadow_count;
-        if count == 0 {
-            return;
-        }
-        let Some(shadow_pass) = &self.shadow_pass else {
-            return;
-        };
-        let mut pass = self.shadow_atlas.begin_pass(encoder);
-        for slot in 0..count {
-            self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
-            if !self.shadow_draws[slot].is_empty() {
-                let slot_bg = shadow_pass.slot_bind_group(slot);
-                let mut active_pipe = ActiveShadowPipe::None;
-                for draw in &self.shadow_draws[slot] {
-                    let Some(batch) = self.batches.get(&draw.key) else {
-                        continue;
-                    };
-                    if let Some((tex, double_sided)) = draw.cutout {
-                        if active_pipe != ActiveShadowPipe::Cutout(double_sided) {
-                            shadow_pass.bind_cutout_pipeline(&mut pass, double_sided);
-                            active_pipe = ActiveShadowPipe::Cutout(double_sided);
-                        }
-                        let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
-                        batch.pass.draw_shadow_cutout(
-                            &mut pass,
-                            slot_bg,
-                            mat_bg,
-                            draw.range.clone(),
-                        );
-                    } else {
-                        if active_pipe != ActiveShadowPipe::DepthOnly {
-                            shadow_pass.bind_pipeline(&mut pass);
-                            active_pipe = ActiveShadowPipe::DepthOnly;
-                        }
-                        batch
-                            .pass
-                            .draw_shadow(&mut pass, slot_bg, draw.range.clone());
-                    }
-                }
-            }
-            if let Some(skinned_pass) = &self.skinned_pass {
-                for range in &self.skinned_shadow_draws[slot] {
-                    skinned_pass.draw_shadow_range(&mut pass, slot, range.clone());
-                }
-            }
-            if let Some(vat_pass) = &self.vat_pass {
-                for d in &self.vat_state.shadow_draws[slot] {
-                    vat_pass.draw_shadow(
-                        &mut pass,
-                        slot,
-                        d.double_sided,
-                        d.carrier,
-                        d.source_slot,
-                        d.range.clone(),
-                    );
-                }
-            }
-        }
-    }
-
-    fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, draw: &MeshDraw) {
-        let Some(batch) = self.batches.get(&draw.key) else {
-            return;
-        };
-        let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
-        batch
-            .pass
-            .draw_styled(pass, draw.pipeline, material_bg, draw.range.clone());
-    }
-
-    fn draw_lines(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[LineDraw]) {
-        if draws.is_empty() {
-            return;
-        }
-        let Some(lines) = &self.lines else {
-            return;
-        };
-        for d in draws {
-            lines.draw_range(pass, d.range.clone(), d.blend, d.depth_write);
-        }
-    }
-
-    fn draw_opaque_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for draw in &self.opaque_draws {
-            self.draw_mesh(pass, draw);
-        }
-        for draw in &self.vat_state.opaque_draws {
-            self.draw_vat(pass, draw);
-        }
-        if self.opaque_skinned_count > 0
-            && let Some(skinned_pass) = &self.skinned_pass
-        {
-            skinned_pass.draw_range(pass, 0..self.opaque_skinned_count);
-        }
-        if self.opaque_shader_count > 0
-            && let Some(shader_pass) = &self.shader_pass
-        {
-            shader_pass.draw_range(pass, 0..self.opaque_shader_count);
-        }
-        self.draw_lines(pass, &self.opaque_line_draws);
-        if self.skybox_active
-            && let Some(skybox) = &self.skybox
-        {
-            skybox.draw(pass);
-        }
-    }
-
-    fn draw_transmissive_and_transparent_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for draw in &self.transmissive_draws {
-            match draw {
-                TransmissiveDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
-                TransmissiveDraw::Vat(vat) => self.draw_vat(pass, vat),
-                TransmissiveDraw::Skinned(range) => {
-                    if let Some(skinned_pass) = &self.skinned_pass {
-                        skinned_pass.draw_range(pass, range.clone());
-                    }
-                }
-            }
-        }
-
-        for draw in &self.sorted_draws {
-            match draw {
-                SortedDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
-                SortedDraw::Vat(vat) => self.draw_vat(pass, vat),
-                SortedDraw::Skinned(range) => {
-                    if let Some(skinned_pass) = &self.skinned_pass {
-                        skinned_pass.draw_range(pass, range.clone());
-                    }
-                }
-                SortedDraw::Shader(range) => {
-                    if let Some(shader_pass) = &self.shader_pass {
-                        shader_pass.draw_range(pass, range.clone());
-                    }
-                }
-                SortedDraw::Sprite(sprite) => {
-                    if let Some(sprites) = &self.sprites {
-                        let bg = sprite
-                            .tex
-                            .and_then(|k| self.sprite_bgs.get(&k))
-                            .map(|c| &c.value);
-                        sprites.draw_range(
-                            pass,
-                            sprite.range.clone(),
-                            bg,
-                            sprite.additive,
-                            sprite.depth_write,
-                        );
-                    }
-                }
-            }
-        }
-
-        self.draw_lines(pass, &self.transparent_line_draws);
-        if let Some(points) = &self.points {
-            for draw in &self.points_draws {
-                let bg = draw
-                    .tex
-                    .and_then(|k| self.points_bgs.get(&k))
-                    .map(|c| &c.value);
-                points.draw_range(
-                    pass,
-                    draw.range.clone(),
-                    bg,
-                    draw.additive,
-                    draw.depth_write,
-                );
-            }
-        }
-        if !self.ribbon_verts.is_empty()
-            && let Some(ribbons) = &self.ribbons
-        {
-            ribbons.draw(pass, &self.camera_binding);
-        }
-    }
-
-    /// Records all prepared draws into `pass`: opaque meshes, opaque skinned meshes, opaque custom
-    /// shaders, opaque lines, and optional HDR [`SkyboxPass`], then back-to-front transmissive and
-    /// transparent draws, translucent lines, point clouds, and ribbons (call [`Self::prepare`] and
-    /// [`Self::encode_shadows`] first).
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        self.draw_opaque_phase(pass);
-        self.draw_transmissive_and_transparent_phase(pass);
     }
 
     /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass (automatically
@@ -2673,6 +2495,7 @@ impl Renderer {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
         let size = [target.width(), target.height()];
+        self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, Some(size));
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
@@ -2832,8 +2655,10 @@ impl Renderer {
     }
 }
 
+mod draw;
 mod edge_cache;
 mod lighting;
+mod offscreen;
 mod postfx;
 mod skin_cache;
 mod stats;

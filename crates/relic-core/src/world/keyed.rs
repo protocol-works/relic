@@ -140,6 +140,7 @@ impl Scene {
         self.detach_node_attachment(id);
         let _ = self.graph.remove(id);
         let _ = self.remove_outlined_node(id);
+        self.offscreen.reflectors.retain(|r| r.node != id);
         if let Some(key) = self.node_to_key.remove(&id)
             && self.key_to_node.get(&key) == Some(&id)
         {
@@ -148,9 +149,9 @@ impl Scene {
         true
     }
 
-    /// Removes every node, attachment, key binding, selection outline, ribbon, and extra light
-    /// from the scene while preserving registered [`crate::Texture2D`] slots and global lighting /
-    /// environment settings.
+    /// Removes every node, attachment, key binding, selection outline, ribbon, extra light,
+    /// render target, and cube camera from the scene while preserving registered
+    /// [`crate::Texture2D`] slots and global lighting / environment settings.
     pub fn clear(&mut self) {
         let max_morph = self
             .meshes
@@ -174,6 +175,7 @@ impl Scene {
         self.point_lights.clear();
         self.spot_lights.clear();
         self.rect_area_lights.clear();
+        self.offscreen.clear();
         self.outlined_nodes.clear();
         self.key_to_node.clear();
         self.node_to_key.clear();

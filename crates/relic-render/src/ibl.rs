@@ -184,7 +184,10 @@ struct GrabDownsampleUniforms {
     inv_src_size: [f32; 4],
 }
 
+mod convolve;
+mod probe;
 mod shaders;
+pub(crate) use probe::{CubeProbe, ProbeBaker};
 use shaders::{CUBE_CONVOLVE_WGSL, GRAB_CHAIN_WGSL, IBL_BAKE_WGSL, SKYBOX_WGSL};
 
 fn create_fullscreen_ibl_pipeline(
@@ -814,105 +817,14 @@ impl IblCache {
             label: Some("relic-ibl-equirect-src-view"),
             ..Default::default()
         });
-        let equirect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-ibl-equirect-bg"),
-            layout: &self.equirect_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Sampler(&self.equirect_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&equirect_view),
-                },
-            ],
-        });
-
-        let (prefiltered_tex, prefiltered_view) = create_cube_texture(
-            device,
-            "relic-ibl-prefiltered-cube",
-            IBL_SPECULAR_SIZE,
-            IBL_SPECULAR_MIPS,
-        );
-        let (irradiance_tex, irradiance_view) =
-            create_cube_texture(device, "relic-ibl-irradiance-cube", IBL_IRRADIANCE_SIZE, 1);
-
+        let equirect_bg = self.equirect_bind_group(device, &equirect_view);
+        let env = self.new_environment(device);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("relic-ibl-bake-encoder"),
         });
-
-        // 1) Convolve 6 faces × 6 roughness mip levels of the prefiltered specular cubemap.
-        for mip in 0..IBL_SPECULAR_MIPS {
-            for face in 0..CUBE_FACES {
-                let slot_idx = (mip * CUBE_FACES + face) as usize;
-                let dst_view = create_cube_face_mip_view(
-                    &prefiltered_tex,
-                    "relic-ibl-prefilter-face-mip",
-                    face,
-                    mip,
-                );
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-ibl-prefilter-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &dst_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.prefilter_pipeline);
-                pass.set_bind_group(0, &self.slot_bgs[slot_idx], &[]);
-                pass.set_bind_group(1, &equirect_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
-
-        // 2) Convolve 6 faces of the diffuse cosine irradiance cubemap.
-        let irr_base_slot = (IBL_SPECULAR_MIPS * CUBE_FACES) as usize;
-        for face in 0..CUBE_FACES {
-            let slot_idx = irr_base_slot + (face as usize);
-            let dst_view =
-                create_cube_face_mip_view(&irradiance_tex, "relic-ibl-irradiance-face", face, 0);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-ibl-irradiance-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.irradiance_pipeline);
-            pass.set_bind_group(0, &self.slot_bgs[slot_idx], &[]);
-            pass.set_bind_group(1, &equirect_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
+        self.encode_convolution(&mut encoder, &equirect_bg, &env);
         queue.submit([encoder.finish()]);
-
-        IblEnvironment {
-            _prefiltered_tex: prefiltered_tex,
-            prefiltered_view,
-            _irradiance_tex: irradiance_tex,
-            irradiance_view,
-            brdf_lut_view: self.brdf_lut_view.clone(),
-            sampler: self.sampler.clone(),
-        }
+        env
     }
 }
 
@@ -1081,7 +993,9 @@ impl SkyboxPass {
         environment: &IblEnvironment,
         params: SkyboxParams,
     ) {
-        let inv_vp = camera.view_proj().inverse();
+        // A clip plane skews depth, and the shader finds each pixel's ray between the near and
+        // far planes: take them from the plain frustum.
+        let inv_vp = camera.unclipped_view_proj().inverse();
         let u = SkyboxUniforms {
             inv_view_proj: inv_vp.to_cols_array_2d(),
             params: [

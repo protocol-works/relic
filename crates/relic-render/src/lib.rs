@@ -62,6 +62,7 @@ pub mod line;
 pub mod mesh;
 pub mod points;
 pub mod post;
+pub mod reflector;
 pub mod renderer;
 pub mod ribbon;
 pub mod shader_pass;
@@ -104,6 +105,7 @@ pub use post::{
     OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig, SmaaConfig,
     SsaoConfig, SsrConfig, SsrSurfacePipeline, ToneMapping,
 };
+pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};

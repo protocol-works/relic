@@ -631,6 +631,7 @@ impl ViewportPool {
                 .compressed_textures
                 .saturating_add(s.compressed_textures);
             total.texture_bytes = total.texture_bytes.saturating_add(s.texture_bytes);
+            total.offscreen_views = total.offscreen_views.saturating_add(s.offscreen_views);
         }
         total
     }

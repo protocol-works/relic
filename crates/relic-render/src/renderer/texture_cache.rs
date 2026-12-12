@@ -16,10 +16,16 @@ use crate::texture::{GpuTexture2D, MipGenerator};
 /// compiled the first time a mipmapped texture is uploaded. Like the renderer's other lazily
 /// created passes, the generator belongs to one renderer, so each viewport of a pool compiles its
 /// own on first use.
+///
+/// Offscreen render targets live beside the uploads under keys of their own: a [`TextureId`]
+/// bound with [`Self::bind_target`] resolves to its target instead of the scene texture.
 #[derive(Debug, Default)]
 pub(super) struct TextureCache {
     pub(super) map: HashMap<u64, Cached<GpuTexture2D>>,
     mips: MipGenerator,
+    targets: HashMap<u64, GpuTexture2D>,
+    bound_targets: HashMap<TextureId, u64>,
+    hidden_target: Option<u64>,
 }
 
 impl TextureCache {
@@ -32,7 +38,16 @@ impl TextureCache {
         id: Option<TextureId>,
         frame: u64,
     ) -> Option<u64> {
-        let tex = scene.texture(id?)?;
+        let id = id?;
+        // A target is never sampled by the view being rendered into it; that view, like one
+        // drawn before the target exists, reads the scene's placeholder texel instead.
+        if let Some(&key) = self.bound_targets.get(&id)
+            && self.hidden_target != Some(key)
+            && self.targets.contains_key(&key)
+        {
+            return Some(key);
+        }
+        let tex = scene.texture(id)?;
         let key = tex.content_id();
         let mips = &self.mips;
         let entry = self.map.entry(key).or_insert_with(|| {
@@ -44,6 +59,36 @@ impl TextureCache {
     }
 
     pub(super) fn get(&self, key: Option<u64>) -> Option<&GpuTexture2D> {
-        self.map.get(&key?).map(|c| &c.value)
+        let key = key?;
+        match self.map.get(&key) {
+            Some(cached) => Some(&cached.value),
+            None => self.targets.get(&key),
+        }
+    }
+
+    /// Registers the color texture of an offscreen render target under `key`.
+    pub(super) fn insert_target(&mut self, key: u64, texture: GpuTexture2D) {
+        self.targets.insert(key, texture);
+    }
+
+    /// Forgets the render target registered under `key`.
+    pub(super) fn remove_target(&mut self, key: u64) {
+        self.targets.remove(&key);
+    }
+
+    /// Forgets which scene textures stand for render targets (the bindings of the last frame).
+    pub(super) fn unbind_targets(&mut self) {
+        self.bound_targets.clear();
+    }
+
+    /// Makes scene texture `id` resolve to the render target registered under `key`.
+    pub(super) fn bind_target(&mut self, id: TextureId, key: u64) {
+        self.bound_targets.insert(id, key);
+    }
+
+    /// Hides the target under `key` from [`Self::resolve`] while a view is rendered into it
+    /// (`None` shows every target again).
+    pub(super) fn hide_target(&mut self, key: Option<u64>) {
+        self.hidden_target = key;
     }
 }

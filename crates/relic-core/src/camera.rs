@@ -46,6 +46,9 @@ pub struct Camera {
     pub up: Vec3,
     /// Projection parameters.
     pub projection: Projection,
+    /// Optional world-space clip plane `(normal, d)` that replaces the near plane: only points
+    /// with `normal · p + d >= 0` are drawn (see [`Self::with_clip_plane`]).
+    pub clip_plane: Option<Vec4>,
 }
 
 impl Camera {
@@ -69,6 +72,7 @@ impl Camera {
                 near,
                 far,
             },
+            clip_plane: None,
         }
     }
 
@@ -92,6 +96,7 @@ impl Camera {
                 near,
                 far,
             },
+            clip_plane: None,
         }
     }
 
@@ -124,6 +129,18 @@ impl Camera {
         self
     }
 
+    /// Clips everything behind the world-space plane `(normal, d)`, keeping points with
+    /// `normal · p + d >= 0`, by skewing the projection so its near plane lies on that plane
+    /// (oblique near-plane clipping). Planar mirrors use it to hide what is behind the mirror.
+    ///
+    /// The plane takes effect only while the eye is behind it; otherwise, and for `None`, the
+    /// projection is the ordinary one. Depth is no longer linear in view distance while clipped.
+    #[must_use]
+    pub fn with_clip_plane(mut self, plane: Option<Vec4>) -> Self {
+        self.clip_plane = plane;
+        self
+    }
+
     /// Unit forward vector (`target - eye`).
     pub fn forward(&self) -> Vec3 {
         (self.target - self.eye).normalize_or(Vec3::NEG_Z)
@@ -134,8 +151,25 @@ impl Camera {
         look_at_mat4(self.eye, self.target, self.up)
     }
 
-    /// View → clip matrix (depth `0..=1`).
+    /// View → clip matrix (depth `0..=1`), with its near plane moved onto
+    /// [`Self::clip_plane`] when one is set.
     pub fn proj_matrix(&self) -> Mat4 {
+        let proj = self.unclipped_proj_matrix();
+        match self.clip_plane {
+            Some(plane) => oblique_projection(proj, self.view_matrix(), plane),
+            None => proj,
+        }
+    }
+
+    /// World → clip matrix ignoring [`Self::clip_plane`]. A clip plane skews clip depth, so
+    /// anything that unprojects the near and far planes or slices the frustum by depth uses this.
+    pub fn unclipped_view_proj(&self) -> Mat4 {
+        self.unclipped_proj_matrix() * self.view_matrix()
+    }
+
+    /// View → clip matrix (depth `0..=1`) ignoring [`Self::clip_plane`]: the full view frustum,
+    /// which is what culling tests against.
+    pub fn unclipped_proj_matrix(&self) -> Mat4 {
         match self.projection {
             Projection::Perspective {
                 fov_y_rad,
@@ -193,6 +227,31 @@ impl Camera {
         let far = far_h.truncate() / far_h.w;
         Ray::new(near, far - near)
     }
+}
+
+/// Skews `proj` so that its near plane coincides with the world-space plane `(normal, d)`
+/// (Lengyel's oblique near-plane clipping for a `0..=1` depth range). Returns `proj` unchanged
+/// when the eye is not strictly behind the plane or the result would be degenerate.
+fn oblique_projection(proj: Mat4, view: Mat4, world_plane: Vec4) -> Mat4 {
+    let plane = view.inverse().transpose() * world_plane;
+    if !plane.is_finite() || plane.w >= 0.0 {
+        return proj;
+    }
+    let inv_proj = proj.inverse();
+    let clip_plane = inv_proj.transpose() * plane;
+    // The frustum corner farthest along the plane normal: the far plane is kept through it.
+    let corner = inv_proj * Vec4::new(clip_plane.x.signum(), clip_plane.y.signum(), 1.0, 1.0);
+    let reach = plane.dot(corner);
+    if !reach.is_finite() || reach.abs() < 1e-9 {
+        return proj;
+    }
+    let row = plane * (proj.row(3).dot(corner) / reach);
+    let mut out = proj;
+    out.x_axis.z = row.x;
+    out.y_axis.z = row.y;
+    out.z_axis.z = row.z;
+    out.w_axis.z = row.w;
+    out
 }
 
 impl AsRef<Camera> for Camera {

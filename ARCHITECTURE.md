@@ -67,6 +67,24 @@ batch per parameter set; custom `MeshData` batches per `Arc`. Textures upload on
 resources unused for a bounded number of frames are evicted. `RenderStats` reports what each frame
 drew.
 
+Before the main view, the renderer draws the scene's offscreen views that are due. Each is a
+complete frame of its own, submitted ahead of the main one and never read back:
+
+- a `RenderTarget` draws another camera of the same scene, or a scene of its own through a nested
+  renderer (to a bounded depth), into a texture any material map can show;
+- a `CubeCamera` draws six faces from a point and convolves them into a local environment that
+  lights the meshes bound to it instead of the scene's;
+- each visible `Reflector` draws the scene from the camera reflected in its plane, with an oblique
+  near plane so nothing behind the mirror shows, into a mip pyramid the mirror samples by
+  roughness.
+
+A `RefreshPolicy` decides how often a target or probe is redrawn, and a probe is captured only
+while a mesh is bound to it. View state is kept per scene, and released when the view is removed
+from the scene or has gone unused for the eviction horizon. Offscreen views shade without light
+culling and do not draw mirrors. A target reads as black inside its own view and sees other
+targets as they were last drawn, so two targets that film each other trail by a frame per
+bounce instead of recursing within one.
+
 The frame then records four phases:
 
 1. **Shadows.** Up to `MAX_SHADOW_MAPS` tiles in one depth atlas: cascaded directional shadows with

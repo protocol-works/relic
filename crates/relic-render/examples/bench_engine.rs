@@ -10,6 +10,8 @@
 //! 2. **128-Light PBR Grid + CSM/Point Shadows + PostFX (`2560×1440` 4× MSAA)**: `196` instanced
 //!    PBR & physical materials under `128` dynamic lights (`3`-cascade CSM directional + `6`-face
 //!    omnidirectional point shadow + `126` local-range point/spot lights) + HDR PostFX.
+//!    Its 3-light variant is repeated with a ground mirror, a render target and a per-frame
+//!    reflection probe, to price each kind of offscreen view.
 //! 3. **250,000 `PointsPass` Particle Cloud + PostFX (`2560×1440` 4× MSAA)**: `250,000` instanced
 //!    anti-aliased 3D soft-disc particles rendered into `4×` MSAA HDR + PostFX.
 //! 4. **WebGPU Compute (`1,048,576` `GpuParticleSystem` + `48×32` PBD `GpuSpringCloth`)**: both
@@ -32,10 +34,10 @@ use glam::Vec2;
 use glam::{Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, CylinderGeometry, DirectionalLight, EnvironmentConfig,
-    EnvironmentMap, GaussianSplat, GaussianSplatCloud, Mesh, MeshData, NodeId, PerspectiveCamera,
-    PhysicalMaterial, PlaneGeometry, PointLight, Ray, Scene, SphereGeometry, SpotLight,
-    StandardMaterial, TorusGeometry, Vertex,
+    AmbientLight, BoxGeometry, Camera, CubeCamera, CylinderGeometry, DirectionalLight,
+    EnvironmentConfig, EnvironmentMap, GaussianSplat, GaussianSplatCloud, Mesh, MeshData, NodeId,
+    PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PointLight, Ray, Reflector, RefreshPolicy,
+    RenderTarget, Scene, SphereGeometry, SpotLight, StandardMaterial, TorusGeometry, Vertex,
 };
 use relic_physics::{
     ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
@@ -229,6 +231,69 @@ fn bench_pbr_frame(
     light_culling: bool,
 ) -> Result<Stats, Box<dyn Error>> {
     let (scene, camera, _outlined) = build_synthetic_128_light_pbr_scene(ranged_lights);
+    bench_scene_frame(gpu, target, &scene, &camera, light_culling)
+}
+
+/// Offscreen views a benchmark frame can carry on top of the 3-light PBR frame.
+#[derive(Clone, Copy)]
+enum OffscreenLoad {
+    /// A ground mirror: one extra view of the scene at the main view's size.
+    Mirror,
+    /// A `1024×1024` render target shown on a screen, redrawn every frame.
+    Target,
+    /// A `256` px cube-camera probe lighting one sphere, re-captured every frame.
+    Probe,
+}
+
+/// The 3-light PBR + PostFX frame with one kind of offscreen view added.
+fn bench_offscreen_frame(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+    load: OffscreenLoad,
+) -> Result<Stats, Box<dyn Error>> {
+    let (mut scene, camera, _outlined) = build_synthetic_128_light_pbr_scene(0);
+    match load {
+        OffscreenLoad::Mirror => {
+            scene.add_reflector(Reflector::new(40.0, 40.0).with_position(Vec3::Y * 0.05));
+        }
+        OffscreenLoad::Target => {
+            let view = scene.add_render_target(RenderTarget::new(1024, 1024, camera));
+            scene.add_mesh(
+                Mesh::new(
+                    BoxGeometry::new(3.0, 3.0, 0.1),
+                    StandardMaterial::from_hex(0xffffff).with_emissive_map(view.texture()),
+                )
+                .with_position(Vec3::Y * 6.0),
+            );
+        }
+        OffscreenLoad::Probe => {
+            let at = Vec3::Y * 6.0;
+            let probe = scene.add_cube_camera(
+                CubeCamera::new(at)
+                    .with_resolution(256)
+                    .with_refresh(RefreshPolicy::EveryFrame),
+            );
+            scene.add_mesh(
+                Mesh::new(
+                    SphereGeometry::new(1.0, 48),
+                    StandardMaterial::metal_hex(0xffffff, 0.05),
+                )
+                .with_position(at)
+                .with_env_probe(probe),
+            );
+        }
+    }
+    bench_scene_frame(gpu, target, &scene, &camera, true)
+}
+
+/// Median frame time of `scene` through the renderer and the benchmark's PostFX chain.
+fn bench_scene_frame(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+    scene: &Scene,
+    camera: &Camera,
+    light_culling: bool,
+) -> Result<Stats, Box<dyn Error>> {
     let mut renderer = Renderer::new(&gpu.device, target.formats());
     renderer.set_light_culling(light_culling);
     let mut composer = EffectComposer::with_config(
@@ -251,8 +316,8 @@ fn bench_pbr_frame(
             &gpu.device,
             &gpu.queue,
             &mut enc,
-            &scene,
-            &camera,
+            scene,
+            camera,
             target,
         );
         gpu.queue.submit([enc.finish()]);
@@ -978,6 +1043,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "   └─ Same frame with 3 lights, 2 of them culled   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 few_ms.median, few_ms.mean, few_ms.p90
             );
+            for (label, load) in [
+                (
+                    "with a ground mirror (1 view)       ",
+                    OffscreenLoad::Mirror,
+                ),
+                (
+                    "with a 1024² render target (1 view) ",
+                    OffscreenLoad::Target,
+                ),
+                ("with a 256 px probe (6 views/frame) ", OffscreenLoad::Probe),
+            ] {
+                let ms = bench_offscreen_frame(&gpu, &target, load)?;
+                println!(
+                    "      · 3 lights {label}: median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                    ms.median, ms.mean, ms.p90
+                );
+            }
 
             let points_ms = bench_250k_points_pass(&gpu, &target)?;
             println!(

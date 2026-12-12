@@ -91,10 +91,11 @@ impl Frustum {
         }
     }
 
-    /// Extracts the world-space view frustum of `camera` (`Self::from_view_proj(camera.view_proj())`).
+    /// Extracts the world-space view frustum of `camera`. A [`Camera::clip_plane`] is ignored,
+    /// so the frustum stays the full, conservative one.
     #[inline]
     pub fn from_camera(camera: &Camera) -> Self {
-        Self::from_view_proj(camera.view_proj())
+        Self::from_view_proj(camera.unclipped_view_proj())
     }
 
     /// Returns `true` when `p` lies inside or on the boundary of all 6 frustum planes.
@@ -329,5 +330,24 @@ mod tests {
         assert!(frustum.intersects_local_aabb(local, world));
         let offscreen_world = Mat4::from_translation(Vec3::new(200.0, 0.0, 0.0)) * world;
         assert!(!frustum.intersects_local_aabb(local, offscreen_world));
+    }
+
+    #[test]
+    fn a_clip_plane_does_not_change_what_a_camera_culls() {
+        let camera = crate::camera::PerspectiveCamera::new(0.8, 1.5, 0.1, 80.0)
+            .look_at(
+                glam::Vec3::new(1.0, 2.0, 5.0),
+                glam::Vec3::new(0.0, 0.5, 0.0),
+            )
+            .into_camera();
+        let mirrored =
+            crate::offscreen::mirror_camera(&camera, glam::Vec3::ZERO, glam::Vec3::Y, 0.0)
+                .expect("camera above the mirror");
+        assert!(mirrored.clip_plane.is_some());
+        assert_ne!(mirrored.proj_matrix(), mirrored.unclipped_proj_matrix());
+        assert_eq!(
+            Frustum::from_camera(&mirrored),
+            Frustum::from_camera(&mirrored.with_clip_plane(None)),
+        );
     }
 }

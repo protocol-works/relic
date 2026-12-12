@@ -101,6 +101,9 @@ pub struct StandardMaterial {
     /// `[minimum, maximum]` film thickness in nanometres (default `[100.0, 400.0]`). Without a
     /// thickness map the film is [`Self::iridescence_thickness`] thick everywhere.
     pub iridescence_thickness_range: [f32; 2],
+    /// Draws only the shadows falling on the surface (see [`crate::ShadowMaterial`], which is
+    /// the way to set this up).
+    pub shadow_catcher: bool,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -161,6 +164,7 @@ impl StandardMaterial {
             iridescence: 0.0,
             iridescence_ior: 1.3,
             iridescence_thickness_range: [100.0, 400.0],
+            shadow_catcher: false,
         }
     }
 

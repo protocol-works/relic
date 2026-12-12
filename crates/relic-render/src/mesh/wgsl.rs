@@ -482,6 +482,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+    // Light left after every shadow that falls here; a shadow catcher draws its complement.
+    var shadow_mask = 1.0;
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -584,6 +586,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                             spot_shadow.w,
                         );
                     }
+                    shadow_mask *= shadow;
                     if shadow <= 0.0 {
                         continue;
                     }
@@ -622,6 +625,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                         l,
                         spot_shadow.w,
                     );
+                    shadow_mask *= shadow;
                     if shadow <= 0.0 {
                         continue;
                     }
@@ -667,6 +671,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                         l,
                         spot_shadow.w,
                     );
+                    shadow_mask *= shadow;
                     if shadow <= 0.0 {
                         continue;
                     }
@@ -809,12 +814,17 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
     }
 
     var rgb = shaded;
+    var fog = 0.0;
     let fog_near = u.env_params.w;
     let fog_range = u.counts.w;
     if fog_range > 0.0001 && in.emissive_fog_shadow_ao.y > 0.5 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
-        let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
+        fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         rgb = mix(shaded, u.fog_color.rgb, fog);
+    }
+    if in.emissive_fog_shadow_ao.z >= 1.5 {
+        // Shadow catcher: its colour where light is blocked, fading out with the fog.
+        return vec4<f32>(in.color_metallic.rgb, (1.0 - shadow_mask) * alpha * (1.0 - fog));
     }
     return vec4<f32>(rgb, alpha);
 }

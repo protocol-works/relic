@@ -9,6 +9,9 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   refraction. `RenderStats` reports each frame.
 - **`EmbeddedViewport` and `ViewportPool`:** offscreen 3D viewports that blit into a host's own
   render pass with no pixel readback, for windows and UI compositors.
+- **Offscreen views:** `RenderTarget`s shown as material maps, planar `Reflector` mirrors with
+  roughness blur, and `CubeCamera` reflection probes, drawn ahead of the main view with no
+  readback and released when idle. `ShadowMaterial` catchers show only the shadow cast on them.
 - **Shadows:** one PCF atlas for cascaded directional, spot and six-face point-light shadows,
   including alpha-cutout casters.
 - **Environment:** `IblCache` image-based lighting and a blurrable `SkyboxPass`.
