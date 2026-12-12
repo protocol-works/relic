@@ -69,7 +69,8 @@ pub struct StandardMaterial {
     pub transmission: f32,
     /// Dielectric index of refraction in `1.0..=2.5` (default `1.5`; `F0 = ((ior - 1.0) / (ior + 1.0))^2`).
     pub ior: f32,
-    /// World/screen refraction offset thickness (`>= 0.0`, default `0.5`).
+    /// Depth of the refractive volume in the units of the mesh's node (`>= 0.0`, default `0.5`):
+    /// the renderer multiplies it by the node's world scale, so a scaled model keeps its look.
     pub thickness: f32,
     /// Cloth/velvet retro-reflective grazing sheen intensity in `0.0..=1.0` (`0.0` = none).
     pub sheen: f32,

@@ -32,17 +32,29 @@ pub(crate) fn pack_iridescence(iridescence: f32, ior: f32, thickness_nm: f32) ->
     ]
 }
 
+/// Factor that carries a length authored in a node's local space into world space: the mean
+/// magnitude of the node's world scale axes, or `1.0` when that is not finite.
+pub(crate) fn volume_scale(node_scale: Vec3) -> f32 {
+    let mean = node_scale.abs().element_sum() / 3.0;
+    if mean.is_finite() { mean } else { 1.0 }
+}
+
 impl InstanceData {
     /// The instance the renderer draws for a mesh with material `m` at the given world
     /// transform: every material parameter the lit shader reads.
+    ///
+    /// `node_scale` is the world scale of the mesh's node and `geom_scale` the size its geometry
+    /// adds on top. The material's `thickness` is a length in the node's space, so it grows with
+    /// `node_scale` alone: refraction and volume absorption then follow a scaled model.
     pub(crate) fn for_material(
         m: &StandardMaterial,
         receive_shadow: bool,
         pos: Vec3,
-        scale: Vec3,
+        (node_scale, geom_scale): (Vec3, Vec3),
         rot: Quat,
     ) -> Self {
-        Self::new(pos, scale, rot, m.color)
+        let thickness = m.thickness * volume_scale(node_scale);
+        Self::new(pos, node_scale * geom_scale, rot, m.color)
             .with_material(*m)
             .with_opacity(m.opacity)
             .with_normal_scale(if m.normal_map.is_some() {
@@ -53,7 +65,7 @@ impl InstanceData {
             .with_uv_transform(m.uv_scale, m.uv_offset)
             .with_receive_shadow(receive_shadow)
             .with_clearcoat(m.clearcoat, m.clearcoat_roughness)
-            .with_transmission(m.transmission, m.ior, m.thickness)
+            .with_transmission(m.transmission, m.ior, thickness)
             .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
             .with_ao_intensity(m.ao_intensity)
             .with_alpha_cutoff(m.alpha_cutoff)
@@ -109,6 +121,27 @@ mod tests {
         let plain = instance();
         assert_eq!(plain.volume_iridescence, [0.0; 4]);
         assert_eq!(&plain.aniso_film[..2], &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn thickness_follows_the_node_scale_but_not_the_geometry_size() {
+        let glass = StandardMaterial::tinted_glass(0x2fd0a0, 0.5);
+        let at = |node: Vec3, geom: Vec3| {
+            InstanceData::for_material(&glass, true, Vec3::ZERO, (node, geom), Quat::IDENTITY)
+        };
+        let plain = at(Vec3::ONE, Vec3::ONE);
+        assert_eq!(plain.shadow_flags[3], 0.5);
+        // A model authored in centimetres under a 0.01 node keeps its absorption depth.
+        let centimetres = at(Vec3::splat(0.01), Vec3::ONE);
+        assert!((centimetres.shadow_flags[3] - 0.005).abs() < 1e-7);
+        // A mirrored or stretched node uses the mean axis magnitude.
+        let stretched = at(Vec3::new(-2.0, 1.0, 3.0), Vec3::ONE);
+        assert!((stretched.shadow_flags[3] - 1.0).abs() < 1e-6);
+        // The size of a box or sphere primitive is not a node scale.
+        let big_box = at(Vec3::ONE, Vec3::new(4.0, 4.0, 4.0));
+        assert_eq!(big_box.shadow_flags[3], 0.5);
+        assert_eq!(big_box.volume_iridescence, plain.volume_iridescence);
+        assert_eq!(volume_scale(Vec3::splat(f32::NAN)), 1.0);
     }
 
     #[test]

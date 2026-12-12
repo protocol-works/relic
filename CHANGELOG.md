@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StandardMaterial`, `ImportedMaterial`, `InstanceData` and `SkinnedDrawUniforms` have new public
   fields for the lobes above; code building one with a struct literal must add them or start from
   a constructor and the `with_*` builders. Instance records are larger.
+- `StandardMaterial::thickness` is now a length in the mesh node's space: static, LOD and
+  vertex-animated meshes multiply it by the mean of the node's world scale axes, so refraction and
+  absorption follow a scaled model (as glTF defines `thicknessFactor`). Transmissive meshes under
+  a scaled node refract differently than before; skinned meshes still use it unscaled.
 - The extra shader inputs cost about 3% on light-heavy frames even with every lobe at its
   default. `bench_engine` "128-Light PBR Grid" (2560x1440, 4x MSAA, Apple M5, paired runs of 100
   frames): median `26.6` to `27.5` ms/frame; with culling off `39.2` to `40.2`; with three lights

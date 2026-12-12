@@ -796,7 +796,7 @@ impl Renderer {
                         &entry.material,
                         entry.receive_shadow,
                         world_pos,
-                        world_scale * geom_scale,
+                        (world_scale, geom_scale),
                         world_rot,
                     );
                     let cutout = entry.material.is_alpha_masked().then(|| {
@@ -874,7 +874,7 @@ impl Renderer {
                 material,
                 entry.receive_shadow,
                 world_pos,
-                world_scale * geom_scale,
+                (world_scale, geom_scale),
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
@@ -959,7 +959,7 @@ impl Renderer {
                         &lod.material,
                         lod.receive_shadow,
                         w_pos,
-                        world_scale * geom_scale,
+                        (world_scale, geom_scale),
                         world_rot,
                     );
                     let cutout = lod.material.is_alpha_masked().then(|| {
@@ -997,7 +997,7 @@ impl Renderer {
                 material,
                 lod.receive_shadow,
                 w_pos,
-                world_scale * geom_scale,
+                (world_scale, geom_scale),
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);

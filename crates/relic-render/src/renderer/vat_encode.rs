@@ -397,7 +397,7 @@ impl Renderer {
                         &entry.material,
                         entry.receive_shadow,
                         world_pos,
-                        world_scale,
+                        (world_scale, glam::Vec3::ONE),
                         world_rot,
                     );
                     let double_sided = entry.is_double_sided();
@@ -444,7 +444,7 @@ impl Renderer {
                 &entry.material,
                 entry.receive_shadow,
                 world_pos,
-                world_scale,
+                (world_scale, glam::Vec3::ONE),
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, &entry.material, frame);
