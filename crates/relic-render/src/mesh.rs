@@ -1030,7 +1030,7 @@ impl InstancedMeshPass {
             index_count: mesh.indices.len() as u32,
             lightmap_uv_buf: mesh
                 .has_lightmap_uvs()
-                .then(|| lightmap_uv::create_buffer(device, mesh)),
+                .then(|| lightmap_uv::create_buffer(device, mesh, vertex_capacity)),
             instance_buf,
             uniform_buf,
             default_scene_bg: OnceLock::new(),
@@ -1103,7 +1103,6 @@ impl InstancedMeshPass {
                 })
                 .collect()
         };
-        lightmap_uv::sync(&mut self.lightmap_uv_buf, device, queue, mesh);
         if gpu_verts.len() <= self.vertex_capacity && mesh.indices.len() as u32 == self.index_count
         {
             queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&gpu_verts));
@@ -1126,6 +1125,8 @@ impl InstancedMeshPass {
             });
             self.index_count = mesh.indices.len() as u32;
         }
+        let capacity = self.vertex_capacity;
+        lightmap_uv::sync(&mut self.lightmap_uv_buf, device, queue, mesh, capacity);
     }
 
     /// Gives the pass a lightmap UV stream for `mesh` (the mesh this pass draws) if it has none
@@ -1133,7 +1134,8 @@ impl InstancedMeshPass {
     /// through its first UV set.
     pub(crate) fn ensure_lightmap_uvs(&mut self, device: &wgpu::Device, mesh: &MeshData) {
         if self.lightmap_uv_buf.is_none() {
-            self.lightmap_uv_buf = Some(lightmap_uv::create_buffer(device, mesh));
+            let capacity = self.vertex_capacity;
+            self.lightmap_uv_buf = Some(lightmap_uv::create_buffer(device, mesh, capacity));
         }
     }
 

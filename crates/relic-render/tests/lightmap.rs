@@ -361,6 +361,32 @@ fn morphing_a_lightmapped_mesh_keeps_its_second_uv_set() {
 }
 
 #[test]
+fn morphing_a_lightmapped_mesh_without_a_second_uv_set_reads_its_first() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let cam = camera();
+
+    let mut scene = dark_scene();
+    let map = red_green_lightmap(&mut scene);
+    // No second UV set: the floor's own UVs put its left half in red and its right in green.
+    let slide = MorphTarget::new("slide", vec![[0.0, 0.0, 0.2]; 4]);
+    let node = scene.add_mesh(
+        floor(Geometry::custom(plane_mesh(2.0, 2.0)))
+            .with_morph_targets(vec![slide], vec![0.5])
+            .with_lightmap(Lightmap::new(map)),
+    );
+
+    // Every weight rewrites the lightmap UV stream; it must be refilled from the first UV set,
+    // or the whole floor would read the one texel at the origin.
+    for weight in [0.5, 1.0, 0.25] {
+        assert!(scene.set_morph_weights(node, &[weight]));
+        let frame = render(&gpu, &mut renderer, &scene, &cam);
+        assert_mostly(frame.at(&cam, -0.5, 0.0), 0, "left half, first UV set");
+        assert_mostly(frame.at(&cam, 0.5, 0.0), 1, "right half, first UV set");
+    }
+}
+
+#[test]
 fn lightmap_stream_follows_a_mesh_that_shrinks_and_grows_again() {
     let Some(gpu) = gpu() else { return };
     let formats = TargetFormats::default();
