@@ -48,18 +48,41 @@ fn default_font() -> Option<relic::core::Font> {
     relic::core::Font::from_bytes(bytes).ok()
 }
 
-/// The narrowest aspect the scenes' home cameras are framed for.
-const FRAMED_ASPECT: f32 = 1.6;
+/// The widest vertical field of view [`portrait_fit`] opens the lens to, in radians.
+const MAX_PORTRAIT_FOV: f32 = 1.55;
 
-/// Dollies `camera` back from its target in a window narrower than [`FRAMED_ASPECT`], by as
-/// much as the view lost in width, so what a wide window shows side to side a phone held
-/// upright shows too. The lens stays the same: only the distance grows.
-pub(crate) fn portrait_fit(mut camera: Camera, aspect: f32) -> Camera {
-    // The orbit rig's far plane is twenty times its distance, which leaves room for the pull.
-    if aspect.is_finite() && aspect > 0.0 && aspect < FRAMED_ASPECT {
-        let pull = FRAMED_ASPECT / aspect;
-        camera.eye = camera.target + (camera.eye - camera.target) * pull;
+/// The furthest [`portrait_fit`] backs the camera away, as a multiple of its distance.
+const MAX_PORTRAIT_PULL: f32 = 1.15;
+
+/// The narrowest window `scene`'s home camera shows whole: a scene laid out in a row needs
+/// more width than one gathered around its centre.
+const fn framed_aspect(scene: SceneKind) -> f32 {
+    match scene {
+        SceneKind::Sculpture | SceneKind::Materials | SceneKind::Feature(_) => 1.65,
+        _ => 1.2,
     }
+}
+
+/// Fits `camera` to a window narrower than `framed` (width / height), so what a wide window
+/// shows side to side a phone held upright shows too.
+///
+/// It widens the lens, up to [`MAX_PORTRAIT_FOV`], and backs away only for what is left, and
+/// then by no more than [`MAX_PORTRAIT_PULL`]. Distance is the wrong tool here: the scenes fade
+/// into distance fog, some to black, well inside the distance a phone would need.
+pub(crate) fn portrait_fit(mut camera: Camera, aspect: f32, framed: f32) -> Camera {
+    if !(aspect.is_finite() && aspect > 0.0 && aspect < framed) {
+        return camera;
+    }
+    let mut left = framed / aspect;
+    if let Projection::Perspective { fov_y_rad, .. } = &mut camera.projection {
+        let before = (*fov_y_rad * 0.5).tan();
+        let limit = (MAX_PORTRAIT_FOV * 0.5).tan().max(before);
+        let after = (before * left).min(limit);
+        *fov_y_rad = 2.0 * after.atan();
+        left *= before / after;
+    }
+    let pull = left.min(MAX_PORTRAIT_PULL);
+    camera.eye = camera.target + (camera.eye - camera.target) * pull;
     camera
 }
 
@@ -197,7 +220,7 @@ impl AppState {
         {
             return camera;
         }
-        portrait_fit(self.rig.camera(aspect), aspect)
+        portrait_fit(self.rig.camera(aspect), aspect, framed_aspect(self.scene))
     }
 
     /// Offers `gesture` to the active feature scene. Returns whether it was consumed.

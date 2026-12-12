@@ -2841,10 +2841,7 @@ fn build_relic_config() -> RelicConfig<AppState> {
             let dt = frame.dt();
             state.step(dt);
             // After the step, which may have stepped the automatic preset down.
-            let settings = *state.quality.settings();
-            let pool = frame.pool_mut();
-            pool.set_render_scale(settings.render_scale);
-            if pool.set_samples(settings.samples()) {
+            if state.quality.settings().apply_to(frame.pool_mut()) {
                 compute.borrow_mut().reset();
                 splats.borrow_mut().reset();
             }
@@ -2856,6 +2853,9 @@ fn build_relic_config() -> RelicConfig<AppState> {
             }
 
             let Some((px_w, px_h)) = frame.slot_render_size(RELIC_SLOT) else {
+                // Not laid out yet, so nothing was drawn: ask for the frame that will be, or a
+                // scene at rest would leave its first, empty frame on screen until an input.
+                frame.set_animating(true);
                 return;
             };
             let aspect = px_w.clamp(64, 3840) as f32 / px_h.clamp(64, 2160).max(1) as f32;
