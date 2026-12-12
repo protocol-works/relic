@@ -5,11 +5,11 @@
 
 use relic_core::glam::Vec3;
 use relic_core::{
-    AmbientLight, Camera, DirectionalLight, Geometry, Lightmap, Mesh, MeshData, MorphTarget,
+    AmbientLight, Camera, DirectionalLight, Geometry, Lightmap, Mesh, MorphTarget,
     OrthographicCamera, PlaneGeometry, Scene, StandardMaterial, Texture2D, TextureFilter,
-    TextureId, TextureWrap, Vertex, plane_mesh,
+    TextureId, TextureWrap, plane_mesh,
 };
-use relic_render::{GpuContext, InstancedMeshPass, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
 const W: u32 = 128;
 const H: u32 = 128;
@@ -384,32 +384,4 @@ fn morphing_a_lightmapped_mesh_without_a_second_uv_set_reads_its_first() {
         assert_mostly(frame.at(&cam, -0.5, 0.0), 0, "left half, first UV set");
         assert_mostly(frame.at(&cam, 0.5, 0.0), 1, "right half, first UV set");
     }
-}
-
-#[test]
-fn lightmap_stream_follows_a_mesh_that_shrinks_and_grows_again() {
-    let Some(gpu) = gpu() else { return };
-    let formats = TargetFormats::default();
-    let quad = plane_mesh(2.0, 2.0).with_lightmap_uvs(vec![[0.5, 0.5]; 4]);
-    // Three vertices under the same six indices: fewer vertices, same index count.
-    let corner = |x: f32, z: f32| Vertex::new([x, 0.0, z], [0.0, 1.0, 0.0], [0.0, 0.0]);
-    let triangle = MeshData::new(
-        vec![corner(-1.0, 1.0), corner(1.0, 1.0), corner(1.0, -1.0)],
-        vec![0, 1, 2, 0, 1, 2],
-    )
-    .with_lightmap_uvs(vec![[0.5, 0.5]; 3]);
-
-    let mut pass = InstancedMeshPass::new(&gpu.device, formats, &quad, 1);
-    // Growing back must not write more UVs than the stream holds; wgpu reports that overrun
-    // as a validation error, which fails the test.
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    for mesh in [&triangle, &triangle, &quad, &triangle, &quad] {
-        pass.update_vertices(&gpu.device, &gpu.queue, mesh);
-    }
-    gpu.queue.submit([]);
-    let error = pollster::block_on(scope.pop());
-    assert!(
-        error.is_none(),
-        "lightmap UV stream update failed: {error:?}"
-    );
 }

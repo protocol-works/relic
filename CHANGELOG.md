@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside a shared atlas, so meshes that share one geometry still batch into one draw, and
   `with_intensity` restores the range of an eight-bit bake. Changing the intensity rewrites one
   uniform in place.
-- `MeshData::lightmap_uvs` (`with_lightmap_uvs`): a second UV set for the lightmap, uploaded as
-  its own vertex stream. A mesh without one uploads no second stream until it is lightmapped,
-  and is then read through its first UV set.
+- `MeshData::lightmap_uvs` (`with_lightmap_uvs`): a second UV set for the lightmap. It is
+  uploaded as its own vertex stream once the mesh is lightmapped, so a second UV set costs
+  nothing before that. A lightmapped mesh without one is read through its first UV set.
 - glTF import reads a mesh's second UV set (`TEXCOORD_1`) into `MeshData::lightmap_uvs`, and
   `GlbBuilder`, `write_glb` and `GltfExporter` write it back, so a scene unwrapped for baking in
   another tool keeps its lightmap UVs. The lightmap texture is still attached in code.

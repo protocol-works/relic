@@ -1028,9 +1028,7 @@ impl InstancedMeshPass {
             vertex_capacity,
             index_buf,
             index_count: mesh.indices.len() as u32,
-            lightmap_uv_buf: mesh
-                .has_lightmap_uvs()
-                .then(|| lightmap_uv::create_buffer(device, mesh, vertex_capacity)),
+            lightmap_uv_buf: None,
             instance_buf,
             uniform_buf,
             default_scene_bg: OnceLock::new(),
