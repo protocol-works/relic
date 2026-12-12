@@ -30,8 +30,8 @@
 //!
 //! * The node hierarchy with names and local TRS transforms.
 //! * [`crate::Mesh`] geometry (procedural [`Geometry`] is tessellated) with its lightmap UVs
-//!   as `TEXCOORD_1`, [`MorphTarget`]s and weights, [`crate::SkinnedMesh`]es with their [`Skeleton`] as a glTF skin, and the
-//!   highest-detail level of each [`crate::Lod`].
+//!   as `TEXCOORD_1`, [`MorphTarget`]s and weights, [`crate::SkinnedMesh`]es with their
+//!   [`Skeleton`] as a glTF skin, and the highest-detail level of each [`crate::Lod`].
 //! * [`StandardMaterial`]s as metallic-roughness PBR plus `KHR_materials_clearcoat`,
 //!   `_transmission`, `_volume`, `_ior`, `_sheen`, `_anisotropy`, `_iridescence`, and
 //!   `_emissive_strength`, with every referenced

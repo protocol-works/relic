@@ -461,3 +461,24 @@ fn skinned_meshes_sharing_a_skeleton_share_one_skin() {
     );
     assert!(node(&asset, "first").skin.is_some());
 }
+
+#[test]
+fn lightmap_uvs_that_do_not_match_the_vertices_are_left_out() {
+    // The field is public, so a mesh can hold a set `with_lightmap_uvs` would have dropped.
+    let mut short = plane_mesh(1.0, 1.0);
+    short.lightmap_uvs = vec![[0.5, 0.5]; 3];
+    let mut scene = Scene::new();
+    scene.add_mesh(Mesh::new(Geometry::custom(short), StandardMaterial::gold()).with_name("short"));
+
+    // glTF requires every attribute of a primitive to have the count of its POSITION.
+    assert!(
+        !GltfExporter::new()
+            .write_gltf(&scene)
+            .contains("TEXCOORD_1")
+    );
+    let asset = round_trip(&scene);
+    let mesh = node(&asset, "short").mesh.expect("mesh");
+    let primitive = &asset.meshes[mesh].primitives[0];
+    assert_eq!(primitive.mesh.vertices.len(), 4);
+    assert!(primitive.mesh.lightmap_uvs.is_empty());
+}
