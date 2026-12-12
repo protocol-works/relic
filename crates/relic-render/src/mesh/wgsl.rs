@@ -55,6 +55,10 @@ struct Uniforms {
 @group(1) @binding(3) var roughness_tex: texture_2d<f32>;
 @group(1) @binding(4) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;
+@group(1) @binding(6) var lightmap_tex: texture_2d<f32>;
+// `x` lightmap intensity (`0.0` = no lightmap).
+@group(1) @binding(7) var<uniform> lightmap_params: vec4<f32>;
+@group(1) @binding(8) var lightmap_sampler: sampler;
 
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -69,6 +73,7 @@ struct VertOut {
     @location(8) cutoff_thickness: vec2<f32>,
     @location(9) volume_iridescence: vec4<f32>,
     @location(10) aniso_film: vec4<f32>,
+    @location(11) lightmap_uv: vec2<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -101,6 +106,8 @@ struct VertIn {
     @location(11) inst_sheen: vec4<f32>,
     @location(12) inst_volume_iridescence: vec4<f32>,
     @location(13) inst_aniso_film: vec4<f32>,
+    @location(14) inst_lightmap: vec4<f32>,
+    @location(15) lightmap_uv: vec2<f32>,
 };
 
 @vertex
@@ -128,6 +135,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.cutoff_thickness = vec2<f32>(v.inst_shadow_flags.z, v.inst_shadow_flags.w);
     out.volume_iridescence = v.inst_volume_iridescence;
     out.aniso_film = v.inst_aniso_film;
+    out.lightmap_uv = v.lightmap_uv * v.inst_lightmap.xy + v.inst_lightmap.zw;
     return out;
 }
 "#;
@@ -461,13 +469,14 @@ fn perturb_normal(
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    // CRITICAL PORTABILITY: sample all 5 material textures and compute screen-space derivatives
+    // CRITICAL PORTABILITY: sample all 6 material textures and compute screen-space derivatives
     // unconditionally in uniform control flow BEFORE any discard or per-instance branch.
     let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
     let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
     let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
     let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
     let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+    let lightmap_sample = textureSample(lightmap_tex, lightmap_sampler, in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
@@ -761,6 +770,13 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
                 ambient_diff += surf.sheen_scaled * sheen_alb
                     * (hemi * u.ambient.rgb * max(u.ambient.w, 0.25) + vec3<f32>(0.25) * env_scale) * ao * cc_atten;
             }
+        }
+
+        // Baked diffuse light: a texel of 1.0 lights the surface like white ambient light.
+        let lightmap_scale = max(lightmap_params.x, 0.0);
+        if lightmap_scale > 0.0 {
+            ambient_diff += kd_env * (1.0 - transmission) * albedo
+                * (max(lightmap_sample.rgb, vec3<f32>(0.0)) * lightmap_scale) * ao * cc_atten;
         }
 
         var transmitted = vec3<f32>(0.0);

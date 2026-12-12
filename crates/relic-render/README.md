@@ -12,6 +12,8 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **Offscreen views:** `RenderTarget`s shown as material maps, planar `Reflector` mirrors with
   roughness blur, and `CubeCamera` reflection probes, drawn ahead of the main view with no
   readback and released when idle. `ShadowMaterial` catchers show only the shadow cast on them.
+- **Lightmaps:** a baked `Lightmap` per mesh, read through a second UV set and placed in a
+  shared atlas per instance, so lightmapped meshes of one geometry stay in one batch.
 - **Shadows:** one PCF atlas for cascaded directional, spot and six-face point-light shadows,
   including alpha-cutout casters.
 - **Environment:** `IblCache` image-based lighting and a blurrable `SkyboxPass`.

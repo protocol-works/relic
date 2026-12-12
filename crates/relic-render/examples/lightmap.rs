@@ -1,0 +1,255 @@
+//! Headless comparison of realtime and baked lighting (`lightmap`).
+//!
+//! Renders the same room twice into one PNG, top to bottom:
+//!
+//! 1. lit at runtime by a shadow-mapped directional light and a flat ambient term;
+//! 2. lit by lightmaps alone, with every runtime light switched off. A small ray caster in this
+//!    example bakes an overhead area light and the sky into one texture per mesh, so the shadows
+//!    are soft and surfaces darken where they meet.
+//!
+//! ```bash
+//! cargo run -p relic-render --example lightmap --release -- --out target/lightmap.png
+//! ```
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::path::{Path, PathBuf};
+
+use glam::{Quat, Vec3};
+use relic_core::math::hash;
+use relic_core::{
+    AmbientLight, DirectionalLight, Geometry, Lightmap, Mesh, PerspectiveCamera, PlaneGeometry,
+    Ray, Scene, SphereGeometry, StandardMaterial, Texture2D, TextureWrap, Transform,
+};
+use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+
+const ROW_WIDTH: u32 = 960;
+const ROW_HEIGHT: u32 = 420;
+/// Height in pixels of the dark separator between rows.
+const GAP: u32 = 6;
+const BACKGROUND: u32 = 0x0b0d12;
+
+/// Centre of the baked area light and the point it faces.
+const LIGHT_CENTER: Vec3 = Vec3::new(-3.0, 6.0, 3.0);
+const LIGHT_TARGET: Vec3 = Vec3::new(0.0, 0.0, -0.5);
+/// Half the side of the square area light.
+const LIGHT_HALF_SIZE: f32 = 1.4;
+const LIGHT_COLOR: Vec3 = Vec3::new(1.0, 0.9, 0.76);
+const SKY_COLOR: Vec3 = Vec3::new(0.2, 0.26, 0.36);
+/// Samples per axis of the area light, and sky directions per texel.
+const LIGHT_GRID: u32 = 6;
+const SKY_SAMPLES: u32 = 36;
+/// Brightest value a baked texel can hold; the lightmap intensity restores it.
+const BAKE_RANGE: f32 = 2.0;
+
+/// One mesh of the room and the surface point behind each of its lightmap UVs.
+struct Part {
+    geometry: Geometry,
+    color: [f32; 3],
+    transform: Transform,
+    /// Lightmap resolution.
+    size: (u32, u32),
+    /// Local-space position and normal at a UV.
+    surface: fn(f32, f32, f32) -> (Vec3, Vec3),
+    /// Size parameter passed to [`Self::surface`]: the radius or the half extent.
+    extent: f32,
+}
+
+/// A point of a square plane of half extent `half`, as `PlaneGeometry` lays out its UVs.
+fn plane_surface(u: f32, v: f32, half: f32) -> (Vec3, Vec3) {
+    let side = half * 2.0;
+    (Vec3::new(u * side - half, 0.0, half - v * side), Vec3::Y)
+}
+
+/// A point of a sphere of radius `radius`, as `SphereGeometry` lays out its UVs.
+fn sphere_surface(u: f32, v: f32, radius: f32) -> (Vec3, Vec3) {
+    let (sin_phi, cos_phi) = (v * PI).sin_cos();
+    let (sin_theta, cos_theta) = (u * TAU).sin_cos();
+    let n = Vec3::new(sin_phi * cos_theta, cos_phi, sin_phi * sin_theta);
+    (n * radius, n)
+}
+
+fn room() -> Vec<Part> {
+    let plane = |color, transform| Part {
+        geometry: PlaneGeometry::new(10.0, 10.0),
+        color,
+        transform,
+        size: (128, 128),
+        surface: plane_surface,
+        extent: 5.0,
+    };
+    let sphere = |radius: f32, color, x: f32, z: f32| Part {
+        geometry: SphereGeometry::new(radius, 48),
+        color,
+        transform: Transform::from_xyz(x, radius, z),
+        size: (96, 48),
+        surface: sphere_surface,
+        extent: radius,
+    };
+    let wall = Transform {
+        rotation: Quat::from_rotation_x(FRAC_PI_2),
+        ..Transform::from_xyz(0.0, 5.0, -5.0)
+    };
+    vec![
+        plane([0.78, 0.76, 0.72], Transform::IDENTITY),
+        plane([0.7, 0.72, 0.76], wall),
+        sphere(1.0, [0.86, 0.36, 0.2], -1.8, -1.0),
+        sphere(0.7, [0.2, 0.62, 0.66], 0.6, 0.9),
+        sphere(0.45, [0.9, 0.9, 0.9], 2.2, -0.3),
+    ]
+}
+
+/// The room, lit at runtime when `lightmaps` is `None` and by one lightmap per part otherwise.
+fn build_scene(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
+    let baked = lightmaps.is_some();
+    let to_light = (LIGHT_CENTER - LIGHT_TARGET).normalize();
+    let mut scene = Scene::new()
+        .with_background(BACKGROUND)
+        .with_ambient_light(AmbientLight::new(0xffffff, if baked { 0.0 } else { 0.3 }))
+        .with_directional_light(
+            DirectionalLight::new(to_light, if baked { 0.0 } else { 1.6 })
+                .with_color_hex(0xffe6c2)
+                .with_cast_shadow(!baked),
+        );
+    scene.environment_intensity = 0.0;
+    let mut lightmaps = lightmaps.map(Vec::into_iter);
+    for part in parts {
+        // Double-sided, so the floor also blocks rays that start just beneath it, where a
+        // resting sphere touches it.
+        let material = StandardMaterial::new(part.color, 0.0, 0.9)
+            .with_rim(0.0)
+            .with_double_sided(true);
+        let mut mesh = Mesh::new(part.geometry.clone(), material).with_transform(part.transform);
+        if let Some(texture) = lightmaps.as_mut().and_then(Iterator::next) {
+            let id = scene.add_texture(texture);
+            mesh = mesh.with_lightmap(Lightmap::new(id).with_intensity(BAKE_RANGE));
+        }
+        scene.add_mesh(mesh);
+    }
+    scene
+}
+
+/// Whether nothing in `scene` blocks `ray` before it has travelled `reach`.
+fn unblocked(scene: &Scene, ray: &Ray, reach: f32) -> bool {
+    scene.pick(ray).is_none_or(|hit| hit.distance >= reach)
+}
+
+/// Light arriving at the surface point `origin` with normal `n`: the area light and the sky,
+/// each weighted by how much of it the rest of the room leaves visible.
+fn incoming_light(scene: &Scene, origin: Vec3, n: Vec3) -> Vec3 {
+    let light_n = (LIGHT_TARGET - LIGHT_CENTER).normalize();
+    let light_u = light_n.any_orthonormal_vector();
+    let light_v = light_n.cross(light_u);
+    let mut direct = 0.0;
+    for i in 0..LIGHT_GRID * LIGHT_GRID {
+        let cell = |k: u32| ((k as f32 + 0.5) / LIGHT_GRID as f32 * 2.0 - 1.0) * LIGHT_HALF_SIZE;
+        let on_light =
+            LIGHT_CENTER + light_u * cell(i % LIGHT_GRID) + light_v * cell(i / LIGHT_GRID);
+        let to_light = on_light - origin;
+        let distance = to_light.length();
+        let dir = to_light / distance;
+        let facing = n.dot(dir) * light_n.dot(-dir);
+        if facing > 0.0 && unblocked(scene, &Ray::new(origin, dir), distance - 1e-3) {
+            direct += facing / (distance * distance);
+        }
+    }
+    let direct = direct / (LIGHT_GRID * LIGHT_GRID) as f32 * 62.0;
+
+    // Cosine-weighted directions around the normal, the same set at every texel.
+    let tangent = n.any_orthonormal_vector();
+    let bitangent = n.cross(tangent);
+    let mut open = 0.0;
+    for i in 0..SKY_SAMPLES as i32 {
+        let (r, angle) = (hash(i, 0).sqrt(), hash(i, 1) * TAU);
+        let dir = tangent * (r * angle.cos())
+            + bitangent * (r * angle.sin())
+            + n * (1.0 - r * r).max(0.0).sqrt();
+        if unblocked(scene, &Ray::new(origin, dir), f32::INFINITY) {
+            open += 1.0;
+        }
+    }
+    LIGHT_COLOR * direct + SKY_COLOR * (open / SKY_SAMPLES as f32)
+}
+
+/// Bakes the light arriving at every texel of `part` into a linear lightmap.
+fn bake(scene: &Scene, part: &Part) -> Texture2D {
+    let (width, height) = part.size;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let v = (y as f32 + 0.5) / height as f32;
+            let (local, normal) = (part.surface)(u, v, part.extent);
+            let n = part.transform.rotation * normal;
+            let origin = part.transform.rotation * local + part.transform.position + n * 2e-2;
+            let light = incoming_light(scene, origin, n) / BAKE_RANGE;
+            rgba.extend(
+                light
+                    .to_array()
+                    .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8),
+            );
+            rgba.push(255);
+        }
+    }
+    Texture2D::from_rgba8(width, height, rgba)
+        .with_srgb(false)
+        .with_wrap(TextureWrap::ClampToEdge)
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(rgba)?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut out = PathBuf::from("target/lightmap.png");
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => out = PathBuf::from(args.next().ok_or("--out needs a path")?),
+            "-h" | "--help" => {
+                println!("lightmap [--out PATH]");
+                return Ok(());
+            }
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+
+    let gpu = GpuContext::headless()?;
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, ROW_WIDTH, ROW_HEIGHT, formats);
+    let camera = PerspectiveCamera::new(0.7, ROW_WIDTH as f32 / ROW_HEIGHT as f32, 0.1, 80.0)
+        .look_at(Vec3::new(1.6, 3.4, 8.2), Vec3::new(0.0, 0.9, -0.8))
+        .into_camera();
+
+    let parts = room();
+    let realtime = build_scene(&parts, None);
+    let lightmaps = parts.iter().map(|part| bake(&realtime, part)).collect();
+    let rows = [realtime.clone(), build_scene(&parts, Some(lightmaps))];
+
+    let height = ROW_HEIGHT * rows.len() as u32 + GAP * (rows.len() as u32 - 1);
+    let mut image = vec![0_u8; (ROW_WIDTH * height * 4) as usize];
+    for px in image.as_chunks_mut::<4>().0 {
+        *px = [0x0b, 0x0d, 0x12, 0xff];
+    }
+    for (row, scene) in rows.iter().enumerate() {
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.render(&gpu.device, &gpu.queue, scene, &camera, &target);
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
+        let start = (row as u32 * (ROW_HEIGHT + GAP) * ROW_WIDTH * 4) as usize;
+        image[start..start + rgba.len()].copy_from_slice(&rgba);
+    }
+
+    write_png(&out, ROW_WIDTH, height, &image)?;
+    println!("wrote {} ({ROW_WIDTH}x{height})", out.display());
+    Ok(())
+}

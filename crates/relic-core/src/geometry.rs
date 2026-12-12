@@ -45,6 +45,9 @@ pub struct MeshData {
     pub vertices: Vec<Vertex>,
     /// Triangle list indices (`indices.len()` is a multiple of 3).
     pub indices: Vec<u16>,
+    /// Second UV set addressing a [`crate::Lightmap`]: one entry per vertex, or empty when the
+    /// mesh has none (a lightmap then reads [`Vertex::uv`]).
+    pub lightmap_uvs: Vec<[f32; 2]>,
     bvh_cache: OnceLock<Arc<Bvh>>,
 }
 
@@ -57,6 +60,7 @@ impl Clone for MeshData {
         Self {
             vertices: self.vertices.clone(),
             indices: self.indices.clone(),
+            lightmap_uvs: self.lightmap_uvs.clone(),
             bvh_cache,
         }
     }
@@ -64,7 +68,9 @@ impl Clone for MeshData {
 
 impl PartialEq for MeshData {
     fn eq(&self, other: &Self) -> bool {
-        self.vertices == other.vertices && self.indices == other.indices
+        self.vertices == other.vertices
+            && self.indices == other.indices
+            && self.lightmap_uvs == other.lightmap_uvs
     }
 }
 
@@ -74,7 +80,39 @@ impl MeshData {
         Self {
             vertices,
             indices,
+            lightmap_uvs: Vec::new(),
             bvh_cache: OnceLock::new(),
+        }
+    }
+
+    /// Gives the mesh a second UV set for a [`crate::Lightmap`], one entry per vertex.
+    ///
+    /// A set whose length differs from [`Self::vertices`] is dropped, so the mesh keeps reading
+    /// its lightmap through [`Vertex::uv`].
+    #[must_use]
+    pub fn with_lightmap_uvs(mut self, uvs: Vec<[f32; 2]>) -> Self {
+        self.lightmap_uvs = if uvs.len() == self.vertices.len() {
+            uvs
+        } else {
+            Vec::new()
+        };
+        self
+    }
+
+    /// Whether [`Self::lightmap_uvs`] holds one entry per vertex.
+    #[inline]
+    pub fn has_lightmap_uvs(&self) -> bool {
+        !self.vertices.is_empty() && self.lightmap_uvs.len() == self.vertices.len()
+    }
+
+    /// The UV a lightmap is read at for vertex `index`: its [`Self::lightmap_uvs`] entry, or
+    /// [`Vertex::uv`] when the mesh has no second set (`[0.0, 0.0]` past the last vertex).
+    #[inline]
+    pub fn lightmap_uv(&self, index: usize) -> [f32; 2] {
+        if self.has_lightmap_uvs() {
+            self.lightmap_uvs.get(index).copied().unwrap_or_default()
+        } else {
+            self.vertices.get(index).map_or([0.0; 2], |v| v.uv)
         }
     }
 

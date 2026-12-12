@@ -121,9 +121,9 @@ pub use splat::{SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, 
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 pub use texture::{
-    DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, MaterialBindGroup,
-    MipGenerator, TEXTURE_COMPRESSION_FEATURES, supported_texture_compression,
-    supports_compressed_format,
+    DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, LightmapBinding,
+    LightmapParams, MaterialBindGroup, MipGenerator, TEXTURE_COMPRESSION_FEATURES,
+    supported_texture_compression, supports_compressed_format,
 };
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
 

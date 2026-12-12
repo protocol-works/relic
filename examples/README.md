@@ -70,6 +70,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`splat_viewer`](../crates/relic-render/examples/splat_viewer.rs) | Gaussian splats through `SplatPass`, depth-tested against meshes, beside the point preview (`--sort cpu`; `--features compute` for the GPU sort) |
 | [`image_textures`](../crates/relic-render/examples/image_textures.rs) | PNG, JPEG and KTX2 textures decoded by `relic-image`; `--decoded` forces RGBA8 over compressed upload |
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
+| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off |
 
 ## Headless verification
 

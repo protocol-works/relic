@@ -444,7 +444,7 @@ impl SceneLighting {
     }
 }
 
-/// One instanced 3D mesh draw record (176 bytes = `11 × 16` B, 16-byte aligned for the GPU).
+/// One instanced 3D mesh draw record (192 bytes = `12 × 16` B, 16-byte aligned for the GPU).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct InstanceData {
@@ -481,6 +481,8 @@ pub struct InstanceData {
     /// `z` = thin-film index of refraction, `w` = thin-film thickness in nanometres
     /// (default `[0.0, 0.0, 1.3, 400.0]`).
     pub aniso_film: [f32; 4],
+    /// Lightmap UV transform `[scale_u, scale_v, offset_u, offset_v]` (default `[1.0, 1.0, 0.0, 0.0]`).
+    pub lightmap_transform: [f32; 4],
 }
 
 impl InstanceData {
@@ -501,6 +503,7 @@ impl InstanceData {
             sheen_params: [0.0, 0.0, 0.0, 0.5],
             volume_iridescence: [0.0; 4],
             aniso_film: [0.0, 0.0, 1.3, 400.0],
+            lightmap_transform: [1.0, 1.0, 0.0, 0.0],
         }
     }
 
@@ -872,6 +875,7 @@ impl MeshUniforms {
 }
 
 pub(crate) mod instance_ext;
+pub(crate) mod lightmap_uv;
 pub(crate) mod physical_wgsl;
 mod shared;
 pub(crate) mod wgsl;
@@ -880,7 +884,10 @@ pub(crate) use shared::{SharedMeshPipelines, SharedMeshResources};
 
 pub(crate) const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![
+/// Second vertex stream of the lit mesh pipelines: one lightmap UV per vertex.
+pub(crate) const LIGHTMAP_UV_ATTRS: [wgpu::VertexAttribute; 1] =
+    wgpu::vertex_attr_array![15 => Float32x2];
+pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
     3 => Float32x4,
     4 => Float32x4,
     5 => Float32x4,
@@ -891,7 +898,8 @@ pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr
     10 => Float32x4,
     11 => Float32x4,
     12 => Float32x4,
-    13 => Float32x4
+    13 => Float32x4,
+    14 => Float32x4
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -938,6 +946,8 @@ pub struct InstancedMeshPass {
     vertex_capacity: usize,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    /// Lightmap UV stream, present once the mesh has (or was asked for) lightmap UVs.
+    lightmap_uv_buf: Option<wgpu::Buffer>,
     instance_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
     default_scene_bg: OnceLock<wgpu::BindGroup>,
@@ -1018,6 +1028,9 @@ impl InstancedMeshPass {
             vertex_capacity,
             index_buf,
             index_count: mesh.indices.len() as u32,
+            lightmap_uv_buf: mesh
+                .has_lightmap_uvs()
+                .then(|| lightmap_uv::create_buffer(device, mesh, vertex_capacity)),
             instance_buf,
             uniform_buf,
             default_scene_bg: OnceLock::new(),
@@ -1111,6 +1124,18 @@ impl InstancedMeshPass {
                 usage: wgpu::BufferUsages::INDEX,
             });
             self.index_count = mesh.indices.len() as u32;
+        }
+        let capacity = self.vertex_capacity;
+        lightmap_uv::sync(&mut self.lightmap_uv_buf, device, queue, mesh, capacity);
+    }
+
+    /// Gives the pass a lightmap UV stream for `mesh` (the mesh this pass draws) if it has none
+    /// yet, so instances lit by a lightmap can read it. A mesh without lightmap UVs is read
+    /// through its first UV set.
+    pub(crate) fn ensure_lightmap_uvs(&mut self, device: &wgpu::Device, mesh: &MeshData) {
+        if self.lightmap_uv_buf.is_none() {
+            let capacity = self.vertex_capacity;
+            self.lightmap_uv_buf = Some(lightmap_uv::create_buffer(device, mesh, capacity));
         }
     }
 
@@ -1395,6 +1420,10 @@ impl InstancedMeshPass {
         pass.set_bind_group(1, mat_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        let lightmap_uvs = self.lightmap_uv_buf.as_ref();
+        let lightmap_uvs =
+            lightmap_uvs.unwrap_or_else(|| self.shared.resources().no_lightmap_uvs());
+        pass.set_vertex_buffer(2, lightmap_uvs.slice(..));
         pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..self.index_count, 0, start..end);
     }
@@ -1451,7 +1480,7 @@ mod tests {
 
     #[test]
     fn instance_light_and_uniform_layouts_are_16_byte_aligned_and_materials_compose() {
-        assert_eq!(std::mem::size_of::<InstanceData>(), 176);
+        assert_eq!(std::mem::size_of::<InstanceData>(), 192);
         assert_eq!(std::mem::size_of::<InstanceData>() % 16, 0);
         assert!(std::mem::size_of::<InstanceData>() <= 16_384);
         assert_eq!(std::mem::size_of::<GpuLight>(), 64);

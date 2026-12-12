@@ -52,6 +52,7 @@ use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 use crate::vat::VatMeshPass;
 use edge_cache::EdgeCache;
+use material_cache::{MatTexKey, NO_TEXTURES};
 use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
 use vat_encode::{
@@ -193,11 +194,6 @@ fn base_scale(geometry: &Geometry) -> Vec3 {
         _ => Vec3::ONE,
     }
 }
-
-/// Resolved GPU texture `content_id`s for the albedo, normal, roughness, emissive, and AO slots.
-type MatTexKey = [Option<u64>; 5];
-
-const NO_TEXTURES: MatTexKey = [None; 5];
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
 type ShaderTexKey = [Option<u64>; 4];
@@ -465,6 +461,7 @@ pub struct Renderer {
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
     material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
+    lightmaps: material_cache::LightmapCache,
     sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
     points_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
     edge_cache: EdgeCache,
@@ -549,6 +546,7 @@ impl Renderer {
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
             material_bgs: HashMap::new(),
+            lightmaps: material_cache::LightmapCache::default(),
             sprite_bgs: HashMap::new(),
             points_bgs: HashMap::new(),
             edge_cache: EdgeCache::default(),
@@ -892,7 +890,8 @@ impl Renderer {
                 (world_scale, geom_scale),
                 world_rot,
             );
-            let tex = self.resolve_material_textures(device, queue, scene, material, frame);
+            let tex =
+                self.resolve_mesh_textures(device, queue, scene, material, entry.lightmap, frame);
             let cutout = material
                 .is_alpha_masked()
                 .then_some((tex, material.double_sided));
@@ -901,6 +900,7 @@ impl Renderer {
             } else {
                 self.ensure_batch(device, key, &entry.geometry, frame);
             }
+            let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
             let item = MeshItem {
                 key,
                 instance,
@@ -1950,6 +1950,7 @@ impl Renderer {
             batch.instances.clear();
         }
         self.batch_order.clear();
+        self.lightmaps.begin_view();
         self.opaque_draws.clear();
         self.opaque_skinned_count = 0;
         self.opaque_shader_count = 0;
@@ -2179,53 +2180,6 @@ impl Renderer {
         }
     }
 
-    fn resolve_material_textures(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        material: &StandardMaterial,
-        frame: u64,
-    ) -> MatTexKey {
-        let ids = [
-            material.albedo_map,
-            material.normal_map,
-            material.roughness_map,
-            material.emissive_map,
-            material.ao_map,
-        ];
-        let mut tex = NO_TEXTURES;
-        for (slot, id) in tex.iter_mut().zip(ids) {
-            *slot = self.textures.resolve(device, queue, scene, id, frame);
-        }
-        if tex == NO_TEXTURES {
-            return tex;
-        }
-        let textures = &self.textures;
-        let defaults = &self.mesh_shared.resources().defaults;
-        let entry = self.material_bgs.entry(tex).or_insert_with(|| {
-            let sampler = tex
-                .iter()
-                .find_map(|k| textures.get(*k))
-                .map(GpuTexture2D::sampler);
-            let view = |i: usize| textures.get(tex[i]).map(GpuTexture2D::view);
-            Cached::new(
-                defaults.create_physical_material_bind_group(
-                    device,
-                    sampler,
-                    view(0),
-                    view(1),
-                    view(2),
-                    view(3),
-                    view(4),
-                ),
-                frame,
-            )
-        });
-        entry.last_used = frame;
-        tex
-    }
-
     fn ensure_prim_bind_group(
         &mut self,
         device: &wgpu::Device,
@@ -2398,6 +2352,7 @@ impl Renderer {
         self.offscreen.evict(fresh, &mut self.textures);
         self.video_vat_cache.evict_stale(frame);
         self.material_bgs.retain(|_, b| fresh(b.last_used));
+        self.lightmaps.evict(&self.material_bgs);
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));
         self.points_bgs.retain(|_, b| fresh(b.last_used));
         self.edge_cache.retain_fresh(fresh);
@@ -2658,6 +2613,7 @@ impl Renderer {
 mod draw;
 mod edge_cache;
 mod lighting;
+mod material_cache;
 mod offscreen;
 mod postfx;
 mod skin_cache;

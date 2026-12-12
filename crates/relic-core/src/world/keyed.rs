@@ -9,6 +9,7 @@ use crate::camera::Camera;
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvPreset;
 use crate::geometry::Geometry;
+use crate::lightmap::Lightmap;
 use crate::lod::Lod;
 use crate::material::{
     AmbientLight, DirectionalLight, Fog, HemisphereLight, ShaderMaterial, StandardMaterial,
@@ -975,6 +976,17 @@ impl NodeMut<'_> {
                 }
             }
             _ => {}
+        }
+        self
+    }
+
+    /// Sets (or with `None` removes) the baked [`Lightmap`] of a mesh node.
+    #[inline]
+    pub fn set_lightmap(&mut self, lightmap: Option<Lightmap>) -> &mut Self {
+        if let Some(NodeAttachment::Mesh(i)) = self.scene.node_attachment(self.id)
+            && let Some(e) = self.scene.meshes.get_mut(i)
+        {
+            e.lightmap = lightmap;
         }
         self
     }

@@ -315,7 +315,7 @@ pub mod prelude {
         ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
         ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
         ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, Interpolation, Key3d,
-        KeyframeTrack, LatheGeometry, LatheOptions, LayoutGlyph, LightHelper, LineCurve,
+        KeyframeTrack, LatheGeometry, LatheOptions, LayoutGlyph, LightHelper, Lightmap, LineCurve,
         LineCurve2, LineCurve3, LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel,
         LoopMode, MAX_ANISOTROPY, MAX_CURVE_SEGMENTS, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
         Material, Mesh, MeshData, MeshEntry, MeshPhysicalMaterial, MorphTarget, NodeId, NodeMut,
