@@ -946,7 +946,7 @@ pub struct InstancedMeshPass {
     vertex_capacity: usize,
     index_buf: wgpu::Buffer,
     index_count: u32,
-    /// Lightmap UV stream, present once the mesh has (or was asked for) lightmap UVs.
+    /// Lightmap UV stream, present once [`Self::ensure_lightmap_uvs`] was called for this pass.
     lightmap_uv_buf: Option<wgpu::Buffer>,
     instance_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
@@ -1128,9 +1128,10 @@ impl InstancedMeshPass {
     }
 
     /// Gives the pass a lightmap UV stream for `mesh` (the mesh this pass draws) if it has none
-    /// yet, so instances lit by a lightmap can read it. A mesh without lightmap UVs is read
-    /// through its first UV set.
-    pub(crate) fn ensure_lightmap_uvs(&mut self, device: &wgpu::Device, mesh: &MeshData) {
+    /// yet. Call it before drawing with a lightmapped material bind group: until then every
+    /// instance reads its lightmap at one point. A mesh without lightmap UVs is read through
+    /// its first UV set, and [`Self::update_vertices`] keeps the stream current afterwards.
+    pub fn ensure_lightmap_uvs(&mut self, device: &wgpu::Device, mesh: &MeshData) {
         if self.lightmap_uv_buf.is_none() {
             let capacity = self.vertex_capacity;
             self.lightmap_uv_buf = Some(lightmap_uv::create_buffer(device, mesh, capacity));

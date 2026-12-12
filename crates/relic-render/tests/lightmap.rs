@@ -3,13 +3,17 @@
 //!
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
-use relic_core::glam::Vec3;
+use relic_core::glam::{Quat, Vec3};
 use relic_core::{
     AmbientLight, Camera, DirectionalLight, Geometry, Lightmap, Mesh, MorphTarget,
     OrthographicCamera, PlaneGeometry, Scene, StandardMaterial, Texture2D, TextureFilter,
     TextureId, TextureWrap, plane_mesh,
 };
-use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{
+    GpuContext, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, InstanceData,
+    InstancedMeshPass, Lighting, LightmapBinding, LightmapParams, MeshPipelineKey, OffscreenTarget,
+    Renderer, TargetFormats, wgpu,
+};
 
 const W: u32 = 128;
 const H: u32 = 128;
@@ -384,4 +388,65 @@ fn morphing_a_lightmapped_mesh_without_a_second_uv_set_reads_its_first() {
         assert_mostly(frame.at(&cam, -0.5, 0.0), 0, "left half, first UV set");
         assert_mostly(frame.at(&cam, 0.5, 0.0), 1, "right half, first UV set");
     }
+}
+
+#[test]
+fn a_standalone_pass_reads_its_second_uv_set_once_asked_for_the_stream() {
+    let Some(gpu) = gpu() else { return };
+    let formats = TargetFormats::default();
+    let cam = camera();
+    // First UVs would read red on the left half; the second set puts every vertex in green.
+    let mesh = plane_mesh(2.0, 2.0).with_lightmap_uvs(vec![[0.75, 0.5]; 4]);
+    let mut pass = InstancedMeshPass::new(&gpu.device, formats, &mesh, 1);
+    // Without the renderer nothing else asks for the stream, and the pass would read every
+    // lightmap UV as zero: the red texel.
+    pass.ensure_lightmap_uvs(&gpu.device, &mesh);
+
+    let mut desc = GpuTextureDesc::new(2, 1, false);
+    desc.wrap = GpuWrapMode::ClampToEdge;
+    desc.filter = GpuFilterMode::Nearest;
+    let texels = [200, 0, 0, 255, 0, 200, 0, 255];
+    let lightmap = GpuTexture2D::from_rgba8(&gpu.device, &gpu.queue, desc, &texels);
+    let params = LightmapParams::new(&gpu.device, 1.0);
+    let material = pass
+        .default_textures()
+        .create_lightmapped_material_bind_group(
+            &gpu.device,
+            None,
+            [None; 5],
+            Some(LightmapBinding::new(&lightmap, &params)),
+        );
+
+    let unlit = Lighting {
+        ambient: 0.0,
+        diffuse: 0.0,
+        specular: 0.0,
+        rim_light: 0.0,
+        ..Lighting::default()
+    };
+    let floor = InstanceData::new(Vec3::ZERO, Vec3::ONE, Quat::IDENTITY, [1.0, 1.0, 1.0]);
+    pass.upload(&gpu.queue, &cam, &unlit, &[floor]);
+
+    let target = OffscreenTarget::new(&gpu.device, W, H, formats);
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut draw = target.begin(&mut encoder, wgpu::Color::BLACK);
+        pass.draw_styled(&mut draw, MeshPipelineKey::OPAQUE, Some(&material), 0..1);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    let frame = Frame {
+        rgba: target.read_rgba(&gpu.device, &gpu.queue).expect("readback"),
+    };
+    assert_mostly(
+        frame.at(&cam, -0.5, 0.0),
+        1,
+        "left half of the standalone floor",
+    );
+    assert_mostly(
+        frame.at(&cam, 0.5, 0.0),
+        1,
+        "right half of the standalone floor",
+    );
 }

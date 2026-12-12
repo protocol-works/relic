@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed — Mesh & Instance Layout (Breaking)
 
 - `Mesh` and `MeshEntry` (`lightmap`) and `InstanceData` (`lightmap_transform`, now 192 bytes)
-  gained a field; struct literals need it. The `@group(1)` material layout of
+  gained a field; struct literals need it. A standalone `InstancedMeshPass` drawn with a
+  lightmapped bind group needs `ensure_lightmap_uvs` first. The `@group(1)` material layout of
   `DefaultTextures` gained the lightmap texture, uniform and sampler at bindings `6..=8`
   (`DefaultTextures::create_lightmapped_material_bind_group`, `LightmapBinding`,
   `LightmapParams`).
