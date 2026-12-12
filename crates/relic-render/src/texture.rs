@@ -6,6 +6,8 @@
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use wgpu::util::DeviceExt;
+
 use relic_core::{
     CompressedFormat, MAX_ANISOTROPY, TextureFilter, TextureWrap, full_mip_level_count, mip_extent,
 };
@@ -651,6 +653,74 @@ impl AsRef<wgpu::BindGroup> for MaterialBindGroup {
     }
 }
 
+/// `@group(1)` binding of the lightmap texture.
+pub(crate) const LIGHTMAP_BINDING: u32 = 6;
+/// `@group(1)` binding of the lightmap uniform (`x` = intensity).
+pub(crate) const LIGHTMAP_PARAMS_BINDING: u32 = 7;
+/// `@group(1)` binding of the lightmap's sampler.
+pub(crate) const LIGHTMAP_SAMPLER_BINDING: u32 = 8;
+
+/// The uniform a lightmap's intensity is read from. One belongs to each `@group(1)` bind group
+/// that binds a lightmap, so its intensity can change without rebuilding the bind group.
+#[derive(Debug)]
+pub struct LightmapParams {
+    buffer: wgpu::Buffer,
+}
+
+impl LightmapParams {
+    /// Allocates the uniform at `intensity` (see [`Self::set_intensity`]).
+    pub fn new(device: &wgpu::Device, intensity: f32) -> Self {
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-lightmap-params"),
+            contents: bytemuck::cast_slice(&Self::contents(intensity)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        Self { buffer }
+    }
+
+    /// Sets the multiplier on the baked light; negative and non-finite values become `0.0`,
+    /// which switches the lightmap off.
+    pub fn set_intensity(&self, queue: &wgpu::Queue, intensity: f32) {
+        queue.write_buffer(
+            &self.buffer,
+            0,
+            bytemuck::cast_slice(&Self::contents(intensity)),
+        );
+    }
+
+    fn contents(intensity: f32) -> [f32; 4] {
+        let intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
+        [intensity, 0.0, 0.0, 0.0]
+    }
+}
+
+/// A baked lightmap bound into a `@group(1)` material bind group by
+/// [`DefaultTextures::create_lightmapped_material_bind_group`].
+#[derive(Clone, Copy, Debug)]
+pub struct LightmapBinding<'a> {
+    /// The lightmap texture.
+    pub view: &'a wgpu::TextureView,
+    /// Sampler the lightmap is read with.
+    pub sampler: &'a wgpu::Sampler,
+    /// Uniform holding the multiplier on the baked light.
+    pub params: &'a LightmapParams,
+}
+
+impl<'a> LightmapBinding<'a> {
+    /// Binds `texture` with its own sampler at the intensity held by `params`.
+    pub fn new(texture: &'a GpuTexture2D, params: &'a LightmapParams) -> Self {
+        Self {
+            view: texture.view(),
+            sampler: texture.sampler(),
+            params,
+        }
+    }
+}
+
 pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -674,6 +744,9 @@ pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayout
 /// * `binding 3`: roughness `texture_2d<f32>` (default [`Self::white_linear`] → `sample.g == 1.0`)
 /// * `binding 4`: emissive `texture_2d<f32>` (default [`Self::white_linear`] → `vec3(1.0)`)
 /// * `binding 5`: ambient occlusion `texture_2d<f32>` (default [`Self::white_linear`] → `sample.r == 1.0`)
+/// * `binding 6`: lightmap `texture_2d<f32>` (default [`Self::white_linear`], unused at intensity `0.0`)
+/// * `binding 7`: lightmap uniform `vec4<f32>` whose `x` is the lightmap intensity (default `0.0`)
+/// * `binding 8`: filtering [`wgpu::Sampler`] of the lightmap
 #[derive(Debug)]
 pub struct DefaultTextures {
     /// Shared `@group(1)` material bind-group layout.
@@ -684,8 +757,10 @@ pub struct DefaultTextures {
     pub flat_normal: GpuTexture2D,
     /// `1 × 1` white linear texture (`[255, 255, 255, 255]`, `Rgba8Unorm`) for roughness, emissive, and AO.
     pub white_linear: GpuTexture2D,
-    /// Pre-built `@group(1)` bind group binding all five default fallback maps.
+    /// Pre-built `@group(1)` bind group binding every default fallback map and no lightmap.
     pub default_bind_group: wgpu::BindGroup,
+    /// Lightmap uniform of every bind group without a lightmap (intensity `0.0`).
+    no_lightmap: LightmapParams,
     uploaded: AtomicBool,
 }
 
@@ -706,6 +781,17 @@ impl DefaultTextures {
                 sampled_texture_entry(3),
                 sampled_texture_entry(4),
                 sampled_texture_entry(5),
+                sampled_texture_entry(LIGHTMAP_BINDING),
+                crate::context::uniform_entry(
+                    LIGHTMAP_PARAMS_BINDING,
+                    wgpu::ShaderStages::FRAGMENT,
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: LIGHTMAP_SAMPLER_BINDING,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         })
     }
@@ -726,6 +812,7 @@ impl DefaultTextures {
             device,
             GpuTextureDesc::linear(1, 1).with_label("relic-default-white-linear"),
         );
+        let no_lightmap = LightmapParams::new(device, 0.0);
         let default_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-default-material-bg"),
             layout: &layout,
@@ -754,6 +841,18 @@ impl DefaultTextures {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(white_linear.view()),
                 },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_BINDING,
+                    resource: wgpu::BindingResource::TextureView(white_linear.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_PARAMS_BINDING,
+                    resource: no_lightmap.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_SAMPLER_BINDING,
+                    resource: wgpu::BindingResource::Sampler(white_linear.sampler()),
+                },
             ],
         });
         Self {
@@ -762,6 +861,7 @@ impl DefaultTextures {
             flat_normal,
             white_linear,
             default_bind_group,
+            no_lightmap,
             uploaded: AtomicBool::new(false),
         }
     }
@@ -827,6 +927,24 @@ impl DefaultTextures {
         emissive: Option<&wgpu::TextureView>,
         ao: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
+        let maps = [albedo, normal, roughness, emissive, ao];
+        self.create_lightmapped_material_bind_group(device, sampler_override, maps, None)
+    }
+
+    /// Creates a `@group(1)` material [`wgpu::BindGroup`] from the `[albedo, normal, roughness,
+    /// emissive, ao]` views in `maps` and an optional baked `lightmap`, substituting the `1 × 1`
+    /// defaults for any `None` slot. Without a lightmap the surface receives no baked light.
+    pub fn create_lightmapped_material_bind_group(
+        &self,
+        device: &wgpu::Device,
+        sampler_override: Option<&wgpu::Sampler>,
+        maps: [Option<&wgpu::TextureView>; 5],
+        lightmap: Option<LightmapBinding<'_>>,
+    ) -> wgpu::BindGroup {
+        let [albedo, normal, roughness, emissive, ao] = maps;
+        let lightmap_params = lightmap.map_or(&self.no_lightmap, |l| l.params);
+        let lightmap_view = lightmap.map_or_else(|| self.white_linear.view(), |l| l.view);
+        let lightmap_sampler = lightmap.map_or_else(|| self.white_linear.sampler(), |l| l.sampler);
         let sampler = sampler_override.unwrap_or_else(|| self.white_srgb.sampler());
         let albedo_view = albedo.unwrap_or_else(|| self.white_srgb.view());
         let normal_view = normal.unwrap_or_else(|| self.flat_normal.view());
@@ -860,6 +978,18 @@ impl DefaultTextures {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(ao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_BINDING,
+                    resource: wgpu::BindingResource::TextureView(lightmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_PARAMS_BINDING,
+                    resource: lightmap_params.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_SAMPLER_BINDING,
+                    resource: wgpu::BindingResource::Sampler(lightmap_sampler),
                 },
             ],
         })

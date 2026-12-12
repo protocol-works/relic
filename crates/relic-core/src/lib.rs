@@ -71,6 +71,7 @@ pub mod gltf_export;
 mod gltf_image;
 mod gltf_material;
 pub mod helpers;
+pub mod lightmap;
 pub mod lod;
 pub mod material;
 pub mod math;
@@ -140,6 +141,7 @@ pub use gizmo::{
 };
 pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
+pub use lightmap::Lightmap;
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,

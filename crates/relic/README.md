@@ -129,6 +129,7 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `Reflector` | `scene.add_reflector(Reflector::new(width, depth))` |
 | `ShadowMaterial` | `Mesh::shadow_catcher(geometry, ShadowMaterial::new())` |
 | `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
+| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))`, read through `MeshData::with_lightmap_uvs` |
 | `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |
 | `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` |
 | 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |
