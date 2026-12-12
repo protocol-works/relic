@@ -9,7 +9,6 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use crate::area_light::RectAreaLight;
 use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
-use crate::cull::transform_aabb;
 use crate::environment::EnvironmentConfig;
 use crate::geometry::{Geometry, MeshData};
 use crate::lod::{Lod, LodEntry};
@@ -274,6 +273,7 @@ impl MeshEntry {
     }
 }
 
+mod bounds;
 mod keyed;
 mod lights;
 mod offscreen;
@@ -289,10 +289,9 @@ pub use primitives::{
 };
 pub use query::AnchorProjection;
 use query::{
-    apply_morph_weights_update, exact_geometry_world_aabb, exact_mesh_world_aabb,
-    is_mesh_entry_opaque, is_node_or_descendant, pierces_local_aabb_closer,
-    pierces_local_aabb_within, push_geometry_collider, raycast_geometry_entry,
-    raycast_morphed_mesh_entry,
+    apply_morph_weights_update, is_mesh_entry_opaque, is_node_or_descendant,
+    pierces_local_aabb_closer, pierces_local_aabb_within, push_geometry_collider,
+    raycast_geometry_entry, raycast_morphed_mesh_entry,
 };
 pub use vat::{VatMesh, VatMeshEntry, VatSource};
 
@@ -1355,69 +1354,6 @@ impl Scene {
     /// Returns `true` if `node` is currently marked for selection outline rendering.
     pub fn is_outlined(&self, node: NodeId) -> bool {
         self.outlined_nodes.contains(&node)
-    }
-
-    /// Computes the exact world-space [`Aabb`] of a [`Mesh`], [`SkinnedMesh`], or [`Lod`] attached
-    /// to `node` (or the union of descendant geometry bounds when `node` is a non-empty [`Group`]).
-    ///
-    /// Returns `None` if `node` is unknown or has no attached or descendant geometry.
-    pub fn node_world_aabb(&self, node: NodeId) -> Option<Aabb> {
-        self.graph.node(node)?;
-        let worlds = self.graph.world_matrices_slice();
-        if let Some(aabb) = self.direct_node_world_aabb(node, worlds) {
-            return Some(aabb);
-        }
-
-        let mut union: Option<Aabb> = None;
-        for (cand_id, _) in self.graph.iter() {
-            if cand_id != node
-                && is_node_or_descendant(&self.graph, cand_id, node)
-                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, worlds)
-            {
-                union = Some(match union {
-                    None => child_aabb,
-                    Some(acc) => {
-                        Aabb::new(acc.min.min(child_aabb.min), acc.max.max(child_aabb.max))
-                    }
-                });
-            }
-        }
-        union
-    }
-
-    fn direct_node_world_aabb(&self, node: NodeId, worlds: &[Mat4]) -> Option<Aabb> {
-        let world = worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
-        match self.node_attachment(node)? {
-            NodeAttachment::Mesh(i) => {
-                let mesh_entry = self.meshes.get(i)?;
-                if let Some(morphed) = mesh_entry.morphed_mesh_data() {
-                    return exact_mesh_world_aabb(&morphed, world);
-                }
-                exact_geometry_world_aabb(&mesh_entry.geometry, world)
-            }
-            NodeAttachment::SkinnedMesh(i) => self.skinned_meshes.get(i)?.world_aabb(worlds),
-            NodeAttachment::VatMesh(i) => Some(transform_aabb(
-                self.vat_meshes.get(i)?.local_bounds(),
-                world,
-            )),
-            NodeAttachment::Lod(i) => {
-                let lod = self.lods.get(i)?;
-                let mut acc: Option<Aabb> = None;
-                for lvl in &lod.levels {
-                    let Some(lvl_aabb) = exact_geometry_world_aabb(&lvl.geometry, world) else {
-                        continue;
-                    };
-                    acc = Some(match acc {
-                        None => lvl_aabb,
-                        Some(cur) => {
-                            Aabb::new(cur.min.min(lvl_aabb.min), cur.max.max(lvl_aabb.max))
-                        }
-                    });
-                }
-                acc
-            }
-            _ => None,
-        }
     }
 
     /// Projects a 3D `world_point` into a `(width, height)` logical pixel viewport through `camera`,

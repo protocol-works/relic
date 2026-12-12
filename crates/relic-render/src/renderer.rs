@@ -52,6 +52,7 @@ use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 use crate::vat::VatMeshPass;
 use edge_cache::EdgeCache;
+use geo_key::{GeoKey, base_mesh, base_scale};
 use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
 use vat_encode::{
@@ -61,138 +62,11 @@ use vat_encode::{
 /// Alias for [`Renderer`].
 pub type SceneRenderer = Renderer;
 
-/// Stacks of the shared unit sphere used by every [`Geometry::Sphere`] instance.
-const SPHERE_STACKS: u32 = 44;
-/// Slices of the shared unit sphere used by every [`Geometry::Sphere`] instance.
-const SPHERE_SLICES: u32 = 68;
 /// Frames a cached GPU resource (texture, bind group, geometry batch) may stay unused before
 /// it is evicted.
 const EVICT_AFTER_FRAMES: u64 = 240;
 /// Points-pass viewport used until a target size is known (see [`Renderer::set_viewport_size`]).
 const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
-
-/// Instancing bucket: meshes with equal keys share one [`InstancedMeshPass`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum GeoKey {
-    Box,
-    Sphere,
-    Plane,
-    Cylinder {
-        top: u32,
-        bottom: u32,
-        height: u32,
-        segments: u32,
-        open: bool,
-    },
-    Cone {
-        radius: u32,
-        height: u32,
-        segments: u32,
-        open: bool,
-    },
-    Torus {
-        radius: u32,
-        tube: u32,
-        radial: u32,
-        tubular: u32,
-    },
-    Capsule {
-        radius: u32,
-        length: u32,
-        cap: u32,
-        radial: u32,
-    },
-    /// Keyed by `Arc` pointer; the cache keeps the `Arc` alive so the address cannot be reused.
-    Custom(usize),
-    /// Per-node morphed unskinned mesh updated in place only when `morph_generation` changes.
-    Morphed(NodeId),
-    /// Per-node mesh lit by a reflection probe: a batch binds one environment.
-    Probed(NodeId),
-}
-
-impl GeoKey {
-    fn of(geometry: &Geometry) -> Self {
-        match geometry {
-            Geometry::Box(_) => Self::Box,
-            Geometry::Sphere { .. } => Self::Sphere,
-            Geometry::Plane(_) => Self::Plane,
-            Geometry::Cylinder {
-                radius_top,
-                radius_bottom,
-                height,
-                radial_segments,
-                open_ended,
-            } => Self::Cylinder {
-                top: radius_top.to_bits(),
-                bottom: radius_bottom.to_bits(),
-                height: height.to_bits(),
-                segments: *radial_segments,
-                open: *open_ended,
-            },
-            Geometry::Cone {
-                radius,
-                height,
-                radial_segments,
-                open_ended,
-            } => Self::Cone {
-                radius: radius.to_bits(),
-                height: height.to_bits(),
-                segments: *radial_segments,
-                open: *open_ended,
-            },
-            Geometry::Torus {
-                radius,
-                tube,
-                radial_segments,
-                tubular_segments,
-            } => Self::Torus {
-                radius: radius.to_bits(),
-                tube: tube.to_bits(),
-                radial: *radial_segments,
-                tubular: *tubular_segments,
-            },
-            Geometry::Capsule {
-                radius,
-                length,
-                cap_segments,
-                radial_segments,
-            } => Self::Capsule {
-                radius: radius.to_bits(),
-                length: length.to_bits(),
-                cap: *cap_segments,
-                radial: *radial_segments,
-            },
-            Geometry::Custom(mesh) => Self::Custom(Arc::as_ptr(mesh) as usize),
-        }
-    }
-
-    /// Box, sphere, and plane batches are shared unit meshes that are never evicted.
-    fn is_persistent(self) -> bool {
-        matches!(self, Self::Box | Self::Sphere | Self::Plane)
-    }
-}
-
-/// Mesh uploaded for a [`GeoKey`]: unit meshes for boxes/spheres/planes (scaled per instance),
-/// exact meshes for every other geometry.
-fn base_mesh(geometry: &Geometry) -> Arc<MeshData> {
-    match geometry {
-        Geometry::Box(_) => Arc::new(MeshData::unit_box()),
-        Geometry::Sphere { .. } => Arc::new(MeshData::unit_sphere(SPHERE_STACKS, SPHERE_SLICES)),
-        Geometry::Plane(_) => Arc::new(MeshData::unit_plane()),
-        Geometry::Custom(mesh) => Arc::clone(mesh),
-        other => Arc::new(other.to_mesh_data()),
-    }
-}
-
-/// Local scale mapping [`base_mesh`] onto the authored geometry dimensions.
-fn base_scale(geometry: &Geometry) -> Vec3 {
-    match geometry {
-        Geometry::Box(size) => *size,
-        Geometry::Sphere { radius, .. } => Vec3::splat(*radius),
-        Geometry::Plane(ext) => Vec3::new(ext.x, 1.0, ext.y),
-        _ => Vec3::ONE,
-    }
-}
 
 /// Resolved GPU texture `content_id`s for the albedo, normal, roughness, emissive, and AO slots.
 type MatTexKey = [Option<u64>; 5];
@@ -2657,6 +2531,7 @@ impl Renderer {
 
 mod draw;
 mod edge_cache;
+mod geo_key;
 mod lighting;
 mod offscreen;
 mod postfx;
