@@ -104,7 +104,12 @@ fragment coordinates to tiles; `Renderer::prepare` + `draw` into your own pass s
 Each instance carries its transform and material parameters. The fragment shader evaluates:
 
 - **Direct light:** Cook-Torrance GGX with an IOR-derived Fresnel term, plus the `PhysicalMaterial`
-  lobes: a clearcoat layer and a Charlie cloth sheen.
+  lobes: a clearcoat layer, a Charlie cloth sheen, anisotropic GGX, and thin-film iridescence.
+  Each lobe is skipped when its factor is zero. `RectAreaLight` panels are integrated with
+  linearly transformed cosines from a table embedded in `relic-render`
+  (`examples/ltc_fit.rs` regenerates it); they cast no shadows.
+- **Transmission:** refracted scene color, absorbed along `thickness` by the material's volume
+  attenuation (Beer–Lambert).
 - **Image-based light:** a split-sum BRDF lookup with prefiltered specular and diffuse irradiance
   cubemaps from `IblCache` when `Scene::environment` is set, and an analytic hemisphere and softbox
   model when it is not.

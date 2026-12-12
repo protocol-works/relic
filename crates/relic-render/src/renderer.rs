@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use relic_core::{
     Aabb, BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
     ShaderMaterial, SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
@@ -792,11 +792,11 @@ impl Renderer {
                         }
                     }
                     let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-                    let instance = Self::instance_for_material(
+                    let instance = InstanceData::for_material(
                         &entry.material,
                         entry.receive_shadow,
                         world_pos,
-                        world_scale * geom_scale,
+                        (world_scale, geom_scale),
                         world_rot,
                     );
                     let cutout = entry.material.is_alpha_masked().then(|| {
@@ -870,11 +870,11 @@ impl Renderer {
 
             self.stats.instances += 1;
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-            let instance = Self::instance_for_material(
+            let instance = InstanceData::for_material(
                 material,
                 entry.receive_shadow,
                 world_pos,
-                world_scale * geom_scale,
+                (world_scale, geom_scale),
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
@@ -955,11 +955,11 @@ impl Renderer {
                         }
                     }
                     let (world_scale, world_rot, w_pos) = world.to_scale_rotation_translation();
-                    let instance = Self::instance_for_material(
+                    let instance = InstanceData::for_material(
                         &lod.material,
                         lod.receive_shadow,
                         w_pos,
-                        world_scale * geom_scale,
+                        (world_scale, geom_scale),
                         world_rot,
                     );
                     let cutout = lod.material.is_alpha_masked().then(|| {
@@ -993,11 +993,11 @@ impl Renderer {
 
             self.stats.instances += 1;
             let (world_scale, world_rot, w_pos) = world.to_scale_rotation_translation();
-            let instance = Self::instance_for_material(
+            let instance = InstanceData::for_material(
                 material,
                 lod.receive_shadow,
                 w_pos,
-                world_scale * geom_scale,
+                (world_scale, geom_scale),
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
@@ -1954,30 +1954,6 @@ impl Renderer {
         }
         self.vat_state.reset();
         self.stats = RenderStats::default();
-    }
-
-    fn instance_for_material(
-        m: &StandardMaterial,
-        receive_shadow: bool,
-        pos: Vec3,
-        scale: Vec3,
-        rot: Quat,
-    ) -> InstanceData {
-        InstanceData::new(pos, scale, rot, m.color)
-            .with_material(*m)
-            .with_opacity(m.opacity)
-            .with_normal_scale(if m.normal_map.is_some() {
-                m.normal_scale
-            } else {
-                0.0
-            })
-            .with_uv_transform(m.uv_scale, m.uv_offset)
-            .with_receive_shadow(receive_shadow)
-            .with_clearcoat(m.clearcoat, m.clearcoat_roughness)
-            .with_transmission(m.transmission, m.ior, m.thickness)
-            .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
-            .with_ao_intensity(m.ao_intensity)
-            .with_alpha_cutoff(m.alpha_cutoff)
     }
 
     /// Evaluates or retrieves cached morph-deformed [`MeshData`] for `entry`, avoiding CPU

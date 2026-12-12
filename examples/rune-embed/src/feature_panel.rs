@@ -422,6 +422,19 @@ mod tests {
         let mut rt = runtime();
         for id in FeatureId::all() {
             click(&mut rt, &menu_key(SceneKind::Feature(id)));
+            // Let the card finish sliding to its new height before measuring a widget in it.
+            // Settled means unmoved for a quarter second, so a slide that starts late still counts.
+            let mut card = rt.presented("feature-card");
+            let mut still = 0;
+            for _ in 0..600 {
+                rt.frame(1.0 / 60.0);
+                let now = rt.presented("feature-card");
+                still = if now == card { still + 1 } else { 0 };
+                card = now;
+                if still >= 15 {
+                    break;
+                }
+            }
             for control in rt.state.features.get(id).controls() {
                 let key = control_key(id, control.id);
                 match control.kind {

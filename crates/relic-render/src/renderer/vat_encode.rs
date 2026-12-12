@@ -393,11 +393,11 @@ impl Renderer {
                         caster_bounds.add_aabb(wb);
                     }
                     let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-                    let instance = Self::instance_for_material(
+                    let instance = InstanceData::for_material(
                         &entry.material,
                         entry.receive_shadow,
                         world_pos,
-                        world_scale,
+                        (world_scale, glam::Vec3::ONE),
                         world_rot,
                     );
                     let double_sided = entry.is_double_sided();
@@ -440,11 +440,11 @@ impl Renderer {
 
             self.stats.instances += 1;
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-            let instance = Self::instance_for_material(
+            let instance = InstanceData::for_material(
                 &entry.material,
                 entry.receive_shadow,
                 world_pos,
-                world_scale,
+                (world_scale, glam::Vec3::ONE),
                 world_rot,
             );
             let tex = self.resolve_material_textures(device, queue, scene, &entry.material, frame);

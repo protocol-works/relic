@@ -786,6 +786,10 @@ impl VatMeshPass {
                         binding: LIGHT_CLUSTER_BINDING,
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: crate::area_light::LTC_LUT_BINDING,
+                        resource: wgpu::BindingResource::TextureView(self.shared.ltc_lut().view()),
+                    },
                 ],
             });
             let key = SceneBindGroupKey {

@@ -51,6 +51,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod area_light;
 pub mod blit;
 #[cfg(feature = "compute")]
 pub mod compute;

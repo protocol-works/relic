@@ -53,6 +53,8 @@ struct SkinnedDrawUniforms {
     physical_params: vec4<f32>,
     sheen_params: vec4<f32>,
     extra_params: vec4<f32>,
+    volume_iridescence: vec4<f32>,
+    aniso_film: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniforms;

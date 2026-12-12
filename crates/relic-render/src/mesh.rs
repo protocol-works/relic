@@ -157,19 +157,22 @@ impl MeshPipelineKey {
 
 /// Packed GPU light record (64 bytes, 16-byte aligned).
 ///
-/// Supports four analytic light types selected by `pos_kind[3]`:
+/// The light type is selected by `pos_kind[3]`:
 /// * `0.0`: Directional (`dir_range.xyz` points *towards* the light).
 /// * `1.0`: Point (`pos_kind.xyz` = world position, `dir_range.w` = cutoff range or `0.0` for infinite).
 /// * `2.0`: Spot (`pos_kind.xyz` = world position, `dir_range.xyz` points *towards* the light, i.e.
 ///   `-shine_direction`; `spot_shadow.xy` = `(cos_inner, cos_outer)`).
 /// * `3.0`: Hemisphere (`dir_range.xyz` = sky `up`, `color_intensity.xyz` = linear sky color,
 ///   `spot_shadow.xyz` = linear ground color).
+/// * `4.0`: Rect area (`pos_kind.xyz` = panel centre, `dir_range.xyz` and `spot_shadow.xyz` = its
+///   half-width and half-height edge vectors; see [`Self::rect_area`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuLight {
-    /// `xyz` = world position (Point / Spot); `w` = light kind (`0.0`, `1.0`, `2.0`, or `3.0`).
+    /// `xyz` = world position (Point / Spot / Rect area); `w` = light kind (`0.0..=4.0`).
     pub pos_kind: [f32; 4],
-    /// `xyz` = unit direction (*towards* light for Directional/Spot; `up` axis for Hemisphere);
+    /// `xyz` = unit direction (*towards* light for Directional/Spot; `up` axis for Hemisphere),
+    /// or the half-width edge vector of a Rect area panel;
     /// `w` = distance cutoff range (`<= 0.0` disables range cutoff).
     pub dir_range: [f32; 4],
     /// `xyz` = **linear** RGB color (or sky RGB for Hemisphere); `w` = radiance intensity.
@@ -182,6 +185,8 @@ pub struct GpuLight {
     /// * Spot (`kind == 2.0`): `x` = `cos_inner`, `y` = `cos_outer`, `z` = shadow slot, `w` =
     ///   normal offset.
     /// * Hemisphere (`kind == 3.0`): `xyz` = **linear** RGB ground color, `w` = `0.0`.
+    /// * Rect area (`kind == 4.0`): `xyz` = half-height edge vector, with the half-width edge
+    ///   vector in `dir_range.xyz` (see [`Self::rect_area`]).
     pub spot_shadow: [f32; 4],
 }
 
@@ -439,7 +444,7 @@ impl SceneLighting {
     }
 }
 
-/// One instanced 3D mesh draw record (144 bytes = `9 × 16` B, 16-byte aligned for the GPU).
+/// One instanced 3D mesh draw record (176 bytes = `11 × 16` B, 16-byte aligned for the GPU).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct InstanceData {
@@ -468,6 +473,13 @@ pub struct InstanceData {
     /// Cloth / velvet sheen parameters `[sheen_r * sheen, sheen_g * sheen, sheen_b * sheen, sheen_roughness]`
     /// (default `[0.0, 0.0, 0.0, 0.5]`).
     pub sheen_params: [f32; 4],
+    /// `xyz` = Beer–Lambert absorption coefficient per world unit of the transmissive volume
+    /// (`0.0` = clear), `w` = thin-film `iridescence` strength (`0.0..=1.0`). Default all zero.
+    pub volume_iridescence: [f32; 4],
+    /// `xy` = `anisotropy × (cos, sin)` of the anisotropy rotation (zero = isotropic),
+    /// `z` = thin-film index of refraction, `w` = thin-film thickness in nanometres
+    /// (default `[0.0, 0.0, 1.3, 400.0]`).
+    pub aniso_film: [f32; 4],
 }
 
 impl InstanceData {
@@ -486,6 +498,8 @@ impl InstanceData {
             shadow_flags: [1.0, 1.0, 0.0, 0.5],
             physical_params: [0.0, 0.08, 0.0, 1.5],
             sheen_params: [0.0, 0.0, 0.0, 0.5],
+            volume_iridescence: [0.0; 4],
+            aniso_film: [0.0, 0.0, 1.3, 400.0],
         }
     }
 
@@ -856,6 +870,8 @@ impl MeshUniforms {
     }
 }
 
+pub(crate) mod instance_ext;
+pub(crate) mod physical_wgsl;
 mod shared;
 pub(crate) mod wgsl;
 
@@ -863,7 +879,7 @@ pub(crate) use shared::{SharedMeshPipelines, SharedMeshResources};
 
 pub(crate) const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![
     3 => Float32x4,
     4 => Float32x4,
     5 => Float32x4,
@@ -872,7 +888,9 @@ pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_
     8 => Float32x4,
     9 => Float32x4,
     10 => Float32x4,
-    11 => Float32x4
+    11 => Float32x4,
+    12 => Float32x4,
+    13 => Float32x4
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1313,6 +1331,12 @@ impl InstancedMeshPass {
                         binding: LIGHT_CLUSTER_BINDING,
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: crate::area_light::LTC_LUT_BINDING,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.shared.resources().ltc_lut().view(),
+                        ),
+                    },
                 ],
             });
             let key = SceneBindGroupKey {
@@ -1426,7 +1450,7 @@ mod tests {
 
     #[test]
     fn instance_light_and_uniform_layouts_are_16_byte_aligned_and_materials_compose() {
-        assert_eq!(std::mem::size_of::<InstanceData>(), 144);
+        assert_eq!(std::mem::size_of::<InstanceData>(), 176);
         assert_eq!(std::mem::size_of::<InstanceData>() % 16, 0);
         assert!(std::mem::size_of::<InstanceData>() <= 16_384);
         assert_eq!(std::mem::size_of::<GpuLight>(), 64);

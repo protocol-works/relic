@@ -157,6 +157,8 @@ struct VatVertIn {
     @location(9) inst_shadow_flags: vec4<f32>,
     @location(10) inst_physical: vec4<f32>,
     @location(11) inst_sheen: vec4<f32>,
+    @location(12) inst_volume_iridescence: vec4<f32>,
+    @location(13) inst_aniso_film: vec4<f32>,
 };
 
 @vertex
@@ -183,6 +185,8 @@ fn vs_main(v: VatVertIn) -> VertOut {
     out.physical_params = v.inst_physical;
     out.sheen_params = v.inst_sheen;
     out.cutoff_thickness = vec2<f32>(v.inst_shadow_flags.z, v.inst_shadow_flags.w);
+    out.volume_iridescence = v.inst_volume_iridescence;
+    out.aniso_film = v.inst_aniso_film;
     return out;
 }
 "#;

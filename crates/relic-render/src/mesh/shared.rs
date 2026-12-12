@@ -1,9 +1,11 @@
-//! Shared PBR mesh bind-group layouts, fallback textures, dummy IBL/shadow resources, and
+//! Shared PBR mesh bind-group layouts, fallback textures, dummy IBL/shadow resources, the area
+//! light lookup table, and
 //! on-demand pipeline caches shared across [`super::InstancedMeshPass`] batches (as well as
 //! [`crate::SkinnedMeshPass`] and [`crate::VatMeshPass`] fallback resources).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::area_light::{LTC_LUT_BINDING, LtcLut};
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::ibl::{DummyIbl, sampled_cube_entry};
 use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create_cluster_texture};
@@ -20,6 +22,7 @@ pub(crate) struct SharedMeshResources {
     pub(crate) scene_bgl: wgpu::BindGroupLayout,
     pub(crate) defaults: DefaultTextures,
     dummy_ibl: OnceLock<DummyIbl>,
+    ltc_lut: LtcLut,
     _dummy_shadow_texture: wgpu::Texture,
     dummy_shadow_view: wgpu::TextureView,
     dummy_shadow_sampler: wgpu::Sampler,
@@ -63,6 +66,7 @@ impl SharedMeshResources {
                 sampled_texture_entry(6),
                 sampled_texture_entry(7),
                 cluster_texture_entry(),
+                sampled_texture_entry(LTC_LUT_BINDING),
             ],
         });
         let defaults = DefaultTextures::from_device(device);
@@ -90,6 +94,7 @@ impl SharedMeshResources {
             scene_bgl,
             defaults,
             dummy_ibl: OnceLock::new(),
+            ltc_lut: LtcLut::new(device),
             _dummy_shadow_texture: dummy_shadow_texture,
             dummy_shadow_view,
             dummy_shadow_sampler,
@@ -103,6 +108,12 @@ impl SharedMeshResources {
 
     pub(crate) fn dummy_ibl(&self) -> &DummyIbl {
         self.dummy_ibl.get_or_init(|| DummyIbl::new(&self.device))
+    }
+
+    /// The rectangular area light lookup table bound at [`LTC_LUT_BINDING`].
+    #[inline]
+    pub(crate) fn ltc_lut(&self) -> &LtcLut {
+        &self.ltc_lut
     }
 
     /// Placeholder cluster-mask view for passes that visit every light.
@@ -156,6 +167,10 @@ impl SharedMeshResources {
                     binding: LIGHT_CLUSTER_BINDING,
                     resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: LTC_LUT_BINDING,
+                    resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
+                },
             ],
         })
     }
@@ -173,6 +188,7 @@ impl SharedMeshResources {
 
     pub(crate) fn flush_fallback_init(&self, queue: &wgpu::Queue) {
         self.defaults.ensure_uploaded_shared(queue);
+        self.ltc_lut.ensure_uploaded(queue);
         if let Some(dummy_ibl) = self.dummy_ibl.get() {
             dummy_ibl.ensure_initialized_shared(queue);
         }

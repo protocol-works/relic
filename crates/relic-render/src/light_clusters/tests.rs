@@ -265,6 +265,24 @@ fn unbounded_and_non_finite_lights_reach_every_cluster() {
     assert!(clusters_with(&grid, 2) < total / 20);
 }
 
+/// A rectangular area light has no range to bin by, so the culled loop must still visit it
+/// everywhere.
+#[test]
+fn rect_area_lights_reach_every_cluster() {
+    let camera = perspective();
+    let panel = GpuLight::rect_area(
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::X,
+        Vec3::Z * 0.5,
+        [1.0; 3],
+        2.0,
+    );
+    let lights = [panel, point(Vec3::new(2.0, 1.0, 0.0), 1.0)];
+    assert_eq!(cullable_count(&lights), 1);
+    let (grid, _, _) = assert_conservative(&camera, &lights);
+    assert_eq!(clusters_with(&grid, 0), grid.masks().len());
+}
+
 #[test]
 fn degenerate_camera_keeps_every_light_in_every_cluster() {
     // `up` parallel to the view direction has no valid view basis.

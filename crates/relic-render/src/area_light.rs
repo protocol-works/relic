@@ -1,0 +1,379 @@
+//! GPU support for [`relic_core::RectAreaLight`]: the embedded Linearly Transformed Cosine (LTC)
+//! lookup table and the [`GpuLight`] encoding of a rectangular emitter.
+//!
+//! An LTC warps a clamped cosine lobe into the GGX specular lobe with a `3 × 3` matrix, so the
+//! integral of GGX over a polygonal light becomes the closed-form integral of a cosine over the
+//! inversely transformed polygon (Heitz, Dupuy, Hill & Neubelt, SIGGRAPH 2016). The table holds
+//! that inverse matrix and the lobe's directional albedo per (roughness, view angle); it is
+//! produced by `examples/ltc_fit.rs` and needs no optional GPU feature to sample.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use glam::Vec3;
+
+use crate::mesh::GpuLight;
+
+/// Cells along each axis of the LTC table (`u` = roughness, `v` = `sqrt(1 - cos θ)`).
+pub(crate) const LTC_LUT_SIZE: u32 = 64;
+
+/// `@group(0)` binding of the lookup table in the lit shaders.
+pub(crate) const LTC_LUT_BINDING: u32 = 9;
+
+/// `128 × 64` `Rgba16Float` atlas: inverse-matrix terms on the left, lobe albedo on the right.
+const LTC_LUT_BYTES: &[u8; (LTC_LUT_SIZE * LTC_LUT_SIZE * 2 * 8) as usize] =
+    include_bytes!("area_light/ltc_lut.bin");
+
+/// The LTC table as a sampled GPU texture, uploaded once on first use.
+#[derive(Debug)]
+pub(crate) struct LtcLut {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    uploaded: AtomicBool,
+}
+
+impl LtcLut {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-ltc-lut"),
+            size: Self::extent(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            texture,
+            view,
+            uploaded: AtomicBool::new(false),
+        }
+    }
+
+    const fn extent() -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: LTC_LUT_SIZE * 2,
+            height: LTC_LUT_SIZE,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// Uploads the table the first time it is called; later calls are a single atomic load.
+    pub(crate) fn ensure_uploaded(&self, queue: &wgpu::Queue) {
+        if self.uploaded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        queue.write_texture(
+            self.texture.as_image_copy(),
+            LTC_LUT_BYTES,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LTC_LUT_SIZE * 2 * 8),
+                rows_per_image: Some(LTC_LUT_SIZE),
+            },
+            Self::extent(),
+        );
+    }
+}
+
+impl GpuLight {
+    /// Creates a one-sided rectangular area light centred on `position` spanning
+    /// `±half_width ± half_height`, shining along `half_height × half_width` with radiance
+    /// `linear_color × intensity`. See [`relic_core::RectAreaLight::half_axes`].
+    #[inline]
+    pub fn rect_area(
+        position: Vec3,
+        half_width: Vec3,
+        half_height: Vec3,
+        linear_color: [f32; 3],
+        intensity: f32,
+    ) -> Self {
+        Self {
+            pos_kind: [position.x, position.y, position.z, 4.0],
+            dir_range: [half_width.x, half_width.y, half_width.z, 0.0],
+            color_intensity: [
+                linear_color[0],
+                linear_color[1],
+                linear_color[2],
+                intensity.max(0.0),
+            ],
+            spot_shadow: [half_height.x, half_height.y, half_height.z, 0.0],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::PI;
+
+    use glam::{Mat3, Quat};
+    use relic_core::RectAreaLight;
+
+    use super::*;
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = i32::from((bits >> 10) & 0x1f);
+        let mantissa = f32::from(bits & 0x03ff);
+        let magnitude = match exponent {
+            0 => mantissa * 2.0_f32.powi(-24),
+            31 => f32::INFINITY,
+            _ => (1.0 + mantissa / 1024.0) * 2.0_f32.powi(exponent - 15),
+        };
+        sign * magnitude
+    }
+
+    fn texel(half: u32, column: u32, row: u32) -> [f32; 4] {
+        let index = ((row * LTC_LUT_SIZE * 2 + half * LTC_LUT_SIZE + column) * 8) as usize;
+        std::array::from_fn(|channel| {
+            let at = index + channel * 2;
+            f16_to_f32(u16::from_le_bytes([
+                LTC_LUT_BYTES[at],
+                LTC_LUT_BYTES[at + 1],
+            ]))
+        })
+    }
+
+    /// Bilinear lookup matching the shader's `ltc_uv` addressing.
+    fn sample(half: u32, roughness: f32, ndotv: f32) -> [f32; 4] {
+        let last = (LTC_LUT_SIZE - 1) as f32;
+        let x = roughness.clamp(0.0, 1.0) * last;
+        let y = (1.0 - ndotv.clamp(0.0, 1.0)).sqrt() * last;
+        let (x0, y0) = (x.floor().min(last - 1.0), y.floor().min(last - 1.0));
+        let (tx, ty) = (x - x0, y - y0);
+        let (c, r) = (x0 as u32, y0 as u32);
+        let corners = [
+            texel(half, c, r),
+            texel(half, c + 1, r),
+            texel(half, c, r + 1),
+            texel(half, c + 1, r + 1),
+        ];
+        std::array::from_fn(|i| {
+            let top = corners[0][i] + (corners[1][i] - corners[0][i]) * tx;
+            let bottom = corners[2][i] + (corners[3][i] - corners[2][i]) * tx;
+            top + (bottom - top) * ty
+        })
+    }
+
+    /// Port of the shader's `ltc_edge`: the edge's share of the polygon's vector form factor.
+    fn edge(v1: Vec3, v2: Vec3) -> Vec3 {
+        let x = v1.dot(v2);
+        let y = x.abs();
+        let a = 0.854_398_5 + (0.496_515_5 + 0.014_520_6 * y) * y;
+        let b = 3.417_594 + (4.161_672_4 + y) * y;
+        let v = a / b;
+        let theta_over_sin = if x > 0.0 {
+            v
+        } else {
+            0.5 / (1.0 - x * x).max(1e-7).sqrt() - v
+        };
+        v1.cross(v2) * theta_over_sin
+    }
+
+    /// Port of the shader's `ltc_clipped_form_factor`: the form factor of the sphere that has
+    /// vector form factor `f`, clipped by the horizon of a `+Z`-up frame.
+    fn clipped_form_factor(f: Vec3) -> f32 {
+        let len = f.length();
+        if len <= 1e-7 {
+            return 0.0;
+        }
+        let cos_t = (f.z / len).clamp(-1.0, 1.0);
+        let sin2_sigma = len.min(0.9999);
+        if cos_t * cos_t >= sin2_sigma {
+            return f.z.max(0.0);
+        }
+        let sin_t = (1.0 - cos_t * cos_t).sqrt();
+        let x = (1.0 / sin2_sigma - 1.0).sqrt();
+        let y = -x * (cos_t / sin_t);
+        let s = sin_t * (1.0 - y * y).max(0.0).sqrt();
+        (((cos_t * y.clamp(-1.0, 1.0).acos() - x * s) * sin2_sigma + (s / x).atan()) / PI).max(0.0)
+    }
+
+    /// Port of the shader's `ltc_polygon`: horizon-clipped form factor of the rectangle seen
+    /// from the origin of a `+Z`-up frame after applying `transform`.
+    fn polygon(transform: Mat3, corners: [Vec3; 4]) -> f32 {
+        let l = corners.map(|corner| (transform * corner).normalize());
+        clipped_form_factor(
+            edge(l[0], l[1]) + edge(l[1], l[2]) + edge(l[2], l[3]) + edge(l[3], l[0]),
+        )
+    }
+
+    fn inverse_matrix(roughness: f32, ndotv: f32) -> Mat3 {
+        let t = sample(0, roughness, ndotv);
+        Mat3::from_cols(
+            Vec3::new(t[0], 0.0, t[1]),
+            Vec3::Y,
+            Vec3::new(t[2], 0.0, t[3]),
+        )
+    }
+
+    fn smith_lambda(alpha: f32, cos_theta: f32) -> f32 {
+        if cos_theta >= 1.0 {
+            return 0.0;
+        }
+        let tan2 = (1.0 - cos_theta * cos_theta) / (cos_theta * cos_theta);
+        0.5 * (-1.0 + (1.0 + alpha * alpha * tan2).sqrt())
+    }
+
+    /// Fresnel-free GGX specular BRDF times `cos θ_l` in a `+Z`-up frame.
+    fn ggx_cos(v: Vec3, l: Vec3, alpha: f32) -> f32 {
+        if l.z <= 0.0 || v.z <= 0.0 {
+            return 0.0;
+        }
+        let h = (v + l).normalize();
+        let denom = h.z * h.z * (alpha * alpha - 1.0) + 1.0;
+        let d = alpha * alpha / (PI * denom * denom);
+        let g2 = 1.0 / (1.0 + smith_lambda(alpha, v.z) + smith_lambda(alpha, l.z));
+        d * g2 / (4.0 * v.z)
+    }
+
+    /// Midpoint-rule integral of `integrand(direction)` over the solid angle the panel subtends
+    /// from the origin.
+    fn integrate(light: &RectAreaLight, integrand: impl Fn(Vec3) -> f32) -> f32 {
+        const STEPS: usize = 384;
+        let (hx, hy) = light.half_axes();
+        let normal = light.direction();
+        let cell_area = light.area() / (STEPS * STEPS) as f32;
+        let mut sum = 0.0_f64;
+        for j in 0..STEPS {
+            for i in 0..STEPS {
+                let s = (i as f32 + 0.5) / STEPS as f32 * 2.0 - 1.0;
+                let t = (j as f32 + 0.5) / STEPS as f32 * 2.0 - 1.0;
+                let point = light.position + hx * s + hy * t;
+                let dist2 = point.length_squared();
+                let dir = point / dist2.sqrt();
+                let cos_light = (-dir).dot(normal).max(0.0);
+                sum += f64::from(integrand(dir) * cos_light / dist2 * cell_area);
+            }
+        }
+        sum as f32
+    }
+
+    fn panel(position: Vec3, width: f32, height: f32) -> RectAreaLight {
+        RectAreaLight::look_at(position, Vec3::ZERO, 0xffffff, 1.0, width, height)
+    }
+
+    #[test]
+    fn table_is_finite_and_tends_to_a_plain_cosine_for_rough_head_on_views() {
+        for row in 0..LTC_LUT_SIZE {
+            for column in 0..LTC_LUT_SIZE {
+                let matrix = texel(0, column, row);
+                let albedo = texel(1, column, row);
+                assert!(matrix.iter().chain(&albedo).all(|value| value.is_finite()));
+                assert!(
+                    (0.0..=1.001).contains(&albedo[0]),
+                    "albedo {} at ({column}, {row})",
+                    albedo[0]
+                );
+                assert!(albedo[1] >= 0.0 && albedo[1] <= albedo[0] + 1e-3);
+            }
+        }
+        // Head-on lobes are isotropic, leaving one informative term: the lobe's width relative
+        // to a cosine. Fully rough GGX is close to a cosine; sharper lobes are much narrower.
+        let rough = texel(0, LTC_LUT_SIZE - 1, 0);
+        let smooth = texel(0, 8, 0);
+        for head_on in [rough, smooth] {
+            assert!((head_on[0] - 1.0).abs() < 1e-3);
+            assert!(head_on[1].abs() < 1e-3 && head_on[2].abs() < 1e-3);
+        }
+        assert!((rough[3] - 1.0).abs() < 0.35, "width = {}", rough[3]);
+        assert!(smooth[3] < 0.1, "width = {}", smooth[3]);
+    }
+
+    #[test]
+    fn diffuse_form_factor_matches_numerical_integration() {
+        // Exact while the whole panel is above the horizon.
+        let above = [
+            panel(Vec3::new(0.0, 0.0, 2.0), 2.0, 1.0),
+            panel(Vec3::new(1.5, -0.5, 1.5), 1.0, 3.0),
+            panel(Vec3::new(-2.0, 2.0, 0.8), 1.5, 0.5),
+            // Aimed off to the side, so the rectangle is seen obliquely.
+            panel(Vec3::new(0.5, 0.5, 1.0), 2.0, 2.0)
+                .with_rotation(Quat::from_rotation_y(0.6) * Quat::from_rotation_x(PI)),
+        ];
+        // Once the panel dips below the horizon a sphere of equal form factor stands in for it,
+        // which is close for compact shapes and a coarser estimate for elongated ones.
+        let clipped = [
+            panel(Vec3::new(2.0, 0.0, 0.0), 2.0, 2.0),
+            panel(Vec3::new(1.5, 1.0, 0.3), 3.0, 1.0),
+        ];
+        for (lights, slack) in [(&above[..], 2e-3), (&clipped[..], 1.5e-2)] {
+            for light in lights {
+                let reference = integrate(light, |dir| dir.z.max(0.0) / PI);
+                let closed_form = polygon(Mat3::IDENTITY, light.corners());
+                assert!(
+                    (closed_form - reference).abs() < slack + 0.01 * reference,
+                    "{light:?}: closed form {closed_form} vs reference {reference}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_seen_from_behind_its_winding_contributes_nothing() {
+        // Reversing the corner order flips the vector form factor below the horizon.
+        let light = panel(Vec3::new(0.0, 0.0, 2.0), 2.0, 1.0);
+        let mut reversed = light.corners();
+        reversed.reverse();
+        assert!(polygon(Mat3::IDENTITY, light.corners()) > 0.05);
+        assert_eq!(polygon(Mat3::IDENTITY, reversed), 0.0);
+    }
+
+    #[test]
+    fn specular_integral_tracks_brute_force_ggx_across_roughness_and_view_angle() {
+        let panels = [
+            panel(Vec3::new(0.0, 0.0, 2.0), 2.0, 1.0),
+            panel(Vec3::new(-1.5, 0.5, 1.5), 1.5, 1.5),
+            panel(Vec3::new(-2.5, 0.0, 1.0), 1.0, 2.0),
+        ];
+        for roughness in [0.3_f32, 0.5, 0.75, 1.0] {
+            for degrees in [0.0_f32, 30.0, 55.0, 70.0] {
+                let theta = degrees.to_radians();
+                // The shader's tangent frame puts the view vector in the +X half of the XZ plane.
+                let v = Vec3::new(theta.sin(), 0.0, theta.cos());
+                let alpha = roughness * roughness;
+                let albedo = sample(1, roughness, v.z)[0];
+                let inverse = inverse_matrix(roughness, v.z);
+                for light in &panels {
+                    let reference = integrate(light, |dir| ggx_cos(v, dir, alpha));
+                    let fitted = albedo * polygon(inverse, light.corners());
+                    let error = (fitted - reference).abs();
+                    assert!(
+                        error < 0.012 + 0.15 * reference,
+                        "roughness {roughness}, {degrees} deg, panel at {}: \
+                         fitted {fitted} vs reference {reference}",
+                        light.position
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_area_gpu_light_carries_both_half_axes() {
+        let light = panel(Vec3::new(1.0, 2.0, 3.0), 4.0, 2.0).with_intensity(-1.0);
+        let (half_width, half_height) = light.half_axes();
+        let gpu = GpuLight::rect_area(
+            light.position,
+            half_width,
+            half_height,
+            light.color,
+            light.intensity,
+        );
+        assert_eq!(gpu.pos_kind, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(gpu.color_intensity[3], 0.0);
+        let stored_width = Vec3::from_slice(&gpu.dir_range[..3]);
+        let stored_height = Vec3::from_slice(&gpu.spot_shadow[..3]);
+        assert!((stored_width.length() - 2.0).abs() < 1e-5);
+        assert!((stored_height.length() - 1.0).abs() < 1e-5);
+        // The shader derives the emitting side from the two axes.
+        let emit = stored_height.cross(stored_width).normalize();
+        assert!((emit - light.direction()).length() < 1e-5);
+    }
+}

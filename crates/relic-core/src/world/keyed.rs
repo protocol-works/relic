@@ -173,6 +173,7 @@ impl Scene {
         self.extra_directional_lights.clear();
         self.point_lights.clear();
         self.spot_lights.clear();
+        self.rect_area_lights.clear();
         self.outlined_nodes.clear();
         self.key_to_node.clear();
         self.node_to_key.clear();

@@ -968,7 +968,7 @@ fn decode_data_uri(uri: &str) -> Result<(Option<String>, Vec<u8>), AssetError> {
 }
 
 #[derive(Clone, Debug)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
@@ -985,7 +985,7 @@ impl JsonValue {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&JsonValue> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
         let entries = self.as_object()?;
         entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
     }
@@ -1018,7 +1018,7 @@ impl JsonValue {
         }
     }
 
-    fn as_f32(&self) -> Option<f32> {
+    pub(crate) fn as_f32(&self) -> Option<f32> {
         self.as_f64().map(|n| n as f32).filter(|n| n.is_finite())
     }
 
@@ -1653,6 +1653,21 @@ pub struct ImportedMaterial {
     pub sheen_color_factor: [f32; 3],
     /// `KHR_materials_sheen` perceptual `sheenRoughnessFactor` in `0.0..=1.0` (defaults to `0.5`).
     pub sheen_roughness_factor: f32,
+    /// `KHR_materials_volume` **linear** RGB `attenuationColor` (defaults to `[1.0, 1.0, 1.0]`).
+    pub attenuation_color: [f32; 3],
+    /// `KHR_materials_volume` `attenuationDistance` (`> 0.0`, defaults to [`f32::INFINITY`]).
+    pub attenuation_distance: f32,
+    /// `KHR_materials_anisotropy` `anisotropyStrength` in `0.0..=1.0` (defaults to `0.0`).
+    pub anisotropy_strength: f32,
+    /// `KHR_materials_anisotropy` `anisotropyRotation` in radians (defaults to `0.0`).
+    pub anisotropy_rotation: f32,
+    /// `KHR_materials_iridescence` `iridescenceFactor` in `0.0..=1.0` (defaults to `0.0`).
+    pub iridescence_factor: f32,
+    /// `KHR_materials_iridescence` `iridescenceIor` (defaults to `1.3`).
+    pub iridescence_ior: f32,
+    /// `KHR_materials_iridescence` `[iridescenceThicknessMinimum, iridescenceThicknessMaximum]`
+    /// in nanometres (defaults to `[100.0, 400.0]`).
+    pub iridescence_thickness_range: [f32; 2],
 }
 
 impl Default for ImportedMaterial {
@@ -1689,6 +1704,13 @@ impl ImportedMaterial {
             sheen_factor: 0.0,
             sheen_color_factor: [1.0, 1.0, 1.0],
             sheen_roughness_factor: 0.5,
+            attenuation_color: [1.0, 1.0, 1.0],
+            attenuation_distance: f32::INFINITY,
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
+            iridescence_factor: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness_range: [100.0, 400.0],
         }
     }
 
@@ -3107,7 +3129,10 @@ fn infer_mime_from_uri(uri: &str) -> Option<String> {
     }
 }
 
-fn json_f32_array<const N: usize>(val: &JsonValue, label: &str) -> Result<[f32; N], AssetError> {
+pub(crate) fn json_f32_array<const N: usize>(
+    val: &JsonValue,
+    label: &str,
+) -> Result<[f32; N], AssetError> {
     let arr = val.as_array().ok_or_else(|| {
         AssetError::MalformedJson(format!("{label} must be a JSON array of {N} numbers"))
     })?;
@@ -3656,75 +3681,7 @@ fn decode_gltf_root(
                 mat.double_sided = ds;
             }
             if let Some(exts) = m_obj.get("extensions") {
-                if let Some(cc) = exts.get("KHR_materials_clearcoat") {
-                    mat.clearcoat_factor = cc
-                        .get("clearcoatFactor")
-                        .and_then(JsonValue::as_f32)
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                    mat.clearcoat_roughness_factor = cc
-                        .get("clearcoatRoughnessFactor")
-                        .and_then(JsonValue::as_f32)
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                }
-                if let Some(tr) = exts.get("KHR_materials_transmission") {
-                    mat.transmission_factor = tr
-                        .get("transmissionFactor")
-                        .and_then(JsonValue::as_f32)
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                }
-                if let Some(ior_ext) = exts.get("KHR_materials_ior") {
-                    let parsed_ior = ior_ext
-                        .get("ior")
-                        .and_then(JsonValue::as_f32)
-                        .unwrap_or(1.5);
-                    mat.ior = parsed_ior.clamp(1.0, 2.5);
-                }
-                if let Some(vol) = exts.get("KHR_materials_volume") {
-                    mat.thickness_factor = vol
-                        .get("thicknessFactor")
-                        .and_then(JsonValue::as_f32)
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                }
-                if let Some(es) = exts.get("KHR_materials_emissive_strength") {
-                    let strength = es.get("emissiveStrength").and_then(JsonValue::as_f32);
-                    let strength = strength.unwrap_or(1.0).max(0.0);
-                    mat.emissive_factor = mat.emissive_factor.map(|c| c * strength);
-                }
-                if let Some(sh) = exts.get("KHR_materials_sheen") {
-                    let explicit_factor = sh.get("sheenFactor").and_then(JsonValue::as_f32);
-                    if let Some(scf_val) = sh.get("sheenColorFactor") {
-                        let scf = json_f32_array::<3>(
-                            scf_val,
-                            &format!(
-                                "materials[{mi}].extensions.KHR_materials_sheen.sheenColorFactor"
-                            ),
-                        )?;
-                        let max_c = scf[0].max(scf[1]).max(scf[2]).max(0.0);
-                        mat.sheen_color_factor = scf;
-                        mat.sheen_factor = explicit_factor
-                            .unwrap_or(if max_c > 1e-6 { 1.0 } else { 0.0 })
-                            .clamp(0.0, 1.0);
-                    } else {
-                        mat.sheen_color_factor = [0.0, 0.0, 0.0];
-                        if let Some(sf) = explicit_factor {
-                            mat.sheen_factor = sf.clamp(0.0, 1.0);
-                            if mat.sheen_factor > 1e-6 {
-                                mat.sheen_color_factor = [1.0, 1.0, 1.0];
-                            }
-                        } else {
-                            mat.sheen_factor = 0.0;
-                        }
-                    }
-                    mat.sheen_roughness_factor = sh
-                        .get("sheenRoughnessFactor")
-                        .and_then(JsonValue::as_f32)
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                }
+                crate::gltf_material::parse_material_extensions(exts, mi, &mut mat)?;
             }
             materials.push(mat);
         }
@@ -4888,48 +4845,8 @@ impl GlbBuilder {
             if let Some(idx) = mat.emissive_texture {
                 m_fields.push(format!("\"emissiveTexture\":{{\"index\":{idx}}}"));
             }
-            let mut ext_fields = Vec::new();
-            if emissive_strength > 1.0 {
-                ext_fields.push(format!(
-                    "\"KHR_materials_emissive_strength\":{{\"emissiveStrength\":{}}}",
-                    fmt_json_f32(emissive_strength),
-                ));
-            }
-            if mat.clearcoat_factor > 1e-6 {
-                ext_fields.push(format!(
-                    "\"KHR_materials_clearcoat\":{{\"clearcoatFactor\":{},\"clearcoatRoughnessFactor\":{}}}",
-                    fmt_json_f32(mat.clearcoat_factor),
-                    fmt_json_f32(mat.clearcoat_roughness_factor),
-                ));
-            }
-            if mat.transmission_factor > 1e-6 {
-                ext_fields.push(format!(
-                    "\"KHR_materials_transmission\":{{\"transmissionFactor\":{}}}",
-                    fmt_json_f32(mat.transmission_factor),
-                ));
-                ext_fields.push(format!(
-                    "\"KHR_materials_volume\":{{\"thicknessFactor\":{}}}",
-                    fmt_json_f32(mat.thickness_factor),
-                ));
-            }
-            if (mat.ior - 1.5).abs() > 1e-5 {
-                ext_fields.push(format!(
-                    "\"KHR_materials_ior\":{{\"ior\":{}}}",
-                    fmt_json_f32(mat.ior),
-                ));
-            }
-            if mat.sheen_factor > 1e-6 {
-                let scaled_sheen = [
-                    mat.sheen_color_factor[0] * mat.sheen_factor,
-                    mat.sheen_color_factor[1] * mat.sheen_factor,
-                    mat.sheen_color_factor[2] * mat.sheen_factor,
-                ];
-                ext_fields.push(format!(
-                    "\"KHR_materials_sheen\":{{\"sheenColorFactor\":{},\"sheenRoughnessFactor\":{}}}",
-                    fmt_json_f32_slice(&scaled_sheen),
-                    fmt_json_f32(mat.sheen_roughness_factor),
-                ));
-            }
+            let ext_fields =
+                crate::gltf_material::material_extension_fields(mat, emissive_strength);
             for name in ext_fields.iter().filter_map(|f| f.split('"').nth(1)) {
                 if !extensions_used.iter().any(|used| used == name) {
                     extensions_used.push(name.to_owned());
@@ -5256,12 +5173,12 @@ fn json_quote(s: &str) -> String {
 }
 
 #[inline]
-fn fmt_json_f32(v: f32) -> String {
+pub(crate) fn fmt_json_f32(v: f32) -> String {
     let clean = sanitize_f32(v);
     format!("{clean}")
 }
 
-fn fmt_json_f32_slice(slice: &[f32]) -> String {
+pub(crate) fn fmt_json_f32_slice(slice: &[f32]) -> String {
     let mut out = String::from("[");
     for (i, &v) in slice.iter().enumerate() {
         if i > 0 {
