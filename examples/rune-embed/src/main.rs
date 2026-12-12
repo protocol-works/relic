@@ -65,11 +65,17 @@ use rune::{Drag, Phase, Tx};
 mod compute_gpu;
 mod feature_host;
 mod feature_panel;
+mod hud;
+mod quality;
 mod scene_menu;
+mod settings_panel;
 mod snap_scenes;
 
 use compute_gpu::Tier4ComputeGpu;
 use feature_host::FeatureSplats;
+pub use hud::view;
+use hud::{HudLayout, HudPanel};
+use quality::{DeviceProfile, Quality, QualityPreset, QualitySettings};
 
 const RELIC_SLOT: u32 = 1;
 const VIEWPORT_KEY: &str = "relic-3d-viewport";
@@ -90,6 +96,39 @@ struct StartupConfig {
     postfx: Option<bool>,
     perf: bool,
     fire_cannon: bool,
+    quality: QualityChoice,
+    panel: HudPanel,
+    /// Window size in points, when `--size` gave one.
+    size: Option<(u32, u32)>,
+}
+
+/// How a run picks its render quality: `--quality`, or the default for the kind of run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QualityChoice {
+    /// The full look, whatever the device: headless renders and tooling runs, which must come
+    /// out the same everywhere.
+    #[default]
+    Full,
+    /// Recommended for the device, and stepped down while frames stay slow.
+    Auto,
+    Preset(QualityPreset),
+}
+
+impl QualityChoice {
+    fn parse(name: &str) -> Option<Self> {
+        if name.trim().eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        QualityPreset::parse(name).map(Self::Preset)
+    }
+
+    fn quality(self) -> Quality {
+        match self {
+            Self::Full => Quality::default(),
+            Self::Auto => Quality::auto(),
+            Self::Preset(preset) => Quality::fixed(preset),
+        }
+    }
 }
 
 static START_CONFIG: OnceLock<StartupConfig> = OnceLock::new();
@@ -232,6 +271,8 @@ pub struct AppState {
     feature_ui: feature_panel::PanelState,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
+    quality: Quality,
+    panel: HudPanel,
 }
 
 impl Default for AppState {
@@ -264,6 +305,8 @@ impl Default for AppState {
             feature_ui: feature_panel::PanelState::default(),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
+            quality: Quality::default(),
+            panel: HudPanel::default(),
         };
         let cam = s.camera(1408.0 / 768.0);
         s.relic.step(0.0, None, s.time);
@@ -279,6 +322,12 @@ impl Default for AppState {
 
 impl AppState {
     fn apply_startup(&mut self, cfg: StartupConfig) {
+        if let Some((width, height)) = cfg.size {
+            self.viewport_size = [width as f32, height as f32];
+        }
+        self.quality = cfg.quality.quality();
+        self.apply_quality_to_scenes();
+        self.panel = cfg.panel;
         if let Some(lights) = cfg.lights {
             self.lab.set_light_count(lights);
         }
@@ -290,7 +339,7 @@ impl AppState {
         }
         if let Some(scene) = cfg.scene {
             self.set_scene(scene);
-            let home = scene.home_camera_with_hud(true);
+            let home = self.home_camera(scene);
             self.rig
                 .snap_to(home.focus, home.yaw, home.pitch, home.distance);
         }
@@ -313,6 +362,24 @@ impl AppState {
         self.refresh_cpu_render_stats();
     }
 
+    /// `scene`'s home camera for the window as it is: framed beside the side panels in a wide
+    /// window, centred in a compact one, which has none.
+    fn home_camera(&self, scene: SceneKind) -> relic_example_scenes::CameraPreset {
+        let [width, height] = self.viewport_size;
+        scene.home_camera_with_hud(HudLayout::for_window(width, height) == HudLayout::Wide)
+    }
+
+    /// Takes the viewport's new size. Crossing between the wide and compact layouts changes
+    /// where the panels are, so the camera flies to the home that suits the new one.
+    fn resize_viewport(&mut self, width: f32, height: f32) {
+        let layout = |[w, h]: [f32; 2]| HudLayout::for_window(w, h);
+        let before = layout(self.viewport_size);
+        self.viewport_size = [width, height];
+        if layout(self.viewport_size) != before {
+            self.reset_camera();
+        }
+    }
+
     fn aspect(&self) -> f32 {
         self.viewport_size[0].max(1.0) / self.viewport_size[1].max(1.0)
     }
@@ -331,7 +398,38 @@ impl AppState {
         } else {
             cfg.outline = OutlineConfig::disabled();
         }
-        Some(cfg)
+        self.quality.settings().mask_postfx(Some(cfg))
+    }
+
+    /// Carries the quality settings into the scenes that own a budget of their own.
+    fn apply_quality_to_scenes(&mut self) {
+        self.tier4
+            .set_compute_particle_count(self.quality.settings().particle_cap);
+        self.refresh_cpu_render_stats();
+    }
+
+    /// Picks a preset from the quality pane, or `None` for automatic.
+    fn choose_quality(&mut self, preset: Option<QualityPreset>) {
+        match preset {
+            Some(preset) => self.quality.choose_preset(preset),
+            None => self.quality.choose_auto(),
+        }
+        self.apply_quality_to_scenes();
+    }
+
+    /// Changes quality settings by hand from the quality pane.
+    fn edit_quality(&mut self, change: impl FnOnce(&mut QualitySettings)) {
+        let before = self.quality.settings().particle_cap;
+        self.quality.edit(change);
+        if self.quality.settings().particle_cap != before {
+            self.apply_quality_to_scenes();
+        }
+    }
+
+    /// Records the device the studio runs on; in automatic mode this picks its preset.
+    fn detect_device(&mut self, profile: DeviceProfile) {
+        self.quality.detect(profile);
+        self.apply_quality_to_scenes();
     }
 
     fn active_scene(&self) -> &Scene {
@@ -381,6 +479,7 @@ impl AppState {
         }
         self.tier3.end_gizmo_drag();
         self.scene = scene;
+        self.quality.restart_tuning();
         self.postfx_enabled = scene_uses_postfx_by_default(scene);
         self.postfx_config = default_postfx_for_scene(scene);
         self.hovered_node = None;
@@ -389,7 +488,7 @@ impl AppState {
         self.lab.clear_hover();
         self.tier2.clear_hover();
         self.tier3.clear_hover();
-        let home = scene.home_camera_with_hud(true);
+        let home = self.home_camera(scene);
         self.rig.fov_y = home.fov_y;
         self.reset_camera();
         if scene == SceneKind::Tier3Studio {
@@ -406,7 +505,7 @@ impl AppState {
         self.gallery.focused = None;
         self.auto_orbit = false;
         self.feature_gesture(Gesture::Home);
-        let home = self.scene.home_camera_with_hud(true);
+        let home = self.home_camera(self.scene);
         self.rig.fov_y = home.fov_y;
         self.rig
             .fly_to(home.focus, home.yaw, home.pitch, home.distance);
@@ -415,7 +514,7 @@ impl AppState {
     fn focus_swatch(&mut self, index: usize) {
         if self.scene != SceneKind::Materials {
             self.scene = SceneKind::Materials;
-            self.rig.fov_y = SceneKind::Materials.home_camera_with_hud(true).fov_y;
+            self.rig.fov_y = self.home_camera(SceneKind::Materials).fov_y;
         }
         let Some(target) = self.gallery.select_and_focus(index, 0.52, 4.1) else {
             return;
@@ -655,6 +754,9 @@ impl AppState {
 
     fn step(&mut self, raw_dt: f32) {
         self.frame_stats.record_frame(raw_dt);
+        if self.quality.observe_frame(raw_dt, self.is_moving()) {
+            self.apply_quality_to_scenes();
+        }
         let dt = raw_dt.clamp(0.0, 0.1);
         self.time += dt;
         if self.auto_orbit {
@@ -779,50 +881,6 @@ fn keycap_pill(shortcut: &str, active: bool) -> El {
             },
         )
         .child(text(shortcut).font(font_style(9.8, 600.0)).color(ink))
-}
-
-fn dock_action(
-    key: &str,
-    label: &str,
-    shortcut: &str,
-    active: bool,
-    on_click: impl Fn(&mut AppState) + 'static,
-) -> El {
-    let fill = if active {
-        ui_color(0xffcb52, 0.18)
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        ui_color(0xffcb52, 0.55)
-    } else {
-        Color::TRANSPARENT
-    };
-    let ink = if active {
-        ui_color(0xffe8a3, 1.0)
-    } else {
-        ui_color(0xedf0f5, 0.94)
-    };
-    row()
-        .key(key)
-        .role("button")
-        .label(format!("{label} ({shortcut})"))
-        .px(11.0)
-        .py(6.0)
-        .gap(6.5)
-        .center_y()
-        .radius(999.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(if active {
-            ui_color(0xffcb52, 0.26)
-        } else {
-            ui_color(0xffffff, 0.07)
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(on_click)
-        .child(text(label).font(font_style(12.0, 540.0)).color(ink))
-        .child(keycap_pill(shortcut, active))
 }
 
 /// Generic 60–120fps click-and-drag Rune slider track with custom `[0.0, 1.0]` thumb fraction.
@@ -2557,315 +2615,6 @@ fn build_perf_overlay_card(s: &AppState) -> El {
     )
 }
 
-pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
-    let bg = ui_color(s.scene.background_hex(), 1.0);
-    let glass_bg = ui_color(0x0a0c10, 0.78);
-    let glass_border = ui_color(0xffe8af, 0.16);
-    let subtle_border = ui_color(0xffffff, 0.11);
-    let fg = ui_color(0xf5f7fa, 1.0);
-    let fg_muted = ui_color(0x98a1b2, 0.95);
-
-    let viewport = viewport_slot::<AppState>(RELIC_SLOT)
-        .key(VIEWPORT_KEY)
-        .hovered(s.hovered_node.is_some())
-        .click_drag_threshold(CLICK_DRAG_THRESHOLD_PX)
-        .on_hover_local(|s, x, y, w, h| s.update_hover(x, y, w, h))
-        .on_click_local(|s, x, y, w, h| {
-            let _ = s.click_at(x, y, w, h);
-        })
-        .on_orbit_drag(|s, dx, dy| s.orbit_drag(dx, dy))
-        .on_pan_drag(|s, dx, dy, w, h| s.pan_drag(dx, dy, w, h))
-        .pan_when(|s| s.pan_mode)
-        .on_zoom_factor(|s, factor| s.zoom_wheel(factor))
-        .gizmo_interceptor(
-            |s, x, y, w, h| {
-                s.viewport_size = [w, h];
-                if s.scene == SceneKind::Tier3Studio {
-                    let cam = s.camera(w / h);
-                    let ray = cam.screen_ray(x, y, w, h);
-                    s.tier3.begin_gizmo_drag(&ray, &cam)
-                } else {
-                    false
-                }
-            },
-            |s, x, y, w, h| {
-                let cam = s.camera(w / h);
-                let ray = cam.screen_ray(x, y, w, h);
-                let _ = s.tier3.update_gizmo_drag(&ray, &cam);
-            },
-            |s| {
-                let _ = s.tier3.end_gizmo_drag();
-            },
-        )
-        .build();
-
-    let shattered = s.relic.any_shattered();
-
-    let brand_pill = row()
-        .key("brand-pill")
-        .px(12.0)
-        .py(6.8)
-        .gap(8.0)
-        .center_y()
-        .radius(999.0)
-        .fill(glass_bg)
-        .border(1.0, glass_border)
-        .box_shadow(glass_shadow())
-        .child(
-            el().size(7.0, 7.0)
-                .radius(3.5)
-                .fill(ui_color(0xffcb52, 1.0)),
-        )
-        .child(
-            text("RELIC × RUNE")
-                .font(font_style(11.5, 700.0))
-                .color(ui_color(0xffe69c, 1.0)),
-        )
-        .child(el().w(1.0).h(11.0).fill(subtle_border))
-        .child(
-            text("Zero-Copy 4× MSAA")
-                .font(font_style(10.8, 450.0))
-                .color(fg_muted),
-        );
-
-    let status_dot_color = if s.show_perf_overlay {
-        ui_color(0x34d399, 1.0)
-    } else if s.scene == SceneKind::Sculpture && shattered {
-        ui_color(0xff9a28, 1.0)
-    } else {
-        ui_color(0xffcb52, 1.0)
-    };
-    let status_label = s.status_pill_label();
-    let status_pill = row()
-        .key("perf-status-pill")
-        .role("button")
-        .label(format!("{status_label} (F3 performance overlay)"))
-        .px(11.5)
-        .py(6.8)
-        .gap(7.0)
-        .center_y()
-        .radius(999.0)
-        .fill(if s.show_perf_overlay {
-            ui_color(0x161a24, 0.90)
-        } else if s.scene == SceneKind::Sculpture && shattered {
-            ui_color(0x1f1608, 0.86)
-        } else {
-            glass_bg
-        })
-        .border(
-            1.0,
-            if s.show_perf_overlay || (s.scene == SceneKind::Sculpture && shattered) {
-                ui_color(0xffcb52, 0.55)
-            } else {
-                glass_border
-            },
-        )
-        .hover_fill(ui_color(0xffffff, 0.08))
-        .cursor(Cursor::Pointer)
-        .box_shadow(glass_shadow())
-        .on_press(|s: &mut AppState| s.show_perf_overlay = !s.show_perf_overlay)
-        .child(el().size(6.5, 6.5).radius(3.25).fill(status_dot_color))
-        .child(
-            text(status_label)
-                .key("perf-status-text")
-                .font(font_style(10.8, 580.0))
-                .color(if s.show_perf_overlay {
-                    ui_color(0xffe69c, 1.0)
-                } else {
-                    fg
-                }),
-        );
-
-    let top_bar = row()
-        .w_full()
-        .center_y()
-        .child(row().grow(1.0).child(occlude_3d(brand_pill)))
-        .child(
-            row()
-                .grow(1.0)
-                .child(el().grow(1.0))
-                .child(occlude_3d(status_pill)),
-        );
-
-    let scene_card = match s.scene {
-        SceneKind::Materials => Some(build_materials_studio_card(s)),
-        SceneKind::Tier1Lab => Some(build_tier1_lab_card(s)),
-        SceneKind::Tier2Lab => Some(build_tier2_lab_card(s)),
-        SceneKind::Tier3Studio => Some(build_tier3_studio_card(s)),
-        SceneKind::Tier4Arena => Some(build_tier4_arena_card(s)),
-        SceneKind::Feature(id) => Some(feature_panel::build_feature_card(s, id)),
-        SceneKind::Sculpture => None,
-    };
-    let middle_area = match (s.show_perf_overlay, scene_card) {
-        (false, None) => el().w_full().grow(1.0),
-        (false, Some(card)) => row()
-            .w_full()
-            .grow(1.0)
-            .center_y()
-            .child(el().grow(1.0))
-            .child(card),
-        (true, None) => row()
-            .w_full()
-            .grow(1.0)
-            .py(8.0)
-            .child(el().grow(1.0))
-            .child(col().child(build_perf_overlay_card(s))),
-        (true, Some(card)) => row()
-            .w_full()
-            .grow(1.0)
-            .py(4.0)
-            .center_y()
-            .child(el().grow(1.0))
-            .child(col().gap(6.0).child(build_perf_overlay_card(s)).child(card)),
-    };
-
-    let mut dock = row()
-        .key("bottom-glass-dock")
-        .px(7.0)
-        .py(5.5)
-        .gap(4.0)
-        .center_y()
-        .radius(999.0)
-        .fill(glass_bg)
-        .border(1.0, glass_border)
-        .box_shadow(glass_shadow());
-
-    match s.scene {
-        SceneKind::Sculpture => {
-            dock = dock
-                .child(dock_action(
-                    "btn-shatter",
-                    "Shatter",
-                    "X",
-                    false,
-                    |s: &mut AppState| s.trigger_shatter_all(),
-                ))
-                .child(dock_action(
-                    "btn-rebuild",
-                    "Rebuild",
-                    "R",
-                    shattered,
-                    |s: &mut AppState| s.trigger_rebuild_or_wave(),
-                ))
-                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-        }
-        SceneKind::Tier2Lab => {
-            dock = dock
-                .child(dock_action(
-                    "btn-rebuild",
-                    "Crossfade",
-                    "C",
-                    false,
-                    |s: &mut AppState| s.crossfade_tier2(),
-                ))
-                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-        }
-        SceneKind::Tier3Studio => {
-            dock = dock
-                .child(dock_action(
-                    "btn-rebuild",
-                    "Cycle HDR",
-                    "I",
-                    false,
-                    |s: &mut AppState| {
-                        let _ = s.tier3.cycle_env_preset();
-                    },
-                ))
-                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-        }
-        SceneKind::Tier4Arena => {
-            dock = dock
-                .child(dock_action(
-                    "btn-rebuild",
-                    "Cannon",
-                    "Space",
-                    false,
-                    |s: &mut AppState| s.fire_tier4_cannon(),
-                ))
-                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-        }
-        SceneKind::Feature(_) => {}
-        SceneKind::Materials | SceneKind::Tier1Lab => {
-            dock = dock
-                .child(dock_action(
-                    "btn-rebuild",
-                    "Pulse Wave",
-                    "R",
-                    false,
-                    |s: &mut AppState| s.trigger_rebuild_or_wave(),
-                ))
-                .child(el().w(1.0).h(16.0).mx(2.0).fill(subtle_border));
-        }
-    }
-
-    let turntable_shortcut = if s.scene == SceneKind::Tier4Arena {
-        "U"
-    } else {
-        "Space"
-    };
-    dock = dock
-        .child(dock_action(
-            "btn-postfx",
-            "PostFX",
-            "V",
-            s.postfx_enabled,
-            |s: &mut AppState| s.toggle_postfx(),
-        ))
-        .child(dock_action(
-            "btn-turntable",
-            "Turntable",
-            turntable_shortcut,
-            s.auto_orbit,
-            |s: &mut AppState| s.auto_orbit = !s.auto_orbit,
-        ))
-        .child(dock_action(
-            "btn-pan",
-            if s.pan_mode { "Pan" } else { "Orbit" },
-            "P",
-            s.pan_mode,
-            |s: &mut AppState| s.pan_mode = !s.pan_mode,
-        ))
-        .child(dock_action(
-            "btn-reset",
-            "Reset",
-            "0",
-            false,
-            |s: &mut AppState| s.reset_camera(),
-        ));
-
-    let anchor_layer = if s.scene == SceneKind::Tier3Studio {
-        build_tier3_anchor_overlay(s)
-    } else {
-        el()
-    };
-
-    let hud_layer = col()
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .px(22.0)
-        .py(18.0)
-        .child(top_bar)
-        .child(middle_area)
-        .child(row().w_full().center().child(occlude_3d(dock)));
-
-    el().key("app-root")
-        .w_full()
-        .h_full()
-        .fill(bg)
-        .child(viewport)
-        .child(anchor_layer)
-        .child(hud_layer)
-        .child(
-            row()
-                .absolute(0.0, 0.0)
-                .h_full()
-                .px(22.0)
-                .center_y()
-                .child(scene_menu::build_scene_menu(s)),
-        )
-}
-
 /// App-level keyboard shortcuts. Returns whether `ev` was one.
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let fine = ev.mods.shift;
@@ -2876,6 +2625,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Function(3) => {
             s.show_perf_overlay = !s.show_perf_overlay;
+            true
+        }
+        Key::Text(k) if k.eq_ignore_ascii_case("q") => {
+            s.panel = s.panel.toggled(HudPanel::Settings);
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("b") => {
@@ -3074,11 +2827,27 @@ fn build_relic_config() -> RelicConfig<AppState> {
         })
         .on_frame(move |state: &mut AppState, frame| {
             if let Some(rect) = frame.slot_rect(RELIC_SLOT) {
-                state.viewport_size = [rect[2], rect[3]];
+                state.resize_viewport(rect[2], rect[3]);
             }
 
+            if state.quality.needs_profile() {
+                let info = frame.device().adapter_info();
+                state.detect_device(DeviceProfile::classify(
+                    info.device_type,
+                    &info.name,
+                    &quality::host_hints(),
+                ));
+            }
             let dt = frame.dt();
             state.step(dt);
+            // After the step, which may have stepped the automatic preset down.
+            let settings = *state.quality.settings();
+            let pool = frame.pool_mut();
+            pool.set_render_scale(settings.render_scale);
+            if pool.set_samples(settings.samples()) {
+                compute.borrow_mut().reset();
+                splats.borrow_mut().reset();
+            }
             frame.set_animating(state.is_moving());
 
             if state.tier4_needs_gpu_reset {
@@ -3086,7 +2855,7 @@ fn build_relic_config() -> RelicConfig<AppState> {
                 compute.borrow_mut().reset();
             }
 
-            let Some((px_w, px_h)) = frame.slot_pixel_size(RELIC_SLOT) else {
+            let Some((px_w, px_h)) = frame.slot_render_size(RELIC_SLOT) else {
                 return;
             };
             let aspect = px_w.clamp(64, 3840) as f32 / px_h.clamp(64, 2160).max(1) as f32;
@@ -3162,9 +2931,12 @@ struct CliArgs {
     postfx: Option<bool>,
     perf: bool,
     fire_cannon: bool,
+    quality: Option<QualityChoice>,
+    panel: HudPanel,
     frames: Option<u32>,
     at_secs: Option<f32>,
     size: (u32, u32),
+    explicit_size: bool,
     font: Option<PathBuf>,
     set: Vec<String>,
     passthrough: Vec<String>,
@@ -3221,6 +2993,18 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
                 )?);
             }
             "--perf" => cli.perf = true,
+            "--quality" => {
+                let value = it.next().ok_or("--quality needs auto|low|balanced|high")?;
+                cli.quality = Some(QualityChoice::parse(&value).ok_or_else(|| {
+                    format!("--quality expects auto|low|balanced|high, got '{value}'")
+                })?);
+            }
+            "--panel" => {
+                let value = it.next().ok_or("--panel needs scenes|controls|settings")?;
+                cli.panel = HudPanel::parse(&value).ok_or_else(|| {
+                    format!("--panel expects scenes|controls|settings, got '{value}'")
+                })?;
+            }
             "--font" => cli.font = Some(it.next().ok_or("--font needs FONT.ttf")?.into()),
             "--set" => cli.set.push(it.next().ok_or("--set needs CONTROL=VALUE")?),
             "--fire-cannon" => cli.fire_cannon = true,
@@ -3257,6 +3041,7 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
             "--size" => {
                 let value = it.next().ok_or("--size needs WxH")?;
                 cli.size = parse_size_arg(&value).ok_or_else(|| format!("bad --size {value}"))?;
+                cli.explicit_size = true;
                 cli.passthrough.extend([arg, value]);
             }
             _ => cli.passthrough.push(arg),
@@ -3354,7 +3139,11 @@ fn run_headless_snap(
     sim_steps: u32,
 ) -> Result<(), Box<dyn Error>> {
     let gpu = GpuContext::headless_with(GpuContextOptions::new().with_compute(true))?;
-    let target = OffscreenTarget::new(&gpu.device, size.0, size.1, TargetFormats::default());
+    let formats = TargetFormats {
+        samples: cfg.quality.quality().settings().samples(),
+        ..TargetFormats::default()
+    };
+    let target = OffscreenTarget::new(&gpu.device, size.0, size.1, formats);
     let mut renderer = Renderer::new(&gpu.device, target.formats());
     let mut compute = Tier4ComputeGpu::default();
     let mut splats = FeatureSplats::default();
@@ -3497,6 +3286,24 @@ fn run_headless_snap(
     Ok(())
 }
 
+/// The quality a run starts on: what `--quality` (or the page's `?quality=`) asks for, else
+/// automatic for a plain interactive run, else the full look. A run that writes an image or
+/// drives Rune's tooling keeps the full look so its output does not depend on the machine.
+fn startup_quality(cli: &CliArgs) -> QualityChoice {
+    if let Some(choice) = cli.quality {
+        return choice;
+    }
+    if let Some(preset) = quality::host_preset() {
+        return QualityChoice::Preset(preset);
+    }
+    let interactive = cli.snap.is_none() && cli.ui_snap.is_none() && cli.passthrough.is_empty();
+    if interactive {
+        QualityChoice::Auto
+    } else {
+        QualityChoice::Full
+    }
+}
+
 fn build_rune_args(cli: &CliArgs) -> Vec<String> {
     let mut rune_args = cli.passthrough.clone();
     // Rune's named scenes are a static list of the engine scenes; a feature scene is already the
@@ -3518,7 +3325,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--size WxH] [--font FONT.ttf] [--set CONTROL=VALUE]... [RUNE_TOOLING_FLAGS...]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--quality auto|low|balanced|high] [--panel scenes|controls|settings] [--size WxH] [--font FONT.ttf] [--set CONTROL=VALUE]... [RUNE_TOOLING_FLAGS...]"
             );
             std::process::exit(2);
         }
@@ -3533,6 +3340,9 @@ fn main() {
         postfx: cli.postfx,
         perf: cli.perf,
         fire_cannon: cli.fire_cannon,
+        quality: startup_quality(&cli),
+        panel: cli.panel,
+        size: cli.explicit_size.then_some(cli.size),
     };
 
     if let Some(out) = &cli.snap {

@@ -33,6 +33,24 @@ function explain(title, detail, over = false) {
 
 const needsWebGpu = 'This demo renders with WebGPU. Try a current Chrome, Edge or Safari, or enable WebGPU in your browser settings.';
 
+// What the app picks its starting render quality from (`src/quality.rs`): the kind of device and
+// GPU, as far as a browser tells. `?quality=low|balanced|high` in the address overrides the pick.
+function describeDevice(adapter) {
+    const info = adapter.info ?? {};
+    const uaMobile = navigator.userAgentData?.mobile ?? /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    // An iPad asks for the desktop site and calls itself a Mac; a Mac has no touchscreen.
+    const touchMac = /Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1;
+    return {
+        mobile: uaMobile || touchMac,
+        cores: navigator.hardwareConcurrency ?? 0,
+        memoryGb: navigator.deviceMemory ?? 0,
+        vendor: info.vendor ?? '',
+        model: info.device || info.architecture || '',
+        software: Boolean(info.isFallbackAdapter ?? adapter.isFallbackAdapter),
+        quality: new URLSearchParams(location.search).get('quality') ?? '',
+    };
+}
+
 // Rune reports a GPU it could not start, or lost for good, on its canvas; the event bubbles.
 addEventListener('runegpufallback', () => explain('The GPU is unavailable', needsWebGpu, true));
 
@@ -47,6 +65,7 @@ if (!adapter) {
         const font = fetch('./Inter-SemiBold.ttf').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
         const [{ default: init }, fontBytes] = await Promise.all([import('./app.js'), font]);
         if (fontBytes) globalThis.RELIC_STUDIO_FONT = new Uint8Array(fontBytes);
+        globalThis.RELIC_STUDIO_DEVICE = describeDevice(adapter);
         await init();
         if (!status.classList.contains('over')) status.remove();
     } catch (error) {

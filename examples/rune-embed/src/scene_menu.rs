@@ -4,9 +4,12 @@
 use relic_example_scenes::{SceneGroup, SceneKind};
 use relic_rune::prelude::*;
 
+use super::hud::{HudLayout, HudPanel};
 use super::{AppState, font_style, glass_shadow, keycap_pill, occlude_3d, ui_color};
 
 const MENU_W: f32 = 138.0;
+/// Wider on a phone, where the menu is a panel of its own and its rows are touch targets.
+const COMPACT_MENU_W: f32 = 276.0;
 
 /// Element key of `scene`'s menu entry (`tab-<name>`).
 pub(crate) fn menu_key(scene: SceneKind) -> String {
@@ -25,7 +28,8 @@ pub(crate) fn shortcut_scene(ev: &KeyEvent, typing: bool) -> Option<SceneKind> {
     }
 }
 
-fn menu_item(scene: SceneKind, active: bool) -> El {
+fn menu_item(scene: SceneKind, active: bool, layout: HudLayout) -> El {
+    let compact = layout == HudLayout::Compact;
     let label = scene.label();
     let shortcut = scene
         .shortcut()
@@ -43,8 +47,8 @@ fn menu_item(scene: SceneKind, active: bool) -> El {
             None => label.to_string(),
         })
         .w_full()
-        .px(8.0)
-        .py(4.6)
+        .px(if compact { 12.0 } else { 8.0 })
+        .py(if compact { 10.0 } else { 4.6 })
         .gap(5.0)
         .center_y()
         .radius(8.0)
@@ -67,24 +71,36 @@ fn menu_item(scene: SceneKind, active: bool) -> El {
             ui_color(0xffffff, 0.06)
         })
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.set_scene(scene))
+        .on_press(move |s: &mut AppState| {
+            s.set_scene(scene);
+            // On a phone the menu covers the view: picking a scene is the reason to close it.
+            if s.panel == HudPanel::Scenes {
+                s.panel = HudPanel::Closed;
+            }
+        })
         .child(
             text(label)
-                .font(font_style(11.2, if active { 640.0 } else { 540.0 }))
+                .font(font_style(
+                    if compact { 13.0 } else { 11.2 },
+                    if active { 640.0 } else { 540.0 },
+                ))
                 .color(ink)
                 .grow(1.0),
         );
-    if let Some(shortcut) = shortcut {
+    if let Some(shortcut) = shortcut.filter(|_| !compact) {
         item = item.child(keycap_pill(&shortcut, active));
     }
     item
 }
 
 /// The grouped scene list, generated from [`SceneKind::all`].
-pub(crate) fn build_scene_menu(s: &AppState) -> El {
+pub(crate) fn build_scene_menu(s: &AppState, layout: HudLayout) -> El {
     let mut menu = col()
         .key("scene-menu")
-        .w(MENU_W)
+        .w(match layout {
+            HudLayout::Wide => MENU_W,
+            HudLayout::Compact => COMPACT_MENU_W,
+        })
         .px(5.5)
         .py(7.0)
         .gap(1.5)
@@ -104,7 +120,7 @@ pub(crate) fn build_scene_menu(s: &AppState) -> El {
             ),
         );
         for scene in SceneKind::all().filter(|scene| scene.group() == group) {
-            menu = menu.child(menu_item(scene, s.scene == scene));
+            menu = menu.child(menu_item(scene, s.scene == scene, layout));
         }
     }
     occlude_3d(menu)

@@ -292,6 +292,14 @@ impl<'a> RelicFrame<'a> {
             .map(|s| s.pixel_size)
     }
 
+    /// Pixel dimensions `slot`'s 3D passes render at: [`Self::slot_pixel_size`] under the pool's
+    /// [`ViewportPool::render_scale`]. Custom draws that work in target pixels size themselves
+    /// with this.
+    pub fn slot_render_size(&self, slot: u32) -> Option<(u32, u32)> {
+        self.slot_pixel_size(slot)
+            .map(|size| self.pool.render_size(size))
+    }
+
     /// Returns the active 3D render pass [`TargetFormats`] (`Rgba16Float` HDR when `postfx` is
     /// `Some`, or LDR offscreen formats when `None`) for `slot`, updating `slot`'s post-processing
     /// setting.

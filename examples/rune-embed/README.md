@@ -23,6 +23,27 @@ Scenes, shortcuts and keyboard controls are listed in the [examples index](../RE
 `--perf` shows the `RenderStats` panel, and `--font FONT.ttf` picks the lettering font for the Text
 and glTF Export scenes (default: the first common system font found).
 
+## Phones and render quality
+
+A window the size of a phone gets a compact HUD: the view stays clear, and **Scenes**,
+**Controls** and **Quality** chips open one panel at a time. Drag orbits, pinch zooms, and the
+dock's Orbit / Pan button switches what a drag does.
+
+The quality pane (`Q`, or the Quality button) switches render scale, MSAA, post-processing and
+its effects, and the Physics scene's GPU particle count while the scene runs. Its `Low`,
+`Balanced` and `High` presets fill those in; `Auto` picks the preset from the device and steps
+down one while frames stay slow. A scene's own effect switches still apply: an effect draws when
+both the scene and the pane have it on.
+
+```bash
+just rune-embed --quality low                                 # auto (default) | low | balanced | high
+cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene studio --size 390x844 --panel settings --ui-snap target/phone.png
+```
+
+`--panel scenes|controls|settings` opens a panel at startup. Runs that write an image or drive
+Rune's tooling keep the full look unless `--quality` says otherwise, so their output does not
+depend on the machine. In the browser, `?quality=low` in the address does what `--quality` does.
+
 ## Operating feature scenes from the command line
 
 `--set CONTROL=VALUE` (repeatable, with `--scene <feature>`) operates a control at startup, in
