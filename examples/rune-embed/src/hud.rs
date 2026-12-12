@@ -796,25 +796,52 @@ mod tests {
     }
 
     #[test]
-    fn a_tall_window_pulls_the_camera_back_and_centres_the_scene() {
-        let mut s = AppState::default();
-        let wide = s.camera(1408.0 / 768.0);
-        s.resize_viewport(PHONE.0, PHONE.1);
-        for _ in 0..600 {
-            s.rig.step(1.0 / 60.0);
-        }
-        let tall = s.camera(PHONE.0 / PHONE.1);
+    fn a_tall_window_widens_the_lens_and_keeps_the_scene_out_of_its_fog() {
+        let fov = |c: &Camera| match c.projection {
+            Projection::Perspective { fov_y_rad, .. } => fov_y_rad,
+            Projection::Orthographic { .. } => panic!("the orbit camera is a perspective one"),
+        };
         let distance = |c: &Camera| (c.eye - c.target).length();
-        assert!(
-            distance(&tall) > distance(&wide) * 2.0,
-            "a phone upright sees the sculpture's whole width from further back"
+        // Half the width the camera sees at its target, which is what has to hold the scene.
+        let half_width = |c: &Camera, aspect: f32| (fov(c) * 0.5).tan() * aspect * distance(c);
+        let tall = PHONE.0 / PHONE.1;
+
+        for scene in [
+            SceneKind::Sculpture,
+            SceneKind::Materials,
+            SceneKind::Tier1Lab,
+        ] {
+            let mut s = AppState::default();
+            s.set_scene(scene);
+            s.resize_viewport(PHONE.0, PHONE.1);
+            for _ in 0..600 {
+                s.rig.step(1.0 / 60.0);
+            }
+            let plain = s.rig.camera(tall);
+            let fitted = s.camera(tall);
+            assert!(fov(&fitted) > fov(&plain), "{scene:?} gets a wider lens");
+            assert!(
+                distance(&fitted) <= distance(&plain) * 1.151,
+                "{scene:?} stays close: backing away would fade it into its distance fog"
+            );
+            assert!(
+                half_width(&fitted, tall) > half_width(&plain, tall) * 2.0,
+                "{scene:?} shows much more of its width than the same camera unfitted"
+            );
+            let full_bleed = scene.home_camera_with_hud(false).focus;
+            assert!(
+                (fitted.target - full_bleed).length() < 1e-2,
+                "{scene:?} is framed for the whole window: there are no side panels"
+            );
+        }
+
+        let wide = AppState::default().camera(1408.0 / 768.0);
+        let same = feature_host::portrait_fit(wide, 1408.0 / 768.0, 1.65);
+        assert_eq!(
+            (same.eye, fov(&same)),
+            (wide.eye, fov(&wide)),
+            "a wide window is left alone"
         );
-        assert!(
-            tall.target.x.abs() < 1e-3,
-            "nothing to make room for beside it"
-        );
-        let same = feature_host::portrait_fit(wide, 1408.0 / 768.0);
-        assert_eq!(same.eye, wide.eye, "a wide window keeps its framing");
     }
 
     #[test]

@@ -110,6 +110,13 @@ impl QualitySettings {
         if self.msaa { 4 } else { 1 }
     }
 
+    /// Sets `pool`'s render scale and sample count. Returns whether the sample count changed,
+    /// which drops every slot and leaves pipelines built for the old count stale.
+    pub(crate) fn apply_to(&self, pool: &mut ViewportPool) -> bool {
+        pool.set_render_scale(self.render_scale);
+        pool.set_samples(self.samples())
+    }
+
     /// `scene`'s post-processing with the effects these settings switch off removed.
     pub(crate) fn mask_postfx(
         &self,
