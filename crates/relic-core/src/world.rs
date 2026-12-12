@@ -279,6 +279,7 @@ pub use primitives::{
     LineEntry, LineSegments, LineVertexData, Points, PointsEntry, PointsMaterial, RibbonCurve,
     Sprite, SpriteEntry,
 };
+pub use query::AnchorProjection;
 use query::{
     apply_morph_weights_update, exact_geometry_world_aabb, exact_mesh_world_aabb,
     is_mesh_entry_opaque, is_node_or_descendant, pierces_local_aabb_closer,
@@ -286,21 +287,6 @@ use query::{
     raycast_morphed_mesh_entry,
 };
 pub use vat::{VatMesh, VatMeshEntry, VatSource};
-
-/// Result of projecting a 3D world-space anchor into a 2D logical pixel viewport via
-/// [`Scene::project_anchor`] or [`Scene::project_node_anchor`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AnchorProjection {
-    /// Projected `[x, y]` logical viewport coordinates in pixels from the top-left corner.
-    pub screen: [f32; 2],
-    /// Normalized device depth in `0.0..=1.0` (`0.0` = near plane, `1.0` = far plane).
-    pub ndc_depth: f32,
-    /// Euclidean world-space distance from `camera.eye` to the anchor point.
-    pub distance: f32,
-    /// `true` if an opaque, visible, pickable scene surface blocks the line-of-sight from
-    /// `camera.eye` before reaching the anchor point.
-    pub occluded: bool,
-}
 
 /// A Three.js-style 3D scene: hierarchical [`SceneGraph`], [`Mesh`] / [`Sprite`] /
 /// [`LineSegments`] / [`Points`] attachments, [`RibbonCurve`]s, [`Texture2D`] arena, lights
