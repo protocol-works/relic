@@ -124,6 +124,7 @@ pub(super) struct OffscreenViews {
     views: u32,
     draw_calls: u32,
     triangles: u64,
+    uploaded_instances: u32,
 }
 
 impl OffscreenViews {
@@ -138,6 +139,9 @@ impl OffscreenViews {
         self.views += 1 + stats.offscreen_views;
         self.draw_calls = self.draw_calls.saturating_add(stats.draw_calls);
         self.triangles = self.triangles.saturating_add(stats.triangles);
+        self.uploaded_instances = self
+            .uploaded_instances
+            .saturating_add(stats.uploaded_instances);
     }
 
     /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
@@ -192,6 +196,10 @@ impl OffscreenViews {
             .triangles
             .saturating_add(self.triangles)
             .saturating_add(u64::from(mirrors) * 2);
+        // An instanced mesh is written by the first view that draws it, which may be offscreen.
+        stats.uploaded_instances = stats
+            .uploaded_instances
+            .saturating_add(self.uploaded_instances);
     }
 
     /// Releases the views whose `last_used` frame is no longer `fresh`.
@@ -303,6 +311,7 @@ impl Renderer {
         self.offscreen.views = 0;
         self.offscreen.draw_calls = 0;
         self.offscreen.triangles = 0;
+        self.offscreen.uploaded_instances = 0;
         self.textures.unbind_targets();
         self.offscreen.scene = scene.offscreen_views_id();
         if self.offscreen.depth >= MAX_VIEW_DEPTH {

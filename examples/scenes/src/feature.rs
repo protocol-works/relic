@@ -10,6 +10,7 @@ mod area_lights;
 mod camera_rigs;
 mod geometry;
 mod gltf_export;
+mod instancing;
 mod primitives;
 mod reflections;
 mod splats;
@@ -19,7 +20,7 @@ mod text;
 use std::path::Path;
 
 use relic_core::glam::Mat4;
-use relic_core::{Camera, Font, GaussianSplatCloud, Scene};
+use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene};
 
 use crate::perf::CameraPreset;
 
@@ -27,6 +28,7 @@ pub use area_lights::AreaLights;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
+pub use instancing::Instancing;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
 pub use splats::GaussianSplats;
@@ -89,6 +91,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: Reflections::INFO,
         build: || Box::new(Reflections::new()),
+    },
+    FeatureEntry {
+        info: Instancing::INFO,
+        build: || Box::new(Instancing::new()),
     },
 ];
 
@@ -488,6 +494,20 @@ pub trait FeatureScene {
     /// `false` the host applies it to its own camera.
     fn gesture(&mut self, gesture: Gesture) -> bool {
         let _ = gesture;
+        false
+    }
+
+    /// Tells the scene what the pointer is over: `ray` runs from the camera through the pointer,
+    /// or is `None` once the pointer has left the viewport. Returns `true` if the scene changed
+    /// and should be drawn again. Hosts without a pointer never call it.
+    fn hover(&mut self, ray: Option<&Ray>) -> bool {
+        let _ = ray;
+        false
+    }
+
+    /// Offers a click along `ray` to the scene. Returns `true` if the scene used it.
+    fn click(&mut self, ray: &Ray) -> bool {
+        let _ = ray;
         false
     }
 

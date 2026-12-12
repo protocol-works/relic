@@ -877,6 +877,7 @@ impl MeshUniforms {
 pub(crate) mod instance_ext;
 pub(crate) mod lightmap_uv;
 pub(crate) mod physical_wgsl;
+mod retained;
 mod shared;
 pub(crate) mod wgsl;
 
@@ -956,6 +957,8 @@ pub struct InstancedMeshPass {
     light_clusters: Option<LightClusterBinding>,
     capacity: usize,
     count: u32,
+    /// Whether the instance buffer is kept across frames (see [`retained`]).
+    retained: bool,
 }
 
 impl InstancedMeshPass {
@@ -1037,6 +1040,7 @@ impl InstancedMeshPass {
             light_clusters: None,
             capacity,
             count: 0,
+            retained: false,
         }
     }
 
@@ -1268,7 +1272,9 @@ impl InstancedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
-        self.ensure_capacity(device, instances.len());
+        if !self.retained {
+            self.ensure_capacity(device, instances.len());
+        }
 
         let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
             camera,
@@ -1378,6 +1384,9 @@ impl InstancedMeshPass {
         }
         self.use_lit_scene_bg = true;
 
+        if self.retained {
+            return self.count;
+        }
         let n = instances.len().min(self.capacity);
         if n > 0 {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));

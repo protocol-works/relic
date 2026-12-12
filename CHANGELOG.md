@@ -30,12 +30,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`DefaultTextures::create_lightmapped_material_bind_group`, `LightmapBinding`,
   `LightmapParams`).
 
+### Added — InstancedMesh
+
+- `InstancedMesh` (`Scene::add_instanced_mesh`, `Scene::upsert_instanced_mesh`,
+  `NodeMut::instances`): one scene node that draws a geometry and material at many transforms,
+  each with an optional linear RGB tint. `set_matrix_at`, `set_transform_at` and `set_color_at`
+  change one instance; `update_matrices` rewrites them all.
+- Picking reaches the instance: `Scene::pick` and `Scene::pick_screen` walk an `InstanceBvh`
+  kept by the mesh and report the instance in `RayHit::instance_id`.
+- The renderer keeps the instances in one GPU buffer and uploads only the chunks that changed
+  (`RenderStats::uploaded_instances`); a still mesh uploads nothing. Chunks are culled against
+  the camera and each shadow view, and the mesh draws in the main, shadow, outline and
+  transmission passes on `wgpu::Features::empty()`.
+- `NodeMut` setters (`set_material`, `set_geometry`, `set_pickable`, `set_cast_shadow`,
+  `set_receive_shadow`, `set_frustum_culled`, `set_double_sided`) and `Scene::material_mut`
+  reach an instanced mesh.
+- `bench_engine` "50k scatter" (Apple M5, `--release`, 2560x1440 PBR frame with shadows and
+  post-processing), one `InstancedMesh` against one `Mesh` node per prop, median (p90):
+  - `Scene::pick_screen`: `2.4` µs/ray against `1712`, with the same hits;
+  - still: `6.3` ms/frame (`6.3`) against `16.3` (`17.4`);
+  - every prop moving each frame: `8.8` (`9.4`) against `16.2` (`16.5`);
+  - their parent moving each frame: `7.9` (`8.7`) against `16.3` (`17.3`).
+- Costs and limits: moving the node, changing its material, or rewriting all instances
+  uploads every instance again. Culling is per chunk of instances, translucent instances are
+  not sorted among themselves, shear in an instance matrix is dropped, wireframe and
+  `ShaderMaterial` are not drawn, instances take no `CubeCamera` probe lighting, and
+  `Scene::raycaster` does not include instanced meshes.
+- Feature scene `instancing` in `demo` and `rune-embed`. `FeatureScene::hover` and
+  `FeatureScene::click` give a feature scene the pointer ray; `rune-embed` calls them.
+
+### Changed — RayHit & RenderStats Fields (Breaking)
+
+- `RayHit` (`instance_id`) and `RenderStats` (`uploaded_instances`) have new public fields; code
+  building one with a struct literal must add them.
+
 ### Added — Phone Layout, Quality Pane & Device-Aware Presets
 
 - `rune-embed` lays itself out for the window: a phone-sized one keeps the view clear and opens
   the scene menu, the scene's controls and the quality pane one at a time from a row of chips,
   scrolling when a panel is taller than the screen. The dock drops its keycaps, the HUD respects
-  safe-area insets, and the camera pulls back so a scene fits an upright screen.
+  safe-area insets, and the lens widens so a scene fits an upright screen without receding into
+  its distance fog. A scene at rest also draws on load instead of waiting for the first input. The desktop scene
+  menu takes the width of its widest entry, so a long label no longer runs under its keycap.
 - A quality pane (`Q`, or the Quality button) switches render scale, 4× MSAA, post-processing,
   bloom, SSAO, FXAA and the Physics scene's GPU particle count while the scene runs, with
   `Low`, `Balanced` and `High` presets.

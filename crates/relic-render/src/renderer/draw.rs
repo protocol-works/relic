@@ -1,7 +1,25 @@
 //! Recording of a prepared frame: the shadow-atlas pass and the opaque, transmissive and
 //! transparent phases of the main pass.
 
+use relic_core::{NodeId, Scene};
+
 use super::{LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
+
+/// Whether `node` or one of its ancestors is marked for the selection outline.
+pub(super) fn is_node_outlined(scene: &Scene, mut node: NodeId) -> bool {
+    if scene.outlined_nodes().is_empty() {
+        return false;
+    }
+    loop {
+        if scene.is_outlined(node) {
+            return true;
+        }
+        match scene.graph().node(node).and_then(|n| n.parent) {
+            Some(parent) => node = parent,
+            None => return false,
+        }
+    }
+}
 
 impl Renderer {
     /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when
