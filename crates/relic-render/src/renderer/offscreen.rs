@@ -1,0 +1,701 @@
+//! Offscreen views a [`Renderer`] draws before the main view of a frame: user
+//! [`relic_core::RenderTarget`]s, planar [`relic_core::Reflector`] mirrors, and
+//! [`relic_core::CubeCamera`] reflection probes.
+//!
+//! Views of the scene being rendered are drawn by the same renderer, so they share its meshes
+//! and textures. Each one is submitted on its own before the next is prepared, because a view
+//! re-uploads the uniform and instance buffers the previous one drew from. A render target with
+//! a scene of its own gets a nested renderer instead. Nothing is read back, and a view that goes
+//! unused is released after the renderer's usual idle horizon.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+use glam::Vec3;
+use relic_core::{
+    Aabb, Camera, CubeCamera, CubeCameraId, Frustum, MeshEntry, NodeId, RefreshPolicy,
+    RenderTarget, Scene, mirror_camera, transform_aabb,
+};
+
+use super::texture_cache::TextureCache;
+use super::{GeoKey, RenderStats, Renderer};
+use crate::context::TargetFormats;
+use crate::ibl::{CubeProbe, IblEnvironment, ProbeBaker, TransmissionGrabChain};
+use crate::reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
+use crate::target::OffscreenTarget;
+use crate::texture::GpuTexture2D;
+
+/// How deep render targets with their own scene nest: such a scene may hold offscreen views of
+/// its own, and the scenes of those may not.
+const MAX_VIEW_DEPTH: u8 = 2;
+
+/// What the offscreen view being drawn leaves out.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ViewPass {
+    /// Index of the reflection probe being captured: meshes lit by it are not drawn into it.
+    hide_probe: Option<usize>,
+}
+
+/// A view slot: the identity of the scene's registry ([`Scene::offscreen_views_id`]) and the
+/// view's index in it, so two scenes drawn by one renderer never share a capture.
+type ViewKey = (u64, u32);
+
+/// What a render target was last drawn from; a change redraws it whatever its refresh policy.
+#[derive(Debug)]
+struct TargetState {
+    camera: Camera,
+    revision: u32,
+    /// The target's own scene. Holding it weakly keeps its address from being reused.
+    scene: Option<Weak<Scene>>,
+}
+
+impl TargetState {
+    fn of(camera: Camera, desc: &RenderTarget) -> Self {
+        Self {
+            camera,
+            revision: desc.revision(),
+            scene: desc.scene.as_ref().map(Arc::downgrade),
+        }
+    }
+
+    fn matches(&self, camera: &Camera, desc: &RenderTarget) -> bool {
+        let same_scene = match (&self.scene, &desc.scene) {
+            (None, None) => true,
+            (Some(drawn), Some(now)) => std::ptr::eq(drawn.as_ptr(), Arc::as_ptr(now)),
+            _ => false,
+        };
+        self.camera == *camera && self.revision == desc.revision() && same_scene
+    }
+}
+
+#[derive(Debug)]
+struct TargetSlot {
+    target: OffscreenTarget,
+    /// Key of the target's color texture in the [`TextureCache`].
+    key: u64,
+    grab: Option<TransmissionGrabChain>,
+    nested: Option<Box<Renderer>>,
+    state: Option<TargetState>,
+    since: Option<u32>,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct MirrorSlot {
+    target: OffscreenTarget,
+    grab: Option<TransmissionGrabChain>,
+    /// Blurred mip pyramid of the reflection, kept only while the mirror is rough.
+    pyramid: Option<TransmissionGrabChain>,
+    surface: ReflectorSurface,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct ProbeSlot {
+    probe: CubeProbe,
+    /// Target the faces are rendered into; released once a capture-once probe is baked.
+    face_target: Option<OffscreenTarget>,
+    grab: Option<TransmissionGrabChain>,
+    state: Option<CubeCamera>,
+    since: Option<u32>,
+    last_used: u64,
+}
+
+/// Offscreen view state of a [`Renderer`].
+#[derive(Debug, Default)]
+pub(super) struct OffscreenViews {
+    /// Nesting depth of this renderer (`0` for one the application drives).
+    depth: u8,
+    /// Set while this renderer draws one of its offscreen views.
+    pub(super) pass: Option<ViewPass>,
+    /// Registry identity of the scene being drawn.
+    scene: u64,
+    targets: HashMap<ViewKey, TargetSlot>,
+    mirrors: HashMap<NodeId, MirrorSlot>,
+    probes: HashMap<ViewKey, ProbeSlot>,
+    mirror_pass: Option<ReflectorPass>,
+    /// Mirrors to draw in the main view of the current frame.
+    mirror_draws: Vec<NodeId>,
+    probe_baker: Option<ProbeBaker>,
+    probe_used: Vec<bool>,
+    /// Per probed node: the key of the geometry its batch was built from, and its probe.
+    probed_geometry: HashMap<NodeId, (GeoKey, ViewKey)>,
+    next_key: u64,
+    views: u32,
+    draw_calls: u32,
+    triangles: u64,
+}
+
+impl OffscreenViews {
+    /// A key for a render-target texture, counting down from `u64::MAX` to stay clear of the
+    /// content ids of uploaded textures.
+    fn fresh_key(&mut self) -> u64 {
+        self.next_key += 1;
+        u64::MAX - self.next_key
+    }
+
+    fn count(&mut self, stats: RenderStats) {
+        self.views += 1 + stats.offscreen_views;
+        self.draw_calls = self.draw_calls.saturating_add(stats.draw_calls);
+        self.triangles = self.triangles.saturating_add(stats.triangles);
+    }
+
+    /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
+    /// the scene still resolves (see [`live_probe`]).
+    #[inline]
+    pub(super) fn hides(&self, probe: Option<CubeCameraId>) -> bool {
+        match (self.pass, probe) {
+            (Some(pass), Some(probe)) => pass.hide_probe == Some(probe.index()),
+            _ => false,
+        }
+    }
+
+    /// The probe environment that lights the batch `key`, if it is a probed mesh.
+    #[inline]
+    pub(super) fn probe_env(&self, key: &GeoKey) -> Option<&IblEnvironment> {
+        let GeoKey::Probed(node) = key else {
+            return None;
+        };
+        let (_, probe) = self.probed_geometry.get(node)?;
+        self.probes.get(probe).map(|slot| slot.probe.env())
+    }
+
+    /// Records the mirrors of the main view into `pass`.
+    pub(super) fn draw_mirrors(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(mirror_pass) = &self.mirror_pass else {
+            return;
+        };
+        for node in &self.mirror_draws {
+            if let Some(slot) = self.mirrors.get(node) {
+                mirror_pass.draw(pass, &slot.surface);
+            }
+        }
+    }
+
+    /// Adds the offscreen views of this frame, and the mirrors drawn in the main view, to the
+    /// main view's `stats`.
+    pub(super) fn fold_stats(&self, stats: &mut RenderStats) {
+        if self.pass.is_some() {
+            return;
+        }
+        let mirrors = if self.mirror_pass.is_some() {
+            self.mirror_draws.len() as u32
+        } else {
+            0
+        };
+        stats.offscreen_views = self.views;
+        stats.draw_calls = stats
+            .draw_calls
+            .saturating_add(self.draw_calls)
+            .saturating_add(mirrors);
+        stats.triangles = stats
+            .triangles
+            .saturating_add(self.triangles)
+            .saturating_add(u64::from(mirrors) * 2);
+    }
+
+    /// Releases the views whose `last_used` frame is no longer `fresh`.
+    pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool, textures: &mut TextureCache) {
+        self.targets.retain(|_, slot| {
+            let keep = fresh(slot.last_used);
+            if !keep {
+                textures.remove_target(slot.key);
+            }
+            keep
+        });
+        self.mirrors.retain(|_, slot| fresh(slot.last_used));
+        self.probes.retain(|_, slot| fresh(slot.last_used));
+        // While a probe is captured its slot is out of the map; its meshes keep their records.
+        if self.pass.is_none() {
+            let probes = &self.probes;
+            self.probed_geometry
+                .retain(|_, (_, probe)| probes.contains_key(probe));
+        }
+    }
+
+    /// Releases every view and pipeline, for example when the target formats change.
+    pub(super) fn release(&mut self, textures: &mut TextureCache) {
+        for slot in self.targets.values() {
+            textures.remove_target(slot.key);
+        }
+        textures.unbind_targets();
+        self.targets.clear();
+        self.mirrors.clear();
+        self.probes.clear();
+        self.mirror_draws.clear();
+        self.probed_geometry.clear();
+        self.mirror_pass = None;
+    }
+
+    /// Number of offscreen views currently holding GPU targets.
+    pub(super) fn live_views(&self) -> usize {
+        self.targets.len() + self.mirrors.len() + self.probes.len()
+    }
+}
+
+fn normalized(formats: TargetFormats) -> TargetFormats {
+    TargetFormats {
+        samples: formats.samples.max(1),
+        ..formats
+    }
+}
+
+fn view_encoder(device: &wgpu::Device) -> wgpu::CommandEncoder {
+    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("relic-offscreen-view"),
+    })
+}
+
+/// The reflection probe `entry` is bound to, if `scene` still holds it. A handle from another
+/// scene, or one whose camera was removed, binds the mesh to nothing.
+#[inline]
+pub(super) fn live_probe(scene: &Scene, entry: &MeshEntry) -> Option<CubeCameraId> {
+    entry
+        .env_probe
+        .filter(|probe| scene.cube_camera(*probe).is_some())
+}
+
+impl Renderer {
+    /// Number of offscreen views (render targets, mirrors, reflection probes) that currently
+    /// hold GPU targets. A view unused for the renderer's idle horizon is released.
+    pub fn offscreen_view_count(&self) -> usize {
+        self.offscreen.live_views()
+    }
+
+    /// The batch key of the mesh at `node`: one of its own when the baked reflection probe
+    /// `probe` lights it, since image-based lighting is bound per batch. `probe` is a handle the
+    /// scene still resolves (see [`live_probe`]); `plain` says the mesh is drawn as an ordinary,
+    /// unmorphed [`relic_core::StandardMaterial`] surface.
+    pub(super) fn probed_key(
+        &mut self,
+        node: NodeId,
+        probe: Option<CubeCameraId>,
+        key: GeoKey,
+        plain: bool,
+    ) -> GeoKey {
+        let Some(probe) = probe else {
+            return key;
+        };
+        let probe = (self.offscreen.scene, probe.index() as u32);
+        if !plain || !self.offscreen.probes.contains_key(&probe) {
+            return key;
+        }
+        let probed = GeoKey::Probed(node);
+        let previous = self.offscreen.probed_geometry.insert(node, (key, probe));
+        if previous.is_some_and(|(geometry, _)| geometry != key) {
+            self.batches.remove(&probed);
+        }
+        probed
+    }
+
+    /// Draws every offscreen view of `scene` that is due, ahead of the main view from `camera`.
+    pub(super) fn render_offscreen_views(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+    ) {
+        if self.offscreen.pass.is_some() {
+            return;
+        }
+        self.offscreen.mirror_draws.clear();
+        self.offscreen.views = 0;
+        self.offscreen.draw_calls = 0;
+        self.offscreen.triangles = 0;
+        self.textures.unbind_targets();
+        self.offscreen.scene = scene.offscreen_views_id();
+        if self.offscreen.depth >= MAX_VIEW_DEPTH {
+            return;
+        }
+        let frame = self.frame + 1;
+        self.render_targets(device, queue, scene, frame);
+        self.render_probes(device, queue, scene, frame);
+        self.render_mirrors(device, queue, scene, camera, frame);
+    }
+
+    /// Draws `scene` from `camera` into `target` with this renderer and submits it. `grab` is
+    /// the view's own refraction pyramid, swapped in so views of other sizes do not resize the
+    /// main one. `after` records what must follow the view in the same submission.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one offscreen view: its scene, camera, target, and what it hides"
+    )]
+    fn draw_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        target: &OffscreenTarget,
+        grab: &mut Option<TransmissionGrabChain>,
+        pass: ViewPass,
+        hide_target: Option<u64>,
+        linear: bool,
+        after: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) {
+        let saved = (
+            self.viewport,
+            self.hdr_output,
+            self.light_culling,
+            self.transmission_last_used_frame,
+        );
+        std::mem::swap(&mut self.transmission_grab, grab);
+        self.hdr_output |= linear;
+        // Clusters are binned for one camera; the views shade every light instead.
+        self.light_culling = false;
+        self.offscreen.pass = Some(pass);
+        self.textures.hide_target(hide_target);
+
+        let mut encoder = view_encoder(device);
+        self.encode_into_with_custom_draws_inner(
+            device,
+            queue,
+            &mut encoder,
+            scene,
+            camera,
+            target,
+            |_| false,
+            |_, _| {},
+        );
+        after(&mut encoder);
+        queue.submit([encoder.finish()]);
+
+        self.textures.hide_target(None);
+        self.offscreen.pass = None;
+        self.offscreen.count(self.stats);
+        std::mem::swap(&mut self.transmission_grab, grab);
+        (
+            self.viewport,
+            self.hdr_output,
+            self.light_culling,
+            self.transmission_last_used_frame,
+        ) = saved;
+    }
+
+    fn render_targets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        frame: u64,
+    ) {
+        let formats = self.formats;
+        let max_size = device.limits().max_texture_dimension_2d;
+        let registry = scene.offscreen_views_id();
+        // A target removed from the scene gives its texture back at once.
+        let textures = &mut self.textures;
+        self.offscreen.targets.retain(|&(owner, index), slot| {
+            let live = owner != registry
+                || scene
+                    .render_targets()
+                    .any(|(id, _)| id.index() as u32 == index);
+            if !live {
+                textures.remove_target(slot.key);
+            }
+            live
+        });
+        // Every target that already holds an image is visible to every view, whatever the order
+        // they are drawn in: a view sees the others as they were last drawn.
+        for (id, _) in scene.render_targets() {
+            if let Some(slot) = self.offscreen.targets.get(&(registry, id.index() as u32)) {
+                self.textures.bind_target(id.texture(), slot.key);
+            }
+        }
+        for (id, desc) in scene.render_targets() {
+            let index = (registry, id.index() as u32);
+            let (width, height) = (
+                desc.width.clamp(1, max_size),
+                desc.height.clamp(1, max_size),
+            );
+            let reusable = |slot: &TargetSlot| {
+                slot.target.width() == width
+                    && slot.target.height() == height
+                    && slot.target.formats() == normalized(formats)
+            };
+            let mut slot = match self.offscreen.targets.remove(&index) {
+                Some(slot) if reusable(&slot) => slot,
+                stale => {
+                    if let Some(old) = stale {
+                        self.textures.remove_target(old.key);
+                    }
+                    let target = OffscreenTarget::new(device, width, height, formats);
+                    let key = self.offscreen.fresh_key();
+                    self.textures.insert_target(
+                        key,
+                        GpuTexture2D::from_render_target(
+                            device,
+                            target.resolve_texture(),
+                            target.resolve_view(),
+                        ),
+                    );
+                    TargetSlot {
+                        target,
+                        key,
+                        grab: None,
+                        nested: None,
+                        state: None,
+                        since: None,
+                        last_used: frame,
+                    }
+                }
+            };
+            slot.last_used = frame;
+            self.textures.bind_target(id.texture(), slot.key);
+
+            let camera = desc.camera.with_aspect(slot.target.aspect());
+            let since = slot.since.map(|n| n.saturating_add(1));
+            let changed = !slot
+                .state
+                .as_ref()
+                .is_some_and(|s| s.matches(&camera, desc));
+            if desc.refresh.is_due(since) || changed {
+                match &desc.scene {
+                    None => {
+                        slot.nested = None;
+                        self.draw_view(
+                            device,
+                            queue,
+                            scene,
+                            &camera,
+                            &slot.target,
+                            &mut slot.grab,
+                            ViewPass::default(),
+                            Some(slot.key),
+                            false,
+                            |_| {},
+                        );
+                    }
+                    Some(other) => {
+                        let depth = self.offscreen.depth + 1;
+                        let nested = slot.nested.get_or_insert_with(|| {
+                            let mut renderer = Box::new(Self::new(device, formats));
+                            renderer.offscreen.depth = depth;
+                            renderer
+                        });
+                        nested.set_hdr_output(self.hdr_output);
+                        let mut encoder = view_encoder(device);
+                        nested.encode_into(
+                            device,
+                            queue,
+                            &mut encoder,
+                            other,
+                            &camera,
+                            &slot.target,
+                        );
+                        queue.submit([encoder.finish()]);
+                        self.offscreen.count(nested.stats());
+                    }
+                }
+                slot.since = Some(0);
+                slot.state = Some(TargetState::of(camera, desc));
+            } else {
+                slot.since = since;
+            }
+            self.offscreen.targets.insert(index, slot);
+        }
+    }
+
+    fn render_probes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        frame: u64,
+    ) {
+        let registry = scene.offscreen_views_id();
+        // A probe removed from the scene stops lighting its meshes at once.
+        self.offscreen.probes.retain(|&(owner, index), _| {
+            owner != registry
+                || scene
+                    .cube_cameras()
+                    .any(|(id, _)| id.index() as u32 == index)
+        });
+        if scene.cube_cameras().next().is_none() {
+            return;
+        }
+        // Only probes that light a mesh are captured.
+        let mut used = std::mem::take(&mut self.offscreen.probe_used);
+        used.clear();
+        for probe in scene.meshes().iter().filter_map(|m| live_probe(scene, m)) {
+            if probe.index() >= used.len() {
+                used.resize(probe.index() + 1, false);
+            }
+            used[probe.index()] = true;
+        }
+
+        let formats = self.formats;
+        for (id, cube) in scene.cube_cameras() {
+            if !used.get(id.index()).is_some_and(|used| *used) {
+                continue;
+            }
+            let index = (registry, id.index() as u32);
+            self.ibl_cache_mut().ensure_initialized(queue);
+            if self.offscreen.probe_baker.is_none() {
+                self.offscreen.probe_baker = Some(ProbeBaker::new(device));
+            }
+            let resolution = cube
+                .resolution
+                .clamp(1, device.limits().max_texture_dimension_2d);
+            let mut slot = match (
+                self.offscreen.probes.remove(&index),
+                &self.offscreen.probe_baker,
+            ) {
+                (Some(slot), _) if slot.probe.matches(resolution, formats.color) => slot,
+                (_, Some(baker)) => ProbeSlot {
+                    probe: CubeProbe::new(
+                        device,
+                        self.ibl_cache(),
+                        baker,
+                        resolution,
+                        formats.color,
+                    ),
+                    face_target: None,
+                    grab: None,
+                    state: None,
+                    since: None,
+                    last_used: frame,
+                },
+                (_, None) => continue,
+            };
+            slot.last_used = frame;
+
+            let since = slot.since.map(|n| n.saturating_add(1));
+            if cube.refresh.is_due(since) || slot.state != Some(*cube) {
+                let face_target = slot.face_target.get_or_insert_with(|| {
+                    OffscreenTarget::new(device, resolution, resolution, formats)
+                });
+                face_target.ensure_full(device, resolution, resolution, formats);
+                let face_target = &*face_target;
+                let probe = &slot.probe;
+                for face in 0..6_u32 {
+                    self.draw_view(
+                        device,
+                        queue,
+                        scene,
+                        &cube.face_camera(face as usize),
+                        face_target,
+                        &mut slot.grab,
+                        ViewPass {
+                            hide_probe: Some(id.index()),
+                        },
+                        None,
+                        true,
+                        |encoder| {
+                            probe.encode_face_copy(encoder, face_target.resolve_texture(), face);
+                        },
+                    );
+                }
+                if let Some(baker) = &self.offscreen.probe_baker {
+                    let mut encoder = view_encoder(device);
+                    slot.probe
+                        .encode_bake(&mut encoder, self.ibl_cache(), baker);
+                    queue.submit([encoder.finish()]);
+                }
+                slot.since = Some(0);
+                slot.state = Some(*cube);
+                if cube.refresh == RefreshPolicy::Once {
+                    slot.face_target = None;
+                    slot.grab = None;
+                }
+            } else {
+                slot.since = since;
+            }
+            self.offscreen.probes.insert(index, slot);
+        }
+        self.offscreen.probe_used = used;
+    }
+
+    fn render_mirrors(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        frame: u64,
+    ) {
+        if scene.reflectors().is_empty() {
+            return;
+        }
+        let formats = self.formats;
+        let [view_w, view_h] = self.viewport;
+        let frustum = Frustum::from_camera(camera);
+        // The pass is taken out while the reflections render, so no view draws a mirror.
+        let mirror_pass = self
+            .offscreen
+            .mirror_pass
+            .take()
+            .unwrap_or_else(|| ReflectorPass::new(device, formats));
+
+        for entry in scene.reflectors() {
+            if self.offscreen.mirror_draws.len() >= MAX_REFLECTORS {
+                break;
+            }
+            if !scene.graph().world_visible(entry.node) {
+                continue;
+            }
+            let world = scene.world_matrix(entry.node);
+            let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
+            if !frustum.intersects_aabb(&transform_aabb(Aabb::new(-half, half), world)) {
+                continue;
+            }
+            let point = world.transform_point3(Vec3::ZERO);
+            let normal = world.transform_vector3(Vec3::Y);
+            let Some(mirrored) = mirror_camera(camera, point, normal, entry.clip_bias) else {
+                continue;
+            };
+
+            let scale = entry.resolution_scale.clamp(0.05, 1.0);
+            let width = ((view_w * scale).round() as u32).max(1);
+            let height = ((view_h * scale).round() as u32).max(1);
+            let mut slot = self
+                .offscreen
+                .mirrors
+                .remove(&entry.node)
+                .unwrap_or_else(|| MirrorSlot {
+                    target: OffscreenTarget::new(device, width, height, formats),
+                    grab: None,
+                    pyramid: None,
+                    surface: mirror_pass.create_surface(device),
+                    last_used: frame,
+                });
+            slot.target.ensure_full(device, width, height, formats);
+            slot.last_used = frame;
+            if entry.roughness > 1e-3 {
+                slot.pyramid
+                    .get_or_insert_with(|| TransmissionGrabChain::new(device, width, height));
+            } else {
+                slot.pyramid = None;
+            }
+
+            let (target, pyramid) = (&slot.target, &mut slot.pyramid);
+            self.draw_view(
+                device,
+                queue,
+                scene,
+                &mirrored,
+                target,
+                &mut slot.grab,
+                ViewPass::default(),
+                None,
+                false,
+                |encoder| {
+                    if let Some(pyramid) = pyramid {
+                        pyramid.capture_target(device, queue, encoder, target);
+                    }
+                },
+            );
+
+            let (reflection, sampler, mips) = match &slot.pyramid {
+                Some(pyramid) => (pyramid.view(), pyramid.sampler(), pyramid.mip_count()),
+                None => (slot.target.resolve_view(), mirror_pass.sampler(), 1),
+            };
+            let uniforms = ReflectorUniforms::new(entry, world, camera, &mirrored, mips, scene.fog);
+            slot.surface
+                .upload(device, queue, &mirror_pass, &uniforms, reflection, sampler);
+            self.offscreen.mirror_draws.push(entry.node);
+            self.offscreen.mirrors.insert(entry.node, slot);
+        }
+        self.offscreen.mirror_pass = Some(mirror_pass);
+    }
+}

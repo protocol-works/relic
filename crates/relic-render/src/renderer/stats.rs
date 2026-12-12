@@ -48,6 +48,10 @@ pub struct RenderStats {
     /// ([`crate::GpuTexture2D::byte_size`]). It leaves out default textures, IBL maps, the
     /// shadow atlas and render targets, and is the logical size, not what the driver allocates.
     pub texture_bytes: u64,
+    /// Offscreen views drawn ahead of the main view this frame: render targets, mirror
+    /// reflections and reflection-probe faces. Their draw calls and triangles are included in
+    /// [`Self::draw_calls`] and [`Self::triangles`].
+    pub offscreen_views: u32,
 }
 
 impl Renderer {
@@ -67,13 +71,15 @@ impl Renderer {
         self.stats.particles = self.stats.particles.saturating_add(particles);
     }
 
-    /// Immediately frees transient GPU render targets (`ShadowAtlas` and `TransmissionGrabChain`).
+    /// Immediately frees transient GPU render targets (`ShadowAtlas`, `TransmissionGrabChain`,
+    /// and every offscreen view).
     ///
     /// They are reallocated lazily on the next frame that actually renders shadows or
     /// transmissive materials.
     pub fn release_transient_targets(&mut self) {
         self.shadow_atlas.release_atlas();
         self.transmission_grab = None;
+        self.offscreen.release(&mut self.textures);
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
@@ -301,5 +307,6 @@ impl Renderer {
         }
         self.stats.compressed_textures = compressed;
         self.stats.texture_bytes = bytes;
+        self.offscreen.fold_stats(&mut self.stats);
     }
 }

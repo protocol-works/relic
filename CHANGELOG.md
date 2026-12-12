@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Render Targets, Mirrors, Shadow Catchers & Reflection Probes
+
+- `RenderTarget` (`Scene::add_render_target`): another camera of the scene, or a scene of its
+  own (`with_scene`), drawn into a texture. `RenderTargetId::texture()` goes in any material map
+  of a `StandardMaterial` or a `ShaderMaterial`, for monitors, portals and picture-in-picture.
+  Nested targets stop at a fixed depth, and a target shows black inside its own view.
+- `Reflector` (`Scene::add_reflector`): a planar mirror. The scene is drawn from the reflected
+  camera (`mirror_camera`) with an oblique near plane, and `roughness` blurs the reflection.
+  Up to `MAX_REFLECTORS` are drawn per frame; mirrors do not appear in other offscreen views.
+- `ShadowMaterial` (`Mesh::shadow_catcher`, `StandardMaterial::shadow_catcher`): a surface that
+  is invisible except for the directional, spot and point-light shadows cast on it, so the
+  skybox or a UI backdrop shows through.
+- `CubeCamera` (`Scene::add_cube_camera`, `Mesh::with_env_probe`): six views from a point,
+  convolved into a local environment that lights the meshes bound to it.
+- `RefreshPolicy` (`EveryFrame`, `Once`, `Interval`) sets how often a target or probe is redrawn;
+  `request_refresh` forces one. All of it runs on `wgpu::Features::empty()` with no readback.
+  `Scene::remove_render_target` and `Scene::remove_cube_camera` release a view's GPU target at
+  once, `Scene::clear` drops them all, and views unused for the eviction horizon are released
+  too (`Renderer::offscreen_view_count`, `RenderStats::offscreen_views`). One renderer can draw
+  several scenes: each keeps its own captures.
+- Each view is a further pass over the scene. `bench_engine` (2560x1440, 4x MSAA, Apple M5,
+  `--release`) on its 3-light PBR frame, median `13.2` ms/frame: `18.7` with a ground mirror,
+  `16.5` with a 1024² render target, `21.4` with a 256 px probe re-captured every frame. A
+  scene without offscreen views is unchanged ("128-Light PBR Grid" `23.06` on `main`, `23.12`
+  here).
+- `Camera::clip_plane` (`with_clip_plane`) clips a view against a world-space plane through an
+  oblique projection; `Camera::unclipped_proj_matrix` is the projection without it.
+- Feature scene `reflections` in `demo` and `rune-embed`.
+
+### Changed — Camera, Material & Mesh Fields (Breaking)
+
+- `Camera` (`clip_plane`), `StandardMaterial` (`shadow_catcher`), `Mesh` and `MeshEntry`
+  (`env_probe`) and `RenderStats` (`offscreen_views`) have new public fields; code building one
+  with a struct literal must add them or start from a constructor.
+
 ### Added — Rectangular Area Lights & Physical Material Lobes
 
 - `RectAreaLight` (`Scene::add_rect_area_light`, `LightHelper::rect_area`): a one-sided glowing

@@ -54,7 +54,7 @@ impl InstanceData {
         rot: Quat,
     ) -> Self {
         let thickness = m.thickness * volume_scale(node_scale);
-        Self::new(pos, node_scale * geom_scale, rot, m.color)
+        let instance = Self::new(pos, node_scale * geom_scale, rot, m.color)
             .with_material(*m)
             .with_opacity(m.opacity)
             .with_normal_scale(if m.normal_map.is_some() {
@@ -71,7 +71,22 @@ impl InstanceData {
             .with_alpha_cutoff(m.alpha_cutoff)
             .with_volume_absorption(m.attenuation_coefficient())
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
-            .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
+            .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness());
+        if m.shadow_catcher {
+            instance.with_shadow_catcher()
+        } else {
+            instance
+        }
+    }
+
+    /// Draws only the shadows this instance receives: its color with alpha
+    /// `(1 - light) × opacity`, where `light` is the product of the shadow terms of the lights
+    /// that reach it (see [`relic_core::ShadowMaterial`]). Use an alpha-blended pipeline.
+    #[inline]
+    #[must_use]
+    pub fn with_shadow_catcher(mut self) -> Self {
+        self.shadow_flags[0] = 2.0;
+        self
     }
 
     /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
@@ -142,6 +157,23 @@ mod tests {
         assert_eq!(big_box.shadow_flags[3], 0.5);
         assert_eq!(big_box.volume_iridescence, plain.volume_iridescence);
         assert_eq!(volume_scale(Vec3::splat(f32::NAN)), 1.0);
+    }
+
+    #[test]
+    fn a_shadow_catcher_material_marks_its_instance_and_still_receives_shadows() {
+        let catcher: StandardMaterial = relic_core::ShadowMaterial::new().into();
+        let at = |m: &StandardMaterial, receive: bool| {
+            InstanceData::for_material(
+                m,
+                receive,
+                Vec3::ZERO,
+                (Vec3::ONE, Vec3::ONE),
+                Quat::IDENTITY,
+            )
+        };
+        assert_eq!(at(&catcher, true).shadow_flags[0], 2.0);
+        assert_eq!(at(&StandardMaterial::default(), true).shadow_flags[0], 1.0);
+        assert_eq!(at(&StandardMaterial::default(), false).shadow_flags[0], 0.0);
     }
 
     #[test]

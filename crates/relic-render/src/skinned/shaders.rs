@@ -473,6 +473,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow.x;
     var shaded = albedo;
+    // Written by the shared light loop; only instanced meshes draw shadow catchers.
+    var shadow_mask = 1.0;
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);

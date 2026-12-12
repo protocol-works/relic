@@ -185,7 +185,9 @@ struct GrabDownsampleUniforms {
 }
 
 mod convolve;
+mod probe;
 mod shaders;
+pub(crate) use probe::{CubeProbe, ProbeBaker};
 use shaders::{CUBE_CONVOLVE_WGSL, GRAB_CHAIN_WGSL, IBL_BAKE_WGSL, SKYBOX_WGSL};
 
 fn create_fullscreen_ibl_pipeline(
@@ -991,7 +993,9 @@ impl SkyboxPass {
         environment: &IblEnvironment,
         params: SkyboxParams,
     ) {
-        let inv_vp = camera.view_proj().inverse();
+        // A clip plane skews depth, and the shader finds each pixel's ray between the near and
+        // far planes: take them from the plain frustum.
+        let inv_vp = camera.unclipped_view_proj().inverse();
         let u = SkyboxUniforms {
             inv_view_proj: inv_vp.to_cols_array_2d(),
             params: [

@@ -120,6 +120,7 @@ impl Renderer {
             shader_pass.draw_range(pass, 0..self.opaque_shader_count);
         }
         self.draw_lines(pass, &self.opaque_line_draws);
+        self.offscreen.draw_mirrors(pass);
         if self.skybox_active
             && let Some(skybox) = &self.skybox
         {

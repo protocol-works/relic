@@ -76,6 +76,7 @@ pub mod material;
 pub mod math;
 #[cfg(test)]
 pub(crate) mod mesh_tests;
+pub mod offscreen;
 pub mod ply;
 pub mod png;
 pub mod raycast;
@@ -144,6 +145,10 @@ pub use material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,
     MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
+};
+pub use offscreen::{
+    CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
+    RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,
 };
 pub use ply::{
     PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,

@@ -125,6 +125,10 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` |
 | `MeshPhysicalMaterial` | `PhysicalMaterial::refractive_glass(...)` / `clearcoat_paint(...)` |
 | `RectAreaLight` | `scene.add_rect_area_light(RectAreaLight::look_at(...))` |
+| `WebGLRenderTarget` | `scene.add_render_target(RenderTarget::new(w, h, camera))`, then `material.with_emissive_map(id.texture())` |
+| `Reflector` | `scene.add_reflector(Reflector::new(width, depth))` |
+| `ShadowMaterial` | `Mesh::shadow_catcher(geometry, ShadowMaterial::new())` |
+| `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
 | `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |
 | `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` |
 | 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |

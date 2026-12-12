@@ -11,6 +11,7 @@ mod camera_rigs;
 mod geometry;
 mod gltf_export;
 mod primitives;
+mod reflections;
 mod splats;
 mod stage;
 mod text;
@@ -27,6 +28,7 @@ pub use camera_rigs::{CameraRigs, RigKind};
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use primitives::Primitives;
+pub use reflections::Reflections;
 pub use splats::GaussianSplats;
 pub use text::Typography;
 
@@ -83,6 +85,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: AreaLights::INFO,
         build: || Box::new(AreaLights::new()),
+    },
+    FeatureEntry {
+        info: Reflections::INFO,
+        build: || Box::new(Reflections::new()),
     },
 ];
 

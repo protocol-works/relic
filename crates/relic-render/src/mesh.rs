@@ -462,7 +462,8 @@ pub struct InstanceData {
     pub material_params: [f32; 4],
     /// UV transform `[uv_scale_x, uv_scale_y, uv_offset_x, uv_offset_y]` (default `[1.0, 1.0, 0.0, 0.0]`).
     pub uv_transform: [f32; 4],
-    /// `x` = `receive_shadow` (`1.0` default, `0.0` disabled),
+    /// `x` = `receive_shadow` (`1.0` default, `0.0` disabled, `2.0` = shadow catcher that draws
+    /// only the shadows it receives),
     /// `y` = `ao_intensity` (`0.0..=1.0`, default `1.0`),
     /// `z` = `alpha_cutoff` (`0.0` = disabled, `> 0.0` discards `alpha < alpha_cutoff`),
     /// `w` = `thickness` (refraction ray-march offset thickness `>= 0.0`, default `0.5`).

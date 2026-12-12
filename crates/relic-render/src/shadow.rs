@@ -135,8 +135,9 @@ pub fn csm_directional_matrices(
         *dst = last_split;
     }
 
-    // Unproject the 8 full-camera frustum corners once via `camera.view_proj().inverse()`.
-    let inv_vp = camera.view_proj().inverse();
+    // Unproject the 8 full-camera frustum corners once. Cascades slice the plain frustum by view
+    // depth, so a clip plane's skewed near and far planes are left out.
+    let inv_vp = camera.unclipped_view_proj().inverse();
     let ndc_xy = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
     let mut near_corners = [Vec3::ZERO; 4];
     let mut far_corners = [Vec3::ZERO; 4];
@@ -997,5 +998,21 @@ mod tests {
         );
         assert_eq!(g16.uv_offset, [0.75, 0.75]);
         assert!((g16.uv_scale - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cascades_of_a_mirrored_camera_ignore_its_clip_plane() {
+        // A mirror's oblique near plane skews clip depth; cascades slice the plain frustum.
+        let camera = relic_core::PerspectiveCamera::new(0.8, 1.5, 0.1, 80.0)
+            .look_at(Vec3::new(1.0, 2.0, 5.0), Vec3::new(0.0, 0.5, 0.0))
+            .into_camera();
+        let mirrored = relic_core::mirror_camera(&camera, Vec3::ZERO, Vec3::Y, 0.0)
+            .expect("camera above the mirror");
+        assert_ne!(mirrored.view_proj(), mirrored.unclipped_view_proj());
+        let light = Vec3::new(0.3, 1.0, 0.4).normalize();
+        assert_eq!(
+            csm_directional_matrices(light, &mirrored, 3, 30.0, 0.6),
+            csm_directional_matrices(light, &mirrored.with_clip_plane(None), 3, 30.0, 0.6),
+        );
     }
 }

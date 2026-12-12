@@ -106,6 +106,8 @@ enum GeoKey {
     Custom(usize),
     /// Per-node morphed unskinned mesh updated in place only when `morph_generation` changes.
     Morphed(NodeId),
+    /// Per-node mesh lit by a reflection probe: a batch binds one environment.
+    Probed(NodeId),
 }
 
 impl GeoKey {
@@ -503,6 +505,7 @@ pub struct Renderer {
     sprite_instances: Vec<SpriteInstance>,
     point_instances: Vec<PointInstance>,
     ribbon_verts: Vec<RibbonVertex>,
+    offscreen: offscreen::OffscreenViews,
     stats: RenderStats,
 }
 
@@ -586,6 +589,7 @@ impl Renderer {
             sprite_instances: Vec::new(),
             point_instances: Vec::new(),
             ribbon_verts: Vec::with_capacity(1024),
+            offscreen: offscreen::OffscreenViews::default(),
             stats: RenderStats::default(),
         }
     }
@@ -629,6 +633,8 @@ impl Renderer {
     /// Sets the physical viewport size in pixels used for constant-pixel-size
     /// [`relic_core::Points`] (`size_attenuation = false`).
     ///
+    /// [`relic_core::Reflector`] mirrors size their reflection from it too.
+    ///
     /// [`Self::encode_into`] (and everything built on it) sets this automatically from the
     /// target; call it yourself only when using [`Self::prepare`] + [`Self::draw`].
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
@@ -651,6 +657,7 @@ impl Renderer {
             return;
         }
         self.formats = formats;
+        self.offscreen.release(&mut self.textures);
         self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources(
             Arc::clone(self.mesh_shared.resources()),
             formats,
@@ -681,6 +688,9 @@ impl Renderer {
     /// Evaluates `scene` from `camera` and uploads every uniform, instance, vertex, texture, and
     /// shadow-slot buffer to the GPU while computing exact [`RenderStats`].
     ///
+    /// The scene's offscreen views that are due (render targets, reflection probes, mirrors) are
+    /// drawn and submitted to `queue` here, ahead of the frame they appear in.
+    ///
     /// When using your own render pass, call [`Self::encode_shadows`] on the frame encoder
     /// *before* beginning the pass and [`Self::draw`] inside it; or use [`Self::render`] /
     /// [`Self::encode`] / [`Self::encode_into`] / [`Self::render_with_composer`] for one-call
@@ -692,6 +702,7 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
     ) {
+        self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, None);
     }
 
@@ -705,7 +716,8 @@ impl Renderer {
         camera: &Camera,
         target_size: Option<[u32; 2]>,
     ) {
-        self.frame += 1;
+        // Offscreen views are drawn within the frame of the main view that follows them.
+        self.frame += u64::from(self.offscreen.pass.is_none());
         let frame = self.frame;
         self.shadow_atlas.ensure_initialized(queue);
         self.mesh_shared
@@ -755,7 +767,8 @@ impl Renderer {
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
-            if !scene.graph().world_visible(entry.node) {
+            let probe = offscreen::live_probe(scene, entry);
+            if !scene.graph().world_visible(entry.node) || self.offscreen.hides(probe) {
                 continue;
             }
             let world = world_of(entry.node);
@@ -772,6 +785,8 @@ impl Renderer {
                     entry.geometry.local_aabb(),
                 ),
             };
+            let plain = entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
+            let key = self.probed_key(entry.node, probe, key, plain);
             let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
@@ -1710,11 +1725,17 @@ impl Renderer {
                 continue;
             }
             let batch_lighting;
+            let probe_env = self.offscreen.probe_env(key);
             let lighting_ref = if batch.bevel {
                 batch_lighting = SceneLighting {
                     bevel: scene.box_bevel,
                     ..lighting.clone()
                 };
+                &batch_lighting
+            } else if probe_env.is_some() {
+                batch_lighting = lighting
+                    .clone()
+                    .with_ibl(scene.environment_intensity.max(0.0), 0.0);
                 &batch_lighting
             } else {
                 &lighting
@@ -1727,7 +1748,7 @@ impl Renderer {
                 lighting_ref,
                 shadow_view,
                 shadow_sampler,
-                ibl_env,
+                probe_env.or(ibl_env),
                 grab_view,
                 &batch.instances,
             );
@@ -2374,6 +2395,7 @@ impl Renderer {
             }
         });
         self.textures.map.retain(|_, t| fresh(t.last_used));
+        self.offscreen.evict(fresh, &mut self.textures);
         self.video_vat_cache.evict_stale(frame);
         self.material_bgs.retain(|_, b| fresh(b.last_used));
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));
@@ -2473,6 +2495,7 @@ impl Renderer {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
         let size = [target.width(), target.height()];
+        self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, Some(size));
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
@@ -2635,6 +2658,7 @@ impl Renderer {
 mod draw;
 mod edge_cache;
 mod lighting;
+mod offscreen;
 mod postfx;
 mod skin_cache;
 mod stats;

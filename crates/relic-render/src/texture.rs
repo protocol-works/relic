@@ -267,6 +267,39 @@ impl GpuTexture2D {
         }
     }
 
+    /// Wraps the single-sample color texture of an offscreen render target so materials can
+    /// sample it like any other texture (bilinear, clamped, one mip level).
+    pub(crate) fn from_render_target(
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> Self {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("relic-render-target-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let format = texture.format();
+        Self {
+            width: texture.width(),
+            height: texture.height(),
+            srgb: format.is_srgb(),
+            wrap: GpuWrapMode::ClampToEdge,
+            filter: GpuFilterMode::Linear,
+            mip_level_count: 1,
+            anisotropy: 1,
+            format,
+            compressed: None,
+            texture: texture.clone(),
+            view: view.clone(),
+            sampler,
+        }
+    }
+
     /// Creates a 2D RGBA8 texture on the GPU and uploads `rgba` to mip level `0` via
     /// [`wgpu::Queue::write_texture`].
     ///

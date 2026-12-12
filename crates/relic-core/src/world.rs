@@ -17,6 +17,7 @@ use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
     SpotLight, StandardMaterial,
 };
+use crate::offscreen::CubeCameraId;
 use crate::raycast::{Aabb, Collider, ColliderShape, RayHit, Raycaster};
 use crate::scene::{NodeId, SceneGraph, Transform};
 use crate::skin::{
@@ -55,6 +56,8 @@ pub struct Mesh {
     pub receive_shadow: bool,
     /// Whether camera frustum culling may skip this mesh when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Reflection probe that lights this mesh instead of the scene environment.
+    pub env_probe: Option<CubeCameraId>,
 }
 
 impl Mesh {
@@ -72,6 +75,7 @@ impl Mesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            env_probe: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl Mesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            env_probe: None,
         }
     }
 
@@ -215,6 +220,8 @@ pub struct MeshEntry {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this mesh.
     pub frustum_culled: bool,
+    /// Reflection probe that lights this mesh instead of the scene environment.
+    pub env_probe: Option<CubeCameraId>,
     pub(crate) morph_max_deltas: Arc<[Vec3]>,
 }
 
@@ -269,6 +276,7 @@ impl MeshEntry {
 
 mod keyed;
 mod lights;
+mod offscreen;
 mod primitives;
 mod query;
 mod vat;
@@ -309,6 +317,7 @@ pub struct Scene {
     spot_lights: Vec<SpotLight>,
     rect_area_lights: Vec<RectAreaLight>,
     outlined_nodes: Vec<NodeId>,
+    pub(crate) offscreen: offscreen::OffscreenViews,
     removed_morph_epoch: u64,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
     pub(crate) node_to_key: HashMap<NodeId, Key3d>,
@@ -358,6 +367,7 @@ impl Scene {
             spot_lights: Vec::new(),
             rect_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),
+            offscreen: offscreen::OffscreenViews::default(),
             removed_morph_epoch: 0,
             key_to_node: HashMap::new(),
             node_to_key: HashMap::new(),
@@ -544,6 +554,7 @@ impl Scene {
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
+            env_probe: mesh.env_probe,
             morph_max_deltas,
         });
         self.set_node_attachment(node, Some(NodeAttachment::Mesh(idx)));
