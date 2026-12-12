@@ -342,6 +342,7 @@ pub struct ViewportPool {
     default_post_config: Option<PostProcessConfig>,
     slot_post_overrides: HashMap<u32, Option<PostProcessConfig>>,
     slots: HashMap<u32, ViewportSlotEntry>,
+    render_scale: f32,
     frame: u64,
 }
 
@@ -366,8 +367,55 @@ impl ViewportPool {
             default_post_config: Some(PostProcessConfig::default()),
             slot_post_overrides: HashMap::new(),
             slots: HashMap::new(),
+            render_scale: 1.0,
             frame: 0,
         }
+    }
+
+    /// Smallest [`Self::render_scale`]: a quarter of the laid-out size on each axis.
+    pub const MIN_RENDER_SCALE: f32 = 0.25;
+
+    /// Fraction of each slot's laid-out pixel size that its 3D passes render at (`1.0` by
+    /// default).
+    #[inline]
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    /// Renders every slot at `scale` times its laid-out pixel size on each axis, clamped to
+    /// [`Self::MIN_RENDER_SCALE`]`..=1.0` (a non-finite `scale` means `1.0`).
+    ///
+    /// [`Self::blit_slot`] still fills the slot's whole rectangle, filtering the smaller image
+    /// up, so a host trades sharpness for fill rate on a high-density display or a weak GPU.
+    /// Slot targets are reallocated at the new size on the next encode.
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = if scale.is_finite() {
+            scale.clamp(Self::MIN_RENDER_SCALE, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// The pixel size a slot laid out at `pixel_size` renders at under [`Self::render_scale`]:
+    /// the size of the targets that custom draws in the slot's scene pass write to.
+    pub fn render_size(&self, pixel_size: (u32, u32)) -> (u32, u32) {
+        let scaled = |v: u32| ((v.max(1) as f32 * self.render_scale).round() as u32).max(1);
+        (scaled(pixel_size.0), scaled(pixel_size.1))
+    }
+
+    /// Switches every slot to `samples` MSAA samples (`4` and above mean 4×, anything lower
+    /// means none). Returns whether the sample count changed.
+    ///
+    /// A change drops every slot, so each one compiles its pipelines and uploads its scene
+    /// again on its next encode: call this for a settings change, not per frame.
+    pub fn set_samples(&mut self, samples: u32) -> bool {
+        let samples = if samples >= 4 { 4 } else { 1 };
+        if self.formats.samples == samples {
+            return false;
+        }
+        self.formats.samples = samples;
+        self.slots.clear();
+        true
     }
 
     /// Offscreen [`TargetFormats`] used for newly created viewport slots.
@@ -497,8 +545,9 @@ impl ViewportPool {
         }
     }
 
-    /// Lazily allocates/resizes `slot` to `pixel_size` and encodes `scene` from `camera` (including
-    /// shadows and configured HDR post-processing) onto `encoder`.
+    /// Lazily allocates/resizes `slot` to `pixel_size` (scaled by [`Self::render_scale`]) and
+    /// encodes `scene` from `camera` (including shadows and configured HDR post-processing) onto
+    /// `encoder`.
     pub fn encode_slot(
         &mut self,
         slot: u32,
@@ -542,6 +591,7 @@ impl ViewportPool {
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) {
         let frame = self.frame;
+        let pixel_size = self.render_size(pixel_size);
         let _ = self.viewport_mut(device, slot);
         if let Some(entry) = self.slots.get_mut(&slot) {
             entry.last_used_frame = frame;
@@ -853,5 +903,83 @@ mod tests {
             assert!(comp.has_active_targets());
             assert_eq!((comp.width(), comp.height()), (w, h));
         }
+    }
+
+    #[test]
+    fn render_scale_shrinks_slot_targets_and_changing_samples_rebuilds_slots() {
+        let mut pool = ViewportPool::new();
+        assert_eq!(pool.render_scale(), 1.0);
+        assert_eq!(pool.render_size((640, 360)), (640, 360));
+        pool.set_render_scale(0.5);
+        assert_eq!(pool.render_size((640, 361)), (320, 181));
+        assert_eq!(pool.render_size((1, 1)), (1, 1), "a target is never empty");
+        pool.set_render_scale(0.0);
+        assert_eq!(pool.render_scale(), ViewportPool::MIN_RENDER_SCALE);
+        pool.set_render_scale(4.0);
+        assert_eq!(
+            pool.render_scale(),
+            1.0,
+            "it never renders above the laid-out size"
+        );
+        pool.set_render_scale(f32::NAN);
+        assert_eq!(pool.render_scale(), 1.0);
+
+        assert!(!pool.set_samples(4), "4x is the default");
+        assert!(!pool.set_samples(8), "anything above means 4x");
+        assert!(pool.set_samples(2), "anything below means none");
+        assert_eq!(pool.formats().samples, 1);
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new().with_background(0x000000);
+        scene.upsert_mesh(
+            "orb",
+            SphereGeometry::new(0.8, 24),
+            StandardMaterial::emissive_hex(0xffcb52, 2.0),
+        );
+        let cam = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO)
+            .into_camera();
+        let encode = |pool: &mut ViewportPool| {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            pool.begin_frame();
+            pool.encode_slot(
+                7,
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &scene,
+                &cam,
+                (160, 90),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            );
+            gpu.queue.submit([enc.finish()]);
+            let target = pool.viewport(7).and_then(EmbeddedViewport::target);
+            target.map(|t| (t.width(), t.height()))
+        };
+
+        pool.set_render_scale(0.5);
+        assert_eq!(encode(&mut pool), Some((80, 45)));
+        let rgba = pool
+            .viewport(7)
+            .and_then(EmbeddedViewport::target)
+            .and_then(|t| t.read_rgba(&gpu.device, &gpu.queue).ok())
+            .expect("readback of the half-size target");
+        assert!(
+            rgba[(22 * 80 + 40) * 4] > 100,
+            "the orb still fills the centre"
+        );
+        pool.set_render_scale(1.0);
+        assert_eq!(encode(&mut pool), Some((160, 90)));
+
+        assert!(pool.set_samples(4));
+        assert!(!pool.has_slot(7), "a new sample count drops the slot");
+        assert_eq!(
+            encode(&mut pool),
+            Some((160, 90)),
+            "and the next encode rebuilds it"
+        );
+        assert_eq!(pool.viewport(7).map(|v| v.formats().samples), Some(4));
     }
 }

@@ -48,6 +48,21 @@ fn default_font() -> Option<relic::core::Font> {
     relic::core::Font::from_bytes(bytes).ok()
 }
 
+/// The narrowest aspect the scenes' home cameras are framed for.
+const FRAMED_ASPECT: f32 = 1.6;
+
+/// Dollies `camera` back from its target in a window narrower than [`FRAMED_ASPECT`], by as
+/// much as the view lost in width, so what a wide window shows side to side a phone held
+/// upright shows too. The lens stays the same: only the distance grows.
+pub(crate) fn portrait_fit(mut camera: Camera, aspect: f32) -> Camera {
+    // The orbit rig's far plane is twenty times its distance, which leaves room for the pull.
+    if aspect.is_finite() && aspect > 0.0 && aspect < FRAMED_ASPECT {
+        let pull = FRAMED_ASPECT / aspect;
+        camera.eye = camera.target + (camera.eye - camera.target) * pull;
+    }
+    camera
+}
+
 static SETTINGS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Refuses `--set` arguments that have no feature scene to reach: without `--scene`, or with an
@@ -174,14 +189,15 @@ impl AppState {
         Ok(())
     }
 
-    /// The active camera: the feature scene's own if it has one, else the orbit camera.
+    /// The active camera: the feature scene's own if it has one, else the orbit camera, pulled
+    /// back in a tall window so the scene still fits its width.
     pub(crate) fn camera(&self, aspect: f32) -> Camera {
         if let SceneKind::Feature(id) = self.scene
             && let Some(camera) = self.features.get(id).camera(aspect)
         {
             return camera;
         }
-        self.rig.camera(aspect)
+        portrait_fit(self.rig.camera(aspect), aspect)
     }
 
     /// Offers `gesture` to the active feature scene. Returns whether it was consumed.

@@ -9,7 +9,7 @@ use relic::prelude::{
     AnchorProjection, Cx3d, HitEvent, Key3d, OrbitSpec, PostProcessConfig, Ray, Vec3,
 };
 use rune::theme::srgb_decode;
-use rune::{Color, Cursor, Drag, El, Phase, PointerButton, Tx, WheelHandler, el};
+use rune::{Color, Cursor, Drag, El, MagnifyHandler, Phase, PointerButton, Tx, WheelHandler, el};
 
 use crate::mailbox::{
     SceneSlotSpec, SlotInput, broadcast_occluder_hover_clear, intern_slot_key, push_slot_input,
@@ -116,6 +116,19 @@ enum GestureEffect {
     GizmoMove { x: f32, y: f32, w: f32, h: f32 },
     GizmoEnd,
     Click { x: f32, y: f32, w: f32, h: f32 },
+}
+
+/// The zoom factor for a pinch that changed magnification by `delta` (`1.0 + delta` scales the
+/// view): spreading the fingers (`delta > 0`) gives a factor below one, which moves the camera
+/// in, as scrolling the wheel forward does. A delta that would collapse or flip the view, or is
+/// not finite, zooms by nothing.
+fn pinch_zoom_factor(delta: f32) -> f32 {
+    let scale = 1.0 + delta;
+    if scale.is_finite() && scale > 0.05 {
+        scale.recip()
+    } else {
+        1.0
+    }
 }
 
 fn step_gesture(
@@ -842,7 +855,8 @@ impl<S: 'static> ViewportSlot<S> {
         self
     }
 
-    /// Registers an exponential wheel-zoom callback `(state, zoom_factor)`.
+    /// Registers a zoom callback `(state, zoom_factor)` for the scroll wheel (exponential in the
+    /// wheel delta) and for a trackpad or touchscreen pinch. A factor below one zooms in.
     #[must_use]
     pub fn on_zoom_factor(mut self, handler: impl Fn(&mut S, f32) + 'static) -> Self {
         self.on_zoom_factor = Some(Box::new(handler));
@@ -967,12 +981,19 @@ impl<S: 'static> ViewportSlot<S> {
         });
 
         if let Some(zoom_fn) = self.on_zoom_factor {
+            let zoom_fn = Rc::new(zoom_fn);
+            let pinch_fn = Rc::clone(&zoom_fn);
             let zoom_sens = self.zoom_sensitivity;
-            out = out.on_wheel_handler(WheelHandler::new(move |s: &mut S, ev, _| {
-                let factor = (-ev.dy * zoom_sens).exp();
-                zoom_fn(s, factor);
-                true
-            }));
+            out = out
+                .on_wheel_handler(WheelHandler::new(move |s: &mut S, ev, _| {
+                    let factor = (-ev.dy * zoom_sens).exp();
+                    zoom_fn(s, factor);
+                    true
+                }))
+                .on_magnify_handler(MagnifyHandler::new(move |s: &mut S, ev, _| {
+                    pinch_fn(s, pinch_zoom_factor(ev.delta));
+                    true
+                }));
         }
 
         out
@@ -1058,5 +1079,28 @@ pub fn rune_srgb_color(hex_srgb: u32, alpha: f32) -> Color {
         g: srgb_decode(g),
         b: srgb_decode(b),
         a,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pinch_zoom_factor;
+
+    #[test]
+    fn pinching_out_zooms_in_and_a_degenerate_pinch_does_nothing() {
+        assert_eq!(pinch_zoom_factor(0.0), 1.0);
+        assert!(
+            pinch_zoom_factor(0.25) < 1.0,
+            "spreading the fingers moves the camera in"
+        );
+        assert!(pinch_zoom_factor(-0.25) > 1.0);
+        let round_trip = pinch_zoom_factor(1.0) * pinch_zoom_factor(-0.5);
+        assert!(
+            (round_trip - 1.0).abs() < 1e-6,
+            "doubling then halving returns to the start"
+        );
+        for bad in [-1.0, -3.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(pinch_zoom_factor(bad), 1.0);
+        }
     }
 }
