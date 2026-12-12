@@ -52,6 +52,7 @@ use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 use crate::vat::VatMeshPass;
 use edge_cache::EdgeCache;
+use geo_key::{GeoKey, base_mesh, base_scale};
 use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
 use vat_encode::{
@@ -61,138 +62,11 @@ use vat_encode::{
 /// Alias for [`Renderer`].
 pub type SceneRenderer = Renderer;
 
-/// Stacks of the shared unit sphere used by every [`Geometry::Sphere`] instance.
-const SPHERE_STACKS: u32 = 44;
-/// Slices of the shared unit sphere used by every [`Geometry::Sphere`] instance.
-const SPHERE_SLICES: u32 = 68;
 /// Frames a cached GPU resource (texture, bind group, geometry batch) may stay unused before
 /// it is evicted.
 const EVICT_AFTER_FRAMES: u64 = 240;
 /// Points-pass viewport used until a target size is known (see [`Renderer::set_viewport_size`]).
 const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
-
-/// Instancing bucket: meshes with equal keys share one [`InstancedMeshPass`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum GeoKey {
-    Box,
-    Sphere,
-    Plane,
-    Cylinder {
-        top: u32,
-        bottom: u32,
-        height: u32,
-        segments: u32,
-        open: bool,
-    },
-    Cone {
-        radius: u32,
-        height: u32,
-        segments: u32,
-        open: bool,
-    },
-    Torus {
-        radius: u32,
-        tube: u32,
-        radial: u32,
-        tubular: u32,
-    },
-    Capsule {
-        radius: u32,
-        length: u32,
-        cap: u32,
-        radial: u32,
-    },
-    /// Keyed by `Arc` pointer; the cache keeps the `Arc` alive so the address cannot be reused.
-    Custom(usize),
-    /// Per-node morphed unskinned mesh updated in place only when `morph_generation` changes.
-    Morphed(NodeId),
-    /// Per-node mesh lit by a reflection probe: a batch binds one environment.
-    Probed(NodeId),
-}
-
-impl GeoKey {
-    fn of(geometry: &Geometry) -> Self {
-        match geometry {
-            Geometry::Box(_) => Self::Box,
-            Geometry::Sphere { .. } => Self::Sphere,
-            Geometry::Plane(_) => Self::Plane,
-            Geometry::Cylinder {
-                radius_top,
-                radius_bottom,
-                height,
-                radial_segments,
-                open_ended,
-            } => Self::Cylinder {
-                top: radius_top.to_bits(),
-                bottom: radius_bottom.to_bits(),
-                height: height.to_bits(),
-                segments: *radial_segments,
-                open: *open_ended,
-            },
-            Geometry::Cone {
-                radius,
-                height,
-                radial_segments,
-                open_ended,
-            } => Self::Cone {
-                radius: radius.to_bits(),
-                height: height.to_bits(),
-                segments: *radial_segments,
-                open: *open_ended,
-            },
-            Geometry::Torus {
-                radius,
-                tube,
-                radial_segments,
-                tubular_segments,
-            } => Self::Torus {
-                radius: radius.to_bits(),
-                tube: tube.to_bits(),
-                radial: *radial_segments,
-                tubular: *tubular_segments,
-            },
-            Geometry::Capsule {
-                radius,
-                length,
-                cap_segments,
-                radial_segments,
-            } => Self::Capsule {
-                radius: radius.to_bits(),
-                length: length.to_bits(),
-                cap: *cap_segments,
-                radial: *radial_segments,
-            },
-            Geometry::Custom(mesh) => Self::Custom(Arc::as_ptr(mesh) as usize),
-        }
-    }
-
-    /// Box, sphere, and plane batches are shared unit meshes that are never evicted.
-    fn is_persistent(self) -> bool {
-        matches!(self, Self::Box | Self::Sphere | Self::Plane)
-    }
-}
-
-/// Mesh uploaded for a [`GeoKey`]: unit meshes for boxes/spheres/planes (scaled per instance),
-/// exact meshes for every other geometry.
-fn base_mesh(geometry: &Geometry) -> Arc<MeshData> {
-    match geometry {
-        Geometry::Box(_) => Arc::new(MeshData::unit_box()),
-        Geometry::Sphere { .. } => Arc::new(MeshData::unit_sphere(SPHERE_STACKS, SPHERE_SLICES)),
-        Geometry::Plane(_) => Arc::new(MeshData::unit_plane()),
-        Geometry::Custom(mesh) => Arc::clone(mesh),
-        other => Arc::new(other.to_mesh_data()),
-    }
-}
-
-/// Local scale mapping [`base_mesh`] onto the authored geometry dimensions.
-fn base_scale(geometry: &Geometry) -> Vec3 {
-    match geometry {
-        Geometry::Box(size) => *size,
-        Geometry::Sphere { radius, .. } => Vec3::splat(*radius),
-        Geometry::Plane(ext) => Vec3::new(ext.x, 1.0, ext.y),
-        _ => Vec3::ONE,
-    }
-}
 
 /// Resolved GPU texture `content_id`s for the albedo, normal, roughness, emissive, and AO slots.
 type MatTexKey = [Option<u64>; 5];
@@ -368,6 +242,8 @@ struct ShaderItem {
 #[derive(Clone, Debug)]
 enum TransmissiveKind {
     Mesh(Box<MeshItem>),
+    /// A draw of instances already in their batch's buffer.
+    Batch(MeshDraw),
     Vat(Box<VatItem>),
     Skinned(Box<SkinnedItem>),
 }
@@ -383,6 +259,8 @@ struct TransmissiveItem {
 #[derive(Clone, Debug)]
 enum SortedKind {
     Mesh(MeshItem),
+    /// A draw of instances already in their batch's buffer.
+    Batch(MeshDraw),
     Vat(VatItem),
     Skinned(Box<SkinnedItem>),
     Shader(ShaderItem),
@@ -460,6 +338,7 @@ pub struct Renderer {
     mesh_shared: Arc<SharedMeshPipelines>,
     batches: HashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
+    instanced: instanced::InstancedCache,
     morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
     skinned_meshes: SkinCache,
     morph_scratch: Vec<Vertex>,
@@ -544,6 +423,7 @@ impl Renderer {
             mesh_shared,
             batches: HashMap::new(),
             batch_order: Vec::new(),
+            instanced: instanced::InstancedCache::default(),
             morphed_meshes: HashMap::new(),
             skinned_meshes: SkinCache::default(),
             morph_scratch: Vec::new(),
@@ -749,21 +629,7 @@ impl Renderer {
         let mut caster_bounds = Bounds::default();
         let mut plane_bounds = Bounds::default();
 
-        let has_outlines = !scene.outlined_nodes().is_empty();
-        let is_node_outlined = |mut node: NodeId| -> bool {
-            if !has_outlines {
-                return false;
-            }
-            loop {
-                if scene.is_outlined(node) {
-                    return true;
-                }
-                match scene.graph().node(node).and_then(|n| n.parent) {
-                    Some(parent) => node = parent,
-                    None => return false,
-                }
-            }
-        };
+        let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
@@ -1289,6 +1155,14 @@ impl Renderer {
             }
         }
 
+        // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
+        self.collect_instanced(
+            (device, queue),
+            (scene, camera),
+            (&mut caster_bounds, &mut plane_bounds),
+            (&mut sorted, &mut transmissive),
+        );
+
         // 5. Assign instance ranges: opaque batches first (casters first within each batch).
         let order_of = |key: &GeoKey, order: &[GeoKey]| {
             order.iter().position(|k| k == key).unwrap_or(usize::MAX)
@@ -1354,6 +1228,9 @@ impl Renderer {
 
         for item in transmissive {
             match item.kind {
+                TransmissiveKind::Batch(draw) => {
+                    self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
+                }
                 TransmissiveKind::Mesh(mesh) => {
                     let Some(batch) = self.batches.get_mut(&mesh.key) else {
                         continue;
@@ -1436,6 +1313,7 @@ impl Renderer {
 
         for item in sorted {
             match item.kind {
+                SortedKind::Batch(draw) => self.sorted_draws.push(SortedDraw::Mesh(draw)),
                 SortedKind::Mesh(mesh) => {
                     let Some(batch) = self.batches.get_mut(&mesh.key) else {
                         continue;
@@ -1646,6 +1524,7 @@ impl Renderer {
                 }
             }
         }
+        self.assign_instanced_shadow_draws(scene, &shadow_frustums);
         self.assign_vat_shadow_draws(
             offscreen_vat_casters,
             assigned_vat_casters,
@@ -1721,7 +1600,7 @@ impl Renderer {
             let Some(batch) = self.batches.get_mut(key) else {
                 continue;
             };
-            if batch.instances.is_empty() {
+            if batch.instances.is_empty() && !batch.pass.is_retained() {
                 continue;
             }
             let batch_lighting;
@@ -2657,6 +2536,8 @@ impl Renderer {
 
 mod draw;
 mod edge_cache;
+mod geo_key;
+mod instanced;
 mod lighting;
 mod offscreen;
 mod postfx;

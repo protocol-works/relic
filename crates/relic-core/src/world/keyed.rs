@@ -27,6 +27,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeAttachment {
     Mesh(usize),
+    InstancedMesh(usize),
     SkinnedMesh(usize),
     VatMesh(usize),
     Lod(usize),
@@ -76,6 +77,17 @@ impl Scene {
                     }
                     if let Some(swapped) = self.meshes.get(i) {
                         self.set_node_attachment(swapped.node, Some(NodeAttachment::Mesh(i)));
+                    }
+                }
+            }
+            NodeAttachment::InstancedMesh(i) => {
+                if i < self.instanced_meshes.len() {
+                    let _ = self.instanced_meshes.swap_remove(i);
+                    if let Some(swapped) = self.instanced_meshes.get(i) {
+                        self.set_node_attachment(
+                            swapped.node,
+                            Some(NodeAttachment::InstancedMesh(i)),
+                        );
                     }
                 }
             }
@@ -164,6 +176,7 @@ impl Scene {
         }
         self.graph.clear();
         self.meshes.clear();
+        self.instanced_meshes.clear();
         self.skinned_meshes.clear();
         self.vat_meshes.clear();
         self.lods.clear();
@@ -373,7 +386,7 @@ impl Scene {
     ///
     /// Reuses the existing [`NodeId`] with zero graph churn whenever reparenting preserves arena
     /// topological order (`parent < child`); otherwise replaces the single node cleanly.
-    fn ensure_keyed_node(
+    pub(super) fn ensure_keyed_node(
         &mut self,
         parent_node: Option<NodeId>,
         key: Key3d,
@@ -775,8 +788,8 @@ impl Scene {
 /// retained 3D scene node returned by [`Scene::node_mut`] and [`Scene::upsert_mesh`] et al.
 #[derive(Debug)]
 pub struct NodeMut<'a> {
-    scene: &'a mut Scene,
-    id: NodeId,
+    pub(super) scene: &'a mut Scene,
+    pub(super) id: NodeId,
 }
 
 impl NodeMut<'_> {
@@ -945,6 +958,11 @@ impl NodeMut<'_> {
                     e.pickable = pickable;
                 }
             }
+            Some(NodeAttachment::InstancedMesh(i)) => {
+                if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
+                    e.mesh.pickable = pickable;
+                }
+            }
             _ => {}
         }
         self
@@ -974,6 +992,11 @@ impl NodeMut<'_> {
                     e.cast_shadow = cast_shadow;
                 }
             }
+            Some(NodeAttachment::InstancedMesh(i)) => {
+                if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
+                    e.mesh.cast_shadow = cast_shadow;
+                }
+            }
             _ => {}
         }
         self
@@ -1001,6 +1024,11 @@ impl NodeMut<'_> {
             Some(NodeAttachment::Lod(i)) => {
                 if let Some(e) = self.scene.lods.get_mut(i) {
                     e.receive_shadow = receive_shadow;
+                }
+            }
+            Some(NodeAttachment::InstancedMesh(i)) => {
+                if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
+                    e.mesh.receive_shadow = receive_shadow;
                 }
             }
             _ => {}
@@ -1037,12 +1065,17 @@ impl NodeMut<'_> {
                     e.frustum_culled = frustum_culled;
                 }
             }
+            Some(NodeAttachment::InstancedMesh(i)) => {
+                if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
+                    e.mesh.frustum_culled = frustum_culled;
+                }
+            }
             _ => {}
         }
         self
     }
 
-    /// Controls double-sided rendering on an attached mesh, VAT mesh, or LOD surface.
+    /// Controls double-sided rendering on an attached mesh, VAT or instanced mesh, or LOD surface.
     #[inline]
     pub fn set_double_sided(&mut self, double_sided: bool) -> &mut Self {
         match self.scene.node_attachment(self.id) {
@@ -1064,12 +1097,17 @@ impl NodeMut<'_> {
                     e.material.double_sided = double_sided;
                 }
             }
+            Some(NodeAttachment::InstancedMesh(i)) => {
+                if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
+                    e.mesh.material.double_sided = double_sided;
+                }
+            }
             _ => {}
         }
         self
     }
 
-    /// Replaces the [`StandardMaterial`] of the attached mesh, skinned mesh, VAT mesh, or LOD.
+    /// Replaces the [`StandardMaterial`] of the attached mesh, skinned, VAT or instanced mesh, or LOD.
     #[inline]
     pub fn set_material(&mut self, material: impl Into<StandardMaterial>) -> &mut Self {
         if let Some(dst) = self.scene.material_mut(self.id) {
@@ -1078,7 +1116,8 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Replaces or clears (`None`) the custom [`ShaderMaterial`] on an attached mesh.
+    /// Replaces or clears (`None`) the custom [`ShaderMaterial`] on an attached mesh. Other
+    /// attachments, an instanced mesh included, take no custom shader and are left as they are.
     #[inline]
     pub fn set_shader(&mut self, shader: Option<ShaderMaterial>) -> &mut Self {
         if let Some(mesh) = self.scene.mesh_mut(self.id) {
@@ -1087,10 +1126,15 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Replaces the [`Geometry`] on an attached mesh (bumping `morph_generation` if morphed).
+    /// Replaces the [`Geometry`] on an attached mesh (bumping `morph_generation` if morphed) or
+    /// instanced mesh.
     #[inline]
     pub fn set_geometry(&mut self, geometry: impl Into<Geometry>) -> &mut Self {
         let geometry = geometry.into();
+        if let Some(instanced) = self.scene.instanced_mesh_mut(self.id) {
+            instanced.set_geometry(geometry);
+            return self;
+        }
         if let Some(mesh) = self.scene.mesh_mut(self.id) {
             let same = mesh.geometry == geometry;
             mesh.geometry = geometry;

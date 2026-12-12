@@ -223,6 +223,22 @@ impl AppState {
         portrait_fit(self.rig.camera(aspect), aspect, framed_aspect(self.scene))
     }
 
+    /// Tells the active feature scene that the pointer is along `ray`.
+    pub(crate) fn feature_hover(&mut self, ray: relic::core::Ray) {
+        self.clear_hover();
+        if let SceneKind::Feature(id) = self.scene {
+            self.features.get_mut(id).hover(Some(&ray));
+        }
+    }
+
+    /// Offers a click along `ray` to the active feature scene. Returns `1` if it was used.
+    pub(crate) fn feature_click(&mut self, ray: relic::core::Ray) -> usize {
+        match self.scene {
+            SceneKind::Feature(id) => usize::from(self.features.get_mut(id).click(&ray)),
+            _ => 0,
+        }
+    }
+
     /// Offers `gesture` to the active feature scene. Returns whether it was consumed.
     pub(crate) fn feature_gesture(&mut self, gesture: Gesture) -> bool {
         match self.scene {

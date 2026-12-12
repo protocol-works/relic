@@ -6,7 +6,8 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 
 - **`Renderer`:** draws a `relic_core::Scene` with hardware-instanced batching, frustum culling,
   `Lod` selection, PBR lighting with clustered light culling, skinned meshes and screen-space
-  refraction. `RenderStats` reports each frame.
+  refraction. An `InstancedMesh` keeps its instances on the GPU and re-uploads only what changed.
+  `RenderStats` reports each frame.
 - **`EmbeddedViewport` and `ViewportPool`:** offscreen 3D viewports that blit into a host's own
   render pass with no pixel readback, for windows and UI compositors.
 - **Offscreen views:** `RenderTarget`s shown as material maps, planar `Reflector` mirrors with
