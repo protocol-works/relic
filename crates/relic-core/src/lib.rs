@@ -70,6 +70,7 @@ pub mod gizmo;
 pub mod gltf_export;
 mod gltf_image;
 mod gltf_material;
+mod gltf_primitive;
 pub mod helpers;
 pub mod lightmap;
 pub mod lod;
