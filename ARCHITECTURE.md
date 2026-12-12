@@ -70,7 +70,9 @@ drew.
 An `InstancedMesh` is one node and one batch whose instance buffer persists across frames. The
 mesh's `InstanceBvh` orders instances into spatial chunks: the renderer uploads only the chunks
 written since the last frame, and culls chunks, not instances, against the camera and each shadow
-view. The same index answers `Scene::pick`.
+view. The same index answers `Scene::pick`. A `BatchedMesh` is one node of several geometries
+under one material: each geometry's instances are kept, uploaded, culled and picked this way, in a
+batch of their own, and an instance keeps its id when it changes geometry.
 
 Before the main view, the renderer draws the scene's offscreen views that are due. Each is a
 complete frame of its own, submitted ahead of the main one and never read back:

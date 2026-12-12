@@ -531,7 +531,8 @@ pub struct RayHit<T = NodeId> {
     pub uv: Vec2,
     /// Zero-based triangle index when [`ColliderShape::Mesh`] (or a triangle-tested [`crate::Geometry`]) was hit.
     pub face_index: Option<usize>,
-    /// Index of the instance that was hit when the collider is a [`crate::InstancedMesh`].
+    /// Index of the instance that was hit when the collider is a [`crate::InstancedMesh`] or a
+    /// [`crate::BatchedMesh`] (whose [`crate::BatchedMesh::geometry_id_at`] names its geometry).
     pub instance_id: Option<u32>,
 }
 

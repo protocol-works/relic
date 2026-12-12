@@ -4126,6 +4126,7 @@ mod tests {
             ("tab-area-lights", Some("feature-card")),
             ("tab-reflections", Some("feature-card")),
             ("tab-instancing", Some("feature-card")),
+            ("tab-batching", Some("feature-card")),
         ] {
             click(&mut rt, tab_key);
             let (menu_rect, _) = rt.presented("scene-menu").expect("scene-menu presented");

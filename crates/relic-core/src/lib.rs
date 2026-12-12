@@ -55,6 +55,7 @@
 pub mod animation;
 pub mod area_light;
 pub mod assets;
+pub mod batched;
 pub mod bvh;
 pub mod camera;
 pub mod color;
@@ -108,6 +109,7 @@ pub use assets::{
     load_obj_from_path, parse_glb, parse_glb_with_options, parse_gltf, parse_gltf_with_options,
     parse_gltf_with_resolver, parse_mtl, parse_obj, parse_obj_with_mtl, write_obj,
 };
+pub use batched::{BatchPart, BatchedMesh};
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
@@ -193,9 +195,9 @@ pub use view::{
     OrbitSpec, PointerOutcome, SceneHost,
 };
 pub use world::{
-    AnchorProjection, Group, InstancedMeshEntry, LineEntry, LineSegments, LineVertexData, Mesh,
-    MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite,
-    SpriteEntry, VatMesh, VatMeshEntry, VatSource,
+    AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
+    LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,
+    Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry, VatSource,
 };
 
 /// Re-export of the math library used throughout Relic's public API.

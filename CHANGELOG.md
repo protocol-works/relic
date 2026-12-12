@@ -62,6 +62,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Feature scene `instancing` in `demo` and `rune-embed`. `FeatureScene::hover` and
   `FeatureScene::click` give a feature scene the pointer ray; `rune-embed` calls them.
 
+### Added — BatchedMesh
+
+- `BatchedMesh` (`Scene::add_batched_mesh`, `Scene::upsert_batched_mesh`, `NodeMut::batch`): one
+  scene node that draws several geometries under one material, each at many transforms with an
+  optional tint. `add_geometry` and `add_instance` return ids; `set_matrix_at`, `set_color_at`
+  and `set_geometry_id_at` change one instance, which keeps its id when it changes geometry.
+- A pick reports the instance in `RayHit::instance_id`, counted across the whole batch, and
+  `BatchedMesh::geometry_id_at` names the geometry it draws.
+- The renderer keeps each geometry's instances in a retained buffer, as it does for an
+  `InstancedMesh`: only changed chunks are uploaded, chunks are culled against the camera and
+  each shadow view, and the batch draws in the main, shadow, outline and transmission passes on
+  `wgpu::Features::empty()`. An instance that changes geometry re-uploads the two geometries
+  involved.
+- `bench_engine` "50k mixed" (Apple M5, `--release`), one `BatchedMesh` of four low-poly
+  geometries against one `Mesh` node per prop: `Scene::pick_screen` median `17.9` µs/ray against
+  `1706`, with the same hits; a 2560x1440 PBR frame with shadows and post-processing median
+  `10.2` ms (p90 `10.2`) against `24.3` (p90 `24.7`) still, `12.7` ms against `24.5` with every
+  prop moving each frame, and `12.1` ms against `24.2` with their parent moving.
+- Limits: those of `InstancedMesh`, per geometry. Geometries keep separate vertex buffers and
+  cost one draw each per visible range; they are not packed into one arena. A batch suits a few
+  geometries with many instances each: with many geometries of a few instances each it draws,
+  culls and picks no faster than separate meshes. Changing the geometry of an instance rebuilds
+  the spatial index of both geometries, and instances are removed only from the end.
+- Feature scene `batching` in `demo` and `rune-embed`.
+
 ### Changed — RayHit & RenderStats Fields (Breaking)
 
 - `RayHit` (`instance_id`) and `RenderStats` (`uploaded_instances`) have new public fields; code

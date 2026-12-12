@@ -50,6 +50,9 @@ pub(super) enum GeoKey {
     /// Per-node [`relic_core::InstancedMesh`]: its instances stay in the batch's buffer across
     /// frames (see [`super::instanced`]).
     Instanced(NodeId),
+    /// One geometry of a per-node [`relic_core::BatchedMesh`], by its id in the batch: retained
+    /// like [`Self::Instanced`].
+    Batched(NodeId, u32),
 }
 
 impl GeoKey {

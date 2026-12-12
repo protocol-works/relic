@@ -50,8 +50,9 @@ pub struct RenderStats {
     /// ([`crate::GpuTexture2D::byte_size`]). It leaves out default textures, IBL maps, the
     /// shadow atlas and render targets, and is the logical size, not what the driver allocates.
     pub texture_bytes: u64,
-    /// Instances of [`relic_core::InstancedMesh`] nodes written to their retained GPU buffers
-    /// this frame: `0` while nothing changed, the rewritten chunks after a few instances moved.
+    /// Instances of [`relic_core::InstancedMesh`] and [`relic_core::BatchedMesh`] nodes written
+    /// to their retained GPU buffers this frame: `0` while nothing changed, the rewritten chunks
+    /// after a few instances moved.
     pub uploaded_instances: u32,
     /// Offscreen views drawn ahead of the main view this frame: render targets, mirror
     /// reflections and reflection-probe faces. Their draw calls and triangles are included in
