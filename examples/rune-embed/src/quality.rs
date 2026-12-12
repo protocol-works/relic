@@ -1,0 +1,709 @@
+//! Render quality for the studio: the settings the quality pane edits, the presets that fill
+//! them in, the device profile a preset is recommended from, and the governor that steps the
+//! automatic choice down when frames stay slow.
+//!
+//! Everything here is plain data and pure functions; `main.rs` applies the settings to the
+//! viewport pool and the scenes, and [`host_hints`] is the only part that reads the platform.
+
+use relic_rune::prelude::*;
+
+/// A named set of [`QualitySettings`], from cheapest to the studio's full look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QualityPreset {
+    Low,
+    Balanced,
+    High,
+}
+
+impl QualityPreset {
+    pub(crate) const ALL: [Self; 3] = [Self::Low, Self::Balanced, Self::High];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+        }
+    }
+
+    /// Reads a preset name as `--quality` and the page's `?quality=` spell it.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.label().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The next cheaper preset, if there is one.
+    pub(crate) const fn lower(self) -> Option<Self> {
+        match self {
+            Self::High => Some(Self::Balanced),
+            Self::Balanced => Some(Self::Low),
+            Self::Low => None,
+        }
+    }
+
+    pub(crate) const fn settings(self) -> QualitySettings {
+        match self {
+            Self::Low => QualitySettings {
+                render_scale: 0.5,
+                msaa: false,
+                postfx: true,
+                bloom: false,
+                ssao: false,
+                fxaa: true,
+                particle_cap: PARTICLE_CAPS[0],
+            },
+            Self::Balanced => QualitySettings {
+                render_scale: 0.75,
+                msaa: false,
+                postfx: true,
+                bloom: true,
+                ssao: false,
+                fxaa: true,
+                particle_cap: PARTICLE_CAPS[1],
+            },
+            Self::High => QualitySettings {
+                render_scale: 1.0,
+                msaa: true,
+                postfx: true,
+                bloom: true,
+                ssao: true,
+                fxaa: true,
+                particle_cap: PARTICLE_CAPS[2],
+            },
+        }
+    }
+}
+
+/// The render scales the pane offers, as fractions of the viewport's pixel size.
+pub(crate) const RENDER_SCALES: [f32; 4] = [0.5, 0.67, 0.75, 1.0];
+
+/// The GPU particle counts the pane offers for the Physics scene.
+pub(crate) const PARTICLE_CAPS: [u32; 3] = [65_536, 262_144, 1_048_576];
+
+/// What the quality pane switches. Post-processing switches mask the effects a scene asks
+/// for: an effect draws when both the scene and these settings have it on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QualitySettings {
+    /// Fraction of the viewport's pixel size the 3D passes render at.
+    pub(crate) render_scale: f32,
+    /// 4× MSAA on the scene pass.
+    pub(crate) msaa: bool,
+    /// HDR post-processing as a whole (tone mapping included).
+    pub(crate) postfx: bool,
+    pub(crate) bloom: bool,
+    pub(crate) ssao: bool,
+    pub(crate) fxaa: bool,
+    /// GPU compute particles in the Physics scene.
+    pub(crate) particle_cap: u32,
+}
+
+impl QualitySettings {
+    /// The preset these settings equal, or `None` once something was changed by hand.
+    pub(crate) fn preset(&self) -> Option<QualityPreset> {
+        QualityPreset::ALL
+            .into_iter()
+            .find(|preset| preset.settings() == *self)
+    }
+
+    pub(crate) const fn samples(&self) -> u32 {
+        if self.msaa { 4 } else { 1 }
+    }
+
+    /// `scene`'s post-processing with the effects these settings switch off removed.
+    pub(crate) fn mask_postfx(
+        &self,
+        scene: Option<PostProcessConfig>,
+    ) -> Option<PostProcessConfig> {
+        let mut cfg = scene.filter(|_| self.postfx)?;
+        cfg.bloom.enabled &= self.bloom;
+        cfg.ssao.enabled &= self.ssao;
+        cfg.fxaa &= self.fxaa;
+        Some(cfg)
+    }
+}
+
+/// The kind of GPU the studio is drawing on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuClass {
+    Discrete,
+    /// Apple silicon: an integrated GPU by type, a discrete one by speed.
+    Apple,
+    Integrated,
+    /// A CPU rasterizer (llvmpipe, SwiftShader, WARP, a browser's fallback adapter).
+    Software,
+    Unknown,
+}
+
+impl GpuClass {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Discrete => "discrete GPU",
+            Self::Apple => "Apple GPU",
+            Self::Integrated => "integrated GPU",
+            Self::Software => "software renderer",
+            Self::Unknown => "GPU",
+        }
+    }
+}
+
+/// What the platform says about the device, beside what the GPU adapter reports: the browser
+/// page fills this in (`web/index.html`), a native build knows only its target and core count.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct HostHints {
+    /// A phone or tablet.
+    pub(crate) mobile: bool,
+    pub(crate) cores: Option<u32>,
+    pub(crate) memory_gb: Option<f32>,
+    /// GPU vendor and model as the browser names them (lowercase, often empty).
+    pub(crate) gpu_vendor: String,
+    pub(crate) gpu_model: String,
+    /// The browser picked its fallback (CPU) adapter.
+    pub(crate) software: bool,
+}
+
+/// Everything a preset is recommended from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DeviceProfile {
+    pub(crate) gpu: GpuClass,
+    /// Adapter name for the pane; empty when nothing reports one.
+    pub(crate) name: String,
+    pub(crate) mobile: bool,
+    pub(crate) cores: Option<u32>,
+    pub(crate) memory_gb: Option<f32>,
+}
+
+impl DeviceProfile {
+    /// Combines the adapter's own report (`device_type`, `adapter_name`) with `hints`. The
+    /// adapter wins where it says something; a browser's adapter usually says nothing, and
+    /// there the page's vendor string decides.
+    pub(crate) fn classify(
+        device_type: wgpu::DeviceType,
+        adapter_name: &str,
+        hints: &HostHints,
+    ) -> Self {
+        let name = if adapter_name.trim().is_empty() {
+            format!("{} {}", hints.gpu_vendor, hints.gpu_model)
+                .trim()
+                .to_string()
+        } else {
+            adapter_name.trim().to_string()
+        };
+        let lower = name.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        let gpu = if hints.software
+            || device_type == wgpu::DeviceType::Cpu
+            || has(&[
+                "llvmpipe",
+                "swiftshader",
+                "softpipe",
+                "software",
+                "basic render",
+            ]) {
+            GpuClass::Software
+        } else if has(&["apple"]) {
+            GpuClass::Apple
+        } else {
+            match device_type {
+                wgpu::DeviceType::DiscreteGpu => GpuClass::Discrete,
+                wgpu::DeviceType::IntegratedGpu => GpuClass::Integrated,
+                _ if has(&["nvidia", "geforce", "radeon rx", "amd"]) => GpuClass::Discrete,
+                _ if has(&[
+                    "intel", "qualcomm", "adreno", "arm", "mali", "powervr", "img",
+                ]) =>
+                {
+                    GpuClass::Integrated
+                }
+                _ => GpuClass::Unknown,
+            }
+        };
+        Self {
+            gpu,
+            name,
+            mobile: hints.mobile,
+            cores: hints.cores,
+            memory_gb: hints.memory_gb,
+        }
+    }
+
+    /// The preset this device should start on. It errs toward the cheaper one where the
+    /// profile says little, because [`AutoTune`] only ever steps down.
+    pub(crate) fn recommended(&self) -> QualityPreset {
+        if self.gpu == GpuClass::Software {
+            return QualityPreset::Low;
+        }
+        if self.mobile {
+            let weak =
+                self.cores.is_some_and(|c| c <= 4) || self.memory_gb.is_some_and(|m| m <= 4.0);
+            return if weak {
+                QualityPreset::Low
+            } else {
+                QualityPreset::Balanced
+            };
+        }
+        match self.gpu {
+            GpuClass::Discrete | GpuClass::Apple => QualityPreset::High,
+            GpuClass::Unknown if self.cores.is_some_and(|c| c >= 8) => QualityPreset::High,
+            _ => QualityPreset::Balanced,
+        }
+    }
+
+    /// One line for the pane: `Apple M2 Pro · Apple GPU`, `Phone · integrated GPU`.
+    pub(crate) fn summary(&self) -> String {
+        let kind = if self.mobile { "Mobile" } else { "Desktop" };
+        if self.name.is_empty() {
+            format!("{kind} · {}", self.gpu.label())
+        } else {
+            format!("{} · {}", self.name, self.gpu.label())
+        }
+    }
+}
+
+/// Counts slow frames over a window and reports when most of the window was slow.
+///
+/// A frame is slow below about 27 FPS, so a display or a power-saving mode that caps at 30 FPS
+/// does not count. Gaps longer than a quarter second (a hidden tab, a pipeline compiling) are
+/// not frames at all and are skipped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AutoTune {
+    seen: u16,
+    slow: u16,
+}
+
+impl AutoTune {
+    const WINDOW: u16 = 120;
+    const SLOW_SHARE: u16 = 90;
+    const SLOW_DT: f32 = 1.0 / 27.0;
+    const GAP_DT: f32 = 0.25;
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records a frame that took `dt` seconds. Returns `true` when a window just ended with
+    /// most of its frames slow; the next window starts empty either way.
+    pub(crate) fn observe(&mut self, dt: f32) -> bool {
+        if !(dt > 0.0 && dt <= Self::GAP_DT) {
+            return false;
+        }
+        self.seen += 1;
+        self.slow += u16::from(dt > Self::SLOW_DT);
+        if self.seen < Self::WINDOW {
+            return false;
+        }
+        let struggling = self.slow >= Self::SLOW_SHARE;
+        self.reset();
+        struggling
+    }
+}
+
+/// Who decides the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QualityMode {
+    /// The device's recommended preset, stepped down by [`AutoTune`] while frames stay slow.
+    Auto,
+    /// A preset the user picked, or settings they changed by hand.
+    Manual,
+}
+
+/// The studio's quality state: the settings in force and how they were chosen.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Quality {
+    mode: QualityMode,
+    settings: QualitySettings,
+    profile: Option<DeviceProfile>,
+    tuner: AutoTune,
+}
+
+impl Default for Quality {
+    /// The studio's full look, fixed: what headless renders and tests get.
+    fn default() -> Self {
+        Self::fixed(QualityPreset::High)
+    }
+}
+
+impl Quality {
+    /// `preset`, kept until the user changes it.
+    pub(crate) const fn fixed(preset: QualityPreset) -> Self {
+        Self {
+            mode: QualityMode::Manual,
+            settings: preset.settings(),
+            profile: None,
+            tuner: AutoTune { seen: 0, slow: 0 },
+        }
+    }
+
+    /// Automatic: the full look until [`Self::detect`] has a device to recommend from.
+    pub(crate) fn auto() -> Self {
+        Self {
+            mode: QualityMode::Auto,
+            ..Self::fixed(QualityPreset::High)
+        }
+    }
+
+    pub(crate) const fn mode(&self) -> QualityMode {
+        self.mode
+    }
+
+    pub(crate) const fn settings(&self) -> &QualitySettings {
+        &self.settings
+    }
+
+    pub(crate) const fn profile(&self) -> Option<&DeviceProfile> {
+        self.profile.as_ref()
+    }
+
+    /// Whether [`Self::detect`] still has to run.
+    pub(crate) const fn needs_profile(&self) -> bool {
+        self.profile.is_none()
+    }
+
+    /// Records the device. In automatic mode this picks its recommended preset.
+    pub(crate) fn detect(&mut self, profile: DeviceProfile) {
+        if self.mode == QualityMode::Auto {
+            self.settings = profile.recommended().settings();
+        }
+        self.profile = Some(profile);
+        self.tuner.reset();
+    }
+
+    /// Hands the choice back to the device's recommendation.
+    pub(crate) fn choose_auto(&mut self) {
+        self.mode = QualityMode::Auto;
+        if let Some(profile) = &self.profile {
+            self.settings = profile.recommended().settings();
+        }
+        self.tuner.reset();
+    }
+
+    pub(crate) fn choose_preset(&mut self, preset: QualityPreset) {
+        self.mode = QualityMode::Manual;
+        self.settings = preset.settings();
+    }
+
+    /// Changes settings by hand, which ends automatic mode.
+    pub(crate) fn edit(&mut self, change: impl FnOnce(&mut QualitySettings)) {
+        self.mode = QualityMode::Manual;
+        change(&mut self.settings);
+    }
+
+    /// Starts the slow-frame window over, for a change of scene.
+    pub(crate) fn restart_tuning(&mut self) {
+        self.tuner.reset();
+    }
+
+    /// Feeds a frame time to the governor. In automatic mode, a window of mostly slow frames
+    /// steps down to the next cheaper preset; returns whether the settings changed.
+    ///
+    /// `continuous` says the frame followed straight on from the one before, because the scene
+    /// was moving. A frame drawn for a pointer move over a scene at rest comes whenever the
+    /// pointer does, and its `dt` says nothing about the device.
+    pub(crate) fn observe_frame(&mut self, dt: f32, continuous: bool) -> bool {
+        if self.mode != QualityMode::Auto || !continuous || !self.tuner.observe(dt) {
+            return false;
+        }
+        let Some(lower) = self.settings.preset().and_then(QualityPreset::lower) else {
+            return false;
+        };
+        self.settings = lower.settings();
+        true
+    }
+
+    /// `Auto · Balanced`, `High`, `Custom`.
+    pub(crate) fn label(&self) -> String {
+        let preset = self
+            .settings
+            .preset()
+            .map_or("Custom", QualityPreset::label);
+        match self.mode {
+            QualityMode::Auto => format!("Auto · {preset}"),
+            QualityMode::Manual => preset.to_string(),
+        }
+    }
+}
+
+/// What a native build knows about its host beside the adapter.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_hints() -> HostHints {
+    HostHints {
+        mobile: cfg!(any(target_os = "ios", target_os = "android")),
+        cores: std::thread::available_parallelism()
+            .ok()
+            .and_then(|n| u32::try_from(n.get()).ok()),
+        ..HostHints::default()
+    }
+}
+
+/// The preset a native build was asked to start on outside its command line: none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_preset() -> Option<QualityPreset> {
+    None
+}
+
+/// A field of `globalThis.RELIC_STUDIO_DEVICE`, which the page fills in before it starts the
+/// app (`web/index.html`).
+#[cfg(target_arch = "wasm32")]
+fn device_field(name: &str) -> Option<js_sys::wasm_bindgen::JsValue> {
+    let device = js_sys::Reflect::get(&js_sys::global(), &"RELIC_STUDIO_DEVICE".into()).ok()?;
+    if !device.is_object() {
+        return None;
+    }
+    js_sys::Reflect::get(&device, &name.into()).ok()
+}
+
+/// What the browser page learned about the device.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_hints() -> HostHints {
+    let number = |name: &str| {
+        device_field(name)
+            .and_then(|v| v.as_f64())
+            .filter(|n| *n > 0.0)
+    };
+    let string = |name: &str| {
+        device_field(name)
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let flag = |name: &str| {
+        device_field(name)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    HostHints {
+        mobile: flag("mobile"),
+        cores: number("cores").map(|n| n as u32),
+        memory_gb: number("memoryGb").map(|n| n as f32),
+        gpu_vendor: string("vendor"),
+        gpu_model: string("model"),
+        software: flag("software"),
+    }
+}
+
+/// The preset the page's address asked for (`?quality=low`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_preset() -> Option<QualityPreset> {
+    device_field("quality")
+        .and_then(|v| v.as_string())
+        .and_then(|name| QualityPreset::parse(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(gpu: wgpu::DeviceType, name: &str, hints: HostHints) -> DeviceProfile {
+        DeviceProfile::classify(gpu, name, &hints)
+    }
+
+    #[test]
+    fn presets_round_trip_and_get_cheaper_toward_low() {
+        for preset in QualityPreset::ALL {
+            assert_eq!(preset.settings().preset(), Some(preset));
+            assert_eq!(QualityPreset::parse(preset.label()), Some(preset));
+        }
+        assert_eq!(
+            QualityPreset::parse(" balanced "),
+            Some(QualityPreset::Balanced)
+        );
+        assert_eq!(QualityPreset::parse("ultra"), None);
+        let [low, balanced, high] = QualityPreset::ALL.map(QualityPreset::settings);
+        assert!(
+            low.render_scale < balanced.render_scale && balanced.render_scale < high.render_scale
+        );
+        assert!(
+            low.particle_cap < balanced.particle_cap && balanced.particle_cap < high.particle_cap
+        );
+        assert!(high.msaa && !low.msaa);
+        assert_eq!(QualityPreset::Low.lower(), None);
+    }
+
+    #[test]
+    fn settings_mask_scene_post_processing_without_adding_effects() {
+        let scene = PostProcessConfig::new()
+            .with_bloom(BloomConfig::default())
+            .with_ssao(SsaoConfig::default())
+            .with_fxaa(false);
+        let high = QualityPreset::High.settings().mask_postfx(Some(scene));
+        assert_eq!(high, Some(scene), "High leaves the scene's choice alone");
+        assert!(
+            high.is_some_and(|cfg| !cfg.fxaa),
+            "an effect the scene has off stays off"
+        );
+
+        let low = QualityPreset::Low.settings().mask_postfx(Some(scene));
+        assert!(low.is_some_and(|cfg| !cfg.bloom.enabled && !cfg.ssao.enabled));
+
+        let mut off = QualityPreset::High.settings();
+        off.postfx = false;
+        assert_eq!(off.mask_postfx(Some(scene)), None);
+        assert_eq!(QualityPreset::High.settings().mask_postfx(None), None);
+    }
+
+    #[test]
+    fn device_class_comes_from_the_adapter_then_the_page() {
+        use wgpu::DeviceType as T;
+        let none = HostHints::default;
+        assert_eq!(
+            profile(T::DiscreteGpu, "NVIDIA GeForce RTX 4070", none()).gpu,
+            GpuClass::Discrete
+        );
+        assert_eq!(
+            profile(T::IntegratedGpu, "Apple M2 Pro", none()).gpu,
+            GpuClass::Apple
+        );
+        assert_eq!(
+            profile(T::IntegratedGpu, "Intel(R) UHD Graphics 620", none()).gpu,
+            GpuClass::Integrated
+        );
+        assert_eq!(
+            profile(T::Cpu, "llvmpipe (LLVM 17)", none()).gpu,
+            GpuClass::Software
+        );
+        assert_eq!(profile(T::Other, "", none()).gpu, GpuClass::Unknown);
+
+        let page = |vendor: &str, software| HostHints {
+            gpu_vendor: vendor.into(),
+            software,
+            ..HostHints::default()
+        };
+        assert_eq!(
+            profile(T::Other, "", page("nvidia", false)).gpu,
+            GpuClass::Discrete
+        );
+        assert_eq!(
+            profile(T::Other, "", page("qualcomm", false)).gpu,
+            GpuClass::Integrated
+        );
+        assert_eq!(
+            profile(T::Other, "", page("nvidia", true)).gpu,
+            GpuClass::Software
+        );
+    }
+
+    #[test]
+    fn recommendation_follows_gpu_class_and_form_factor() {
+        use wgpu::DeviceType as T;
+        let hints = |mobile, cores, memory_gb| HostHints {
+            mobile,
+            cores,
+            memory_gb,
+            ..HostHints::default()
+        };
+        let pick = |gpu, name: &str, h| profile(gpu, name, h).recommended();
+        assert_eq!(
+            pick(T::DiscreteGpu, "", hints(false, None, None)),
+            QualityPreset::High
+        );
+        assert_eq!(
+            pick(T::IntegratedGpu, "Apple M1", hints(false, None, None)),
+            QualityPreset::High
+        );
+        assert_eq!(
+            pick(T::IntegratedGpu, "Intel UHD", hints(false, Some(8), None)),
+            QualityPreset::Balanced
+        );
+        assert_eq!(
+            pick(T::Other, "", hints(false, Some(12), None)),
+            QualityPreset::High
+        );
+        assert_eq!(
+            pick(T::Other, "", hints(false, Some(4), None)),
+            QualityPreset::Balanced
+        );
+        assert_eq!(
+            pick(T::Cpu, "", hints(false, Some(32), None)),
+            QualityPreset::Low
+        );
+        // A phone never starts on High, however its GPU is named.
+        assert_eq!(
+            pick(T::IntegratedGpu, "Apple A17", hints(true, Some(6), None)),
+            QualityPreset::Balanced
+        );
+        assert_eq!(
+            pick(T::Other, "", hints(true, Some(8), Some(4.0))),
+            QualityPreset::Low
+        );
+        assert_eq!(
+            pick(T::Other, "", hints(true, Some(4), Some(8.0))),
+            QualityPreset::Low
+        );
+    }
+
+    #[test]
+    fn governor_wants_a_window_of_mostly_slow_frames() {
+        let mut tune = AutoTune::default();
+        for _ in 0..AutoTune::WINDOW * 3 {
+            assert!(!tune.observe(1.0 / 60.0), "fast frames never trip it");
+        }
+        for _ in 0..AutoTune::WINDOW * 3 {
+            assert!(
+                !tune.observe(1.0 / 30.0),
+                "a 30 FPS cap is not a struggling device"
+            );
+        }
+        for _ in 0..1000 {
+            assert!(!tune.observe(2.0), "long gaps are not frames");
+            assert!(!tune.observe(0.0));
+        }
+        let mut tune = AutoTune::default();
+        let tripped: Vec<bool> = (0..AutoTune::WINDOW)
+            .map(|_| tune.observe(1.0 / 15.0))
+            .collect();
+        assert_eq!(tripped.iter().filter(|t| **t).count(), 1);
+        assert_eq!(
+            tripped.last(),
+            Some(&true),
+            "it reports at the end of the window"
+        );
+        assert_eq!(tune, AutoTune::default(), "and starts the next one empty");
+    }
+
+    #[test]
+    fn automatic_mode_follows_the_device_and_only_steps_down() {
+        let desktop = profile(wgpu::DeviceType::DiscreteGpu, "GPU", HostHints::default());
+        let mut q = Quality::auto();
+        assert!(q.needs_profile());
+        q.detect(desktop.clone());
+        assert_eq!(q.label(), "Auto · High");
+
+        let slow_window = |q: &mut Quality| {
+            (0..AutoTune::WINDOW)
+                .filter(|_| q.observe_frame(0.1, true))
+                .count()
+        };
+        for _ in 0..AutoTune::WINDOW * 2 {
+            assert!(
+                !q.observe_frame(0.1, false),
+                "frames of a scene at rest are not timed"
+            );
+        }
+        assert_eq!(slow_window(&mut q), 1);
+        assert_eq!(q.label(), "Auto · Balanced");
+        assert_eq!(slow_window(&mut q), 1);
+        assert_eq!(slow_window(&mut q), 0, "Low is the floor");
+        assert_eq!(q.settings().preset(), Some(QualityPreset::Low));
+
+        q.choose_preset(QualityPreset::High);
+        assert_eq!(slow_window(&mut q), 0, "a picked preset is left alone");
+        q.edit(|s| s.bloom = false);
+        assert_eq!(
+            (q.mode(), q.label().as_str()),
+            (QualityMode::Manual, "Custom")
+        );
+        q.choose_auto();
+        assert_eq!(
+            q.label(),
+            "Auto · High",
+            "Auto returns to the recommendation"
+        );
+
+        let mut fixed = Quality::fixed(QualityPreset::Low);
+        fixed.detect(desktop);
+        assert_eq!(
+            fixed.label(),
+            "Low",
+            "detection informs a fixed preset, it does not replace it"
+        );
+    }
+}

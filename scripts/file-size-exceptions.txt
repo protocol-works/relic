@@ -6,4 +6,4 @@ crates/relic-physics/src/collide.rs 1980
 crates/relic-render/src/post.rs 1760
 crates/relic-render/src/renderer.rs 2671
 examples/demo/src/main.rs 1934
-examples/rune-embed/src/main.rs 3585
+examples/rune-embed/src/main.rs 3395

@@ -62,7 +62,7 @@ pub(crate) fn eye_ray(s: &AppState, target: Vec3) -> Ray {
 pub(crate) fn scene_tier1(s: &mut AppState) {
     s.set_scene(SceneKind::Tier1Lab);
     sync_startup_postfx(s);
-    let home = SceneKind::Tier1Lab.home_camera_with_hud(true);
+    let home = s.home_camera(SceneKind::Tier1Lab);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
     if s.frame_stats.frames() <= 2 {
@@ -85,7 +85,7 @@ pub(crate) fn scene_tier1_wireframe(s: &mut AppState) {
 pub(crate) fn scene_tier2(s: &mut AppState) {
     s.set_scene(SceneKind::Tier2Lab);
     sync_startup_postfx(s);
-    let home = SceneKind::Tier2Lab.home_camera_with_hud(true);
+    let home = s.home_camera(SceneKind::Tier2Lab);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
     if s.frame_stats.frames() <= 2 {
@@ -103,7 +103,7 @@ pub(crate) fn scene_tier2(s: &mut AppState) {
 pub(crate) fn scene_tier3(s: &mut AppState) {
     s.set_scene(SceneKind::Tier3Studio);
     sync_startup_postfx(s);
-    let home = SceneKind::Tier3Studio.home_camera_with_hud(true);
+    let home = s.home_camera(SceneKind::Tier3Studio);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
     if s.frame_stats.frames() <= 2 {
@@ -120,7 +120,7 @@ pub(crate) fn scene_tier3(s: &mut AppState) {
 pub(crate) fn scene_tier4(s: &mut AppState) {
     s.set_scene(SceneKind::Tier4Arena);
     sync_startup_postfx(s);
-    let home = SceneKind::Tier4Arena.home_camera_with_hud(true);
+    let home = s.home_camera(SceneKind::Tier4Arena);
     s.rig
         .snap_to(home.focus, home.yaw, home.pitch, home.distance);
     // Only advance the rigid-body warmup once on initial snapshot entry so Rune's multi-pass
