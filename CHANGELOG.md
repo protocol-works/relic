@@ -46,7 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rune-embed` lays itself out for the window: a phone-sized one keeps the view clear and opens
   the scene menu, the scene's controls and the quality pane one at a time from a row of chips,
   scrolling when a panel is taller than the screen. The dock drops its keycaps, the HUD respects
-  safe-area insets, and the camera pulls back so a scene fits an upright screen.
+  safe-area insets, and the lens widens so a scene fits an upright screen without receding into
+  its distance fog. A scene at rest also draws on load instead of waiting for the first input. The desktop scene
+  menu takes the width of its widest entry, so a long label no longer runs under its keycap.
 - A quality pane (`Q`, or the Quality button) switches render scale, 4× MSAA, post-processing,
   bloom, SSAO, FXAA and the Physics scene's GPU particle count while the scene runs, with
   `Low`, `Balanced` and `High` presets.
