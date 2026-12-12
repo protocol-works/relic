@@ -157,13 +157,15 @@ impl MeshPipelineKey {
 
 /// Packed GPU light record (64 bytes, 16-byte aligned).
 ///
-/// Supports four analytic light types selected by `pos_kind[3]`:
+/// The light type is selected by `pos_kind[3]`:
 /// * `0.0`: Directional (`dir_range.xyz` points *towards* the light).
 /// * `1.0`: Point (`pos_kind.xyz` = world position, `dir_range.w` = cutoff range or `0.0` for infinite).
 /// * `2.0`: Spot (`pos_kind.xyz` = world position, `dir_range.xyz` points *towards* the light, i.e.
 ///   `-shine_direction`; `spot_shadow.xy` = `(cos_inner, cos_outer)`).
 /// * `3.0`: Hemisphere (`dir_range.xyz` = sky `up`, `color_intensity.xyz` = linear sky color,
 ///   `spot_shadow.xyz` = linear ground color).
+/// * `4.0`: Rect area (`pos_kind.xyz` = panel centre, `dir_range.xyz` and `spot_shadow.xyz` = its
+///   half-width and half-height edge vectors; see [`Self::rect_area`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuLight {

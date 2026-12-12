@@ -174,13 +174,20 @@ impl Renderer {
         for want_shadow in [true, false] {
             if !want_shadow {
                 for light in scene.rect_area_lights() {
-                    if light.intensity <= 0.0 {
+                    // The fields are public, so a panel can arrive with a size or pose its
+                    // constructors would have refused; such a panel lights nothing.
+                    let (half_width, half_height) = light.half_axes();
+                    let well_formed = light.width > 0.0
+                        && light.height > 0.0
+                        && light.position.is_finite()
+                        && half_width.is_finite()
+                        && half_height.is_finite();
+                    if light.intensity <= 0.0 || !well_formed {
                         continue;
                     }
                     if lighting.lights.len() >= MAX_LIGHTS {
                         break;
                     }
-                    let (half_width, half_height) = light.half_axes();
                     lighting.lights.push(GpuLight::rect_area(
                         light.position,
                         half_width,

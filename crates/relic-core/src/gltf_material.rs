@@ -55,8 +55,10 @@ impl ImportedMaterial {
             .with_attenuation_linear(self.attenuation_color, self.attenuation_distance)
             .with_anisotropy(self.anisotropy_strength, self.anisotropy_rotation)
             .with_iridescence(self.iridescence_factor, self.iridescence_ior)
+            // glTF shades the maximum when no thickness map is bound, even below the minimum, so
+            // the builder must not reorder the pair and promote the minimum.
             .with_iridescence_thickness(
-                self.iridescence_thickness_range[0],
+                self.iridescence_thickness_range[0].min(self.iridescence_thickness_range[1]),
                 self.iridescence_thickness_range[1],
             );
 
@@ -509,5 +511,13 @@ mod tests {
         // Without a thickness map the film is as thick as the maximum.
         let standard = material.to_standard_material(&[]);
         assert_eq!(standard.iridescence_thickness(), 400.0);
+
+        // That holds even for a file whose maximum is below its minimum.
+        let mut inverted = material.clone();
+        inverted.iridescence_thickness_range = [400.0, 100.0];
+        assert_eq!(
+            inverted.to_standard_material(&[]).iridescence_thickness(),
+            100.0
+        );
     }
 }
