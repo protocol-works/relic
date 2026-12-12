@@ -274,6 +274,7 @@ impl MeshEntry {
 }
 
 mod bounds;
+mod instanced;
 mod keyed;
 mod lights;
 mod offscreen;
@@ -281,6 +282,7 @@ mod primitives;
 mod query;
 mod vat;
 
+pub use instanced::InstancedMeshEntry;
 use keyed::NodeAttachment;
 pub use keyed::NodeMut;
 pub use primitives::{
@@ -303,6 +305,7 @@ pub use vat::{VatMesh, VatMeshEntry, VatSource};
 pub struct Scene {
     graph: SceneGraph,
     meshes: Vec<MeshEntry>,
+    pub(crate) instanced_meshes: Vec<InstancedMeshEntry>,
     skinned_meshes: Vec<SkinnedMeshEntry>,
     vat_meshes: Vec<VatMeshEntry>,
     lods: Vec<LodEntry>,
@@ -353,6 +356,7 @@ impl Scene {
         Self {
             graph: SceneGraph::new(),
             meshes: Vec::new(),
+            instanced_meshes: Vec::new(),
             skinned_meshes: Vec::new(),
             vat_meshes: Vec::new(),
             lods: Vec::new(),
@@ -948,8 +952,7 @@ impl Scene {
         self.graph.set_visible(id, visible)
     }
 
-    /// Mutates the [`StandardMaterial`] of the mesh, skinned mesh, VAT mesh, or LOD object attached
-    /// to `id` in `O(1)`.
+    /// Mutates the [`StandardMaterial`] of the surface attached to `id` in `O(1)`.
     pub fn material_mut(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
         match self.node_attachment(id)? {
             NodeAttachment::Mesh(i) => self.meshes.get_mut(i).map(|m| &mut m.material),
@@ -958,6 +961,7 @@ impl Scene {
             }
             NodeAttachment::VatMesh(i) => self.vat_meshes.get_mut(i).map(|v| &mut v.material),
             NodeAttachment::Lod(i) => self.lods.get_mut(i).map(|l| &mut l.material),
+            NodeAttachment::InstancedMesh(i) => self.instanced_material_mut(i),
             _ => None,
         }
     }
@@ -1179,6 +1183,7 @@ impl Scene {
                     normal,
                     uv,
                     face_index,
+                    instance_id: None,
                 });
             }
         }
@@ -1210,6 +1215,7 @@ impl Scene {
                     normal,
                     uv,
                     face_index,
+                    instance_id: None,
                 });
             }
         }
@@ -1234,6 +1240,7 @@ impl Scene {
                     normal,
                     uv,
                     face_index: Some(face_index),
+                    instance_id: None,
                 });
             }
         }
@@ -1264,6 +1271,7 @@ impl Scene {
                     normal: hit.normal,
                     uv: hit.uv,
                     face_index: Some(hit.face_index),
+                    instance_id: None,
                 });
             }
         }
@@ -1295,10 +1303,12 @@ impl Scene {
                     normal,
                     uv,
                     face_index,
+                    instance_id: None,
                 });
             }
         }
 
+        self.pick_instanced(ray, &mut best);
         best
     }
 
@@ -1458,6 +1468,9 @@ impl Scene {
         }
 
         let worlds = self.graph.world_matrices_slice();
+        if self.instanced_occludes(&ray, cutoff, ignore_node) {
+            return true;
+        }
 
         for entry in &self.meshes {
             if !entry.pickable

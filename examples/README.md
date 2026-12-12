@@ -40,6 +40,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `splats` | A Gaussian splat cloud through the `.ply` / `.splat` codec | Gaussians or points, density, format, spin |
 | `camera-rigs` | Orbit, Map, Arcball and Fly rigs over one plaza | Rig |
 | `area-lights` | Rectangular area lights over brushed metal, thin-film iridescence and absorbing glass | Softbox width, intensity, floor roughness, anisotropy, brush angle, film thickness, tint distance, helpers, sway |
+| `instancing` | An island of up to 100k columns in one `InstancedMesh` node; hover lifts the column under the pointer, click paints it | Instance count, ripple, culling, clear paint |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
@@ -63,7 +64,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 
 | Example | Shows |
 | --- | --- |
-| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH and splats. Takes no `--out`; add `--features compute`, and `-- --cpu-only` for just physics and raycasts |
+| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH, splats and instanced scatter. Takes no `--out`; add `--features compute`, and `-- --cpu-only` for just physics and raycasts |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |

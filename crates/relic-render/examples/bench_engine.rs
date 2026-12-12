@@ -20,6 +20,11 @@
 //!    `300` steps = `1,200` substeps)**: pure CPU broadphase + narrow-phase + PGS solver `us/step`.
 //! 6. **CPU SAH `Bvh` Raycasting (`10,000` rays vs `10,240`-triangle mesh `Bvh`)**: pure CPU
 //!    `ns/ray`.
+//! 7. **`1,000,000` `SplatPass` Gaussian splats**: the frame with a still camera, and a re-sort
+//!    on the CPU and on the GPU.
+//! 8. **`50,000`-prop scatter**: `Scene::pick_screen` and the full PBR + shadow frame for one
+//!    `InstancedMesh` node against one `Mesh` node per prop: still, with every prop moving each
+//!    frame, and with their parent moving each frame.
 
 #![forbid(unsafe_code)]
 
@@ -35,9 +40,10 @@ use glam::{Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, CubeCamera, CylinderGeometry, DirectionalLight,
-    EnvironmentConfig, EnvironmentMap, GaussianSplat, GaussianSplatCloud, Mesh, MeshData, NodeId,
-    PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PointLight, Ray, Reflector, RefreshPolicy,
-    RenderTarget, Scene, SphereGeometry, SpotLight, StandardMaterial, TorusGeometry, Vertex,
+    EnvironmentConfig, EnvironmentMap, GaussianSplat, GaussianSplatCloud, InstancedMesh, Mesh,
+    MeshData, NodeId, PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PointLight, Ray,
+    Reflector, RefreshPolicy, RenderTarget, Scene, SphereGeometry, SpotLight, StandardMaterial,
+    TorusGeometry, Transform, Vertex,
 };
 use relic_physics::{
     ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
@@ -294,6 +300,20 @@ fn bench_scene_frame(
     camera: &Camera,
     light_culling: bool,
 ) -> Result<Stats, Box<dyn Error>> {
+    let mut scene = scene;
+    bench_animated_frame(gpu, target, &mut scene, camera, light_culling, |_, _| {})
+}
+
+/// [`bench_scene_frame`] for a scene that `animate(scene, frame)` changes before each frame.
+/// The change itself is not timed, only the frame that has to pick it up.
+fn bench_animated_frame<S: std::ops::Deref<Target = Scene>>(
+    gpu: &GpuContext,
+    target: &OffscreenTarget,
+    scene: &mut S,
+    camera: &Camera,
+    light_culling: bool,
+    mut animate: impl FnMut(&mut S, usize),
+) -> Result<Stats, Box<dyn Error>> {
     let mut renderer = Renderer::new(&gpu.device, target.formats());
     renderer.set_light_culling(light_culling);
     let mut composer = EffectComposer::with_config(
@@ -305,6 +325,7 @@ fn bench_scene_frame(
     );
     let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
     for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
+        animate(scene, frame);
         let t0 = Instant::now();
         let mut enc = gpu
             .device
@@ -994,6 +1015,113 @@ fn bench_cpu_sah_bvh_raycast() -> (Stats, usize, usize) {
     (Stats::from_samples(&ns_per_ray), tri_count, hit_count)
 }
 
+const SCATTER_COUNT: usize = 50_000;
+const SCATTER_PICKS: usize = 2_000;
+
+/// What changes in the scatter between frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScatterMotion {
+    Still,
+    /// Every prop bobs: all instances are rewritten, or every mesh node is moved.
+    EveryProp,
+    /// The parent of the props slides: no instance is rewritten.
+    Parent,
+}
+
+/// Applies `motion` to the scatter under `root` for `frame`.
+fn animate_scatter(scene: &mut Scene, root: NodeId, motion: ScatterMotion, frame: usize) {
+    let t = frame as f32 * 0.1;
+    let lift = |i: usize| 0.7 + 0.3 * (t + i as f32 * 0.37).sin();
+    match motion {
+        ScatterMotion::Still => {}
+        ScatterMotion::Parent => {
+            if let Some(transform) = scene.transform_mut(root) {
+                transform.position.x = t.sin();
+            }
+        }
+        ScatterMotion::EveryProp => {
+            if let Some(mesh) = scene.instanced_mesh_mut(root) {
+                mesh.update_matrices(|i, matrix| matrix.w_axis.y = lift(i));
+                return;
+            }
+            let props: Vec<NodeId> = scene.meshes().iter().skip(1).map(|m| m.node).collect();
+            for (i, node) in props.into_iter().enumerate() {
+                if let Some(transform) = scene.transform_mut(node) {
+                    transform.position.y = lift(i);
+                }
+            }
+        }
+    }
+}
+
+/// `SCATTER_COUNT` boxes over a lit, shadowed floor, as one [`InstancedMesh`] node or as one
+/// [`Mesh`] node per box under a group, with a camera standing in the field. Returns the node
+/// that holds the props.
+fn scatter_scene(instanced: bool) -> (Scene, Camera, NodeId) {
+    let mut scene = Scene::new().with_directional_light(
+        DirectionalLight::new(Vec3::new(-0.5, 0.8, 0.3), 1.2).with_cast_shadow(true),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(600.0, 600.0),
+            StandardMaterial::dielectric_hex(0x8a8f99, 0.7),
+        )
+        .with_cast_shadow(false),
+    );
+    let geometry = BoxGeometry::new(0.5, 1.4, 0.5);
+    let material = StandardMaterial::dielectric_hex(0xd0d4dc, 0.5);
+    let placement = |i: usize| {
+        let k = i as i32;
+        Transform::from_xyz((hash(k, 0) - 0.5) * 500.0, 0.7, (hash(k, 2) - 0.5) * 500.0)
+            .with_rotation(Quat::from_rotation_y(hash(k, 3) * TAU))
+    };
+    let root = if instanced {
+        scene.add_instanced_mesh(InstancedMesh::from_transforms(
+            geometry,
+            material,
+            (0..SCATTER_COUNT).map(placement),
+        ))
+    } else {
+        let group = scene.add_group("props", Transform::IDENTITY);
+        for i in 0..SCATTER_COUNT {
+            scene.add_mesh_to(
+                group,
+                Mesh::new(geometry.clone(), material).with_transform(placement(i)),
+            );
+        }
+        group
+    };
+    let camera = Camera::perspective(
+        Vec3::new(0.0, 14.0, 60.0),
+        Vec3::new(0.0, 0.0, -20.0),
+        Vec3::Y,
+        0.9,
+        RETINA_WIDTH as f32 / RETINA_HEIGHT as f32,
+        0.1,
+        900.0,
+    );
+    (scene, camera, root)
+}
+
+/// Time of one `Scene::pick_screen` over a grid of screen positions, and how many rays hit.
+fn bench_scatter_pick(scene: &Scene, camera: &Camera) -> (Stats, usize) {
+    let (width, height) = (RETINA_WIDTH as f32, RETINA_HEIGHT as f32);
+    let pick = |i: usize| {
+        let (sx, sy) = (hash(i as i32, 20) * width, hash(i as i32, 21) * height);
+        scene.pick_screen(black_box(camera), sx, sy, width, height)
+    };
+    let mut hits = 0;
+    let mut us_per_ray = Vec::with_capacity(BVH_SAMPLE_PASSES);
+    for pass in 0..BVH_WARMUP_PASSES + BVH_SAMPLE_PASSES {
+        let t0 = Instant::now();
+        hits = (0..SCATTER_PICKS).filter(|i| pick(*i).is_some()).count();
+        if pass >= BVH_WARMUP_PASSES {
+            us_per_ray.push(t0.elapsed().as_secs_f64() * 1_000_000.0 / SCATTER_PICKS as f64);
+        }
+    }
+    (Stats::from_samples(&us_per_ray), black_box(hits))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "=== Relic Engine Benchmark Suite ({}x{}, 4x MSAA, HDR EffectComposer ON) ===",
@@ -1123,6 +1251,48 @@ fn main() -> Result<(), Box<dyn Error>> {
         "6. CPU SAH BVH Raycast (10k rays vs {}-tri mesh): median {:8.2} ns/ray  | mean {:8.2} ns/ray  | p90 {:8.2} ns/ray  (hits={}/{})",
         tri_count, bvh_ns.median, bvh_ns.mean, bvh_ns.p90, bvh_hits, BVH_RAY_COUNT
     );
+
+    for (label, instanced) in [
+        ("8. 50k scatter, one InstancedMesh node", true),
+        ("8b. ..one Mesh node per prop          ", false),
+    ] {
+        let (mut scene, camera, root) = scatter_scene(instanced);
+        let (pick_us, hits) = bench_scatter_pick(&scene, &camera);
+        println!(
+            "{label} pick_screen: median {:8.3} us/ray  | mean {:8.3} us/ray  | p90 {:8.3} us/ray  (hits={hits}/{SCATTER_PICKS})",
+            pick_us.median, pick_us.mean, pick_us.p90
+        );
+        if let (Ok(gpu), false) = (GpuContext::headless(), cpu_only) {
+            let target = OffscreenTarget::new(
+                &gpu.device,
+                RETINA_WIDTH,
+                RETINA_HEIGHT,
+                TargetFormats::default(),
+            );
+            for (what, motion) in [
+                ("├─ full PBR + shadow frame, still  ", ScatterMotion::Still),
+                (
+                    "├─ ..every prop moving each frame  ",
+                    ScatterMotion::EveryProp,
+                ),
+                ("└─ ..their parent moving each frame", ScatterMotion::Parent),
+            ] {
+                let mut scene = &mut scene;
+                let frame = bench_animated_frame(
+                    &gpu,
+                    &target,
+                    &mut scene,
+                    &camera,
+                    true,
+                    |scene, frame| animate_scatter(scene, root, motion, frame),
+                )?;
+                println!(
+                    "   {what}             : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                    frame.median, frame.mean, frame.p90
+                );
+            }
+        }
+    }
 
     if let Some(splats) = splat_report {
         println!(

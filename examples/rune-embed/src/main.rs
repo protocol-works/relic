@@ -594,7 +594,7 @@ impl AppState {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
-            SceneKind::Feature(_) => self.clear_hover(),
+            SceneKind::Feature(_) => self.feature_hover(cam.screen_ray(x, y, width, height)),
         }
     }
 
@@ -649,7 +649,7 @@ impl AppState {
                 self.refresh_cpu_render_stats();
                 1
             }
-            SceneKind::Feature(_) => 0,
+            SceneKind::Feature(_) => self.feature_click(cam.screen_ray(x, y, width, height)),
         }
     }
 
@@ -4315,6 +4315,7 @@ mod tests {
             ("tab-camera-rigs", Some("feature-card")),
             ("tab-area-lights", Some("feature-card")),
             ("tab-reflections", Some("feature-card")),
+            ("tab-instancing", Some("feature-card")),
         ] {
             click(&mut rt, tab_key);
             let (menu_rect, _) = rt.presented("scene-menu").expect("scene-menu presented");

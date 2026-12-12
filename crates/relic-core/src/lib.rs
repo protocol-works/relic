@@ -71,6 +71,7 @@ pub mod gltf_export;
 mod gltf_image;
 mod gltf_material;
 pub mod helpers;
+pub mod instanced;
 pub mod lod;
 pub mod material;
 pub mod math;
@@ -140,6 +141,7 @@ pub use gizmo::{
 };
 pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
+pub use instanced::{InstanceBvh, InstancedMesh};
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,
@@ -188,9 +190,9 @@ pub use view::{
     OrbitSpec, PointerOutcome, SceneHost,
 };
 pub use world::{
-    AnchorProjection, Group, LineEntry, LineSegments, LineVertexData, Mesh, MeshEntry, NodeMut,
-    Points, PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite, SpriteEntry, VatMesh,
-    VatMeshEntry, VatSource,
+    AnchorProjection, Group, InstancedMeshEntry, LineEntry, LineSegments, LineVertexData, Mesh,
+    MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve, Scene, Sprite,
+    SpriteEntry, VatMesh, VatMeshEntry, VatSource,
 };
 
 /// Re-export of the math library used throughout Relic's public API.

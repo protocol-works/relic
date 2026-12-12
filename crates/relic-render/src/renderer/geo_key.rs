@@ -47,6 +47,9 @@ pub(super) enum GeoKey {
     Morphed(NodeId),
     /// Per-node mesh lit by a reflection probe: a batch binds one environment.
     Probed(NodeId),
+    /// Per-node [`relic_core::InstancedMesh`]: its instances stay in the batch's buffer across
+    /// frames (see [`super::instanced`]).
+    Instanced(NodeId),
 }
 
 impl GeoKey {

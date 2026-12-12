@@ -242,6 +242,8 @@ struct ShaderItem {
 #[derive(Clone, Debug)]
 enum TransmissiveKind {
     Mesh(Box<MeshItem>),
+    /// A draw of instances already in their batch's buffer.
+    Batch(MeshDraw),
     Vat(Box<VatItem>),
     Skinned(Box<SkinnedItem>),
 }
@@ -257,6 +259,8 @@ struct TransmissiveItem {
 #[derive(Clone, Debug)]
 enum SortedKind {
     Mesh(MeshItem),
+    /// A draw of instances already in their batch's buffer.
+    Batch(MeshDraw),
     Vat(VatItem),
     Skinned(Box<SkinnedItem>),
     Shader(ShaderItem),
@@ -334,6 +338,7 @@ pub struct Renderer {
     mesh_shared: Arc<SharedMeshPipelines>,
     batches: HashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
+    instanced: instanced::InstancedCache,
     morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
     skinned_meshes: SkinCache,
     morph_scratch: Vec<Vertex>,
@@ -418,6 +423,7 @@ impl Renderer {
             mesh_shared,
             batches: HashMap::new(),
             batch_order: Vec::new(),
+            instanced: instanced::InstancedCache::default(),
             morphed_meshes: HashMap::new(),
             skinned_meshes: SkinCache::default(),
             morph_scratch: Vec::new(),
@@ -623,21 +629,7 @@ impl Renderer {
         let mut caster_bounds = Bounds::default();
         let mut plane_bounds = Bounds::default();
 
-        let has_outlines = !scene.outlined_nodes().is_empty();
-        let is_node_outlined = |mut node: NodeId| -> bool {
-            if !has_outlines {
-                return false;
-            }
-            loop {
-                if scene.is_outlined(node) {
-                    return true;
-                }
-                match scene.graph().node(node).and_then(|n| n.parent) {
-                    Some(parent) => node = parent,
-                    None => return false,
-                }
-            }
-        };
+        let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
@@ -1163,6 +1155,14 @@ impl Renderer {
             }
         }
 
+        // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
+        self.collect_instanced(
+            (device, queue),
+            (scene, camera),
+            (&mut caster_bounds, &mut plane_bounds),
+            (&mut sorted, &mut transmissive),
+        );
+
         // 5. Assign instance ranges: opaque batches first (casters first within each batch).
         let order_of = |key: &GeoKey, order: &[GeoKey]| {
             order.iter().position(|k| k == key).unwrap_or(usize::MAX)
@@ -1228,6 +1228,9 @@ impl Renderer {
 
         for item in transmissive {
             match item.kind {
+                TransmissiveKind::Batch(draw) => {
+                    self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
+                }
                 TransmissiveKind::Mesh(mesh) => {
                     let Some(batch) = self.batches.get_mut(&mesh.key) else {
                         continue;
@@ -1310,6 +1313,7 @@ impl Renderer {
 
         for item in sorted {
             match item.kind {
+                SortedKind::Batch(draw) => self.sorted_draws.push(SortedDraw::Mesh(draw)),
                 SortedKind::Mesh(mesh) => {
                     let Some(batch) = self.batches.get_mut(&mesh.key) else {
                         continue;
@@ -1520,6 +1524,7 @@ impl Renderer {
                 }
             }
         }
+        self.assign_instanced_shadow_draws(scene, &shadow_frustums);
         self.assign_vat_shadow_draws(
             offscreen_vat_casters,
             assigned_vat_casters,
@@ -1595,7 +1600,7 @@ impl Renderer {
             let Some(batch) = self.batches.get_mut(key) else {
                 continue;
             };
-            if batch.instances.is_empty() {
+            if batch.instances.is_empty() && !batch.pass.is_retained() {
                 continue;
             }
             let batch_lighting;
@@ -2532,6 +2537,7 @@ impl Renderer {
 mod draw;
 mod edge_cache;
 mod geo_key;
+mod instanced;
 mod lighting;
 mod offscreen;
 mod postfx;

@@ -4,7 +4,7 @@ The GPU-free core of [Relic](https://github.com/protocol-works/relic): everythin
 that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code)]`.
 
 - **Scene:** a retained keyed `Scene` (`Key3d` ↔ `NodeId`) and `SceneHost` / `Cx3d` with `init`
-  once and in-place `sync`; `Group`, `Mesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`,
+  once and in-place `sync`; `Group`, `Mesh`, `InstancedMesh`, `SkinnedMesh`, `Lod`, `Sprite`, `LineSegments`,
   `Points`; perspective and orthographic cameras.
 - **Geometry:** parametric solids, 2D and 3D curves, `Shape2D` triangulation with holes, beveled
   `ExtrudeGeometry`, `TubeGeometry`, `LatheGeometry`, `DecalGeometry`, and a TrueType `Font` parser
@@ -14,7 +14,7 @@ that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code
   custom WGSL `ShaderMaterial`, `Texture2D`, HDR `EnvironmentMap`; ambient, hemisphere, directional,
   point, spot and rectangular area lights.
 - **Animation:** `AnimationMixer` clips and crossfades, `MorphTarget`, `Skeleton`.
-- **Picking and culling:** `Raycaster` and `Scene::pick_screen` over an SAH `Bvh`, `Frustum`
+- **Picking and culling:** `Raycaster` and `Scene::pick_screen` over an SAH `Bvh` and a per-instance `InstanceBvh`, `Frustum`
   culling, `AnchorProjection` 3D-to-2D pins, `TransformControls` gizmos, debug helpers.
 - **Files:** glTF 2.0 / `.glb` import and export, `.obj` / `.mtl`, Stanford `.ply`, Gaussian splat
   `.ply` / `.splat`, Radiance `.hdr`, and a small PNG codec. Other image formats come from

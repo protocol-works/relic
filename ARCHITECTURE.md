@@ -67,6 +67,11 @@ batch per parameter set; custom `MeshData` batches per `Arc`. Textures upload on
 resources unused for a bounded number of frames are evicted. `RenderStats` reports what each frame
 drew.
 
+An `InstancedMesh` is one node and one batch whose instance buffer persists across frames. The
+mesh's `InstanceBvh` orders instances into spatial chunks: the renderer uploads only the chunks
+written since the last frame, and culls chunks, not instances, against the camera and each shadow
+view. The same index answers `Scene::pick`.
+
 Before the main view, the renderer draws the scene's offscreen views that are due. Each is a
 complete frame of its own, submitted ahead of the main one and never read back:
 
