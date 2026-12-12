@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside a shared atlas, so meshes that share one geometry still batch into one draw, and
   `with_intensity` restores the range of an eight-bit bake. Changing the intensity rewrites one
   uniform in place.
-- `MeshData::lightmap_uvs` (`with_lightmap_uvs`): a second UV set for the lightmap, uploaded as
-  its own vertex stream. A mesh without one uploads no second stream until it is lightmapped,
-  and is then read through its first UV set.
+- `MeshData::lightmap_uvs` (`with_lightmap_uvs`): a second UV set for the lightmap. It is
+  uploaded as its own vertex stream once the mesh is lightmapped, so a second UV set costs
+  nothing before that. A lightmapped mesh without one is read through its first UV set.
 - `relic-render` example `lightmap`: one room lit at runtime and by baked lightmaps.
 - Cost for scenes without lightmaps: the lit mesh shader reads one more texture per fragment,
   about 1–2% of a `bench_engine` PBR frame.
