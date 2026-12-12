@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   occlusion value, so the depth-aware blur reads one texel per tap instead of an occlusion texel
   and a scene depth sample (`bench_engine` post-processing at `2560×1440`: `4.68` → `4.05 ms/frame`
   median, `4.71` → `4.07` p90). Depths from `0.5` up are stored exactly, so those pixels are
-  unchanged; nearer depths round down by less than `2^-24`, which can move a pixel by one 8-bit
-  step, mostly under orthographic cameras. The unblurred occlusion target grows from one to four
+  unchanged; nearer depths round down by less than `2^-24`, which can change a blurred pixel
+  slightly, mostly under orthographic cameras. The unblurred occlusion target grows from one to four
   bytes per texel at half resolution, and `estimated_post_attachment_bytes` now counts it.
 
 ### Changed — Faster Selection Outline
