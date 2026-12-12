@@ -409,6 +409,91 @@ fn identical_geometry_and_materials_are_written_once() {
 }
 
 #[test]
+fn lightmap_uvs_survive_export_and_reimport_into_a_scene() {
+    let lightmap_uvs = vec![[0.5, 0.25], [0.75, 0.25], [0.75, 0.5], [0.5, 0.5]];
+    let baked = plane_mesh(1.0, 1.0).with_lightmap_uvs(lightmap_uvs.clone());
+    let mut scene = Scene::new();
+    // A UV transform is baked into the first UV set; the lightmap unwrap must not move.
+    let tiled = StandardMaterial::ceramic().with_uv_scale(4.0, 2.0);
+    scene.add_mesh(Mesh::new(Geometry::custom(baked), tiled).with_name("baked"));
+    scene.add_mesh(Mesh::new(PlaneGeometry::new(1.0, 1.0), tiled).with_name("plain"));
+
+    let restored = reimport(&scene);
+    let baked = mesh_named(&restored, "baked").geometry.to_mesh_data();
+    assert_eq!(baked.lightmap_uvs, lightmap_uvs);
+    let plain = mesh_named(&restored, "plain").geometry.to_mesh_data();
+    assert!(!plain.has_lightmap_uvs());
+}
+
+/// The lightmap UVs of the mesh on the node called `name`.
+fn lightmap_uvs_of<'a>(asset: &'a GltfAsset, name: &str) -> &'a [[f32; 2]] {
+    let node = asset.nodes.iter().find(|n| n.name == name);
+    let mesh = node.and_then(|n| n.mesh).expect("node with a mesh");
+    &asset.meshes[mesh].primitives[0].mesh.lightmap_uvs
+}
+
+#[test]
+fn meshes_that_differ_only_in_lightmap_uvs_are_not_written_as_one() {
+    let unwrap = |u: f32| plane_mesh(1.0, 1.0).with_lightmap_uvs(vec![[u, 0.5]; 4]);
+    let mut scene = Scene::new();
+    for (name, mesh) in [
+        ("left", unwrap(0.25)),
+        ("left_again", unwrap(0.25)),
+        ("right", unwrap(0.75)),
+        ("unbaked", plane_mesh(1.0, 1.0)),
+    ] {
+        scene.add_mesh(Mesh::new(Geometry::custom(mesh), StandardMaterial::gold()).with_name(name));
+    }
+
+    // Sharing one mesh between "left" and "right" would put both in the same part of the atlas.
+    let asset = round_trip(&scene);
+    assert_eq!(asset.meshes.len(), 3, "left, right, unbaked");
+    assert_eq!(lightmap_uvs_of(&asset, "left"), [[0.25, 0.5]; 4]);
+    assert_eq!(lightmap_uvs_of(&asset, "left_again"), [[0.25, 0.5]; 4]);
+    assert_eq!(lightmap_uvs_of(&asset, "right"), [[0.75, 0.5]; 4]);
+    assert!(lightmap_uvs_of(&asset, "unbaked").is_empty());
+}
+
+#[test]
+fn skinned_morphed_and_lod_meshes_keep_their_lightmap_uvs() {
+    let unwrap = |u: f32| plane_mesh(1.0, 1.0).with_lightmap_uvs(vec![[u, 0.5]; 4]);
+    let mut scene = Scene::new();
+
+    let bone = scene.add_group("bone", Transform::IDENTITY);
+    let world = scene.graph().world_matrices();
+    let skeleton = Skeleton::from_bind_world_matrices(vec![bone], &world);
+    scene.add_skinned_mesh(
+        SkinnedMesh::new(
+            unwrap(0.1),
+            vec![[0u16; 4]; 4],
+            vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            skeleton,
+            StandardMaterial::copper(),
+        )
+        .with_name("skinned"),
+    );
+    scene.add_mesh(
+        Mesh::new(Geometry::custom(unwrap(0.2)), StandardMaterial::gold())
+            .with_name("morphed")
+            .with_morph_targets(
+                vec![MorphTarget::new("lift", vec![[0.0, 1.0, 0.0]; 4])],
+                vec![0.5],
+            ),
+    );
+    scene.add_lod(
+        Lod::new(StandardMaterial::ceramic())
+            .with_name("lod")
+            .with_level(20.0, Geometry::custom(plane_mesh(1.0, 1.0)))
+            .with_level(0.0, Geometry::custom(unwrap(0.3))),
+    );
+
+    let asset = round_trip(&scene);
+    assert_eq!(lightmap_uvs_of(&asset, "skinned"), [[0.1, 0.5]; 4]);
+    assert_eq!(lightmap_uvs_of(&asset, "morphed"), [[0.2, 0.5]; 4]);
+    assert_eq!(lightmap_uvs_of(&asset, "lod"), [[0.3, 0.5]; 4]);
+}
+
+#[test]
 fn uv_transforms_are_baked_into_texture_coordinates() {
     let mut scene = Scene::new();
     let map = scene.add_texture(Texture2D::checkerboard(8, 2, 0xffffff, 0x000000));

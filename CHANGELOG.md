@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MeshData::lightmap_uvs` (`with_lightmap_uvs`): a second UV set for the lightmap. It is
   uploaded as its own vertex stream once the mesh is lightmapped, so a second UV set costs
   nothing before that. A lightmapped mesh without one is read through its first UV set.
+- glTF import reads a mesh's second UV set (`TEXCOORD_1`) into `MeshData::lightmap_uvs`, and
+  `GlbBuilder`, `write_glb` and `GltfExporter` write it back, so a scene unwrapped for baking in
+  another tool keeps its lightmap UVs. The lightmap texture is still attached in code.
 - `relic-render` example `lightmap`: one room lit at runtime and by baked lightmaps.
 - Cost for scenes without lightmaps: the lit mesh shader reads one more texture per fragment,
   about 1–2% of a `bench_engine` PBR frame.

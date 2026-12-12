@@ -15,6 +15,7 @@ use crate::animation::{
 use crate::color::srgb_to_linear;
 use crate::geometry::{Geometry, MeshData, Vertex};
 use crate::gltf_image::decode_image_bytes;
+use crate::gltf_primitive::split_imported_primitive;
 use crate::material::{BlendMode, StandardMaterial};
 use crate::scene::{NodeId, Transform};
 use crate::skin::{MorphTarget, Skeleton, SkinnedMesh};
@@ -1874,7 +1875,8 @@ impl ImportedMorphTarget {
 /// Decoded glTF 2.0 triangle primitive chunk (`<= 65535` vertices) with aligned skinning and morph attributes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportedPrimitive {
-    /// Indexed triangle mesh (`u16` indices).
+    /// Indexed triangle mesh (`u16` indices). A `TEXCOORD_1` set is kept as its
+    /// [`MeshData::lightmap_uvs`].
     pub mesh: MeshData,
     /// Optional index into [`GltfAsset::materials`].
     pub material: Option<usize>,
@@ -3217,114 +3219,6 @@ fn topology_to_triangle_list(mode: u32, raw_indices: Vec<u32>) -> Result<Vec<u32
     }
 }
 
-fn split_imported_primitive(
-    vertices: Vec<Vertex>,
-    tri_indices: Vec<u32>,
-    material: Option<usize>,
-    skin_joints: Vec<[u16; 4]>,
-    skin_weights: Vec<[f32; 4]>,
-    morph_targets: Vec<ImportedMorphTarget>,
-) -> Vec<ImportedPrimitive> {
-    if vertices.is_empty() || tri_indices.is_empty() {
-        return Vec::new();
-    }
-    if vertices.len() <= MAX_SUBMESH_VERTICES {
-        let indices: Vec<u16> = tri_indices.into_iter().map(|i| i as u16).collect();
-        return vec![ImportedPrimitive {
-            mesh: MeshData::new(vertices, indices),
-            material,
-            skin_joints,
-            skin_weights,
-            morph_targets,
-        }];
-    }
-
-    let mut out = Vec::new();
-    let mut remap: HashMap<u32, u16> = HashMap::new();
-    let mut chunk_src: Vec<u32> = Vec::new();
-    let mut chunk_indices: Vec<u16> = Vec::new();
-
-    let flush_chunk = |src_indices: &mut Vec<u32>,
-                       indices: &mut Vec<u16>,
-                       remap_map: &mut HashMap<u32, u16>,
-                       out_prims: &mut Vec<ImportedPrimitive>| {
-        if indices.is_empty() {
-            return;
-        }
-        let chunk_verts: Vec<Vertex> = src_indices.iter().map(|&s| vertices[s as usize]).collect();
-        let chunk_joints: Vec<[u16; 4]> = if skin_joints.is_empty() {
-            Vec::new()
-        } else {
-            src_indices
-                .iter()
-                .map(|&s| skin_joints[s as usize])
-                .collect()
-        };
-        let chunk_weights: Vec<[f32; 4]> = if skin_weights.is_empty() {
-            Vec::new()
-        } else {
-            src_indices
-                .iter()
-                .map(|&s| skin_weights[s as usize])
-                .collect()
-        };
-        let chunk_morphs: Vec<ImportedMorphTarget> = morph_targets
-            .iter()
-            .map(|mt| ImportedMorphTarget {
-                name: mt.name.clone(),
-                position_deltas: src_indices
-                    .iter()
-                    .map(|&s| mt.position_deltas[s as usize])
-                    .collect(),
-                normal_deltas: if mt.normal_deltas.is_empty() {
-                    Vec::new()
-                } else {
-                    src_indices
-                        .iter()
-                        .map(|&s| mt.normal_deltas[s as usize])
-                        .collect()
-                },
-            })
-            .collect();
-
-        out_prims.push(ImportedPrimitive {
-            mesh: MeshData::new(chunk_verts, std::mem::take(indices)),
-            material,
-            skin_joints: chunk_joints,
-            skin_weights: chunk_weights,
-            morph_targets: chunk_morphs,
-        });
-        src_indices.clear();
-        remap_map.clear();
-    };
-
-    for tri in tri_indices.as_chunks::<3>().0 {
-        let mut needed = 0usize;
-        for k in 0..3 {
-            let dup = (0..k).any(|j| tri[j] == tri[k]);
-            if !dup && !remap.contains_key(&tri[k]) {
-                needed += 1;
-            }
-        }
-        if chunk_src.len() + needed > MAX_SUBMESH_VERTICES {
-            flush_chunk(&mut chunk_src, &mut chunk_indices, &mut remap, &mut out);
-        }
-        for &src_idx in tri {
-            let local = if let Some(&existing) = remap.get(&src_idx) {
-                existing
-            } else {
-                let next = chunk_src.len() as u16;
-                chunk_src.push(src_idx);
-                remap.insert(src_idx, next);
-                next
-            };
-            chunk_indices.push(local);
-        }
-    }
-    flush_chunk(&mut chunk_src, &mut chunk_indices, &mut remap, &mut out);
-    out
-}
-
 fn decode_gltf_root(
     root: &JsonValue,
     glb_bin: Option<&[u8]>,
@@ -3808,6 +3702,21 @@ fn decode_gltf_root(
                     None => vec![[0.0, 0.0]; v_count],
                 };
 
+                // The second UV set is where a baked lightmap is unwrapped.
+                let lightmap_uvs = match attrs.get("TEXCOORD_1").and_then(JsonValue::as_usize) {
+                    Some(uv_acc) => {
+                        let decoded = read_accessor_vec2(&buffers, &views, &accessors, uv_acc)?;
+                        if decoded.len() != v_count {
+                            return Err(AssetError::InvalidAccessor(format!(
+                                "TEXCOORD_1 count {} != POSITION count {v_count}",
+                                decoded.len()
+                            )));
+                        }
+                        decoded
+                    }
+                    None => Vec::new(),
+                };
+
                 let normals = match attrs.get("NORMAL").and_then(JsonValue::as_usize) {
                     Some(norm_acc) => {
                         let decoded = read_accessor_vec3(&buffers, &views, &accessors, norm_acc)?;
@@ -3904,6 +3813,7 @@ fn decode_gltf_root(
                 let material = p_obj.get("material").and_then(JsonValue::as_usize);
                 let split_chunks = split_imported_primitive(
                     vertices,
+                    lightmap_uvs,
                     tri_indices,
                     material,
                     skin_joints,
@@ -4881,6 +4791,11 @@ impl GlbBuilder {
                     format!("\"NORMAL\":{norm_acc}"),
                     format!("\"TEXCOORD_0\":{uv_acc}"),
                 ];
+                if prim.mesh.has_lightmap_uvs() {
+                    let uv1_f = prim.mesh.lightmap_uvs.as_flattened();
+                    let uv1_acc = writer.push_acc_f32(uv1_f, "VEC2", 2, false, Some(34962));
+                    attr_fields.push(format!("\"TEXCOORD_1\":{uv1_acc}"));
+                }
 
                 if !prim.skin_joints.is_empty() {
                     let mut j_bytes = Vec::with_capacity(prim.skin_joints.len() * 8);
@@ -5730,6 +5645,7 @@ mod tests {
         )];
         let split_skinned = split_imported_primitive(
             synth_verts,
+            Vec::new(),
             synth_tris,
             Some(0),
             synth_joints,
