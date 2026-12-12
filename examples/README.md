@@ -107,6 +107,8 @@ full-window snapshot.
   the wheel zooms, `0` flies home, `Space` toggles the turntable.
 - **Post-processing:** `B` bloom, `O` SSAO, `T` cycles tone mapping, `F` FXAA, `V` the whole
   composer. `F3` toggles live `RenderStats`; `-` / `=` steps particle counts.
+- **Quality (`rune-embed`):** `Q` opens the quality pane: presets, render scale, MSAA and effects
+  ([details](rune-embed/README.md#phones-and-render-quality)).
 - **Sculpture:** `X` shatters, `R` rebuilds.
 - **Materials / Raycast:** `R` sends a wave; `[` / `]` steps dynamic lights in Raycast.
 - **PostFX:** `C` (or `R` in `demo`) crossfades clips; `[` / `]` steps exposure.

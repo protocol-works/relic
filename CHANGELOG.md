@@ -30,6 +30,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`DefaultTextures::create_lightmapped_material_bind_group`, `LightmapBinding`,
   `LightmapParams`).
 
+### Added — Phone Layout, Quality Pane & Device-Aware Presets
+
+- `rune-embed` lays itself out for the window: a phone-sized one keeps the view clear and opens
+  the scene menu, the scene's controls and the quality pane one at a time from a row of chips,
+  scrolling when a panel is taller than the screen. The dock drops its keycaps, the HUD respects
+  safe-area insets, and the camera pulls back so a scene fits an upright screen.
+- A quality pane (`Q`, or the Quality button) switches render scale, 4× MSAA, post-processing,
+  bloom, SSAO, FXAA and the Physics scene's GPU particle count while the scene runs, with
+  `Low`, `Balanced` and `High` presets.
+- `Auto` picks the preset from the device (GPU class from the adapter, and in the browser the
+  page's report of form factor, cores and memory) and steps down a preset while frames stay
+  slow. `--quality auto|low|balanced|high` and `?quality=` in the browser override it; headless
+  renders keep the full look.
+- `ViewportPool::set_render_scale` renders slots below their laid-out size and filters them up
+  (`render_size`, `RelicFrame::slot_render_size`), and `ViewportPool::set_samples` switches MSAA
+  at run time.
+- `ViewportSlot::on_zoom_factor` also answers a trackpad or touchscreen pinch.
+
 ### Added — Render Targets, Mirrors, Shadow Catchers & Reflection Probes
 
 - `RenderTarget` (`Scene::add_render_target`): another camera of the scene, or a scene of its
