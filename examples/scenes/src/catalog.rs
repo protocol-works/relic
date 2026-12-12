@@ -196,9 +196,13 @@ mod tests {
             scenes[6].shortcut().map(|s| s.label(true)).as_deref(),
             Some("7")
         );
+        // The scenes may use every letter of the list, and no scene goes without a shortcut.
+        assert!(scenes.len() <= 9 + SceneShortcut::LETTERS.len());
+        assert_eq!(SceneShortcut::at(9 + SceneShortcut::LETTERS.len()), None);
         // Letters with no scene behind them, and the ones left to the system.
-        let unused = SceneShortcut::LETTERS[scenes.len() - 9];
-        assert_eq!(SceneKind::from_letter(unused), None);
+        for unused in SceneShortcut::LETTERS.iter().skip(scenes.len() - 9) {
+            assert_eq!(SceneKind::from_letter(*unused), None);
+        }
         assert_eq!(SceneKind::from_letter('H'), None);
         assert_eq!(SceneKind::from_letter('Q'), None);
     }

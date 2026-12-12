@@ -25,6 +25,8 @@
 //! 8. **`50,000`-prop scatter**: `Scene::pick_screen` and the full PBR + shadow frame for one
 //!    `InstancedMesh` node against one `Mesh` node per prop: still, with every prop moving each
 //!    frame, and with their parent moving each frame.
+//! 9. **`50,000`-prop mixed scatter**: the same for one `BatchedMesh` node of four geometries
+//!    against one `Mesh` node per prop.
 
 #![forbid(unsafe_code)]
 
@@ -39,11 +41,11 @@ use glam::Vec2;
 use glam::{Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, CubeCamera, CylinderGeometry, DirectionalLight,
-    EnvironmentConfig, EnvironmentMap, GaussianSplat, GaussianSplatCloud, InstancedMesh, Mesh,
-    MeshData, NodeId, PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PointLight, Ray,
-    Reflector, RefreshPolicy, RenderTarget, Scene, SphereGeometry, SpotLight, StandardMaterial,
-    TorusGeometry, Transform, Vertex,
+    AmbientLight, BatchedMesh, BoxGeometry, Camera, CapsuleGeometry, ConeGeometry, CubeCamera,
+    CylinderGeometry, DirectionalLight, EnvironmentConfig, EnvironmentMap, GaussianSplat,
+    GaussianSplatCloud, InstancedMesh, Mesh, MeshData, NodeId, PerspectiveCamera, PhysicalMaterial,
+    PlaneGeometry, PointLight, Ray, Reflector, RefreshPolicy, RenderTarget, Scene, SphereGeometry,
+    SpotLight, StandardMaterial, TorusGeometry, Transform, Vertex,
 };
 use relic_physics::{
     ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
@@ -1044,6 +1046,15 @@ fn animate_scatter(scene: &mut Scene, root: NodeId, motion: ScatterMotion, frame
                 mesh.update_matrices(|i, matrix| matrix.w_axis.y = lift(i));
                 return;
             }
+            if let Some(batch) = scene.batched_mesh_mut(root) {
+                for i in 0..batch.instance_count() {
+                    if let Some(mut matrix) = batch.matrix_at(i) {
+                        matrix.w_axis.y = lift(i);
+                        batch.set_matrix_at(i, matrix);
+                    }
+                }
+                return;
+            }
             let props: Vec<NodeId> = scene.meshes().iter().skip(1).map(|m| m.node).collect();
             for (i, node) in props.into_iter().enumerate() {
                 if let Some(transform) = scene.transform_mut(node) {
@@ -1054,10 +1065,20 @@ fn animate_scatter(scene: &mut Scene, root: NodeId, motion: ScatterMotion, frame
     }
 }
 
-/// `SCATTER_COUNT` boxes over a lit, shadowed floor, as one [`InstancedMesh`] node or as one
-/// [`Mesh`] node per box under a group, with a camera standing in the field. Returns the node
-/// that holds the props.
-fn scatter_scene(instanced: bool) -> (Scene, Camera, NodeId) {
+/// How [`scatter_scene`] holds its props.
+#[derive(Clone, Copy)]
+enum Scatter {
+    /// Boxes in one [`InstancedMesh`] node.
+    Instanced,
+    /// Four geometries in one [`BatchedMesh`] node.
+    Batched,
+    /// One [`Mesh`] node per prop under a group: boxes, or the four geometries when `mixed`.
+    Meshes { mixed: bool },
+}
+
+/// `SCATTER_COUNT` props over a lit, shadowed floor, held as `scatter` says, with a camera
+/// standing in the field. Returns the node that holds the props.
+fn scatter_scene(scatter: Scatter) -> (Scene, Camera, NodeId) {
     let mut scene = Scene::new().with_directional_light(
         DirectionalLight::new(Vec3::new(-0.5, 0.8, 0.3), 1.2).with_cast_shadow(true),
     );
@@ -1068,28 +1089,43 @@ fn scatter_scene(instanced: bool) -> (Scene, Camera, NodeId) {
         )
         .with_cast_shadow(false),
     );
-    let geometry = BoxGeometry::new(0.5, 1.4, 0.5);
+    let geometries = [
+        BoxGeometry::new(0.5, 1.4, 0.5),
+        CapsuleGeometry::new(0.3, 0.8, 4, 12),
+        CylinderGeometry::new(0.3, 0.3, 1.4, 16),
+        ConeGeometry::new(0.5, 1.4, 16),
+    ];
+    let geometry_of = |i: usize| ((hash(i as i32, 5) * 4.0) as usize).min(3);
     let material = StandardMaterial::dielectric_hex(0xd0d4dc, 0.5);
     let placement = |i: usize| {
         let k = i as i32;
         Transform::from_xyz((hash(k, 0) - 0.5) * 500.0, 0.7, (hash(k, 2) - 0.5) * 500.0)
             .with_rotation(Quat::from_rotation_y(hash(k, 3) * TAU))
     };
-    let root = if instanced {
-        scene.add_instanced_mesh(InstancedMesh::from_transforms(
-            geometry,
+    let root = match scatter {
+        Scatter::Instanced => scene.add_instanced_mesh(InstancedMesh::from_transforms(
+            geometries[0].clone(),
             material,
             (0..SCATTER_COUNT).map(placement),
-        ))
-    } else {
-        let group = scene.add_group("props", Transform::IDENTITY);
-        for i in 0..SCATTER_COUNT {
-            scene.add_mesh_to(
-                group,
-                Mesh::new(geometry.clone(), material).with_transform(placement(i)),
-            );
+        )),
+        Scatter::Batched => {
+            let mut batch = BatchedMesh::from_geometries(geometries, material);
+            for i in 0..SCATTER_COUNT {
+                batch.add_instance(geometry_of(i) as u32, placement(i).local_matrix());
+            }
+            scene.add_batched_mesh(batch)
         }
-        group
+        Scatter::Meshes { mixed } => {
+            let group = scene.add_group("props", Transform::IDENTITY);
+            for i in 0..SCATTER_COUNT {
+                let geometry = &geometries[if mixed { geometry_of(i) } else { 0 }];
+                scene.add_mesh_to(
+                    group,
+                    Mesh::new(geometry.clone(), material).with_transform(placement(i)),
+                );
+            }
+            group
+        }
     };
     let camera = Camera::perspective(
         Vec3::new(0.0, 14.0, 60.0),
@@ -1252,11 +1288,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         tri_count, bvh_ns.median, bvh_ns.mean, bvh_ns.p90, bvh_hits, BVH_RAY_COUNT
     );
 
-    for (label, instanced) in [
-        ("8. 50k scatter, one InstancedMesh node", true),
-        ("8b. ..one Mesh node per prop          ", false),
+    for (label, scatter) in [
+        ("8. 50k scatter, one InstancedMesh node", Scatter::Instanced),
+        (
+            "8b. ..one Mesh node per prop          ",
+            Scatter::Meshes { mixed: false },
+        ),
+        ("9. 50k mixed, one BatchedMesh node    ", Scatter::Batched),
+        (
+            "9b. ..one Mesh node per prop          ",
+            Scatter::Meshes { mixed: true },
+        ),
     ] {
-        let (mut scene, camera, root) = scatter_scene(instanced);
+        let (mut scene, camera, root) = scatter_scene(scatter);
         let (pick_us, hits) = bench_scatter_pick(&scene, &camera);
         println!(
             "{label} pick_screen: median {:8.3} us/ray  | mean {:8.3} us/ray  | p90 {:8.3} us/ray  (hits={hits}/{SCATTER_PICKS})",

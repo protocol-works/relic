@@ -1,5 +1,5 @@
 //! [`InstancedMesh`] attachments of a [`Scene`]: storage, keyed upserts, and picking through the
-//! per-instance [`crate::InstanceBvh`].
+//! per-instance [`crate::InstanceBvh`]. [`crate::BatchedMesh`] attachments live in `batched`.
 
 use glam::{Mat4, Vec2, Vec3};
 
@@ -15,6 +15,10 @@ use super::keyed::NodeAttachment;
 use super::query::{is_node_or_descendant, raycast_geometry_entry};
 use super::{Group, NodeMut, Scene};
 
+mod batched;
+
+pub use batched::BatchedMeshEntry;
+
 /// Stored [`InstancedMesh`] attachment for a node in [`Scene`].
 #[derive(Clone, Debug)]
 pub struct InstancedMeshEntry {
@@ -24,58 +28,77 @@ pub struct InstancedMeshEntry {
     pub mesh: InstancedMesh,
 }
 
+/// Nearest instance of `mesh` that `ray` hits closer than `max_distance`, with `world` the world
+/// matrix of `node`. [`RayHit::instance_id`] is the instance's index in `mesh`.
+fn raycast_instances(
+    node: NodeId,
+    mesh: &InstancedMesh,
+    double_sided: bool,
+    ray: &Ray,
+    world: Mat4,
+    max_distance: f32,
+) -> Option<RayHit<NodeId>> {
+    if world.determinant().abs() <= 1e-12 {
+        return None;
+    }
+    let inverse = world.inverse();
+    let geometry = mesh.pick_geometry();
+    let mut surface = None;
+    // The node's inverse is affine, so a distance along the local ray is the same distance
+    // along the world ray.
+    let (instance, distance) = mesh.spatial_index().raycast(
+        inverse.transform_point3(ray.origin),
+        inverse.transform_vector3(ray.dir),
+        max_distance,
+        |instance, nearest| {
+            let limit = RayHit {
+                tag: node,
+                distance: nearest,
+                point: Vec3::ZERO,
+                normal: Vec3::ZERO,
+                uv: Vec2::ZERO,
+                face_index: None,
+                instance_id: None,
+            };
+            let matrix = world * mesh.matrices()[instance as usize];
+            let (distance, normal, uv, face_index) =
+                raycast_geometry_entry(geometry, matrix, double_sided, ray, Some(&limit))?;
+            (distance < nearest).then(|| {
+                surface = Some((normal, uv, face_index));
+                distance
+            })
+        },
+    )?;
+    let (normal, uv, face_index) = surface?;
+    Some(RayHit {
+        tag: node,
+        distance,
+        point: ray.at(distance),
+        normal,
+        uv,
+        face_index,
+        instance_id: Some(instance),
+    })
+}
+
+/// Whether a surface of material `m` hides what is behind it.
+fn is_opaque(m: &StandardMaterial) -> bool {
+    !m.is_transparent() && !m.is_transmissive() && !m.wireframe && m.depth_write
+}
+
 impl InstancedMeshEntry {
     /// Nearest instance `ray` hits closer than `max_distance`, with `world` the world matrix of
     /// [`Self::node`].
     fn raycast(&self, ray: &Ray, world: Mat4, max_distance: f32) -> Option<RayHit<NodeId>> {
-        if world.determinant().abs() <= 1e-12 {
-            return None;
-        }
-        let inverse = world.inverse();
-        let mesh = &self.mesh;
-        let geometry = mesh.pick_geometry();
-        let double_sided = mesh.material.double_sided;
-        let mut surface = None;
-        // The node's inverse is affine, so a distance along the local ray is the same distance
-        // along the world ray.
-        let (instance, distance) = mesh.spatial_index().raycast(
-            inverse.transform_point3(ray.origin),
-            inverse.transform_vector3(ray.dir),
+        let double_sided = self.mesh.material.double_sided;
+        raycast_instances(
+            self.node,
+            &self.mesh,
+            double_sided,
+            ray,
+            world,
             max_distance,
-            |instance, nearest| {
-                let limit = RayHit {
-                    tag: self.node,
-                    distance: nearest,
-                    point: Vec3::ZERO,
-                    normal: Vec3::ZERO,
-                    uv: Vec2::ZERO,
-                    face_index: None,
-                    instance_id: None,
-                };
-                let matrix = world * mesh.matrices()[instance as usize];
-                let (distance, normal, uv, face_index) =
-                    raycast_geometry_entry(geometry, matrix, double_sided, ray, Some(&limit))?;
-                (distance < nearest).then(|| {
-                    surface = Some((normal, uv, face_index));
-                    distance
-                })
-            },
-        )?;
-        let (normal, uv, face_index) = surface?;
-        Some(RayHit {
-            tag: self.node,
-            distance,
-            point: ray.at(distance),
-            normal,
-            uv,
-            face_index,
-            instance_id: Some(instance),
-        })
-    }
-
-    fn is_opaque(&self) -> bool {
-        let m = &self.mesh.material;
-        !m.is_transparent() && !m.is_transmissive() && !m.wireframe && m.depth_write
+        )
     }
 }
 
@@ -222,7 +245,7 @@ impl Scene {
         let worlds = self.graph.world_matrices_slice();
         self.instanced_meshes.iter().any(|entry| {
             entry.mesh.pickable
-                && entry.is_opaque()
+                && is_opaque(&entry.mesh.material)
                 && self.graph.world_visible(entry.node)
                 && !ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, entry.node, ig))
                 && entry

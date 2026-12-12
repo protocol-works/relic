@@ -13,7 +13,7 @@
 //!
 //! | Module | Crate | GPU? |
 //! |--------|-------|------|
-//! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `InstancedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
+//! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `InstancedMesh`, `BatchedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, `SpringCamera`, and the `MapControls` / `ArcballControls` / `FlyControls` camera rigs | no |
 //! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
@@ -295,14 +295,14 @@ pub mod prelude {
     pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
     pub use relic_core::{
         Aabb, AabbHit, ActionId, AmbientLight, AnchorProjection, AnimationAction, AnimationClip,
-        AnimationMixer, ArcLengthTable, AssetError, BackgroundClickHandler, Bevel, BlendMode,
-        BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats, BvhTraverseStats, Camera, CameraView,
-        CapsuleGeometry, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,
-        ClipId, Collider, ColliderShape, CompressedFamily, CompressedFormat, CompressedTexture,
-        ConeGeometry, CubeCamera, CubeCameraId, CubicBezierCurve, CubicBezierCurve2,
-        CubicBezierCurve3, CubicKeyframes, CubicMorphValues, Curve, Curve2, Curve3, CurveFrames,
-        CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d, CylinderGeometry,
-        DEFAULT_ARC_DIVISIONS, DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS,
+        AnimationMixer, ArcLengthTable, AssetError, BackgroundClickHandler, BatchedMesh,
+        BatchedMeshEntry, Bevel, BlendMode, BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats,
+        BvhTraverseStats, Camera, CameraView, CapsuleGeometry, CatmullRomCurve, CatmullRomCurve2,
+        CatmullRomCurve3, CatmullRomKind, ClipId, Collider, ColliderShape, CompressedFamily,
+        CompressedFormat, CompressedTexture, ConeGeometry, CubeCamera, CubeCameraId,
+        CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, CubicKeyframes, CubicMorphValues,
+        Curve, Curve2, Curve3, CurveFrames, CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d,
+        CylinderGeometry, DEFAULT_ARC_DIVISIONS, DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS,
         DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_TEXT_CURVE_SEGMENTS, DecalGeometry, DecalProjector,
         DirectionalLight, EllipseCurve, EnvPreset, EnvironmentConfig, EnvironmentMap,
         ExtrudeGeometry, ExtrudeOptions, FillRule, Fog, Font, FontError, Frustum, FrustumPlane,

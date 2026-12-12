@@ -7,6 +7,7 @@
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
 mod area_lights;
+mod batching;
 mod camera_rigs;
 mod geometry;
 mod gltf_export;
@@ -25,6 +26,7 @@ use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene};
 use crate::perf::CameraPreset;
 
 pub use area_lights::AreaLights;
+pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
@@ -95,6 +97,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: Instancing::INFO,
         build: || Box::new(Instancing::new()),
+    },
+    FeatureEntry {
+        info: Batching::INFO,
+        build: || Box::new(Batching::new()),
     },
 ];
 

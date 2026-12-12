@@ -29,6 +29,7 @@ use super::{
 pub(crate) enum NodeAttachment {
     Mesh(usize),
     InstancedMesh(usize),
+    BatchedMesh(usize),
     SkinnedMesh(usize),
     VatMesh(usize),
     Lod(usize),
@@ -88,6 +89,17 @@ impl Scene {
                         self.set_node_attachment(
                             swapped.node,
                             Some(NodeAttachment::InstancedMesh(i)),
+                        );
+                    }
+                }
+            }
+            NodeAttachment::BatchedMesh(i) => {
+                if i < self.batched_meshes.len() {
+                    let _ = self.batched_meshes.swap_remove(i);
+                    if let Some(swapped) = self.batched_meshes.get(i) {
+                        self.set_node_attachment(
+                            swapped.node,
+                            Some(NodeAttachment::BatchedMesh(i)),
                         );
                     }
                 }
@@ -178,6 +190,7 @@ impl Scene {
         self.graph.clear();
         self.meshes.clear();
         self.instanced_meshes.clear();
+        self.batched_meshes.clear();
         self.skinned_meshes.clear();
         self.vat_meshes.clear();
         self.lods.clear();

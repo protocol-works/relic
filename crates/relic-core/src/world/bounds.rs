@@ -12,8 +12,8 @@ use super::query::{exact_geometry_world_aabb, exact_mesh_world_aabb, is_node_or_
 
 impl Scene {
     /// Computes the exact world-space [`Aabb`] of a [`crate::Mesh`], [`crate::SkinnedMesh`],
-    /// [`crate::Lod`] or [`crate::InstancedMesh`] attached to `node` (or the union of descendant
-    /// geometry bounds when `node` is a non-empty [`crate::Group`]).
+    /// [`crate::Lod`], [`crate::InstancedMesh`] or [`crate::BatchedMesh`] attached to `node` (or
+    /// the union of descendant geometry bounds when `node` is a non-empty [`crate::Group`]).
     ///
     /// Returns `None` if `node` is unknown or has no attached or descendant geometry.
     pub fn node_world_aabb(&self, node: NodeId) -> Option<Aabb> {
@@ -73,6 +73,10 @@ impl Scene {
             }
             NodeAttachment::InstancedMesh(i) => {
                 let local = self.instanced_meshes.get(i)?.mesh.local_aabb()?;
+                Some(transform_aabb(local, world))
+            }
+            NodeAttachment::BatchedMesh(i) => {
+                let local = self.batched_meshes.get(i)?.mesh.local_aabb()?;
                 Some(transform_aabb(local, world))
             }
             _ => None,
