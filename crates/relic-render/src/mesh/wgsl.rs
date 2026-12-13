@@ -168,15 +168,16 @@ const COVERAGE_ALPHA_WGSL: &str = r#"
 // A mip level averages alpha, so less of a small-featured texture stays above the cutoff the
 // further away it is drawn; the alpha is raised with the level sampled to keep its coverage.
 // It is then rescaled so that it crosses the cutoff over the width of one pixel.
+//
+// The cutoff varies per instance, so `fwidth` is taken before it is looked at and the result
+// is picked with `select`: a derivative in control flow that depends on it is not uniform.
 fn coverage_alpha(a: f32, cutoff: f32, duv1: vec2<f32>, duv2: vec2<f32>) -> f32 {
-    if cutoff <= 0.0 {
-        return a;
-    }
     let size = vec2<f32>(textureDimensions(albedo_tex, 0));
     let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
     let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
     let kept = a * (1.0 + 0.25 * mip);
-    return clamp((kept - cutoff) / max(fwidth(kept), 1e-4) + 0.5, 0.0, 1.0);
+    let sharpened = clamp((kept - cutoff) / max(fwidth(kept), 1e-4) + 0.5, 0.0, 1.0);
+    return select(sharpened, a, cutoff <= 0.0);
 }
 "#;
 
@@ -969,5 +970,31 @@ mod tests {
                 "the lit mesh shader no longer has `{term}`"
             );
         }
+    }
+
+    /// WGSL only allows derivatives in uniform control flow, and the cutoff is per instance:
+    /// a branch or early return on it ahead of `fwidth` is rejected by stricter compilers
+    /// (Tint, WebKit) even though naga accepts it.
+    #[test]
+    fn coverage_alpha_takes_its_derivative_before_any_branch() {
+        let source = build_mesh_wgsl(true);
+        let start = source
+            .find("fn coverage_alpha(")
+            .unwrap_or_else(|| panic!("the coverage shader has no `coverage_alpha`"));
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        let derivative = body
+            .find("fwidth(")
+            .unwrap_or_else(|| panic!("`coverage_alpha` no longer sharpens with `fwidth`"));
+        let before = &body[..derivative];
+        assert!(
+            !before.contains("if ") && !before.contains("return"),
+            "`coverage_alpha` branches before its derivative:\n{body}"
+        );
+        assert_eq!(
+            body.matches("return").count(),
+            1,
+            "`coverage_alpha` returns early:\n{body}"
+        );
     }
 }
