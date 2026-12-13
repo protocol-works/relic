@@ -74,6 +74,7 @@ mod gltf_material;
 mod gltf_primitive;
 pub mod helpers;
 pub mod instanced;
+pub mod irradiance_volume;
 pub mod lightmap;
 pub mod lod;
 pub mod material;
@@ -146,6 +147,7 @@ pub use gizmo::{
 pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use instanced::{InstanceBvh, InstancedMesh};
+pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
 pub use lightmap::Lightmap;
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{

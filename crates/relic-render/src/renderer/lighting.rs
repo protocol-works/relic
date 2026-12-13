@@ -3,7 +3,8 @@
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, DirectionalLight, Frustum, Scene};
 
-use crate::light_clusters::{LightClusterBinding, cullable_count};
+use crate::irradiance_volume::{IrradianceVolumeCache, LitFrameBindings};
+use crate::light_clusters::{LightClusters, cullable_count};
 use crate::mesh::{GpuLight, MAX_LIGHTS, SceneLighting};
 use crate::shadow::{
     MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
@@ -16,6 +17,13 @@ use super::Renderer;
 const MIN_SHADOW_RADIUS: f32 = 2.5;
 /// Near plane of spot-light shadow frusta.
 const SPOT_SHADOW_NEAR: f32 = 0.15;
+
+/// GPU state behind [`LitFrameBindings`], owned by a [`Renderer`] across frames.
+#[derive(Debug, Default)]
+pub(super) struct LitFrameState {
+    clusters: LightClusters,
+    irradiance: IrradianceVolumeCache,
+}
 
 /// A shadow slot assignment collected while building lights.
 #[derive(Clone, Copy, Debug)]
@@ -53,11 +61,7 @@ impl Renderer {
         camera: &Camera,
         fit: Option<(Vec3, f32)>,
         target_size: Option<[u32; 2]>,
-    ) -> (
-        SceneLighting,
-        [Frustum; MAX_SHADOW_MAPS],
-        Option<LightClusterBinding>,
-    ) {
+    ) -> (SceneLighting, [Frustum; MAX_SHADOW_MAPS], LitFrameBindings) {
         let (fog_color, fog_near, fog_far) = match scene.fog {
             Some(f) => (f.color, f.near, f.far),
             None => (scene.background, 0.0, 0.0),
@@ -263,7 +267,8 @@ impl Renderer {
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {
             Some(size) if self.light_culling => {
-                self.light_clusters
+                self.lit_frame
+                    .clusters
                     .update(device, queue, camera, &lighting.lights, size)
             }
             _ => None,
@@ -271,7 +276,15 @@ impl Renderer {
         if clusters.is_some() {
             self.stats.clustered_lights = cullable_count(&lighting.lights) as u32;
         }
-        (lighting, shadow_frustums, clusters)
+        let irradiance =
+            self.lit_frame
+                .irradiance
+                .update(device, queue, scene.irradiance_volume.as_ref());
+        let frame = LitFrameBindings {
+            clusters,
+            irradiance,
+        };
+        (lighting, shadow_frustums, frame)
     }
 
     fn casts(light: &DirectionalLight) -> bool {

@@ -1,12 +1,16 @@
 //! Headless comparison of realtime and baked lighting (`lightmap`).
 //!
-//! Renders the same room twice into one PNG, top to bottom. The room holds regular meshes, a
-//! skinned sphere posed by its joint and a rippled VAT sheet, and all of them take a lightmap:
+//! Renders the same room three times into one PNG, top to bottom. The room holds regular
+//! meshes, a skinned sphere posed by its joint and a rippled VAT sheet, and all of them take a
+//! lightmap:
 //!
 //! 1. lit at runtime by a shadow-mapped directional light and a flat ambient term;
 //! 2. lit by lightmaps alone, with every runtime light switched off. A small ray caster in this
 //!    example bakes an overhead area light and the sky into one texture per mesh, so the shadows
-//!    are soft and surfaces darken where they meet.
+//!    are soft and surfaces darken where they meet. The three small spheres stand for objects
+//!    that move: they have no lightmap, so they stay black;
+//! 3. the same, plus an irradiance volume baked by the same ray caster. Each moving sphere now
+//!    receives the light of the probes around it, including the one in the large sphere's shadow.
 //!
 //! ```bash
 //! cargo run -p relic-render --example lightmap --release -- --out target/lightmap.png
@@ -21,9 +25,10 @@ use std::path::{Path, PathBuf};
 use glam::{Mat4, Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    Aabb, AmbientLight, DirectionalLight, Geometry, Lightmap, Mesh, PerspectiveCamera,
-    PlaneGeometry, Ray, Scene, Skeleton, SkinnedMesh, SphereGeometry, StandardMaterial, Texture2D,
-    TextureWrap, Transform, VatMesh, VatSource, pack_vat_position_texture,
+    Aabb, AmbientCube, AmbientLight, DirectionalLight, Geometry, IrradianceVolume, Lightmap, Mesh,
+    PerspectiveCamera, PlaneGeometry, Ray, Scene, Skeleton, SkinnedMesh, SphereGeometry,
+    StandardMaterial, Texture2D, TextureWrap, Transform, VatMesh, VatSource,
+    pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -58,6 +63,19 @@ enum Pass {
     /// A VAT sheet whose control points are sampled from the part's surface.
     Vat,
 }
+
+/// Probes of the irradiance volume along each axis, and the box they span.
+const PROBE_COUNTS: [u32; 3] = [11, 6, 11];
+const PROBE_MIN: Vec3 = Vec3::new(-5.0, 0.25, -5.0);
+const PROBE_MAX: Vec3 = Vec3::new(5.0, 5.0, 5.0);
+/// Radius and centres of the spheres that stand for moving objects: in the open, in the large
+/// sphere's shadow, and high up beside the light.
+const MOVER_RADIUS: f32 = 0.32;
+const MOVERS: [Vec3; 3] = [
+    Vec3::new(1.5, 0.6, 2.4),
+    Vec3::new(-0.7, 0.45, -1.9),
+    Vec3::new(-2.6, 2.6, 1.2),
+];
 
 /// One mesh of the room and the surface point behind each of its lightmap UVs.
 struct Part {
@@ -139,7 +157,7 @@ fn room() -> Vec<Part> {
 }
 
 /// The room, lit at runtime when `lightmaps` is `None` and by one lightmap per part otherwise.
-fn build_scene(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
+fn build_room(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
     let baked = lightmaps.is_some();
     let to_light = (LIGHT_CENTER - LIGHT_TARGET).normalize();
     let mut scene = Scene::new()
@@ -205,6 +223,18 @@ fn build_scene(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
         }
     }
     scene
+}
+
+/// Adds the moving spheres to `room`. They carry no lightmap: `volume` is their baked light.
+fn with_movers(mut room: Scene, volume: Option<IrradianceVolume>) -> Scene {
+    for center in MOVERS {
+        let material = StandardMaterial::new([0.92, 0.9, 0.86], 0.0, 0.9).with_rim(0.0);
+        room.add_mesh(
+            Mesh::new(SphereGeometry::new(MOVER_RADIUS, 32), material).with_position(center),
+        );
+    }
+    room.irradiance_volume = volume;
+    room
 }
 
 /// Whether nothing in `scene` blocks `ray` before it has travelled `reach`.
@@ -274,6 +304,21 @@ fn bake(scene: &Scene, part: &Part) -> Texture2D {
         .with_wrap(TextureWrap::ClampToEdge)
 }
 
+/// Bakes the light arriving from each axis direction at a grid of points in the room.
+fn bake_volume(scene: &Scene) -> IrradianceVolume {
+    IrradianceVolume::from_fn(PROBE_MIN, PROBE_MAX, PROBE_COUNTS, |position| {
+        let faces = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        AmbientCube::new(faces.map(|n| incoming_light(scene, position, n).to_array()))
+    })
+}
+
 fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -308,9 +353,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into_camera();
 
     let parts = room();
-    let realtime = build_scene(&parts, None);
-    let lightmaps = parts.iter().map(|part| bake(&realtime, part)).collect();
-    let rows = [realtime.clone(), build_scene(&parts, Some(lightmaps))];
+    // The bakes see only the room: what moves is not part of the baked light.
+    let room = build_room(&parts, None);
+    let lightmaps = parts.iter().map(|part| bake(&room, part)).collect();
+    let volume = bake_volume(&room);
+    let baked_room = build_room(&parts, Some(lightmaps));
+    let rows = [
+        with_movers(room, None),
+        with_movers(baked_room.clone(), None),
+        with_movers(baked_room, Some(volume)),
+    ];
 
     let height = ROW_HEIGHT * rows.len() as u32 + GAP * (rows.len() as u32 - 1);
     let mut image = vec![0_u8; (ROW_WIDTH * height * 4) as usize];

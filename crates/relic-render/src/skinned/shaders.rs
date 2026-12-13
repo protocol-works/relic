@@ -1,5 +1,6 @@
 //! WGSL shaders for [`super::SkinnedMeshPass`].
 
+use crate::irradiance_volume::IRRADIANCE_VOLUME_WGSL;
 use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
 use crate::mesh::wgsl::{LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL};
 
@@ -32,6 +33,9 @@ struct Uniforms {
     camera_forward: vec4<f32>,
     light_grid: vec4<f32>,
     light_slices: vec4<f32>,
+    irr_origin: vec4<f32>,
+    irr_inv_size: vec4<f32>,
+    irr_counts: vec4<f32>,
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
 };
@@ -603,8 +607,9 @@ const SKINNED_TAIL_WGSL: &str = r#"
             }
         }
 
-        ambient_diff += lightmap_diffuse(
+        ambient_diff += baked_diffuse(
             lightmap_sample, kd_env * (1.0 - transmission) * albedo * ao * cc_atten,
+            in.world_pos, n,
         );
 
         var transmitted = vec3<f32>(0.0);
@@ -673,7 +678,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
 /// shares with the instanced mesh shader.
 pub(super) fn build_skinned_wgsl() -> String {
     format!(
-        "{SKINNED_HEAD_WGSL}{}{SKINNED_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
+        "{SKINNED_HEAD_WGSL}{}{SKINNED_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{IRRADIANCE_VOLUME_WGSL}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL)
     )
 }
