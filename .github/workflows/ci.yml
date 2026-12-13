@@ -48,3 +48,15 @@ jobs:
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -Dwarnings
+
+      # No workspace member turns these on, so the steps above do not build them.
+      - name: Clippy (image formats)
+        run: cargo clippy -p relic-image -p relic --features relic/ktx2,relic/webp --all-targets -- -D warnings
+
+      - name: Test (image formats)
+        run: cargo test -p relic-image --features ktx2,webp
+
+      - name: Docs (image formats)
+        run: cargo doc -p relic-image -p relic --features relic/ktx2,relic/webp --no-deps
+        env:
+          RUSTDOCFLAGS: -Dwarnings

@@ -20,6 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `relic-render` example `lightmap_bake`: a room with runtime lights, then with the baked
   atlas and volume alone.
 
+### Added — WebP Decoding (`relic-image` `webp` Feature)
+
+- Opt-in `webp` feature on `relic-image` (and on the `relic` facade): `decode_webp` /
+  `Texture2D::from_webp_bytes` read lossy and lossless **WebP** files, with or without alpha,
+  into sRGB RGBA8. `decode_image` and `image_decoder` recognize them by their magic bytes.
+- `ImageFormat::WebP` and `ImageError::WebP`. Without the feature a WebP file is still
+  recognized and reports `ImageError::Unsupported`.
+- `DecodeLimits` applies before anything is allocated, to the canvas and to the bitstream's own
+  frame size. Animations, truncated files, and files whose bitstream and canvas sizes differ are
+  refused.
+
 ### Added — Volumetric Light Shafts
 
 - `LightShaftConfig` (`PostProcessConfig::with_light_shafts`): an opt-in `EffectComposer` stage

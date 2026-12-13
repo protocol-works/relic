@@ -25,8 +25,8 @@ default, explicit `dt`, nothing costly in the frame loop.
 3. Make focused commits, with tests and rustdoc for the behavior you change.
 4. **Run `./scripts/check.sh`** (`just check`). It covers what CI runs and more: the file-size,
    hygiene and Rune-pin guardrails, then `fmt`, `clippy -D warnings`, tests and docs across the
-   default workspace, the `compute`, `image` and `ktx2` features, and the Rune crates. GPU tests
-   skip when no adapter exists.
+   default workspace, the `compute`, `image`, `ktx2` and `webp` features, and the Rune crates. GPU
+   tests skip when no adapter exists.
 5. Add a line under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
 6. Open a pull request against `main` and fill in the template.
 
