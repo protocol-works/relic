@@ -43,7 +43,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `instancing` | An island of up to 100k columns in one `InstancedMesh` node; hover lifts the column under the pointer, click paints it | Instance count, ripple, culling, clear paint |
 | `batching` | Up to 60k props of five shapes in one `BatchedMesh` node; hover marks the prop under the pointer, click turns it into the next shape | Instance count, arrangement, culling, reset shapes |
 | `light-shafts` | Low sun through a colonnade, with the haze showing a beam in each gap between columns | Shafts on / off, haze, sun height, sun shadow, sun sweep |
-| `baked-light` | One room lit by its lights at runtime, or by a lightmap and irradiance volume the CPU baker path-traces from them when you pick it | Runtime or baked lighting, baked bounces, moving sphere |
+| `baked-light` | One room lit by its lights at runtime, or by a lightmap and irradiance volume the CPU baker path-traces from them when you pick it | Runtime or baked lighting, baked bounces, fog and dust, probe-lit haze, moving sphere |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
@@ -75,7 +75,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`image_textures`](../crates/relic-render/examples/image_textures.rs) | PNG, JPEG and KTX2 textures decoded by `relic-image`; `--decoded` forces RGBA8 over compressed upload |
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
 | [`light_shafts`](../crates/relic-render/examples/light_shafts.rs) | One hall with light shafts off, on, and on with the sun's shadow off, which leaves no shafts |
-| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room of regular, skinned and VAT meshes lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off, then with an irradiance volume lighting the spheres that have no lightmap, then with fog over a floor grid and a mirror, dust and smoke that ignore the volume and that take its light |
+| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room of regular, skinned and VAT meshes lit by a shadow-mapped light, then by lightmaps baked with `bake_lightmaps` with every runtime light off, then with an irradiance volume lighting the spheres that have no lightmap, then with fog over a floor grid and a mirror, dust and smoke that ignore the volume and that take its light |
 | [`lightmap_bake`](../crates/relic-render/examples/lightmap_bake.rs) | One room lit at runtime, then by a lightmap atlas and an irradiance volume baked with `bake_scene_lightmaps` and `bake_irradiance_volume`, with every runtime light off |
 
 ## Headless verification

@@ -20,7 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `relic-render` example `lightmap_bake`: a room with runtime lights, then with the baked
   atlas and volume alone.
 - Feature scene `baked-light` in `demo` and `rune-embed`: the same room, switched between
-  runtime lights and a bake made on the spot.
+  runtime lights and a bake made on the spot, with optional fog and dust lit by the baked
+  probes.
+- The `lightmap` example bakes its lightmaps and probes with the baker in place of its own
+  ray caster.
 
 ### Added — Probe Light on Fog, Sprites, Points and GPU Particles
 

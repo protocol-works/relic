@@ -1,12 +1,14 @@
 //! Feature scene `baked-light`: one room lit by its lights at runtime, or by a lightmap and an
-//! irradiance volume that the CPU baker path-traces from the same lights.
+//! irradiance volume that the CPU baker path-traces from the same lights. Optional fog and dust
+//! take the light of the baked probes.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use relic_core::glam::{Quat, Vec3};
+use relic_core::math::hash;
 use relic_core::{
-    AmbientLight, BakeSettings, BoxGeometry, Mesh, NodeId, PlaneGeometry, PointLight,
-    RectAreaLight, Scene, SphereGeometry, SpotLight, StandardMaterial, Transform,
+    AmbientLight, BakeSettings, BoxGeometry, Fog, Mesh, NodeId, PlaneGeometry, PointLight, Points,
+    PointsMaterial, RectAreaLight, Scene, SphereGeometry, SpotLight, StandardMaterial, Transform,
     bake_irradiance_volume, bake_scene_lightmaps,
 };
 
@@ -26,6 +28,14 @@ const MOVER_RADIUS: f32 = 0.35;
 const MOVER_CENTER: Vec3 = Vec3::new(0.6, MOVER_RADIUS, 1.2);
 const MOVER_ORBIT: f32 = 2.6;
 const MOVER_RATE: f32 = 0.5;
+
+/// Colour of the fog and the distances over which it thickens.
+const FOG_COLOR: [f32; 3] = [0.5, 0.56, 0.66];
+const FOG_RANGE: (f32, f32) = (7.0, 22.0);
+/// Centre of each cloud of dust: in the tall box's shadow and in the spot light's pool.
+const DUST_CLOUDS: [Vec3; 2] = [Vec3::new(-0.7, 0.8, -2.7), Vec3::new(1.5, 0.9, 1.7)];
+const DUST_RADIUS: f32 = 0.7;
+const DUST_PER_CLOUD: i32 = 220;
 
 const LIGHTING: [&str; 2] = ["Runtime", "Baked"];
 /// Diffuse bounces behind each option of the bounce control.
@@ -48,6 +58,7 @@ enum Lighting {
 struct Bake {
     scene: Scene,
     mover: NodeId,
+    dust: NodeId,
     /// Width and height of the lightmap atlas in texels.
     atlas: [u32; 2],
 }
@@ -59,6 +70,7 @@ struct Bake {
 pub struct BakedLight {
     runtime: Scene,
     runtime_mover: NodeId,
+    runtime_dust: NodeId,
     /// One bake per entry of [`BOUNCES`], made the first time it is shown.
     bakes: [Option<Box<Bake>>; BOUNCES.len()],
     lighting: Lighting,
@@ -66,6 +78,10 @@ pub struct BakedLight {
     detail: Detail,
     moving: bool,
     phase: f32,
+    /// Whether fog and dust are drawn.
+    haze: bool,
+    /// Whether the fog and dust of a baked room take the light of its probes.
+    probe_haze: bool,
 }
 
 impl Default for BakedLight {
@@ -170,6 +186,38 @@ fn add_mover(scene: &mut Scene, position: Vec3) -> NodeId {
     )
 }
 
+/// Adds the two clouds of dust to `scene`, hidden until the haze is switched on.
+fn add_dust(scene: &mut Scene) -> NodeId {
+    let positions = DUST_CLOUDS
+        .into_iter()
+        .enumerate()
+        .flat_map(|(cloud, center)| {
+            let seed = cloud as i32 * 4;
+            (0..DUST_PER_CLOUD).map(move |i| {
+                let offset = Vec3::new(hash(i, seed), hash(i, seed + 1), hash(i, seed + 2));
+                // Cubing the distance gathers the dust toward the middle of the cloud.
+                center + (offset * 2.0 - 1.0) * DUST_RADIUS * hash(i, seed + 3).powi(3).max(0.15)
+            })
+        })
+        .collect();
+    let material = PointsMaterial::new([0.95, 0.93, 0.88], 0.07).with_opacity(0.85);
+    let dust = scene.add_points(Points::new(positions, material).with_name("Dust"));
+    scene.set_visible(dust, false);
+    dust
+}
+
+/// Shows or hides the fog and the dust of `scene`. With `probe_light` both take the light of
+/// the scene's irradiance volume, which only a baked room has.
+fn set_haze(scene: &mut Scene, dust: NodeId, haze: bool, probe_light: bool) {
+    scene.fog = haze.then(|| {
+        Fog::from_linear(FOG_COLOR, FOG_RANGE.0, FOG_RANGE.1).with_probe_light(probe_light)
+    });
+    scene.set_visible(dust, haze);
+    if let Some(points) = scene.points_mut(dust) {
+        points.material.probe_light = probe_light;
+    }
+}
+
 /// Texel density and paths per texel a host of `detail` can afford to wait for.
 fn bake_quality(detail: Detail) -> (f32, u32) {
     // The baker runs on one thread in a browser, so the largest bake would stall the page.
@@ -193,7 +241,8 @@ impl BakedLight {
         summary: "One room, lit two ways. Runtime shades a spot, a point and an area light every \
                   frame. Baked path-traces the same lights once on the CPU into a lightmap, then \
                   switches them all off: shadows turn soft, corners darken and the red wall \
-                  tints the floor. The moving sphere has no lightmap and is lit by baked probes.",
+                  tints the floor. The moving sphere has no lightmap and is lit by baked probes, \
+                  and so are the optional fog and dust.",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
             focus: Vec3::new(-0.9, 1.3, -1.0),
@@ -208,15 +257,19 @@ impl BakedLight {
     pub fn new() -> Self {
         let mut runtime = room();
         let runtime_mover = add_mover(&mut runtime, mover_position(0.0));
+        let runtime_dust = add_dust(&mut runtime);
         Self {
             runtime,
             runtime_mover,
+            runtime_dust,
             bakes: [const { None }; BOUNCES.len()],
             lighting: Lighting::Runtime,
             bounces: DEFAULT_BOUNCES,
             detail: Detail::High,
             moving: true,
             phase: 0.0,
+            haze: false,
+            probe_haze: true,
         }
     }
 
@@ -255,11 +308,21 @@ impl BakedLight {
         scene.ambient_light.intensity = 0.0;
         scene.irradiance_volume = Some(volume);
         let mover = add_mover(&mut scene, mover_position(self.phase));
+        let dust = add_dust(&mut scene);
         self.bakes[self.bounces] = Some(Box::new(Bake {
             scene,
             mover,
+            dust,
             atlas,
         }));
+    }
+
+    /// Brings the fog and dust of every copy of the room in line with the haze controls.
+    fn sync_haze(&mut self) {
+        set_haze(&mut self.runtime, self.runtime_dust, self.haze, false);
+        for bake in self.bakes.iter_mut().flatten() {
+            set_haze(&mut bake.scene, bake.dust, self.haze, self.probe_haze);
+        }
     }
 
     /// Moves the sphere to its place for the current phase, in every copy of the room.
@@ -308,6 +371,7 @@ impl FeatureScene for BakedLight {
             // Bakes made for another detail no longer match; the shown one is made again.
             self.bakes = [const { None }; BOUNCES.len()];
             self.ensure_baked();
+            self.sync_haze();
         }
     }
 
@@ -321,6 +385,10 @@ impl FeatureScene for BakedLight {
                 .with_hint("Baked path-traces the room once, then turns the lights off"),
             Control::choice("bounces", "Baked bounces", &BOUNCE_LABELS, self.bounces)
                 .with_hint("How often baked light reflects off the room"),
+            Control::toggle("haze", "Fog and dust", self.haze)
+                .with_hint("Distance fog and two clouds of dust"),
+            Control::toggle("probe-haze", "Probe-lit haze", self.probe_haze)
+                .with_hint("Baked only: fog and dust take the light of the probes"),
             Control::toggle("move", "Move sphere", self.moving)
                 .with_hint("Off lets the viewport rest at 0% GPU"),
         ]
@@ -333,10 +401,13 @@ impl FeatureScene for BakedLight {
             ("bounces", ControlInput::Choice(index)) if index < BOUNCES.len() => {
                 self.bounces = index;
             }
+            ("haze", ControlInput::Toggle(on)) => self.haze = on,
+            ("probe-haze", ControlInput::Toggle(on)) => self.probe_haze = on,
             ("move", ControlInput::Toggle(on)) => self.moving = on,
             _ => return,
         }
         self.ensure_baked();
+        self.sync_haze();
     }
 
     fn readouts(&self) -> Vec<Readout> {
@@ -396,6 +467,47 @@ mod tests {
         assert!(scene.runtime.meshes().iter().all(|m| m.lightmap.is_none()));
         assert!(bake.atlas[0] > 0 && bake.atlas[1] > 0);
         assert_eq!(scene.readouts().len(), 3);
+    }
+
+    #[test]
+    fn haze_takes_probe_light_in_a_baked_room_only() {
+        let mut scene = baked(0);
+        assert!(scene.scene().fog.is_none(), "the haze starts off");
+        scene.apply("haze", ControlInput::Toggle(true));
+
+        let lit = |scene: &Scene, dust: NodeId| {
+            let fog = scene.fog.expect("fog is on").probe_light;
+            let points = scene
+                .points()
+                .iter()
+                .find(|p| p.node == dust)
+                .expect("dust");
+            assert!(scene.graph().world_visible(dust));
+            (fog, points.material.probe_light)
+        };
+        let bake = scene.shown_bake().expect("baked");
+        assert_eq!(lit(&bake.scene, bake.dust), (true, true));
+        // The runtime room has no probes, so its haze keeps its own colour.
+        assert_eq!(lit(&scene.runtime, scene.runtime_dust), (false, false));
+
+        scene.apply("probe-haze", ControlInput::Toggle(false));
+        let bake = scene.shown_bake().expect("baked");
+        assert_eq!(lit(&bake.scene, bake.dust), (false, false));
+
+        // A room baked while the haze is on gets it too.
+        scene.apply("probe-haze", ControlInput::Toggle(true));
+        scene.apply("bounces", ControlInput::Choice(1));
+        let bake = scene.shown_bake().expect("baked");
+        assert_eq!(lit(&bake.scene, bake.dust), (true, true));
+
+        scene.apply("haze", ControlInput::Toggle(false));
+        assert!(scene.scene().fog.is_none());
+        assert!(
+            !scene
+                .scene()
+                .graph()
+                .world_visible(scene.shown_bake().expect("baked").dust)
+        );
     }
 
     #[test]
