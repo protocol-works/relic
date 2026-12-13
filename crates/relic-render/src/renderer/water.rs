@@ -34,6 +34,39 @@ struct ReflectionSlot {
     last_used: u64,
 }
 
+/// How much of the opaque scene a frame copies for what it draws over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SceneCapture {
+    /// Nothing reads the opaque scene.
+    #[default]
+    None,
+    /// Only water reads it, at full resolution: the copy without its blurred mips.
+    Copy,
+    /// Refractive meshes read it blurred by their roughness: the copy and its mip pyramid.
+    Pyramid,
+}
+
+impl SceneCapture {
+    /// What a frame needs when `transmissive` meshes and water that `water_captures` are drawn.
+    pub(super) const fn of(transmissive: bool, water_captures: bool) -> Self {
+        match (transmissive, water_captures) {
+            (true, _) => Self::Pyramid,
+            (false, true) => Self::Copy,
+            (false, false) => Self::None,
+        }
+    }
+
+    /// Whether the frame copies the opaque scene at all, which splits its main pass in two.
+    pub(super) const fn any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether the copy needs its blurred mips.
+    pub(super) const fn needs_mips(self) -> bool {
+        matches!(self, Self::Pyramid)
+    }
+}
+
 /// Water state of a [`Renderer`].
 ///
 /// The pipelines and the built-in ripple map outlive the waters: they are built once and kept
@@ -333,5 +366,25 @@ impl Renderer {
             water.captures = true;
         }
         water.captures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SceneCapture;
+
+    #[test]
+    fn water_alone_copies_the_scene_without_the_blurred_mips() {
+        assert_eq!(SceneCapture::of(false, false), SceneCapture::None);
+        assert!(!SceneCapture::None.any());
+        let water = SceneCapture::of(false, true);
+        assert!(water.any() && !water.needs_mips(), "water reads mip 0 only");
+        for water_captures in [false, true] {
+            let glass = SceneCapture::of(true, water_captures);
+            assert!(
+                glass.any() && glass.needs_mips(),
+                "refraction blurs by roughness"
+            );
+        }
     }
 }

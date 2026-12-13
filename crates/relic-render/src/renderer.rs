@@ -59,6 +59,7 @@ use texture_cache::TextureCache;
 use vat_encode::{
     AssignedVatCaster, DecodedVideoVatCache, VatDraw, VatFrameState, VatItem, push_outline_vat_draw,
 };
+use water::SceneCapture;
 
 /// Alias for [`Renderer`].
 pub type SceneRenderer = Renderer;
@@ -332,7 +333,7 @@ pub struct Renderer {
     skybox_active: bool,
     transmission_grab: Option<TransmissionGrabChain>,
     transmission_last_used_frame: u64,
-    has_transmissive: bool,
+    scene_capture: SceneCapture,
     skinned_pass: Option<SkinnedMeshPass>,
     opaque_skinned_count: usize,
     vat_pass: Option<VatMeshPass>,
@@ -420,7 +421,7 @@ impl Renderer {
             skybox_active: false,
             transmission_grab: None,
             transmission_last_used_frame: 0,
-            has_transmissive: false,
+            scene_capture: SceneCapture::None,
             skinned_pass: None,
             opaque_skinned_count: 0,
             vat_pass: None,
@@ -1284,9 +1285,10 @@ impl Renderer {
                 }
             }
         }
-        // Water in view shows the opaque scene too, so it asks for the same capture.
-        self.has_transmissive = !self.transmissive_draws.is_empty()
-            | self.collect_water(device, queue, scene, camera, target_size.is_some());
+        // Water in view shows the opaque scene too. Collected whether or not a mesh transmits.
+        let water_captures =
+            self.collect_water(device, queue, scene, camera, target_size.is_some());
+        self.scene_capture = SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
         sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
@@ -1515,7 +1517,7 @@ impl Renderer {
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
         self.bind_active_vat_source_slots(device, queue);
-        if self.has_transmissive {
+        if self.scene_capture.any() {
             let gw = (self.viewport[0].round() as u32).max(1);
             let gh = (self.viewport[1].round() as u32).max(1);
             let grab = self
@@ -1567,8 +1569,7 @@ impl Renderer {
             None => None,
         };
         self.skybox_active = skybox_active;
-        let grab_view = self
-            .has_transmissive
+        let grab_view = (self.scene_capture.any())
             .then(|| {
                 self.transmission_grab
                     .as_ref()
@@ -1802,7 +1803,7 @@ impl Renderer {
         self.outline_mesh_draws.clear();
         self.outline_skinned_draws.clear();
         self.skybox_active = false;
-        self.has_transmissive = false;
+        self.scene_capture = SceneCapture::None;
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
         self.points_draws.clear();
@@ -2214,7 +2215,7 @@ impl Renderer {
             self.shadow_atlas.release_atlas();
         }
         if self.transmission_grab.is_some()
-            && !self.has_transmissive
+            && !self.scene_capture.any()
             && !fresh(self.transmission_last_used_frame)
         {
             self.transmission_grab = None;
@@ -2303,13 +2304,14 @@ impl Renderer {
             a: 1.0,
         };
         let keep_depth = store_depth(self);
-        if self.has_transmissive {
+        if self.scene_capture.any() {
             {
                 let mut pass = target.begin_with_msaa_and_depth_store(encoder, clear, true, true);
                 self.draw_opaque_phase(&mut pass);
             }
             if let Some(grab) = &mut self.transmission_grab {
-                grab.capture_target(device, queue, encoder, target);
+                let mips = self.scene_capture.needs_mips();
+                grab.capture_target_levels(device, queue, encoder, target, mips);
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             {

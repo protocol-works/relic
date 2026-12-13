@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WaterSurface::stream(flow)` are starting points, and `with_normal_map` replaces the built-in
   `ripple_normal_map`.
 - Seeing through the water needs a frame drawn into a full target; other views draw it as an
-  opaque surface in its deep colour (see `Water`).
+  opaque surface in its deep colour (see `Water`). It costs a copy of the opaque scene and its
+  depth, without the blurred mips refraction uses.
 - `relic-render` example `water`: a pond as a mirror, as water at two times, and as a stream.
 
 ### Added — Thin-Surface Translucency
