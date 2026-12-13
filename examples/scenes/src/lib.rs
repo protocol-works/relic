@@ -43,7 +43,7 @@ pub mod tier4_arena;
 
 pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
-    AreaLights, CameraRigs, Control, ControlInput, ControlKind, FEATURES, FeatureDeck,
+    AreaLights, CameraRigs, Control, ControlInput, ControlKind, Detail, FEATURES, FeatureDeck,
     FeatureEntry, FeatureId, FeatureInfo, FeatureScene, FileExport, GaussianSplats, Gesture,
     GltfRoundTrip, HostSetup, Primitives, ProceduralGeometry, Readout, RigKind, SplatLayer,
     Typography, find_system_font,

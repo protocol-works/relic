@@ -401,13 +401,6 @@ impl AppState {
         self.quality.settings().mask_postfx(Some(cfg))
     }
 
-    /// Carries the quality settings into the scenes that own a budget of their own.
-    fn apply_quality_to_scenes(&mut self) {
-        self.tier4
-            .set_compute_particle_count(self.quality.settings().particle_cap);
-        self.refresh_cpu_render_stats();
-    }
-
     /// Picks a preset from the quality pane, or `None` for automatic.
     fn choose_quality(&mut self, preset: Option<QualityPreset>) {
         match preset {

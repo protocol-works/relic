@@ -6,10 +6,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    ControlInput, ControlKind, FeatureDeck, FeatureId, FeatureScene, Gesture, HostSetup, SceneKind,
+    ControlInput, ControlKind, Detail, FeatureDeck, FeatureId, FeatureScene, Gesture, HostSetup,
+    SceneKind,
 };
 use relic_rune::prelude::*;
 
+use super::quality::QualityPreset;
 use super::{AppState, ORBIT_SENSITIVITY};
 
 static FONT: OnceLock<Option<relic::core::Font>> = OnceLock::new();
@@ -187,7 +189,28 @@ pub(crate) fn feature_deck() -> FeatureDeck {
     FeatureDeck::for_host(&host_setup(true))
 }
 
+/// What a feature scene should size its own content for under `preset`.
+const fn detail_for(preset: QualityPreset) -> Detail {
+    match preset {
+        QualityPreset::Low => Detail::Low,
+        QualityPreset::Balanced => Detail::Balanced,
+        QualityPreset::High => Detail::High,
+    }
+}
+
 impl AppState {
+    /// Carries the quality settings into the scenes that own a budget of their own: the
+    /// Physics scene's particles, and the content of feature scenes that scale with the
+    /// preset. Settings changed by hand match no preset and leave the feature scenes alone.
+    pub(crate) fn apply_quality_to_scenes(&mut self) {
+        let settings = *self.quality.settings();
+        self.tier4.set_compute_particle_count(settings.particle_cap);
+        if let Some(preset) = settings.preset() {
+            self.features.set_detail(detail_for(preset));
+        }
+        self.refresh_cpu_render_stats();
+    }
+
     /// Applies the `--set` arguments to the feature scene the app starts on. A snapshot of a
     /// control state that was not reached would be a wrong image delivered as a success, so a
     /// setting that fails ends the run.
