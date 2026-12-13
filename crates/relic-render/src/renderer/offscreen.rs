@@ -240,7 +240,8 @@ impl OffscreenViews {
         }
     }
 
-    /// Releases every view and pipeline, for example when the target formats change.
+    /// Releases every view and pipeline, for example when the target formats change. Water
+    /// keeps its pipelines, which rebuild themselves for new formats.
     pub(super) fn release(&mut self, textures: &mut TextureCache) {
         for slot in self.targets.values() {
             textures.remove_target(slot.key);
@@ -252,7 +253,7 @@ impl OffscreenViews {
         self.mirror_draws.clear();
         self.probed_geometry.clear();
         self.mirror_pass = None;
-        self.water = WaterState::default();
+        self.water.release_views();
     }
 
     /// Number of offscreen views currently holding GPU targets.

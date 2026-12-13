@@ -186,6 +186,7 @@ pub(crate) struct WaterViews {
 /// Pipeline that draws water surfaces into a color + depth target.
 #[derive(Debug)]
 pub(crate) struct WaterPass {
+    formats: TargetFormats,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -321,6 +322,7 @@ impl WaterPass {
             ..Default::default()
         });
         Self {
+            formats,
             bgl,
             pipeline,
             sampler: create_trilinear_clamp_sampler(device, "relic-water-sampler"),
@@ -328,6 +330,11 @@ impl WaterPass {
             blank_depth,
             blank_cube,
         }
+    }
+
+    /// Whether the pipeline draws into targets of `formats`.
+    pub(crate) fn draws_into(&self, formats: TargetFormats) -> bool {
+        self.formats == formats
     }
 
     /// The views of a surface that has only `ripples`: every other image is a blank stand-in.
@@ -350,32 +357,45 @@ impl WaterPass {
         });
         WaterSurfaceGpu {
             uniforms,
-            bound: None,
+            bound: [None, None],
+            current: 0,
         }
     }
 
     /// Records `surface` (uploaded with [`WaterSurfaceGpu::upload`]) into `pass`. A surface
     /// that was never uploaded draws nothing.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, surface: &WaterSurfaceGpu) {
-        let Some((_, _, bind_group)) = &surface.bound else {
+        let Some(binding) = &surface.bound[surface.current] else {
             return;
         };
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
+        pass.set_bind_group(0, &binding.bind_group, &[]);
         pass.draw(0..6, 0..1);
     }
+}
+
+/// One set of images a surface is bound to.
+#[derive(Debug)]
+struct WaterBinding {
+    views: WaterViews,
+    ripple_sampler: wgpu::Sampler,
+    bind_group: wgpu::BindGroup,
 }
 
 /// GPU state of one water surface: its uniforms and the images it is bound to.
 #[derive(Debug)]
 pub(crate) struct WaterSurfaceGpu {
     uniforms: wgpu::Buffer,
-    bound: Option<(WaterViews, wgpu::Sampler, wgpu::BindGroup)>,
+    /// The last two sets of images the surface was bound to. A surface seen in the main view
+    /// and in a mirror or probe alternates between two sets each frame, and keeps both.
+    bound: [Option<WaterBinding>; 2],
+    /// Which of [`Self::bound`] the last upload chose.
+    current: usize,
 }
 
 impl WaterSurfaceGpu {
-    /// Writes `uniforms` and binds `views`, the ripples sampled with `ripple_sampler`. The
-    /// bind group is rebuilt only when a view or the sampler differs from last time.
+    /// Writes `uniforms` and binds `views`, the ripples sampled with `ripple_sampler`. A bind
+    /// group is built only for a set of images that neither of the last two uploads used.
     pub(crate) fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -386,11 +406,13 @@ impl WaterSurfaceGpu {
         ripple_sampler: &wgpu::Sampler,
     ) {
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
-        if self
-            .bound
-            .as_ref()
-            .is_some_and(|(bound, sampler, _)| *bound == views && sampler == ripple_sampler)
-        {
+        let same = |binding: &Option<WaterBinding>| {
+            binding.as_ref().is_some_and(|binding| {
+                binding.views == views && binding.ripple_sampler == *ripple_sampler
+            })
+        };
+        if let Some(index) = self.bound.iter().position(same) {
+            self.current = index;
             return;
         }
         let view = |binding, view| wgpu::BindGroupEntry {
@@ -418,25 +440,43 @@ impl WaterSurfaceGpu {
                 view(7, &views.environment),
             ],
         });
-        self.bound = Some((views, ripple_sampler.clone(), bind_group));
+        // Replace the set the previous upload did not use.
+        self.current = 1 - self.current;
+        self.bound[self.current] = Some(WaterBinding {
+            views,
+            ripple_sampler: ripple_sampler.clone(),
+            bind_group,
+        });
+    }
+
+    /// The bind group the next draw uses.
+    #[cfg(test)]
+    fn bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.bound[self.current]
+            .as_ref()
+            .map(|binding| &binding.bind_group)
     }
 }
 
 /// A single-sample copy of the opaque scene's depth, taken between the opaque and the
 /// transparent phase so that water can read it while the depth attachment is in use.
+///
+/// The pipeline stays compiled while the copy's texture comes and goes with the water in view
+/// (see [`Self::release_texture`]).
 #[derive(Debug)]
 pub(crate) struct SceneDepthCopy {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     samples: u32,
-    size: (u32, u32),
-    view: wgpu::TextureView,
+    /// The copy and its size, while it is allocated.
+    texture: Option<((u32, u32), wgpu::TextureView)>,
     source: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl SceneDepthCopy {
-    /// Compiles the copy for depth targets of `samples` samples, sized `width × height`.
-    pub(crate) fn new(device: &wgpu::Device, samples: u32, width: u32, height: u32) -> Self {
+    /// Compiles the copy for depth targets of `samples` samples. Its texture is allocated by
+    /// [`Self::ensure_size`].
+    pub(crate) fn new(device: &wgpu::Device, samples: u32) -> Self {
         let multisampled = samples > 1;
         let source_type = if multisampled {
             "texture_depth_multisampled_2d"
@@ -496,13 +536,11 @@ impl SceneDepthCopy {
             multiview_mask: None,
             cache: None,
         });
-        let size = (width.max(1), height.max(1));
         Self {
             pipeline,
             bgl,
             samples,
-            size,
-            view: Self::allocate(device, size),
+            texture: None,
             source: None,
         }
     }
@@ -532,18 +570,23 @@ impl SceneDepthCopy {
         self.samples == samples
     }
 
-    /// Resizes the copy to `width × height`.
+    /// Allocates the copy at `width × height`, or resizes it.
     pub(crate) fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
-        if size != self.size {
-            self.size = size;
-            self.view = Self::allocate(device, size);
+        if self.texture.as_ref().is_none_or(|(had, _)| *had != size) {
+            self.texture = Some((size, Self::allocate(device, size)));
         }
     }
 
-    /// The copied depth.
-    pub(crate) fn view(&self) -> &wgpu::TextureView {
-        &self.view
+    /// Frees the copy's texture and keeps the pipeline.
+    pub(crate) fn release_texture(&mut self) {
+        self.texture = None;
+        self.source = None;
+    }
+
+    /// The copied depth, while the copy is allocated.
+    pub(crate) fn view(&self) -> Option<&wgpu::TextureView> {
+        self.texture.as_ref().map(|(_, view)| view)
     }
 
     /// Records the copy of `target`'s depth. A target without depth, or of another size or
@@ -554,10 +597,10 @@ impl SceneDepthCopy {
         encoder: &mut wgpu::CommandEncoder,
         target: &OffscreenTarget,
     ) {
-        let Some(depth) = target.depth_view() else {
+        let (Some(depth), Some((size, copy))) = (target.depth_view(), &self.texture) else {
             return;
         };
-        if (target.width(), target.height()) != self.size || target.samples() != self.samples {
+        if (target.width(), target.height()) != *size || target.samples() != self.samples {
             return;
         }
         if !self.source.as_ref().is_some_and(|(view, _)| view == depth) {
@@ -578,7 +621,7 @@ impl SceneDepthCopy {
             label: Some("relic-water-depth-copy"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.view,
+                view: copy,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -606,6 +649,65 @@ mod tests {
         PerspectiveCamera::new(0.8, 1.0, 0.1, 50.0)
             .look_at(Vec3::new(0.0, 2.0, 4.0), Vec3::ZERO)
             .into_camera()
+    }
+
+    /// A surface seen in the main view and in a mirror alternates between two sets of images
+    /// every frame; neither may cost a new bind group once both are built.
+    #[test]
+    fn a_surface_keeps_one_bind_group_for_each_of_two_alternating_views() {
+        let Ok(gpu) = crate::GpuContext::headless() else {
+            return;
+        };
+        let device = &gpu.device;
+        let pass = WaterPass::new(device, TargetFormats::default());
+        let ripples = blank_texture(device, "ripples", wgpu::TextureFormat::Rgba8Unorm, 1)
+            .create_view(&Default::default());
+        let mirrored = blank_texture(device, "mirror", wgpu::TextureFormat::Rgba8Unorm, 1)
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&Default::default());
+        let other_view = pass.views(&ripples);
+        let main_view = WaterViews {
+            reflection: mirrored,
+            ..pass.views(&ripples)
+        };
+        let uniforms = WaterUniforms::zeroed();
+        let mut surface = pass.create_surface(device);
+        let mut bound = |views: &WaterViews| {
+            surface.upload(
+                device,
+                &gpu.queue,
+                &pass,
+                &uniforms,
+                views.clone(),
+                &sampler,
+            );
+            surface.bind_group().cloned()
+        };
+
+        let main_bg = bound(&main_view);
+        let other_bg = bound(&other_view);
+        assert!(main_bg.is_some() && main_bg != other_bg);
+        for _ in 0..3 {
+            assert_eq!(
+                bound(&main_view),
+                main_bg,
+                "the main view's bind group is kept"
+            );
+            assert_eq!(
+                bound(&other_view),
+                other_bg,
+                "the mirror's bind group is kept"
+            );
+        }
+        // A third set replaces the one used longest ago.
+        let third = WaterViews {
+            environment: pass.blank_cube.clone(),
+            ripples: pass.blank.clone(),
+            ..other_view.clone()
+        };
+        let third_bg = bound(&third);
+        assert!(third_bg != main_bg && third_bg != other_bg);
+        assert_eq!(bound(&other_view), other_bg);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Water surfaces (`Water`): ripples break up what the water reflects and move with the
 //! scene's time and the surface's flow; the bed shows through shallow water and deep water
 //! hides it; the water fades out along its shore; the sun glitters on it; and without a planar
-//! reflection it reflects the scene's backdrop.
+//! reflection it reflects the scene's backdrop. At most `MAX_WATER_REFLECTIONS` waters draw a
+//! mirrored view, and those views are released once the water is gone.
 //!
 //! Skips (passes) when no GPU adapter is available.
 
@@ -11,7 +12,7 @@ use relic_core::{
     PerspectiveCamera, PlaneGeometry, RenderTarget, Scene, StandardMaterial, Water, WaterSurface,
     WaveLayer,
 };
-use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{GpuContext, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats};
 
 const SIZE: u32 = 96;
 
@@ -411,4 +412,57 @@ fn views_that_cannot_show_what_is_behind_water_draw_it_in_its_deep_colour() {
     let screen = Frame::render(&gpu, &filmed, &top_down()).at(0.0, 0.0);
     // The screen is lit by the ambient light as well; the pond adds its blue.
     assert!(screen[2] > screen[0] + 40.0, "the filmed pond: {screen:?}");
+}
+
+#[test]
+fn mirrored_views_are_capped_per_frame_and_released_with_the_water() {
+    let Some(gpu) = gpu() else { return };
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    let render = |renderer: &mut Renderer, scene: &Scene| {
+        renderer.render(&gpu.device, &gpu.queue, scene, &low_camera(), &target);
+    };
+
+    // One more mirroring pond than a frame draws mirrored views for, all in view.
+    let ponds = MAX_WATER_REFLECTIONS + 1;
+    let mut scene = post_scene(still(), 0.0);
+    for i in 0..ponds {
+        let x = (i as f32 - 1.0) * 2.5;
+        scene.add_water(
+            Water::new(2.0, 2.0)
+                .with_position(Vec3::new(x, 0.01 * (i + 1) as f32, 1.0))
+                .with_surface(still().with_planar_reflection(true)),
+        );
+    }
+    render(&mut renderer, &scene);
+    assert_eq!(
+        renderer.offscreen_view_count(),
+        MAX_WATER_REFLECTIONS,
+        "the post scene's own lake and {ponds} ponds share the cap"
+    );
+
+    // Without water the mirrored views go unused and are released.
+    let dry = dark_scene();
+    for _ in 0..260 {
+        render(&mut renderer, &dry);
+    }
+    assert_eq!(renderer.offscreen_view_count(), 0);
+
+    // Released at once, the views come back with the water and draw it as before.
+    render(&mut renderer, &scene);
+    let before = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read back the frame");
+    renderer.release_transient_targets();
+    assert_eq!(renderer.offscreen_view_count(), 0);
+    render(&mut renderer, &scene);
+    assert_eq!(renderer.offscreen_view_count(), MAX_WATER_REFLECTIONS);
+    let after = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read back the frame");
+    assert_eq!(
+        before, after,
+        "water draws the same after its views were released"
+    );
 }

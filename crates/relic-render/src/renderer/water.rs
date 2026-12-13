@@ -35,8 +35,13 @@ struct ReflectionSlot {
 }
 
 /// Water state of a [`Renderer`].
+///
+/// The pipelines and the built-in ripple map outlive the waters: they are built once and kept
+/// when the views are released, while each surface's buffers, the mirrored views and the depth
+/// copy's texture go with the water.
 #[derive(Debug, Default)]
 pub(super) struct WaterState {
+    /// Rebuilt when the target formats change.
     pass: Option<WaterPass>,
     /// The built-in ripple normal map, uploaded when the first water comes into view.
     ripples: Option<GpuTexture2D>,
@@ -90,8 +95,24 @@ impl WaterState {
     pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
         self.surfaces.retain(|_, slot| fresh(slot.last_used));
         self.reflections.retain(|_, slot| fresh(slot.last_used));
-        if !fresh(self.last_used) {
-            self.depth = None;
+        if !fresh(self.last_used)
+            && let Some(depth) = &mut self.depth
+        {
+            depth.release_texture();
+        }
+    }
+
+    /// Releases every surface, mirrored view and the depth copy's texture, and keeps the
+    /// pipelines and the built-in ripple map for the next water.
+    pub(super) fn release_views(&mut self) {
+        self.surfaces.clear();
+        self.reflections.clear();
+        self.reflected.clear();
+        self.draws.clear();
+        self.reflecting = None;
+        self.captures = false;
+        if let Some(depth) = &mut self.depth {
+            depth.release_texture();
         }
     }
 
@@ -128,10 +149,13 @@ impl WaterState {
                 inputs.mirror_view_proj = Some(*view_proj);
             }
             if self.captures
-                && let (Some(grab), Some(depth)) = (frame.grab, &self.depth)
+                && let (Some(grab), Some(depth)) = (
+                    frame.grab,
+                    self.depth.as_ref().and_then(SceneDepthCopy::view),
+                )
             {
                 views.scene_color = grab.view().clone();
-                views.scene_depth = depth.view().clone();
+                views.scene_depth = depth.clone();
                 inputs.scene_behind = true;
             }
             if let Some(environment) = frame.environment {
@@ -282,9 +306,13 @@ impl Renderer {
             return false;
         }
         water.last_used = frame;
-        water
+        if !water
             .pass
-            .get_or_insert_with(|| WaterPass::new(device, formats));
+            .as_ref()
+            .is_some_and(|pass| pass.draws_into(formats))
+        {
+            water.pass = Some(WaterPass::new(device, formats));
+        }
         if water.ripples.is_none() {
             water.ripples = Some(self.textures.upload(
                 device,
@@ -299,7 +327,7 @@ impl Renderer {
             let samples = formats.samples.max(1);
             let depth = match water.depth.take() {
                 Some(depth) if depth.reads(samples) => depth,
-                _ => SceneDepthCopy::new(device, samples, width, height),
+                _ => SceneDepthCopy::new(device, samples),
             };
             water.depth.insert(depth).ensure_size(device, width, height);
             water.captures = true;
