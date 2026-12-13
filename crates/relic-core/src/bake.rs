@@ -45,13 +45,13 @@ use glam::{Mat4, Vec2, Vec3};
 use crate::color::linear_channel_to_srgb;
 use crate::geometry::{Geometry, MeshData};
 use crate::irradiance_volume::{AmbientCube, IrradianceVolume};
-use crate::lightmap::Lightmap;
+use crate::lightmap::{Lightmap, LightmapFilter};
 use crate::scene::NodeId;
 use crate::texture::{Texture2D, TextureId, TextureWrap};
 use crate::world::{MeshEntry, Scene};
 
-use raster::{TexelRect, TexelSample, dilate, rasterize};
-use trace::{BakeWorld, Sampler};
+use raster::{AtlasTriangle, TexelRect, TexelSample, dilate, rasterize};
+use trace::{BakeWorld, Sampler, SurfacePoint};
 pub use unwrap::{LightmapUnwrap, UnwrapOptions, unwrap_lightmap_uvs};
 
 /// Scale `relic-render`'s lit shader applies to directional, point and spot lights. The baker
@@ -74,6 +74,9 @@ const DENSITY_STEP: f32 = 0.85;
 /// Most diffuse bounces a bake follows.
 pub const MAX_BAKE_BOUNCES: u32 = 8;
 
+/// Padding, in texels, that lets a bake be read with [`LightmapFilter::Bicubic`].
+const BICUBIC_PADDING: u32 = 2;
+
 /// Quality and layout of a bake.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakeSettings {
@@ -84,11 +87,15 @@ pub struct BakeSettings {
     pub max_atlas_size: u32,
     /// Texels kept free around every mesh's square of the atlas and between the charts of
     /// generated UVs, then filled by dilation (default `2`, at most a quarter of
-    /// [`Self::max_atlas_size`]).
+    /// [`Self::max_atlas_size`]). With at least `2`, the bake's [`Lightmap`]s are read with
+    /// [`LightmapFilter::Bicubic`], which smooths the texel grid away; with less, through the
+    /// texture's bilinear filter, which stays inside a chart.
     pub padding: u32,
     /// Paths traced per texel and per probe face (default `64`). Noise falls with its square
-    /// root. Below about `16`, the soft edges of area-light shadows are also off, too bright or
-    /// too dark depending on which part of the light is hidden.
+    /// root. A texel spreads its paths over its area, four from each point, so shadow edges
+    /// fall partly across texels instead of between them. Below about `16`, the soft edges of
+    /// area-light shadows are also off, too bright or too dark depending on which part of the
+    /// light is hidden, and at `4` or fewer a texel is baked at its centre alone.
     pub samples: u32,
     /// Diffuse bounces followed after the first surface (`0..=`[`MAX_BAKE_BOUNCES`], default
     /// `2`). `0` bakes direct light, sky light and the glow of emissive surfaces only.
@@ -243,6 +250,7 @@ pub struct LightmapBake {
     texels: Vec<[f32; 3]>,
     placements: Vec<LightmapPlacement>,
     max_intensity: f32,
+    filter: LightmapFilter,
 }
 
 impl LightmapBake {
@@ -314,15 +322,29 @@ impl LightmapBake {
         })
     }
 
-    /// The [`Lightmap`] that reads `placement`'s square of the atlas registered as `texture`.
-    pub fn lightmap(&self, texture: TextureId, placement: &LightmapPlacement) -> Lightmap {
-        Self::placed(texture, placement, self.intensity())
+    /// The [`Lightmap::filter`] the atlas suits: [`LightmapFilter::Bicubic`] when it was laid
+    /// out with enough [`BakeSettings::padding`] for it, else [`LightmapFilter::Texture`].
+    #[inline]
+    pub fn filter(&self) -> LightmapFilter {
+        self.filter
     }
 
-    fn placed(texture: TextureId, placement: &LightmapPlacement, intensity: f32) -> Lightmap {
+    /// The [`Lightmap`] that reads `placement`'s square of the atlas registered as `texture`,
+    /// with [`Self::filter`].
+    pub fn lightmap(&self, texture: TextureId, placement: &LightmapPlacement) -> Lightmap {
+        self.placed(texture, placement, self.intensity())
+    }
+
+    fn placed(
+        &self,
+        texture: TextureId,
+        placement: &LightmapPlacement,
+        intensity: f32,
+    ) -> Lightmap {
         Lightmap::new(texture)
             .with_uv_transform(placement.uv_scale, placement.uv_offset)
             .with_intensity(intensity)
+            .with_filter(self.filter)
     }
 
     /// Registers the atlas with `scene` and gives every baked mesh its [`Lightmap`].
@@ -333,7 +355,7 @@ impl LightmapBake {
         let texture = scene.add_texture(self.to_texture()?);
         let intensity = self.intensity();
         for placement in &self.placements {
-            let lightmap = Self::placed(texture, placement, intensity);
+            let lightmap = self.placed(texture, placement, intensity);
             if let Some(mesh) = scene.mesh_mut(placement.node) {
                 mesh.lightmap = Some(lightmap);
             }
@@ -509,7 +531,8 @@ pub fn generate_lightmap_uvs(scene: &mut Scene, settings: &BakeSettings) -> Vec<
 /// texels, so call [`generate_lightmap_uvs`] first for meshes that were not authored with
 /// lightmap UVs, or use [`bake_scene_lightmaps`], which does both and applies the result.
 ///
-/// Each texel gathers, in the units of a [`Lightmap`]:
+/// Each texel gathers, in the units of a [`Lightmap`] and averaged over the part of the surface
+/// it covers:
 ///
 /// - the scene's directional, point, spot and rectangular area lights, with traced shadows, as
 ///   bright as the renderer's diffuse shading of them;
@@ -526,16 +549,23 @@ pub fn generate_lightmap_uvs(scene: &mut Scene, settings: &BakeSettings) -> Vec<
 ///
 /// Light is blocked and bounced by visible, opaque, shadow-casting [`crate::Mesh`] nodes;
 /// skinned, VAT, instanced, batched and LOD meshes take no part. The back of a single-sided
-/// surface is black, and texels buried inside another mesh take the light of their neighbours.
+/// surface is black. The part of a texel buried inside another mesh is left out of its average,
+/// and a texel buried for the most part takes the light of its neighbours.
 pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
+    let padding = settings.effective_padding();
+    let filter = if padding >= BICUBIC_PADDING {
+        LightmapFilter::Bicubic
+    } else {
+        LightmapFilter::Texture
+    };
     let empty = LightmapBake {
         width: 0,
         height: 0,
         texels: Vec::new(),
         placements: Vec::new(),
         max_intensity: settings.max_intensity,
+        filter,
     };
-    let padding = settings.effective_padding();
 
     // The meshes to bake and the world length their lightmap UVs span.
     let mut receivers: Vec<(NodeId, Arc<MeshData>, Mat4)> = Vec::new();
@@ -572,6 +602,7 @@ pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
         .min(side);
 
     let mut samples: Vec<Option<TexelSample>> = vec![None; (width * height) as usize];
+    let mut triangles: Vec<AtlasTriangle> = Vec::new();
     let mut placements = Vec::with_capacity(receivers.len());
     for ((node, mesh, world), (origin, side)) in receivers.iter().zip(origins.iter().zip(&sides)) {
         let rect = TexelRect {
@@ -579,7 +610,7 @@ pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
             y: origin[1],
             size: *side,
         };
-        rasterize(mesh, *world, rect, width, &mut samples);
+        rasterize(mesh, *world, rect, width, &mut samples, &mut triangles);
         placements.push(LightmapPlacement {
             node: *node,
             origin: *origin,
@@ -609,15 +640,13 @@ pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
     let traced = parallel_map(covered.len(), |index| {
         let (slot, sample) = covered[index];
         let (x, y) = (slot as u32 % width, slot as u32 / width);
-        let (light, buried) = world.receive(
-            sample.position,
-            sample.normal,
-            sample.geometric_normal,
-            bounces,
-            count,
-            |path| Sampler::new(x, y, settings.seed, path),
-        );
-        // Mostly seeing the inside of a mesh: leave the texel to dilation.
+        let corner = Vec2::new(x as f32, y as f32);
+        let footprint = |offset: Vec2| sample.point(&triangles, corner, offset);
+        let (light, buried) =
+            world.receive(sample.centre, Some(&footprint), bounces, count, |path| {
+                Sampler::new(x, y, settings.seed, path)
+            });
+        // Mostly buried inside a mesh: leave the texel to dilation.
         (buried * 2 <= count).then_some(light)
     });
 
@@ -637,6 +666,7 @@ pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
         texels: texels.iter().map(Vec3::to_array).collect(),
         placements,
         max_intensity: settings.max_intensity,
+        filter,
     }
 }
 
@@ -686,14 +716,14 @@ pub fn bake_irradiance_volume(
     let faces = parallel_map(probe_count * 6, |job| {
         let (probe, face) = (job / 6, job % 6);
         // The face picks the row, so the six faces of a probe draw different sequences.
-        let (light, _) = world.receive(
-            positions[probe],
-            AXES[face],
-            AXES[face],
-            bounces,
-            count,
-            |path| Sampler::new(probe as u32, 0x800 + face as u32, settings.seed, path),
-        );
+        let point = SurfacePoint {
+            position: positions[probe],
+            normal: AXES[face],
+            geometric_normal: AXES[face],
+        };
+        let (light, _) = world.receive(point, None, bounces, count, |path| {
+            Sampler::new(probe as u32, 0x800 + face as u32, settings.seed, path)
+        });
         if light.is_finite() {
             light.max(Vec3::ZERO).to_array()
         } else {

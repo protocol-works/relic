@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Smoother Baked Light
+
+- The lightmap baker spreads each texel's paths over the texel's area, four from each point,
+  instead of tracing them all from its centre. A hard shadow edge that crosses a texel now
+  leaves it partly lit, so baked shadows no longer step from texel to texel. The part of a
+  texel buried inside another mesh is left out of its average, so floors stay lit up to the
+  foot of a box. Bakes take about a tenth longer.
+- `LightmapFilter` (`Lightmap::with_filter`): `Bicubic` reads a lightmap through a cubic
+  B-spline in four bilinear reads, which hides the texel grid that bilinear filtering shows as
+  creases and diamonds. `LightmapBake` uses it when `BakeSettings::padding` is at least `2`
+  (the default); hand-made lightmaps keep the texture's own filter unless asked. A texture with
+  nearest filtering is always read as it is. `Lightmap::filter` is a new public field, which
+  breaks struct-literal construction of `Lightmap`.
+- `LightmapParams::set_filter` for code that binds lightmaps itself.
+
 ### Added — Water Surfaces
 
 - `Water` is a rectangle of water added with `Scene::add_water`. Two scrolling layers of a

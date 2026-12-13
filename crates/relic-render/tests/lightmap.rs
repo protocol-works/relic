@@ -5,7 +5,7 @@
 
 use relic_core::glam::{Quat, Vec3};
 use relic_core::{
-    AmbientLight, Camera, DirectionalLight, Geometry, Lightmap, Mesh, MorphTarget,
+    AmbientLight, Camera, DirectionalLight, Geometry, Lightmap, LightmapFilter, Mesh, MorphTarget,
     OrthographicCamera, PlaneGeometry, Scene, StandardMaterial, Texture2D, TextureFilter,
     TextureId, TextureWrap, plane_mesh,
 };
@@ -242,6 +242,80 @@ fn lightmap_intensity_scales_the_baked_light_and_lit_neighbours_are_unaffected()
     assert_dark(off.at(&cam, -0.5, 0.0), "lightmap at intensity zero");
     assert_dark(dim.at(&cam, 0.5, 0.0), "neighbour without a lightmap");
     assert_dark(bright.at(&cam, 0.5, 0.0), "neighbour without a lightmap");
+}
+
+#[test]
+fn a_bicubic_lightmap_is_smooth_across_texels_unless_its_texture_asks_for_nearest() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let cam = camera();
+
+    // Eight texels across the floor, dark on the left half and lit on the right.
+    let build = |filter: LightmapFilter, texture_filter: TextureFilter| {
+        let mut scene = dark_scene();
+        let texels: Vec<u8> = (0..8)
+            .flat_map(|i| if i < 4 { [0, 0, 0, 255] } else { [255; 4] })
+            .collect();
+        let step = scene.add_texture(
+            Texture2D::from_rgba8(8, 1, texels)
+                .with_srgb(false)
+                .with_filter(texture_filter)
+                .with_wrap(TextureWrap::ClampToEdge),
+        );
+        let lightmap = Lightmap::new(step).with_filter(filter);
+        scene.add_mesh(floor(PlaneGeometry::new(2.0, 2.0)).with_lightmap(lightmap));
+        scene
+    };
+    // The floor at `x` under each filter, all from one renderer.
+    let mut read = |filter, texture_filter, x: f32| {
+        let scene = build(filter, texture_filter);
+        render(&gpu, &mut renderer, &scene, &cam).at(&cam, x, 0.0)
+    };
+    // Three quarters of the way from the centre of the third texel to the fourth, both dark:
+    // a bilinear read blends only those two, the B-spline also reaches the first lit texel.
+    let edge = 3.25 / 4.0 - 1.0;
+    assert_dark(
+        read(LightmapFilter::Texture, TextureFilter::Linear, edge),
+        "bilinear",
+    );
+    let bicubic = read(LightmapFilter::Bicubic, TextureFilter::Linear, edge);
+    assert!(
+        bicubic.iter().all(|&c| c > 30.0),
+        "the B-spline reaches the lit texel, got {bicubic:?}"
+    );
+    // Deep inside the lit half, both reads agree.
+    let bilinear_lit = read(LightmapFilter::Texture, TextureFilter::Linear, 0.6);
+    let bicubic_lit = read(LightmapFilter::Bicubic, TextureFilter::Linear, 0.6);
+    for (a, b) in bilinear_lit.iter().zip(bicubic_lit) {
+        assert!(
+            (a - b).abs() <= 2.0,
+            "lit half: {bilinear_lit:?} vs {bicubic_lit:?}"
+        );
+    }
+    // Blending bilinear reads needs a bilinear sampler: a nearest texture is read as it is.
+    // A quarter texel short of the lit half, its four reads would fall on both halves.
+    let last_dark = 3.75 / 4.0 - 1.0;
+    assert_dark(
+        read(LightmapFilter::Bicubic, TextureFilter::Nearest, last_dark),
+        "bicubic over a nearest texture",
+    );
+
+    // Switching the filter of a lightmap already drawn rewrites its uniform in place.
+    let mut scene = build(LightmapFilter::Bicubic, TextureFilter::Linear);
+    let (node, lightmap) = {
+        let entry = &scene.meshes()[0];
+        (
+            entry.node,
+            entry.lightmap.expect("the floor is lightmapped"),
+        )
+    };
+    let smooth = render(&gpu, &mut renderer, &scene, &cam).at(&cam, edge, 0.0);
+    assert!(smooth.iter().all(|&c| c > 30.0), "bicubic, got {smooth:?}");
+    if let Some(mut floor) = scene.node_mut_by_id(node) {
+        floor.set_lightmap(Some(lightmap.with_filter(LightmapFilter::Texture)));
+    }
+    let switched = render(&gpu, &mut renderer, &scene, &cam).at(&cam, edge, 0.0);
+    assert_dark(switched, "switched back to bilinear");
 }
 
 #[test]

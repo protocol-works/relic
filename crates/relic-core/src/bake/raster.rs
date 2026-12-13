@@ -1,24 +1,125 @@
-//! Lightmap texel coverage: which surface point each texel stands for, and the dilation that
-//! fills the texels around a chart.
+//! Lightmap texel coverage: which part of the surface each texel stands for, and the dilation
+//! that fills the texels around a chart.
 
 use glam::{Mat3, Mat4, Vec2, Vec3};
 
 use crate::geometry::MeshData;
 
+use super::trace::SurfacePoint;
+
 /// Distance in texels from a triangle within which a texel still takes a sample from it: a
-/// little over half a texel diagonal, so every texel a bilinear read can touch is lit.
+/// little over half a texel diagonal, so every triangle that overlaps a texel is found, and
+/// every texel a bilinear read can touch is lit.
 const EDGE_REACH: f32 = 0.75;
 
-/// The surface point a lightmap texel is baked at.
+/// Most triangles a texel keeps for placing the points of its footprint: the nearest ones.
+const TEXEL_TRIANGLES: usize = 4;
+
+/// Marks an unused slot of [`TexelSample::triangles`].
+const NO_TRIANGLE: u32 = u32::MAX;
+
+/// A receiver's triangle, placed in the atlas.
+#[derive(Clone, Copy)]
+pub(super) struct AtlasTriangle {
+    /// Corners in atlas texels.
+    texels: [Vec2; 3],
+    /// Corners in world space.
+    positions: [Vec3; 3],
+    /// Shading normals at the corners, in world space.
+    normals: [Vec3; 3],
+    /// Unit face normal in world space.
+    face_normal: Vec3,
+}
+
+impl AtlasTriangle {
+    /// The point of the triangle with barycentric `weights`.
+    fn point(&self, weights: Vec3) -> SurfacePoint {
+        let blend = |corners: &[Vec3; 3]| {
+            corners[0] * weights.x + corners[1] * weights.y + corners[2] * weights.z
+        };
+        let normal = blend(&self.normals)
+            .try_normalize()
+            .unwrap_or(self.face_normal);
+        let geometric_normal = if self.face_normal.dot(normal) < 0.0 {
+            -self.face_normal
+        } else {
+            self.face_normal
+        };
+        SurfacePoint {
+            position: blend(&self.positions),
+            normal,
+            geometric_normal,
+        }
+    }
+
+    /// Barycentric weights of the point of the triangle nearest to the atlas point `texel`,
+    /// and its squared distance in texels.
+    fn closest(&self, texel: Vec2) -> Option<(Vec3, f32)> {
+        let [a, b, c] = self.texels;
+        closest_barycentric(texel, a, b, c)
+    }
+}
+
+/// The part of the surface a lightmap texel is baked over.
 #[derive(Clone, Copy)]
 pub(super) struct TexelSample {
-    pub(super) position: Vec3,
-    /// Interpolated shading normal.
-    pub(super) normal: Vec3,
-    /// Face normal on the side of the shading normal.
-    pub(super) geometric_normal: Vec3,
-    /// Distance in texels from the texel centre to the triangle (`0.0` inside it).
-    distance: f32,
+    /// The surface point nearest the texel centre.
+    pub(super) centre: SurfacePoint,
+    /// Indices into the atlas triangles of the triangles nearest the texel centre, nearest
+    /// first; unused slots hold [`NO_TRIANGLE`].
+    triangles: [u32; TEXEL_TRIANGLES],
+    /// Distance in texels from the texel centre to each of [`Self::triangles`] (`0.0` inside).
+    distances: [f32; TEXEL_TRIANGLES],
+}
+
+impl TexelSample {
+    /// The point of the surface that `offset` (`0.0..1.0` across the texel on each axis) of the
+    /// texel whose lower corner is `corner` stands for: on the triangle that covers it, or the
+    /// nearest point of the nearest triangle where none does.
+    pub(super) fn point(
+        &self,
+        triangles: &[AtlasTriangle],
+        corner: Vec2,
+        offset: Vec2,
+    ) -> SurfacePoint {
+        let texel = corner + offset;
+        let mut nearest: Option<(f32, &AtlasTriangle, Vec3)> = None;
+        for &index in &self.triangles {
+            let Some(triangle) = triangles.get(index as usize) else {
+                break;
+            };
+            let Some((weights, dist2)) = triangle.closest(texel) else {
+                continue;
+            };
+            if dist2 <= 0.0 {
+                return triangle.point(weights);
+            }
+            if nearest.is_none_or(|(best, ..)| dist2 < best) {
+                nearest = Some((dist2, triangle, weights));
+            }
+        }
+        nearest.map_or(self.centre, |(_, triangle, weights)| {
+            triangle.point(weights)
+        })
+    }
+
+    /// Records that `triangle` lies `distance` texels from the texel centre, keeping the
+    /// nearest [`TEXEL_TRIANGLES`]. Returns whether it became the nearest of all.
+    fn insert(&mut self, triangle: u32, distance: f32) -> bool {
+        // After any triangle at the same distance, so the first one met keeps its place.
+        let Some(slot) = (0..TEXEL_TRIANGLES)
+            .find(|&slot| self.triangles[slot] == NO_TRIANGLE || self.distances[slot] > distance)
+        else {
+            return false;
+        };
+        self.triangles
+            .copy_within(slot..TEXEL_TRIANGLES - 1, slot + 1);
+        self.distances
+            .copy_within(slot..TEXEL_TRIANGLES - 1, slot + 1);
+        self.triangles[slot] = triangle;
+        self.distances[slot] = distance;
+        slot == 0
+    }
 }
 
 /// A mesh's square of the atlas, in texels.
@@ -60,20 +161,23 @@ fn closest_barycentric(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> Option<(Vec3, f32)
     Some(best)
 }
 
-/// Records, for every texel of `rect` that `mesh`'s lightmap UVs cover, the world-space point
-/// it stands for. `samples` is the whole atlas, `atlas_width` texels wide.
+/// Records, for every texel of `rect` that `mesh`'s lightmap UVs cover, the part of the surface
+/// it stands for. `samples` is the whole atlas, `atlas_width` texels wide, and the mesh's
+/// triangles are appended to `triangles`, which the samples refer to.
 pub(super) fn rasterize(
     mesh: &MeshData,
     world: Mat4,
     rect: TexelRect,
     atlas_width: u32,
     samples: &mut [Option<TexelSample>],
+    triangles: &mut Vec<AtlasTriangle>,
 ) {
     if rect.size == 0 {
         return;
     }
     let normal_matrix = Mat3::from_mat4(world.inverse()).transpose();
     let size = rect.size as f32;
+    let origin = Vec2::new(rect.x as f32, rect.y as f32);
     let corner = |index: u16| {
         let index = index as usize;
         let vertex = mesh.vertices.get(index)?;
@@ -101,6 +205,16 @@ pub(super) fn rasterize(
         if !(min.is_finite() && max.is_finite()) {
             continue;
         }
+        let Ok(index) = u32::try_from(triangles.len()) else {
+            return;
+        };
+        let placed = AtlasTriangle {
+            texels: [a.2, b.2, c.2].map(|uv| uv + origin),
+            positions: [a.0, b.0, c.0],
+            normals: [a.1, b.1, c.1],
+            face_normal,
+        };
+        let mut used = false;
         let last = rect.size as i64 - 1;
         let clamp = |v: f32| (v.floor() as i64).clamp(0, last) as u32;
         for y in clamp(min.y)..=clamp(max.y) {
@@ -117,24 +231,19 @@ pub(super) fn rasterize(
                 let Some(sample) = samples.get_mut(slot) else {
                     continue;
                 };
-                if sample.is_some_and(|existing| existing.distance <= distance) {
-                    continue;
-                }
-                let shading = (a.1 * weights.x + b.1 * weights.y + c.1 * weights.z)
-                    .try_normalize()
-                    .unwrap_or(face_normal);
-                let geometric_normal = if face_normal.dot(shading) < 0.0 {
-                    -face_normal
-                } else {
-                    face_normal
-                };
-                *sample = Some(TexelSample {
-                    position: a.0 * weights.x + b.0 * weights.y + c.0 * weights.z,
-                    normal: shading,
-                    geometric_normal,
-                    distance,
+                used = true;
+                let sample = sample.get_or_insert(TexelSample {
+                    centre: placed.point(weights),
+                    triangles: [NO_TRIANGLE; TEXEL_TRIANGLES],
+                    distances: [f32::INFINITY; TEXEL_TRIANGLES],
                 });
+                if sample.insert(index, distance) {
+                    sample.centre = placed.point(weights);
+                }
             }
+        }
+        if used {
+            triangles.push(placed);
         }
     }
 }

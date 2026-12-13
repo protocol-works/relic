@@ -29,6 +29,28 @@ use super::{
 /// Bases of the low-discrepancy dimensions; later dimensions are hashed.
 const HALTON_BASES: [u32; 4] = [2, 3, 5, 7];
 
+/// Steps of the R2 sequence (the inverse powers of the plastic number), which spreads any number
+/// of points evenly over a square.
+const R2_STEPS: Vec2 = Vec2::new(0.754_877_7, 0.569_840_3);
+
+/// Hash channel of the shift that places a texel's footprint points, clear of the dimensions
+/// [`Sampler::next`] uses.
+const FOOTPRINT_CHANNEL: i32 = 0x200;
+
+/// Paths that start from each point of a texel's footprint. Together they also decide whether
+/// the point is buried inside a mesh.
+const PATHS_PER_POINT: u32 = 4;
+
+/// A point of a surface that paths leave from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SurfacePoint {
+    pub(super) position: Vec3,
+    /// Interpolated shading normal.
+    pub(super) normal: Vec3,
+    /// Face normal on the side of the shading normal: the side rays leave from.
+    pub(super) geometric_normal: Vec3,
+}
+
 /// Deterministic random numbers for one sample of one texel or probe face.
 #[derive(Clone, Copy)]
 pub(super) struct Sampler {
@@ -56,6 +78,22 @@ impl Sampler {
             seed: (seed & 0x3ff) as i32 * 97,
             sample,
         }
+    }
+
+    /// Where point `index` of a texel's `count` footprint points sits, `0.0..1.0` across the
+    /// texel on each axis: the centre for a single point, else an R2 sequence shifted by a
+    /// random amount per texel, so neighbouring texels do not repeat one pattern.
+    pub(super) fn footprint_offset(&self, index: u32, count: u32) -> Vec2 {
+        if count <= 1 {
+            return Vec2::splat(0.5);
+        }
+        let channel = self.seed + FOOTPRINT_CHANNEL;
+        let shift = Vec2::new(
+            hash(self.scramble, channel),
+            hash(self.scramble, channel + 1),
+        );
+        let point = shift + R2_STEPS * index as f32;
+        Vec2::new(fract(point.x), fract(point.y))
     }
 
     /// A number in `0.0..1.0` for dimension `dim` of this sample.
@@ -481,71 +519,106 @@ impl BakeWorld {
         )
     }
 
-    /// Light received at `position` by a surface facing `normal`, in lightmap units, averaged
-    /// over `paths` paths of up to `bounces` diffuse bounces each. `geometric_normal` is the
-    /// side rays leave from, and `sampler` gives the random numbers of each path.
+    /// Light received by a surface at `centre`, in lightmap units, averaged over `paths` paths
+    /// of up to `bounces` diffuse bounces each; `sampler` gives the random numbers of each path.
     ///
-    /// Returns the light and how many paths began by meeting the back of a surface, which
-    /// marks a point buried inside a mesh.
+    /// Without a `footprint`, every path leaves from `centre`. With one, the paths are spread
+    /// over [`PATHS_PER_POINT`]-path points that `footprint` places on the surface for offsets
+    /// `0.0..1.0` across a texel, so the texel holds the average light over its area: a shadow
+    /// edge that crosses it leaves it partly lit.
+    ///
+    /// A point most of whose paths begin by meeting the back of a surface is buried inside a
+    /// mesh, and is left out of the average. Returns the light and how many paths left from
+    /// buried points; when every point is buried, the light is their average all the same.
     pub(super) fn receive(
         &self,
-        position: Vec3,
-        normal: Vec3,
-        geometric_normal: Vec3,
+        centre: SurfacePoint,
+        footprint: Option<&dyn Fn(Vec2) -> SurfacePoint>,
         bounces: u32,
         paths: u32,
         sampler: impl Fn(u32) -> Sampler,
     ) -> (Vec3, u32) {
         let paths = paths.max(1);
-        let (mut sum, mut buried) = (Vec3::ZERO, 0u32);
-        for path in 0..paths {
-            let (light, behind) =
-                self.gather(position, normal, geometric_normal, bounces, &sampler(path));
-            sum += light;
-            buried += u32::from(behind);
-        }
-        let origin = position + geometric_normal * self.ray_offset;
-        let mut light = sum / paths as f32 + self.lamps(origin, normal);
-
-        // Area lights on the point itself: the exact unshadowed light, times the share of it
-        // that the paths' panel points found unblocked. Over all paths that ratio is steadier
-        // than a per-path estimate, and it is zero where every point in view is blocked. With
-        // only a few paths it is off in a penumbra, in either direction.
-        for panel in &self.rects {
-            let Some((form_factor, centre)) = panel_form_factor(panel, origin, normal) else {
-                continue;
-            };
-            let (mut seen, mut total) = (0.0f32, 0.0f32);
-            for path in 0..paths {
-                let (share, blocked) = self.panel_sample(panel, origin, normal, &sampler(path), 2);
-                total += share;
-                if !blocked {
-                    seen += share;
+        let points = footprint.map_or(1, |_| paths.div_ceil(PATHS_PER_POINT));
+        let per_point = paths.div_ceil(points);
+        let centre_origin = centre.position + centre.geometric_normal * self.ray_offset;
+        // Area lights on the point itself: the exact unshadowed light at the centre, times the
+        // share of it that the paths' panel points found unblocked. Over all paths that ratio is
+        // steadier than a per-path estimate, and it is zero where every point in view is
+        // blocked. With only a few paths it is off in a penumbra, in either direction.
+        let panels: Vec<Option<(f32, Vec3)>> = self
+            .rects
+            .iter()
+            .map(|panel| panel_form_factor(panel, centre_origin, centre.normal))
+            .collect();
+        let shift = sampler(0);
+        let mut kept = Gathered::new(panels.len());
+        let mut buried = Gathered::new(panels.len());
+        let mut point_light = Gathered::new(panels.len());
+        for point_index in 0..points {
+            let first = point_index * per_point;
+            let paths_here = first..(first + per_point).min(paths);
+            let point = footprint.map_or(centre, |place| {
+                place(shift.footprint_offset(point_index, points))
+            });
+            let origin = point.position + point.geometric_normal * self.ray_offset;
+            point_light.clear();
+            let mut behind = 0;
+            for path in paths_here.clone() {
+                let sampler = sampler(path);
+                let (light, back) = self.gather(origin, point.normal, bounces, &sampler);
+                point_light.light += light;
+                behind += u32::from(back);
+                for (panel, (factor, seen)) in self
+                    .rects
+                    .iter()
+                    .zip(panels.iter().zip(&mut point_light.panels))
+                {
+                    if factor.is_some() {
+                        let (share, blocked) =
+                            self.panel_sample(panel, origin, point.normal, &sampler, 2);
+                        seen.1 += share;
+                        if !blocked {
+                            seen.0 += share;
+                        }
+                    }
                 }
             }
+            point_light.paths = paths_here.len() as u32;
+            point_light.light += self.lamps(origin, point.normal) * point_light.paths as f32;
+            if behind * 2 > point_light.paths {
+                buried.add(&point_light);
+            } else {
+                kept.add(&point_light);
+            }
+        }
+        let buried_paths = buried.paths;
+        if kept.paths == 0 {
+            kept = buried;
+        }
+        let mut light = kept.light / kept.paths.max(1) as f32;
+        for ((panel, factor), (seen, total)) in self.rects.iter().zip(&panels).zip(&kept.panels) {
+            let Some((form_factor, visible_centre)) = factor else {
+                continue;
+            };
             // No point landed above the horizon: the centre of the visible part decides.
-            let visible = if total > 0.0 {
+            let visible = if *total > 0.0 {
                 seen / total
-            } else if self.centre_hidden(origin, centre) {
+            } else if self.centre_hidden(centre_origin, *visible_centre) {
                 0.0
             } else {
                 1.0
             };
             light += Vec3::from(panel.color) * (panel.intensity * form_factor * visible);
         }
-        (light, buried)
+        (light, buried_paths)
     }
 
-    /// One path of [`Self::receive`], without the lights that shine straight on the point.
-    fn gather(
-        &self,
-        position: Vec3,
-        normal: Vec3,
-        geometric_normal: Vec3,
-        bounces: u32,
-        sampler: &Sampler,
-    ) -> (Vec3, bool) {
-        let mut origin = position + geometric_normal * self.ray_offset;
+    /// One path of [`Self::receive`] from `origin` (already lifted off the surface) on a surface
+    /// facing `normal`, without the lights that shine straight on the point. Also returns
+    /// whether its first ray met the back of a surface.
+    fn gather(&self, origin: Vec3, normal: Vec3, bounces: u32, sampler: &Sampler) -> (Vec3, bool) {
+        let mut origin = origin;
         let mut facing = normal;
         let mut throughput = Vec3::ONE;
         // Sampler dimensions come in fours per path vertex: two for the direction leaving it,
@@ -580,6 +653,40 @@ impl BakeWorld {
                     + self.bounce_panels(origin, facing, sampler, dim + 6));
         }
         (total, false)
+    }
+}
+
+/// Light gathered by some of the paths of [`BakeWorld::receive`].
+struct Gathered {
+    /// Summed over the paths, not yet averaged.
+    light: Vec3,
+    paths: u32,
+    /// `(unblocked, total)` light that the paths' sampled points of each area light carry.
+    panels: Vec<(f32, f32)>,
+}
+
+impl Gathered {
+    fn new(panels: usize) -> Self {
+        Self {
+            light: Vec3::ZERO,
+            paths: 0,
+            panels: vec![(0.0, 0.0); panels],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.light = Vec3::ZERO;
+        self.paths = 0;
+        self.panels.fill((0.0, 0.0));
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.light += other.light;
+        self.paths += other.paths;
+        for (sum, part) in self.panels.iter_mut().zip(&other.panels) {
+            sum.0 += part.0;
+            sum.1 += part.1;
+        }
     }
 }
 

@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::util::DeviceExt;
 
 use relic_core::{
-    CompressedFormat, MAX_ANISOTROPY, TextureFilter, TextureWrap, full_mip_level_count, mip_extent,
+    CompressedFormat, LightmapFilter, MAX_ANISOTROPY, TextureFilter, TextureWrap,
+    full_mip_level_count, mip_extent,
 };
 
 mod compressed;
@@ -656,20 +657,22 @@ impl AsRef<wgpu::BindGroup> for MaterialBindGroup {
 /// `@group(1)` binding of the lightmap texture.
 pub(crate) const LIGHTMAP_BINDING: u32 = 6;
 /// `@group(1)` binding of the lightmap uniform (`x` = intensity, `y` = `1.0` when a lightmap is
-/// bound).
+/// bound, `z` = `1.0` for [`LightmapFilter::Bicubic`]).
 pub(crate) const LIGHTMAP_PARAMS_BINDING: u32 = 7;
 /// `@group(1)` binding of the lightmap's sampler.
 pub(crate) const LIGHTMAP_SAMPLER_BINDING: u32 = 8;
 
-/// The uniform a lightmap's intensity is read from. One belongs to each `@group(1)` bind group
-/// that binds a lightmap, so its intensity can change without rebuilding the bind group.
+/// The uniform a lightmap's intensity and [`LightmapFilter`] are read from. One belongs to each
+/// `@group(1)` bind group that binds a lightmap, so either can change without rebuilding the
+/// bind group.
 #[derive(Debug)]
 pub struct LightmapParams {
     buffer: wgpu::Buffer,
 }
 
 impl LightmapParams {
-    /// Allocates the uniform at `intensity` (see [`Self::set_intensity`]).
+    /// Allocates the uniform at `intensity` (see [`Self::set_intensity`]), read through the
+    /// texture's own filter ([`LightmapFilter::Texture`]).
     pub fn new(device: &wgpu::Device, intensity: f32) -> Self {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-lightmap-params"),
@@ -694,11 +697,18 @@ impl LightmapParams {
     /// which switches the lightmap off. The mesh still counts as lightmapped, so it does not
     /// fall back to the scene's irradiance volume.
     pub fn set_intensity(&self, queue: &wgpu::Queue, intensity: f32) {
-        queue.write_buffer(
-            &self.buffer,
-            0,
-            bytemuck::cast_slice(&Self::contents(intensity)),
-        );
+        let [intensity, ..] = Self::contents(intensity);
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&intensity));
+    }
+
+    /// Sets how the lightmap is read between its texels. [`LightmapFilter::Bicubic`] assumes
+    /// the bound sampler filters linearly.
+    pub fn set_filter(&self, queue: &wgpu::Queue, filter: LightmapFilter) {
+        let bicubic = match filter {
+            LightmapFilter::Texture => 0.0_f32,
+            LightmapFilter::Bicubic => 1.0,
+        };
+        queue.write_buffer(&self.buffer, 8, bytemuck::bytes_of(&bicubic));
     }
 
     fn contents(intensity: f32) -> [f32; 4] {
@@ -758,7 +768,7 @@ pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayout
 /// * `binding 4`: emissive `texture_2d<f32>` (default [`Self::white_linear`] → `vec3(1.0)`)
 /// * `binding 5`: ambient occlusion `texture_2d<f32>` (default [`Self::white_linear`] → `sample.r == 1.0`)
 /// * `binding 6`: lightmap `texture_2d<f32>` (default [`Self::white_linear`], unused when no lightmap is bound)
-/// * `binding 7`: lightmap uniform `vec4<f32>`: `x` intensity, `y` `1.0` when a lightmap is bound
+/// * `binding 7`: lightmap uniform `vec4<f32>`: `x` intensity, `y` `1.0` when a lightmap is bound, `z` `1.0` to read it bicubically
 ///   (default all zero)
 /// * `binding 8`: filtering [`wgpu::Sampler`] of the lightmap
 #[derive(Debug)]
