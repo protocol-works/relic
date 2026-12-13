@@ -7,6 +7,7 @@
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
 mod area_lights;
+mod baked_light;
 mod batching;
 mod camera_rigs;
 mod geometry;
@@ -27,6 +28,7 @@ use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene};
 use crate::perf::CameraPreset;
 
 pub use area_lights::AreaLights;
+pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use geometry::ProceduralGeometry;
@@ -107,6 +109,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: LightShaftHall::INFO,
         build: || Box::new(LightShaftHall::new()),
+    },
+    FeatureEntry {
+        info: BakedLight::INFO,
+        build: || Box::new(BakedLight::new()),
     },
 ];
 

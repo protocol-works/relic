@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only when called. Only opaque, shadow-casting `Mesh` nodes block and bounce light.
 - `relic-render` example `lightmap_bake`: a room with runtime lights, then with the baked
   atlas and volume alone.
+- Feature scene `baked-light` in `demo` and `rune-embed`: the same room, switched between
+  runtime lights and a bake made on the spot.
 
 ### Added — WebP Decoding (`relic-image` `webp` Feature)
 
