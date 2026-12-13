@@ -28,7 +28,7 @@ flowchart LR
 | --- | --- | --- |
 | `relic-core` | The scene (`Scene`, `SceneGraph`, `SceneHost` / `Cx3d`), cameras, geometry, curves, fonts and text, materials, textures, lights, animation, raycasting and BVH, frustum culling, gizmos, and file formats (glTF, OBJ, PLY, splats, HDR, a small PNG codec) | depend on a GPU, windowing or UI crate |
 | `relic-physics` | `PhysicsWorld` (bodies, shapes, joints, queries), damped springs, `SpringCamera`, and the map, arcball and fly rigs | depend on a GPU crate, read a clock, or use global RNG: `dt` is always an argument |
-| `relic-image` | PNG, JPEG and KTX2 decoding into `Texture2D` | depend on a GPU crate |
+| `relic-image` | PNG, JPEG, KTX2 and WebP decoding into `Texture2D` | depend on a GPU crate |
 | `relic-render` | `GpuContext`, `Renderer`, the render passes, `EffectComposer`, `EmbeddedViewport` and `ViewportPool`, and behind `compute` the GPU particle and cloth systems | request optional `wgpu::Features` by default, use storage buffers in the default build, use push constants, or call backend-specific APIs |
 | `relic` | Re-exports and `prelude` | contain logic |
 | `relic-rune` | The Rune bridge: `RelicCompositor`, `Scene3d` / `Canvas3d` elements, viewport slots, anchor pins | be depended on by the crates above |

@@ -1,8 +1,8 @@
 //! # relic-image
 //!
 //! GPU-free image decoding for [Relic](https://github.com/protocol-works/relic): turns encoded
-//! **PNG** and **JPEG** files, and with the `ktx2` feature **KTX2** texture containers, into
-//! [`relic_core::Texture2D`] values.
+//! **PNG** and **JPEG** files, and with the `ktx2` and `webp` features **KTX2** texture containers
+//! and **WebP** files, into [`relic_core::Texture2D`] values.
 //!
 //! `relic-core` depends only on `glam`. It reads non-interlaced PNGs itself and leaves every
 //! other compressed image format to a caller-supplied [`relic_core::ImageDecoder`]. This crate is
@@ -44,6 +44,12 @@
 //! Cube maps, arrays, 3D textures, HDR formats, and Basis Universal payloads return
 //! [`ImageError::Unsupported`].
 //!
+//! ## WebP (`webp` feature)
+//!
+//! `decode_webp` reads lossy and lossless WebP files, with or without alpha, into RGBA8 flagged as
+//! sRGB color like PNG and JPEG. Animations return [`ImageError::Unsupported`], and an embedded
+//! ICC profile or EXIF orientation is ignored.
+//!
 //! ## Safety and untrusted input
 //!
 //! * `#![forbid(unsafe_code)]`, like every Relic crate. PNG uses the `png` crate and JPEG uses
@@ -51,9 +57,10 @@
 //!   `unsafe` in their own code.
 //!   The KTX2 container is parsed by this crate; its block and stream decoders (`bcdec_rs`,
 //!   `astc-decode`, `miniz_oxide`, `ruzstd`) are safe Rust except for `ruzstd`'s output buffers.
+//!   WebP uses `image-webp`, which forbids `unsafe` in its own code.
 //! * Malformed, truncated, or unsupported files return [`ImageError`]. A JPEG counts as
 //!   truncated when its scans are not followed by an end-of-image marker; a PNG when its data
-//!   ends early.
+//!   ends early; a WebP when it is shorter than its RIFF header declares.
 //! * Decoding is meant never to panic, and fuzzing tens of millions of damaged files found no
 //!   input that does. The two panics found inside the underlying crates are avoided: PNG
 //!   palettes are expanded here, and the JPEG layouts that `zune-jpeg` mishandles are refused
@@ -64,7 +71,9 @@
 //!   declares, not the size of the file: a few kilobytes of PNG or JPEG can validly describe an
 //!   `8192 × 8192` image. Peak memory while decoding is about two to three times the decoded
 //!   RGBA8 size (the decoder's buffer, the RGBA8 copy, and the texture's own storage), so up to
-//!   about `700 MiB` at the default cap. Lower the cap for untrusted files.
+//!   about `700 MiB` at the default cap. Lower the cap for untrusted files. A WebP is refused
+//!   when its bitstream's own frame size is over the cap or differs from the canvas size the file
+//!   declares, because the decoder sizes its working memory from the bitstream.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -77,6 +86,8 @@ mod jpeg;
 #[cfg(feature = "ktx2")]
 mod ktx2;
 mod png;
+#[cfg(feature = "webp")]
+mod webp;
 
 /// Default [`DecodeLimits::max_pixels`]: `67,108,864` pixels (an `8192 × 8192` image, `256 MiB` of
 /// decoded RGBA8; see the crate docs for the peak while decoding).
@@ -98,6 +109,8 @@ pub enum ImageFormat {
     Jpeg,
     /// Khronos KTX 2.0 texture container (`image/ktx2`). Decoding requires the `ktx2` feature.
     Ktx2,
+    /// WebP (`image/webp`), lossy or lossless. Decoding requires the `webp` feature.
+    WebP,
 }
 
 impl ImageFormat {
@@ -109,6 +122,8 @@ impl ImageFormat {
             Some(Self::Jpeg)
         } else if bytes.starts_with(&KTX2_MAGIC) {
             Some(Self::Ktx2)
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            Some(Self::WebP)
         } else {
             None
         }
@@ -124,6 +139,8 @@ impl ImageFormat {
             Some(Self::Jpeg)
         } else if mime.eq_ignore_ascii_case("image/ktx2") {
             Some(Self::Ktx2)
+        } else if mime.eq_ignore_ascii_case("image/webp") {
+            Some(Self::WebP)
         } else {
             None
         }
@@ -135,6 +152,7 @@ impl ImageFormat {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Ktx2 => "image/ktx2",
+            Self::WebP => "image/webp",
         }
     }
 }
@@ -197,9 +215,11 @@ pub enum ImageError {
     Jpeg(String),
     /// The KTX2 container is malformed or truncated.
     Ktx2(String),
+    /// The WebP file is malformed or truncated.
+    WebP(String),
     /// The file is well-formed but uses something this build does not decode: a KTX2 layout or
-    /// pixel format outside the supported set, or a format whose cargo feature is disabled. The
-    /// string names what was unsupported.
+    /// pixel format outside the supported set, an animated WebP, or a format whose cargo feature
+    /// is disabled. The string names what was unsupported.
     Unsupported(String),
     /// The image declares a zero width or height.
     EmptyImage,
@@ -221,6 +241,7 @@ impl fmt::Display for ImageError {
             Self::Png(e) => write!(f, "invalid PNG: {e}"),
             Self::Jpeg(e) => write!(f, "invalid JPEG: {e}"),
             Self::Ktx2(e) => write!(f, "invalid KTX2: {e}"),
+            Self::WebP(e) => write!(f, "invalid WebP: {e}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::EmptyImage => write!(f, "image has zero width or height"),
             Self::TooLarge {
@@ -314,6 +335,32 @@ pub fn decode_ktx2_with_limits(
     ktx2::decode(bytes, limits)
 }
 
+/// Decodes a lossy or lossless WebP file into an sRGB RGBA8 [`Texture2D`] with
+/// [`DecodeLimits::default`].
+///
+/// Files without an alpha channel decode with alpha `255`. An embedded ICC profile and the EXIF
+/// orientation are ignored, and so are bytes after the end its RIFF header declares.
+///
+/// Rejected:
+///
+/// * Animations, with [`ImageError::Unsupported`].
+/// * Files shorter than their RIFF header declares (truncated files), with [`ImageError::WebP`].
+/// * Files whose bitstream declares a different size than their canvas, with
+///   [`ImageError::WebP`].
+#[cfg(feature = "webp")]
+pub fn decode_webp(bytes: &[u8]) -> Result<Texture2D, ImageError> {
+    decode_webp_with_limits(bytes, DecodeLimits::default())
+}
+
+/// Decodes a WebP file like [`decode_webp`] under explicit [`DecodeLimits`].
+#[cfg(feature = "webp")]
+pub fn decode_webp_with_limits(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<Texture2D, ImageError> {
+    webp::decode(bytes, limits)
+}
+
 /// Decodes `bytes` as `format`.
 fn decode_as(
     format: ImageFormat,
@@ -329,11 +376,17 @@ fn decode_as(
         ImageFormat::Ktx2 => Err(ImageError::Unsupported(String::from(
             "KTX2 decoding (enable the `ktx2` cargo feature of relic-image)",
         ))),
+        #[cfg(feature = "webp")]
+        ImageFormat::WebP => webp::decode(bytes, limits),
+        #[cfg(not(feature = "webp"))]
+        ImageFormat::WebP => Err(ImageError::Unsupported(String::from(
+            "WebP decoding (enable the `webp` cargo feature of relic-image)",
+        ))),
     }
 }
 
-/// Decodes a PNG, JPEG, or (with the `ktx2` feature) KTX2 file, identified by its magic bytes,
-/// with [`DecodeLimits::default`].
+/// Decodes a PNG, JPEG, (with the `ktx2` feature) KTX2, or (with the `webp` feature) WebP file,
+/// identified by its magic bytes, with [`DecodeLimits::default`].
 pub fn decode_image(bytes: &[u8]) -> Result<Texture2D, ImageError> {
     decode_image_with_limits(bytes, DecodeLimits::default())
 }
@@ -389,6 +442,10 @@ pub trait Texture2DImageExt: Sized {
     #[cfg(feature = "ktx2")]
     fn from_ktx2_bytes(bytes: &[u8]) -> Result<Self, ImageError>;
 
+    /// Decodes a WebP file (see [`decode_webp`]).
+    #[cfg(feature = "webp")]
+    fn from_webp_bytes(bytes: &[u8]) -> Result<Self, ImageError>;
+
     /// Decodes an image file identified by its magic bytes (see [`decode_image`]).
     fn from_image_bytes(bytes: &[u8]) -> Result<Self, ImageError>;
 }
@@ -405,6 +462,11 @@ impl Texture2DImageExt for Texture2D {
     #[cfg(feature = "ktx2")]
     fn from_ktx2_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
         decode_ktx2(bytes)
+    }
+
+    #[cfg(feature = "webp")]
+    fn from_webp_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
+        decode_webp(bytes)
     }
 
     fn from_image_bytes(bytes: &[u8]) -> Result<Self, ImageError> {

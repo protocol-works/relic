@@ -349,6 +349,8 @@ pub mod prelude {
     };
     #[cfg(feature = "ktx2")]
     pub use relic_image::decode_ktx2;
+    #[cfg(feature = "webp")]
+    pub use relic_image::decode_webp;
     #[cfg(feature = "image")]
     pub use relic_image::{
         DecodeLimits, ImageError, ImageFormat, Texture2DImageExt, decode_image, image_decoder,
