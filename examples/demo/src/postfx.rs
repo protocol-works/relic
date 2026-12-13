@@ -16,9 +16,28 @@ pub(crate) struct LazyFx {
     pub(crate) smaa: bool,
     /// `--bokeh FOCUS_DISTANCE`
     pub(crate) bokeh_focus: Option<f32>,
+    /// `--film-grain`
+    pub(crate) film_grain: bool,
+    /// `--vignette`
+    pub(crate) vignette: bool,
 }
 
 impl LazyFx {
+    /// Turns on the effect named by a value-less command-line `switch`. Returns `false` when
+    /// the switch names no effect.
+    pub(crate) fn set_switch(&mut self, switch: &str) -> bool {
+        let effect = match switch {
+            "--contact-shadows" => &mut self.contact_shadows,
+            "--ssr" => &mut self.ssr,
+            "--smaa" => &mut self.smaa,
+            "--film-grain" => &mut self.film_grain,
+            "--vignette" => &mut self.vignette,
+            _ => return false,
+        };
+        *effect = true;
+        true
+    }
+
     /// Enables the requested effects on top of a scene preset.
     pub(crate) fn apply(self, mut config: PostProcessConfig) -> PostProcessConfig {
         if self.contact_shadows {
@@ -38,6 +57,12 @@ impl LazyFx {
                     .with_focal_length(85.0)
                     .with_max_blur(0.02),
             );
+        }
+        if self.film_grain {
+            config = config.with_film_grain(FilmGrainConfig::new());
+        }
+        if self.vignette {
+            config = config.with_vignette(VignetteConfig::new());
         }
         config
     }

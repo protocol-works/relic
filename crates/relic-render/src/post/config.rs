@@ -3,6 +3,7 @@
 
 use super::bokeh::BokehConfig;
 use super::contact::ContactShadowConfig;
+use super::film::{FilmGrainConfig, VignetteConfig};
 use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
@@ -320,6 +321,10 @@ pub struct PostProcessConfig {
     /// SMAA 1× morphological anti-aliasing (`enabled = false` by default; replaces FXAA when
     /// enabled).
     pub smaa: SmaaConfig,
+    /// Film grain added after tone mapping (`enabled = false` by default).
+    pub film_grain: FilmGrainConfig,
+    /// Vignette applied after tone mapping (`enabled = false` by default).
+    pub vignette: VignetteConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -356,6 +361,8 @@ impl PostProcessConfig {
             light_shafts: LightShaftConfig::disabled(),
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
+            film_grain: FilmGrainConfig::disabled(),
+            vignette: VignetteConfig::disabled(),
         }
     }
 
@@ -476,6 +483,22 @@ impl PostProcessConfig {
     #[must_use]
     pub const fn with_smaa(mut self, smaa: SmaaConfig) -> Self {
         self.smaa = smaa;
+        self
+    }
+
+    /// Replaces the [`FilmGrainConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_film_grain(mut self, film_grain: FilmGrainConfig) -> Self {
+        self.film_grain = film_grain;
+        self
+    }
+
+    /// Replaces the [`VignetteConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_vignette(mut self, vignette: VignetteConfig) -> Self {
+        self.vignette = vignette;
         self
     }
 }

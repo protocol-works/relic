@@ -366,12 +366,12 @@ pub mod prelude {
     pub use relic_render::{
         BOKEH_SENSOR_HEIGHT_M, BlitPass, BlitSource, BloomConfig, BokehConfig, CameraBinding,
         ContactShadowConfig, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEFAULT_SHADOW_BIAS,
-        DEPTH_FORMAT, DefaultTextures, DummyIbl, EffectComposer, EmbeddedViewport, GpuBlendMode,
-        GpuContext, GpuContextOptions, GpuFilterMode, GpuLight, GpuShadowSlot, GpuSkinVertex,
-        GpuTexture2D, GpuTextureDesc, GpuVatCarrierVertex, GpuWrapMode, IBL_BRDF_LUT_SIZE,
-        IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE, IblCache, IblEnvironment,
-        InstanceData, InstancedMeshPass, LightShaftConfig, LightShaftLights, LightShaftSources,
-        Lighting, LineBlend, LinePass, LineUniforms, LineVertex, MAX_BLOOM_MIPS,
+        DEPTH_FORMAT, DefaultTextures, DummyIbl, EffectComposer, EmbeddedViewport, FilmGrainConfig,
+        GpuBlendMode, GpuContext, GpuContextOptions, GpuFilterMode, GpuLight, GpuShadowSlot,
+        GpuSkinVertex, GpuTexture2D, GpuTextureDesc, GpuVatCarrierVertex, GpuWrapMode,
+        IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE, IblCache,
+        IblEnvironment, InstanceData, InstancedMeshPass, LightShaftConfig, LightShaftLights,
+        LightShaftSources, Lighting, LineBlend, LinePass, LineUniforms, LineVertex, MAX_BLOOM_MIPS,
         MAX_CONTACT_SHADOW_STEPS, MAX_GPU_JOINTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
         MAX_LIGHTS, MAX_SHADOW_MAPS, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MaterialBindGroup,
         MeshPipelineKey, MipGenerator, OUTLINE_MASK_FORMAT, OffscreenTarget, OutlineConfig,
@@ -384,9 +384,9 @@ pub mod prelude {
         SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, SsrConfig, SsrSurfacePipeline,
         TEXTURE_COMPRESSION_FEATURES, TRANSMISSION_GRAB_MIPS, TargetFormats, ToneMapping,
         TransmissionGrabChain, VatCarrierKey, VatMeshPass, VatUniforms, ViewportPool,
-        csm_directional_matrices, directional_shadow_matrix, point_light_shadow_matrices,
-        push_polyline_ribbon, push_ribbon, push_transformed_segments, spot_shadow_matrix,
-        supported_texture_compression, supports_compressed_format,
+        VignetteConfig, csm_directional_matrices, directional_shadow_matrix,
+        point_light_shadow_matrices, push_polyline_ribbon, push_ribbon, push_transformed_segments,
+        spot_shadow_matrix, supported_texture_compression, supports_compressed_format,
     };
     #[cfg(feature = "compute")]
     pub use relic_render::{
