@@ -21,10 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   map, or its background colour, at no extra view. `WaterSurface::lake()` and
   `WaterSurface::stream(flow)` are starting points, and `with_normal_map` replaces the built-in
   `ripple_normal_map`.
-- Seeing through the water needs a frame drawn into a full target (`Renderer::render`,
-  `encode_into`, the viewports): render targets, mirrors, probes and frames drawn into a pass
-  the application began show it as an opaque surface in its deep colour. Water is lit by the
-  scene's first directional light and its ambient light, and receives no shadows.
+- Seeing through the water needs a frame drawn into a full target; other views draw it as an
+  opaque surface in its deep colour (see `Water`).
 - `relic-render` example `water`: a pond as a mirror, as water at two times, and as a stream.
 
 ### Added — Thin-Surface Translucency

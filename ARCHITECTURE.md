@@ -84,9 +84,9 @@ read back:
 - a visible `Water` that asks for a planar reflection draws the scene mirrored in its plane.
 
 A `RefreshPolicy` sets how often each is redrawn, and its GPU state is released when the view leaves
-the scene or goes unused. Offscreen views shade without light culling, draw no mirrors, and draw water as an opaque surface. A target
-sees itself as black and other targets as last drawn, so targets that film each other trail by a
-frame instead of recursing.
+the scene or goes unused. Offscreen views shade without light culling, draw no mirrors, and draw
+water as an opaque surface (see `Water`). A target sees itself as black and other targets as last
+drawn, so targets that film each other trail by a frame instead of recursing.
 
 The frame then records four phases:
 

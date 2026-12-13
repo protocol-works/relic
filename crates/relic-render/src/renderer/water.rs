@@ -1,10 +1,6 @@
 //! Water surfaces of a frame ([`relic_core::Water`]): which are in view, the mirrored views
-//! some of them reflect, and the copy of the scene behind them.
-//!
-//! The main view of a frame drawn into a full target shows the opaque scene through the water
-//! and fades the water out along its shoreline. Other views (render targets, mirrors, probes,
-//! and frames drawn into a pass the application began) draw it as an opaque surface in its deep
-//! colour, reflecting the environment.
+//! some of them reflect, and the copy of the scene behind them. Which views show the scene
+//! through the water is described on [`relic_core::Water`].
 
 use std::collections::HashMap;
 

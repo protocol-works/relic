@@ -110,7 +110,8 @@ pub struct WaterSurface {
     pub roughness: f32,
     /// Whether the water reflects the scene itself, drawn once more from the mirrored camera
     /// like a [`crate::Reflector`]. Without it the water reflects the scene's environment map,
-    /// or its background colour, which costs no extra view.
+    /// or its background colour, which costs no extra view. The renderer draws a few such views
+    /// per frame (`relic_render::MAX_WATER_REFLECTIONS`); further waters reflect the environment.
     pub planar_reflection: bool,
     /// Resolution of the planar reflection relative to the main view (`0.05..=1.0`).
     pub resolution_scale: f32,
@@ -258,10 +259,12 @@ impl WaterSurface {
 
 /// A rectangle of water on its local `XZ` plane, seen from its `+Y` side.
 ///
-/// Add it with [`crate::Scene::add_water`]. The renderer draws it after the opaque scene, so it
-/// can show the ground under it; it is unlit apart from the scene's first directional light and
-/// ambient light, receives no shadows, and is not drawn into render targets, reflection probes
-/// or mirrors.
+/// Add it with [`crate::Scene::add_water`]. The renderer draws it after the opaque scene. In a
+/// frame drawn into a full target (`Renderer::render`, `encode_into`, the viewports) it shows
+/// that scene through its body and fades out along its shore. Render targets, reflection
+/// probes, mirrors and frames drawn into a pass the application began have no copy of the
+/// scene, and draw it as an opaque surface in its deep colour. It is lit only by the scene's
+/// first directional light and its ambient light, and receives no shadows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Water {
     /// Optional debug label.
