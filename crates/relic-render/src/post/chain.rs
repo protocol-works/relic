@@ -95,8 +95,8 @@ impl EffectComposer {
     /// ([`super::LightShaftConfig`]) march through, or `None` when no light casts a shadow.
     ///
     /// [`crate::Renderer`] calls this each frame after the scene's shadow maps are rendered. The
-    /// sources stay in use until replaced, and the atlas must hold the shadow maps of the frame
-    /// being post-processed.
+    /// next [`Self::encode_post`] uses the sources and drops them, so set them again for every
+    /// frame; the atlas must hold the shadow maps of the frame being post-processed.
     pub fn set_light_shaft_sources(&mut self, sources: Option<LightShaftSources>) {
         self.lazy.shaft_sources = sources;
     }
@@ -353,6 +353,9 @@ impl EffectComposer {
         camera: &Camera,
     ) {
         let mask = self.lazy.mask;
+        // The sources belong to this frame only: dropping them here keeps a composer that is no
+        // longer fed from holding the shadow atlas or marching another frame's lights.
+        let shaft_sources = self.lazy.shaft_sources.take();
         let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
             return;
         };
@@ -384,7 +387,7 @@ impl EffectComposer {
             stage.encode(&cx, encoder, &self.config.ssr);
         }
         if mask & SHAFT_BIT != 0
-            && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &self.lazy.shaft_sources)
+            && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
         {
             stage.encode(&cx, encoder, &self.config.light_shafts, sources);
         }

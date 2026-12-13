@@ -1320,14 +1320,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "   └─ Same frame with 3 lights, 2 of them culled   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 few_ms.median, few_ms.mean, few_ms.p90
             );
-            let (shaft_scene, shaft_camera, _) = build_synthetic_128_light_pbr_scene(0);
-            let fx = pbr_bench_postfx().with_light_shafts(LightShaftConfig::new());
-            let (mut scene, camera) = (&shaft_scene, &shaft_camera);
-            let ms = bench_animated_frame(&gpu, &target, &mut scene, camera, true, fx, |_, _| {})?;
-            println!(
-                "      · 3 lights with light shafts (sun + spot)      : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
-                ms.median, ms.mean, ms.p90
-            );
+            // The same frame with the spot casting a shadow too, then with light shafts from both.
+            let (mut shaft_scene, shaft_camera, _) = build_synthetic_128_light_pbr_scene(0);
+            for spot in shaft_scene.spot_lights_mut() {
+                spot.cast_shadow = true;
+            }
+            for (label, fx) in [
+                ("Spot shadow on (shafts baseline) ", pbr_bench_postfx()),
+                (
+                    "Light shafts from sun + spot     ",
+                    pbr_bench_postfx().with_light_shafts(LightShaftConfig::new()),
+                ),
+            ] {
+                let (mut scene, camera) = (&shaft_scene, &shaft_camera);
+                let ms =
+                    bench_animated_frame(&gpu, &target, &mut scene, camera, true, fx, |_, _| {})?;
+                println!(
+                    "      · {label}            : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                    ms.median, ms.mean, ms.p90
+                );
+            }
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",

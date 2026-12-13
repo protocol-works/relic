@@ -5,8 +5,8 @@
 
 use relic_core::glam::{Quat, Vec3};
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry,
-    Scene, SpotLight, StandardMaterial,
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, OrthographicCamera,
+    PerspectiveCamera, PlaneGeometry, Scene, SpotLight, StandardMaterial,
 };
 use relic_render::{
     BokehConfig, ContactShadowConfig, EffectComposer, GpuContext, InstanceData, InstancedMeshPass,
@@ -787,6 +787,94 @@ fn light_shafts_add_nothing_when_the_light_casts_no_shadow() {
     assert!(!rig.composer.has_light_shaft_attachments());
     assert!(!rig.composer.has_lazy_stage_pipelines());
     assert_eq!(on.max_diff(&off), 0);
+}
+
+/// The shadow maps handed to the composer belong to one frame. A composer post-processed again
+/// without being fed must not march the previous frame's lights or keep the atlas alive.
+#[test]
+fn light_shaft_sources_are_used_for_one_frame_only() {
+    let Some(gpu) = gpu() else { return };
+    let (mut scene, cam) = slatted_roof();
+    scene.directional_light = DirectionalLight::new(Vec3::Y, 1.5).with_cast_shadow(true);
+    let mut rig = Rig::new(&gpu, 1);
+    rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+    assert!(rig.composer.has_light_shaft_attachments());
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    rig.composer
+        .encode_post(&gpu.device, &gpu.queue, &mut encoder, &cam, &rig.output);
+    gpu.queue.submit([encoder.finish()]);
+    assert!(
+        !rig.composer.has_light_shaft_attachments(),
+        "a frame without sources must not run the stage"
+    );
+}
+
+/// Shaft light is marched at half resolution and blurred, so it must be kept from spreading
+/// across a depth edge. A black panel stands just in front of the camera under a canopy that
+/// shades the haze before it, so the panel shows no shaft light of its own, while the haze
+/// beside it glows. Run with both projections, which linearize depth differently.
+#[test]
+fn light_shafts_do_not_bleed_onto_a_near_surface_across_its_edge() {
+    let Some(gpu) = gpu() else { return };
+    let eye = Vec3::new(0.0, 1.5, 6.0);
+    let aspect = W as f32 / H as f32;
+    let cameras = [
+        (
+            "perspective",
+            // The panel's edge at x = 0.1 lines up with the gap between the slats behind it.
+            0.1,
+            PerspectiveCamera::new(0.7, aspect, 0.1, 60.0)
+                .look_at(eye, UNDER_SLAT)
+                .into_camera(),
+        ),
+        (
+            "orthographic",
+            0.8,
+            OrthographicCamera::new(2.2, aspect, 0.1, 60.0)
+                .look_at(eye, UNDER_SLAT)
+                .into_camera(),
+        ),
+    ];
+    for (name, edge_x, cam) in cameras {
+        let (mut scene, _) = slatted_roof();
+        scene.directional_light = DirectionalLight::new(Vec3::Y, 1.5).with_cast_shadow(true);
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(3.0, 2.0, 0.1),
+                StandardMaterial::dielectric_hex(0x000000, 1.0),
+            )
+            .with_xyz(edge_x - 1.5, 1.5, 5.2),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(12.0, 0.1, 3.4),
+                StandardMaterial::ceramic(),
+            )
+            .with_xyz(0.0, 3.6, 5.5),
+        );
+        let mut rig = Rig::new(&gpu, 1);
+        let off = rig.render(&scene, &cam, bare());
+        let on = rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+
+        let [edge, y] = cam
+            .project_to_screen(Vec3::new(edge_x, 1.5, 5.25), W as f32, H as f32)
+            .expect("the panel edge is on screen");
+        let (edge, y) = (edge.round() as u32, y.round() as u32);
+        // Shaft light added three pixels inside the panel and four pixels outside it.
+        let inside = on.luma(edge - 3, y) - off.luma(edge - 3, y);
+        let outside = on.luma(edge + 4, y) - off.luma(edge + 4, y);
+        assert!(
+            outside > 40.0,
+            "{name}: haze beside the panel must glow: added {outside:.1}"
+        );
+        assert!(
+            inside.abs() < 3.0,
+            "{name}: the glow must stop at the panel edge: added {inside:.1} on the panel"
+        );
+    }
 }
 
 #[test]
