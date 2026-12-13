@@ -1441,6 +1441,34 @@ mod tests {
     }
 
     #[test]
+    fn a_translucent_material_packs_its_shares_into_the_skinned_volume_slot() {
+        let joints = [Mat4::IDENTITY];
+        let opaque =
+            SkinnedDrawUniforms::from_standard_material(&joints, &StandardMaterial::default());
+        assert!(opaque.extra_params[2] >= 0.0);
+        assert_eq!(&opaque.volume_iridescence[..3], &[0.0; 3]);
+
+        let leaf = StandardMaterial::default()
+            .with_translucency_linear(0.5, [1.0, 0.8, 0.2])
+            .with_iridescence(0.75, 1.3);
+        let packed = SkinnedDrawUniforms::from_standard_material(&joints, &leaf);
+        assert_eq!(packed.extra_params[2], TRANSLUCENT_THICKNESS);
+        assert_eq!(packed.volume_iridescence, [0.5, 0.4, 0.1, 0.75]);
+
+        // Refraction wins: glass keeps its thickness and absorption.
+        let glass = StandardMaterial::tinted_glass(0x2fd0a0, 0.5);
+        let refractive = SkinnedDrawUniforms::from_standard_material(
+            &joints,
+            &glass.with_translucency(0.5, 0xffffff),
+        );
+        assert_eq!(refractive.extra_params[2], 0.5);
+        assert_eq!(
+            refractive.volume_iridescence,
+            SkinnedDrawUniforms::from_standard_material(&joints, &glass).volume_iridescence
+        );
+    }
+
+    #[test]
     fn the_later_of_translucency_and_a_volume_builder_wins_on_a_skinned_mesh() {
         let plain = SkinnedDrawUniforms::new(&[Mat4::IDENTITY], [1.0; 3]);
         let glass = plain.with_transmission(1.0, 1.5, 0.5);

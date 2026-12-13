@@ -1,14 +1,17 @@
 //! Thin-surface translucency (`StandardMaterial::with_translucency`): a card lit from behind
 //! shows the light that crosses it, tinted, for directional and point lights and on instanced
 //! meshes; what stands between the light and the card still shadows it; and a card lit from
-//! the front reflects that much less.
+//! the front reflects that much less. Skinned and vertex-animated meshes are translucent too.
 //!
 //! Skips (passes) when no GPU adapter is available.
 
+use std::sync::Arc;
+
 use relic_core::glam::{Mat4, Vec3};
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, InstancedMesh, Mesh, OrthographicCamera,
-    PlaneGeometry, PointLight, Scene, StandardMaterial,
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, GeometryVideo, GeometryVideoConfig,
+    InstancedMesh, Mesh, OrthographicCamera, PlaneGeometry, PointLight, Scene, Skeleton,
+    SkinnedMesh, StandardMaterial, VatMesh,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -189,4 +192,100 @@ fn a_translucent_card_reflects_less_of_the_light_in_front_of_it() {
         leaf < 0.8 * opaque && leaf > 0.2 * opaque,
         "the light that crosses the card is not reflected as well: {leaf} vs {opaque}"
     );
+}
+
+/// The card as a skinned mesh bound to no joints.
+fn skinned_card(material: StandardMaterial) -> SkinnedMesh {
+    let data = PlaneGeometry::new(2.0, 2.0).to_mesh_data();
+    let count = data.vertices.len();
+    SkinnedMesh::new(
+        data,
+        vec![[0; 4]; count],
+        vec![[1.0, 0.0, 0.0, 0.0]; count],
+        Skeleton::new(Vec::new(), Vec::new()),
+        material,
+    )
+}
+
+/// The card as a two-frame vertex animation that holds it flat.
+fn vat_card(material: StandardMaterial) -> VatMesh {
+    let (cols, rows) = (4_u32, 4_u32);
+    let flat: Vec<Vec3> = (0..rows)
+        .flat_map(|r| (0..cols).map(move |c| (c as f32, r as f32)))
+        .map(|(c, r)| Vec3::new(c * 2.4 / 3.0 - 1.2, 0.0, r * 2.4 / 3.0 - 1.2))
+        .collect();
+    let video = GeometryVideo::encode(
+        cols,
+        rows,
+        &[flat.clone(), flat],
+        GeometryVideoConfig::new(),
+    )
+    .expect("encode the flat card");
+    VatMesh::new(Arc::new(video), material)
+}
+
+#[test]
+fn skinned_and_vertex_animated_cards_let_the_light_through_like_a_mesh() {
+    let Some(gpu) = gpu() else { return };
+    let opaque = white();
+    let leaf = white().with_translucency_linear(0.6, [1.0, 0.5, 0.0]);
+    let lit = |add: &dyn Fn(&mut Scene), light: DirectionalLight| {
+        let mut scene = dark_scene().with_directional_light(light);
+        add(&mut scene);
+        Frame::render(&gpu, &scene).at(0.0, 0.0)
+    };
+    // Ambient light only, which reaches the card's far side as well as its near one.
+    let ambient = |add: &dyn Fn(&mut Scene)| {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_ambient_light(AmbientLight::new(0xffffff, 1.0))
+            .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0));
+        scene.environment_intensity = 0.0;
+        add(&mut scene);
+        Frame::render(&gpu, &scene).at(0.0, 0.0)
+    };
+    let mesh_leaf = |scene: &mut Scene| {
+        scene.add(card(leaf));
+    };
+    let mesh_through = lit(&mesh_leaf, sun_below());
+    assert!(mesh_through[0] > 60.0, "got {mesh_through:?}");
+    let mesh_ambient = ambient(&mesh_leaf);
+
+    for (what, add) in [
+        (
+            "skinned",
+            &(|scene: &mut Scene, m: StandardMaterial| {
+                scene.add_skinned_mesh(skinned_card(m));
+            }) as &dyn Fn(&mut Scene, StandardMaterial),
+        ),
+        (
+            "vertex-animated",
+            &|scene: &mut Scene, m: StandardMaterial| {
+                scene.add_vat_mesh(vat_card(m));
+            },
+        ),
+    ] {
+        // Lit from its own side, the card reflects the light whatever its translucency.
+        let front = lit(
+            &|scene| add(scene, leaf),
+            DirectionalLight::new(Vec3::Y, 0.5),
+        );
+        assert!(front[0] > 20.0, "{what}: the lit side, got {front:?}");
+        // Lit from behind, only a translucent card shows the light.
+        let dark = lit(&|scene| add(scene, opaque), sun_below());
+        assert!(
+            dark.iter().all(|c| *c < 8.0),
+            "{what}: opaque, got {dark:?}"
+        );
+        let through = lit(&|scene| add(scene, leaf), sun_below());
+        assert!(
+            (through[0] - mesh_through[0]).abs() < 6.0 && through[2] < 8.0,
+            "{what}: crosses like a mesh card, {through:?} vs {mesh_through:?}"
+        );
+        let through_ambient = ambient(&|scene| add(scene, leaf));
+        assert!(
+            (0..3).all(|c| (through_ambient[c] - mesh_ambient[c]).abs() < 6.0),
+            "{what}: ambient light crosses like a mesh card, {through_ambient:?} vs {mesh_ambient:?}"
+        );
+    }
 }
