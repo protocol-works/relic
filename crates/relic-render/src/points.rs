@@ -13,6 +13,9 @@ use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::irradiance_volume::{
+    IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
+};
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
@@ -143,6 +146,9 @@ impl PointsUniforms {
     }
 }
 
+/// Where the probe variant of the shader reads the scene's probes.
+const PROBE_SHADER: ProbeShader = ProbeShader::billboard(3);
+
 const QUAD_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
 const POINT_INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
@@ -174,6 +180,7 @@ struct VertOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    //PROBE_VARYINGS
 };
 
 @vertex
@@ -198,14 +205,17 @@ fn vs_main(v: VertIn) -> VertOut {
     }
     out.uv = v.uv;
     out.color = v.inst_color;
+    //PROBE_VERTEX
     return out;
 }
 
-fn apply_fog(rgb: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+// The colour `base` of a point after probe light and distance fog.
+fn shade(base: vec3<f32>, in: VertOut) -> vec3<f32> {
+    let rgb = base/*PROBE_SURFACE*/;
     if u.viewport_fog.w > 0.0001 {
-        let dist = length(world_pos - u.camera_pos.xyz);
+        let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
-        return mix(rgb, u.fog_color.rgb, fog);
+        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
     }
     return rgb;
 }
@@ -221,7 +231,7 @@ fn fs_disc(in: VertOut) -> @location(0) vec4<f32> {
     if alpha < 0.004 {
         discard;
     }
-    return vec4<f32>(apply_fog(in.color.rgb, in.world_pos), alpha);
+    return vec4<f32>(shade(in.color.rgb, in), alpha);
 }
 
 @fragment
@@ -231,7 +241,7 @@ fn fs_textured(in: VertOut) -> @location(0) vec4<f32> {
     if base.a < 0.004 {
         discard;
     }
-    return vec4<f32>(apply_fog(base.rgb, in.world_pos), base.a);
+    return vec4<f32>(shade(base.rgb, in), base.a);
 }
 "#;
 
@@ -242,8 +252,9 @@ fn fs_textured(in: VertOut) -> @location(0) vec4<f32> {
 /// texture by each point's linear RGBA color.
 #[derive(Debug)]
 pub struct PointsPass {
-    /// Indexed by `[textured as usize][additive as usize][depth_write as usize]`.
-    pipelines: [[[wgpu::RenderPipeline; 2]; 2]; 2],
+    /// Indexed by `[probe as usize][textured as usize][additive as usize][depth_write as usize]`,
+    /// where `probe` is the shader variant that reads the scene's probe volume.
+    pipelines: [[[[wgpu::RenderPipeline; 2]; 2]; 2]; 2],
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
@@ -254,6 +265,7 @@ pub struct PointsPass {
     white_texture: wgpu::Texture,
     white_bg: wgpu::BindGroup,
     white_initialized: bool,
+    probe_light: ProbeLightGroup,
     capacity: usize,
     count: u32,
 }
@@ -261,9 +273,13 @@ pub struct PointsPass {
 impl PointsPass {
     /// Builds a particle/point-cloud pass for `formats` with initial room for `capacity` points.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-points-shader"),
-            source: wgpu::ShaderSource::Wgsl(POINTS_WGSL.into()),
+        let shaders = [false, true].map(|probe| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("relic-points-shader"),
+                source: wgpu::ShaderSource::Wgsl(
+                    probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER).into(),
+                ),
+            })
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-uniform-bgl"),
@@ -290,10 +306,14 @@ impl PointsPass {
                 },
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-points-pl"),
-            bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
-            immediate_size: 0,
+        let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::VERTEX);
+        let pipeline_layouts = [None, Some(probe_light.layout())].map(|probe_bgl| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("relic-points-pl"),
+                bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl), probe_bgl]
+                    [..if probe_bgl.is_some() { 3 } else { 2 }],
+                immediate_size: 0,
+            })
         });
 
         let buffers = [
@@ -309,7 +329,8 @@ impl PointsPass {
             }),
         ];
 
-        let make_pipeline = |textured: bool, additive: bool, depth_write: bool| {
+        let make_pipeline = |probe: bool, textured: bool, additive: bool, depth_write: bool| {
+            let shader = &shaders[usize::from(probe)];
             let blend = if additive {
                 ADDITIVE_BLENDING
             } else {
@@ -318,15 +339,15 @@ impl PointsPass {
             let fs_entry = if textured { "fs_textured" } else { "fs_disc" };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("relic-points-pipeline"),
-                layout: Some(&pipeline_layout),
+                layout: Some(&pipeline_layouts[usize::from(probe)]),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module: shader,
                     entry_point: Some(fs_entry),
                     compilation_options: Default::default(),
                     targets: &color_target(formats.color, Some(blend)),
@@ -343,28 +364,14 @@ impl PointsPass {
             })
         };
 
-        let pipelines = [
-            [
-                [
-                    make_pipeline(false, false, false),
-                    make_pipeline(false, false, true),
-                ],
-                [
-                    make_pipeline(false, true, false),
-                    make_pipeline(false, true, true),
-                ],
-            ],
-            [
-                [
-                    make_pipeline(true, false, false),
-                    make_pipeline(true, false, true),
-                ],
-                [
-                    make_pipeline(true, true, false),
-                    make_pipeline(true, true, true),
-                ],
-            ],
-        ];
+        let pipelines = [false, true].map(|probe| {
+            [false, true].map(|textured| {
+                [false, true].map(|additive| {
+                    [false, true]
+                        .map(|depth_write| make_pipeline(probe, textured, additive, depth_write))
+                })
+            })
+        });
 
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-points-quad-vb"),
@@ -434,6 +441,7 @@ impl PointsPass {
             white_texture,
             white_bg,
             white_initialized: false,
+            probe_light,
             capacity,
             count: 0,
         }
@@ -515,6 +523,18 @@ impl PointsPass {
         self.count
     }
 
+    /// Points the pass at the scene's probe volume for this frame (`None` leaves every draw as
+    /// it is) and says whether the fog takes its light.
+    pub(crate) fn set_probe_light(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: Option<&IrradianceVolumeBinding>,
+        tint_fog: bool,
+    ) {
+        self.probe_light.set(device, queue, volume, tint_fog);
+    }
+
     /// Convenience draw recording `0..self.count` as anti-aliased soft circular discs with standard
     /// alpha blending and `depth_write = false`.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -532,18 +552,37 @@ impl PointsPass {
         additive: bool,
         depth_write: bool,
     ) {
+        self.draw_range_probe_lit(pass, range, texture_bg, additive, depth_write, false);
+    }
+
+    /// [`Self::draw_range`] whose points are lit by the scene's probe volume when `probe_lit`
+    /// is set (see [`relic_core::PointsMaterial::with_probe_light`]).
+    pub(crate) fn draw_range_probe_lit(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        range: Range<u32>,
+        texture_bg: Option<&wgpu::BindGroup>,
+        additive: bool,
+        depth_write: bool,
+        probe_lit: bool,
+    ) {
         let start = range.start.min(self.count);
         let end = range.end.min(self.count);
         if start >= end {
             return;
         }
         let textured = texture_bg.is_some();
-        let pipeline =
-            &self.pipelines[usize::from(textured)][usize::from(additive)][usize::from(depth_write)];
+        let probe = self.probe_light.applies(probe_lit);
+        let pipeline = &self.pipelines[usize::from(probe)][usize::from(textured)]
+            [usize::from(additive)][usize::from(depth_write)];
         let tex_bg = texture_bg.unwrap_or(&self.white_bg);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         pass.set_bind_group(1, tex_bg, &[]);
+        if probe {
+            self.probe_light
+                .bind_for_draw(pass, PROBE_SHADER.group, probe_lit);
+        }
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
         pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);

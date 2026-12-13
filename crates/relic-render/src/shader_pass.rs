@@ -14,6 +14,7 @@ use relic_core::{Camera, MeshData, Projection};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::irradiance_volume::{LitFrameBindings, ProbeLightGroup, probe_light_wgsl};
 use crate::mesh::{GpuVertex, MeshPipelineKey, VERTEX_ATTRS};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, sampled_texture_entry};
 
@@ -30,6 +31,9 @@ use crate::texture::{GpuTexture2D, GpuTextureDesc, sampled_texture_entry};
 /// * Standard `@vertex fn vs_main(v: VertIn) -> VertOut` transforming positions and normals into
 ///   world and clip space, so user fragment shaders only need to define
 ///   `@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32>`.
+///
+/// [`ShaderPass`] appends [`SHADER_PROBE_LIGHT_WGSL`] and the probe bindings it reads at
+/// `@group(2)`.
 pub const SHADER_PRELUDE_WGSL: &str = r#"
 struct RelicScene {
     view_proj: mat4x4<f32>,
@@ -81,6 +85,35 @@ fn vs_main(v: VertIn) -> VertOut {
     return out;
 }
 "#;
+
+/// Baked-light helpers that follow [`SHADER_PRELUDE_WGSL`] in fragment-only custom shaders. They
+/// read the scene's [`relic_core::IrradianceVolume`], which [`crate::Renderer`] binds at
+/// `@group(2)`:
+///
+/// * `relic_fog_color(world_pos)`: the scene's fog colour, multiplied by the probe light at
+///   `world_pos` when the fog opted in ([`relic_core::Fog::with_probe_light`]). Use it in place
+///   of `scene.fog_color.rgb` for fog that matches the built-in materials.
+/// * `relic_probe_light(world_pos, normal)`: baked light on a surface with the unit normal
+///   `normal`, in the units of a lightmap texel.
+/// * `relic_probe_ambient(world_pos)`: the same light from all directions at once.
+///
+/// The last two return zero when the scene has no volume.
+pub const SHADER_PROBE_LIGHT_WGSL: &str = r#"
+fn relic_fog_color(world_pos: vec3<f32>) -> vec3<f32> {
+    return scene.fog_color.rgb * probe_tint(world_pos).fog;
+}
+
+fn relic_probe_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    return irradiance_volume_light(world_pos, normal);
+}
+
+fn relic_probe_ambient(world_pos: vec3<f32>) -> vec3<f32> {
+    return irradiance_volume_ambient(world_pos);
+}
+"#;
+
+/// Bind group index of the pass's [`ProbeLightGroup`].
+const PROBE_GROUP: u32 = 2;
 
 /// Per-frame scene uniform block bound at `@group(0) @binding(0)` in [`ShaderPass`]
 /// (256 bytes, 16-byte aligned).
@@ -350,6 +383,7 @@ pub struct ShaderPass {
     formats: TargetFormats,
     scene_buffer: wgpu::Buffer,
     scene_bg: wgpu::BindGroup,
+    probe_light: ProbeLightGroup,
     model_bgl: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     fallback_white: GpuTexture2D,
@@ -401,9 +435,14 @@ impl ShaderPass {
                 sampled_texture_entry(5),
             ],
         });
+        let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::VERTEX_FRAGMENT);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-shader-pass-pl"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&model_bgl)],
+            bind_group_layouts: &[
+                Some(&scene_bgl),
+                Some(&model_bgl),
+                Some(probe_light.layout()),
+            ],
             immediate_size: 0,
         });
         let fallback_white = GpuTexture2D::allocate_uninitialized(
@@ -415,6 +454,7 @@ impl ShaderPass {
             formats,
             scene_buffer,
             scene_bg,
+            probe_light,
             model_bgl,
             pipeline_layout,
             fallback_white,
@@ -607,7 +647,10 @@ impl ShaderPass {
             let id = self.next_module_id;
             self.next_module_id = self.next_module_id.wrapping_add(1).max(1);
             let full_wgsl = if is_fragment_only {
-                format!("{SHADER_PRELUDE_WGSL}\n{wgsl}")
+                format!(
+                    "{SHADER_PRELUDE_WGSL}\n{}\n{SHADER_PROBE_LIGHT_WGSL}\n{wgsl}",
+                    probe_light_wgsl(PROBE_GROUP)
+                )
             } else {
                 wgsl.to_owned()
             };
@@ -692,6 +735,23 @@ impl ShaderPass {
             },
         );
         cache_key
+    }
+
+    /// [`Self::prepare_stamped`], then points the pass at the probe volume of `lit` for this
+    /// frame: without one the probe helpers of [`SHADER_PROBE_LIGHT_WGSL`] return no light and
+    /// `relic_fog_color` is the plain fog colour.
+    pub(crate) fn prepare_lit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &RelicScene,
+        calls: &[ShaderDrawCall<'_>],
+        frame: u64,
+        lit: &LitFrameBindings,
+    ) {
+        self.prepare_stamped(device, queue, scene, calls, frame);
+        self.probe_light
+            .set(device, queue, lit.irradiance.as_ref(), lit.tints_fog());
     }
 
     /// Compiles any uncached custom WGSL pipelines, caches any uncached mesh vertex/index buffers,
@@ -830,6 +890,7 @@ impl ShaderPass {
             return;
         }
         pass.set_bind_group(0, &self.scene_bg, &[]);
+        self.probe_light.bind_for_draw(pass, PROBE_GROUP, false);
         for item in &self.prepared[start..end] {
             let Some(cached_pipe) = self.pipelines.get(&item.pipeline_key) else {
                 continue;

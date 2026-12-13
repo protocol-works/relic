@@ -554,6 +554,7 @@ impl Scene {
             cylindrical: sprite.cylindrical,
             pickable: sprite.pickable,
             frustum_culled: sprite.frustum_culled,
+            probe_light: sprite.probe_light,
         });
         self.set_node_attachment(node, Some(NodeAttachment::Sprite(idx)));
         node
