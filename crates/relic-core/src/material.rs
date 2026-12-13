@@ -108,6 +108,11 @@ pub struct StandardMaterial {
     /// Draws only the shadows falling on the surface (see [`crate::ShadowMaterial`], which is
     /// the way to set this up).
     pub shadow_catcher: bool,
+    /// Share of the diffuse light that crosses a thin surface instead of bouncing off it, in
+    /// `0.0..=1.0` (`0.0` = opaque; see [`Self::with_translucency`]).
+    pub translucency: f32,
+    /// **Linear** RGB tint of the light that crosses the surface (default `[1.0, 1.0, 1.0]`).
+    pub translucency_color: [f32; 3],
 }
 
 /// Alias for [`StandardMaterial`].
@@ -170,6 +175,8 @@ impl StandardMaterial {
             iridescence_ior: 1.3,
             iridescence_thickness_range: [100.0, 400.0],
             shadow_catcher: false,
+            translucency: 0.0,
+            translucency_color: [1.0, 1.0, 1.0],
         }
     }
 

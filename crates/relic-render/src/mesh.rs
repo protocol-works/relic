@@ -781,6 +781,7 @@ pub(crate) mod physical_wgsl;
 mod pipeline_key;
 mod retained;
 mod shared;
+pub(crate) mod translucency_wgsl;
 pub(crate) mod wgsl;
 
 pub use pipeline_key::{GpuBlendMode, MeshPipelineKey};

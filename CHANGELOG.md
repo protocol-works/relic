@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Thin-Surface Translucency
+
+- `StandardMaterial::with_translucency(amount, color)` lets diffuse light cross a thin surface:
+  a leaf, grass, paper or cloth lit from behind glows in its base color and tint, and reflects
+  that much less from the front (the model of glTF's `KHR_materials_diffuse_transmission`).
+  Directional, point and spot lights and ambient, hemisphere and probe light cross it; shadows
+  cast from either side darken it and the surface does not shadow itself. It works on `Mesh`,
+  `InstancedMesh`, `BatchedMesh`, skinned and vertex-animated meshes, with cutouts and
+  `with_double_sided`. A refractive material (`with_transmission`) ignores it, and rectangular
+  area lights are not transmitted.
+- `InstanceData::with_translucency` and `SkinnedDrawUniforms::with_translucency` for code that
+  fills the passes itself. `StandardMaterial` gained public `translucency` and
+  `translucency_color` fields, which breaks struct-literal construction.
+- `relic-render` example `translucency`: a tree against the sun and a paper screen in front of
+  a lamp, opaque and translucent.
+
 ### Added — Smooth Cutout Edges
 
 - `StandardMaterial::with_alpha_to_coverage(true)` anti-aliases the edges of an alpha cutout

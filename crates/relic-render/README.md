@@ -17,8 +17,9 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   and `Scene::irradiance_volume`, a grid of probes that lights everything without a lightmap
   (`InstancedMesh`, `BatchedMesh` and `Lod` nodes take the volume, never a lightmap). Fog, sprites,
   points and compute particles can opt in to the volume's light.
-- **Cutouts:** alpha-tested materials discard below their cutoff, or with
+- **Foliage and thin surfaces:** alpha-tested materials discard below their cutoff, or with
   `StandardMaterial::with_alpha_to_coverage` write multisample coverage for anti-aliased edges.
+  `with_translucency` lets light through leaves, paper and cloth lit from behind.
 - **Shadows:** one PCF atlas for cascaded directional, spot and six-face point-light shadows,
   including alpha-cutout casters.
 - **Environment:** `IblCache` image-based lighting and a blurrable `SkyboxPass`.

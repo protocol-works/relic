@@ -126,6 +126,9 @@ Each instance carries its transform and material parameters. The fragment shader
   shadows.
 - **Transmission:** refracted scene color, absorbed along `thickness` by the material's volume
   attenuation.
+- **Translucency:** a thin surface that opts in passes part of the diffuse light of directional,
+  point and spot lights and of the ambient light to its far side, looking the shadow up from
+  the side the light is on.
 - **Image-based light:** a split-sum BRDF lookup with prefiltered specular and diffuse irradiance
   cubemaps from `IblCache` when `Scene::environment` is set, and an analytic hemisphere and softbox
   model when it is not.

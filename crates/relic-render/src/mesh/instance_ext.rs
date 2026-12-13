@@ -32,6 +32,22 @@ pub(crate) fn pack_iridescence(iridescence: f32, ior: f32, thickness_nm: f32) ->
     ]
 }
 
+/// Thin-surface translucency as the shaders expect it: the share of diffuse light that crosses
+/// the surface per channel, in `0.0..=1.0`.
+pub(crate) fn pack_translucency(through: [f32; 3]) -> [f32; 3] {
+    through.map(|share| {
+        if share.is_finite() {
+            share.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// What the thickness slot of an instance holds when it is translucent instead of refractive:
+/// the lit shaders read a negative thickness as "the volume slot is translucency".
+pub(crate) const TRANSLUCENT_THICKNESS: f32 = -1.0;
+
 /// Factor that carries a length authored in a node's local space into world space: the mean
 /// magnitude of the node's world scale axes, or `1.0` when that is not finite.
 pub(crate) fn volume_scale(node_scale: Vec3) -> f32 {
@@ -72,6 +88,11 @@ impl InstanceData {
             .with_volume_absorption(m.attenuation_coefficient())
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
             .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness());
+        let instance = if m.is_translucent() {
+            instance.with_translucency(m.translucency_through())
+        } else {
+            instance
+        };
         if m.shadow_catcher {
             instance.with_shadow_catcher()
         } else {
@@ -97,6 +118,33 @@ impl InstanceData {
     pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
         self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
         self
+    }
+
+    /// Makes the instance a thin translucent surface that lets `through` of the diffuse light
+    /// cross it per **linear** RGB channel (see
+    /// [`relic_core::StandardMaterial::with_translucency`]); all zero keeps it opaque.
+    ///
+    /// Translucency takes the place of the refractive volume: it overwrites the thickness and
+    /// absorption set by [`Self::with_transmission`] and [`Self::with_volume_absorption`], so
+    /// call it last and leave `transmission` at zero.
+    #[inline]
+    #[must_use]
+    pub fn with_translucency(mut self, through: [f32; 3]) -> Self {
+        let through = pack_translucency(through);
+        if through.iter().any(|share| *share > 0.0) {
+            self.volume_iridescence[..3].copy_from_slice(&through);
+            self.shadow_flags[3] = TRANSLUCENT_THICKNESS;
+        }
+        self
+    }
+
+    /// Sets the depth of the refractive volume in world units. A translucent instance has no
+    /// such volume (see [`Self::with_translucency`]) and is left as it is.
+    #[inline]
+    pub(crate) fn set_volume_thickness(&mut self, thickness: f32) {
+        if self.shadow_flags[3] >= 0.0 {
+            self.shadow_flags[3] = thickness.max(0.0);
+        }
     }
 
     /// Places the mesh's lightmap UVs inside the lightmap bound with its material:
@@ -183,6 +231,43 @@ mod tests {
         assert_eq!(at(&catcher, true).shadow_flags[0], 2.0);
         assert_eq!(at(&StandardMaterial::default(), true).shadow_flags[0], 1.0);
         assert_eq!(at(&StandardMaterial::default(), false).shadow_flags[0], 0.0);
+    }
+
+    #[test]
+    fn translucency_takes_the_volume_slot_only_on_a_translucent_material() {
+        let at = |m: &StandardMaterial| {
+            InstanceData::for_material(m, true, Vec3::ZERO, (Vec3::ONE, Vec3::ONE), Quat::IDENTITY)
+        };
+        // An opaque material keeps a thickness the shader reads as "not translucent".
+        let opaque = at(&StandardMaterial::default());
+        assert!(opaque.shadow_flags[3] >= 0.0);
+        assert_eq!(&opaque.volume_iridescence[..3], &[0.0; 3]);
+
+        let leaf = StandardMaterial::default().with_translucency_linear(0.5, [1.0, 0.8, 0.2]);
+        let packed = at(&leaf);
+        assert_eq!(packed.shadow_flags[3], TRANSLUCENT_THICKNESS);
+        assert_eq!(&packed.volume_iridescence[..3], &[0.5, 0.4, 0.1]);
+        // Iridescence shares the vector and is left alone.
+        let film = at(&leaf.with_iridescence(0.75, 1.3));
+        assert_eq!(film.volume_iridescence[3], 0.75);
+
+        // Refraction wins: the slot keeps its thickness and absorption.
+        let glass =
+            at(&StandardMaterial::tinted_glass(0x2fd0a0, 0.5).with_translucency(0.5, 0xffffff));
+        assert_eq!(glass.shadow_flags[3], 0.5);
+        assert_eq!(
+            glass.volume_iridescence,
+            at(&StandardMaterial::tinted_glass(0x2fd0a0, 0.5)).volume_iridescence
+        );
+        // Asking for none changes nothing.
+        assert_eq!(instance().with_translucency([0.0; 3]), instance());
+        // A per-instance volume thickness, as instanced meshes write it, keeps the mark.
+        let mut scaled = packed;
+        scaled.set_volume_thickness(2.0);
+        assert_eq!(scaled, packed);
+        let mut refractive = instance();
+        refractive.set_volume_thickness(2.0);
+        assert_eq!(refractive.shadow_flags[3], 2.0);
     }
 
     #[test]

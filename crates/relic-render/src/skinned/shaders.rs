@@ -2,7 +2,10 @@
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
 use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
-use crate::mesh::wgsl::{LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL};
+use crate::mesh::wgsl::{
+    LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL, SURFACE_TRANSLUCENCY_WGSL,
+    TRANSLUCENCY_WGSL, TRANSLUCENT_AMBIENT_WGSL,
+};
 
 /// The lit skinned shader up to the light loop, which [`build_skinned_wgsl`] splices in.
 const SKINNED_HEAD_WGSL: &str = r#"
@@ -499,7 +502,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let cc_rough = clamp(skin.physical_params.y, 0.04, 1.0);
         let transmission = clamp(skin.physical_params.z, 0.0, 1.0);
         let ior = clamp(skin.physical_params.w, 1.0, 2.5);
-        let thickness = max(skin.extra_params.z, 0.0);
+        let thickness_slot = skin.extra_params.z;
+        let thickness = max(thickness_slot, 0.0);
         let sheen_rgb = max(skin.sheen_params.rgb, vec3<f32>(0.0));
         let sheen_rough = clamp(skin.sheen_params.w, 0.04, 1.0);
 
@@ -522,9 +526,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             );
         }
 
+/*TRANSLUCENCY*/
         var surf = build_brdf_surface(
             n, v, ndotv, albedo, f0, metallic, roughness,
-            transmission, clearcoat, cc_rough, sheen_rgb, sheen_rough,
+            diffuse_loss, clearcoat, cc_rough, sheen_rgb, sheen_rough,
         );
         let aniso_strength = min(length(aniso_film.xy), 1.0);
         if aniso_strength > 1e-4 {
@@ -538,6 +543,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
+        var hemi_back = vec3<f32>(0.0);
         var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
@@ -578,7 +584,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
             let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
             let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
 
-            ambient_diff = kd_env * (1.0 - transmission) * albedo
+            ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = prefiltered * (f_env * brdf.x + vec3<f32>(brdf.y)) * ao * cc_atten;
 
@@ -593,7 +599,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
             }
         } else {
             let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
-            ambient_diff = kd_env * (1.0 - transmission) * albedo
+            ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
                 * f_env * env_scale * ao * cc_atten;
@@ -609,9 +615,10 @@ const SKINNED_TAIL_WGSL: &str = r#"
         }
 
         ambient_diff += baked_diffuse(
-            lightmap_sample, kd_env * (1.0 - transmission) * albedo * ao * cc_atten,
+            lightmap_sample, kd_env * (1.0 - diffuse_loss) * albedo * ao * cc_atten,
             in.world_pos, n,
         );
+/*TRANSLUCENT_AMBIENT*/
 
         var transmitted = vec3<f32>(0.0);
         if transmission > 0.001 {
@@ -679,8 +686,10 @@ const SKINNED_TAIL_WGSL: &str = r#"
 /// shares with the instanced mesh shader.
 pub(super) fn build_skinned_wgsl() -> String {
     format!(
-        "{SKINNED_HEAD_WGSL}{}{SKINNED_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
+        "{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
+        SKINNED_HEAD_WGSL.replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL),
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL),
+        SKINNED_TAIL_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         lit_irradiance_volume_wgsl()
     )
 }

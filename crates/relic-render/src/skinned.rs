@@ -11,7 +11,9 @@ mod lightmap;
 mod shaders;
 mod shadow_shader;
 
-use crate::mesh::instance_ext::{pack_absorption, pack_anisotropy, pack_iridescence};
+use crate::mesh::instance_ext::{
+    TRANSLUCENT_THICKNESS, pack_absorption, pack_anisotropy, pack_iridescence, pack_translucency,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -261,6 +263,7 @@ impl SkinnedDrawUniforms {
                 material.iridescence_ior,
                 material.iridescence_thickness(),
             )
+            .with_translucency(material.translucency_through())
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
@@ -436,6 +439,20 @@ impl SkinnedDrawUniforms {
     #[must_use]
     pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
         self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
+        self
+    }
+
+    /// Makes the mesh a thin translucent surface that lets `through` of the diffuse light cross
+    /// it per **linear** RGB channel (see [`crate::InstanceData::with_translucency`], whose
+    /// caveats apply); all zero keeps it opaque.
+    #[inline]
+    #[must_use]
+    pub fn with_translucency(mut self, through: [f32; 3]) -> Self {
+        let through = pack_translucency(through);
+        if through.iter().any(|share| *share > 0.0) {
+            self.volume_iridescence[..3].copy_from_slice(&through);
+            self.extra_params[2] = TRANSLUCENT_THICKNESS;
+        }
         self
     }
 
