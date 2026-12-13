@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat4, Vec2, Vec3};
 use relic_core::{
     Aabb, BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
-    ShaderMaterial, SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
+    SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
@@ -53,6 +53,7 @@ use crate::vat::VatMeshPass;
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
+use pipeline_key::{line_blend, mesh_pipeline_key, shader_pipeline_key};
 use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
 use vat_encode::{
@@ -72,33 +73,6 @@ const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 type ShaderTexKey = [Option<u64>; 4];
 
 const NO_SHADER_TEXTURES: ShaderTexKey = [None; 4];
-
-fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
-    let blend = match material.blend_mode {
-        BlendMode::Additive => GpuBlendMode::Additive,
-        BlendMode::Alpha => GpuBlendMode::Alpha,
-        BlendMode::Opaque if material.opacity < 1.0 => GpuBlendMode::Alpha,
-        BlendMode::Opaque => GpuBlendMode::Opaque,
-    };
-    MeshPipelineKey::new(blend, material.depth_write, material.double_sided)
-}
-
-fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
-    let blend = match shader.blend_mode {
-        BlendMode::Additive => GpuBlendMode::Additive,
-        BlendMode::Alpha => GpuBlendMode::Alpha,
-        BlendMode::Opaque => GpuBlendMode::Opaque,
-    };
-    MeshPipelineKey::new(blend, shader.depth_write, shader.double_sided)
-}
-
-fn line_blend(mode: BlendMode) -> LineBlend {
-    match mode {
-        BlendMode::Opaque => LineBlend::Opaque,
-        BlendMode::Alpha => LineBlend::Alpha,
-        BlendMode::Additive => LineBlend::Additive,
-    }
-}
 
 /// One cached instanced geometry batch.
 #[derive(Debug)]
@@ -2377,6 +2351,7 @@ mod instanced;
 mod lighting;
 mod material_cache;
 mod offscreen;
+mod pipeline_key;
 mod postfx;
 mod prims;
 mod skin_cache;
@@ -2420,27 +2395,6 @@ mod tests {
         assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
         assert!(!GeoKey::of(&a).is_persistent());
         assert!(!GeoKey::Morphed(n1).is_persistent());
-    }
-
-    #[test]
-    fn pipeline_keys_follow_material_blend_opacity_depth_and_culling() {
-        let opaque = mesh_pipeline_key(&StandardMaterial::gold());
-        assert_eq!(opaque, MeshPipelineKey::OPAQUE);
-        let glass = mesh_pipeline_key(&StandardMaterial::glass(0xff0000, 0.4));
-        assert_eq!(glass, MeshPipelineKey::ALPHA);
-        let faded = mesh_pipeline_key(&StandardMaterial::gold().with_opacity(0.5));
-        assert_eq!(faded.blend, GpuBlendMode::Alpha);
-        let additive = mesh_pipeline_key(
-            &StandardMaterial::emissive_hex(0x33ccff, 1.0)
-                .additive()
-                .with_double_sided(true),
-        );
-        assert_eq!(
-            additive,
-            MeshPipelineKey::new(GpuBlendMode::Additive, false, true)
-        );
-        let shader = shader_pipeline_key(&ShaderMaterial::from_fragment("").transparent());
-        assert_eq!(shader, MeshPipelineKey::ALPHA);
     }
 
     #[test]
