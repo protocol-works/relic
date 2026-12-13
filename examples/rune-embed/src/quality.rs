@@ -130,6 +130,57 @@ impl QualitySettings {
     }
 }
 
+/// Finishing effects the quality pane adds on top of whatever a scene asks for: an effect
+/// draws when the scene or the pane has it on. They are a look rather than a cost, so presets
+/// and automatic tuning leave them alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FilmLook {
+    pub(crate) grain: bool,
+    pub(crate) vignette: bool,
+    /// Grain pattern in use. It steps while the scene moves and keeps its value at rest.
+    seed: u32,
+    /// Fraction of a grain step gathered from motion so far, in `0.0..1.0`.
+    phase: f32,
+}
+
+impl FilmLook {
+    /// Grain patterns per second of motion, the cadence of film.
+    const GRAIN_FPS: f32 = 24.0;
+
+    /// Both effects off.
+    const fn off() -> Self {
+        Self {
+            grain: false,
+            vignette: false,
+            seed: 0,
+            phase: 0.0,
+        }
+    }
+
+    /// Moves the grain on by `dt` seconds of a scene that is already animating. A scene at
+    /// rest leaves it alone, so grain never asks for a frame of its own.
+    fn advance(&mut self, dt: f32, moving: bool) {
+        if !moving || !dt.is_finite() {
+            return;
+        }
+        self.phase += dt.clamp(0.0, 0.1) * Self::GRAIN_FPS;
+        let steps = self.phase.floor();
+        self.phase -= steps;
+        self.seed = self.seed.wrapping_add(steps as u32);
+    }
+
+    /// `cfg` with the chosen effects on as well. Grain the pane switches on moves with this
+    /// look's seed; grain only the scene asked for keeps the scene's.
+    fn apply(self, mut cfg: PostProcessConfig) -> PostProcessConfig {
+        if self.grain {
+            cfg.film_grain.enabled = true;
+            cfg.film_grain.seed = self.seed;
+        }
+        cfg.vignette.enabled |= self.vignette;
+        cfg
+    }
+}
+
 /// The kind of GPU the studio is drawing on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuClass {
@@ -320,6 +371,8 @@ pub(crate) struct Quality {
     settings: QualitySettings,
     profile: Option<DeviceProfile>,
     tuner: AutoTune,
+    /// Film grain and vignette, switched from the quality pane.
+    pub(crate) look: FilmLook,
 }
 
 impl Default for Quality {
@@ -337,6 +390,7 @@ impl Quality {
             settings: preset.settings(),
             profile: None,
             tuner: AutoTune { seen: 0, slow: 0 },
+            look: FilmLook::off(),
         }
     }
 
@@ -354,6 +408,13 @@ impl Quality {
 
     pub(crate) const fn settings(&self) -> &QualitySettings {
         &self.settings
+    }
+
+    /// `scene`'s post-processing as it is drawn: the effects the settings switch off removed
+    /// and the film look added. `None` while post-processing is off, which drops the look too.
+    pub(crate) fn postfx(&self, scene: Option<PostProcessConfig>) -> Option<PostProcessConfig> {
+        let cfg = self.settings.mask_postfx(scene)?;
+        Some(self.look.apply(cfg))
     }
 
     pub(crate) const fn profile(&self) -> Option<&DeviceProfile> {
@@ -399,13 +460,15 @@ impl Quality {
         self.tuner.reset();
     }
 
-    /// Feeds a frame time to the governor. In automatic mode, a window of mostly slow frames
-    /// steps down to the next cheaper preset; returns whether the settings changed.
+    /// Feeds a frame time to the governor and the film grain. In automatic mode, a window of
+    /// mostly slow frames steps down to the next cheaper preset; returns whether the settings
+    /// changed.
     ///
     /// `continuous` says the frame followed straight on from the one before, because the scene
     /// was moving. A frame drawn for a pointer move over a scene at rest comes whenever the
     /// pointer does, and its `dt` says nothing about the device.
     pub(crate) fn observe_frame(&mut self, dt: f32, continuous: bool) -> bool {
+        self.look.advance(dt, continuous);
         if self.mode != QualityMode::Auto || !continuous || !self.tuner.observe(dt) {
             return false;
         }
@@ -673,6 +736,7 @@ mod tests {
         assert!(q.needs_profile());
         q.detect(desktop.clone());
         assert_eq!(q.label(), "Auto · High");
+        q.look.vignette = true;
 
         let slow_window = |q: &mut Quality| {
             (0..AutoTune::WINDOW)
@@ -690,6 +754,7 @@ mod tests {
         assert_eq!(slow_window(&mut q), 1);
         assert_eq!(slow_window(&mut q), 0, "Low is the floor");
         assert_eq!(q.settings().preset(), Some(QualityPreset::Low));
+        assert!(q.look.vignette, "stepping down keeps the film look");
 
         q.choose_preset(QualityPreset::High);
         assert_eq!(slow_window(&mut q), 0, "a picked preset is left alone");
@@ -712,5 +777,97 @@ mod tests {
             "Low",
             "detection informs a fixed preset, it does not replace it"
         );
+    }
+
+    /// The grain seed `q` draws with, over a scene that asks for no grain of its own.
+    fn grain_seed(q: &Quality) -> u32 {
+        let cfg = q.postfx(Some(PostProcessConfig::new())).expect("postfx on");
+        cfg.film_grain.seed
+    }
+
+    fn with_grain() -> Quality {
+        let mut q = Quality::default();
+        q.look.grain = true;
+        q
+    }
+
+    #[test]
+    fn grain_steps_at_film_cadence_whatever_the_frame_rate() {
+        for fps in [60, 120] {
+            let mut q = with_grain();
+            for _ in 0..fps {
+                q.observe_frame(1.0 / fps as f32, true);
+            }
+            let moved = grain_seed(&q);
+            assert!(
+                (23..=25).contains(&moved),
+                "a second of motion at {fps} fps is 24 patterns, got {moved}"
+            );
+        }
+    }
+
+    #[test]
+    fn grain_holds_still_while_the_scene_is_at_rest() {
+        let mut q = with_grain();
+        q.observe_frame(0.1, true);
+        let moved = grain_seed(&q);
+        for dt in [1.0 / 60.0, 5.0] {
+            q.observe_frame(dt, false);
+        }
+        assert_eq!(grain_seed(&q), moved);
+
+        q.choose_preset(QualityPreset::Low);
+        assert_eq!(grain_seed(&q), moved, "a preset change keeps the pattern");
+    }
+
+    #[test]
+    fn grain_ignores_broken_frame_times_and_bounds_a_stall() {
+        let mut q = with_grain();
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            q.observe_frame(dt, true);
+        }
+        assert_eq!(grain_seed(&q), 0, "no usable time passed");
+
+        // A half-minute stall counts as one long frame, not hundreds of patterns.
+        q.observe_frame(30.0, true);
+        assert!((1..=3).contains(&grain_seed(&q)));
+    }
+
+    #[test]
+    fn the_film_look_adds_to_what_the_scene_asks_for() {
+        let own_grain = PostProcessConfig::new()
+            .with_film_grain(FilmGrainConfig::new().with_seed(7))
+            .with_vignette(VignetteConfig::new());
+        let mut q = Quality::default();
+        q.observe_frame(0.1, true);
+
+        // Pane off: the scene's own grain, seed and vignette stand.
+        let scene_only = q.postfx(Some(own_grain)).expect("postfx on");
+        assert_eq!(scene_only, own_grain);
+
+        // Pane on over a plain scene: both effects come on, and nothing else changes.
+        q.look.grain = true;
+        q.look.vignette = true;
+        assert_eq!(
+            q.postfx(Some(own_grain))
+                .expect("postfx on")
+                .film_grain
+                .seed,
+            grain_seed(&q),
+            "grain the pane switches on moves with the pane's seed, whatever the scene set"
+        );
+        let plain = PostProcessConfig::new();
+        let added = q.postfx(Some(plain)).expect("postfx on");
+        assert!(added.film_grain.enabled && added.vignette.enabled);
+        assert_eq!(
+            added
+                .with_film_grain(plain.film_grain)
+                .with_vignette(plain.vignette),
+            plain
+        );
+
+        // The look goes with post-processing as a whole.
+        q.edit(|s| s.postfx = false);
+        assert_eq!(q.postfx(Some(plain)), None);
     }
 }

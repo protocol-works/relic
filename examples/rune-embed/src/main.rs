@@ -398,7 +398,7 @@ impl AppState {
         } else {
             cfg.outline = OutlineConfig::disabled();
         }
-        self.quality.settings().mask_postfx(Some(cfg))
+        self.quality.postfx(Some(cfg))
     }
 
     /// Picks a preset from the quality pane, or `None` for automatic.
