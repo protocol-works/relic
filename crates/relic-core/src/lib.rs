@@ -155,7 +155,7 @@ pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use instanced::{InstanceBvh, InstancedMesh};
 pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
-pub use lightmap::Lightmap;
+pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,

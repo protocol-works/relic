@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use glam::Mat4;
-use relic_core::{Lightmap, Scene, SkinnedMeshEntry, StandardMaterial};
+use relic_core::{
+    Lightmap, LightmapFilter, Scene, SkinnedMeshEntry, StandardMaterial, TextureFilter,
+};
 
 use super::{Cached, GeoKey, Renderer};
 use crate::mesh::InstanceData;
@@ -16,7 +18,7 @@ use crate::texture::{GpuTexture2D, LightmapBinding, LightmapParams};
 pub(super) struct MatTexKey {
     /// `content_id`s of the albedo, normal, roughness, emissive, and AO slots.
     maps: [Option<u64>; 5],
-    /// `content_id` of the lightmap and the [`LightmapCache`] slot of its intensity.
+    /// `content_id` of the lightmap and the [`LightmapCache`] slot of its uniform.
     lightmap: Option<(u64, u32)>,
     /// The mesh has a lightmap that contributes nothing: its intensity is zero or its texture
     /// is gone. The bind group samples no lightmap texture, but tells the shader that the mesh
@@ -24,18 +26,25 @@ pub(super) struct MatTexKey {
     lightmap_off: bool,
 }
 
-/// Intensity uniforms of the lightmapped bind groups.
+/// What a lightmap uniform holds: the bits of its intensity and its filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LightmapUniform {
+    intensity: u32,
+    filter: LightmapFilter,
+}
+
+/// Uniforms of the lightmapped bind groups.
 ///
-/// A bind group is keyed by its textures and a slot, not by its intensity, so a lightmap whose
-/// intensity changes keeps its bind group and has its uniform rewritten in place. Meshes that
-/// share every texture but differ in intensity take successive slots, in the order a view
-/// meets them.
+/// A bind group is keyed by its textures and a slot, not by its intensity or filter, so a
+/// lightmap whose intensity or filter changes keeps its bind group and has its uniform
+/// rewritten in place. Meshes that share every texture but differ in either take successive
+/// slots, in the order a view meets them.
 #[derive(Debug, Default)]
 pub(super) struct LightmapCache {
-    /// Intensity bits met in the view being prepared, per material maps and lightmap texture.
-    seen: HashMap<([Option<u64>; 5], u64), Vec<u32>>,
-    /// The uniform of each lightmapped bind group and the intensity bits it holds.
-    params: HashMap<MatTexKey, (LightmapParams, u32)>,
+    /// Uniforms met in the view being prepared, per material maps and lightmap texture.
+    seen: HashMap<([Option<u64>; 5], u64), Vec<LightmapUniform>>,
+    /// The uniform of each lightmapped bind group and what it holds.
+    params: HashMap<MatTexKey, (LightmapParams, LightmapUniform)>,
     /// The uniform shared by every bind group whose lightmap is switched off by its intensity.
     off: Option<LightmapParams>,
 }
@@ -56,12 +65,12 @@ impl LightmapCache {
         self.params.retain(|key, _| live.contains_key(key));
     }
 
-    /// The slot of `intensity` among the meshes of this view that share `maps` and `texture`.
-    fn slot(&mut self, maps: [Option<u64>; 5], texture: u64, intensity: u32) -> u32 {
+    /// The slot of `uniform` among the meshes of this view that share `maps` and `texture`.
+    fn slot(&mut self, maps: [Option<u64>; 5], texture: u64, uniform: LightmapUniform) -> u32 {
         let seen = self.seen.entry((maps, texture)).or_default();
-        let slot = seen.iter().position(|bits| *bits == intensity);
+        let slot = seen.iter().position(|held| *held == uniform);
         slot.unwrap_or_else(|| {
-            seen.push(intensity);
+            seen.push(uniform);
             seen.len() - 1
         }) as u32
     }
@@ -118,17 +127,31 @@ impl Renderer {
             && let id = Some(lightmap.texture)
             && let Some(map) = self.textures.resolve(device, queue, scene, id, frame)
         {
-            let bits = lightmap.intensity.to_bits();
-            tex.lightmap = Some((map, self.lightmaps.slot(tex.maps, map, bits)));
-            let (params, held) = self
-                .lightmaps
-                .params
-                .entry(tex)
-                .or_insert_with(|| (LightmapParams::new(device, lightmap.intensity), bits));
-            if *held != bits {
+            // The bicubic read blends bilinear reads, which a nearest-filtered texture lacks.
+            let nearest = scene
+                .texture(lightmap.texture)
+                .is_some_and(|texture| texture.filter() == TextureFilter::Nearest);
+            let uniform = LightmapUniform {
+                intensity: lightmap.intensity.to_bits(),
+                filter: if nearest {
+                    LightmapFilter::Texture
+                } else {
+                    lightmap.filter
+                },
+            };
+            tex.lightmap = Some((map, self.lightmaps.slot(tex.maps, map, uniform)));
+            let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
+                let params = LightmapParams::new(device, lightmap.intensity);
+                params.set_filter(queue, uniform.filter);
+                (params, uniform)
+            });
+            if held.intensity != uniform.intensity {
                 params.set_intensity(queue, lightmap.intensity);
-                *held = bits;
             }
+            if held.filter != uniform.filter {
+                params.set_filter(queue, uniform.filter);
+            }
+            *held = uniform;
         }
         if lightmap.is_some() && tex.lightmap.is_none() {
             tex.lightmap_off = true;
@@ -283,19 +306,27 @@ mod tests {
 
     const MAPS: [Option<u64>; 5] = [Some(7), None, None, None, None];
 
+    /// The uniform of a lightmap at `intensity` read through its texture's filter.
+    fn uniform(intensity: f32) -> LightmapUniform {
+        LightmapUniform {
+            intensity: intensity.to_bits(),
+            filter: LightmapFilter::Texture,
+        }
+    }
+
     #[test]
     fn a_changed_intensity_takes_the_same_slot_in_the_next_view() {
         let mut cache = LightmapCache::default();
         cache.begin_view();
-        assert_eq!(cache.slot(MAPS, 1, 1.0_f32.to_bits()), 0);
+        assert_eq!(cache.slot(MAPS, 1, uniform(1.0)), 0);
         // Asked again within the view, an intensity keeps its slot.
-        assert_eq!(cache.slot(MAPS, 1, 1.0_f32.to_bits()), 0);
+        assert_eq!(cache.slot(MAPS, 1, uniform(1.0)), 0);
 
         // A fading lightmap brings a new value every frame; it must reuse slot 0, and with it
         // the bind group and uniform of the frame before.
         for frame in 1..100_u32 {
             cache.begin_view();
-            let faded = (1.0 + frame as f32 * 0.01).to_bits();
+            let faded = uniform(1.0 + frame as f32 * 0.01);
             assert_eq!(cache.slot(MAPS, 1, faded), 0, "frame {frame}");
         }
     }
@@ -304,26 +335,32 @@ mod tests {
     fn meshes_that_differ_only_in_intensity_take_successive_slots() {
         let mut cache = LightmapCache::default();
         cache.begin_view();
-        assert_eq!(cache.slot(MAPS, 1, 1.0_f32.to_bits()), 0);
-        assert_eq!(cache.slot(MAPS, 1, 4.0_f32.to_bits()), 1);
-        assert_eq!(cache.slot(MAPS, 1, 1.0_f32.to_bits()), 0);
+        assert_eq!(cache.slot(MAPS, 1, uniform(1.0)), 0);
+        assert_eq!(cache.slot(MAPS, 1, uniform(4.0)), 1);
+        assert_eq!(cache.slot(MAPS, 1, uniform(1.0)), 0);
         // Another lightmap texture, or other material maps, count their own slots.
-        assert_eq!(cache.slot(MAPS, 2, 4.0_f32.to_bits()), 0);
-        assert_eq!(cache.slot([None; 5], 1, 4.0_f32.to_bits()), 0);
+        assert_eq!(cache.slot(MAPS, 2, uniform(4.0)), 0);
+        assert_eq!(cache.slot([None; 5], 1, uniform(4.0)), 0);
+        // So does a lightmap read with another filter, as the filter lives in the uniform too.
+        let bicubic = LightmapUniform {
+            filter: LightmapFilter::Bicubic,
+            ..uniform(1.0)
+        };
+        assert_eq!(cache.slot(MAPS, 1, bicubic), 2);
     }
 
     #[test]
     fn textures_a_view_did_not_use_are_forgotten() {
         let mut cache = LightmapCache::default();
         cache.begin_view();
-        cache.slot(MAPS, 1, 1.0_f32.to_bits());
-        cache.slot(MAPS, 2, 1.0_f32.to_bits());
+        cache.slot(MAPS, 1, uniform(1.0));
+        cache.slot(MAPS, 2, uniform(1.0));
         assert_eq!(cache.seen.len(), 2);
 
         // The next view uses only the first texture; the view after that starts without the
         // second, so the table follows the scene instead of growing with its history.
         cache.begin_view();
-        cache.slot(MAPS, 1, 1.0_f32.to_bits());
+        cache.slot(MAPS, 1, uniform(1.0));
         cache.begin_view();
         assert_eq!(cache.seen.len(), 1);
         assert!(cache.seen.contains_key(&(MAPS, 1)));

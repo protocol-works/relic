@@ -421,6 +421,54 @@ fn each_lamp_bakes_as_bright_as_the_renderer_shades_it() {
     assert_close(floor_centre(short, 4), [falloff * window; 3], 1e-3, "range");
 }
 
+/// A dark scene lit by a sun straight overhead, and the light it bakes onto an open floor.
+fn overhead_sun() -> (Scene, f32) {
+    let mut scene = dark_scene();
+    scene.directional_light = DirectionalLight::new(Vec3::Y, 1.0);
+    let lit = RUNTIME_DIRECTIONAL_TINT.x * RUNTIME_DIRECT_LIGHT_SCALE / PI;
+    (scene, lit)
+}
+
+#[test]
+fn a_shadow_edge_across_a_texel_leaves_it_partly_lit() {
+    // A blocker over the `x < 0` half of a 2 x 2 floor of nine texels a side: its edge runs
+    // down the middle of the middle column.
+    let (mut scene, lit) = overhead_sun();
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(10.0, 10.0),
+            StandardMaterial::new([0.0; 3], 0.0, 1.0).with_double_sided(true),
+        )
+        .with_xyz(-5.0, 1.0, 0.0),
+    );
+    let texels = floor_texels(scene, 2.0, 64, 0);
+    // PlaneGeometry lays `u` along +X; rows may run either way along Z, so read the middle row.
+    let column = |x: usize| texels[4 * 9 + x][0];
+    assert_eq!(column(3), 0.0, "fully shadowed");
+    assert!((column(5) / lit - 1.0).abs() < 1e-3, "fully lit");
+    // Paths spread over the texel: half of it in shadow, not all or nothing.
+    let edge = column(4) / lit;
+    assert!(
+        (0.35..0.65).contains(&edge),
+        "edge texel at {edge} of full light"
+    );
+}
+
+#[test]
+fn texels_at_the_foot_of_a_box_stay_as_bright_as_the_open_floor() {
+    // A box standing on the `x < 0` half of the floor: half of the middle column's footprint
+    // is buried inside it. That half is left out instead of counting as dark.
+    let (mut scene, lit) = overhead_sun();
+    let white = StandardMaterial::new([0.8; 3], 0.0, 1.0);
+    scene.add_mesh(Mesh::new(BoxGeometry::new(2.0, 1.0, 4.0), white).with_xyz(-1.0, 0.5, 0.0));
+    let texels = floor_texels(scene, 2.0, 64, 0);
+    let foot = texels[4 * 9 + 4][0] / lit;
+    assert!(
+        (foot - 1.0).abs() < 1e-3,
+        "foot of the box at {foot} of full light"
+    );
+}
+
 #[test]
 fn area_lights_match_their_exact_form_factor_near_and_far() {
     let panel = |height: f32, side: f32| {
@@ -461,7 +509,9 @@ fn area_lights_match_their_exact_form_factor_near_and_far() {
 
     // A slab between panel and floor blocks the share of the panel behind it. Seen from the
     // floor's centre, a slab of half side `s` at height `b` hides the part of the panel inside
-    // the same pyramid, whose form factor is the closed form above with `a = s`, `h = b`.
+    // the same pyramid, whose form factor is the closed form above with `a = s`, `h = b`. A
+    // texel holds the average over its area, so the floor is small enough that its middle
+    // texel is all but that one point.
     let shadowed = |slab_height: f32| {
         let mut scene = dark_scene();
         let light = RectAreaLight::from_linear(Vec3::Y, [1.0; 3], 0.7, 4.0, 4.0);
@@ -473,7 +523,7 @@ fn area_lights_match_their_exact_form_factor_near_and_far() {
             )
             .with_xyz(0.0, slab_height, 0.0),
         );
-        floor_centre(scene, 2048)[0]
+        floor_centre_of(scene, 0.05, 2048, 0)[0]
     };
     let square = |a: f32, h: f32| {
         let slant = a / (a * a + h * h).sqrt();

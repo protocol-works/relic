@@ -10,7 +10,8 @@ use crate::world::Mesh;
 /// times [`Self::intensity`] shows the surface in its own base color, the way a white ambient
 /// light of intensity `1.0` does. Register it with `srgb = true` when it was painted or encoded
 /// as a picture and `srgb = false` when it stores linear values. It is sampled with its own wrap
-/// mode and filter, so a clamped atlas does not bleed across its border.
+/// mode and filter, so a clamped atlas does not bleed across its border, and [`Self::filter`]
+/// can smooth it further.
 ///
 /// The mesh is read through [`crate::MeshData::lightmap_uvs`], or through its first UV set when
 /// it has no second one. A skinned mesh uses the second UV set of its base mesh, and a VAT mesh
@@ -34,6 +35,23 @@ pub struct Lightmap {
     /// Multiplier on the baked light (`>= 0.0`, default `1.0`); values above `1.0` recover the
     /// range of a bake stored in eight bits per channel.
     pub intensity: f32,
+    /// How the texture is filtered between texels (default [`LightmapFilter::Texture`]).
+    pub filter: LightmapFilter,
+}
+
+/// How a [`Lightmap`] is read between the centres of its texels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LightmapFilter {
+    /// One read through the texture's own filter: bilinear, which shows the texel grid as
+    /// creases and stair-stepped shadow edges where texels are large on screen.
+    #[default]
+    Texture,
+    /// A cubic B-spline over the nearest four by four texels, taken in four bilinear reads:
+    /// smooth across texels, at the cost of a slight blur. The read reaches one texel past the
+    /// last one a bilinear read would use, so charts need at least two texels of padding to
+    /// keep their neighbours' light out. A texture with nearest filtering is read through its
+    /// own filter instead.
+    Bicubic,
 }
 
 impl Lightmap {
@@ -45,6 +63,7 @@ impl Lightmap {
             uv_scale: [1.0, 1.0],
             uv_offset: [0.0, 0.0],
             intensity: 1.0,
+            filter: LightmapFilter::Texture,
         }
     }
 
@@ -63,6 +82,14 @@ impl Lightmap {
     #[must_use]
     pub const fn with_uv_rect(self, min: [f32; 2], size: [f32; 2]) -> Self {
         self.with_uv_transform(size, min)
+    }
+
+    /// Sets how the texture is filtered between texels.
+    #[inline]
+    #[must_use]
+    pub const fn with_filter(mut self, filter: LightmapFilter) -> Self {
+        self.filter = filter;
+        self
     }
 
     /// Sets the multiplier on the baked light; negative and non-finite values become `0.0`.
@@ -99,9 +126,11 @@ mod tests {
     fn lightmap_builders_place_uvs_and_sanitize_intensity() {
         let map = Lightmap::new(TextureId::from_raw(3));
         assert_eq!(
-            (map.uv_scale, map.uv_offset, map.intensity),
-            ([1.0; 2], [0.0; 2], 1.0)
+            (map.uv_scale, map.uv_offset, map.intensity, map.filter),
+            ([1.0; 2], [0.0; 2], 1.0, LightmapFilter::Texture)
         );
+        let smooth = map.with_filter(LightmapFilter::Bicubic);
+        assert_eq!(smooth.filter, LightmapFilter::Bicubic);
 
         let tile = map.with_uv_rect([0.5, 0.25], [0.25, 0.5]);
         assert_eq!((tile.uv_scale, tile.uv_offset), ([0.25, 0.5], [0.5, 0.25]));
