@@ -657,10 +657,13 @@ impl AsRef<wgpu::BindGroup> for MaterialBindGroup {
 /// `@group(1)` binding of the lightmap texture.
 pub(crate) const LIGHTMAP_BINDING: u32 = 6;
 /// `@group(1)` binding of the lightmap uniform (`x` = intensity, `y` = `1.0` when a lightmap is
-/// bound, `z` = `1.0` for [`LightmapFilter::Bicubic`]).
+/// bound, `z` = `1.0` for [`LightmapFilter::Bicubic`], `w` = `1.0` when a direction texture is
+/// bound).
 pub(crate) const LIGHTMAP_PARAMS_BINDING: u32 = 7;
 /// `@group(1)` binding of the lightmap's sampler.
 pub(crate) const LIGHTMAP_SAMPLER_BINDING: u32 = 8;
+/// `@group(1)` binding of the lightmap's direction texture ([`relic_core::Lightmap::direction`]).
+pub(crate) const LIGHTMAP_DIRECTION_BINDING: u32 = 9;
 
 /// The uniform a lightmap's intensity and [`LightmapFilter`] are read from. One belongs to each
 /// `@group(1)` bind group that binds a lightmap, so either can change without rebuilding the
@@ -701,6 +704,13 @@ impl LightmapParams {
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&intensity));
     }
 
+    /// Sets whether the shader reads the direction texture of the bind group
+    /// ([`LightmapBinding::with_direction`]); without one bound, keep it `false`.
+    pub fn set_directional(&self, queue: &wgpu::Queue, directional: bool) {
+        let flag = if directional { 1.0_f32 } else { 0.0 };
+        queue.write_buffer(&self.buffer, 12, bytemuck::bytes_of(&flag));
+    }
+
     /// Sets how the lightmap is read between its texels. [`LightmapFilter::Bicubic`] assumes
     /// the bound sampler filters linearly.
     pub fn set_filter(&self, queue: &wgpu::Queue, filter: LightmapFilter) {
@@ -731,6 +741,9 @@ pub struct LightmapBinding<'a> {
     pub sampler: &'a wgpu::Sampler,
     /// Uniform holding the multiplier on the baked light.
     pub params: &'a LightmapParams,
+    /// The direction the baked light comes from ([`relic_core::Lightmap::direction`]), read
+    /// with [`Self::sampler`]; `None` binds a placeholder the shader ignores.
+    pub direction: Option<&'a wgpu::TextureView>,
 }
 
 impl<'a> LightmapBinding<'a> {
@@ -740,7 +753,16 @@ impl<'a> LightmapBinding<'a> {
             view: texture.view(),
             sampler: texture.sampler(),
             params,
+            direction: None,
         }
+    }
+
+    /// Also binds the direction texture `direction`, laid out like the lightmap. The shader
+    /// reads it once [`LightmapParams::set_directional`] is `true`.
+    #[must_use]
+    pub fn with_direction(mut self, direction: &'a GpuTexture2D) -> Self {
+        self.direction = Some(direction.view());
+        self
     }
 }
 
@@ -768,9 +790,11 @@ pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayout
 /// * `binding 4`: emissive `texture_2d<f32>` (default [`Self::white_linear`] → `vec3(1.0)`)
 /// * `binding 5`: ambient occlusion `texture_2d<f32>` (default [`Self::white_linear`] → `sample.r == 1.0`)
 /// * `binding 6`: lightmap `texture_2d<f32>` (default [`Self::white_linear`], unused when no lightmap is bound)
-/// * `binding 7`: lightmap uniform `vec4<f32>`: `x` intensity, `y` `1.0` when a lightmap is bound, `z` `1.0` to read it bicubically
-///   (default all zero)
+/// * `binding 7`: lightmap uniform `vec4<f32>`: `x` intensity, `y` `1.0` when a lightmap is bound, `z` `1.0` to read it bicubically,
+///   `w` `1.0` when a direction texture is bound (default all zero)
 /// * `binding 8`: filtering [`wgpu::Sampler`] of the lightmap
+/// * `binding 9`: lightmap direction `texture_2d<f32>` (default [`Self::white_linear`], unused
+///   unless the lightmap uniform's `w` is `1.0`)
 #[derive(Debug)]
 pub struct DefaultTextures {
     /// Shared `@group(1)` material bind-group layout.
@@ -816,6 +840,7 @@ impl DefaultTextures {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                sampled_texture_entry(LIGHTMAP_DIRECTION_BINDING),
             ],
         })
     }
@@ -876,6 +901,10 @@ impl DefaultTextures {
                 wgpu::BindGroupEntry {
                     binding: LIGHTMAP_SAMPLER_BINDING,
                     resource: wgpu::BindingResource::Sampler(white_linear.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_DIRECTION_BINDING,
+                    resource: wgpu::BindingResource::TextureView(white_linear.view()),
                 },
             ],
         });
@@ -969,6 +998,9 @@ impl DefaultTextures {
         let lightmap_params = lightmap.map_or(&self.no_lightmap, |l| l.params);
         let lightmap_view = lightmap.map_or_else(|| self.white_linear.view(), |l| l.view);
         let lightmap_sampler = lightmap.map_or_else(|| self.white_linear.sampler(), |l| l.sampler);
+        let direction_view = lightmap
+            .and_then(|l| l.direction)
+            .unwrap_or_else(|| self.white_linear.view());
         let sampler = sampler_override.unwrap_or_else(|| self.white_srgb.sampler());
         let albedo_view = albedo.unwrap_or_else(|| self.white_srgb.view());
         let normal_view = normal.unwrap_or_else(|| self.flat_normal.view());
@@ -1014,6 +1046,10 @@ impl DefaultTextures {
                 wgpu::BindGroupEntry {
                     binding: LIGHTMAP_SAMPLER_BINDING,
                     resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: LIGHTMAP_DIRECTION_BINDING,
+                    resource: wgpu::BindingResource::TextureView(direction_view),
                 },
             ],
         })

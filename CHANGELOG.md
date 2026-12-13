@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Directional Lightmaps
+
+- Normal maps keep their relief under baked light. `BakeSettings::with_directional(true)` also
+  bakes, per texel, the direction the light comes from (weighted by brightness) and how much of
+  it comes from there, into a second atlas with the same layout as the light.
+  `LightmapBake::apply` sets it as the new `Lightmap::direction` (`Lightmap::with_direction`);
+  `LightmapBake::directions` and `to_direction_texture` expose it. The lit shaders then scale
+  the baked light by the ratio of the half-Lambert terms of the normal-mapped and the unmapped
+  normal toward that direction, less so where the light comes from all around. A surface
+  without a normal map looks exactly as before, as does any lightmap without a direction.
+- Off by default. A direction atlas is eight bits per channel (RGBA, four bytes a texel), so it
+  doubles a lightmap's GPU memory, and a directional lightmap costs one more texture read per
+  pixel (four with `LightmapFilter::Bicubic`). Lightmaps without a direction skip the read.
+- `Lightmap::direction` and `BakeSettings::directional` are new public fields, and
+  `LightmapBinding` has a new `direction` field (`LightmapBinding::with_direction`, with
+  `LightmapParams::set_directional`); each breaks struct-literal construction of its type.
+  The material bind group layout gains a texture at `binding 9`, so the lit shaders sample 15
+  textures per fragment stage, within the downlevel limit of 16.
+
 ### Changed — Smoother Baked Light
 
 - The lightmap baker spreads each texel's paths over the texel's area, four from each point,

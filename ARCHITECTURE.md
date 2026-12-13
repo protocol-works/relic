@@ -135,7 +135,9 @@ Each instance carries its transform and material parameters. The fragment shader
   cubemaps from `IblCache` when `Scene::environment` is set, and an analytic hemisphere and softbox
   model when it is not.
 - **Baked light:** the mesh's `Lightmap`, or without one the scene's `IrradianceVolume`, a grid of
-  ambient-cube probes stored in a 2D atlas. Fog, sprites, points and particles that opt in take
+  ambient-cube probes stored in a 2D atlas. A lightmap with a direction texture scales its light
+  by the half-Lambert ratio of the normal-mapped to the unmapped normal toward the baked
+  direction, so normal maps keep their relief. Fog, sprites, points and particles that opt in take
   the volume's light averaged over all directions.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
 - **Cutouts:** fragments below a material's alpha cutoff are discarded. A material that opts in
