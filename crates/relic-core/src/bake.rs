@@ -30,10 +30,14 @@
 //! every random number comes from [`crate::math::hash`], and the result does not depend on how
 //! many threads traced it.
 
+mod direction;
+mod incoming;
 mod raster;
 mod trace;
 mod unwrap;
 
+#[cfg(test)]
+mod direction_tests;
 #[cfg(test)]
 mod tests;
 
@@ -111,6 +115,11 @@ pub struct BakeSettings {
     /// The meshes to bake lightmaps for, or `None` (the default) for every eligible mesh.
     /// Other meshes still block and bounce light.
     pub receivers: Option<Vec<NodeId>>,
+    /// Whether to also bake the direction the light comes from at each texel (default
+    /// `false`), so normal maps keep their relief under baked light. It is stored as a second
+    /// atlas of the same layout ([`LightmapBake::to_direction_texture`]), which doubles the
+    /// memory of the lightmap; see [`Lightmap::direction`].
+    pub directional: bool,
 }
 
 impl Default for BakeSettings {
@@ -124,6 +133,7 @@ impl Default for BakeSettings {
             seed: 0,
             max_intensity: 8.0,
             receivers: None,
+            directional: false,
         }
     }
 }
@@ -189,6 +199,13 @@ impl BakeSettings {
         self
     }
 
+    /// Sets whether to bake the direction the light comes from ([`Self::directional`]).
+    #[must_use]
+    pub const fn with_directional(mut self, directional: bool) -> Self {
+        self.directional = directional;
+        self
+    }
+
     fn max_side(&self) -> u32 {
         self.max_atlas_size.clamp(8, MAX_ATLAS_SIDE)
     }
@@ -248,6 +265,8 @@ pub struct LightmapBake {
     width: u32,
     height: u32,
     texels: Vec<[f32; 3]>,
+    /// `[x, y, z, directionality]` per texel when the bake is directional, else empty.
+    directions: Vec<[f32; 4]>,
     placements: Vec<LightmapPlacement>,
     max_intensity: f32,
     filter: LightmapFilter,
@@ -330,7 +349,8 @@ impl LightmapBake {
     }
 
     /// The [`Lightmap`] that reads `placement`'s square of the atlas registered as `texture`,
-    /// with [`Self::filter`].
+    /// with [`Self::filter`]. For a directional bake, register [`Self::to_direction_texture`]
+    /// too and add it with [`Lightmap::with_direction`].
     pub fn lightmap(&self, texture: TextureId, placement: &LightmapPlacement) -> Lightmap {
         self.placed(texture, placement, self.intensity())
     }
@@ -347,15 +367,23 @@ impl LightmapBake {
             .with_filter(self.filter)
     }
 
-    /// Registers the atlas with `scene` and gives every baked mesh its [`Lightmap`].
+    /// Registers the atlas with `scene` and gives every baked mesh its [`Lightmap`]. A
+    /// directional bake also registers [`Self::to_direction_texture`] and sets it as each
+    /// lightmap's [`Lightmap::direction`].
     ///
     /// Returns the atlas texture, or `None` when no mesh was baked. The lights that were baked
     /// keep shining: turn them off, or the scene is lit twice.
     pub fn apply(&self, scene: &mut Scene) -> Option<TextureId> {
         let texture = scene.add_texture(self.to_texture()?);
+        let direction = self
+            .to_direction_texture()
+            .map(|direction| scene.add_texture(direction));
         let intensity = self.intensity();
         for placement in &self.placements {
-            let lightmap = self.placed(texture, placement, intensity);
+            let mut lightmap = self.placed(texture, placement, intensity);
+            if let Some(direction) = direction {
+                lightmap = lightmap.with_direction(direction);
+            }
             if let Some(mesh) = scene.mesh_mut(placement.node) {
                 mesh.lightmap = Some(lightmap);
             }
@@ -367,19 +395,26 @@ impl LightmapBake {
 /// Runs `job` for every index below `count` and returns the results in index order, on all
 /// available cores where the target has threads.
 fn parallel_map<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    parallel_map_on(available_threads(), count, job)
+}
+
+/// The cores a bake may use: all of them where the target has threads, else one.
+fn available_threads() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     #[cfg(target_arch = "wasm32")]
     let threads = 1;
-    parallel_map_on(threads.min(count / 64 + 1), count, job)
+    threads
 }
 
-/// [`parallel_map`] on `threads` workers, each taking one contiguous run of indices.
+/// [`parallel_map`] on at most `threads` workers, each taking one contiguous run of indices;
+/// a short job takes fewer.
 fn parallel_map_on<T: Send>(
     threads: usize,
     count: usize,
     job: impl Fn(usize) -> T + Sync,
 ) -> Vec<T> {
+    let threads = threads.min(count / 64 + 1);
     if threads <= 1 || cfg!(target_arch = "wasm32") {
         return (0..count).map(job).collect();
     }
@@ -551,7 +586,16 @@ pub fn generate_lightmap_uvs(scene: &mut Scene, settings: &BakeSettings) -> Vec<
 /// skinned, VAT, instanced, batched and LOD meshes take no part. The back of a single-sided
 /// surface is black. The part of a texel buried inside another mesh is left out of its average,
 /// and a texel buried for the most part takes the light of its neighbours.
+///
+/// With [`BakeSettings::directional`], each texel also records the direction its light comes
+/// from, weighted by brightness: each path along its first ray, each lamp and area light along
+/// the line to it.
 pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
+    bake_lightmaps_on(scene, settings, available_threads())
+}
+
+/// [`bake_lightmaps`] traced on at most `threads` workers.
+fn bake_lightmaps_on(scene: &Scene, settings: &BakeSettings, threads: usize) -> LightmapBake {
     let padding = settings.effective_padding();
     let filter = if padding >= BICUBIC_PADDING {
         LightmapFilter::Bicubic
@@ -562,6 +606,7 @@ pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
         width: 0,
         height: 0,
         texels: Vec::new(),
+        directions: Vec::new(),
         placements: Vec::new(),
         max_intensity: settings.max_intensity,
         filter,
@@ -637,33 +682,49 @@ pub fn bake_lightmaps(scene: &Scene, settings: &BakeSettings) -> LightmapBake {
         .filter_map(|(slot, sample)| sample.map(|sample| (slot, sample)))
         .collect();
     let (count, bounces) = (settings.sample_count(), settings.bounce_count());
-    let traced = parallel_map(covered.len(), |index| {
+    let traced = parallel_map_on(threads, covered.len(), |index| {
         let (slot, sample) = covered[index];
         let (x, y) = (slot as u32 % width, slot as u32 / width);
         let corner = Vec2::new(x as f32, y as f32);
         let footprint = |offset: Vec2| sample.point(&triangles, corner, offset);
-        let (light, buried) =
-            world.receive(sample.centre, Some(&footprint), bounces, count, |path| {
-                Sampler::new(x, y, settings.seed, path)
-            });
+        let received = world.receive(sample.centre, Some(&footprint), bounces, count, |path| {
+            Sampler::new(x, y, settings.seed, path)
+        });
         // Mostly buried inside a mesh: leave the texel to dilation.
-        (buried * 2 <= count).then_some(light)
+        (received.buried * 2 <= count).then_some(received.incoming)
     });
 
     let mut texels = vec![Vec3::ZERO; samples.len()];
+    let mut toward = vec![Vec3::ZERO; samples.len()];
     let mut valid = vec![false; samples.len()];
-    for (&(slot, _), light) in covered.iter().zip(traced) {
-        if let Some(light) = light.filter(|light| light.is_finite()) {
-            texels[slot] = light.max(Vec3::ZERO);
+    for (&(slot, _), incoming) in covered.iter().zip(traced) {
+        if let Some(incoming) = incoming.filter(|incoming| incoming.light.is_finite()) {
+            texels[slot] = incoming.light.max(Vec3::ZERO);
+            toward[slot] = incoming.mean_direction();
             valid[slot] = true;
         }
     }
+    // The directions are dilated from the same texels as the light, so both atlases match.
+    let directions = if settings.directional {
+        let mut direction_valid = valid.clone();
+        dilate(
+            &mut toward,
+            &mut direction_valid,
+            width,
+            height,
+            padding.max(1),
+        );
+        toward.iter().map(|mean| direction::encode(*mean)).collect()
+    } else {
+        Vec::new()
+    };
     dilate(&mut texels, &mut valid, width, height, padding.max(1));
 
     LightmapBake {
         width,
         height,
         texels: texels.iter().map(Vec3::to_array).collect(),
+        directions,
         placements,
         max_intensity: settings.max_intensity,
         filter,
@@ -721,9 +782,12 @@ pub fn bake_irradiance_volume(
             normal: AXES[face],
             geometric_normal: AXES[face],
         };
-        let (light, _) = world.receive(point, None, bounces, count, |path| {
-            Sampler::new(probe as u32, 0x800 + face as u32, settings.seed, path)
-        });
+        let light = world
+            .receive(point, None, bounces, count, |path| {
+                Sampler::new(probe as u32, 0x800 + face as u32, settings.seed, path)
+            })
+            .incoming
+            .light;
         if light.is_finite() {
             light.max(Vec3::ZERO).to_array()
         } else {

@@ -21,6 +21,7 @@ use crate::scene::NodeId;
 use crate::texture::{Texture2D, TextureWrap};
 use crate::world::Scene;
 
+use super::incoming::{Gathered, Incoming, Received};
 use super::{
     RUNTIME_DIRECT_LIGHT_SCALE, RUNTIME_DIRECTIONAL_TINT, RUNTIME_EMISSIVE_SCALE,
     RUNTIME_MIN_LIGHT_DISTANCE_SQUARED, entry_mesh,
@@ -383,8 +384,8 @@ impl BakeWorld {
     /// Light the scene's directional, point and spot lights shine straight onto a surface at
     /// `origin` (already lifted off the surface) facing `normal`, with shadows. It needs no
     /// random numbers, so it is the same for every path through the point.
-    fn lamps(&self, origin: Vec3, normal: Vec3) -> Vec3 {
-        let mut light = Vec3::ZERO;
+    fn lamps(&self, origin: Vec3, normal: Vec3) -> Incoming {
+        let mut light = Incoming::NONE;
         // The renderer's Lambert term divides by pi and a lightmap texel is applied without it,
         // so a texel holds a lamp's shaded radiance over pi.
         let scale = RUNTIME_DIRECT_LIGHT_SCALE * FRAC_1_PI;
@@ -401,9 +402,11 @@ impl BakeWorld {
             let direction = sun.direction.normalize_or(Vec3::Y);
             let cosine = normal.dot(direction);
             if cosine > 0.0 && !shadowed(direction, f32::INFINITY) {
-                light += RUNTIME_DIRECTIONAL_TINT
-                    * Vec3::from(sun.color)
-                    * (sun.intensity * scale * cosine);
+                let tinted = RUNTIME_DIRECTIONAL_TINT * Vec3::from(sun.color);
+                light.add(Incoming::from(
+                    direction,
+                    tinted * (sun.intensity * scale * cosine),
+                ));
             }
         }
         let punctual = |position: Vec3, range: f32| -> Option<(Vec3, f32, f32)> {
@@ -428,7 +431,8 @@ impl BakeWorld {
                 continue;
             };
             if !shadowed(direction, distance - self.ray_offset) {
-                light += Vec3::from(lamp.color) * (lamp.intensity * scale * weight);
+                let shine = Vec3::from(lamp.color) * (lamp.intensity * scale * weight);
+                light.add(Incoming::from(direction, shine));
             }
         }
         for spot in &self.spots {
@@ -443,7 +447,8 @@ impl BakeWorld {
             let cos_inner = spot.inner_angle.cos().max(cos_outer + 1e-4);
             let cone = smoothstep(cos_outer, cos_inner, cos_theta);
             if cone > 0.0 && !shadowed(direction, distance - self.ray_offset) {
-                light += Vec3::from(spot.color) * (spot.intensity * scale * weight * cone);
+                let shine = Vec3::from(spot.color) * (spot.intensity * scale * weight * cone);
+                light.add(Incoming::from(direction, shine));
             }
         }
         light
@@ -528,8 +533,10 @@ impl BakeWorld {
     /// edge that crosses it leaves it partly lit.
     ///
     /// A point most of whose paths begin by meeting the back of a surface is buried inside a
-    /// mesh, and is left out of the average. Returns the light and how many paths left from
-    /// buried points; when every point is buried, the light is their average all the same.
+    /// mesh, and is left out of the average. Returns the light, where it comes from, and how
+    /// many paths left from buried points; when every point is buried, the light is their
+    /// average all the same. Each path counts its light as arriving along its first ray, each
+    /// lamp and area light along the line to it.
     pub(super) fn receive(
         &self,
         centre: SurfacePoint,
@@ -537,7 +544,7 @@ impl BakeWorld {
         bounces: u32,
         paths: u32,
         sampler: impl Fn(u32) -> Sampler,
-    ) -> (Vec3, u32) {
+    ) -> Received {
         let paths = paths.max(1);
         let points = footprint.map_or(1, |_| paths.div_ceil(PATHS_PER_POINT));
         let per_point = paths.div_ceil(points);
@@ -567,7 +574,7 @@ impl BakeWorld {
             for path in paths_here.clone() {
                 let sampler = sampler(path);
                 let (light, back) = self.gather(origin, point.normal, bounces, &sampler);
-                point_light.light += light;
+                point_light.light.add(light);
                 behind += u32::from(back);
                 for (panel, (factor, seen)) in self
                     .rects
@@ -585,7 +592,10 @@ impl BakeWorld {
                 }
             }
             point_light.paths = paths_here.len() as u32;
-            point_light.light += self.lamps(origin, point.normal) * point_light.paths as f32;
+            let lamps = self.lamps(origin, point.normal);
+            point_light
+                .light
+                .add(lamps.scaled(point_light.paths as f32));
             if behind * 2 > point_light.paths {
                 buried.add(&point_light);
             } else {
@@ -596,7 +606,7 @@ impl BakeWorld {
         if kept.paths == 0 {
             kept = buried;
         }
-        let mut light = kept.light / kept.paths.max(1) as f32;
+        let mut light = kept.light.scaled(1.0 / kept.paths.max(1) as f32);
         for ((panel, factor), (seen, total)) in self.rects.iter().zip(&panels).zip(&kept.panels) {
             let Some((form_factor, visible_centre)) = factor else {
                 continue;
@@ -609,24 +619,38 @@ impl BakeWorld {
             } else {
                 1.0
             };
-            light += Vec3::from(panel.color) * (panel.intensity * form_factor * visible);
+            let shine = Vec3::from(panel.color) * (panel.intensity * form_factor * visible);
+            light.add(Incoming::from(visible_centre.normalize_or_zero(), shine));
         }
-        (light, buried_paths)
+        Received {
+            incoming: light,
+            buried: buried_paths,
+        }
     }
 
     /// One path of [`Self::receive`] from `origin` (already lifted off the surface) on a surface
-    /// facing `normal`, without the lights that shine straight on the point. Also returns
-    /// whether its first ray met the back of a surface.
-    fn gather(&self, origin: Vec3, normal: Vec3, bounces: u32, sampler: &Sampler) -> (Vec3, bool) {
+    /// facing `normal`, without the lights that shine straight on the point, all of it arriving
+    /// along the path's first ray. Also returns whether that ray met the back of a surface.
+    fn gather(
+        &self,
+        origin: Vec3,
+        normal: Vec3,
+        bounces: u32,
+        sampler: &Sampler,
+    ) -> (Incoming, bool) {
         let mut origin = origin;
         let mut facing = normal;
         let mut throughput = Vec3::ONE;
         // Sampler dimensions come in fours per path vertex: two for the direction leaving it,
         // then two for the area lights shining on it. The first vertex is the baked point.
         let mut total = Vec3::ZERO;
+        let mut first = normal;
         for depth in 0..=bounces {
             let dim = depth * 4;
             let direction = cosine_direction(facing, sampler.next(dim), sampler.next(dim + 1));
+            if depth == 0 {
+                first = direction;
+            }
             let ray = Ray {
                 origin,
                 dir: direction,
@@ -636,7 +660,7 @@ impl BakeWorld {
                 break;
             };
             if hit.backface {
-                return (total, depth == 0);
+                return (Incoming::from(first, total), depth == 0);
             }
             total += throughput * hit.emission;
             if depth == bounces {
@@ -649,44 +673,10 @@ impl BakeWorld {
             origin = ray.at(hit.distance) + hit.normal * self.ray_offset;
             facing = hit.normal;
             total += throughput
-                * (self.lamps(origin, facing)
+                * (self.lamps(origin, facing).light
                     + self.bounce_panels(origin, facing, sampler, dim + 6));
         }
-        (total, false)
-    }
-}
-
-/// Light gathered by some of the paths of [`BakeWorld::receive`].
-struct Gathered {
-    /// Summed over the paths, not yet averaged.
-    light: Vec3,
-    paths: u32,
-    /// `(unblocked, total)` light that the paths' sampled points of each area light carry.
-    panels: Vec<(f32, f32)>,
-}
-
-impl Gathered {
-    fn new(panels: usize) -> Self {
-        Self {
-            light: Vec3::ZERO,
-            paths: 0,
-            panels: vec![(0.0, 0.0); panels],
-        }
-    }
-
-    fn clear(&mut self) {
-        self.light = Vec3::ZERO;
-        self.paths = 0;
-        self.panels.fill((0.0, 0.0));
-    }
-
-    fn add(&mut self, other: &Self) {
-        self.light += other.light;
-        self.paths += other.paths;
-        for (sum, part) in self.panels.iter_mut().zip(&other.panels) {
-            sum.0 += part.0;
-            sum.1 += part.1;
-        }
+        (Incoming::from(first, total), false)
     }
 }
 

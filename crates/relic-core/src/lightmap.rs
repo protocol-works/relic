@@ -24,6 +24,10 @@ use crate::world::Mesh;
 /// [`crate::StandardMaterial`]; transmissive surfaces let it through like any other diffuse
 /// light, and unlit materials ignore it. [`crate::InstancedMesh`], [`crate::BatchedMesh`] and
 /// [`crate::Lod`] nodes do not read lightmaps.
+///
+/// A lightmap may also carry a [`Self::direction`] texture: the main direction the baked light
+/// arrives from at each texel, which lets a normal-mapped surface keep its relief under baked
+/// light.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lightmap {
     /// The baked texture.
@@ -37,6 +41,17 @@ pub struct Lightmap {
     pub intensity: f32,
     /// How the texture is filtered between texels (default [`LightmapFilter::Texture`]).
     pub filter: LightmapFilter,
+    /// The direction the baked light comes from at each texel (default `None`), laid out like
+    /// [`Self::texture`] and read through the same UVs, sampler and [`Self::filter`].
+    ///
+    /// Each texel holds a world-space unit direction toward the light in `rgb` as
+    /// `direction * 0.5 + 0.5`, and in `a` how much of the light comes from that direction:
+    /// `0.0` for light that arrives evenly from the whole hemisphere, `1.0` for light from that
+    /// one direction. Register it with `srgb = false`. A surface whose normal map tilts its
+    /// normal toward the direction receives more of the baked light and one tilted away less,
+    /// by the half-Lambert ratio; a surface without a normal map receives the same light as
+    /// without a direction. [`crate::LightmapBake::to_direction_texture`] encodes one.
+    pub direction: Option<TextureId>,
 }
 
 /// How a [`Lightmap`] is read between the centres of its texels.
@@ -64,6 +79,7 @@ impl Lightmap {
             uv_offset: [0.0, 0.0],
             intensity: 1.0,
             filter: LightmapFilter::Texture,
+            direction: None,
         }
     }
 
@@ -89,6 +105,15 @@ impl Lightmap {
     #[must_use]
     pub const fn with_filter(mut self, filter: LightmapFilter) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// Reads the direction the baked light comes from out of `direction` (see
+    /// [`Self::direction`]).
+    #[inline]
+    #[must_use]
+    pub const fn with_direction(mut self, direction: TextureId) -> Self {
+        self.direction = Some(direction);
         self
     }
 
@@ -131,6 +156,9 @@ mod tests {
         );
         let smooth = map.with_filter(LightmapFilter::Bicubic);
         assert_eq!(smooth.filter, LightmapFilter::Bicubic);
+        assert_eq!(map.direction, None);
+        let directional = map.with_direction(TextureId::from_raw(4));
+        assert_eq!(directional.direction, Some(TextureId::from_raw(4)));
 
         let tile = map.with_uv_rect([0.5, 0.25], [0.25, 0.5]);
         assert_eq!((tile.uv_scale, tile.uv_offset), ([0.25, 0.5], [0.5, 0.25]));
