@@ -22,7 +22,7 @@ fn err(e: impl ToString) -> ImageError {
 }
 
 pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, ImageError> {
-    check_structure(bytes, limits)?;
+    let bytes = check_structure(bytes, limits)?;
     let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
@@ -58,7 +58,10 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
 ///   before comparing it with the canvas, so the canvas alone does not bound its memory.
 ///
 /// Every bitstream chunk is checked, not only the one the decoder will pick.
-fn check_structure(bytes: &[u8], limits: DecodeLimits) -> Result<(), ImageError> {
+///
+/// Returns the part of `bytes` the RIFF header covers. The decoder is given that and nothing
+/// after it, so both read the same chunks and bytes that follow the file do not count.
+fn check_structure(bytes: &[u8], limits: DecodeLimits) -> Result<&[u8], ImageError> {
     let header = bytes
         .get(..RIFF_HEADER_LEN)
         .ok_or_else(|| err("file ends inside the RIFF header"))?;
@@ -66,9 +69,14 @@ fn check_structure(bytes: &[u8], limits: DecodeLimits) -> Result<(), ImageError>
         return Err(err("not a RIFF WebP file"));
     }
     let declared = le_u32(&header[4..8]) as usize;
-    if declared < 4 || bytes.len() - 8 < declared {
-        return Err(err("truncated file: shorter than its RIFF header declares"));
+    if declared < 4 {
+        return Err(err("RIFF header declares no content"));
     }
+    // Checked: on a 32-bit target the declared size can be within 8 of `usize::MAX`.
+    let bytes = declared
+        .checked_add(8)
+        .and_then(|end| bytes.get(..end))
+        .ok_or_else(|| err("truncated file: shorter than its RIFF header declares"))?;
 
     let mut canvas = None;
     let mut bitstreams = 0;
@@ -123,7 +131,7 @@ fn check_structure(bytes: &[u8], limits: DecodeLimits) -> Result<(), ImageError>
     if bitstreams == 0 {
         return Err(err("no image data"));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// Frame size from a lossy (`VP8 `) bitstream: a 3-byte frame tag, a 3-byte start code, then

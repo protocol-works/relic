@@ -1,7 +1,7 @@
 //! WebP decoding tests (`webp` feature): fixtures written by libwebp through Pillow, checked
 //! against their source pixels and against the pixels libwebp decodes them to.
 //!
-//! The fixtures were written by Pillow 11 (libwebp):
+//! The fixtures were written by `fixtures/generate.py` with Pillow 11 (libwebp):
 //!
 //! * `gradient-lossy.webp`: the `16 × 16` gradient of [`gradient_pixel`], `quality=95, method=6`.
 //! * `gradient-lossless.webp`: the same image, `lossless=True`.
@@ -201,6 +201,21 @@ fn truncated_files_are_rejected() {
         }
     }
 
+    // The largest size a RIFF header can declare is refused the same way (and must not overflow
+    // where `usize` is 32 bits wide).
+    for declared in [u32::MAX, u32::MAX - 7, u32::MAX - 8] {
+        let mut file = LOSSY.to_vec();
+        file[4..8].copy_from_slice(&declared.to_le_bytes());
+        assert!(
+            matches!(decode_webp(&file), Err(ImageError::WebP(_))),
+            "RIFF size {declared}"
+        );
+        assert!(matches!(
+            decode_webp(&file[..FIRST_CHUNK]),
+            Err(ImageError::WebP(_))
+        ));
+    }
+
     // Rewriting the RIFF size to match a cut file does not make it whole: its last chunk still
     // runs past the end. The lossy decoder alone would accept a bitstream a few bytes short.
     for (name, file, _) in STILLS {
@@ -211,6 +226,34 @@ fn truncated_files_are_rejected() {
                 matches!(decode_webp(&cut), Err(ImageError::WebP(_))),
                 "{name} prefix {len} of {}",
                 file.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn bytes_after_the_file_are_ignored() {
+    // What follows the extent the RIFF header declares is not part of the file, however much of
+    // it there is and whatever it looks like: junk, text, or a chunk that would be refused.
+    let mut oversized_frame = b"VP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
+    oversized_frame.extend_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+    let tails: [&[u8]; 5] = [
+        &[0],
+        &[0xff; 3],
+        &[0xff; 16],
+        b"trailing text data here.",
+        &oversized_frame,
+    ];
+    for (name, file, _) in STILLS {
+        let whole = decode_webp(file).expect(name);
+        for tail in tails {
+            let mut padded = file.to_vec();
+            padded.extend_from_slice(tail);
+            assert_eq!(
+                decode_webp(&padded).as_ref(),
+                Ok(&whole),
+                "{name} followed by {} bytes",
+                tail.len()
             );
         }
     }

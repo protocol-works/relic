@@ -339,7 +339,7 @@ pub fn decode_ktx2_with_limits(
 /// [`DecodeLimits::default`].
 ///
 /// Files without an alpha channel decode with alpha `255`. An embedded ICC profile and the EXIF
-/// orientation are ignored.
+/// orientation are ignored, and so are bytes after the end its RIFF header declares.
 ///
 /// Rejected:
 ///

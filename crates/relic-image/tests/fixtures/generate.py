@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Regenerates the block-compressed fixtures used by `tests/ktx2.rs`.
+"""Regenerates the block-compressed fixtures used by `tests/ktx2.rs` and the WebP fixtures used by
+`tests/webp.rs`.
 
 Requires Pillow (>= 11.2, for DDS BC writing and BC7 reading) and the `zstd` CLI. Run from this
 directory: `python3 generate.py`.
@@ -13,6 +14,9 @@ Each `<name>.blocks` file holds raw compressed blocks (mip levels concatenated, 
   here, so the expected pixels are computed from the specification's interpolation formula.
 
 `poster-bc3-mips-zstd.ktx2` is a complete KTX2 file written by this script.
+
+The `gradient-*.webp` files are encoded by Pillow (libwebp), and each lossy one's `.rgba` holds the
+RGBA8 pixels Pillow decodes it to.
 """
 
 import io
@@ -185,7 +189,39 @@ def write(name, data):
     print(f"{name}: {len(data)} bytes")
 
 
+def webp(img, **options):
+    buf = io.BytesIO()
+    img.save(buf, "WEBP", **options)
+    return buf.getvalue()
+
+
+def webp_fixtures():
+    opaque = Image.new("RGB", (16, 16))
+    px = opaque.load()
+    for y in range(16):
+        for x in range(16):
+            px[x, y] = (x * 16 + 8, y * 16 + 8, 128)
+    alpha = gradient(22, 14)
+    lossy = {"quality": 95, "method": 6}
+    files = {
+        "gradient-lossy": webp(opaque, **lossy),
+        "gradient-lossless": webp(opaque, lossless=True),
+        "gradient-alpha-lossy": webp(alpha, **lossy),
+        "gradient-alpha-lossless": webp(alpha, lossless=True, exact=True),
+        "gradient-animated": webp(opaque, save_all=True, duration=100, lossless=True,
+                                  append_images=[Image.new("RGB", (16, 16), (200, 30, 30))]),
+    }
+    for name, data in files.items():
+        write(f"{name}.webp", data)
+    for name in ("gradient-lossy", "gradient-alpha-lossy"):
+        decoded = Image.open(io.BytesIO(files[name]))
+        decoded.load()
+        write(f"{name}.rgba", decoded.convert("RGBA").tobytes())
+
+
 def main():
+    webp_fixtures()
+
     # BC1 (opaque) and BC5 (two channels), one level each.
     blocks, decoded = pillow_bc(gradient(22, 14, alpha=False).convert("RGB"), "DXT1", 8)
     write("bc1-22x14.blocks", blocks)
