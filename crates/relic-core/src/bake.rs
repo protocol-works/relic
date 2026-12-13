@@ -87,7 +87,8 @@ pub struct BakeSettings {
     /// [`Self::max_atlas_size`]).
     pub padding: u32,
     /// Paths traced per texel and per probe face (default `64`). Noise falls with its square
-    /// root.
+    /// root. Below about `16`, the soft edges of area-light shadows are also off, too bright or
+    /// too dark depending on which part of the light is hidden.
     pub samples: u32,
     /// Diffuse bounces followed after the first surface (`0..=`[`MAX_BAKE_BOUNCES`], default
     /// `2`). `0` bakes direct light, sky light and the glow of emissive surfaces only.

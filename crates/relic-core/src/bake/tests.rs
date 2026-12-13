@@ -332,22 +332,37 @@ fn irradiance_probes_see_the_sky_above_and_the_floor_below() {
 }
 
 /// Light baked at the centre of a small open floor in `scene`, with no bounces.
-fn floor_centre(mut scene: Scene, samples: u32) -> [f32; 3] {
+fn floor_centre(scene: Scene, samples: u32) -> [f32; 3] {
+    floor_centre_of(scene, 2.0, samples, 0)
+}
+
+/// The light baked at the centre of a square floor of `side` at the origin, facing up.
+fn floor_centre_of(scene: Scene, side: f32, samples: u32, bounces: u32) -> [f32; 3] {
+    floor_texels(scene, side, samples, bounces)[40]
+}
+
+/// The nine rows of nine texels baked on a square floor of `side` at the origin, facing up.
+fn floor_texels(mut scene: Scene, side: f32, samples: u32, bounces: u32) -> Vec<[f32; 3]> {
     let floor = scene.add_mesh(Mesh::new(
-        PlaneGeometry::new(2.0, 2.0),
+        PlaneGeometry::new(side, side),
         StandardMaterial::new([0.8; 3], 0.0, 1.0),
     ));
     // Nine texels a side, so the middle texel's centre is the centre of the floor.
     let settings = BakeSettings::default()
-        .with_texels_per_unit(4.5)
+        .with_texels_per_unit(9.0 / side)
         .with_samples(samples)
-        .with_bounces(0)
+        .with_bounces(bounces)
         .with_receivers([floor]);
     let bake = bake_lightmaps(&scene, &settings);
     let placement = bake.placements()[0];
     assert_eq!(placement.resolution, 9);
-    bake.texel(placement.origin[0] + 4, placement.origin[1] + 4)
-        .unwrap_or_default()
+    let [left, top] = placement.origin;
+    (0..81)
+        .map(|index| {
+            bake.texel(left + index % 9, top + index / 9)
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn assert_close(actual: [f32; 3], expected: [f32; 3], tolerance: f32, what: &str) {
@@ -468,7 +483,7 @@ fn area_lights_match_their_exact_form_factor_near_and_far() {
         let expected = square(2.0, 1.0) - square(0.25, slab_height);
         let baked = shadowed(slab_height);
         assert!(
-            (baked / expected - 1.0).abs() < 0.06,
+            (baked / expected - 1.0).abs() < 0.01,
             "slab at {slab_height}: {baked} vs {expected}"
         );
     }
@@ -486,6 +501,30 @@ fn area_lights_match_their_exact_form_factor_near_and_far() {
     );
     assert_eq!(floor_centre(hidden, 8), [0.0; 3]);
 
+    // A wall panel with only a sliver above the floor: few of its points are above the horizon,
+    // so most texels must judge it by the centre of that sliver. It lights the floor in the
+    // open and not at all from behind a wall, even at a handful of samples.
+    let sliver = |walled: bool| {
+        let mut scene = dark_scene();
+        let light = RectAreaLight::from_linear(Vec3::new(1.5, -0.9, 0.0), [1.0; 3], 5.0, 2.0, 2.0);
+        scene.add_rect_area_light(light.aimed_at(Vec3::new(0.0, -0.9, 0.0)));
+        if walled {
+            scene.add_mesh(
+                Mesh::new(
+                    PlaneGeometry::new(40.0, 40.0),
+                    StandardMaterial::new([0.0; 3], 0.0, 1.0).with_double_sided(true),
+                )
+                .with_transform(Transform {
+                    rotation: Quat::from_rotation_z(FRAC_PI_2),
+                    ..Transform::from_translation(Vec3::new(1.25, 0.0, 0.0))
+                }),
+            );
+        }
+        floor_centre(scene, 8)[0]
+    };
+    assert!(sliver(false) > 1e-4);
+    assert_eq!(sliver(true), 0.0);
+
     // A panel facing away lights nothing.
     let mut scene = dark_scene();
     scene.add_rect_area_light(
@@ -493,6 +532,42 @@ fn area_lights_match_their_exact_form_factor_near_and_far() {
             .aimed_at(Vec3::new(0.0, 5.0, 0.0)),
     );
     assert_eq!(floor_centre(scene, 4), [0.0; 3]);
+}
+
+#[test]
+fn area_light_bounces_off_a_ceiling_and_not_from_behind_a_blocker() {
+    // A wide panel under a small floor shines up at a wide grey ceiling. The floor cannot see
+    // the panel, only the ceiling, which the panel fills the view of: the ceiling shows the
+    // panel's radiance times its albedo, and fills the floor's view in turn.
+    let room = |blocked: bool| {
+        let mut scene = dark_scene();
+        let light = RectAreaLight::from_linear(Vec3::NEG_Y, [1.0; 3], 0.7, 400.0, 400.0);
+        scene.add_rect_area_light(light.aimed_at(Vec3::Y));
+        scene.add_mesh(
+            Mesh::new(
+                PlaneGeometry::new(400.0, 400.0),
+                StandardMaterial::new([ALBEDO; 3], 0.0, 1.0),
+            )
+            .with_transform(Transform {
+                rotation: Quat::from_rotation_x(PI),
+                ..Transform::from_translation(Vec3::new(0.0, 3.0, 0.0))
+            }),
+        );
+        if blocked {
+            scene.add_mesh(
+                Mesh::new(
+                    PlaneGeometry::new(800.0, 800.0),
+                    StandardMaterial::new([0.0; 3], 0.0, 1.0).with_double_sided(true),
+                )
+                .with_xyz(0.0, -0.5, 0.0),
+            );
+        }
+        floor_texels(scene, 0.2, 64, 1)
+    };
+    let open = room(false)[40][0];
+    assert!((open / (0.7 * ALBEDO) - 1.0).abs() < 0.02, "bounce {open}");
+    // Hidden from the ceiling, the panel adds nothing to any texel, not even noise.
+    assert_eq!(room(true), vec![[0.0; 3]; 81]);
 }
 
 #[test]

@@ -96,8 +96,9 @@ fn cosine_direction(normal: Vec3, u1: f32, u2: f32) -> Vec3 {
 
 /// Share of a surface's hemisphere, weighted by the cosine with `normal`, that the polygon
 /// `corners` (relative to the surface point) fills: `1.0` for a polygon covering all of it.
-/// `None` when nothing of it is above the surface.
-fn polygon_form_factor(corners: &[Vec3; 4], normal: Vec3) -> Option<f32> {
+/// Also returns the centre of the part above the surface. `None` when nothing of it is above
+/// the surface.
+fn polygon_form_factor(corners: &[Vec3; 4], normal: Vec3) -> Option<(f32, Vec3)> {
     // Clip to the half-space the surface faces.
     let mut clipped = [Vec3::ZERO; 8];
     let mut count = 0;
@@ -117,20 +118,22 @@ fn polygon_form_factor(corners: &[Vec3; 4], normal: Vec3) -> Option<f32> {
         return None;
     }
     // Lambert's formula: each edge adds the angle it subtends times the tilt of its plane.
-    let mut sum = 0.0;
+    let (mut sum, mut centre) = (0.0, Vec3::ZERO);
     for index in 0..count {
         let (from, to) = (clipped[index], clipped[(index + 1) % count]);
+        centre += from;
         let (a, b) = (from.normalize_or_zero(), to.normalize_or_zero());
         let angle = a.dot(b).clamp(-1.0, 1.0).acos();
         sum += angle * a.cross(b).normalize_or_zero().dot(normal);
     }
     let factor = sum.abs() * 0.5 * FRAC_1_PI;
-    (factor.is_finite() && factor > 0.0).then(|| factor.min(1.0))
+    (factor.is_finite() && factor > 0.0).then(|| (factor.min(1.0), centre / count as f32))
 }
 
-/// [`polygon_form_factor`] of `panel` seen from a surface at `origin` facing `normal`, or `None`
-/// when the surface is behind the panel, which shines one way only.
-fn panel_form_factor(panel: &RectAreaLight, origin: Vec3, normal: Vec3) -> Option<f32> {
+/// [`polygon_form_factor`] of `panel` seen from a surface at `origin` facing `normal`, with the
+/// centre of its visible part relative to `origin`. `None` when the surface is behind the
+/// panel, which shines one way only.
+fn panel_form_factor(panel: &RectAreaLight, origin: Vec3, normal: Vec3) -> Option<(f32, Vec3)> {
     if panel.direction().dot(origin - panel.position) <= 0.0 {
         return None;
     }
@@ -339,20 +342,10 @@ impl BakeWorld {
         sky
     }
 
-    /// Light the scene's lights shine straight onto a surface at `origin` (already lifted off
-    /// the surface) facing `normal`, with shadows. `dim` is the first of two sampler dimensions
-    /// spent on area lights.
-    ///
-    /// `area_lights` is `false` for the baked point itself, whose area lights
-    /// [`Self::receive`] resolves over all of its paths at once.
-    fn direct(
-        &self,
-        origin: Vec3,
-        normal: Vec3,
-        sampler: &Sampler,
-        dim: u32,
-        area_lights: bool,
-    ) -> Vec3 {
+    /// Light the scene's directional, point and spot lights shine straight onto a surface at
+    /// `origin` (already lifted off the surface) facing `normal`, with shadows. It needs no
+    /// random numbers, so it is the same for every path through the point.
+    fn lamps(&self, origin: Vec3, normal: Vec3) -> Vec3 {
         let mut light = Vec3::ZERO;
         // The renderer's Lambert term divides by pi and a lightmap texel is applied without it,
         // so a texel holds a lamp's shaded radiance over pi.
@@ -415,20 +408,41 @@ impl BakeWorld {
                 light += Vec3::from(spot.color) * (spot.intensity * scale * weight * cone);
             }
         }
-        if area_lights {
-            for panel in &self.rects {
-                let Some(form_factor) = panel_form_factor(panel, origin, normal) else {
-                    continue;
-                };
-                // The unshadowed light is exact. One ray toward a random point of the panel
-                // then takes away that point's own share of it when something is in the way,
-                // which averages to the blocked part of the panel.
-                let radiance = Vec3::from(panel.color) * panel.intensity;
-                light += radiance * form_factor;
-                let (share, blocked) = self.panel_sample(panel, origin, normal, sampler, dim);
-                if blocked {
-                    light -= radiance * (panel.area() * share * FRAC_1_PI);
-                }
+        light
+    }
+
+    /// Whether the centre of a panel's visible part, `centre` relative to `origin`, is hidden.
+    fn centre_hidden(&self, origin: Vec3, centre: Vec3) -> bool {
+        let distance = centre.length();
+        let ray = Ray {
+            origin,
+            dir: centre / distance.max(1e-6),
+        };
+        distance > 1e-6 && self.occluded(&ray, distance - self.ray_offset)
+    }
+
+    /// Light the scene's area lights shine onto a surface that a path bounced off, from one
+    /// shadow ray per panel. `dim` is the first of two sampler dimensions.
+    ///
+    /// A panel gives all of its exact unshadowed light when its sampled point is in view and
+    /// none otherwise. That is never negative, and exact where the panel is fully lit or fully
+    /// hidden; in a penumbra it is off in either direction at any sample count, as the sampled
+    /// point is picked by area and not by the light it carries. [`Self::receive`] weighs the points for the baked point itself.
+    fn bounce_panels(&self, origin: Vec3, normal: Vec3, sampler: &Sampler, dim: u32) -> Vec3 {
+        let mut light = Vec3::ZERO;
+        for panel in &self.rects {
+            let Some((form_factor, centre)) = panel_form_factor(panel, origin, normal) else {
+                continue;
+            };
+            let (share, blocked) = self.panel_sample(panel, origin, normal, sampler, dim);
+            // A point below the horizon says nothing; the centre of the visible part stands in.
+            let hidden = if share > 0.0 {
+                blocked
+            } else {
+                self.centre_hidden(origin, centre)
+            };
+            if !hidden {
+                light += Vec3::from(panel.color) * (panel.intensity * form_factor);
             }
         }
         light
@@ -490,14 +504,15 @@ impl BakeWorld {
             sum += light;
             buried += u32::from(behind);
         }
-        let mut light = sum / paths as f32;
+        let origin = position + geometric_normal * self.ray_offset;
+        let mut light = sum / paths as f32 + self.lamps(origin, normal);
 
         // Area lights on the point itself: the exact unshadowed light, times the share of it
         // that the paths' panel points found unblocked. Over all paths that ratio is steadier
-        // than a per-path estimate, and it is exactly zero where the panel is hidden.
-        let origin = position + geometric_normal * self.ray_offset;
+        // than a per-path estimate, and it is zero where every point in view is blocked. With
+        // only a few paths it is off in a penumbra, in either direction.
         for panel in &self.rects {
-            let Some(form_factor) = panel_form_factor(panel, origin, normal) else {
+            let Some((form_factor, centre)) = panel_form_factor(panel, origin, normal) else {
                 continue;
             };
             let (mut seen, mut total) = (0.0f32, 0.0f32);
@@ -508,13 +523,20 @@ impl BakeWorld {
                     seen += share;
                 }
             }
-            let visible = if total > 0.0 { seen / total } else { 1.0 };
+            // No point landed above the horizon: the centre of the visible part decides.
+            let visible = if total > 0.0 {
+                seen / total
+            } else if self.centre_hidden(origin, centre) {
+                0.0
+            } else {
+                1.0
+            };
             light += Vec3::from(panel.color) * (panel.intensity * form_factor * visible);
         }
         (light, buried)
     }
 
-    /// One path of [`Self::receive`], without the area lights that shine on the point itself.
+    /// One path of [`Self::receive`], without the lights that shine straight on the point.
     fn gather(
         &self,
         position: Vec3,
@@ -528,7 +550,7 @@ impl BakeWorld {
         let mut throughput = Vec3::ONE;
         // Sampler dimensions come in fours per path vertex: two for the direction leaving it,
         // then two for the area lights shining on it. The first vertex is the baked point.
-        let mut total = self.direct(origin, facing, sampler, 2, false);
+        let mut total = Vec3::ZERO;
         for depth in 0..=bounces {
             let dim = depth * 4;
             let direction = cosine_direction(facing, sampler.next(dim), sampler.next(dim + 1));
@@ -553,7 +575,9 @@ impl BakeWorld {
             }
             origin = ray.at(hit.distance) + hit.normal * self.ray_offset;
             facing = hit.normal;
-            total += throughput * self.direct(origin, facing, sampler, dim + 6, true);
+            total += throughput
+                * (self.lamps(origin, facing)
+                    + self.bounce_panels(origin, facing, sampler, dim + 6));
         }
         (total, false)
     }
