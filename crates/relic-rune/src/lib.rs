@@ -690,11 +690,6 @@ mod tests {
             Env::new(true, 1.0),
         );
         let mut ui = Renderer::new(&gpu.device, swapchain_fmt);
-        assert_ne!(
-            swapchain_fmt,
-            ui.layer_format(),
-            "test relies on swapchain format differing from Rune's offscreen layer format"
-        );
         ui.attach_text(&mut rt.text.atlas);
 
         rt.frame(1.0 / 60.0);

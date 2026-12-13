@@ -930,7 +930,7 @@ impl<S: 'static> RelicCompositor<S> {
         self.pool.begin_frame();
 
         let dt = (f.dt as f32).max(0.0);
-        let scale = f.rt.env.scale.max(1.0);
+        let scale = f.rt.env().scale.max(1.0);
 
         let on_tick_ran = if let Some(on_tick) = &mut self.config.on_tick {
             on_tick(&mut f.rt.state, dt);
