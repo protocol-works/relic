@@ -210,10 +210,10 @@ fn control_widget(s: &AppState, id: FeatureId, control: &Control) -> El {
                 )
         }
         ControlKind::SaveFile => panel_button(key, control.label)
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.save_feature_file(id, name, tx)),
+            .on_press(move |s: &mut AppState, tx: &mut Tx| s.save_feature_file(id, name, tx)),
         ControlKind::OpenFile { extensions } => {
             let label = control.label;
-            panel_button(key, label).on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
+            panel_button(key, label).on_press(move |_: &mut AppState, tx: &mut Tx| {
                 AppState::open_feature_file(id, name, label, extensions, tx);
             })
         }
