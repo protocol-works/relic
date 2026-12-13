@@ -35,7 +35,6 @@ use relic_core::{
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxParams, SkyboxPass, TransmissionGrabChain};
-use crate::light_clusters::LightClusters;
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
     GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SceneLighting,
@@ -325,7 +324,7 @@ pub struct Renderer {
     hdr_output: bool,
     frame: u64,
     viewport: [f32; 2],
-    light_clusters: LightClusters,
+    lit_frame: lighting::LitFrameState,
     light_culling: bool,
     box_capacity: usize,
     sphere_capacity: usize,
@@ -413,7 +412,7 @@ impl Renderer {
             hdr_output: false,
             frame: 0,
             viewport: FALLBACK_VIEWPORT,
-            light_clusters: LightClusters::default(),
+            lit_frame: lighting::LitFrameState::default(),
             light_culling: true,
             box_capacity,
             sphere_capacity,
@@ -1425,7 +1424,7 @@ impl Renderer {
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
         let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-        let (lighting, shadow_frustums, clusters) =
+        let (lighting, shadow_frustums, lit) =
             self.build_lighting(device, queue, scene, camera, fit, target_size);
 
         if self.shadow_count > 0 {
@@ -1621,7 +1620,7 @@ impl Renderer {
             } else {
                 &lighting
             };
-            batch.pass.set_light_clusters(clusters.as_ref());
+            batch.pass.set_frame_bindings(&lit);
             batch.pass.upload_lit_ibl(
                 device,
                 queue,
@@ -1639,7 +1638,7 @@ impl Renderer {
             let vat_pass = self
                 .vat_pass
                 .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared));
-            vat_pass.set_light_clusters(clusters.as_ref());
+            vat_pass.set_frame_bindings(&lit);
             vat_pass.upload_lit_ibl(
                 device,
                 queue,
@@ -1673,7 +1672,7 @@ impl Renderer {
             let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
                 SkinnedMeshPass::with_shared_resources(device, formats, shared)
             });
-            skinned_pass.set_light_clusters(clusters.as_ref());
+            skinned_pass.set_frame_bindings(&lit);
             skinned_pass.prepare_lit_ibl(
                 device,
                 queue,

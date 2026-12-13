@@ -655,7 +655,8 @@ impl AsRef<wgpu::BindGroup> for MaterialBindGroup {
 
 /// `@group(1)` binding of the lightmap texture.
 pub(crate) const LIGHTMAP_BINDING: u32 = 6;
-/// `@group(1)` binding of the lightmap uniform (`x` = intensity).
+/// `@group(1)` binding of the lightmap uniform (`x` = intensity, `y` = `1.0` when a lightmap is
+/// bound).
 pub(crate) const LIGHTMAP_PARAMS_BINDING: u32 = 7;
 /// `@group(1)` binding of the lightmap's sampler.
 pub(crate) const LIGHTMAP_SAMPLER_BINDING: u32 = 8;
@@ -678,8 +679,20 @@ impl LightmapParams {
         Self { buffer }
     }
 
+    /// The uniform of a bind group with no lightmap: its mesh may read the scene's irradiance
+    /// volume instead.
+    fn unbound(device: &wgpu::Device) -> Self {
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-no-lightmap-params"),
+            contents: bytemuck::cast_slice(&[0.0_f32; 4]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        Self { buffer }
+    }
+
     /// Sets the multiplier on the baked light; negative and non-finite values become `0.0`,
-    /// which switches the lightmap off.
+    /// which switches the lightmap off. The mesh still counts as lightmapped, so it does not
+    /// fall back to the scene's irradiance volume.
     pub fn set_intensity(&self, queue: &wgpu::Queue, intensity: f32) {
         queue.write_buffer(
             &self.buffer,
@@ -694,7 +707,7 @@ impl LightmapParams {
         } else {
             0.0
         };
-        [intensity, 0.0, 0.0, 0.0]
+        [intensity, 1.0, 0.0, 0.0]
     }
 }
 
@@ -744,8 +757,9 @@ pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayout
 /// * `binding 3`: roughness `texture_2d<f32>` (default [`Self::white_linear`] → `sample.g == 1.0`)
 /// * `binding 4`: emissive `texture_2d<f32>` (default [`Self::white_linear`] → `vec3(1.0)`)
 /// * `binding 5`: ambient occlusion `texture_2d<f32>` (default [`Self::white_linear`] → `sample.r == 1.0`)
-/// * `binding 6`: lightmap `texture_2d<f32>` (default [`Self::white_linear`], unused at intensity `0.0`)
-/// * `binding 7`: lightmap uniform `vec4<f32>` whose `x` is the lightmap intensity (default `0.0`)
+/// * `binding 6`: lightmap `texture_2d<f32>` (default [`Self::white_linear`], unused when no lightmap is bound)
+/// * `binding 7`: lightmap uniform `vec4<f32>`: `x` intensity, `y` `1.0` when a lightmap is bound
+///   (default all zero)
 /// * `binding 8`: filtering [`wgpu::Sampler`] of the lightmap
 #[derive(Debug)]
 pub struct DefaultTextures {
@@ -759,7 +773,7 @@ pub struct DefaultTextures {
     pub white_linear: GpuTexture2D,
     /// Pre-built `@group(1)` bind group binding every default fallback map and no lightmap.
     pub default_bind_group: wgpu::BindGroup,
-    /// Lightmap uniform of every bind group without a lightmap (intensity `0.0`).
+    /// Lightmap uniform of every bind group without a lightmap (presence flag `0.0`).
     no_lightmap: LightmapParams,
     uploaded: AtomicBool,
 }
@@ -812,7 +826,7 @@ impl DefaultTextures {
             device,
             GpuTextureDesc::linear(1, 1).with_label("relic-default-white-linear"),
         );
-        let no_lightmap = LightmapParams::new(device, 0.0);
+        let no_lightmap = LightmapParams::unbound(device);
         let default_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-default-material-bg"),
             layout: &layout,

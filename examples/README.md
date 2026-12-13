@@ -73,7 +73,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`image_textures`](../crates/relic-render/examples/image_textures.rs) | PNG, JPEG and KTX2 textures decoded by `relic-image`; `--decoded` forces RGBA8 over compressed upload |
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
 | [`light_shafts`](../crates/relic-render/examples/light_shafts.rs) | One hall with light shafts off, on, and on with the sun's shadow off, which leaves no shafts |
-| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room of regular, skinned and VAT meshes lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off |
+| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room of regular, skinned and VAT meshes lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off, then with an irradiance volume lighting the spheres that have no lightmap |
 
 ## Headless verification
 

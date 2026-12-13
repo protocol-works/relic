@@ -141,6 +141,9 @@ Each instance carries its transform and material parameters. The fragment shader
 - **Image-based light:** a split-sum BRDF lookup with prefiltered specular and diffuse irradiance
   cubemaps from `IblCache` when `Scene::environment` is set, and an analytic hemisphere and softbox
   model when it is not.
+- **Baked light:** the mesh's `Lightmap`, or without one the scene's `IrradianceVolume`. Its
+  ambient-cube probes sit in a 2D atlas of `Z` slices: the sampler blends along `X` and `Y`,
+  and the shader blends the two nearest slices and the three faces the normal leans toward.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
 - **Shadows:** 3×3 hardware PCF across every shadow slot.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then

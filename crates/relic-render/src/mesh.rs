@@ -20,7 +20,8 @@ use wgpu::util::DeviceExt;
 
 use crate::context::TargetFormats;
 use crate::ibl::IblEnvironment;
-use crate::light_clusters::{LIGHT_CLUSTER_BINDING, LightClusterBinding};
+use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, LitFrameBindings};
+use crate::light_clusters::LIGHT_CLUSTER_BINDING;
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE};
 use crate::texture::DefaultTextures;
 
@@ -787,10 +788,16 @@ pub(crate) struct MeshUniforms {
     csm_splits: [f32; 4],
     /// `xyz` camera forward unit vector, `w` `1.0` when a transmission grab texture is bound.
     camera_forward: [f32; 4],
-    /// [`LightClusterBinding::grid`], or zero when the pass is not culled.
+    /// [`crate::light_clusters::LightClusterBinding::grid`], or zero when the pass is not culled.
     light_grid: [f32; 4],
-    /// [`LightClusterBinding::slices`]; `z == 0.0` makes the shader visit every light.
+    /// [`crate::light_clusters::LightClusterBinding::slices`]; `z == 0.0` makes the shader visit every light.
     light_slices: [f32; 4],
+    /// [`crate::irradiance_volume::IrradianceVolumeBinding::origin`]; `w == 0.0` adds no light.
+    irr_origin: [f32; 4],
+    /// [`crate::irradiance_volume::IrradianceVolumeBinding::inv_size`].
+    irr_inv_size: [f32; 4],
+    /// [`crate::irradiance_volume::IrradianceVolumeBinding::counts`].
+    irr_counts: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
 }
@@ -859,16 +866,24 @@ impl MeshUniforms {
             camera_forward: [fwd.x, fwd.y, fwd.z, if has_grab { 1.0 } else { 0.0 }],
             light_grid: [0.0; 4],
             light_slices: [0.0; 4],
+            irr_origin: [0.0; 4],
+            irr_inv_size: [0.0; 4],
+            irr_counts: [0.0; 4],
             lights,
             shadows: scene.shadows,
         }
     }
 
-    /// Copies the grid addressing of `clusters` into the uniforms.
-    pub(crate) fn with_light_clusters(mut self, clusters: Option<&LightClusterBinding>) -> Self {
-        if let Some(clusters) = clusters {
+    /// Copies the cluster grid and probe volume addressing of `frame` into the uniforms.
+    pub(crate) fn with_frame_bindings(mut self, frame: &LitFrameBindings) -> Self {
+        if let Some(clusters) = &frame.clusters {
             self.light_grid = clusters.grid;
             self.light_slices = clusters.slices;
+        }
+        if let Some(volume) = &frame.irradiance {
+            self.irr_origin = volume.origin;
+            self.irr_inv_size = volume.inv_size;
+            self.irr_counts = volume.counts;
         }
         self
     }
@@ -914,6 +929,7 @@ pub(crate) struct SceneBindGroupKey {
     pub(crate) lut_view: wgpu::TextureView,
     pub(crate) grab_view: wgpu::TextureView,
     pub(crate) clusters_view: wgpu::TextureView,
+    pub(crate) volume_view: wgpu::TextureView,
 }
 
 impl SceneBindGroupKey {
@@ -955,7 +971,7 @@ pub struct InstancedMeshPass {
     default_scene_bg: OnceLock<wgpu::BindGroup>,
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
-    light_clusters: Option<LightClusterBinding>,
+    frame: LitFrameBindings,
     capacity: usize,
     count: u32,
     /// Whether the instance buffer is kept across frames (see [`retained`]).
@@ -1038,17 +1054,17 @@ impl InstancedMeshPass {
             default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             use_lit_scene_bg: false,
-            light_clusters: None,
+            frame: LitFrameBindings::default(),
             capacity,
             count: 0,
             retained: false,
         }
     }
 
-    /// Binds the cluster masks read by the next lit upload (`None` visits every light).
-    pub(crate) fn set_light_clusters(&mut self, clusters: Option<&LightClusterBinding>) {
-        if self.light_clusters.as_ref() != clusters {
-            self.light_clusters = clusters.cloned();
+    /// Binds the cluster masks and probe light read by the next lit upload.
+    pub(crate) fn set_frame_bindings(&mut self, frame: &LitFrameBindings) {
+        if self.frame != *frame {
+            self.frame = frame.clone();
         }
     }
 
@@ -1283,7 +1299,7 @@ impl InstancedMeshPass {
             ibl.is_some(),
             grab_view.is_some(),
         )
-        .with_light_clusters(self.light_clusters.as_ref());
+        .with_frame_bindings(&self.frame);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
@@ -1305,10 +1321,8 @@ impl InstancedMeshPass {
         };
         let active_grab =
             grab_view.unwrap_or_else(|| self.shared.resources().dummy_ibl().grab_view());
-        let clusters_view = match &self.light_clusters {
-            Some(clusters) => &clusters.view,
-            None => self.shared.resources().dummy_clusters_view(),
-        };
+        let clusters_view = self.frame.clusters_view(self.shared.resources());
+        let volume_view = self.frame.irradiance_view(self.shared.resources());
         self.flush_fallback_init(queue);
 
         let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
@@ -1321,6 +1335,7 @@ impl InstancedMeshPass {
                 lut_view,
                 active_grab,
             ) && key.clusters_view == *clusters_view
+                && key.volume_view == *volume_view
         });
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1364,6 +1379,10 @@ impl InstancedMeshPass {
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
                     wgpu::BindGroupEntry {
+                        binding: IRRADIANCE_VOLUME_BINDING,
+                        resource: wgpu::BindingResource::TextureView(volume_view),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: crate::area_light::LTC_LUT_BINDING,
                         resource: wgpu::BindingResource::TextureView(
                             self.shared.resources().ltc_lut().view(),
@@ -1380,6 +1399,7 @@ impl InstancedMeshPass {
                 lut_view: lut_view.clone(),
                 grab_view: active_grab.clone(),
                 clusters_view: clusters_view.clone(),
+                volume_view: volume_view.clone(),
             };
             self.cached_lit_scene_bg = Some((key, bg));
         }
@@ -1497,7 +1517,7 @@ mod tests {
         assert!(std::mem::size_of::<GpuLight>() <= 16_384);
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 9696);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 9744);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 

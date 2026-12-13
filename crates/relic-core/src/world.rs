@@ -10,6 +10,7 @@ use crate::area_light::RectAreaLight;
 use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvironmentConfig;
+use crate::irradiance_volume::IrradianceVolume;
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
     AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
@@ -88,6 +89,8 @@ pub struct Scene {
     pub directional_light: DirectionalLight,
     /// Optional distance fog.
     pub fog: Option<Fog>,
+    /// Optional baked light for meshes that have no [`crate::Lightmap`].
+    pub irradiance_volume: Option<IrradianceVolume>,
     /// Optional HDR equirectangular environment map for Image-Based Lighting (IBL) and skybox rendering.
     pub environment: Option<EnvironmentConfig>,
     /// Studio specular / environment reflection multiplier (`1.0` = default).
@@ -135,6 +138,7 @@ impl Scene {
             hemisphere_light: None,
             directional_light: DirectionalLight::default(),
             fog: None,
+            irradiance_volume: None,
             environment: None,
             environment_intensity: 1.0,
             box_bevel: 0.14,
@@ -174,6 +178,13 @@ impl Scene {
     #[must_use]
     pub fn with_fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
+        self
+    }
+
+    /// Lights the meshes that have no [`crate::Lightmap`] with the baked probes of `volume`.
+    #[must_use]
+    pub fn with_irradiance_volume(mut self, volume: IrradianceVolume) -> Self {
+        self.irradiance_volume = Some(volume);
         self
     }
 

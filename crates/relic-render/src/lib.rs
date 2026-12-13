@@ -57,6 +57,7 @@ pub mod blit;
 pub mod compute;
 pub mod context;
 pub mod ibl;
+mod irradiance_volume;
 mod light_clusters;
 pub mod line;
 pub mod mesh;

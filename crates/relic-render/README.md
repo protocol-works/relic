@@ -17,6 +17,9 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **Lightmaps:** a baked `Lightmap` per mesh, skinned mesh or VAT mesh, read through a second
   UV set and placed in a shared atlas per instance, so lightmapped meshes of one geometry stay
   in one batch. `InstancedMesh`, `BatchedMesh` and `Lod` nodes do not read lightmaps.
+- **Irradiance volume:** `Scene::irradiance_volume`, a grid of baked probes that lights every
+  mesh without a lightmap: anything that moves, and the `InstancedMesh`, `BatchedMesh` and
+  `Lod` nodes that cannot take one. It is stored in a 2D atlas, so it needs no 3D texture.
 - **Shadows:** one PCF atlas for cascaded directional, spot and six-face point-light shadows,
   including alpha-cutout casters.
 - **Environment:** `IblCache` image-based lighting and a blurrable `SkyboxPass`.

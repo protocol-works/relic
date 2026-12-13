@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::area_light::{LTC_LUT_BINDING, LtcLut};
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::ibl::{DummyIbl, sampled_cube_entry};
+use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, irradiance_volume_entry};
 use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create_cluster_texture};
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
@@ -71,6 +72,7 @@ impl SharedMeshResources {
                 sampled_texture_entry(7),
                 cluster_texture_entry(),
                 sampled_texture_entry(LTC_LUT_BINDING),
+                irradiance_volume_entry(),
             ],
         });
         let defaults = DefaultTextures::from_device(device);
@@ -181,6 +183,10 @@ impl SharedMeshResources {
                 wgpu::BindGroupEntry {
                     binding: LTC_LUT_BINDING,
                     resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: IRRADIANCE_VOLUME_BINDING,
+                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
                 },
             ],
         })
