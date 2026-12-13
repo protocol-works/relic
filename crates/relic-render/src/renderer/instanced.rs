@@ -232,7 +232,7 @@ impl Composer<'_> {
         for (channel, out) in instance.color_metallic[..3].iter_mut().enumerate() {
             *out = self.material.color[channel] * tint[channel];
         }
-        instance.shadow_flags[3] = (self.material.thickness * volume_scale(scale)).max(0.0);
+        instance.set_volume_thickness(self.material.thickness * volume_scale(scale));
         instance
     }
 

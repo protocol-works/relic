@@ -147,6 +147,8 @@ impl Renderer {
     }
 
     pub(super) fn draw_transmissive_and_transparent_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
+        // Water covers the opaque scene it shows, and what is transparent blends over it.
+        self.offscreen.water.draw(pass);
         for draw in &self.transmissive_draws {
             match draw {
                 TransmissiveDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),

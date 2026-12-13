@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Water Surfaces
+
+- `Water` is a rectangle of water added with `Scene::add_water`. Two scrolling layers of a
+  ripple normal map (`WaveLayer`: direction, wavelength, speed, strength) bend what the water
+  reflects and scatter the sun into glitter; they move with `Scene::time`, and
+  `WaterSurface::with_flow` carries them along a current. The surface reflects more at grazing
+  angles; looking down into it shows the scene behind it, bent by the ripples, tinted and then
+  replaced by the water's deep colour as it gets deeper, and the water fades out along its
+  shore.
+- `WaterSurface::with_planar_reflection(true)` reflects the scene itself, drawn once more from
+  the mirrored camera like a `Reflector`; without it the water reflects the scene's environment
+  map, or its background colour, at no extra view. `WaterSurface::lake()` and
+  `WaterSurface::stream(flow)` are starting points, and `with_normal_map` replaces the built-in
+  `ripple_normal_map`.
+- Seeing through the water needs a frame drawn into a full target; other views draw it as an
+  opaque surface in its deep colour (see `Water`). It costs a copy of the opaque scene and its
+  depth, without the blurred mips refraction uses.
+- `relic-render` example `water`: a pond as a mirror, as water at two times, and as a stream.
+
+### Added — Thin-Surface Translucency
+
+- `StandardMaterial::with_translucency(amount, color)` lets diffuse light cross a thin surface:
+  a leaf, grass, paper or cloth lit from behind glows in its base color and tint, and reflects
+  that much less from the front (the model of glTF's `KHR_materials_diffuse_transmission`).
+  Directional, point and spot lights and ambient, hemisphere and probe light cross it; shadows
+  cast from either side darken it and the surface does not shadow itself. It works on `Mesh`,
+  `InstancedMesh`, `BatchedMesh`, skinned and vertex-animated meshes, with cutouts and
+  `with_double_sided`. A refractive material (`with_transmission`) ignores it, and rectangular
+  area lights are not transmitted.
+- `InstanceData::with_translucency` and `SkinnedDrawUniforms::with_translucency` for code that
+  fills the passes itself; translucency and the refractive volume builders (`with_transmission`,
+  `with_thickness`, `with_volume_absorption`) replace each other, so the later call wins.
+  `StandardMaterial` gained public `translucency` and
+  `translucency_color` fields, which breaks struct-literal construction.
+- `relic-render` example `translucency`: a tree against the sun and a paper screen in front of
+  a lamp, opaque and translucent.
+
+### Added — Smooth Cutout Edges
+
+- `StandardMaterial::with_alpha_to_coverage(true)` anti-aliases the edges of an alpha cutout
+  (`with_alpha_cutoff`): on a multisampled target the lit mesh shader sharpens the alpha to one
+  pixel around the cutoff and writes it as coverage, and compensates the alpha a distant
+  texture loses to its mips, so foliage cards are smooth up close and keep their density far
+  away. It is off by default, costs nothing when off, and falls back to the hard discard on a
+  single-sample target. Shadows keep the cutoff. Covers `Mesh`, `InstancedMesh` and
+  `BatchedMesh`; skinned and vertex-animated meshes keep the discard.
+- `MeshPipelineKey::with_alpha_to_coverage` for code that drives `InstancedMeshPass` itself.
+  `MeshPipelineKey` and `StandardMaterial` gained a public `alpha_to_coverage` field, which
+  breaks struct-literal construction of either.
+- `relic-render` example `cutout_edges`: one foliage scene with the discard and with coverage.
+
 ### Added — CPU Lightmap Baker
 
 - `bake_scene_lightmaps` (`relic-core`, no GPU): path-traces a scene's lights, sky, emissive

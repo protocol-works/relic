@@ -22,6 +22,8 @@ pub(crate) struct OffscreenViews {
     id: u64,
     targets: Vec<Option<(RenderTarget, TextureId)>>,
     pub(crate) reflectors: Vec<ReflectorEntry>,
+    /// Water surfaces: like mirrors they are attached to a node and may reflect the scene.
+    pub(crate) waters: Vec<crate::water::WaterEntry>,
     cube_cameras: Vec<Option<CubeCamera>>,
 }
 

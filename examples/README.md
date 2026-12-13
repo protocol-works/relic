@@ -74,6 +74,9 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`splat_viewer`](../crates/relic-render/examples/splat_viewer.rs) | Gaussian splats through `SplatPass`, depth-tested against meshes, beside the point preview (`--sort cpu`; `--features compute` for the GPU sort) |
 | [`image_textures`](../crates/relic-render/examples/image_textures.rs) | PNG, JPEG and KTX2 textures decoded by `relic-image`; `--decoded` forces RGBA8 over compressed upload |
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
+| [`cutout_edges`](../crates/relic-render/examples/cutout_edges.rs) | Foliage cards with a hard alpha cutout, then with alpha-to-coverage edges |
+| [`water`](../crates/relic-render/examples/water.rs) | A pond as a planar mirror, as rippled water at two times, and as a stream reflecting the sky |
+| [`translucency`](../crates/relic-render/examples/translucency.rs) | A tree against the sun and a paper screen in front of a lamp, with opaque and then translucent leaves and paper |
 | [`light_shafts`](../crates/relic-render/examples/light_shafts.rs) | One hall with light shafts off, on, and on with the sun's shadow off, which leaves no shafts |
 | [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room under a live light, then lit only by baked lightmaps, then with an irradiance volume for the meshes that have none, then with probe-lit fog, dust and smoke |
 | [`lightmap_bake`](../crates/relic-render/examples/lightmap_bake.rs) | One room under its runtime lights, then lit only by a lightmap atlas and an irradiance volume from the CPU baker |

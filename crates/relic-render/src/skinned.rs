@@ -11,7 +11,9 @@ mod lightmap;
 mod shaders;
 mod shadow_shader;
 
-use crate::mesh::instance_ext::{pack_absorption, pack_anisotropy, pack_iridescence};
+use crate::mesh::instance_ext::{
+    TRANSLUCENT_THICKNESS, pack_absorption, pack_anisotropy, pack_iridescence, pack_translucency,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -261,6 +263,7 @@ impl SkinnedDrawUniforms {
                 material.iridescence_ior,
                 material.iridescence_thickness(),
             )
+            .with_translucency(material.translucency_through())
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
@@ -372,10 +375,12 @@ impl SkinnedDrawUniforms {
     }
 
     /// Configures screen-space optical refractive transmission (`transmission` in `0.0..=1.0`,
-    /// `ior` in `1.0..=2.5`, and world refraction `thickness >= 0.0`).
+    /// `ior` in `1.0..=2.5`, and world refraction `thickness >= 0.0`). Ends any
+    /// [`Self::with_translucency`].
     #[inline]
     #[must_use]
     pub fn with_transmission(mut self, transmission: f32, ior: f32, thickness: f32) -> Self {
+        self.clear_translucency();
         self.physical_params[2] = transmission.clamp(0.0, 1.0);
         self.physical_params[3] = ior.clamp(1.0, 2.5);
         self.extra_params[2] = thickness.max(0.0);
@@ -390,10 +395,12 @@ impl SkinnedDrawUniforms {
         self
     }
 
-    /// Sets the world-space refraction ray thickness (`>= 0.0`).
+    /// Sets the world-space refraction ray thickness (`>= 0.0`). Ends any
+    /// [`Self::with_translucency`].
     #[inline]
     #[must_use]
     pub fn with_thickness(mut self, thickness: f32) -> Self {
+        self.clear_translucency();
         self.extra_params[2] = thickness.max(0.0);
         self
     }
@@ -431,12 +438,39 @@ impl SkinnedDrawUniforms {
     }
 
     /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
-    /// `absorption` per world unit and colour channel; zero keeps it clear.
+    /// `absorption` per world unit and colour channel; zero keeps it clear. Ends any
+    /// [`Self::with_translucency`].
     #[inline]
     #[must_use]
     pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
+        self.clear_translucency();
         self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
         self
+    }
+
+    /// Makes the mesh a thin translucent surface that lets `through` of the diffuse light cross
+    /// it per **linear** RGB channel (see [`crate::InstanceData::with_translucency`], whose
+    /// caveats apply); all zero keeps it opaque.
+    #[inline]
+    #[must_use]
+    pub fn with_translucency(mut self, through: [f32; 3]) -> Self {
+        let through = pack_translucency(through);
+        if through.iter().any(|share| *share > 0.0) {
+            self.physical_params[2] = 0.0;
+            self.volume_iridescence[..3].copy_from_slice(&through);
+            self.extra_params[2] = TRANSLUCENT_THICKNESS;
+        }
+        self
+    }
+
+    /// Turns a translucent mesh back into a clear, zero-thickness volume, so the volume builders
+    /// never read translucency as absorption or a negative thickness.
+    #[inline]
+    fn clear_translucency(&mut self) {
+        if self.extra_params[2] < 0.0 {
+            self.extra_params[2] = 0.0;
+            self.volume_iridescence[..3].fill(0.0);
+        }
     }
 
     /// Stretches the specular highlight by `anisotropy` (`0.0..=1.0`) along the UV tangent
@@ -1404,6 +1438,58 @@ mod tests {
         let zero_fallback =
             GpuSkinVertex::new([0.0; 3], [0.0, 1.0, 0.0], [0.0; 2], [2, 0, 0, 0], [0.0; 4]);
         assert_eq!(zero_fallback.weights, [65535, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_translucent_material_packs_its_shares_into_the_skinned_volume_slot() {
+        let joints = [Mat4::IDENTITY];
+        let opaque =
+            SkinnedDrawUniforms::from_standard_material(&joints, &StandardMaterial::default());
+        assert!(opaque.extra_params[2] >= 0.0);
+        assert_eq!(&opaque.volume_iridescence[..3], &[0.0; 3]);
+
+        let leaf = StandardMaterial::default()
+            .with_translucency_linear(0.5, [1.0, 0.8, 0.2])
+            .with_iridescence(0.75, 1.3);
+        let packed = SkinnedDrawUniforms::from_standard_material(&joints, &leaf);
+        assert_eq!(packed.extra_params[2], TRANSLUCENT_THICKNESS);
+        assert_eq!(packed.volume_iridescence, [0.5, 0.4, 0.1, 0.75]);
+
+        // Refraction wins: glass keeps its thickness and absorption.
+        let glass = StandardMaterial::tinted_glass(0x2fd0a0, 0.5);
+        let refractive = SkinnedDrawUniforms::from_standard_material(
+            &joints,
+            &glass.with_translucency(0.5, 0xffffff),
+        );
+        assert_eq!(refractive.extra_params[2], 0.5);
+        assert_eq!(
+            refractive.volume_iridescence,
+            SkinnedDrawUniforms::from_standard_material(&joints, &glass).volume_iridescence
+        );
+    }
+
+    #[test]
+    fn the_later_of_translucency_and_a_volume_builder_wins_on_a_skinned_mesh() {
+        let plain = SkinnedDrawUniforms::new(&[Mat4::IDENTITY], [1.0; 3]);
+        let glass = plain.with_transmission(1.0, 1.5, 0.5);
+        let leaf = glass.with_translucency([0.5, 0.4, 0.1]);
+        // Translucency last: transmission off, the slot holds its shares.
+        assert_eq!(leaf.physical_params[2], 0.0);
+        assert_eq!(leaf.extra_params[2], TRANSLUCENT_THICKNESS);
+        assert_eq!(&leaf.volume_iridescence[..3], &[0.5, 0.4, 0.1]);
+        // A volume builder last: translucency ends and the volume starts clear.
+        let thick = leaf.with_thickness(0.25);
+        assert_eq!(thick.extra_params[2], 0.25);
+        assert_eq!(&thick.volume_iridescence[..3], &[0.0; 3]);
+        let clear = leaf.with_transmission(1.0, 1.5, 0.5);
+        assert_eq!(clear.physical_params[2], 1.0);
+        assert_eq!(clear.extra_params[2], 0.5);
+        assert_eq!(&clear.volume_iridescence[..3], &[0.0; 3]);
+        let tinted = leaf.with_volume_absorption([0.0, 2.0, 0.0]);
+        assert_eq!(tinted.extra_params[2], 0.0);
+        assert_eq!(&tinted.volume_iridescence[..3], &[0.0, 2.0, 0.0]);
+        // A refractive volume is left alone by the volume builders.
+        assert_eq!(glass.with_volume_absorption([0.0; 3]).extra_params[2], 0.5);
     }
 
     /// Builds a segmented vertical square bar spanning `x, z in [-half_w, +half_w]`, `y in [0.0, height]`

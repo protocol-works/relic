@@ -1,0 +1,468 @@
+//! Water surfaces (`Water`): ripples break up what the water reflects and move with the
+//! scene's time and the surface's flow; the bed shows through shallow water and deep water
+//! hides it; the water fades out along its shore; the sun glitters on it; and without a planar
+//! reflection it reflects the scene's backdrop. At most `MAX_WATER_REFLECTIONS` waters draw a
+//! mirrored view, and those views are released once the water is gone.
+//!
+//! Skips (passes) when no GPU adapter is available.
+
+use relic_core::glam::{Quat, Vec2, Vec3};
+use relic_core::{
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvPreset, Mesh, OrthographicCamera,
+    PerspectiveCamera, PlaneGeometry, RenderTarget, Scene, StandardMaterial, Water, WaterSurface,
+    WaveLayer,
+};
+use relic_render::{GpuContext, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats};
+
+const SIZE: u32 = 96;
+
+fn gpu() -> Option<GpuContext> {
+    match GpuContext::headless() {
+        Ok(gpu) => Some(gpu),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+/// A scene with no sun, no ambient light and a black backdrop.
+fn dark_scene() -> Scene {
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.0))
+        .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0));
+    scene.environment_intensity = 0.0;
+    scene
+}
+
+/// Looks across the water from just above it, towards `-Z`.
+fn low_camera() -> Camera {
+    PerspectiveCamera::new(0.9, 1.0, 0.1, 100.0)
+        .look_at(Vec3::new(0.0, 1.2, 6.0), Vec3::new(0.0, 0.4, 0.0))
+        .into_camera()
+}
+
+/// Looks straight down at the `2 × 2` square around the origin.
+fn top_down() -> Camera {
+    OrthographicCamera::new(1.0, 1.0, 0.1, 25.0).look_at_with_up(
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    )
+}
+
+/// Water with no ripples at all: a flat sheet.
+fn still() -> WaterSurface {
+    let flat = WaveLayer::new(Vec2::X, 1.0, 0.0).with_strength(0.0);
+    WaterSurface::lake().with_layer(0, flat).with_layer(1, flat)
+}
+
+struct Frame(Vec<u8>);
+
+impl Frame {
+    fn render_with(
+        gpu: &GpuContext,
+        scene: &Scene,
+        camera: &Camera,
+        formats: TargetFormats,
+    ) -> Self {
+        let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.render(&gpu.device, &gpu.queue, scene, camera, &target);
+        Self(
+            target
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("read back the frame"),
+        )
+    }
+
+    fn render(gpu: &GpuContext, scene: &Scene, camera: &Camera) -> Self {
+        Self::render_with(gpu, scene, camera, TargetFormats::default())
+    }
+
+    fn pixel(&self, px: u32, py: u32) -> [f32; 3] {
+        let i = ((py.min(SIZE - 1) * SIZE + px.min(SIZE - 1)) * 4) as usize;
+        [
+            f32::from(self.0[i]),
+            f32::from(self.0[i + 1]),
+            f32::from(self.0[i + 2]),
+        ]
+    }
+
+    /// Color at the ground point `(x, 0, z)` under [`top_down`].
+    fn at(&self, x: f32, z: f32) -> [f32; 3] {
+        self.pixel(
+            ((x * 0.5 + 0.5) * SIZE as f32) as u32,
+            ((z * 0.5 + 0.5) * SIZE as f32) as u32,
+        )
+    }
+
+    /// Mean absolute difference per channel between the lower halves of two frames, where the
+    /// water is under [`low_camera`].
+    fn water_difference(&self, other: &Self) -> f32 {
+        let start = (SIZE / 2 * SIZE * 4) as usize;
+        let sum: u64 = self.0[start..]
+            .iter()
+            .zip(&other.0[start..])
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        sum as f32 / (self.0.len() - start) as f32
+    }
+
+    /// Number of pixels in the lower half that `is` accepts.
+    fn count_in_water(&self, is: impl Fn([f32; 3]) -> bool) -> usize {
+        (SIZE / 2..SIZE)
+            .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
+            .filter(|&(x, y)| is(self.pixel(x, y)))
+            .count()
+    }
+}
+
+/// A glowing green post standing in black water under [`low_camera`], reflected by `surface`.
+fn post_scene(surface: WaterSurface, time: f32) -> Scene {
+    let mut scene = dark_scene();
+    scene.time = time;
+    scene.add(
+        Mesh::new(
+            BoxGeometry::new(0.6, 4.0, 0.6),
+            StandardMaterial::dielectric_hex(0x00ff00, 1.0)
+                .with_rim(0.0)
+                .with_emissive(1.0),
+        )
+        .with_xyz(0.0, 2.0, -2.0),
+    );
+    scene.add_water(
+        Water::new(40.0, 40.0).with_surface(
+            surface
+                .with_planar_reflection(true)
+                .with_resolution_scale(1.0)
+                .with_reflectivity(1.0)
+                .with_colors_hex(0x000000, 0x000000),
+        ),
+    );
+    scene
+}
+
+fn is_green(c: [f32; 3]) -> bool {
+    c[1] > 120.0 && c[0] < 60.0 && c[2] < 60.0
+}
+
+#[test]
+fn ripples_break_up_the_mirror_image_of_the_scene() {
+    let Some(gpu) = gpu() else { return };
+    let mirror = Frame::render(&gpu, &post_scene(still(), 0.0), &low_camera());
+    let rippled = Frame::render(&gpu, &post_scene(WaterSurface::lake(), 0.0), &low_camera());
+
+    // Still water mirrors the post as a clean column under it.
+    let column = mirror.count_in_water(is_green);
+    assert!(column > 40, "still water reflects the post: {column} px");
+    let centre = mirror.pixel(SIZE / 2, SIZE * 3 / 4);
+    assert!(
+        is_green(centre),
+        "the reflection lies under the post: {centre:?}"
+    );
+
+    // Ripples keep the reflection but move its light around.
+    let broken = rippled.count_in_water(|c| c[1] > 40.0);
+    assert!(
+        broken > 40,
+        "rippled water still reflects the post: {broken} px"
+    );
+    let difference = mirror.water_difference(&rippled);
+    assert!(
+        difference > 2.0,
+        "ripples distort the reflection: {difference}"
+    );
+}
+
+#[test]
+fn ripples_move_with_scene_time_and_with_the_flow() {
+    let Some(gpu) = gpu() else { return };
+    let camera = low_camera();
+    let lake = WaterSurface::lake();
+    let start = Frame::render(&gpu, &post_scene(lake, 0.0), &camera);
+    let again = Frame::render(&gpu, &post_scene(lake, 0.0), &camera);
+    let later = Frame::render(&gpu, &post_scene(lake, 1.5), &camera);
+    assert_eq!(start.0, again.0, "the same time shows the same water");
+    let moved = start.water_difference(&later);
+    assert!(moved > 1.0, "the ripples travel as time passes: {moved}");
+
+    // A current changes nothing at time zero and carries the ripples afterwards.
+    let flowing = lake.with_flow(Vec2::new(0.0, 1.0));
+    let flow_start = Frame::render(&gpu, &post_scene(flowing, 0.0), &camera);
+    let flow_later = Frame::render(&gpu, &post_scene(flowing, 1.5), &camera);
+    assert_eq!(start.0, flow_start.0);
+    let carried = later.water_difference(&flow_later);
+    assert!(carried > 1.0, "the current carries the ripples: {carried}");
+}
+
+/// A white bed under [`top_down`] that slopes down towards `-X`, crossing the water at `x = 0`.
+fn sloping_bed(surface: Option<WaterSurface>) -> Scene {
+    let mut scene = Scene::new()
+        .with_background(0xff0000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.6))
+        .with_directional_light(DirectionalLight::new(Vec3::new(0.6, 1.0, 0.0), 0.0));
+    scene.environment_intensity = 0.0;
+    scene.add(
+        Mesh::new(
+            PlaneGeometry::new(6.0, 6.0),
+            StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 1.0).with_rim(0.0),
+        )
+        .with_rotation(Quat::from_rotation_z(0.6)),
+    );
+    if let Some(surface) = surface {
+        scene.add_water(Water::new(6.0, 6.0).with_surface(surface));
+    }
+    scene
+}
+
+#[test]
+fn the_bed_shows_through_shallow_water_and_deep_water_hides_it() {
+    let Some(gpu) = gpu() else { return };
+    let surface = still()
+        .with_reflectivity(0.0)
+        .with_colors_hex(0xffffff, 0x0000ff)
+        .with_clarity(0.25)
+        .with_shore_softness(0.0);
+    let dry = Frame::render(&gpu, &sloping_bed(None), &top_down());
+    let wet = Frame::render(&gpu, &sloping_bed(Some(surface)), &top_down());
+
+    // Above the waterline the bed is untouched.
+    assert_eq!(dry.at(0.5, 0.0), wet.at(0.5, 0.0));
+    let bed = dry.at(-0.1, 0.0);
+    assert!(bed[0] > 100.0, "the bed is lit: {bed:?}");
+    // Just below it the bed is still plain to see...
+    let shallow = wet.at(-0.08, 0.0);
+    assert!(
+        shallow[0] > bed[0] * 0.6,
+        "shallow water shows the bed: {shallow:?} over {bed:?}"
+    );
+    // ...and where the water is deep its own colour has taken over.
+    let deep = wet.at(-0.9, 0.0);
+    assert!(
+        deep[2] > 60.0 && deep[0] < deep[2] * 0.35,
+        "deep water hides the bed behind its blue: {deep:?}"
+    );
+    assert!(deep[0] < shallow[0] * 0.5, "{deep:?} against {shallow:?}");
+}
+
+#[test]
+fn water_fades_out_along_its_shore() {
+    let Some(gpu) = gpu() else { return };
+    // Fully reflective water under a red sky: wherever the water is, it is red.
+    let mirror = still().with_reflectivity(1.0).with_clarity(50.0);
+    let dry = Frame::render(&gpu, &sloping_bed(None), &top_down());
+    let hard = Frame::render(
+        &gpu,
+        &sloping_bed(Some(mirror.with_shore_softness(0.0))),
+        &top_down(),
+    );
+    let soft = Frame::render(
+        &gpu,
+        &sloping_bed(Some(mirror.with_shore_softness(0.4))),
+        &top_down(),
+    );
+    let redness = |c: [f32; 3]| c[0] - c[1];
+
+    // A finger's depth below the waterline: all water with a hard edge, mostly bed with a
+    // soft one. Far from the shore the two agree.
+    let (x, z) = (-0.06, 0.0);
+    assert!(redness(dry.at(x, z)) < 10.0);
+    assert!(redness(hard.at(x, z)) > 150.0, "hard: {:?}", hard.at(x, z));
+    assert!(
+        redness(soft.at(x, z)) < redness(hard.at(x, z)) * 0.4,
+        "the shore fades in: {:?} against {:?}",
+        soft.at(x, z),
+        hard.at(x, z)
+    );
+    assert_eq!(hard.at(-0.95, 0.0), soft.at(-0.95, 0.0));
+}
+
+#[test]
+fn the_sun_glitters_on_the_ripples() {
+    let Some(gpu) = gpu() else { return };
+    let scene = |sun: f32| {
+        let mut scene = dark_scene()
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.0, 0.35, -1.0), sun));
+        scene.add_water(
+            Water::new(60.0, 60.0)
+                .with_surface(WaterSurface::lake().with_colors_hex(0x000000, 0x000000)),
+        );
+        scene
+    };
+    let lit = Frame::render(&gpu, &scene(3.0), &low_camera());
+    let unlit = Frame::render(&gpu, &scene(0.0), &low_camera());
+    let bright = |c: [f32; 3]| c[0] > 200.0;
+    let sparkles = lit.count_in_water(bright);
+    assert!(
+        sparkles > 10,
+        "the sun leaves a glitter path: {sparkles} px"
+    );
+    assert_eq!(unlit.count_in_water(|c| c[0] > 8.0), 0, "no sun, no light");
+    // The glitter is broken light, not a filled disc: most of the water stays dark.
+    assert!(sparkles < (SIZE * SIZE / 4) as usize, "{sparkles} px");
+}
+
+#[test]
+fn without_a_planar_reflection_water_reflects_the_backdrop() {
+    let Some(gpu) = gpu() else { return };
+    let surface = still()
+        .with_reflectivity(1.0)
+        .with_colors_hex(0x000000, 0x000000);
+    let pond = |scene: &mut Scene| {
+        scene.add_water(Water::new(60.0, 60.0).with_surface(surface));
+    };
+
+    // No environment map: the background colour.
+    let mut plain = dark_scene().with_background(0x0000ff);
+    pond(&mut plain);
+    let frame = Frame::render(&gpu, &plain, &low_camera());
+    let c = frame.pixel(SIZE / 2, SIZE * 3 / 4);
+    assert!(
+        c[2] > 200.0 && c[0] < 30.0,
+        "water reflects the background: {c:?}"
+    );
+
+    // An environment map: its sky, which is not black.
+    let mut sky = dark_scene().with_environment(EnvPreset::Sunset);
+    sky.environment_intensity = 1.0;
+    pond(&mut sky);
+    let frame = Frame::render(&gpu, &sky, &low_camera());
+    let c = frame.pixel(SIZE / 2, SIZE * 3 / 4);
+    assert!(c[0] + c[1] + c[2] > 60.0, "water reflects the sky: {c:?}");
+}
+
+#[test]
+fn water_draws_on_a_target_without_multisampling() {
+    let Some(gpu) = gpu() else { return };
+    let formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let surface = still()
+        .with_reflectivity(0.0)
+        .with_colors_hex(0xffffff, 0x0000ff)
+        .with_clarity(0.25);
+    let wet = Frame::render_with(&gpu, &sloping_bed(Some(surface)), &top_down(), formats);
+    let deep = wet.at(-0.9, 0.0);
+    assert!(deep[0] < deep[2] * 0.35, "deep water is blue: {deep:?}");
+}
+
+#[test]
+fn views_that_cannot_show_what_is_behind_water_draw_it_in_its_deep_colour() {
+    let Some(gpu) = gpu() else { return };
+    let clear = still()
+        .with_reflectivity(0.0)
+        .with_colors_hex(0xffffff, 0x0000ff)
+        .with_clarity(50.0)
+        .with_shore_softness(0.0);
+    let is_blue = |c: [f32; 3]| c[2] > 60.0 && c[0] < c[2] * 0.35;
+
+    // A frame drawn into a full target sees the bed through clear water.
+    let scene = sloping_bed(Some(clear));
+    let through = Frame::render(&gpu, &scene, &top_down()).at(-0.5, 0.0);
+    assert!(through[0] > 100.0, "clear water shows the bed: {through:?}");
+
+    // The same frame drawn into a pass the application began has no copy of the scene.
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    renderer.set_viewport_size(SIZE, SIZE);
+    renderer.prepare(&gpu.device, &gpu.queue, &scene, &top_down());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.encode_shadows(&mut encoder);
+    {
+        let mut pass = target.begin(&mut encoder, relic_render::wgpu::Color::BLACK);
+        renderer.draw(&mut pass);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    let own_pass = Frame(
+        target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("read back the frame"),
+    );
+    let opaque = own_pass.at(-0.5, 0.0);
+    assert!(
+        is_blue(opaque),
+        "water without the scene behind it: {opaque:?}"
+    );
+    // Above the waterline both frames show the bed.
+    assert!(own_pass.at(0.5, 0.0)[0] > 100.0);
+
+    // So does a render target that films a pond, shown here on a screen.
+    let mut filmed = dark_scene().with_ambient_light(AmbientLight::new(0xffffff, 0.6));
+    filmed.add_water(
+        Water::new(8.0, 8.0)
+            .with_position(Vec3::new(0.0, 50.0, 0.0))
+            .with_surface(clear),
+    );
+    let above = OrthographicCamera::new(1.0, 1.0, 0.1, 25.0).look_at_with_up(
+        Vec3::new(0.0, 60.0, 0.0),
+        Vec3::new(0.0, 50.0, 0.0),
+        Vec3::NEG_Z,
+    );
+    let film = filmed.add_render_target(RenderTarget::new(64, 64, above));
+    filmed.add(Mesh::new(
+        PlaneGeometry::new(2.0, 2.0),
+        StandardMaterial::emissive([1.0, 1.0, 1.0], 1.0)
+            .with_rim(0.0)
+            .with_emissive_map(film.texture()),
+    ));
+    let screen = Frame::render(&gpu, &filmed, &top_down()).at(0.0, 0.0);
+    // The screen is lit by the ambient light as well; the pond adds its blue.
+    assert!(screen[2] > screen[0] + 40.0, "the filmed pond: {screen:?}");
+}
+
+#[test]
+fn mirrored_views_are_capped_per_frame_and_released_with_the_water() {
+    let Some(gpu) = gpu() else { return };
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    let render = |renderer: &mut Renderer, scene: &Scene| {
+        renderer.render(&gpu.device, &gpu.queue, scene, &low_camera(), &target);
+    };
+
+    // One more mirroring pond than a frame draws mirrored views for, all in view.
+    let ponds = MAX_WATER_REFLECTIONS + 1;
+    let mut scene = post_scene(still(), 0.0);
+    for i in 0..ponds {
+        let x = (i as f32 - 1.0) * 2.5;
+        scene.add_water(
+            Water::new(2.0, 2.0)
+                .with_position(Vec3::new(x, 0.01 * (i + 1) as f32, 1.0))
+                .with_surface(still().with_planar_reflection(true)),
+        );
+    }
+    render(&mut renderer, &scene);
+    assert_eq!(
+        renderer.offscreen_view_count(),
+        MAX_WATER_REFLECTIONS,
+        "the post scene's own lake and {ponds} ponds share the cap"
+    );
+
+    // Without water the mirrored views go unused and are released.
+    let dry = dark_scene();
+    for _ in 0..260 {
+        render(&mut renderer, &dry);
+    }
+    assert_eq!(renderer.offscreen_view_count(), 0);
+
+    // Released at once, the views come back with the water and draw it as before.
+    render(&mut renderer, &scene);
+    let before = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read back the frame");
+    renderer.release_transient_targets();
+    assert_eq!(renderer.offscreen_view_count(), 0);
+    render(&mut renderer, &scene);
+    assert_eq!(renderer.offscreen_view_count(), MAX_WATER_REFLECTIONS);
+    let after = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("read back the frame");
+    assert_eq!(
+        before, after,
+        "water draws the same after its views were released"
+    );
+}

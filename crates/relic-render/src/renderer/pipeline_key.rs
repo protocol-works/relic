@@ -1,0 +1,77 @@
+//! Pipeline permutations the renderer picks for the materials of a scene.
+
+use relic_core::{BlendMode, ShaderMaterial, StandardMaterial};
+
+use crate::line::LineBlend;
+use crate::mesh::{GpuBlendMode, MeshPipelineKey};
+
+/// The lit pipeline of `material`: its blend, depth writing and culling, with coverage edges
+/// when it is a cutout that asked for them.
+pub(super) fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
+    let blend = match material.blend_mode {
+        BlendMode::Additive => GpuBlendMode::Additive,
+        BlendMode::Alpha => GpuBlendMode::Alpha,
+        BlendMode::Opaque if material.opacity < 1.0 => GpuBlendMode::Alpha,
+        BlendMode::Opaque => GpuBlendMode::Opaque,
+    };
+    MeshPipelineKey::new(blend, material.depth_write, material.double_sided)
+        .with_alpha_to_coverage(material.uses_alpha_to_coverage())
+}
+
+pub(super) fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
+    let blend = match shader.blend_mode {
+        BlendMode::Additive => GpuBlendMode::Additive,
+        BlendMode::Alpha => GpuBlendMode::Alpha,
+        BlendMode::Opaque => GpuBlendMode::Opaque,
+    };
+    MeshPipelineKey::new(blend, shader.depth_write, shader.double_sided)
+}
+
+pub(super) fn line_blend(mode: BlendMode) -> LineBlend {
+    match mode {
+        BlendMode::Opaque => LineBlend::Opaque,
+        BlendMode::Alpha => LineBlend::Alpha,
+        BlendMode::Additive => LineBlend::Additive,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_keys_follow_material_blend_opacity_depth_and_culling() {
+        let opaque = mesh_pipeline_key(&StandardMaterial::gold());
+        assert_eq!(opaque, MeshPipelineKey::OPAQUE);
+        let glass = mesh_pipeline_key(&StandardMaterial::glass(0xff0000, 0.4));
+        assert_eq!(glass, MeshPipelineKey::ALPHA);
+        let faded = mesh_pipeline_key(&StandardMaterial::gold().with_opacity(0.5));
+        assert_eq!(faded.blend, GpuBlendMode::Alpha);
+        let additive = mesh_pipeline_key(
+            &StandardMaterial::emissive_hex(0x33ccff, 1.0)
+                .additive()
+                .with_double_sided(true),
+        );
+        assert_eq!(
+            additive,
+            MeshPipelineKey::new(GpuBlendMode::Additive, false, true)
+        );
+        let shader = shader_pipeline_key(&ShaderMaterial::from_fragment("").transparent());
+        assert_eq!(shader, MeshPipelineKey::ALPHA);
+    }
+
+    #[test]
+    fn only_an_opaque_cutout_that_asks_for_it_gets_coverage_edges() {
+        let leaf = StandardMaterial::default().with_alpha_cutoff(0.5);
+        assert_eq!(mesh_pipeline_key(&leaf), MeshPipelineKey::OPAQUE);
+        let smooth = mesh_pipeline_key(&leaf.with_alpha_to_coverage(true));
+        assert!(smooth.alpha_to_coverage);
+        // Coverage needs samples to cover: a single-sample target keeps the hard discard.
+        assert!(smooth.covers(4));
+        assert!(!smooth.covers(1));
+        let solid = StandardMaterial::default().with_alpha_to_coverage(true);
+        assert_eq!(mesh_pipeline_key(&solid), MeshPipelineKey::OPAQUE);
+        let blended = MeshPipelineKey::ALPHA.with_alpha_to_coverage(true);
+        assert!(!blended.covers(4));
+    }
+}

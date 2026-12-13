@@ -74,6 +74,7 @@ pub mod sprite;
 pub mod target;
 pub mod texture;
 pub mod vat;
+mod water;
 
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
@@ -131,6 +132,7 @@ pub use texture::{
     supported_texture_compression, supports_compressed_format,
 };
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+pub use water::MAX_WATER_REFLECTIONS;
 
 /// Re-export of the `wgpu` version Relic is built against.
 pub use wgpu;

@@ -5,12 +5,14 @@ that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code
 
 - **Scene:** a retained keyed `Scene` (`Key3d` ↔ `NodeId`) and `SceneHost` / `Cx3d` with `init`
   once and in-place `sync`; `Group`, `Mesh`, `InstancedMesh`, `BatchedMesh`, `SkinnedMesh`, `Lod`,
-  `Sprite`, `LineSegments`, `Points`; perspective and orthographic cameras.
+  `Sprite`, `LineSegments`, `Points`, planar `Reflector` mirrors and rippling `Water`; perspective
+  and orthographic cameras.
 - **Geometry:** parametric solids, 2D and 3D curves, `Shape2D` triangulation with holes, beveled
   `ExtrudeGeometry`, `TubeGeometry`, `LatheGeometry`, `DecalGeometry`, and a TrueType `Font` parser
   for extruded `TextGeometry` and SDF labels.
 - **Materials and lights:** `StandardMaterial`, `PhysicalMaterial` (clearcoat, refraction, sheen,
-  anisotropy, iridescence), custom WGSL `ShaderMaterial`, `Texture2D`, HDR `EnvironmentMap`;
+  anisotropy, iridescence), alpha cutouts with smooth edges and thin-surface translucency for
+  foliage, custom WGSL `ShaderMaterial`, `Texture2D`, HDR `EnvironmentMap`;
   ambient, hemisphere, directional, point, spot and rectangular area lights; baked `Lightmap`s and
   an `IrradianceVolume`.
 - **Animation:** `AnimationMixer` clips and crossfades, `MorphTarget`, `Skeleton`.

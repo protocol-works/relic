@@ -1252,6 +1252,20 @@ impl TransmissionGrabChain {
         width: u32,
         height: u32,
     ) {
+        self.capture_levels(device, queue, encoder, src_view, (width, height), true);
+    }
+
+    /// [`Self::capture`], skipping the blurred mips unless `with_mips`: a reader of `mip 0`
+    /// alone, such as water, needs only the copy.
+    fn capture_levels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        (width, height): (u32, u32),
+        with_mips: bool,
+    ) {
         self.ensure_size(device, width, height);
 
         let copy_hit = self
@@ -1302,6 +1316,9 @@ impl TransmissionGrabChain {
             pass.draw(0..3, 0..1);
         }
 
+        if !with_mips {
+            return;
+        }
         if !self.ubos_uploaded {
             for level in 1..(self.alloc.mip_count as usize) {
                 let (prev_w, prev_h) = self.alloc.mip_sizes[level - 1];
@@ -1344,13 +1361,27 @@ impl TransmissionGrabChain {
         encoder: &mut wgpu::CommandEncoder,
         target: &OffscreenTarget,
     ) {
-        self.capture(
+        self.capture_target_levels(device, queue, encoder, target, true);
+    }
+
+    /// [`Self::capture_target`], skipping the blurred mips unless `with_mips`; the mips keep
+    /// what they last held.
+    pub(crate) fn capture_target_levels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenTarget,
+        with_mips: bool,
+    ) {
+        let size = (target.width(), target.height());
+        self.capture_levels(
             device,
             queue,
             encoder,
             target.resolve_view(),
-            target.width(),
-            target.height(),
+            size,
+            with_mips,
         );
     }
 

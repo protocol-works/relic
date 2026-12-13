@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat4, Vec2, Vec3};
 use relic_core::{
     Aabb, BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
-    ShaderMaterial, SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
+    SkinnedMeshEntry, StandardMaterial, Vertex, transform_aabb,
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
@@ -53,11 +53,13 @@ use crate::vat::VatMeshPass;
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
+use pipeline_key::{line_blend, mesh_pipeline_key, shader_pipeline_key};
 use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
 use vat_encode::{
     AssignedVatCaster, DecodedVideoVatCache, VatDraw, VatFrameState, VatItem, push_outline_vat_draw,
 };
+use water::SceneCapture;
 
 /// Alias for [`Renderer`].
 pub type SceneRenderer = Renderer;
@@ -72,33 +74,6 @@ const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 type ShaderTexKey = [Option<u64>; 4];
 
 const NO_SHADER_TEXTURES: ShaderTexKey = [None; 4];
-
-fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
-    let blend = match material.blend_mode {
-        BlendMode::Additive => GpuBlendMode::Additive,
-        BlendMode::Alpha => GpuBlendMode::Alpha,
-        BlendMode::Opaque if material.opacity < 1.0 => GpuBlendMode::Alpha,
-        BlendMode::Opaque => GpuBlendMode::Opaque,
-    };
-    MeshPipelineKey::new(blend, material.depth_write, material.double_sided)
-}
-
-fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
-    let blend = match shader.blend_mode {
-        BlendMode::Additive => GpuBlendMode::Additive,
-        BlendMode::Alpha => GpuBlendMode::Alpha,
-        BlendMode::Opaque => GpuBlendMode::Opaque,
-    };
-    MeshPipelineKey::new(blend, shader.depth_write, shader.double_sided)
-}
-
-fn line_blend(mode: BlendMode) -> LineBlend {
-    match mode {
-        BlendMode::Opaque => LineBlend::Opaque,
-        BlendMode::Alpha => LineBlend::Alpha,
-        BlendMode::Additive => LineBlend::Additive,
-    }
-}
 
 /// One cached instanced geometry batch.
 #[derive(Debug)]
@@ -358,7 +333,7 @@ pub struct Renderer {
     skybox_active: bool,
     transmission_grab: Option<TransmissionGrabChain>,
     transmission_last_used_frame: u64,
-    has_transmissive: bool,
+    scene_capture: SceneCapture,
     skinned_pass: Option<SkinnedMeshPass>,
     opaque_skinned_count: usize,
     vat_pass: Option<VatMeshPass>,
@@ -446,7 +421,7 @@ impl Renderer {
             skybox_active: false,
             transmission_grab: None,
             transmission_last_used_frame: 0,
-            has_transmissive: false,
+            scene_capture: SceneCapture::None,
             skinned_pass: None,
             opaque_skinned_count: 0,
             vat_pass: None,
@@ -1310,7 +1285,10 @@ impl Renderer {
                 }
             }
         }
-        self.has_transmissive = !self.transmissive_draws.is_empty();
+        // Water in view shows the opaque scene too. Collected whether or not a mesh transmits.
+        let water_captures =
+            self.collect_water(device, queue, scene, camera, target_size.is_some());
+        self.scene_capture = SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
         sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
@@ -1539,7 +1517,7 @@ impl Renderer {
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
         self.bind_active_vat_source_slots(device, queue);
-        if self.has_transmissive {
+        if self.scene_capture.any() {
             let gw = (self.viewport[0].round() as u32).max(1);
             let gh = (self.viewport[1].round() as u32).max(1);
             let grab = self
@@ -1591,14 +1569,23 @@ impl Renderer {
             None => None,
         };
         self.skybox_active = skybox_active;
-        let grab_view = self
-            .has_transmissive
+        let grab_view = (self.scene_capture.any())
             .then(|| {
                 self.transmission_grab
                     .as_ref()
                     .map(TransmissionGrabChain::view)
             })
             .flatten();
+
+        let water_frame = water::WaterFrame {
+            environment: ibl_env,
+            grab: self.transmission_grab.as_ref(),
+            textures: &self.textures,
+            hdr_output,
+            frame,
+        };
+        let main_view = self.offscreen.pass.is_none();
+        (self.offscreen.water).upload(device, queue, scene, camera, main_view, water_frame);
 
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
@@ -1816,7 +1803,7 @@ impl Renderer {
         self.outline_mesh_draws.clear();
         self.outline_skinned_draws.clear();
         self.skybox_active = false;
-        self.has_transmissive = false;
+        self.scene_capture = SceneCapture::None;
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
         self.points_draws.clear();
@@ -2228,7 +2215,7 @@ impl Renderer {
             self.shadow_atlas.release_atlas();
         }
         if self.transmission_grab.is_some()
-            && !self.has_transmissive
+            && !self.scene_capture.any()
             && !fresh(self.transmission_last_used_frame)
         {
             self.transmission_grab = None;
@@ -2317,14 +2304,16 @@ impl Renderer {
             a: 1.0,
         };
         let keep_depth = store_depth(self);
-        if self.has_transmissive {
+        if self.scene_capture.any() {
             {
                 let mut pass = target.begin_with_msaa_and_depth_store(encoder, clear, true, true);
                 self.draw_opaque_phase(&mut pass);
             }
             if let Some(grab) = &mut self.transmission_grab {
-                grab.capture_target(device, queue, encoder, target);
+                let mips = self.scene_capture.needs_mips();
+                grab.capture_target_levels(device, queue, encoder, target, mips);
             }
+            self.offscreen.water.capture_depth(device, encoder, target);
             {
                 let mut pass = target.begin_load_with_depth_store(encoder, keep_depth);
                 self.draw_transmissive_and_transparent_phase(&mut pass);
@@ -2377,6 +2366,7 @@ mod instanced;
 mod lighting;
 mod material_cache;
 mod offscreen;
+mod pipeline_key;
 mod postfx;
 mod prims;
 mod skin_cache;
@@ -2384,6 +2374,7 @@ mod stats;
 mod texture_cache;
 mod vat_encode;
 mod viewport;
+mod water;
 
 pub use stats::RenderStats;
 pub use viewport::{EmbeddedViewport, ViewportPool};
@@ -2420,27 +2411,6 @@ mod tests {
         assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
         assert!(!GeoKey::of(&a).is_persistent());
         assert!(!GeoKey::Morphed(n1).is_persistent());
-    }
-
-    #[test]
-    fn pipeline_keys_follow_material_blend_opacity_depth_and_culling() {
-        let opaque = mesh_pipeline_key(&StandardMaterial::gold());
-        assert_eq!(opaque, MeshPipelineKey::OPAQUE);
-        let glass = mesh_pipeline_key(&StandardMaterial::glass(0xff0000, 0.4));
-        assert_eq!(glass, MeshPipelineKey::ALPHA);
-        let faded = mesh_pipeline_key(&StandardMaterial::gold().with_opacity(0.5));
-        assert_eq!(faded.blend, GpuBlendMode::Alpha);
-        let additive = mesh_pipeline_key(
-            &StandardMaterial::emissive_hex(0x33ccff, 1.0)
-                .additive()
-                .with_double_sided(true),
-        );
-        assert_eq!(
-            additive,
-            MeshPipelineKey::new(GpuBlendMode::Additive, false, true)
-        );
-        let shader = shader_pipeline_key(&ShaderMaterial::from_fragment("").transparent());
-        assert_eq!(shader, MeshPipelineKey::ALPHA);
     }
 
     #[test]

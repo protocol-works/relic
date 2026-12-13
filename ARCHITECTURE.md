@@ -80,12 +80,13 @@ read back:
   material map can show;
 - a `CubeCamera` captures a local environment for the meshes bound to it;
 - a visible `Reflector` draws the scene mirrored in its plane into a mip pyramid it samples by
-  roughness.
+  roughness;
+- a visible `Water` that asks for a planar reflection draws the scene mirrored in its plane.
 
 A `RefreshPolicy` sets how often each is redrawn, and its GPU state is released when the view leaves
-the scene or goes unused. Offscreen views shade without light culling and draw no mirrors. A target
-sees itself as black and other targets as last drawn, so targets that film each other trail by a
-frame instead of recursing.
+the scene or goes unused. Offscreen views shade without light culling, draw no mirrors, and draw
+water as an opaque surface (see `Water`). A target sees itself as black and other targets as last
+drawn, so targets that film each other trail by a frame instead of recursing.
 
 The frame then records four phases:
 
@@ -97,7 +98,8 @@ The frame then records four phases:
    opaque custom-shader meshes and lines, then the skybox from the prefiltered environment cubemap.
 3. **Transmission and transparency.** If any visible mesh transmits light, the opaque result is
    resolved into a blurred mip pyramid, and refractive meshes sample it (Snell refraction with
-   roughness-driven blur). Then, back to front: translucent meshes, sprites, lines, points and
+   roughness-driven blur). Water in view needs only the full-resolution copy and a copy of the
+   opaque depth; it draws first and writes depth. Then, back to front: translucent meshes, sprites, lines, points and
    ribbons, and any custom draws the caller adds, such as Gaussian splats or GPU cloth and
    particles.
 4. **Post-processing (optional).** `EffectComposer` takes the linear HDR frame through SSAO, bloom,
@@ -126,6 +128,9 @@ Each instance carries its transform and material parameters. The fragment shader
   shadows.
 - **Transmission:** refracted scene color, absorbed along `thickness` by the material's volume
   attenuation.
+- **Translucency:** a thin surface that opts in passes part of the diffuse light of directional,
+  point and spot lights and of the ambient light to its far side, looking the shadow up from
+  the side the light is on.
 - **Image-based light:** a split-sum BRDF lookup with prefiltered specular and diffuse irradiance
   cubemaps from `IblCache` when `Scene::environment` is set, and an analytic hemisphere and softbox
   model when it is not.
@@ -133,6 +138,9 @@ Each instance carries its transform and material parameters. The fragment shader
   ambient-cube probes stored in a 2D atlas. Fog, sprites, points and particles that opt in take
   the volume's light averaged over all directions.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
+- **Cutouts:** fragments below a material's alpha cutoff are discarded. A material that opts in
+  writes the alpha, sharpened to one pixel around the cutoff, as multisample coverage instead,
+  so the resolve anti-aliases the edge.
 - **Shadows:** 3×3 hardware PCF across every shadow slot.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then
   distance fog.

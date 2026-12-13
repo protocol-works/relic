@@ -166,6 +166,7 @@ impl Scene {
         let _ = self.graph.remove(id);
         let _ = self.remove_outlined_node(id);
         self.offscreen.reflectors.retain(|r| r.node != id);
+        self.offscreen.waters.retain(|w| w.node != id);
         if let Some(key) = self.node_to_key.remove(&id)
             && self.key_to_node.get(&key) == Some(&id)
         {

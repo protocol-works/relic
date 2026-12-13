@@ -34,6 +34,7 @@ mod offscreen;
 mod primitives;
 mod query;
 mod vat;
+mod water;
 
 pub use instanced::{BatchedMeshEntry, InstancedMeshEntry};
 use keyed::NodeAttachment;

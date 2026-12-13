@@ -36,6 +36,8 @@ pub(crate) struct SharedMeshResources {
     no_lightmap_uvs: wgpu::Buffer,
     layout: wgpu::PipelineLayout,
     shader: OnceLock<wgpu::ShaderModule>,
+    /// The lit shader whose cutouts write coverage (see [`wgsl::build_mesh_wgsl`]).
+    coverage_shader: OnceLock<wgpu::ShaderModule>,
 }
 
 impl SharedMeshResources {
@@ -110,6 +112,7 @@ impl SharedMeshResources {
             no_lightmap_uvs: lightmap_uv::create_empty_buffer(device),
             layout,
             shader: OnceLock::new(),
+            coverage_shader: OnceLock::new(),
         }
     }
 
@@ -192,12 +195,19 @@ impl SharedMeshResources {
         })
     }
 
-    fn shader(&self) -> &wgpu::ShaderModule {
-        self.shader.get_or_init(|| {
-            let mesh_wgsl = wgsl::build_mesh_wgsl();
+    /// The lit shader module: the one that discards below the alpha cutoff, or with
+    /// `coverage` the one that turns cutout edges into multisample coverage.
+    fn shader(&self, coverage: bool) -> &wgpu::ShaderModule {
+        let (slot, label) = if coverage {
+            (&self.coverage_shader, "relic-mesh-coverage-shader")
+        } else {
+            (&self.shader, "relic-mesh-shader")
+        };
+        slot.get_or_init(|| {
+            let mesh_wgsl = wgsl::build_mesh_wgsl(coverage);
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-shader"),
+                    label: Some(label),
                     source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
                 })
         })
@@ -219,11 +229,20 @@ impl SharedMeshResources {
     }
 }
 
+/// Blend of a pipeline with coverage edges: the colour replaces what is there, as on any opaque
+/// pipeline, and the alpha that drove the coverage is composited over the alpha already stored,
+/// so a cutout edge leaves an opaque target opaque.
+const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent::REPLACE,
+    alpha: wgpu::BlendComponent::OVER,
+};
+
 #[derive(Debug)]
 pub(crate) struct SharedMeshPipelines {
     resources: Arc<SharedMeshResources>,
     formats: TargetFormats,
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
+    /// One per [`MeshPipelineKey::index`], then the same again with coverage edges.
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 2 * MeshPipelineKey::KEY_COUNT],
 }
 
 impl SharedMeshPipelines {
@@ -248,9 +267,20 @@ impl SharedMeshPipelines {
     }
 
     pub(crate) fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
-        let idx = key.index();
+        let coverage = key.covers(self.formats.samples);
+        let idx = key.index()
+            + if coverage {
+                MeshPipelineKey::KEY_COUNT
+            } else {
+                0
+            };
         self.pipelines[idx].get_or_init(|| {
-            let shader = self.resources.shader();
+            let shader = self.resources.shader(coverage);
+            let (blend, multisample) = if coverage {
+                (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
+            } else {
+                (key.blend.to_blend_state(), self.formats.multisample())
+            };
             let buffers = [
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as u64,
@@ -293,7 +323,7 @@ impl SharedMeshPipelines {
                         module: shader,
                         entry_point: Some("fs_main"),
                         compilation_options: Default::default(),
-                        targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                        targets: &color_target(self.formats.color, blend),
                     }),
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
@@ -302,7 +332,7 @@ impl SharedMeshPipelines {
                         ..Default::default()
                     },
                     depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                    multisample: self.formats.multisample(),
+                    multisample,
                     multiview_mask: None,
                     cache: None,
                 })
