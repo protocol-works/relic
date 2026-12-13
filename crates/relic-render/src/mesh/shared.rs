@@ -242,7 +242,7 @@ pub(crate) struct SharedMeshPipelines {
     resources: Arc<SharedMeshResources>,
     formats: TargetFormats,
     /// One per [`MeshPipelineKey::index`], then the same again with coverage edges.
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 24],
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 2 * MeshPipelineKey::KEY_COUNT],
 }
 
 impl SharedMeshPipelines {
@@ -268,7 +268,12 @@ impl SharedMeshPipelines {
 
     pub(crate) fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
-        let idx = key.index() + if coverage { 12 } else { 0 };
+        let idx = key.index()
+            + if coverage {
+                MeshPipelineKey::KEY_COUNT
+            } else {
+                0
+            };
         self.pipelines[idx].get_or_init(|| {
             let shader = self.resources.shader(coverage);
             let (blend, multisample) = if coverage {

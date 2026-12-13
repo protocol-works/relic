@@ -126,6 +126,11 @@ impl MeshPipelineKey {
         self.alpha_to_coverage && samples > 1 && matches!(self.blend, GpuBlendMode::Opaque)
     }
 
+    /// Number of distinct [`Self::index`] values: three blends, with and without depth
+    /// writing, single- and double-sided.
+    pub(crate) const KEY_COUNT: usize = 12;
+
+    /// Position of the key's blend, depth writing and culling in `0..Self::KEY_COUNT`.
     pub(crate) const fn index(self) -> usize {
         let blend_i = self.blend.index();
         let dw_i = if self.depth_write { 0 } else { 1 };

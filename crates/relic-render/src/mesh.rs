@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 
-        for i in 0..12 {
+        for i in 0..MeshPipelineKey::KEY_COUNT {
             assert_eq!(MeshPipelineKey::from_index(i).index(), i);
         }
 

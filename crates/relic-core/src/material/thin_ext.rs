@@ -13,8 +13,8 @@ impl StandardMaterial {
     /// It also keeps a distant cutout from thinning out as its alpha blurs across mip levels.
     ///
     /// It needs a multisampled target and an opaque [`Self::blend_mode`]; anywhere else, and
-    /// with [`Self::alpha_cutoff`] at zero, the material draws as it does without it. Shadows
-    /// keep the hard cutoff.
+    /// with [`Self::alpha_cutoff`] at zero, the material draws as it does without it. Shadows,
+    /// skinned meshes and vertex-animated meshes keep the hard cutoff.
     #[inline]
     #[must_use]
     pub const fn with_alpha_to_coverage(mut self, alpha_to_coverage: bool) -> Self {
