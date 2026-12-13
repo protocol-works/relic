@@ -1,5 +1,5 @@
-//! The quality pane: presets, the device they were recommended for, and a live switch for each
-//! [`QualitySettings`] field. Every control takes effect on the next frame.
+//! The quality pane: presets, the device they were recommended for, a live switch for each
+//! [`QualitySettings`] field, and the film grain and vignette switches. Every control takes effect on the next frame.
 
 use relic_example_scenes::format_particle_count;
 use relic_rune::prelude::*;
@@ -156,6 +156,20 @@ pub(crate) fn build_settings_card(s: &AppState) -> El {
                 "Cheap edge smoothing after tone mapping",
                 q.postfx && q.fxaa,
                 |q| &mut q.fxaa,
+            ))
+            .child(postfx_toggle_row(
+                "quality-film-grain",
+                "Film grain",
+                "Fine noise that hides banding",
+                q.postfx && s.quality.look.grain,
+                |s: &mut AppState| s.quality.look.grain = !s.quality.look.grain,
+            ))
+            .child(postfx_toggle_row(
+                "quality-vignette",
+                "Vignette",
+                "Darkens the frame toward its edges",
+                q.postfx && s.quality.look.vignette,
+                |s: &mut AppState| s.quality.look.vignette = !s.quality.look.vignette,
             ))
             .child(section_label("GPU particles (Physics)"))
             .child(particles)

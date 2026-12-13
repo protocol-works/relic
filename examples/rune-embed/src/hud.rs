@@ -785,6 +785,23 @@ mod tests {
             "Low keeps tone mapping and FXAA, drops bloom and SSAO"
         );
 
+        // Grain and vignette are a look, not a cost: switching them keeps the preset, and a
+        // preset change keeps them.
+        let look = |rt: &Runtime<AppState>| {
+            let cfg = rt.state.active_postfx().expect("post-processing is on");
+            (cfg.film_grain.enabled, cfg.vignette.enabled)
+        };
+        assert_eq!(look(&rt), (false, false), "both start off");
+        click(&mut rt, "quality-film-grain");
+        click(&mut rt, "quality-vignette");
+        assert_eq!(look(&rt), (true, true));
+        assert_eq!(rt.state.quality.label(), "Low");
+        click(&mut rt, "quality-balanced");
+        assert_eq!(look(&rt), (true, true));
+        click(&mut rt, "quality-vignette");
+        assert_eq!(look(&rt), (true, false));
+        click(&mut rt, "quality-low");
+
         click(&mut rt, "quality-bloom");
         assert_eq!(rt.state.quality.label(), "Custom");
         assert!(rt.state.active_postfx().is_some_and(|c| c.bloom.enabled));

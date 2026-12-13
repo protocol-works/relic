@@ -130,6 +130,24 @@ impl QualitySettings {
     }
 }
 
+/// Finishing effects the quality pane adds on top of whatever a scene asks for. They are a
+/// look rather than a cost, so presets and automatic tuning leave them alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FilmLook {
+    pub(crate) grain: bool,
+    pub(crate) vignette: bool,
+}
+
+impl FilmLook {
+    /// `cfg` with the chosen effects on. The grain keeps one seed, so it holds still and an
+    /// idle scene stays idle.
+    fn apply(self, mut cfg: PostProcessConfig) -> PostProcessConfig {
+        cfg.film_grain.enabled = self.grain;
+        cfg.vignette.enabled = self.vignette;
+        cfg
+    }
+}
+
 /// The kind of GPU the studio is drawing on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuClass {
@@ -320,6 +338,8 @@ pub(crate) struct Quality {
     settings: QualitySettings,
     profile: Option<DeviceProfile>,
     tuner: AutoTune,
+    /// Film grain and vignette, switched from the quality pane.
+    pub(crate) look: FilmLook,
 }
 
 impl Default for Quality {
@@ -337,6 +357,10 @@ impl Quality {
             settings: preset.settings(),
             profile: None,
             tuner: AutoTune { seen: 0, slow: 0 },
+            look: FilmLook {
+                grain: false,
+                vignette: false,
+            },
         }
     }
 
@@ -354,6 +378,13 @@ impl Quality {
 
     pub(crate) const fn settings(&self) -> &QualitySettings {
         &self.settings
+    }
+
+    /// `scene`'s post-processing as it is drawn: the effects the settings switch off removed
+    /// and the film look added. `None` while post-processing is off, which drops the look too.
+    pub(crate) fn postfx(&self, scene: Option<PostProcessConfig>) -> Option<PostProcessConfig> {
+        let cfg = self.settings.mask_postfx(scene)?;
+        Some(self.look.apply(cfg))
     }
 
     pub(crate) const fn profile(&self) -> Option<&DeviceProfile> {
