@@ -427,6 +427,18 @@ pub struct SplatLayer<'a> {
     pub revision: u64,
 }
 
+/// How much a host can afford to draw: its quality preset, as far as a scene's own content
+/// (how many instances, how many particles) is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    /// A phone or an integrated GPU.
+    Low,
+    /// A laptop.
+    Balanced,
+    /// A desktop GPU: the scene as authored.
+    High,
+}
+
 /// A single-topic showcase scene a host can run generically.
 ///
 /// Implementations are GPU- and UI-free and deterministic: all motion comes from the `dt` passed
@@ -444,6 +456,13 @@ pub trait FeatureScene {
     /// camera has settled, so return `true` only while something visibly changes.
     fn is_animating(&self) -> bool {
         false
+    }
+
+    /// Sizes the scene's own content for what the host can afford. A scene that scales with
+    /// `detail` changes its defaults only: a value the user picked through a control stays.
+    /// Scenes are built for [`Detail::High`].
+    fn set_detail(&mut self, detail: Detail) {
+        let _ = detail;
     }
 
     /// The scene's controls with their current values, in display order.
@@ -580,6 +599,13 @@ impl FeatureDeck {
     /// The scene registered under `id`, mutably.
     pub fn get_mut(&mut self, id: FeatureId) -> &mut dyn FeatureScene {
         self.scenes[id.index()].as_mut()
+    }
+
+    /// Sizes every scene for `detail` (see [`FeatureScene::set_detail`]).
+    pub fn set_detail(&mut self, detail: Detail) {
+        for scene in &mut self.scenes {
+            scene.set_detail(detail);
+        }
     }
 }
 

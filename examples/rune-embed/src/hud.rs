@@ -771,6 +771,13 @@ mod tests {
         let low = QualityPreset::Low.settings();
         assert_eq!(*rt.state.quality.settings(), low);
         assert_eq!(rt.state.tier4.compute_particle_count(), low.particle_cap);
+        let columns = |rt: &Runtime<AppState>| {
+            let id = relic_example_scenes::FeatureId::parse("instancing").expect("the scene");
+            rt.state.features.get(id).scene().instanced_meshes()[0]
+                .mesh
+                .instance_count()
+        };
+        assert_eq!(columns(&rt), 5_000, "Low draws a smaller island");
         assert!(
             rt.state
                 .active_postfx()
@@ -793,6 +800,7 @@ mod tests {
             rt.state.tier4.compute_particle_count(),
             QualityPreset::High.settings().particle_cap
         );
+        assert_eq!(columns(&rt), 50_000);
     }
 
     #[test]

@@ -8,13 +8,24 @@ use relic_core::{
 };
 
 use super::stage::studio;
-use super::{Control, ControlInput, FeatureInfo, FeatureScene, Readout};
+use super::{Control, ControlInput, Detail, FeatureInfo, FeatureScene, Readout};
 use crate::perf::{CameraPreset, format_compact_u64};
 
 const BACKGROUND_HEX: u32 = 0x0a1018;
 const COUNTS: [usize; 4] = [5_000, 20_000, 50_000, 100_000];
 const COUNT_LABELS: [&str; 4] = ["5k", "20k", "50k", "100k"];
 const DEFAULT_COUNT: usize = 2;
+
+/// The entry of [`COUNTS`] a host of `detail` starts with. Every column is drawn into the
+/// shadow map whatever the camera sees, a cost that lowering the resolution does not touch, so
+/// a weaker device gets a smaller island.
+const fn count_for(detail: Detail) -> usize {
+    match detail {
+        Detail::Low => 0,
+        Detail::Balanced => 1,
+        Detail::High => DEFAULT_COUNT,
+    }
+}
 /// Distance between neighbouring columns of the hexagonal grid.
 const SPACING: f32 = 0.62;
 /// Radius of a column: a little under half the spacing, so neighbours leave a seam.
@@ -52,6 +63,8 @@ pub struct Instancing {
     relief: Vec<f32>,
     painted: Vec<bool>,
     count: usize,
+    /// Whether the user picked `count`, which then no longer follows the host's detail.
+    count_chosen: bool,
     wave: bool,
     culling: bool,
     time: f32,
@@ -158,6 +171,7 @@ impl Instancing {
             relief: Vec::new(),
             painted: Vec::new(),
             count: DEFAULT_COUNT,
+            count_chosen: false,
             wave: false,
             culling: true,
             time: 0.0,
@@ -273,6 +287,14 @@ impl FeatureScene for Instancing {
         self.wave
     }
 
+    fn set_detail(&mut self, detail: Detail) {
+        let count = count_for(detail);
+        if !self.count_chosen && count != self.count {
+            self.count = count;
+            self.rebuild();
+        }
+    }
+
     fn controls(&self) -> Vec<Control> {
         vec![
             Control::choice("count", "Instances", &COUNT_LABELS, self.count)
@@ -287,9 +309,12 @@ impl FeatureScene for Instancing {
 
     fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         match (control, input) {
-            ("count", ControlInput::Choice(i)) if i < COUNTS.len() && i != self.count => {
-                self.count = i;
-                self.rebuild();
+            ("count", ControlInput::Choice(i)) if i < COUNTS.len() => {
+                self.count_chosen = true;
+                if i != self.count {
+                    self.count = i;
+                    self.rebuild();
+                }
             }
             ("wave", ControlInput::Toggle(on)) => {
                 self.wave = on;
@@ -387,6 +412,31 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), 5_000);
+    }
+
+    #[test]
+    fn the_island_shrinks_for_a_weaker_host_until_the_user_picks_a_size() {
+        let mut island = Instancing::new();
+        assert_eq!(mesh(&island).instance_count(), 50_000);
+
+        // A phone cannot afford the default: every column goes into the shadow map each frame.
+        island.set_detail(Detail::Low);
+        assert_eq!(mesh(&island).instance_count(), 5_000);
+        assert_eq!(island.scene.graph().len(), 2, "still one node of columns");
+        island.set_detail(Detail::Balanced);
+        assert_eq!(mesh(&island).instance_count(), 20_000);
+        island.set_detail(Detail::High);
+        assert_eq!(mesh(&island).instance_count(), 50_000);
+
+        // A size picked by hand is the user's: the host's preset no longer changes it.
+        island.apply("count", ControlInput::Choice(3));
+        island.set_detail(Detail::Low);
+        assert_eq!(mesh(&island).instance_count(), 100_000);
+        // Picking the size already shown counts as a choice too.
+        let mut island = Instancing::new();
+        island.apply("count", ControlInput::Choice(DEFAULT_COUNT));
+        island.set_detail(Detail::Low);
+        assert_eq!(mesh(&island).instance_count(), 50_000);
     }
 
     #[test]

@@ -35,6 +35,10 @@ its effects, and the Physics scene's GPU particle count while the scene runs. It
 down one while frames stay slow. A scene's own effect switches still apply: an effect draws when
 both the scene and the pane have it on.
 
+A preset also sizes the content of scenes whose cost does not shrink with the resolution: the
+Instancing scene starts with 5k columns on `Low`, 20k on `Balanced` and 50k on `High`. A count
+picked in the scene's own controls stays.
+
 ```bash
 just rune-embed --quality low                                 # auto (default) | low | balanced | high
 cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene studio --size 390x844 --panel settings --ui-snap target/phone.png

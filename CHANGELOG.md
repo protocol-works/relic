@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Instancing Scene Follows the Quality Preset
+
+- In `rune-embed` the `instancing` scene starts with 5k columns on the `Low` preset, 20k on
+  `Balanced` and 50k on `High`, so a phone no longer draws the full island. Every column goes
+  into the shadow map each frame whatever the camera sees, which lowering the render scale
+  does not reduce. A count picked in the scene's controls is kept.
+- `FeatureScene::set_detail` and `FeatureDeck::set_detail` tell a feature scene how much its
+  host can afford (`Detail::Low`, `Balanced`, `High`).
+
 ### Added — Lightmaps
 
 - `Lightmap` (`Mesh::with_lightmap`, `NodeMut::set_lightmap`): light baked into a texture and
