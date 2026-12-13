@@ -132,17 +132,46 @@ impl QualitySettings {
 
 /// Finishing effects the quality pane adds on top of whatever a scene asks for. They are a
 /// look rather than a cost, so presets and automatic tuning leave them alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FilmLook {
     pub(crate) grain: bool,
     pub(crate) vignette: bool,
+    /// Grain pattern in use. It steps while the scene moves and keeps its value at rest.
+    seed: u32,
+    /// Fraction of a grain step gathered from motion so far, in `0.0..1.0`.
+    phase: f32,
 }
 
 impl FilmLook {
-    /// `cfg` with the chosen effects on. The grain keeps one seed, so it holds still and an
-    /// idle scene stays idle.
+    /// Grain patterns per second of motion, the cadence of film.
+    const GRAIN_FPS: f32 = 24.0;
+
+    /// Both effects off.
+    const fn off() -> Self {
+        Self {
+            grain: false,
+            vignette: false,
+            seed: 0,
+            phase: 0.0,
+        }
+    }
+
+    /// Moves the grain on by `dt` seconds of a scene that is already animating. A scene at
+    /// rest leaves it alone, so grain never asks for a frame of its own.
+    fn advance(&mut self, dt: f32, moving: bool) {
+        if !moving || !dt.is_finite() {
+            return;
+        }
+        self.phase += dt.clamp(0.0, 0.1) * Self::GRAIN_FPS;
+        let steps = self.phase.floor();
+        self.phase -= steps;
+        self.seed = self.seed.wrapping_add(steps as u32);
+    }
+
+    /// `cfg` with the chosen effects on.
     fn apply(self, mut cfg: PostProcessConfig) -> PostProcessConfig {
         cfg.film_grain.enabled = self.grain;
+        cfg.film_grain.seed = self.seed;
         cfg.vignette.enabled = self.vignette;
         cfg
     }
@@ -357,10 +386,7 @@ impl Quality {
             settings: preset.settings(),
             profile: None,
             tuner: AutoTune { seen: 0, slow: 0 },
-            look: FilmLook {
-                grain: false,
-                vignette: false,
-            },
+            look: FilmLook::off(),
         }
     }
 
@@ -430,13 +456,14 @@ impl Quality {
         self.tuner.reset();
     }
 
-    /// Feeds a frame time to the governor. In automatic mode, a window of mostly slow frames
+    /// Feeds a frame time to the governor and the film grain. In automatic mode, a window of mostly slow frames
     /// steps down to the next cheaper preset; returns whether the settings changed.
     ///
     /// `continuous` says the frame followed straight on from the one before, because the scene
     /// was moving. A frame drawn for a pointer move over a scene at rest comes whenever the
     /// pointer does, and its `dt` says nothing about the device.
     pub(crate) fn observe_frame(&mut self, dt: f32, continuous: bool) -> bool {
+        self.look.advance(dt, continuous);
         if self.mode != QualityMode::Auto || !continuous || !self.tuner.observe(dt) {
             return false;
         }
@@ -743,5 +770,32 @@ mod tests {
             "Low",
             "detection informs a fixed preset, it does not replace it"
         );
+    }
+
+    #[test]
+    fn grain_steps_at_film_cadence_while_moving_and_holds_still_at_rest() {
+        let scene = PostProcessConfig::new();
+        let seed = |q: &Quality| q.postfx(Some(scene)).expect("postfx on").film_grain.seed;
+        let mut q = Quality::default();
+        q.look.grain = true;
+
+        // One second of motion at 120 fps moves through 24 patterns, not 120.
+        for _ in 0..120 {
+            q.observe_frame(1.0 / 120.0, true);
+        }
+        let moved = seed(&q);
+        assert!((23..=25).contains(&moved), "24 patterns a second: {moved}");
+
+        // Frames drawn while nothing moves, and frames with a broken clock, change nothing.
+        for dt in [1.0 / 60.0, 5.0, f32::NAN, f32::INFINITY] {
+            q.observe_frame(dt, false);
+        }
+        q.observe_frame(f32::NAN, true);
+        assert_eq!(seed(&q), moved, "grain holds still at rest");
+
+        // A preset change keeps the pattern; a long stall moves it by a bounded amount.
+        q.choose_preset(QualityPreset::Low);
+        q.observe_frame(30.0, true);
+        assert!((1..=3).contains(&(seed(&q) - moved)));
     }
 }

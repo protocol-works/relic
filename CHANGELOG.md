@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a configurable intensity, start radius and falloff width.
 - Both are off by default and leave the output unchanged while off. `demo` takes `--film-grain`
   and `--vignette`, and the `rune-embed` quality pane has a switch for each. The switches keep
-  the chosen preset, and the grain there uses one seed so an idle scene stays idle.
+  the chosen preset. The grain there changes 24 times a second while the scene moves and holds
+  still at rest, so it never keeps an idle scene drawing.
 
 ### Added — Irradiance Volume
 

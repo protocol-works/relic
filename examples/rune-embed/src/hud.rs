@@ -757,6 +757,37 @@ mod tests {
     }
 
     #[test]
+    fn grain_moves_with_the_scene_and_rests_with_it() {
+        let mut rt = runtime((1408.0, 768.0));
+        let s = &mut rt.state;
+        // The sculpture comes to rest; the lab and studio scenes animate without end.
+        s.set_scene(SceneKind::Sculpture);
+        s.quality.look.grain = true;
+        let seed = |s: &AppState| s.active_postfx().expect("postfx on").film_grain.seed;
+
+        s.auto_orbit = true;
+        let start = seed(s);
+        for _ in 0..30 {
+            s.step(1.0 / 60.0);
+        }
+        assert_ne!(seed(s), start, "the turntable carries the grain along");
+
+        s.auto_orbit = false;
+        for _ in 0..1200 {
+            if !s.is_moving() {
+                break;
+            }
+            s.step(1.0 / 60.0);
+        }
+        assert!(!s.is_moving(), "grain alone never keeps the scene moving");
+        let rest = seed(s);
+        for _ in 0..30 {
+            s.step(1.0 / 60.0);
+        }
+        assert_eq!(seed(s), rest, "a scene at rest shows one grain pattern");
+    }
+
+    #[test]
     fn the_pane_switches_presets_settings_and_the_particle_budget() {
         let mut rt = runtime((1408.0, 768.0));
         click(&mut rt, "btn-settings");
