@@ -1284,7 +1284,9 @@ impl Renderer {
                 }
             }
         }
-        self.has_transmissive = !self.transmissive_draws.is_empty();
+        // Water in view shows the opaque scene too, so it asks for the same capture.
+        self.has_transmissive = !self.transmissive_draws.is_empty()
+            | self.collect_water(device, queue, scene, camera, target_size.is_some());
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
         sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
@@ -1573,6 +1575,16 @@ impl Renderer {
                     .map(TransmissionGrabChain::view)
             })
             .flatten();
+
+        let water_frame = water::WaterFrame {
+            environment: ibl_env,
+            grab: self.transmission_grab.as_ref(),
+            textures: &self.textures,
+            hdr_output,
+            frame,
+        };
+        let main_view = self.offscreen.pass.is_none();
+        (self.offscreen.water).upload(device, queue, scene, camera, main_view, water_frame);
 
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
@@ -2299,6 +2311,7 @@ impl Renderer {
             if let Some(grab) = &mut self.transmission_grab {
                 grab.capture_target(device, queue, encoder, target);
             }
+            self.offscreen.water.capture_depth(device, encoder, target);
             {
                 let mut pass = target.begin_load_with_depth_store(encoder, keep_depth);
                 self.draw_transmissive_and_transparent_phase(&mut pass);
@@ -2359,6 +2372,7 @@ mod stats;
 mod texture_cache;
 mod vat_encode;
 mod viewport;
+mod water;
 
 pub use stats::RenderStats;
 pub use viewport::{EmbeddedViewport, ViewportPool};

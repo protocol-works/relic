@@ -58,6 +58,17 @@ impl TextureCache {
         Some(key)
     }
 
+    /// Uploads `texture` as a GPU texture the caller keeps, with its mip chain.
+    pub(super) fn upload(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        texture: &relic_core::Texture2D,
+    ) -> GpuTexture2D {
+        self.mips.upload(device, queue, label, texture)
+    }
+
     pub(super) fn get(&self, key: Option<u64>) -> Option<&GpuTexture2D> {
         let key = key?;
         match self.map.get(&key) {

@@ -1,0 +1,313 @@
+//! Water surfaces of a frame ([`relic_core::Water`]): which are in view, the mirrored views
+//! some of them reflect, and the copy of the scene behind them.
+//!
+//! The main view of a frame drawn into a full target shows the opaque scene through the water
+//! and fades the water out along its shoreline. Other views (render targets, mirrors, probes,
+//! and frames drawn into a pass the application began) draw it as an opaque surface in its deep
+//! colour, reflecting the environment.
+
+use std::collections::HashMap;
+
+use glam::{Mat4, Vec3};
+use relic_core::{Aabb, Camera, Frustum, NodeId, Scene, WaterEntry, mirror_camera, transform_aabb};
+
+use super::Renderer;
+use super::offscreen::ViewPass;
+use super::texture_cache::TextureCache;
+use crate::context::TargetFormats;
+use crate::ibl::{IblEnvironment, TransmissionGrabChain};
+use crate::target::OffscreenTarget;
+use crate::texture::GpuTexture2D;
+use crate::water::{
+    MAX_WATER_REFLECTIONS, SceneDepthCopy, WaterInputs, WaterPass, WaterSurfaceGpu, WaterUniforms,
+};
+
+/// Texels along each side of the built-in ripple normal map.
+const RIPPLE_MAP_SIZE: u32 = 256;
+
+#[derive(Debug)]
+struct SurfaceSlot {
+    gpu: WaterSurfaceGpu,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct ReflectionSlot {
+    target: OffscreenTarget,
+    grab: Option<TransmissionGrabChain>,
+    last_used: u64,
+}
+
+/// Water state of a [`Renderer`].
+#[derive(Debug, Default)]
+pub(super) struct WaterState {
+    pass: Option<WaterPass>,
+    /// The built-in ripple normal map, uploaded when the first water comes into view.
+    ripples: Option<GpuTexture2D>,
+    depth: Option<SceneDepthCopy>,
+    surfaces: HashMap<NodeId, SurfaceSlot>,
+    reflections: HashMap<NodeId, ReflectionSlot>,
+    /// Waters whose mirrored view was drawn this frame, with that view's world → clip matrix.
+    reflected: Vec<(NodeId, Mat4)>,
+    /// Waters in the view being prepared, with the key of their own ripple map if they have one.
+    draws: Vec<(NodeId, Option<u64>)>,
+    /// The water whose mirrored view is being drawn; it is left out of that view.
+    reflecting: Option<NodeId>,
+    /// Whether the view being prepared captures the scene behind its water.
+    captures: bool,
+    last_used: u64,
+}
+
+/// What the frame offers the water of the view being uploaded.
+pub(super) struct WaterFrame<'a> {
+    pub(super) environment: Option<&'a IblEnvironment>,
+    pub(super) grab: Option<&'a TransmissionGrabChain>,
+    pub(super) textures: &'a TextureCache,
+    pub(super) hdr_output: bool,
+    pub(super) frame: u64,
+}
+
+/// World matrix of `entry` if it is shown and inside `frustum`.
+fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4> {
+    if !scene.graph().world_visible(entry.node) {
+        return None;
+    }
+    let world = scene.world_matrix(entry.node);
+    let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
+    frustum
+        .intersects_aabb(&transform_aabb(Aabb::new(-half, half), world))
+        .then_some(world)
+}
+
+impl WaterState {
+    /// Number of mirrored views currently holding GPU targets.
+    pub(super) fn live_views(&self) -> usize {
+        self.reflections.len()
+    }
+
+    /// Number of water surfaces drawn in the view last prepared.
+    pub(super) fn draw_count(&self) -> u32 {
+        self.draws.len() as u32
+    }
+
+    /// Releases what has not been used since a frame that is no longer `fresh`.
+    pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
+        self.surfaces.retain(|_, slot| fresh(slot.last_used));
+        self.reflections.retain(|_, slot| fresh(slot.last_used));
+        if !fresh(self.last_used) {
+            self.depth = None;
+        }
+    }
+
+    /// Writes the uniforms of the waters in view and binds the images each one reads.
+    /// `main_view` says the view is the one the mirrored views of this frame were drawn for.
+    pub(super) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        main_view: bool,
+        frame: WaterFrame<'_>,
+    ) {
+        let (Some(pass), Some(ripples)) = (&self.pass, &self.ripples) else {
+            return;
+        };
+        for (node, ripple_key) in &self.draws {
+            let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
+                continue;
+            };
+            let ripple_map = frame.textures.get(*ripple_key).unwrap_or(ripples);
+            let mut views = pass.views(ripple_map.view());
+            let mut inputs = WaterInputs {
+                hdr_output: frame.hdr_output,
+                ..WaterInputs::default()
+            };
+            let mirrored = self.reflected.iter().find(|(n, _)| n == node);
+            if main_view
+                && let Some((_, view_proj)) = mirrored
+                && let Some(slot) = self.reflections.get(node)
+            {
+                views.reflection = slot.target.resolve_view().clone();
+                inputs.mirror_view_proj = Some(*view_proj);
+            }
+            if self.captures
+                && let (Some(grab), Some(depth)) = (frame.grab, &self.depth)
+            {
+                views.scene_color = grab.view().clone();
+                views.scene_depth = depth.view().clone();
+                inputs.scene_behind = true;
+            }
+            if let Some(environment) = frame.environment {
+                views.environment = environment.prefiltered_view().clone();
+                inputs.environment = true;
+            }
+            let uniforms =
+                WaterUniforms::new(entry, scene.world_matrix(*node), scene, camera, inputs);
+            let slot = self.surfaces.entry(*node).or_insert_with(|| SurfaceSlot {
+                gpu: pass.create_surface(device),
+                last_used: frame.frame,
+            });
+            slot.last_used = frame.frame;
+            slot.gpu
+                .upload(device, queue, pass, &uniforms, views, ripple_map.sampler());
+        }
+    }
+
+    /// Records the copy of `target`'s depth the water of this view reads.
+    pub(super) fn capture_depth(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenTarget,
+    ) {
+        if self.captures
+            && let Some(depth) = &mut self.depth
+        {
+            depth.capture(device, encoder, target);
+        }
+    }
+
+    /// Records the waters of the view last prepared into `pass`.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(water_pass) = &self.pass else {
+            return;
+        };
+        for (node, _) in &self.draws {
+            if let Some(slot) = self.surfaces.get(node) {
+                water_pass.draw(pass, &slot.gpu);
+            }
+        }
+    }
+}
+
+impl Renderer {
+    /// Draws the mirrored view of each water in view that reflects the scene itself.
+    pub(super) fn render_water_reflections(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        frame: u64,
+    ) {
+        self.offscreen.water.reflected.clear();
+        if scene.waters().is_empty() {
+            return;
+        }
+        let formats = self.formats;
+        let [view_w, view_h] = self.viewport;
+        let frustum = Frustum::from_camera(camera);
+        for entry in scene.waters() {
+            if !entry.surface.planar_reflection {
+                continue;
+            }
+            if self.offscreen.water.reflected.len() >= MAX_WATER_REFLECTIONS {
+                break;
+            }
+            let Some(world) = in_view(scene, entry, &frustum) else {
+                continue;
+            };
+            let point = world.transform_point3(Vec3::ZERO);
+            let normal = world.transform_vector3(Vec3::Y);
+            let Some(mirrored) = mirror_camera(camera, point, normal, entry.surface.clip_bias)
+            else {
+                continue;
+            };
+            let scale = entry.surface.resolution_scale.clamp(0.05, 1.0);
+            let width = ((view_w * scale).round() as u32).max(1);
+            let height = ((view_h * scale).round() as u32).max(1);
+            let mut slot = self
+                .offscreen
+                .water
+                .reflections
+                .remove(&entry.node)
+                .unwrap_or_else(|| ReflectionSlot {
+                    target: OffscreenTarget::new(device, width, height, formats),
+                    grab: None,
+                    last_used: frame,
+                });
+            slot.target.ensure_full(device, width, height, formats);
+            slot.last_used = frame;
+
+            self.offscreen.water.reflecting = Some(entry.node);
+            self.draw_view(
+                device,
+                queue,
+                scene,
+                &mirrored,
+                &slot.target,
+                &mut slot.grab,
+                ViewPass::default(),
+                None,
+                false,
+                |_| {},
+            );
+            self.offscreen.water.reflecting = None;
+            self.offscreen
+                .water
+                .reflected
+                .push((entry.node, mirrored.view_proj()));
+            self.offscreen.water.reflections.insert(entry.node, slot);
+        }
+    }
+
+    /// Finds the waters `camera` sees and readies what drawing them needs. `capture` says the
+    /// frame is drawn into a full target, whose opaque scene can be copied for the water to
+    /// show; the result is whether that copy is wanted.
+    pub(super) fn collect_water(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        capture: bool,
+    ) -> bool {
+        let frame = self.frame;
+        let formats: TargetFormats = self.formats;
+        let main_view = self.offscreen.pass.is_none();
+        let water = &mut self.offscreen.water;
+        water.draws.clear();
+        water.captures = false;
+        if scene.waters().is_empty() {
+            return false;
+        }
+        let frustum = Frustum::from_camera(camera);
+        for entry in scene.waters() {
+            if water.reflecting == Some(entry.node) || in_view(scene, entry, &frustum).is_none() {
+                continue;
+            }
+            let ripple_key =
+                self.textures
+                    .resolve(device, queue, scene, entry.surface.normal_map, frame);
+            water.draws.push((entry.node, ripple_key));
+        }
+        if water.draws.is_empty() {
+            return false;
+        }
+        water.last_used = frame;
+        water
+            .pass
+            .get_or_insert_with(|| WaterPass::new(device, formats));
+        if water.ripples.is_none() {
+            water.ripples = Some(self.textures.upload(
+                device,
+                queue,
+                "relic-water-ripples",
+                &relic_core::ripple_normal_map(RIPPLE_MAP_SIZE),
+            ));
+        }
+        if capture && main_view {
+            let width = (self.viewport[0].round() as u32).max(1);
+            let height = (self.viewport[1].round() as u32).max(1);
+            let samples = formats.samples.max(1);
+            let depth = match water.depth.take() {
+                Some(depth) if depth.reads(samples) => depth,
+                _ => SceneDepthCopy::new(device, samples, width, height),
+            };
+            water.depth.insert(depth).ensure_size(device, width, height);
+            water.captures = true;
+        }
+        water.captures
+    }
+}

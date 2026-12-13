@@ -94,6 +94,7 @@ pub mod sweep;
 pub mod text;
 pub mod texture;
 pub mod view;
+pub mod water;
 pub mod world;
 
 pub use animation::{
@@ -202,6 +203,7 @@ pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
 };
+pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};
 pub use world::{
     AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
     LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,

@@ -1,0 +1,456 @@
+//! Water surfaces ([`Water`]): a rectangle of rippling water that reflects the scene or the
+//! sky, shows the ground under it through its body colour, and fades out along its shoreline.
+//!
+//! A [`Water`] is placed like a [`crate::Reflector`]: a rectangle on its local `XZ` plane facing
+//! `+Y`. Its look is a [`WaterSurface`], whose ripples are two scrolling [`WaveLayer`]s of a
+//! normal map. Nothing here reads a clock: the ripples are a function of [`crate::Scene::time`].
+
+use std::f32::consts::TAU;
+
+use glam::{Vec2, Vec3};
+
+use crate::color::{hex_rgb, srgb_to_linear};
+use crate::math::hash;
+use crate::scene::{NodeId, Transform};
+use crate::texture::{Texture2D, TextureId};
+
+/// One layer of ripples: a normal map repeated every [`Self::wavelength`] world units that
+/// travels along [`Self::direction`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveLayer {
+    /// Direction of travel on the water's local `XZ` plane (`x` along local `X`, `y` along
+    /// local `Z`). It need not be normalized; zero leaves the layer standing.
+    pub direction: Vec2,
+    /// World units after which the ripple pattern repeats (`> 0.0`). Larger is a calmer swell.
+    pub wavelength: f32,
+    /// World units per second the pattern travels along [`Self::direction`].
+    pub speed: f32,
+    /// How steep the layer's ripples are (`0.0` = flat, `1.0` = as authored in the normal map).
+    pub strength: f32,
+}
+
+impl WaveLayer {
+    /// A layer travelling along `direction` at `speed` world units per second, repeating every
+    /// `wavelength` world units, at full strength.
+    pub fn new(direction: Vec2, wavelength: f32, speed: f32) -> Self {
+        Self {
+            direction,
+            wavelength: wavelength.max(MIN_WAVELENGTH),
+            speed,
+            strength: 1.0,
+        }
+    }
+
+    /// Sets how steep the layer's ripples are (`>= 0.0`).
+    #[must_use]
+    pub fn with_strength(mut self, strength: f32) -> Self {
+        self.strength = strength.max(0.0);
+        self
+    }
+
+    /// Offset of the layer's pattern at `time` seconds, in repeats of the pattern and wrapped
+    /// into `0.0..1.0` per axis, for a surface that also drifts with `flow` (world units per
+    /// second on the local `XZ` plane).
+    ///
+    /// It is a function of `time` alone, so two frames at the same time show the same water,
+    /// and it is computed in `f64` so that the ripples stay smooth after hours of running.
+    pub fn offset_at(&self, time: f32, flow: Vec2) -> Vec2 {
+        let velocity = self.direction.normalize_or_zero() * self.speed + flow;
+        let wavelength = f64::from(self.wavelength.max(MIN_WAVELENGTH));
+        let wrap = |v: f32| {
+            let turns = f64::from(v) * f64::from(time) / wavelength;
+            if turns.is_finite() {
+                turns.rem_euclid(1.0) as f32
+            } else {
+                0.0
+            }
+        };
+        Vec2::new(wrap(velocity.x), wrap(velocity.y))
+    }
+}
+
+/// Shortest accepted ripple wavelength in world units.
+const MIN_WAVELENGTH: f32 = 1e-3;
+
+/// How a [`Water`] looks: its ripples, what it reflects, and the colour of its body.
+///
+/// Seen from a low angle the surface reflects; looking down into it shows the ground below,
+/// tinted and then replaced by the water's own colour as the water gets deeper.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterSurface {
+    /// The two ripple layers. Their normals are added, so layers of different wavelength and
+    /// direction never line up into a visible repeat.
+    pub layers: [WaveLayer; 2],
+    /// Drift of both layers in world units per second on the local `XZ` plane: the current of
+    /// a river or a stream (default zero, still water).
+    pub flow: Vec2,
+    /// How far the ripples bend what the water reflects and what is seen through it: the
+    /// distance in world units at which reflected things are taken to stand, and the deepest
+    /// water whose bed the ripples still shift (`0.0` = a flat mirror with a rippled highlight).
+    pub distortion: f32,
+    /// Normal map of the ripples (tangent space, `srgb = false`, repeating). `None` uses the
+    /// built-in [`ripple_normal_map`].
+    pub normal_map: Option<TextureId>,
+    /// **Linear** RGB tint of shallow water: what is seen through the water is multiplied
+    /// towards it with depth.
+    pub shallow_color: [f32; 3],
+    /// **Linear** RGB colour of deep water, lit by the scene's sun and ambient light.
+    pub deep_color: [f32; 3],
+    /// World units of water one can see through: light travelling that far through the water
+    /// has faded to about a third (`> 0.0`).
+    pub clarity: f32,
+    /// Depth in world units over which the water fades in from its shoreline (`0.0` = a hard
+    /// waterline).
+    pub shore_softness: f32,
+    /// Reflectance looking straight down (`0.0..=1.0`); it rises to `1.0` at grazing angles.
+    /// Water is about `0.02`.
+    pub reflectivity: f32,
+    /// Roughness of the surface (`0.0..=1.0`): the size of the sun's glitter and the blur of a
+    /// reflected environment map.
+    pub roughness: f32,
+    /// Whether the water reflects the scene itself, drawn once more from the mirrored camera
+    /// like a [`crate::Reflector`]. Without it the water reflects the scene's environment map,
+    /// or its background colour, which costs no extra view.
+    pub planar_reflection: bool,
+    /// Resolution of the planar reflection relative to the main view (`0.05..=1.0`).
+    pub resolution_scale: f32,
+    /// Distance the clip plane of the planar reflection is pushed below the surface, hiding
+    /// seams where geometry meets the water.
+    pub clip_bias: f32,
+}
+
+impl Default for WaterSurface {
+    fn default() -> Self {
+        Self::lake()
+    }
+}
+
+impl WaterSurface {
+    /// Still water under a light breeze: two slow layers crossing each other, a clear blue-green
+    /// body, a soft shoreline and no planar reflection.
+    pub fn lake() -> Self {
+        Self {
+            layers: [
+                WaveLayer::new(Vec2::new(1.0, 0.35), 6.0, 0.35),
+                WaveLayer::new(Vec2::new(-0.45, 1.0), 2.6, 0.22).with_strength(0.7),
+            ],
+            flow: Vec2::ZERO,
+            distortion: 1.0,
+            normal_map: None,
+            shallow_color: srgb_to_linear(hex_rgb(0x7fd6c8)),
+            deep_color: srgb_to_linear(hex_rgb(0x0b3a4a)),
+            clarity: 3.0,
+            shore_softness: 0.15,
+            reflectivity: 0.02,
+            roughness: 0.12,
+            planar_reflection: false,
+            resolution_scale: 0.5,
+            clip_bias: 0.003,
+        }
+    }
+
+    /// Running water: [`Self::lake`] with shorter, livelier ripples carried along `flow` (world
+    /// units per second on the local `XZ` plane).
+    pub fn stream(flow: Vec2) -> Self {
+        let along = flow.normalize_or(Vec2::X);
+        let across = along.perp();
+        Self {
+            layers: [
+                WaveLayer::new(along + across * 0.3, 2.2, 0.3),
+                WaveLayer::new(along - across * 0.5, 0.9, 0.2).with_strength(0.8),
+            ],
+            distortion: 0.6,
+            clarity: 1.8,
+            roughness: 0.18,
+            ..Self::lake().with_flow(flow)
+        }
+    }
+
+    /// Replaces ripple layer `index` (`0` or `1`; other indices are ignored).
+    #[must_use]
+    pub fn with_layer(mut self, index: usize, layer: WaveLayer) -> Self {
+        if let Some(slot) = self.layers.get_mut(index) {
+            *slot = layer;
+        }
+        self
+    }
+
+    /// Sets the current that carries both ripple layers, in world units per second on the
+    /// local `XZ` plane.
+    #[must_use]
+    pub fn with_flow(mut self, flow: Vec2) -> Self {
+        self.flow = flow;
+        self
+    }
+
+    /// Sets how far the ripples bend reflections and refractions (`>= 0.0`, see
+    /// [`Self::distortion`]).
+    #[must_use]
+    pub fn with_distortion(mut self, distortion: f32) -> Self {
+        self.distortion = distortion.max(0.0);
+        self
+    }
+
+    /// Uses `id` as the ripple normal map in place of the built-in one.
+    #[must_use]
+    pub fn with_normal_map(mut self, id: TextureId) -> Self {
+        self.normal_map = Some(id);
+        self
+    }
+
+    /// Sets the shallow tint and the deep colour from sRGB `0xRRGGBB` literals.
+    #[must_use]
+    pub fn with_colors_hex(mut self, shallow_hex_srgb: u32, deep_hex_srgb: u32) -> Self {
+        self.shallow_color = srgb_to_linear(hex_rgb(shallow_hex_srgb));
+        self.deep_color = srgb_to_linear(hex_rgb(deep_hex_srgb));
+        self
+    }
+
+    /// Sets how many world units of water one can see through (`> 0.0`).
+    #[must_use]
+    pub fn with_clarity(mut self, clarity: f32) -> Self {
+        self.clarity = clarity.max(1e-3);
+        self
+    }
+
+    /// Sets the depth over which the water fades in from its shoreline (`>= 0.0`).
+    #[must_use]
+    pub fn with_shore_softness(mut self, depth: f32) -> Self {
+        self.shore_softness = depth.max(0.0);
+        self
+    }
+
+    /// Sets the reflectance looking straight down (`0.0..=1.0`).
+    #[must_use]
+    pub fn with_reflectivity(mut self, reflectivity: f32) -> Self {
+        self.reflectivity = reflectivity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the surface roughness (`0.0..=1.0`).
+    #[must_use]
+    pub fn with_roughness(mut self, roughness: f32) -> Self {
+        self.roughness = roughness.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Reflects the scene itself (`true`) or only its environment (`false`).
+    #[must_use]
+    pub fn with_planar_reflection(mut self, planar_reflection: bool) -> Self {
+        self.planar_reflection = planar_reflection;
+        self
+    }
+
+    /// Sets the resolution of the planar reflection relative to the main view (`0.05..=1.0`).
+    #[must_use]
+    pub fn with_resolution_scale(mut self, scale: f32) -> Self {
+        self.resolution_scale = scale.clamp(0.05, 1.0);
+        self
+    }
+
+    /// Sets how far the clip plane of the planar reflection sits below the surface.
+    #[must_use]
+    pub fn with_clip_bias(mut self, clip_bias: f32) -> Self {
+        self.clip_bias = clip_bias;
+        self
+    }
+}
+
+/// A rectangle of water on its local `XZ` plane, seen from its `+Y` side.
+///
+/// Add it with [`crate::Scene::add_water`]. The renderer draws it after the opaque scene, so it
+/// can show the ground under it; it is unlit apart from the scene's first directional light and
+/// ambient light, receives no shadows, and is not drawn into render targets, reflection probes
+/// or mirrors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Water {
+    /// Optional debug label.
+    pub name: String,
+    /// Width (`X`) and depth (`Z`) of the rectangle in local units.
+    pub size: Vec2,
+    /// Transform relative to the parent group (or world root).
+    pub transform: Transform,
+    /// Ripples, reflection and body colour.
+    pub surface: WaterSurface,
+}
+
+impl Water {
+    /// A [`WaterSurface::lake`] of `width × depth` local units at [`Transform::IDENTITY`].
+    pub fn new(width: f32, depth: f32) -> Self {
+        Self {
+            name: String::from("water"),
+            size: Vec2::new(width, depth),
+            transform: Transform::IDENTITY,
+            surface: WaterSurface::lake(),
+        }
+    }
+
+    /// Sets the debug name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Replaces the local transform.
+    #[must_use]
+    pub fn with_transform(mut self, transform: Transform) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    /// Sets the local position.
+    #[must_use]
+    pub fn with_position(mut self, position: Vec3) -> Self {
+        self.transform.position = position;
+        self
+    }
+
+    /// Replaces the look of the water.
+    #[must_use]
+    pub fn with_surface(mut self, surface: WaterSurface) -> Self {
+        self.surface = surface;
+        self
+    }
+}
+
+/// A [`Water`] registered in a [`crate::Scene`], attached to `node`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaterEntry {
+    /// Node whose world transform places the water.
+    pub node: NodeId,
+    /// Width (`X`) and depth (`Z`) of the rectangle in local units.
+    pub size: Vec2,
+    /// Ripples, reflection and body colour; change it at any time.
+    pub surface: WaterSurface,
+}
+
+/// Number of sine waves summed into [`ripple_normal_map`].
+const RIPPLE_WAVES: i32 = 40;
+
+/// The built-in ripple normal map: `size × size` texels of wind ripples that tile seamlessly
+/// (tangent space, `srgb = false`, mipmapped, repeating).
+///
+/// It is a sum of sine waves with whole numbers of periods across the texture, so every edge
+/// meets its opposite, and it is the same for a given `size` on every run.
+pub fn ripple_normal_map(size: u32) -> Texture2D {
+    let size = size.clamp(4, 1024);
+    // (periods along u, periods along v, amplitude, phase) of each wave.
+    let waves: Vec<(f32, f32, f32, f32)> = (0..RIPPLE_WAVES)
+        .map(|i| {
+            let angle = hash(i, 0) * TAU;
+            let periods = 2.0 + (hash(i, 1) * 13.0).floor();
+            let (ku, kv) = (
+                (angle.cos() * periods).round(),
+                (angle.sin() * periods).round(),
+            );
+            // Shorter waves are lower, as on wind-blown water; a wave with no periods is flat.
+            let length = (ku * ku + kv * kv).sqrt();
+            let amplitude = if length > 0.5 {
+                0.06 / length.powf(1.2)
+            } else {
+                0.0
+            };
+            (ku, kv, amplitude, hash(i, 2) * TAU)
+        })
+        .collect();
+    let inv = 1.0 / size as f32;
+    let mut bytes = Vec::with_capacity((size as usize) * (size as usize) * 4);
+    for y in 0..size {
+        let v = (y as f32 + 0.5) * inv;
+        for x in 0..size {
+            let u = (x as f32 + 0.5) * inv;
+            // Slope of the height field: the sum of each wave's gradient.
+            let (mut du, mut dv) = (0.0_f32, 0.0_f32);
+            for &(ku, kv, amplitude, phase) in &waves {
+                let slope = amplitude * (TAU * (ku * u + kv * v) + phase).cos();
+                du += slope * ku;
+                dv += slope * kv;
+            }
+            let normal = Vec3::new(-du, -dv, 1.0).normalize();
+            let encode = |c: f32| ((c * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            bytes.extend_from_slice(&[encode(normal.x), encode(normal.y), encode(normal.z), 255]);
+        }
+    }
+    Texture2D::from_linear_rgba8(size, size, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_offsets_are_a_wrapped_function_of_time() {
+        let layer = WaveLayer::new(Vec2::new(2.0, 0.0), 4.0, 1.0);
+        assert_eq!(layer.offset_at(0.0, Vec2::ZERO), Vec2::ZERO);
+        // One unit per second over a four-unit pattern: a quarter of a repeat per second.
+        let after_one = layer.offset_at(1.0, Vec2::ZERO);
+        assert!((after_one - Vec2::new(0.25, 0.0)).length() < 1e-6);
+        // A whole repeat later the water looks the same, and asking twice gives the same answer.
+        let wrapped = layer.offset_at(5.0, Vec2::ZERO);
+        assert!((wrapped - after_one).length() < 1e-5);
+        assert_eq!(layer.offset_at(1.0, Vec2::ZERO), after_one);
+        // After a day of running the offset is still a clean fraction.
+        let late = layer.offset_at(86_400.25, Vec2::ZERO);
+        assert!((late.x - 0.0625).abs() < 1e-3, "got {late:?}");
+    }
+
+    #[test]
+    fn flow_carries_a_layer_on_top_of_its_own_travel() {
+        let standing = WaveLayer::new(Vec2::ZERO, 2.0, 3.0);
+        assert_eq!(standing.offset_at(1.0, Vec2::ZERO), Vec2::ZERO);
+        let carried = standing.offset_at(1.0, Vec2::new(0.0, 0.5));
+        assert!((carried - Vec2::new(0.0, 0.25)).length() < 1e-6);
+        let stream = WaterSurface::stream(Vec2::new(0.0, 2.0));
+        assert_eq!(stream.flow, Vec2::new(0.0, 2.0));
+        assert!(stream.layers.iter().all(|layer| layer.direction.y > 0.0));
+    }
+
+    #[test]
+    fn builders_keep_parameters_in_range() {
+        let surface = WaterSurface::lake()
+            .with_reflectivity(4.0)
+            .with_roughness(-1.0)
+            .with_clarity(0.0)
+            .with_resolution_scale(9.0)
+            .with_layer(7, WaveLayer::new(Vec2::X, 1.0, 1.0));
+        assert_eq!(surface.reflectivity, 1.0);
+        assert_eq!(surface.roughness, 0.0);
+        assert!(surface.clarity > 0.0);
+        assert_eq!(surface.resolution_scale, 1.0);
+        assert_eq!(surface.layers, WaterSurface::lake().layers);
+        assert!(WaveLayer::new(Vec2::X, 0.0, 1.0).wavelength > 0.0);
+    }
+
+    #[test]
+    fn the_ripple_normal_map_tiles_and_points_up_on_average() {
+        let size = 32;
+        let map = ripple_normal_map(size);
+        assert!(!map.srgb());
+        assert_eq!(map, ripple_normal_map(size), "no randomness between runs");
+        let texel = |x: u32, y: u32| {
+            let i = ((y * size + x) * 4) as usize;
+            Vec3::new(
+                f32::from(map.rgba()[i]),
+                f32::from(map.rgba()[i + 1]),
+                f32::from(map.rgba()[i + 2]),
+            ) / 127.5
+                - Vec3::ONE
+        };
+        let mut sum = Vec3::ZERO;
+        let mut steepest = 0.0_f32;
+        for y in 0..size {
+            for x in 0..size {
+                let n = texel(x, y);
+                sum += n;
+                steepest = steepest.max(n.truncate().length());
+                // Wrapping around an edge is no bigger a step than any other.
+                let across_edge = (texel((x + 1) % size, y) - n).length();
+                assert!(across_edge < 0.6, "seam at ({x}, {y}): {across_edge}");
+            }
+        }
+        let mean = sum / (size * size) as f32;
+        assert!(mean.truncate().length() < 0.05, "ripples lean: {mean:?}");
+        assert!(steepest > 0.05, "the map has ripples, steepest {steepest}");
+    }
+}

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Water Surfaces
+
+- `Water` is a rectangle of water added with `Scene::add_water`. Two scrolling layers of a
+  ripple normal map (`WaveLayer`: direction, wavelength, speed, strength) bend what the water
+  reflects and scatter the sun into glitter; they move with `Scene::time`, and
+  `WaterSurface::with_flow` carries them along a current. The surface reflects more at grazing
+  angles; looking down into it shows the scene behind it, bent by the ripples, tinted and then
+  replaced by the water's deep colour as it gets deeper, and the water fades out along its
+  shore.
+- `WaterSurface::with_planar_reflection(true)` reflects the scene itself, drawn once more from
+  the mirrored camera like a `Reflector`; without it the water reflects the scene's environment
+  map, or its background colour, at no extra view. `WaterSurface::lake()` and
+  `WaterSurface::stream(flow)` are starting points, and `with_normal_map` replaces the built-in
+  `ripple_normal_map`.
+- Seeing through the water needs a frame drawn into a full target (`Renderer::render`,
+  `encode_into`, the viewports): render targets, mirrors, probes and frames drawn into a pass
+  the application began show it as an opaque surface in its deep colour. Water is lit by the
+  scene's first directional light and its ambient light, and receives no shadows.
+- `relic-render` example `water`: a pond as a mirror, as water at two times, and as a stream.
+
 ### Added — Thin-Surface Translucency
 
 - `StandardMaterial::with_translucency(amount, color)` lets diffuse light cross a thin surface:

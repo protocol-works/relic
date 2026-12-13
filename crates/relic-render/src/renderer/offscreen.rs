@@ -1,6 +1,6 @@
 //! Offscreen views a [`Renderer`] draws before the main view of a frame: user
-//! [`relic_core::RenderTarget`]s, planar [`relic_core::Reflector`] mirrors, and
-//! [`relic_core::CubeCamera`] reflection probes.
+//! [`relic_core::RenderTarget`]s, planar [`relic_core::Reflector`] mirrors, the mirrored views
+//! of [`relic_core::Water`], and [`relic_core::CubeCamera`] reflection probes.
 //!
 //! Views of the scene being rendered are drawn by the same renderer, so they share its meshes
 //! and textures. Each one is submitted on its own before the next is prepared, because a view
@@ -18,6 +18,7 @@ use relic_core::{
 };
 
 use super::texture_cache::TextureCache;
+use super::water::WaterState;
 use super::{GeoKey, RenderStats, Renderer};
 use crate::context::TargetFormats;
 use crate::ibl::{CubeProbe, IblEnvironment, ProbeBaker, TransmissionGrabChain};
@@ -117,6 +118,8 @@ pub(super) struct OffscreenViews {
     mirror_pass: Option<ReflectorPass>,
     /// Mirrors to draw in the main view of the current frame.
     mirror_draws: Vec<NodeId>,
+    /// Water surfaces, some of which reflect a mirrored view of their own.
+    pub(super) water: WaterState,
     probe_baker: Option<ProbeBaker>,
     probe_used: Vec<bool>,
     /// Per probed node: the key of the geometry its batch was built from, and its probe.
@@ -200,6 +203,8 @@ impl OffscreenViews {
         } else {
             0
         };
+        // Like a mirror, a water surface is one quad.
+        let mirrors = mirrors + self.water.draw_count();
         stats.offscreen_views = self.views;
         stats.draw_calls = stats
             .draw_calls
@@ -225,6 +230,7 @@ impl OffscreenViews {
             keep
         });
         self.mirrors.retain(|_, slot| fresh(slot.last_used));
+        self.water.evict(&fresh);
         self.probes.retain(|_, slot| fresh(slot.last_used));
         // While a probe is captured its slot is out of the map; its meshes keep their records.
         if self.pass.is_none() {
@@ -246,11 +252,12 @@ impl OffscreenViews {
         self.mirror_draws.clear();
         self.probed_geometry.clear();
         self.mirror_pass = None;
+        self.water = WaterState::default();
     }
 
     /// Number of offscreen views currently holding GPU targets.
     pub(super) fn live_views(&self) -> usize {
-        self.targets.len() + self.mirrors.len() + self.probes.len()
+        self.targets.len() + self.mirrors.len() + self.probes.len() + self.water.live_views()
     }
 }
 
@@ -334,6 +341,7 @@ impl Renderer {
         self.render_targets(device, queue, scene, frame);
         self.render_probes(device, queue, scene, frame);
         self.render_mirrors(device, queue, scene, camera, frame);
+        self.render_water_reflections(device, queue, scene, camera, frame);
     }
 
     /// Draws `scene` from `camera` into `target` with this renderer and submits it. `grab` is
@@ -343,7 +351,7 @@ impl Renderer {
         clippy::too_many_arguments,
         reason = "one offscreen view: its scene, camera, target, and what it hides"
     )]
-    fn draw_view(
+    pub(super) fn draw_view(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
