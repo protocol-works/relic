@@ -17,6 +17,8 @@ that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code
 - **Picking and culling:** `Raycaster` and `Scene::pick_screen` over an SAH `Bvh`, down to single
   instances, `Frustum` culling, `AnchorProjection` 3D-to-2D pins, `TransformControls` gizmos, debug
   helpers.
+- **Light baking:** `bake_scene_lightmaps` path-traces a scene's lights into a `Lightmap` atlas,
+  and `bake_irradiance_volume` into `IrradianceVolume` probes, only when called.
 - **Files:** glTF 2.0 / `.glb` import and export, `.obj` / `.mtl`, Stanford `.ply`, Gaussian splat
   `.ply` / `.splat`, Radiance `.hdr`, and a small PNG codec. Other image formats come from
   [`relic-image`](../relic-image).

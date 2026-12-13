@@ -5,11 +5,13 @@
 //! lightmap:
 //!
 //! 1. lit at runtime by a shadow-mapped directional light and a flat ambient term;
-//! 2. lit by lightmaps alone, with every runtime light switched off. A small ray caster in this
-//!    example bakes an overhead area light and the sky into one texture per mesh, so the shadows
-//!    are soft and surfaces darken where they meet. The three small spheres stand for objects
-//!    that move: they have no lightmap, so they stay black;
-//! 3. the same, plus an irradiance volume baked by the same ray caster. Each moving sphere now
+//! 2. lit by lightmaps alone, with every runtime light switched off. `bake_lightmaps` path-traces
+//!    an overhead area light and the sky into one atlas, so the shadows are soft, surfaces
+//!    darken where they meet and colour bounces between them. The baker reads regular meshes
+//!    only, so it is given a copy of the room in which the skinned sphere and the VAT sheet are
+//!    plain meshes with the same shape and UVs. The three small spheres stand for objects that
+//!    move: they have no lightmap, so they stay black;
+//! 3. the same, plus an irradiance volume from `bake_irradiance_volume`. Each moving sphere now
 //!    receives the light of the probes around it, including the one in the large sphere's shadow;
 //! 4. the same, plus distance fog over a floor grid and a mirror, two clouds of dust and two
 //!    plumes of smoke, all ignoring the volume: the fog is one flat colour and the dust and
@@ -23,16 +25,17 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    Aabb, AmbientCube, AmbientLight, DirectionalLight, Fog, Geometry, IrradianceVolume, Lightmap,
-    LineSegments, Mesh, PerspectiveCamera, PlaneGeometry, Points, PointsMaterial, Ray, Reflector,
-    Scene, Skeleton, SkinnedMesh, SphereGeometry, Sprite, StandardMaterial, Texture2D, TextureWrap,
-    Transform, VatMesh, VatSource, pack_vat_position_texture,
+    Aabb, AmbientLight, BakeSettings, DirectionalLight, Fog, Geometry, IrradianceVolume,
+    LightmapBake, LineSegments, Mesh, MeshData, NodeId, PerspectiveCamera, PlaneGeometry, Points,
+    PointsMaterial, RectAreaLight, Reflector, Scene, Skeleton, SkinnedMesh, SphereGeometry, Sprite,
+    StandardMaterial, Texture2D, TextureWrap, Transform, VatMesh, VatSource, Vertex,
+    bake_irradiance_volume, bake_lightmaps, pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -45,15 +48,14 @@ const BACKGROUND: u32 = 0x0b0d12;
 /// Centre of the baked area light and the point it faces.
 const LIGHT_CENTER: Vec3 = Vec3::new(-3.0, 6.0, 3.0);
 const LIGHT_TARGET: Vec3 = Vec3::new(0.0, 0.0, -0.5);
-/// Half the side of the square area light.
-const LIGHT_HALF_SIZE: f32 = 1.4;
-const LIGHT_COLOR: Vec3 = Vec3::new(1.0, 0.9, 0.76);
-const SKY_COLOR: Vec3 = Vec3::new(0.2, 0.26, 0.36);
-/// Samples per axis of the area light, and sky directions per texel.
-const LIGHT_GRID: u32 = 6;
-const SKY_SAMPLES: u32 = 36;
-/// Brightest value a baked texel can hold; the lightmap intensity restores it.
-const BAKE_RANGE: f32 = 2.0;
+/// Side of the square area light, its colour and its radiance.
+const LIGHT_SIZE: f32 = 2.8;
+const LIGHT_COLOR: [f32; 3] = [1.0, 0.9, 0.76];
+const LIGHT_RADIANCE: f32 = 20.0;
+const SKY_COLOR: [f32; 3] = [0.2, 0.26, 0.36];
+/// Lightmap texels per world unit and paths per texel of the bake.
+const BAKE_DENSITY: f32 = 12.0;
+const BAKE_SAMPLES: u32 = 128;
 
 /// Control points per side of the VAT sheet.
 const SHEET_GRID: u32 = 24;
@@ -98,39 +100,26 @@ const GRID_Y: f32 = 0.02;
 const MIRROR_CENTER: Vec3 = Vec3::new(-1.7, 0.03, 1.9);
 const MIRROR_SIZE: f32 = 1.7;
 
-/// One mesh of the room and the surface point behind each of its lightmap UVs.
+/// One mesh of the room.
 struct Part {
     pass: Pass,
     color: [f32; 3],
     transform: Transform,
-    /// Lightmap resolution.
-    size: (u32, u32),
-    /// Local-space position and normal at a UV.
-    surface: fn(f32, f32, f32) -> (Vec3, Vec3),
-    /// Size parameter passed to [`Self::surface`]: the radius or the half extent.
-    extent: f32,
 }
 
-/// A point of a square plane of half extent `half`, as `PlaneGeometry` lays out its UVs.
-fn plane_surface(u: f32, v: f32, half: f32) -> (Vec3, Vec3) {
-    let side = half * 2.0;
-    (Vec3::new(u * side - half, 0.0, half - v * side), Vec3::Y)
-}
+/// Half extent of the VAT sheet.
+const SHEET_HALF: f32 = 1.2;
 
-/// A point of a sphere of radius `radius`, as `SphereGeometry` lays out its UVs.
-fn sphere_surface(u: f32, v: f32, radius: f32) -> (Vec3, Vec3) {
-    let (sin_phi, cos_phi) = (v * PI).sin_cos();
-    let (sin_theta, cos_theta) = (u * TAU).sin_cos();
-    let n = Vec3::new(sin_phi * cos_theta, cos_phi, sin_phi * sin_theta);
-    (n * radius, n)
-}
-
-/// A point of a rippled square sheet of half extent `half`, laid out like a VAT grid: `u` along
-/// `+X` and `v` along `+Z`.
-fn sheet_surface(u: f32, v: f32, half: f32) -> (Vec3, Vec3) {
+/// A point of the rippled square sheet and its normal, laid out like a VAT grid: `u` along `+X`
+/// and `v` along `+Z`.
+fn sheet_surface(u: f32, v: f32) -> (Vec3, Vec3) {
     let at = |u: f32, v: f32| {
         let height = 0.16 * (u * TAU * 1.5).sin() * (v * TAU).cos();
-        Vec3::new((u * 2.0 - 1.0) * half, height, (v * 2.0 - 1.0) * half)
+        Vec3::new(
+            (u * 2.0 - 1.0) * SHEET_HALF,
+            height,
+            (v * 2.0 - 1.0) * SHEET_HALF,
+        )
     };
     let (du, dv) = (
         at(u + 1e-3, v) - at(u - 1e-3, v),
@@ -139,22 +128,41 @@ fn sheet_surface(u: f32, v: f32, half: f32) -> (Vec3, Vec3) {
     (at(u, v), dv.cross(du).normalize())
 }
 
+/// The VAT sheet as a plain mesh for the baker: one vertex per control point, with the grid's
+/// own UVs, which the sheet reads its lightmap through.
+fn sheet_mesh() -> Geometry {
+    let span = (SHEET_GRID - 1) as f32;
+    let vertices = (0..SHEET_GRID * SHEET_GRID)
+        .map(|i| {
+            let (u, v) = (
+                (i % SHEET_GRID) as f32 / span,
+                (i / SHEET_GRID) as f32 / span,
+            );
+            let (position, normal) = sheet_surface(u, v);
+            Vertex::new(position.to_array(), normal.to_array(), [u, v])
+        })
+        .collect();
+    let mut indices = Vec::new();
+    for row in 0..SHEET_GRID - 1 {
+        for col in 0..SHEET_GRID - 1 {
+            let corner = (row * SHEET_GRID + col) as u16;
+            let below = corner + SHEET_GRID as u16;
+            indices.extend([corner, below, corner + 1, corner + 1, below, below + 1]);
+        }
+    }
+    MeshData::new(vertices, indices).into()
+}
+
 fn room() -> Vec<Part> {
     let plane = |color, transform| Part {
         pass: Pass::Mesh(PlaneGeometry::new(10.0, 10.0)),
         color,
         transform,
-        size: (128, 128),
-        surface: plane_surface,
-        extent: 5.0,
     };
     let sphere = |pass: fn(Geometry) -> Pass, radius: f32, color, x: f32, z: f32| Part {
         pass: pass(SphereGeometry::new(radius, 48)),
         color,
         transform: Transform::from_xyz(x, radius, z),
-        size: (96, 48),
-        surface: sphere_surface,
-        extent: radius,
     };
     let wall = Transform {
         rotation: Quat::from_rotation_x(FRAC_PI_2),
@@ -170,15 +178,55 @@ fn room() -> Vec<Part> {
             pass: Pass::Vat,
             color: [0.82, 0.7, 0.3],
             transform: Transform::from_xyz(2.9, 1.5, -2.6),
-            size: (96, 96),
-            surface: sheet_surface,
-            extent: 1.2,
         },
     ]
 }
 
-/// The room, lit at runtime when `lightmaps` is `None` and by one lightmap per part otherwise.
-fn build_room(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
+/// The material every part of the room is drawn and baked with.
+fn part_material(part: &Part) -> StandardMaterial {
+    // Double-sided, so the floor also blocks rays that start just beneath it, where a resting
+    // sphere touches it.
+    StandardMaterial::new(part.color, 0.0, 0.9)
+        .with_rim(0.0)
+        .with_double_sided(true)
+}
+
+/// The room as the baker reads it: every part a regular mesh, under an overhead area light and
+/// a sky. Returns the scene and each part's node, in the order of `parts`.
+fn bake_room(parts: &[Part]) -> (Scene, Vec<NodeId>) {
+    let mut scene = Scene::new().with_ambient_light(AmbientLight {
+        color: SKY_COLOR,
+        intensity: 1.0,
+    });
+    scene.directional_light.intensity = 0.0;
+    scene.environment_intensity = 0.0;
+    scene.add_rect_area_light(
+        RectAreaLight::from_linear(
+            LIGHT_CENTER,
+            LIGHT_COLOR,
+            LIGHT_RADIANCE,
+            LIGHT_SIZE,
+            LIGHT_SIZE,
+        )
+        .aimed_at(LIGHT_TARGET),
+    );
+    let nodes = parts
+        .iter()
+        .map(|part| {
+            let geometry = match &part.pass {
+                Pass::Mesh(geometry) | Pass::Skinned(geometry) => geometry.clone(),
+                Pass::Vat => sheet_mesh(),
+            };
+            scene.add_mesh(Mesh::new(geometry, part_material(part)).with_transform(part.transform))
+        })
+        .collect();
+    (scene, nodes)
+}
+
+/// The room, lit at runtime when `baked` is `None`. Otherwise each part reads its square of the
+/// atlas of `baked`, whose nodes are listed in the order of `parts`.
+fn build_room(parts: &[Part], baked: Option<(&LightmapBake, &[NodeId])>) -> Scene {
+    let lightmaps = baked;
     let baked = lightmaps.is_some();
     let to_light = (LIGHT_CENTER - LIGHT_TARGET).normalize();
     let mut scene = Scene::new()
@@ -190,16 +238,19 @@ fn build_room(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
                 .with_cast_shadow(!baked),
         );
     scene.environment_intensity = 0.0;
-    let mut lightmaps = lightmaps.map(Vec::into_iter);
-    for part in parts {
-        // Double-sided, so the floor also blocks rays that start just beneath it, where a
-        // resting sphere touches it.
-        let material = StandardMaterial::new(part.color, 0.0, 0.9)
-            .with_rim(0.0)
-            .with_double_sided(true);
-        let texture = lightmaps.as_mut().and_then(Iterator::next);
-        let lightmap = texture
-            .map(|texture| Lightmap::new(scene.add_texture(texture)).with_intensity(BAKE_RANGE));
+    let atlas = lightmaps.and_then(|(bake, nodes)| {
+        let texture = scene.add_texture(bake.to_texture()?);
+        Some((bake, nodes, texture))
+    });
+    for (index, part) in parts.iter().enumerate() {
+        let material = part_material(part);
+        let lightmap = atlas.and_then(|(bake, nodes, texture)| {
+            let placement = bake
+                .placements()
+                .iter()
+                .find(|placement| Some(&placement.node) == nodes.get(index))?;
+            Some(bake.lightmap(texture, placement))
+        });
         match &part.pass {
             Pass::Mesh(geometry) => {
                 let mut mesh = Mesh::new(geometry.clone(), material).with_transform(part.transform);
@@ -221,13 +272,13 @@ fn build_room(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
                 scene.add_skinned_mesh(skin);
             }
             Pass::Vat => {
-                let half = Vec3::new(part.extent, 0.5, part.extent);
+                let half = Vec3::new(SHEET_HALF, 0.5, SHEET_HALF);
                 let bounds = Aabb::new(-half, half);
                 let span = (SHEET_GRID - 1) as f32;
                 let points: Vec<Vec3> = (0..SHEET_GRID * SHEET_GRID)
                     .map(|i| {
                         let (u, v) = ((i % SHEET_GRID) as f32, (i / SHEET_GRID) as f32);
-                        (part.surface)(u / span, v / span, part.extent).0
+                        sheet_surface(u / span, v / span).0
                     })
                     .collect();
                 let positions = pack_vat_position_texture(SHEET_GRID, SHEET_GRID, bounds, &points);
@@ -318,88 +369,6 @@ fn with_haze(mut room: Scene, probe_light: bool) -> Scene {
     room
 }
 
-/// Whether nothing in `scene` blocks `ray` before it has travelled `reach`.
-fn unblocked(scene: &Scene, ray: &Ray, reach: f32) -> bool {
-    scene.pick(ray).is_none_or(|hit| hit.distance >= reach)
-}
-
-/// Light arriving at the surface point `origin` with normal `n`: the area light and the sky,
-/// each weighted by how much of it the rest of the room leaves visible.
-fn incoming_light(scene: &Scene, origin: Vec3, n: Vec3) -> Vec3 {
-    let light_n = (LIGHT_TARGET - LIGHT_CENTER).normalize();
-    let light_u = light_n.any_orthonormal_vector();
-    let light_v = light_n.cross(light_u);
-    let mut direct = 0.0;
-    for i in 0..LIGHT_GRID * LIGHT_GRID {
-        let cell = |k: u32| ((k as f32 + 0.5) / LIGHT_GRID as f32 * 2.0 - 1.0) * LIGHT_HALF_SIZE;
-        let on_light =
-            LIGHT_CENTER + light_u * cell(i % LIGHT_GRID) + light_v * cell(i / LIGHT_GRID);
-        let to_light = on_light - origin;
-        let distance = to_light.length();
-        let dir = to_light / distance;
-        let facing = n.dot(dir) * light_n.dot(-dir);
-        if facing > 0.0 && unblocked(scene, &Ray::new(origin, dir), distance - 1e-3) {
-            direct += facing / (distance * distance);
-        }
-    }
-    let direct = direct / (LIGHT_GRID * LIGHT_GRID) as f32 * 62.0;
-
-    // Cosine-weighted directions around the normal, the same set at every texel.
-    let tangent = n.any_orthonormal_vector();
-    let bitangent = n.cross(tangent);
-    let mut open = 0.0;
-    for i in 0..SKY_SAMPLES as i32 {
-        let (r, angle) = (hash(i, 0).sqrt(), hash(i, 1) * TAU);
-        let dir = tangent * (r * angle.cos())
-            + bitangent * (r * angle.sin())
-            + n * (1.0 - r * r).max(0.0).sqrt();
-        if unblocked(scene, &Ray::new(origin, dir), f32::INFINITY) {
-            open += 1.0;
-        }
-    }
-    LIGHT_COLOR * direct + SKY_COLOR * (open / SKY_SAMPLES as f32)
-}
-
-/// Bakes the light arriving at every texel of `part` into a linear lightmap.
-fn bake(scene: &Scene, part: &Part) -> Texture2D {
-    let (width, height) = part.size;
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let u = (x as f32 + 0.5) / width as f32;
-            let v = (y as f32 + 0.5) / height as f32;
-            let (local, normal) = (part.surface)(u, v, part.extent);
-            let n = part.transform.rotation * normal;
-            let origin = part.transform.rotation * local + part.transform.position + n * 2e-2;
-            let light = incoming_light(scene, origin, n) / BAKE_RANGE;
-            rgba.extend(
-                light
-                    .to_array()
-                    .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8),
-            );
-            rgba.push(255);
-        }
-    }
-    Texture2D::from_rgba8(width, height, rgba)
-        .with_srgb(false)
-        .with_wrap(TextureWrap::ClampToEdge)
-}
-
-/// Bakes the light arriving from each axis direction at a grid of points in the room.
-fn bake_volume(scene: &Scene) -> IrradianceVolume {
-    IrradianceVolume::from_fn(PROBE_MIN, PROBE_MAX, PROBE_COUNTS, |position| {
-        let faces = [
-            Vec3::X,
-            Vec3::NEG_X,
-            Vec3::Y,
-            Vec3::NEG_Y,
-            Vec3::Z,
-            Vec3::NEG_Z,
-        ];
-        AmbientCube::new(faces.map(|n| incoming_light(scene, position, n).to_array()))
-    })
-}
-
 fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -435,10 +404,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let parts = room();
     // The bakes see only the room: what moves is not part of the baked light.
+    let (bake_scene, nodes) = bake_room(&parts);
+    let settings = BakeSettings::default()
+        .with_texels_per_unit(BAKE_DENSITY)
+        .with_samples(BAKE_SAMPLES);
+    let bake = bake_lightmaps(&bake_scene, &settings);
+    let volume = bake_irradiance_volume(&bake_scene, PROBE_MIN, PROBE_MAX, PROBE_COUNTS, &settings);
     let room = build_room(&parts, None);
-    let lightmaps = parts.iter().map(|part| bake(&room, part)).collect();
-    let volume = bake_volume(&room);
-    let baked_room = build_room(&parts, Some(lightmaps));
+    let baked_room = build_room(&parts, Some((&bake, &nodes)));
     let probed_room = with_movers(baked_room.clone(), Some(volume));
     let rows = [
         with_movers(room, None),

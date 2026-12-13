@@ -43,6 +43,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `instancing` | An island of up to 100k columns in one `InstancedMesh` node; hover lifts the column under the pointer, click paints it | Instance count, ripple, culling, clear paint |
 | `batching` | Up to 60k props of five shapes in one `BatchedMesh` node; hover marks the prop under the pointer, click turns it into the next shape | Instance count, arrangement, culling, reset shapes |
 | `light-shafts` | Low sun through a colonnade, with the haze showing a beam in each gap between columns | Shafts on / off, haze, sun height, sun shadow, sun sweep |
+| `baked-light` | One room under its runtime lights, or lit only by a lightmap and irradiance volume baked from them on demand | Runtime or baked lighting, baked bounces, fog and dust, probe-lit haze, moving sphere |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
@@ -75,6 +76,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
 | [`light_shafts`](../crates/relic-render/examples/light_shafts.rs) | One hall with light shafts off, on, and on with the sun's shadow off, which leaves no shafts |
 | [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room under a live light, then lit only by baked lightmaps, then with an irradiance volume for the meshes that have none, then with probe-lit fog, dust and smoke |
+| [`lightmap_bake`](../crates/relic-render/examples/lightmap_bake.rs) | One room under its runtime lights, then lit only by a lightmap atlas and an irradiance volume from the CPU baker |
 | [`ltc_fit`](../crates/relic-render/examples/ltc_fit.rs) | Not a render: regenerates the lookup table `relic-render` embeds for `RectAreaLight` shading |
 
 ## Headless verification

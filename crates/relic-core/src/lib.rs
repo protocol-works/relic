@@ -55,6 +55,7 @@
 pub mod animation;
 pub mod area_light;
 pub mod assets;
+pub mod bake;
 pub mod batched;
 pub mod bvh;
 pub mod camera;
@@ -109,6 +110,11 @@ pub use assets::{
     load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
     load_obj_from_path, parse_glb, parse_glb_with_options, parse_gltf, parse_gltf_with_options,
     parse_gltf_with_resolver, parse_mtl, parse_obj, parse_obj_with_mtl, write_obj,
+};
+pub use bake::{
+    BakeSettings, LightmapBake, LightmapPlacement, LightmapUnwrap, MAX_BAKE_BOUNCES, UnwrapOptions,
+    bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, generate_lightmap_uvs,
+    unwrap_lightmap_uvs,
 };
 pub use batched::{BatchPart, BatchedMesh};
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};

@@ -26,6 +26,7 @@ const LETTERS: [KeyCode; SceneShortcut::LETTERS.len()] = [
     KeyCode::KeyF,
     KeyCode::KeyG,
     KeyCode::KeyI,
+    KeyCode::KeyJ,
 ];
 
 /// Whether the platform's primary shortcut modifier is held.

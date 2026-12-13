@@ -861,3 +861,40 @@ pub(crate) fn build_mesh_wgsl() -> String {
         mesh_fragment_wgsl()
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use relic_core::bake::{
+        RUNTIME_DIRECT_LIGHT_SCALE, RUNTIME_DIRECTIONAL_TINT, RUNTIME_EMISSIVE_SCALE,
+        RUNTIME_MIN_LIGHT_DISTANCE_SQUARED,
+    };
+
+    use super::build_mesh_wgsl;
+
+    /// `relic-core`'s light baker reproduces these terms on the CPU. Changing one here without
+    /// its constant there makes baked light disagree with runtime light.
+    #[test]
+    fn lit_shader_scales_lights_by_the_constants_the_baker_uses() {
+        let source = build_mesh_wgsl();
+        let [r, g, b] = RUNTIME_DIRECTIONAL_TINT.to_array();
+        let scale = RUNTIME_DIRECT_LIGHT_SCALE;
+        for term in [
+            // Directional lights: tint and scale.
+            format!(
+                "vec3<f32>({r:?}, {g:?}, {b:?}) * l_color * (l_intensity * {scale:?} * shadow)"
+            ),
+            // Point and spot lights.
+            format!("color_int.rgb * (l_intensity * {scale:?} * atten * shadow)"),
+            format!("color_int.rgb * (l_intensity * {scale:?} * atten * cone * shadow)"),
+            format!("1.0 / max(dist2, {RUNTIME_MIN_LIGHT_DISTANCE_SQUARED:?})"),
+            format!("(glow * {RUNTIME_EMISSIVE_SCALE:?})"),
+            // The Lambert term the baker folds into a texel.
+            "(1.0 - transmission) * (1.0 / PI)".to_owned(),
+        ] {
+            assert!(
+                source.contains(&term),
+                "the lit mesh shader no longer has `{term}`"
+            );
+        }
+    }
+}

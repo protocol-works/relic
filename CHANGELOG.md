@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — CPU Lightmap Baker
+
+- `bake_scene_lightmaps` (`relic-core`, no GPU): path-traces a scene's lights, sky, emissive
+  surfaces and diffuse bounces over the mesh `Bvh`s into one lightmap atlas and applies it.
+  Meshes without a second UV set get generated charts (`unwrap_lightmap_uvs`), packed with
+  texel padding that the bake dilates into. `bake_lightmaps` and `LightmapBake` expose the
+  steps and the unclipped texels.
+- `bake_irradiance_volume` bakes `IrradianceVolume` probes with the same tracer.
+- Bakes are deterministic for a scene and `BakeSettings`, whatever the thread count, and run
+  only when called. Only opaque, shadow-casting `Mesh` nodes block and bounce light.
+- `relic-render` example `lightmap_bake`: a room with runtime lights, then with the baked
+  atlas and volume alone.
+- Feature scene `baked-light` in `demo` and `rune-embed`: the same room, switched between
+  runtime lights and a bake made on the spot, with optional fog and dust lit by the baked
+  probes.
+- The `lightmap` example bakes its lightmaps and probes with the baker in place of its own
+  ray caster.
+
 ### Added — Probe Light on Fog, Sprites, Points and GPU Particles
 
 - `Fog::with_probe_light`, `Sprite::with_probe_light` and `PointsMaterial::with_probe_light`
