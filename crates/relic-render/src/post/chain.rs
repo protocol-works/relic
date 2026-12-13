@@ -1,6 +1,6 @@
 //! Orchestrates [`EffectComposer`]'s lazy, opt-in stages: the HDR chain (contact shadows →
-//! screen-space reflections → depth of field) that runs between the scene render and bloom /
-//! tone mapping, and SMAA on the tone-mapped image.
+//! screen-space reflections → light shafts → depth of field) that runs between the scene render
+//! and bloom / tone mapping, and SMAA on the tone-mapped image.
 //!
 //! Each stage is created, compiled, and allocated only once its config enables it, and its
 //! screen-sized targets are freed as soon as it is disabled.
@@ -11,6 +11,7 @@ use relic_core::Camera;
 use super::EffectComposer;
 use super::bokeh::BokehStage;
 use super::contact::OcclusionStage;
+use super::shafts::{LightShaftSources, ShaftStage};
 use super::smaa::SmaaStage;
 use super::ssr::SsrStage;
 use super::ssr_surface::SsrSurfacePipeline;
@@ -19,16 +20,20 @@ use super::stage::StageCx;
 const OCCLUSION_BIT: u8 = 1;
 const SSR_BIT: u8 = 1 << 1;
 const BOKEH_BIT: u8 = 1 << 2;
+const SHAFT_BIT: u8 = 1 << 3;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
 pub(super) struct LazyStages {
     occlusion: Option<Box<OcclusionStage>>,
     ssr: Option<Box<SsrStage>>,
+    shafts: Option<Box<ShaftStage>>,
     bokeh: Option<Box<BokehStage>>,
     smaa: Option<Box<SmaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
+    /// Shadow maps and lights that form light shafts.
+    shaft_sources: Option<LightShaftSources>,
     /// Whether the SSR surface prepass was prepared since the last [`EffectComposer::encode_post`].
     ssr_surface_stamped: bool,
     /// HDR chain stages that ran last frame.
@@ -50,6 +55,9 @@ impl LazyStages {
         if let Some(stage) = &mut self.ssr {
             stage.release();
         }
+        if let Some(stage) = &mut self.shafts {
+            stage.release();
+        }
         if let Some(stage) = &mut self.bokeh {
             stage.release();
         }
@@ -66,6 +74,7 @@ impl LazyStages {
     pub(super) fn bytes(&self) -> u64 {
         self.occlusion.as_ref().map_or(0, |s| s.bytes())
             + self.ssr.as_ref().map_or(0, |s| s.bytes())
+            + self.shafts.as_ref().map_or(0, |s| s.bytes())
             + self.bokeh.as_ref().map_or(0, |s| s.bytes())
             + self.smaa.as_ref().map_or(0, |s| s.bytes())
     }
@@ -82,11 +91,22 @@ impl EffectComposer {
             .filter(|d| *d != Vec3::ZERO);
     }
 
+    /// Sets the shadow maps and shadow-casting lights that light shafts
+    /// ([`super::LightShaftConfig`]) march through, or `None` when no light casts a shadow.
+    ///
+    /// [`crate::Renderer`] calls this each frame after the scene's shadow maps are rendered. The
+    /// next [`Self::encode_post`] uses the sources and drops them, so set them again for every
+    /// frame; the atlas must hold the shadow maps of the frame being post-processed.
+    pub fn set_light_shaft_sources(&mut self, sources: Option<LightShaftSources>) {
+        self.lazy.shaft_sources = sources;
+    }
+
     /// Returns `true` when an enabled stage reads the scene depth buffer after the scene pass, so
     /// the renderer must store depth instead of discarding it.
     pub fn needs_scene_depth(&self) -> bool {
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
             || self.config.ssr.active()
+            || self.config.light_shafts.active()
             || self.config.bokeh.active()
     }
 
@@ -137,6 +157,14 @@ impl EffectComposer {
         self.lazy.ssr.as_ref().is_some_and(|s| s.has_attachments())
     }
 
+    /// Returns `true` if the light-shaft march, blur, and output targets are allocated.
+    pub fn has_light_shaft_attachments(&self) -> bool {
+        self.lazy
+            .shafts
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
     /// Returns `true` if the depth-of-field targets are allocated.
     pub fn has_bokeh_attachments(&self) -> bool {
         self.lazy
@@ -150,11 +178,13 @@ impl EffectComposer {
         self.lazy.smaa.as_ref().is_some_and(|s| s.has_attachments())
     }
 
-    /// Returns `true` once any lazy stage (contact shadows, SSR, bokeh, SMAA) has been created
+    /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, bokeh, SMAA) has
+    /// been created
     /// and compiled its pipelines. A composer whose config never enabled one returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
         self.lazy.occlusion.is_some()
             || self.lazy.ssr.is_some()
+            || self.lazy.shafts.is_some()
             || self.lazy.bokeh.is_some()
             || self.lazy.smaa.is_some()
     }
@@ -163,7 +193,7 @@ impl EffectComposer {
     pub(super) fn release_disabled_lazy_stages(&mut self) {
         let cfg = self.config;
         let ssao = cfg.ssao.enabled && cfg.ssao.intensity > 0.0;
-        let hdr_reader = cfg.ssr.active() || cfg.bokeh.active();
+        let hdr_reader = cfg.ssr.active() || cfg.light_shafts.active() || cfg.bokeh.active();
         let mut chain_freed = false;
         if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
@@ -173,6 +203,12 @@ impl EffectComposer {
         }
         if !cfg.ssr.active()
             && let Some(stage) = &mut self.lazy.ssr
+        {
+            chain_freed |= stage.has_attachments();
+            stage.release();
+        }
+        if !cfg.light_shafts.active()
+            && let Some(stage) = &mut self.lazy.shafts
         {
             chain_freed |= stage.has_attachments();
             stage.release();
@@ -208,16 +244,26 @@ impl EffectComposer {
         let contact = cfg.contact_shadows.active() && self.lazy.light_dir.is_some();
         let ssr =
             cfg.ssr.active() && stamped && self.lazy.ssr.as_ref().is_some_and(|s| s.has_surface());
+        // Shafts need a light with a shadow map: a light that casts no shadow forms none.
+        let shaft_sources =
+            self.lazy.shaft_sources.clone().filter(|s| {
+                cfg.light_shafts.active() && s.lights().any(cfg.light_shafts.spot_lights)
+            });
+        let shafts = shaft_sources.is_some();
         let bokeh = cfg.bokeh.active();
-        let occlusion = contact || (run_ssao && (ssr || bokeh));
+        let occlusion = contact || (run_ssao && (ssr || shafts || bokeh));
         let mask = (u8::from(occlusion) * OCCLUSION_BIT)
             | (u8::from(ssr) * SSR_BIT)
+            | (u8::from(shafts) * SHAFT_BIT)
             | (u8::from(bokeh) * BOKEH_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
             stage.release();
         }
         if !ssr && let Some(stage) = &mut self.lazy.ssr {
+            stage.release();
+        }
+        if !shafts && let Some(stage) = &mut self.lazy.shafts {
             stage.release();
         }
         if !bokeh && let Some(stage) = &mut self.lazy.bokeh {
@@ -272,6 +318,13 @@ impl EffectComposer {
         {
             color = out;
         }
+        if let Some(sources) = &shaft_sources {
+            color = self
+                .lazy
+                .shafts
+                .get_or_insert_with(|| Box::new(ShaftStage::new(device)))
+                .prepare(&cx, &color, sources);
+        }
         if bokeh {
             color = self
                 .lazy
@@ -300,6 +353,9 @@ impl EffectComposer {
         camera: &Camera,
     ) {
         let mask = self.lazy.mask;
+        // The sources belong to this frame only: dropping them here keeps a composer that is no
+        // longer fed from holding the shadow atlas or marching another frame's lights.
+        let shaft_sources = self.lazy.shaft_sources.take();
         let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
             return;
         };
@@ -329,6 +385,11 @@ impl EffectComposer {
             && let Some(stage) = &self.lazy.ssr
         {
             stage.encode(&cx, encoder, &self.config.ssr);
+        }
+        if mask & SHAFT_BIT != 0
+            && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
+        {
+            stage.encode(&cx, encoder, &self.config.light_shafts, sources);
         }
         if mask & BOKEH_BIT != 0
             && let Some(stage) = &self.lazy.bokeh

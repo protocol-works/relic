@@ -388,7 +388,7 @@ impl AppState {
         if !self.postfx_enabled {
             return None;
         }
-        let mut cfg = self.postfx_config;
+        let mut cfg = self.scene_postfx(self.postfx_config);
         if self.scene == SceneKind::Tier3Studio {
             cfg.outline = if self.tier3.outline_enabled() {
                 OutlineConfig::gold(2.5)
@@ -398,7 +398,7 @@ impl AppState {
         } else {
             cfg.outline = OutlineConfig::disabled();
         }
-        self.quality.settings().mask_postfx(Some(cfg))
+        self.quality.postfx(Some(cfg))
     }
 
     /// Picks a preset from the quality pane, or `None` for automatic.
@@ -4120,6 +4120,7 @@ mod tests {
             ("tab-reflections", Some("feature-card")),
             ("tab-instancing", Some("feature-card")),
             ("tab-batching", Some("feature-card")),
+            ("tab-light-shafts", Some("feature-card")),
         ] {
             click(&mut rt, tab_key);
             let (menu_rect, _) = rt.presented("scene-menu").expect("scene-menu presented");

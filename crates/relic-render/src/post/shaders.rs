@@ -335,6 +335,9 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> FsOut {
 struct CompositeUniforms {
     params: vec4<f32>,
     mode: vec4<f32>,
+    vignette: vec4<f32>,
+    grain: vec4<f32>,
+    seed: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
@@ -428,9 +431,21 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
         ldr = exposed / (vec3<f32>(1.0) + exposed);
     }
 
+    if u.vignette.x > 0.0 {
+        ldr = ldr * film_vignette(in.uv, u.vignette);
+    }
+
     // Store sqrt perceptual luma in `.a` for FXAA 3.11 edge detection (or `1.0` when FXAA is off).
     let perceptual_luma = sqrt(clamp(dot(ldr, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0));
     let out_alpha = select(1.0, perceptual_luma, u.mode.y > 0.5);
+
+    // Grain goes in after the luma so anti-aliasing never reads it as edges, and in
+    // display-encoded space so it is as visible in shadows as in highlights.
+    if u.grain.x > 0.0 {
+        let noise = film_grain(in.position.xy, u.grain.y, u.seed.x) * u.grain.x;
+        let encoded = pow(ldr, vec3<f32>(1.0 / 2.2)) + vec3<f32>(noise);
+        ldr = pow(clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    }
     return vec4<f32>(ldr, out_alpha);
 }
 "#;

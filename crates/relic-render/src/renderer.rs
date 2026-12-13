@@ -5,7 +5,7 @@
 //! shadow casting, cached [`relic_core::Texture2D`] material maps, 128-light lighting with a 2D PCF
 //! [`ShadowAtlas`], custom WGSL [`relic_core::ShaderMaterial`] meshes, back-to-front sorted
 //! transparency, [`relic_core::Sprite`] billboards, [`relic_core::LineSegments`] and wireframes,
-//! GPU [`relic_core::Points`], 3D ribbons, HDR [`EffectComposer`] post-processing, and exact
+//! GPU [`relic_core::Points`], 3D ribbons, HDR [`crate::EffectComposer`] post-processing, and exact
 //! [`RenderStats`] telemetry.
 //!
 //! # Frame structure
@@ -41,7 +41,7 @@ use crate::mesh::{
     SharedMeshPipelines,
 };
 use crate::points::{PointInstance, PointsPass};
-use crate::post::EffectComposer;
+use crate::post::LightShaftLights;
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
 use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass};
@@ -350,6 +350,7 @@ pub struct Renderer {
     shadow_last_used_frame: u64,
     shadow_pass: Option<ShadowPass>,
     shadow_count: usize,
+    shaft_lights: LightShaftLights,
     shadow_draws: [Vec<ShadowBatchDraw>; MAX_SHADOW_MAPS],
     skinned_shadow_draws: [Vec<Range<usize>>; MAX_SHADOW_MAPS],
     ibl_cache: OnceLock<IblCache>,
@@ -437,6 +438,7 @@ impl Renderer {
             shadow_last_used_frame: 0,
             shadow_pass: None,
             shadow_count: 0,
+            shaft_lights: LightShaftLights::default(),
             shadow_draws: std::array::from_fn(|_| Vec::new()),
             skinned_shadow_draws: std::array::from_fn(|_| Vec::new()),
             ibl_cache: OnceLock::new(),
@@ -480,7 +482,7 @@ impl Renderer {
     }
 
     /// Controls whether PBR fragment shaders emit raw linear HDR radiance (`true`) for
-    /// [`EffectComposer`] post-processing instead of built-in LDR highlight rolloff (`false`).
+    /// [`crate::EffectComposer`] post-processing instead of built-in LDR highlight rolloff (`false`).
     pub fn set_hdr_output(&mut self, hdr_output: bool) {
         self.hdr_output = hdr_output;
     }
@@ -529,7 +531,7 @@ impl Renderer {
     }
 
     /// Rebuilds internal render pipelines in place when `formats` differs from [`Self::formats`]
-    /// (for example when switching between direct LDR output and an `Rgba16Float` [`EffectComposer`]),
+    /// (for example when switching between direct LDR output and an `Rgba16Float` [`crate::EffectComposer`]),
     /// preserving format-independent caches (`ibl_cache`, `shadow_atlas`, `shadow_pass`,
     /// `transmission_grab`, `video_vat_cache`, `textures`, and mesh geometry buffers).
     fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
@@ -2365,103 +2367,6 @@ impl Renderer {
     ) {
         let cmd = self.encode(device, queue, scene, camera, target);
         queue.submit([cmd]);
-    }
-
-    /// Renders `scene` into `composer.hdr_target()` in linear HDR mode (`hdr_output = true`),
-    /// stamps any visible [`Scene::outlined_nodes`] into `composer`'s silhouette mask, and
-    /// executes `composer`'s SSAO, bloom, tone-mapping, anti-aliasing, selection outline, and
-    /// enabled opt-in stages into `output_target` on `encoder`.
-    pub fn encode_with_composer(
-        &mut self,
-        composer: &mut EffectComposer,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        scene: &Scene,
-        camera: &Camera,
-        output_target: &OffscreenTarget,
-    ) {
-        self.encode_with_composer_and_custom_draws(
-            composer,
-            device,
-            queue,
-            encoder,
-            scene,
-            camera,
-            output_target,
-            |_, _| {},
-        );
-    }
-
-    /// Like [`Self::encode_with_composer`], invoking `custom_draws(renderer, &mut hdr_pass)` inside
-    /// `composer.hdr_target()` before HDR post-processing (SSAO, Bloom, ToneMapping, FXAA, and
-    /// selection outlines).
-    pub fn encode_with_composer_and_custom_draws(
-        &mut self,
-        composer: &mut EffectComposer,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        scene: &Scene,
-        camera: &Camera,
-        output_target: &OffscreenTarget,
-        custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
-    ) {
-        composer.ensure_size(device, output_target.width(), output_target.height());
-        let cfg = *composer.config();
-        let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
-        let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
-        composer.set_contact_shadow_light(postfx::contact_shadow_light(scene));
-        let depth_reader = composer.needs_scene_depth();
-        let prev_hdr = self.hdr_output;
-        self.hdr_output = true;
-        self.encode_into_with_custom_draws_inner(
-            device,
-            queue,
-            encoder,
-            scene,
-            camera,
-            composer.hdr_target(),
-            |r| ssao_active || depth_reader || (outline_enabled && r.has_outlined_draws()),
-            custom_draws,
-        );
-        self.hdr_output = prev_hdr;
-        self.encode_ssr_surface_if_needed(composer, device, queue, encoder, camera);
-
-        let stamped =
-            self.encode_outline_mask_if_needed(composer, device, queue, encoder, scene, camera);
-        let prev_outline = composer.config().outline.enabled;
-        if prev_outline && !stamped {
-            composer.config_mut().outline.enabled = false;
-        }
-        composer.encode_post(device, queue, encoder, camera, output_target);
-        composer.config_mut().outline.enabled = prev_outline;
-    }
-
-    /// One-call HDR post-processed render: renders `scene` through `composer` (SSAO + HDR Bloom +
-    /// Tone Mapping + FXAA) into `output_target` and submits to `queue`.
-    pub fn render_with_composer(
-        &mut self,
-        composer: &mut EffectComposer,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        camera: &Camera,
-        output_target: &OffscreenTarget,
-    ) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-scene-composer"),
-        });
-        self.encode_with_composer(
-            composer,
-            device,
-            queue,
-            &mut encoder,
-            scene,
-            camera,
-            output_target,
-        );
-        queue.submit([encoder.finish()]);
     }
 }
 

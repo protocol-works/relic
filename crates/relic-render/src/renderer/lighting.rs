@@ -6,6 +6,7 @@ use relic_core::{Camera, DirectionalLight, Frustum, Scene};
 use crate::irradiance_volume::{IrradianceVolumeCache, LitFrameBindings};
 use crate::light_clusters::{LightClusters, cullable_count};
 use crate::mesh::{GpuLight, MAX_LIGHTS, SceneLighting};
+use crate::post::LightShaftLights;
 use crate::shadow::{
     MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
     point_light_shadow_matrices, spot_shadow_matrix,
@@ -263,6 +264,7 @@ impl Renderer {
         }
         lighting.shadow_count = count as u32;
         self.shadow_count = count;
+        self.shaft_lights = LightShaftLights::from_lighting(&lighting);
 
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {

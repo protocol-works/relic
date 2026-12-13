@@ -28,7 +28,7 @@ flowchart LR
 | --- | --- | --- |
 | `relic-core` | The scene (`Scene`, `SceneGraph`, `SceneHost` / `Cx3d`), cameras, geometry, curves, fonts and text, materials, textures, lights, animation, raycasting and BVH, frustum culling, gizmos, and file formats (glTF, OBJ, PLY, splats, HDR, a small PNG codec) | depend on a GPU, windowing or UI crate |
 | `relic-physics` | `PhysicsWorld` (bodies, shapes, joints, queries), damped springs, `SpringCamera`, and the map, arcball and fly rigs | depend on a GPU crate, read a clock, or use global RNG: `dt` is always an argument |
-| `relic-image` | PNG, JPEG and KTX2 decoding into `Texture2D` | depend on a GPU crate |
+| `relic-image` | PNG, JPEG, KTX2 and WebP decoding into `Texture2D` | depend on a GPU crate |
 | `relic-render` | `GpuContext`, `Renderer`, the render passes, `EffectComposer`, `EmbeddedViewport` and `ViewportPool`, and behind `compute` the GPU particle and cloth systems | request optional `wgpu::Features` by default, use storage buffers in the default build, use push constants, or call backend-specific APIs |
 | `relic` | Re-exports and `prelude` | contain logic |
 | `relic-rune` | The Rune bridge: `RelicCompositor`, `Scene3d` / `Canvas3d` elements, viewport slots, anchor pins | be depended on by the crates above |
@@ -107,11 +107,16 @@ The frame then records four phases:
    particles.
 4. **Post-processing (optional).** `EffectComposer` takes the linear HDR frame through SSAO, bloom,
    exposure and tone mapping (ACES, AgX or Reinhard), FXAA, and selection outlines for
-   `Scene::outlined_nodes`. Four opt-in stages allocate nothing until enabled. Three rewrite the
+   `Scene::outlined_nodes`. Further opt-in stages allocate nothing until enabled. Four rewrite the
    HDR color between SSAO and bloom, in this order: contact shadows (which also fold SSAO into
-   the color so later stages reflect and defocus it), screen-space reflections, then depth of
-   field. SSR receivers come from a surface prepass of the opaque instanced meshes, drawn right
-   after the scene pass. The fourth, SMAA 1×, replaces FXAA on the tone-mapped image.
+   the color so later stages reflect and defocus it), screen-space reflections, light shafts,
+   then depth of field. SSR receivers come from a surface prepass of the opaque instanced
+   meshes, drawn right after the scene pass. Light shafts march view rays through a uniform haze
+   at half resolution and read the shadow atlas the scene pass was lit with, so they need a
+   directional or spot light that casts a shadow. The last stage, SMAA 1×, replaces FXAA on the
+   tone-mapped image. Film grain and a vignette are opt-in parts of the tone-mapping pass
+   itself. Grain depends only on pixel position and a seed the application sets, so it holds
+   still between frames and never asks for a redraw.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

@@ -8,9 +8,9 @@ file via `@AGENTS.md`; keep durable repository rules here.
 ```text
 crates/relic-core/      GPU- & UI-free core (`glam` only): keyed Scene, NodeMut, SceneHost/Cx3d, PBR/IBL, loaders, gizmos, BVH, curves/shapes/sweeps, TrueType fonts & 3D text
 crates/relic-physics/   GPU- & UI-free physics (`glam` + relic-core): deterministic PhysicsWorld, joints, queries, damped springs, SpringCamera, Map/Arcball/Fly camera rigs
-crates/relic-image/     GPU- & UI-free image decoding (`relic-core` + `png`, `zune-jpeg`): PNG/JPEG and opt-in `ktx2` into `Texture2D`
+crates/relic-image/     GPU- & UI-free image decoding (`relic-core` + `png`, `zune-jpeg`): PNG/JPEG and opt-in `ktx2` / `webp` into `Texture2D`
 crates/relic-render/    wgpu renderer (`Features::empty()` default + opt-in `compute`): Renderer, ViewportPool, EffectComposer, IBL/CSM passes
-crates/relic/           standalone facade + `relic::prelude::*` (no logic; opt-in `compute`, `image`, `ktx2`)
+crates/relic/           standalone facade + `relic::prelude::*` (no logic; opt-in `compute`, `image`, `ktx2`, `webp`)
 crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppExt, RelicCompositor, RelicElExt, Scene3d, Canvas3d, ViewportSlot
 examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics) + `feature` scene registry
 examples/demo|geometry|hello|hero/  standalone winit / headless wgpu binaries
@@ -96,7 +96,7 @@ Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).
 ## Definition of done
 
 - `./scripts/check.sh` (`just check`) passes with zero warnings across default, `--features compute`,
-  `image` / `ktx2`, and offline `relic-rune` + `rune-embed`.
+  `image` / `ktx2` / `webp`, and offline `relic-rune` + `rune-embed`.
 - Public items carry rustdoc (`missing_docs` is enabled) and behavior changes include intent-focused
   regression tests.
 - Visual, physics, or animation changes are verified headlessly (`--out` / `--snap`, using

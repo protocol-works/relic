@@ -3,6 +3,8 @@
 
 use super::bokeh::BokehConfig;
 use super::contact::ContactShadowConfig;
+use super::film::{FilmGrainConfig, VignetteConfig};
+use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
 
@@ -312,11 +314,17 @@ pub struct PostProcessConfig {
     pub contact_shadows: ContactShadowConfig,
     /// Screen-space reflections (`enabled = false` by default).
     pub ssr: SsrConfig,
+    /// Volumetric light shafts from shadow-casting lights (`enabled = false` by default).
+    pub light_shafts: LightShaftConfig,
     /// Physical depth-of-field bokeh (`enabled = false` by default).
     pub bokeh: BokehConfig,
     /// SMAA 1× morphological anti-aliasing (`enabled = false` by default; replaces FXAA when
     /// enabled).
     pub smaa: SmaaConfig,
+    /// Film grain added after tone mapping (`enabled = false` by default).
+    pub film_grain: FilmGrainConfig,
+    /// Vignette applied after tone mapping (`enabled = false` by default).
+    pub vignette: VignetteConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -350,8 +358,11 @@ impl PostProcessConfig {
             outline: OutlineConfig::disabled(),
             contact_shadows: ContactShadowConfig::disabled(),
             ssr: SsrConfig::disabled(),
+            light_shafts: LightShaftConfig::disabled(),
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
+            film_grain: FilmGrainConfig::disabled(),
+            vignette: VignetteConfig::disabled(),
         }
     }
 
@@ -451,6 +462,14 @@ impl PostProcessConfig {
         self
     }
 
+    /// Replaces the [`LightShaftConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_light_shafts(mut self, light_shafts: LightShaftConfig) -> Self {
+        self.light_shafts = light_shafts;
+        self
+    }
+
     /// Replaces the [`BokehConfig`].
     #[inline]
     #[must_use]
@@ -464,6 +483,22 @@ impl PostProcessConfig {
     #[must_use]
     pub const fn with_smaa(mut self, smaa: SmaaConfig) -> Self {
         self.smaa = smaa;
+        self
+    }
+
+    /// Replaces the [`FilmGrainConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_film_grain(mut self, film_grain: FilmGrainConfig) -> Self {
+        self.film_grain = film_grain;
+        self
+    }
+
+    /// Replaces the [`VignetteConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_vignette(mut self, vignette: VignetteConfig) -> Self {
+        self.vignette = vignette;
         self
     }
 }

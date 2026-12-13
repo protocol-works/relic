@@ -22,6 +22,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Fog`, `Sprite`, `SpriteEntry` and `PointsMaterial` gained a public `probe_light` field: code
   that builds them with a struct literal must set it.
 
+### Added — WebP Decoding (`relic-image` `webp` Feature)
+
+- Opt-in `webp` feature on `relic-image` (and on the `relic` facade): `decode_webp` /
+  `Texture2D::from_webp_bytes` read lossy and lossless **WebP** files, with or without alpha,
+  into sRGB RGBA8. `decode_image` and `image_decoder` recognize them by their magic bytes.
+- `ImageFormat::WebP` and `ImageError::WebP`. Without the feature a WebP file is still
+  recognized and reports `ImageError::Unsupported`.
+- `DecodeLimits` applies before anything is allocated, to the canvas and to the bitstream's own
+  frame size. Animations, truncated files, and files whose bitstream and canvas sizes differ are
+  refused.
+
+### Added — Volumetric Light Shafts
+
+- `LightShaftConfig` (`PostProcessConfig::with_light_shafts`): an opt-in `EffectComposer` stage
+  that marches view rays through a uniform haze and samples the shadow maps of directional
+  lights (single map or cascades) and, unless `with_spot_lights(false)`, spot lights, so light
+  passing an occluder with gaps forms visible beams. A light without a shadow forms none. The
+  march runs at half resolution with dithered steps and a depth-aware blur, compiles and
+  allocates only once enabled, and frees its targets when disabled.
+- `Renderer` feeds the stage each frame; a standalone composer calls
+  `EffectComposer::set_light_shaft_sources` with `LightShaftSources`.
+- `PostProcessConfig` has a new public field (`light_shafts`); code that builds the struct with
+  a literal needs it, `PostProcessConfig::new()` and the `with_*` builders do not.
+- `relic-render` example `light_shafts`: one hall with the stage off, on, and on without a
+  shadow. `bench_engine` times the 3-light PBR frame with light shafts on.
+- Feature scene `light-shafts` in `demo` and `rune-embed`: a colonnade with a sweeping sun.
+  `FeatureScene::light_shafts` lets a feature scene ask its host for the pass, and scene
+  shortcuts gain an eighth letter (`I`) for it.
+
 ### Changed — Instancing Scene Follows the Quality Preset
 
 - In `rune-embed` the `instancing` scene starts with 5k columns on the `Low` preset, 20k on
@@ -30,6 +59,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not reduce. A count picked in the scene's controls is kept.
 - `FeatureScene::set_detail` and `FeatureDeck::set_detail` tell a feature scene how much its
   host can afford (`Detail::Low`, `Balanced`, `High`).
+
+### Added — Film Grain & Vignette
+
+- `PostProcessConfig::with_film_grain(FilmGrainConfig)` adds monochrome grain to the tone-mapped
+  image, which hides banding in dark gradients. The grain is hashed from pixel position and
+  `FilmGrainConfig::seed`, so a headless render is repeatable and the grain holds still until
+  the application changes the seed. It is added after the anti-aliasing luma is taken, so FXAA
+  and SMAA do not mistake it for edges.
+- `PostProcessConfig::with_vignette(VignetteConfig)` darkens the image toward the frame edges
+  with a configurable intensity, start radius and falloff width.
+- Both are off by default and leave the output unchanged while off. `demo` takes `--film-grain`
+  and `--vignette`, and the `rune-embed` quality pane has a switch for each. The switches keep
+  the chosen preset. The grain there changes 24 times a second while the scene moves and holds
+  still at rest, so it never keeps an idle scene drawing.
 
 ### Added — Irradiance Volume
 

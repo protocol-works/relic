@@ -3,11 +3,14 @@
 //! dual-filter HDR bloom ([`BloomConfig`]), configurable display tone mapping ([`ToneMapping`]:
 //! `None`, `Reinhard`, `Aces`, `AgX`), and FXAA 3.11 perceptual-luma anti-aliasing.
 //!
-//! Four further stages are opt-in and lazy: screen-space contact shadows
-//! ([`ContactShadowConfig`]), Hi-Z screen-space reflections ([`SsrConfig`]), physical
-//! depth-of-field bokeh ([`BokehConfig`]), and SMAA 1× ([`SmaaConfig`]). Each compiles its
+//! Further stages are opt-in and lazy: screen-space contact shadows ([`ContactShadowConfig`]),
+//! Hi-Z screen-space reflections ([`SsrConfig`]), volumetric light shafts ([`LightShaftConfig`]),
+//! physical depth-of-field bokeh ([`BokehConfig`]), and SMAA 1× ([`SmaaConfig`]). Each compiles its
 //! pipelines and allocates its render targets only once enabled, and frees the targets as soon
 //! as it is disabled.
+//!
+//! Film grain ([`FilmGrainConfig`]) and a vignette ([`VignetteConfig`]) are opt-in parts of the
+//! tone-mapping composite and need no targets of their own.
 //!
 //! Requires only [`wgpu::Features::empty()`] and [`wgpu::Limits::downlevel_defaults()`], supporting
 //! both `1×` and `4×` MSAA HDR scene targets (`Rgba16Float` + `Depth32Float`).
@@ -28,10 +31,14 @@ use crate::texture::sampled_texture_entry;
 
 mod bokeh;
 mod chain;
+mod composite;
 mod config;
 mod contact;
+mod film;
+mod introspect;
 mod outline;
 mod shaders;
+mod shafts;
 mod smaa;
 mod ssr;
 mod ssr_surface;
@@ -41,10 +48,17 @@ mod stage;
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
+pub use film::{FilmGrainConfig, VignetteConfig};
+pub use shafts::{
+    LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
+    MAX_LIGHT_SHAFT_STEPS,
+};
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
 
+use composite::CompositeUniforms;
+use film::FILM_WGSL;
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{
     AO_RAW_FORMAT, BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL,
@@ -84,15 +98,6 @@ struct BloomPassUniforms {
     texel_threshold: [f32; 4],
     /// `[tent_radius, upsample_weight, 0.0, 0.0]`.
     params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct CompositeUniforms {
-    /// `[exposure, bloom_intensity, ssao_enabled, bloom_enabled]`.
-    params: [f32; 4],
-    /// `[tone_mapping_code, 0.0, 0.0, 0.0]`.
-    mode: [f32; 4],
 }
 
 #[repr(C)]
@@ -720,7 +725,7 @@ impl EffectComposer {
 
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-composite-shader"),
-            source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{FILM_WGSL}{COMPOSITE_WGSL}").into()),
         });
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-composite-bgl"),
@@ -1142,68 +1147,6 @@ impl EffectComposer {
     /// active.
     pub fn release_outline_attachments(&mut self) {
         self.attachments.outline = None;
-    }
-
-    /// Returns `true` if half-resolution SSAO attachments are currently allocated on the GPU.
-    #[inline]
-    pub fn has_ssao_attachments(&self) -> bool {
-        self.attachments.ssao.is_some()
-    }
-
-    /// Returns `true` if the HDR bloom mip pyramid is currently allocated on the GPU.
-    #[inline]
-    pub fn has_bloom_attachments(&self) -> bool {
-        self.attachments.bloom.is_some()
-    }
-
-    /// Returns `true` if the tone-mapped LDR intermediate read by FXAA or SMAA is currently
-    /// allocated on the GPU.
-    #[inline]
-    pub fn has_fxaa_attachments(&self) -> bool {
-        self.attachments.fxaa.is_some()
-    }
-
-    /// Returns `true` if the `R8Unorm` outline mask + depth textures are currently allocated.
-    #[inline]
-    pub fn has_outline_attachments(&self) -> bool {
-        self.attachments.outline.is_some()
-    }
-
-    /// Returns `true` if either `1×` or `4×` MSAA SSAO render pipelines have been compiled.
-    #[inline]
-    pub fn has_ssao_pipelines(&self) -> bool {
-        self.ssao_1x.get().is_some() || self.ssao_msaa.get().is_some()
-    }
-
-    /// Returns `true` if outline mask or overlay render pipelines have been compiled.
-    #[inline]
-    pub fn has_outline_pipelines(&self) -> bool {
-        self.outline_mask_pipeline.get().is_some()
-            || self.outline_1x.is_some()
-            || self.outline_msaa.is_some()
-    }
-
-    /// Estimated GPU memory in bytes of currently allocated optional post-processing attachments
-    /// (SSAO, Bloom, FXAA, Outline mask/depth, and the lazy contact-shadow, SSR, bokeh, and SMAA
-    /// targets, excluding the base [`Self::hdr_target`]).
-    pub fn estimated_post_attachment_bytes(&self) -> u64 {
-        let mut total = 0_u64;
-        if let Some(s) = &self.attachments.ssao {
-            total += u64::from(s.width) * u64::from(s.height) * 5;
-        }
-        if let Some(b) = &self.attachments.bloom {
-            for m in &b.bloom_mips {
-                total += u64::from(m.width) * u64::from(m.height) * 8;
-            }
-        }
-        if let Some(f) = &self.attachments.fxaa {
-            total += u64::from(f.width) * u64::from(f.height) * 4;
-        }
-        if let Some(o) = &self.attachments.outline {
-            // R8Unorm mask (1 Bpp) + Depth32Float (4 Bpp).
-            total += u64::from(o.width) * u64::from(o.height) * 5;
-        }
-        total + self.lazy.bytes()
     }
 
     /// Rebuilds the HDR scene target with `samples` (`1` or `4`) and returns the updated composer.
@@ -1667,24 +1610,12 @@ impl EffectComposer {
         };
         self.ensure_composite_pipeline(device, composite_dst_format);
 
-        let comp_u = CompositeUniforms {
-            params: [
-                self.config.exposure.max(0.0),
-                self.config.bloom.intensity.max(0.0),
-                if run_ssao && !self.lazy.ao_folded {
-                    1.0
-                } else {
-                    0.0
-                },
-                if run_bloom { 1.0 } else { 0.0 },
-            ],
-            mode: [
-                self.config.tone_mapping.code(),
-                if run_ldr { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
-            ],
-        };
+        let comp_u = CompositeUniforms::new(
+            &self.config,
+            run_ssao && !self.lazy.ao_folded,
+            run_bloom,
+            run_ldr,
+        );
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
         if let Some(comp_pipeline) = self.composite_pipelines.get(&composite_dst_format) {
@@ -1776,8 +1707,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<SsaoUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>(), 32);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 32);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<FxaaUniforms>(), 16);
         assert_eq!(std::mem::size_of::<FxaaUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<OutlineCameraUniforms>(), 64);

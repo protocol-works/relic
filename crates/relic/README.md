@@ -14,6 +14,7 @@ use relic::prelude::*;
 | `compute` | `GpuParticleSystem` and `GpuSpringCloth`, simulated in compute shaders |
 | `image` | PNG and JPEG decoding into `Texture2D` ([`relic-image`](../relic-image), as `relic::image`) |
 | `ktx2` | KTX2 texture containers; implies `image` |
+| `webp` | WebP files, lossy and lossless; implies `image` |
 
 Building a [Rune](https://github.com/anomalyco/rune) app? Use
 [`relic-rune`](../relic-rune/README.md), which drives everything below for you.
