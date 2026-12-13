@@ -142,6 +142,43 @@ fn vs_main(v: VertIn) -> VertOut {
 }
 "#;
 
+/// The alpha test of the lit fragment stage: fragments below the cutoff are discarded whole.
+const CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+    let alpha_cutoff = in.cutoff_thickness.x;
+    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
+        discard;
+    }"#;
+
+/// The alpha test of a pipeline with alpha-to-coverage (see
+/// [`super::MeshPipelineKey::with_alpha_to_coverage`]): the alpha is sharpened to one pixel
+/// around the cutoff and returned, so the pipeline covers that share of the pixel's samples.
+const CUTOUT_COVERAGE_WGSL: &str = r#"    let alpha_cutoff = in.cutoff_thickness.x;
+    let alpha = coverage_alpha(
+        clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0), alpha_cutoff, duv1, duv2,
+    );
+    if alpha_cutoff > 0.0 && alpha <= 0.0 {
+        discard;
+    }"#;
+
+/// Helper of [`CUTOUT_COVERAGE_WGSL`].
+const COVERAGE_ALPHA_WGSL: &str = r#"
+// Alpha `a` of a cutout as the share of the pixel inside its edge.
+//
+// A mip level averages alpha, so less of a small-featured texture stays above the cutoff the
+// further away it is drawn; the alpha is raised with the level sampled to keep its coverage.
+// It is then rescaled so that it crosses the cutoff over the width of one pixel.
+fn coverage_alpha(a: f32, cutoff: f32, duv1: vec2<f32>, duv2: vec2<f32>) -> f32 {
+    if cutoff <= 0.0 {
+        return a;
+    }
+    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
+    let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
+    let kept = a * (1.0 + 0.25 * mip);
+    return clamp((kept - cutoff) / max(fwidth(kept), 1e-4) + 0.5, 0.0, 1.0);
+}
+"#;
+
 /// Fragment stage up to the light loop, which [`mesh_fragment_wgsl`] splices in.
 const MESH_FRAGMENT_HEAD_WGSL: &str = r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
@@ -485,11 +522,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let duv2 = dpdy(in.uv);
 
     let albedo = in.color_metallic.rgb * albedo_sample.rgb;
-    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let alpha_cutoff = in.cutoff_thickness.x;
-    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
-        discard;
-    }
+/*CUTOUT*/
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
@@ -847,18 +880,27 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
 "#;
 
 /// The lit fragment stage shared by [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
-pub(crate) fn mesh_fragment_wgsl() -> String {
+///
+/// With `coverage` its alpha test feeds alpha-to-coverage instead of discarding at the cutoff.
+pub(crate) fn mesh_fragment_wgsl(coverage: bool) -> String {
+    let (cutout, helpers) = if coverage {
+        (CUTOUT_COVERAGE_WGSL, COVERAGE_ALPHA_WGSL)
+    } else {
+        (CUTOUT_DISCARD_WGSL, "")
+    };
     format!(
-        "{MESH_FRAGMENT_HEAD_WGSL}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
+        "{}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}{helpers}",
+        MESH_FRAGMENT_HEAD_WGSL.replace("/*CUTOUT*/", cutout),
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL),
         lit_irradiance_volume_wgsl()
     )
 }
 
-pub(crate) fn build_mesh_wgsl() -> String {
+/// The lit mesh shader module; see [`mesh_fragment_wgsl`] for `coverage`.
+pub(crate) fn build_mesh_wgsl(coverage: bool) -> String {
     format!(
         "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
-        mesh_fragment_wgsl()
+        mesh_fragment_wgsl(coverage)
     )
 }
 
@@ -875,7 +917,7 @@ mod tests {
     /// its constant there makes baked light disagree with runtime light.
     #[test]
     fn lit_shader_scales_lights_by_the_constants_the_baker_uses() {
-        let source = build_mesh_wgsl();
+        let source = build_mesh_wgsl(false);
         let [r, g, b] = RUNTIME_DIRECTIONAL_TINT.to_array();
         let scale = RUNTIME_DIRECT_LIGHT_SCALE;
         for term in [

@@ -59,6 +59,9 @@ pub struct MeshPipelineKey {
     pub depth_write: bool,
     /// When `true`, disables backface culling (`cull_mode: None`) and flips back-facing normals.
     pub double_sided: bool,
+    /// When `true`, alpha-cutout edges become multisample coverage instead of a hard discard
+    /// (see [`Self::with_alpha_to_coverage`]).
+    pub alpha_to_coverage: bool,
 }
 
 impl Default for MeshPipelineKey {
@@ -73,6 +76,7 @@ impl MeshPipelineKey {
         blend: GpuBlendMode::Opaque,
         depth_write: true,
         double_sided: false,
+        alpha_to_coverage: false,
     };
 
     /// Standard translucent alpha-blended (`depth_write: false`, backface-culled) pipeline key.
@@ -80,6 +84,7 @@ impl MeshPipelineKey {
         blend: GpuBlendMode::Alpha,
         depth_write: false,
         double_sided: false,
+        alpha_to_coverage: false,
     };
 
     /// Standard additive glow (`depth_write: false`, backface-culled) pipeline key.
@@ -87,6 +92,7 @@ impl MeshPipelineKey {
         blend: GpuBlendMode::Additive,
         depth_write: false,
         double_sided: false,
+        alpha_to_coverage: false,
     };
 
     /// Constructs a pipeline key from explicit `(blend, depth_write, double_sided)` flags.
@@ -96,7 +102,28 @@ impl MeshPipelineKey {
             blend,
             depth_write,
             double_sided,
+            alpha_to_coverage: false,
         }
+    }
+
+    /// Draws alpha-cutout edges as multisample coverage: the lit mesh shader sharpens the
+    /// alpha around the instance's cutoff and the pipeline enables alpha-to-coverage, so the
+    /// target's resolve anti-aliases the edge.
+    ///
+    /// [`super::InstancedMeshPass`] honours it on opaque pipelines whose target is
+    /// multisampled and falls back to the hard discard elsewhere; the skinned, vertex-animated
+    /// and custom-shader passes ignore it.
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_to_coverage(mut self, alpha_to_coverage: bool) -> Self {
+        self.alpha_to_coverage = alpha_to_coverage;
+        self
+    }
+
+    /// Whether a target with `samples` samples per pixel draws this key with coverage edges.
+    #[inline]
+    pub(crate) const fn covers(self, samples: u32) -> bool {
+        self.alpha_to_coverage && samples > 1 && matches!(self.blend, GpuBlendMode::Opaque)
     }
 
     pub(crate) const fn index(self) -> usize {
@@ -115,6 +142,7 @@ impl MeshPipelineKey {
             blend,
             depth_write: dw_i == 0,
             double_sided: ds_i == 1,
+            alpha_to_coverage: false,
         }
     }
 }

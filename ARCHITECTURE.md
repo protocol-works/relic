@@ -133,6 +133,9 @@ Each instance carries its transform and material parameters. The fragment shader
   ambient-cube probes stored in a 2D atlas. Fog, sprites, points and particles that opt in take
   the volume's light averaged over all directions.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
+- **Cutouts:** fragments below a material's alpha cutoff are discarded. A material that opts in
+  writes the alpha, sharpened to one pixel around the cutoff, as multisample coverage instead,
+  so the resolve anti-aliases the edge.
 - **Shadows:** 3×3 hardware PCF across every shadow slot.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then
   distance fog.

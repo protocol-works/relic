@@ -288,6 +288,14 @@ impl TargetFormats {
         }
     }
 
+    /// [`Self::multisample`] for a pipeline whose fragment alpha selects the samples it covers.
+    pub(crate) fn coverage_multisample(&self) -> wgpu::MultisampleState {
+        wgpu::MultisampleState {
+            alpha_to_coverage_enabled: true,
+            ..self.multisample()
+        }
+    }
+
     pub(crate) fn depth_state(
         &self,
         write: bool,

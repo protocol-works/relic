@@ -11,6 +11,7 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::texture::TextureId;
 
 mod physical_ext;
+mod thin_ext;
 
 /// Surface blending mode for materials, sprites, lines, and point clouds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -84,6 +85,9 @@ pub struct StandardMaterial {
     pub ao_intensity: f32,
     /// Alpha-mask cutout threshold (`0.0` = disabled; when `> 0.0`, fragments with `alpha < alpha_cutoff` are discarded in opaque and shadow passes).
     pub alpha_cutoff: f32,
+    /// Smooths the edges of an alpha cutout with multisample coverage instead of a hard discard
+    /// (default `false`; see [`Self::with_alpha_to_coverage`]).
+    pub alpha_to_coverage: bool,
     /// **Linear** RGB colour white light takes on after travelling [`Self::attenuation_distance`]
     /// through a transmissive volume (default `[1.0, 1.0, 1.0]` = no absorption).
     pub attenuation_color: [f32; 3],
@@ -157,6 +161,7 @@ impl StandardMaterial {
             ao_map: None,
             ao_intensity: 1.0,
             alpha_cutoff: 0.0,
+            alpha_to_coverage: false,
             attenuation_color: [1.0, 1.0, 1.0],
             attenuation_distance: f32::INFINITY,
             anisotropy: 0.0,

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Smooth Cutout Edges
+
+- `StandardMaterial::with_alpha_to_coverage(true)` anti-aliases the edges of an alpha cutout
+  (`with_alpha_cutoff`): on a multisampled target the lit mesh shader sharpens the alpha to one
+  pixel around the cutoff and writes it as coverage, and compensates the alpha a distant
+  texture loses to its mips, so foliage cards are smooth up close and keep their density far
+  away. It is off by default, costs nothing when off, and falls back to the hard discard on a
+  single-sample target. Shadows keep the cutoff. Covers `Mesh`, `InstancedMesh` and
+  `BatchedMesh`; skinned and vertex-animated meshes keep the discard.
+- `MeshPipelineKey::with_alpha_to_coverage` for code that drives `InstancedMeshPass` itself.
+  `MeshPipelineKey` and `StandardMaterial` gained a public `alpha_to_coverage` field, which
+  breaks struct-literal construction of either.
+- `relic-render` example `cutout_edges`: one foliage scene with the discard and with coverage.
+
 ### Added — CPU Lightmap Baker
 
 - `bake_scene_lightmaps` (`relic-core`, no GPU): path-traces a scene's lights, sky, emissive

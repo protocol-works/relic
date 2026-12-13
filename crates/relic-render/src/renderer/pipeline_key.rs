@@ -5,7 +5,8 @@ use relic_core::{BlendMode, ShaderMaterial, StandardMaterial};
 use crate::line::LineBlend;
 use crate::mesh::{GpuBlendMode, MeshPipelineKey};
 
-/// The lit pipeline of `material`: its blend, depth writing and culling.
+/// The lit pipeline of `material`: its blend, depth writing and culling, with coverage edges
+/// when it is a cutout that asked for them.
 pub(super) fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
     let blend = match material.blend_mode {
         BlendMode::Additive => GpuBlendMode::Additive,
@@ -14,6 +15,7 @@ pub(super) fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey 
         BlendMode::Opaque => GpuBlendMode::Opaque,
     };
     MeshPipelineKey::new(blend, material.depth_write, material.double_sided)
+        .with_alpha_to_coverage(material.uses_alpha_to_coverage())
 }
 
 pub(super) fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
@@ -56,5 +58,20 @@ mod tests {
         );
         let shader = shader_pipeline_key(&ShaderMaterial::from_fragment("").transparent());
         assert_eq!(shader, MeshPipelineKey::ALPHA);
+    }
+
+    #[test]
+    fn only_an_opaque_cutout_that_asks_for_it_gets_coverage_edges() {
+        let leaf = StandardMaterial::default().with_alpha_cutoff(0.5);
+        assert_eq!(mesh_pipeline_key(&leaf), MeshPipelineKey::OPAQUE);
+        let smooth = mesh_pipeline_key(&leaf.with_alpha_to_coverage(true));
+        assert!(smooth.alpha_to_coverage);
+        // Coverage needs samples to cover: a single-sample target keeps the hard discard.
+        assert!(smooth.covers(4));
+        assert!(!smooth.covers(1));
+        let solid = StandardMaterial::default().with_alpha_to_coverage(true);
+        assert_eq!(mesh_pipeline_key(&solid), MeshPipelineKey::OPAQUE);
+        let blended = MeshPipelineKey::ALPHA.with_alpha_to_coverage(true);
+        assert!(!blended.covers(4));
     }
 }
