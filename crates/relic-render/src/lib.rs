@@ -110,7 +110,10 @@ pub use post::{
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
-pub use shader_pass::{RelicModel, RelicScene, SHADER_PRELUDE_WGSL, ShaderDrawCall, ShaderPass};
+pub use shader_pass::{
+    RelicModel, RelicScene, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, ShaderDrawCall,
+    ShaderPass,
+};
 pub use shadow::{
     DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
     ShadowPass, ShadowTile, csm_directional_matrices, directional_shadow_matrix,

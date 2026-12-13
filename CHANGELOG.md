@@ -7,18 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added — Probe Light on Fog, Sprites and Points
+### Added — Probe Light on Fog, Sprites, Points and GPU Particles
 
 - `Fog::with_probe_light`, `Sprite::with_probe_light` and `PointsMaterial::with_probe_light`
   opt in to the light of the scene's `IrradianceVolume`. The fog colour, or the sprite's or
   particle's own colour, is multiplied by the light of the probes around it, averaged over all
   directions, so fog and smoke are dark in shadow and take the colour of nearby surfaces. All
   three are off by default and unchanged without a volume.
-- Probe-lit fog covers meshes, sprites and points. Lines, ribbons, reflectors and custom shader
-  materials still fade to the plain fog colour, and `GpuParticleSystem` does not read the volume.
+- Probe-lit fog covers meshes, sprites, points, lines and reflectors. Ribbons draw no fog.
+- Fragment-only custom shaders gained `relic_fog_color(world_pos)`, the fog colour as the
+  built-in materials draw it, and `relic_probe_light(world_pos, normal)` and
+  `relic_probe_ambient(world_pos)`, which read the volume (`SHADER_PROBE_LIGHT_WGSL`). These,
+  and the names `probe`, `probe_sampler`, `probe_tint`, `ProbeLight`, `ProbeTint` and
+  `irradiance_volume_*`, are now taken in a fragment-only shader. `ShaderPass` pipelines have a
+  third bind group for the probes.
+- `GpuParticleParams::with_probe_light` lights compute particles by the volume given to
+  `GpuParticleSystem::set_irradiance_volume`. `GpuParticleParams` gained a public `probe_light`
+  field.
 - `IrradianceVolume::sample_ambient` and `AmbientCube::mean` read the same direction-less light
   on the CPU.
-- The `lightmap` example gained two rows: fog, dust and smoke without and with probe light.
+- The `lightmap` example gained two rows: fog over a floor grid and a mirror, dust and smoke,
+  without and with probe light.
 - `Fog`, `Sprite`, `SpriteEntry` and `PointsMaterial` gained a public `probe_light` field: code
   that builds them with a struct literal must set it.
 

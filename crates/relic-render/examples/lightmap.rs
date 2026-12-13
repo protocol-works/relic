@@ -11,8 +11,9 @@
 //!    that move: they have no lightmap, so they stay black;
 //! 3. the same, plus an irradiance volume baked by the same ray caster. Each moving sphere now
 //!    receives the light of the probes around it, including the one in the large sphere's shadow;
-//! 4. the same, plus distance fog, two clouds of dust and two plumes of smoke that ignore the
-//!    volume: the fog is one flat colour and the dust and smoke in the shadows glow;
+//! 4. the same, plus distance fog over a floor grid and a mirror, two clouds of dust and two
+//!    plumes of smoke, all ignoring the volume: the fog is one flat colour and the dust and
+//!    smoke in the shadows glow;
 //! 5. the same, with the fog, the dust and the smoke taking the light of the probes.
 //!
 //! ```bash
@@ -29,9 +30,9 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::math::hash;
 use relic_core::{
     Aabb, AmbientCube, AmbientLight, DirectionalLight, Fog, Geometry, IrradianceVolume, Lightmap,
-    Mesh, PerspectiveCamera, PlaneGeometry, Points, PointsMaterial, Ray, Scene, Skeleton,
-    SkinnedMesh, SphereGeometry, Sprite, StandardMaterial, Texture2D, TextureWrap, Transform,
-    VatMesh, VatSource, pack_vat_position_texture,
+    LineSegments, Mesh, PerspectiveCamera, PlaneGeometry, Points, PointsMaterial, Ray, Reflector,
+    Scene, Skeleton, SkinnedMesh, SphereGeometry, Sprite, StandardMaterial, Texture2D, TextureWrap,
+    Transform, VatMesh, VatSource, pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -90,6 +91,12 @@ const DUST_PER_CLOUD: i32 = 260;
 const SMOKE_PLUMES: [Vec3; 2] = [Vec3::new(-0.5, 0.4, -3.7), Vec3::new(3.7, 0.4, 1.0)];
 const SMOKE_PUFFS: i32 = 7;
 const FOG_COLOR: [f32; 3] = [0.5, 0.56, 0.66];
+/// Half-extent in cells, and height, of the floor grid drawn in the fog.
+const GRID_HALF: i32 = 4;
+const GRID_Y: f32 = 0.02;
+/// The mirror lying on the floor in the fog.
+const MIRROR_CENTER: Vec3 = Vec3::new(-1.7, 0.03, 1.9);
+const MIRROR_SIZE: f32 = 1.7;
 
 /// One mesh of the room and the surface point behind each of its lightmap UVs.
 struct Part {
@@ -282,6 +289,18 @@ fn with_haze(mut room: Scene, probe_light: bool) -> Scene {
             .with_probe_light(probe_light);
         room.add_points(Points::new(positions, material));
     }
+    // A floor grid and a mirror: lines and reflectors fade into the same fog as the meshes.
+    let grid: Vec<[Vec3; 2]> = (-GRID_HALF..=GRID_HALF)
+        .flat_map(|i| {
+            let (at, half) = (i as f32, GRID_HALF as f32);
+            [
+                [Vec3::new(at, GRID_Y, -half), Vec3::new(at, GRID_Y, half)],
+                [Vec3::new(-half, GRID_Y, at), Vec3::new(half, GRID_Y, at)],
+            ]
+        })
+        .collect();
+    room.add_lines(LineSegments::new(&grid, [0.02, 0.02, 0.025, 1.0]));
+    room.add_reflector(Reflector::new(MIRROR_SIZE, MIRROR_SIZE).with_position(MIRROR_CENTER));
     let puff = room.add_texture(puff_texture());
     for (plume, foot) in SMOKE_PLUMES.into_iter().enumerate() {
         for i in 0..SMOKE_PUFFS {

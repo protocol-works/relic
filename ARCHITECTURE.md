@@ -146,12 +146,15 @@ Each instance carries its transform and material parameters. The fragment shader
 - **Baked light:** the mesh's `Lightmap`, or without one the scene's `IrradianceVolume`. Its
   ambient-cube probes sit in a 2D atlas of `Z` slices: the sampler blends along `X` and `Y`,
   and the shader blends the two nearest slices and the three faces the normal leans toward.
-- **Probe light without a normal:** fog, sprites and points that opt in are multiplied by the
-  mean of a probe's six faces. Lit mesh shaders read it per fragment for the fog colour. The
-  sprite and point passes read it once per billboard, at its centre, through their own small
-  bind group, with one bind group for draws the probes light and one for draws they do not, so
-  instances carry no flag. Only a second variant of their pipelines declares that group: draws
-  that use no probe light run the plain shader.
+- **Probe light without a normal:** fog, sprites, points and compute particles that opt in are
+  multiplied by the mean of a probe's six faces. Lit mesh shaders read it per fragment for the
+  fog colour. Every other pass reads the atlas through a small bind group of its own, with one
+  bind group for draws the probes light and one for draws they do not, so instances carry no
+  flag. The sprite, point and particle passes read it once per billboard, at its centre, and
+  the line pass at each end of a segment; only a second variant of their pipelines declares
+  the group, so draws that use no probe light run the plain shader. The mirror and
+  custom-shader passes read it per fragment. `GpuParticleSystem` is drawn by the application,
+  so it uploads its own copy of the volume it is given.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
 - **Shadows:** 3×3 hardware PCF across every shadow slot.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then

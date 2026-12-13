@@ -17,7 +17,7 @@ use crate::mesh::SharedMeshResources;
 
 mod probe_group;
 
-pub(crate) use probe_group::{ProbeLightGroup, billboard_wgsl};
+pub(crate) use probe_group::{ProbeLightGroup, ProbeShader, probe_light_wgsl, probe_variant_wgsl};
 
 /// Binding of the probe atlas in the scene bind group (`@group(0)`).
 pub(crate) const IRRADIANCE_VOLUME_BINDING: u32 = 10;

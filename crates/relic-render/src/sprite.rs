@@ -12,7 +12,9 @@ use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
-use crate::irradiance_volume::{IrradianceVolumeBinding, ProbeLightGroup, billboard_wgsl};
+use crate::irradiance_volume::{
+    IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
+};
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
@@ -180,6 +182,9 @@ impl SpriteUniforms {
     }
 }
 
+/// Where the probe variant of the shader reads the scene's probes.
+const PROBE_SHADER: ProbeShader = ProbeShader::billboard(4);
+
 const QUAD_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
 const SPRITE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
@@ -312,7 +317,9 @@ impl SpritePass {
         let shaders = [false, true].map(|probe| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-sprite-shader"),
-                source: wgpu::ShaderSource::Wgsl(billboard_wgsl(SPRITE_WGSL, probe, 4).into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER).into(),
+                ),
             })
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -340,7 +347,7 @@ impl SpritePass {
                 },
             ],
         });
-        let probe_light = ProbeLightGroup::new(device);
+        let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::VERTEX);
         let pipeline_layouts = [None, Some(probe_light.layout())].map(|probe_bgl| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("relic-sprite-pl"),
@@ -607,7 +614,8 @@ impl SpritePass {
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         pass.set_bind_group(1, tex_bg, &[]);
         if probe {
-            self.probe_light.bind_for_draw(pass, probe_lit);
+            self.probe_light
+                .bind_for_draw(pass, PROBE_SHADER.group, probe_lit);
         }
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
