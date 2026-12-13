@@ -7,6 +7,7 @@
 //! pooled at `@group(2)`) stay strictly within the `16 KiB` portable uniform-buffer limit with zero
 //! storage buffers.
 
+mod lightmap;
 mod shaders;
 mod shadow_shader;
 
@@ -168,7 +169,7 @@ fn quantize_weights_unorm16(weights: [f32; 4]) -> [u16; 4] {
 }
 
 /// Per-skinned-mesh GPU uniform block holding [`MAX_GPU_JOINTS`] `4 × 4` joint matrices and PBR
-/// surface parameters (4,240 bytes, 16-byte aligned, well below WebGPU's `16,384`-byte limit).
+/// surface parameters (4,256 bytes, 16-byte aligned, well below WebGPU's `16,384`-byte limit).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct SkinnedDrawUniforms {
@@ -196,6 +197,9 @@ pub struct SkinnedDrawUniforms {
     /// `xy` = `anisotropy × (cos, sin)` of the anisotropy rotation, `z` = thin-film index of
     /// refraction, `w` = thin-film thickness in nanometres (default `[0.0, 0.0, 1.3, 400.0]`).
     pub aniso_film: [f32; 4],
+    /// Lightmap UV transform `[scale_u, scale_v, offset_u, offset_v]` (default
+    /// `[1.0, 1.0, 0.0, 0.0]`).
+    pub lightmap_transform: [f32; 4],
 }
 
 impl Default for SkinnedDrawUniforms {
@@ -225,6 +229,7 @@ impl SkinnedDrawUniforms {
             extra_params: [1.0, 0.0, 0.5, 0.0],
             volume_iridescence: [0.0; 4],
             aniso_film: [0.0, 0.0, 1.3, 400.0],
+            lightmap_transform: [1.0, 1.0, 0.0, 0.0],
         }
     }
 
@@ -529,6 +534,9 @@ struct CachedSkinnedMesh {
     vertex_capacity: usize,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    /// Lightmap UV stream, present once [`SkinnedMeshPass::ensure_lightmap_uvs`] was called
+    /// for this mesh.
+    lightmap_uv_buf: Option<wgpu::Buffer>,
 }
 
 #[derive(Debug)]
@@ -733,7 +741,7 @@ impl SkinnedMeshPass {
     fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
         self.pipelines[key.index()].get_or_init(|| {
             let shader = self.pbr_shader();
-            let buffers = Self::vertex_buffers();
+            let buffers = lightmap::lit_vertex_buffers();
             let compare = if key.depth_write {
                 wgpu::CompareFunction::Less
             } else {
@@ -860,7 +868,8 @@ impl SkinnedMeshPass {
     }
 
     /// Uploads or replaces the GPU vertex (`VERTEX | COPY_DST`) and `u16` index buffers for
-    /// `mesh_id`.
+    /// `mesh_id`. A replaced mesh loses its lightmap UV stream: call
+    /// [`Self::ensure_lightmap_uvs`] again if it is lightmapped.
     pub fn upload_mesh(
         &mut self,
         device: &wgpu::Device,
@@ -903,6 +912,7 @@ impl SkinnedMeshPass {
                 vertex_capacity: safe_verts.len(),
                 index_buf,
                 index_count: indices.len() as u32,
+                lightmap_uv_buf: None,
             },
         );
     }
@@ -1244,6 +1254,9 @@ impl SkinnedMeshPass {
             pass.set_bind_group(1, mat_bg, &[]);
             pass.set_bind_group(2, &self.draw_pool[item.pool_slot].bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+            let lightmap_uvs = mesh.lightmap_uv_buf.as_ref();
+            let lightmap_uvs = lightmap_uvs.unwrap_or_else(|| self.shared.no_lightmap_uvs());
+            pass.set_vertex_buffer(1, lightmap_uvs.slice(..));
             pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
         }
@@ -1361,7 +1374,7 @@ mod tests {
         assert_eq!(MAX_GPU_JOINTS, 64);
         assert_eq!(std::mem::size_of::<GpuSkinVertex>(), 48);
         assert_eq!(std::mem::size_of::<GpuSkinVertex>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SkinnedDrawUniforms>(), 4240);
+        assert_eq!(std::mem::size_of::<SkinnedDrawUniforms>(), 4256);
         assert_eq!(std::mem::size_of::<SkinnedDrawUniforms>() % 16, 0);
         assert!(std::mem::size_of::<SkinnedDrawUniforms>() <= 16_384);
         assert_eq!(std::mem::size_of::<SkinnedShadowLightUniforms>(), 64);

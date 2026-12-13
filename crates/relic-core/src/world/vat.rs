@@ -8,6 +8,7 @@ use glam::{Quat, Vec3};
 
 use crate::geometry::MeshData;
 use crate::geometry_video::{GeometryVideo, control_grid_mesh_data, unpack_vat_position_texture};
+use crate::lightmap::Lightmap;
 use crate::material::StandardMaterial;
 use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
@@ -159,6 +160,12 @@ pub struct VatMesh {
     pub frustum_culled: bool,
     /// Whether this surface stamps into post-processing selection outlines (default `false`).
     pub outlined: bool,
+    /// Baked light this surface receives (see [`Lightmap`]).
+    pub lightmap: Option<Lightmap>,
+    /// Second UV set addressing the [`Lightmap`]: one entry per control point, row by row, or
+    /// empty when the surface has none (the lightmap is then read through the grid's own
+    /// `0.0..=1.0` UVs).
+    pub lightmap_uvs: Arc<[[f32; 2]]>,
 }
 
 impl VatMesh {
@@ -176,6 +183,8 @@ impl VatMesh {
             receive_shadow: true,
             frustum_culled: true,
             outlined: false,
+            lightmap: None,
+            lightmap_uvs: Arc::from([]),
         }
     }
 
@@ -305,6 +314,29 @@ impl VatMesh {
         self.outlined = outlined;
         self
     }
+
+    /// Lights this surface with the baked `lightmap`. The bake follows the surface as it
+    /// animates, so it suits light that stays valid in every frame.
+    #[must_use]
+    pub fn with_lightmap(mut self, lightmap: Lightmap) -> Self {
+        self.lightmap = Some(lightmap);
+        self
+    }
+
+    /// Gives the surface a second UV set for a [`Lightmap`]: one entry per control point of
+    /// the source grid, row by row. Between control points the UVs are interpolated linearly.
+    ///
+    /// A set whose length is not `cols × rows` of the source is ignored, and the surface reads
+    /// its lightmap through the grid's own UVs.
+    ///
+    /// The set is meant to stay as it is: the renderer uploads it once and keeps the upload for
+    /// as long as the same set is drawn, so replacing it every frame uploads a new buffer every
+    /// frame. Surfaces that are given clones of one `VatMesh` share the set and its upload.
+    #[must_use]
+    pub fn with_lightmap_uvs(mut self, uvs: Vec<[f32; 2]>) -> Self {
+        self.lightmap_uvs = Arc::from(uvs);
+        self
+    }
 }
 
 /// Stored [`VatMesh`] attachment for a node in [`crate::Scene`].
@@ -330,6 +362,11 @@ pub struct VatMeshEntry {
     pub frustum_culled: bool,
     /// Whether this surface stamps into post-processing selection outlines.
     pub outlined: bool,
+    /// Baked light this surface receives (see [`Lightmap`]).
+    pub lightmap: Option<Lightmap>,
+    /// Second UV set addressing the [`Lightmap`], one entry per control point (see
+    /// [`VatMesh::with_lightmap_uvs`]).
+    pub lightmap_uvs: Arc<[[f32; 2]]>,
 }
 
 impl VatMeshEntry {
@@ -337,6 +374,40 @@ impl VatMeshEntry {
     #[inline]
     pub fn is_double_sided(&self) -> bool {
         self.double_sided || self.material.double_sided
+    }
+
+    /// Whether [`Self::lightmap_uvs`] holds one entry per control point of the source grid.
+    #[inline]
+    pub fn has_lightmap_uvs(&self) -> bool {
+        let points = self.source.cols().max(2) as usize * self.source.rows().max(2) as usize;
+        self.lightmap_uvs.len() == points
+    }
+
+    /// The second UV set at the resolution the surface is drawn at: one UV per vertex of the
+    /// `((cols - 1) × subdivision + 1) × ((rows - 1) × subdivision + 1)` grid, row by row,
+    /// interpolated linearly between control points. `None` without a valid second UV set.
+    pub fn subdivided_lightmap_uvs(&self) -> Option<Vec<[f32; 2]>> {
+        if !self.has_lightmap_uvs() {
+            return None;
+        }
+        let cols = self.source.cols().max(2) as usize;
+        let rows = self.source.rows().max(2) as usize;
+        let step = self.subdivision.clamp(1, 4) as usize;
+        let (sub_cols, sub_rows) = ((cols - 1) * step + 1, (rows - 1) * step + 1);
+        let at = |c: usize, r: usize| glam::Vec2::from(self.lightmap_uvs[r * cols + c]);
+        let mut out = Vec::with_capacity(sub_cols * sub_rows);
+        for r in 0..sub_rows {
+            let r0 = (r / step).min(rows - 2);
+            let tr = (r - r0 * step) as f32 / step as f32;
+            for c in 0..sub_cols {
+                let c0 = (c / step).min(cols - 2);
+                let tc = (c - c0 * step) as f32 / step as f32;
+                let top = at(c0, r0).lerp(at(c0 + 1, r0), tc);
+                let bottom = at(c0, r0 + 1).lerp(at(c0 + 1, r0 + 1), tc);
+                out.push(top.lerp(bottom, tr).to_array());
+            }
+        }
+        Some(out)
     }
 
     /// Local-space [`Aabb`] of the VAT surface.

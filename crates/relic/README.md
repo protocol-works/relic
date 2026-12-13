@@ -129,7 +129,7 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `Reflector` | `scene.add_reflector(Reflector::new(width, depth))` |
 | `ShadowMaterial` | `Mesh::shadow_catcher(geometry, ShadowMaterial::new())` |
 | `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
-| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))`, read through `MeshData::with_lightmap_uvs` or a glTF `TEXCOORD_1` set |
+| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))` on a `Mesh`, `SkinnedMesh` or `VatMesh`, read through `MeshData::with_lightmap_uvs`, a glTF `TEXCOORD_1` set or `VatMesh::with_lightmap_uvs` |
 | `InstancedMesh` | `scene.add_instanced_mesh(InstancedMesh::new(geometry, material, count))`, then `set_matrix_at` / `set_color_at`; `hit.instance_id` names the picked instance |
 | `BatchedMesh` | `scene.add_batched_mesh(BatchedMesh::from_geometries(geometries, material))`, then `add_instance(geometry_id, matrix)`; `geometry_id_at(hit.instance_id)` names the picked geometry |
 | `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |

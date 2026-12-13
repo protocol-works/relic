@@ -1,6 +1,8 @@
 //! Zero-compute [`VatMeshPass`] collection, [`GeometryVideo`] GPU texture LRU/in-place cache,
 //! instanced batch coalescing, shadow-slot frustum assignment, and draw helpers for [`Renderer`].
 
+mod lightmap;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ use crate::mesh::{InstanceData, MeshPipelineKey};
 use crate::shadow::MAX_SHADOW_MAPS;
 use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
 use crate::vat::{VatCarrierKey, VatMeshPass, VatUniforms};
+
+pub(super) use lightmap::VatLightmapUvs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct VideoVatCacheKey {
@@ -255,6 +259,8 @@ pub(super) fn push_outline_vat_draw(
     carrier: VatCarrierKey,
     inst_idx: u32,
 ) {
+    // An outline reads no lightmap, so sheets that differ only in their UV stream share a draw.
+    let carrier = carrier.grid();
     match list.last_mut() {
         Some(last)
             if last.source_slot == source_slot
@@ -431,23 +437,35 @@ impl Renderer {
             else {
                 continue;
             };
-            let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
+            let (material, lightmap) = (&entry.material, entry.lightmap);
+            let tex = self.resolve_mesh_textures(device, queue, scene, material, lightmap, frame);
+            let lightmap = lightmap.filter(|_| tex.is_lightmapped());
+            let mut carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
+            if lightmap.is_some() {
+                carrier = self.vat_lightmap_uvs.carrier(entry, carrier, frame);
+            }
             let formats = self.formats;
             let shared = Arc::clone(self.mesh_shared.resources());
-            self.vat_pass
-                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared))
-                .ensure_carrier_stamped(device, carrier, frame);
+            let pass = self
+                .vat_pass
+                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared));
+            pass.ensure_lightmap_uvs(device, carrier, frame, || {
+                entry.subdivided_lightmap_uvs().unwrap_or_default()
+            });
+            pass.ensure_carrier_stamped(device, carrier, frame);
 
             self.stats.instances += 1;
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-            let instance = InstanceData::for_material(
+            let mut instance = InstanceData::for_material(
                 &entry.material,
                 entry.receive_shadow,
                 world_pos,
                 (world_scale, glam::Vec3::ONE),
                 world_rot,
             );
-            let tex = self.resolve_material_textures(device, queue, scene, &entry.material, frame);
+            if let Some(lightmap) = lightmap {
+                instance = instance.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset);
+            }
             let double_sided = entry.is_double_sided();
             let mut pipeline = mesh_pipeline_key(&entry.material);
             pipeline.double_sided = double_sided;
@@ -499,6 +517,7 @@ impl Renderer {
                 item.source_slot,
                 item.carrier.sub_cols,
                 item.carrier.sub_rows,
+                item.carrier.lightmap_uvs,
                 !item.cast_shadow,
                 item.pipeline.index(),
                 item.tex,
@@ -511,14 +530,14 @@ impl Renderer {
                 push_outline_vat_draw(
                     &mut self.vat_state.outline_draws,
                     item.source_slot,
-                    item.carrier,
+                    item.carrier.grid(),
                     start,
                 );
             }
             if item.cast_shadow {
                 assigned_casters.push(AssignedVatCaster {
                     source_slot: item.source_slot,
-                    carrier: item.carrier,
+                    carrier: item.carrier.grid(),
                     double_sided: item.double_sided,
                     inst_idx: start,
                     frustum_culled: item.frustum_culled,
@@ -615,6 +634,13 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Drops decoded video textures and lightmap UV stream ids unused for the eviction horizon.
+    pub(super) fn evict_vat_caches(&mut self, frame: u64) {
+        self.video_vat_cache.evict_stale(frame);
+        self.vat_lightmap_uvs
+            .retain_fresh(|last_used| last_used + EVICT_AFTER_FRAMES >= frame);
     }
 
     pub(super) fn bind_active_vat_source_slots(

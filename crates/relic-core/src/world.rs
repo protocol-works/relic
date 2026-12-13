@@ -425,6 +425,8 @@ impl Scene {
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
             outlined: mesh.outlined,
+            lightmap: mesh.lightmap,
+            lightmap_uvs: mesh.lightmap_uvs,
         });
         self.set_node_attachment(node, Some(NodeAttachment::VatMesh(idx)));
         node

@@ -16,6 +16,7 @@ struct SkinnedDrawUniforms {
     extra_params: vec4<f32>,
     volume_iridescence: vec4<f32>,
     aniso_film: vec4<f32>,
+    lightmap_transform: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> light: LightUniforms;

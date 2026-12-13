@@ -65,14 +65,14 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 
 | Example | Shows |
 | --- | --- |
-| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH, splats and instanced scatter. Takes no `--out`; add `--features compute`, and `-- --cpu-only` for just physics and raycasts |
+| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH, splats, instanced scatter, and skinned and VAT meshes. Takes no `--out`; add `--features compute`, `-- --cpu-only` for just physics and raycasts, and `-- --skinned-vat-only` for just the skinned and VAT frames |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |
 | [`splat_viewer`](../crates/relic-render/examples/splat_viewer.rs) | Gaussian splats through `SplatPass`, depth-tested against meshes, beside the point preview (`--sort cpu`; `--features compute` for the GPU sort) |
 | [`image_textures`](../crates/relic-render/examples/image_textures.rs) | PNG, JPEG and KTX2 textures decoded by `relic-image`; `--decoded` forces RGBA8 over compressed upload |
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
-| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off |
+| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room of regular, skinned and VAT meshes lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off |
 
 ## Headless verification
 

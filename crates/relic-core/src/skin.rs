@@ -8,6 +8,7 @@ use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use crate::camera::Ray;
 use crate::cull::transform_aabb;
 use crate::geometry::{MeshData, Vertex};
+use crate::lightmap::Lightmap;
 use crate::material::StandardMaterial;
 use crate::raycast::{Aabb, raycast_aabb, raycast_triangle};
 use crate::scene::{NodeId, Transform};
@@ -332,6 +333,9 @@ pub struct SkinnedMesh {
     pub pickable: bool,
     /// Whether camera frustum culling may skip this skinned mesh when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Baked light this skinned mesh receives (see [`Lightmap`]), read through
+    /// [`MeshData::lightmap_uvs`] of [`Self::base_mesh`].
+    pub lightmap: Option<Lightmap>,
     pub(crate) base_local_aabb: Option<Aabb>,
     pub(crate) joint_local_aabbs: Arc<[Option<Aabb>]>,
     pub(crate) morph_max_deltas: Arc<[Vec3]>,
@@ -368,6 +372,7 @@ impl SkinnedMesh {
             receive_shadow: true,
             pickable: true,
             frustum_culled: true,
+            lightmap: None,
             base_local_aabb,
             joint_local_aabbs,
             morph_max_deltas: Arc::from([]),
@@ -464,6 +469,14 @@ impl SkinnedMesh {
         self.frustum_culled = frustum_culled;
         self
     }
+
+    /// Lights this skinned mesh with the baked `lightmap`. The bake follows the surface as it
+    /// deforms, so it suits light that stays valid in every pose.
+    #[must_use]
+    pub fn with_lightmap(mut self, lightmap: Lightmap) -> Self {
+        self.lightmap = Some(lightmap);
+        self
+    }
 }
 
 /// Stored [`SkinnedMesh`] attachment for a node in [`crate::Scene`].
@@ -495,6 +508,8 @@ pub struct SkinnedMeshEntry {
     pub pickable: bool,
     /// Whether camera frustum culling applies to this skinned mesh.
     pub frustum_culled: bool,
+    /// Baked light this skinned mesh receives (see [`Lightmap`]).
+    pub lightmap: Option<Lightmap>,
     pub(crate) base_local_aabb: Option<Aabb>,
     pub(crate) joint_local_aabbs: Arc<[Option<Aabb>]>,
     pub(crate) morph_max_deltas: Arc<[Vec3]>,
@@ -519,6 +534,7 @@ impl SkinnedMeshEntry {
             receive_shadow: mesh.receive_shadow,
             pickable: mesh.pickable,
             frustum_culled: mesh.frustum_culled,
+            lightmap: mesh.lightmap,
             base_local_aabb: mesh.base_local_aabb,
             joint_local_aabbs: mesh.joint_local_aabbs,
             morph_max_deltas: mesh.morph_max_deltas,

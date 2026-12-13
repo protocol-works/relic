@@ -8,6 +8,7 @@
 //! Requires only [`wgpu::Features::empty()`] and [`wgpu::Limits::downlevel_defaults()`]: zero
 //! compute shaders, zero storage buffers, and `<= 16 KiB` uniform buffers.
 
+mod lightmap;
 mod wgsl;
 
 use std::collections::HashMap;
@@ -22,9 +23,10 @@ use wgpu::util::DeviceExt;
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
 use crate::light_clusters::{LIGHT_CLUSTER_BINDING, LightClusterBinding};
+use crate::mesh::lightmap_uv::LIGHTMAP_UV_STRIDE;
 use crate::mesh::{
-    INSTANCE_ATTRS, InstanceData, Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey,
-    SceneLighting, SharedMeshResources,
+    INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, Lighting, MeshPipelineKey, MeshUniforms,
+    SceneBindGroupKey, SceneLighting, SharedMeshResources,
 };
 use crate::post::OUTLINE_MASK_FORMAT;
 use crate::shadow::MAX_SHADOW_MAPS;
@@ -67,6 +69,9 @@ pub struct VatCarrierKey {
     pub sub_cols: u32,
     /// Subdivided vertex row count (`(rows - 1) * subdivision + 1`).
     pub sub_rows: u32,
+    /// Id of the lightmap UV stream drawn beside the grid (see
+    /// [`VatMeshPass::ensure_lightmap_uvs`]); `0` reads a lightmap through the grid's own UVs.
+    pub lightmap_uvs: u32,
 }
 
 impl VatCarrierKey {
@@ -79,7 +84,14 @@ impl VatCarrierKey {
         Self {
             sub_cols: (c - 1) * s + 1,
             sub_rows: (r - 1) * s + 1,
+            lightmap_uvs: 0,
         }
+    }
+
+    /// Number of vertices in the grid (`sub_cols * sub_rows`).
+    #[inline]
+    pub fn vertex_count(self) -> u64 {
+        u64::from(self.sub_cols.max(2)) * u64::from(self.sub_rows.max(2))
     }
 
     /// Number of rendered triangles per instance (`(sub_cols - 1) * (sub_rows - 1) * 2`).
@@ -143,6 +155,7 @@ pub struct VatMeshPass {
     outline_cam_buf: wgpu::Buffer,
     outline_cam_bg: wgpu::BindGroup,
     carriers: HashMap<VatCarrierKey, CachedCarrierGpu>,
+    lightmap_streams: HashMap<u32, lightmap::CachedLightmapUvs>,
     source_pool: Vec<PooledVatSourceSlot>,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
@@ -271,6 +284,7 @@ impl VatMeshPass {
             outline_cam_buf,
             outline_cam_bg,
             carriers: HashMap::new(),
+            lightmap_streams: HashMap::new(),
             source_pool: Vec::new(),
             instance_buf,
             instance_capacity,
@@ -294,7 +308,7 @@ impl VatMeshPass {
             + usize::from(self.outline_mask_pipeline.get().is_some())
     }
 
-    fn pbr_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+    fn pbr_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
         [
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
@@ -305,6 +319,11 @@ impl VatMeshPass {
                 array_stride: std::mem::size_of::<InstanceData>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &INSTANCE_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: LIGHTMAP_UV_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LIGHTMAP_UV_ATTRS,
             }),
         ]
     }
@@ -537,7 +556,8 @@ impl VatMeshPass {
         key: VatCarrierKey,
         frame: u64,
     ) -> u64 {
-        let entry = self.carriers.entry(key).or_insert_with(|| {
+        self.stamp_lightmap_uvs(key, frame);
+        let entry = self.carriers.entry(key.grid()).or_insert_with(|| {
             let sc = key.sub_cols.max(2) as usize;
             let sr = key.sub_rows.max(2) as usize;
             let inv_u = 1.0 / (sc - 1) as f32;
@@ -589,6 +609,8 @@ impl VatMeshPass {
     pub fn evict_stale(&mut self, frame: u64, max_idle_frames: u64, active_source_slots: usize) {
         self.carriers
             .retain(|_, c| c.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        self.lightmap_streams
+            .retain(|_, s| s.last_used_frame.saturating_add(max_idle_frames) >= frame);
         for slot in self.source_pool.iter_mut().skip(active_source_slots) {
             slot.cached_bg = None;
         }
@@ -847,7 +869,7 @@ impl VatMeshPass {
         if start >= end {
             return;
         }
-        let Some(grid) = self.carriers.get(&carrier) else {
+        let Some(grid) = self.carriers.get(&carrier.grid()) else {
             return;
         };
         let Some((_, vat_bg)) = self
@@ -876,6 +898,9 @@ impl VatMeshPass {
         pass.set_bind_group(2, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        // Without a second UV set the lightmap is read through the grid's own UVs.
+        let lightmap_uvs = self.lightmap_uv_stream(carrier);
+        pass.set_vertex_buffer(2, lightmap_uvs.unwrap_or(&grid.vertex_buf).slice(..));
         pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..grid.index_count, 0, start..end);
     }
@@ -896,7 +921,7 @@ impl VatMeshPass {
         if start >= end || shadow_slot >= MAX_SHADOW_MAPS {
             return;
         }
-        let Some(grid) = self.carriers.get(&carrier) else {
+        let Some(grid) = self.carriers.get(&carrier.grid()) else {
             return;
         };
         let Some((_, vat_bg)) = self
@@ -934,7 +959,7 @@ impl VatMeshPass {
         if start >= end {
             return;
         }
-        let Some(grid) = self.carriers.get(&carrier) else {
+        let Some(grid) = self.carriers.get(&carrier.grid()) else {
             return;
         };
         let Some((_, vat_bg)) = self

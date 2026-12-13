@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 
-use relic_core::{Lightmap, Scene, StandardMaterial};
+use glam::Mat4;
+use relic_core::{Lightmap, Scene, SkinnedMeshEntry, StandardMaterial};
 
 use super::{Cached, GeoKey, Renderer};
 use crate::mesh::InstanceData;
+use crate::skinned::SkinnedDrawUniforms;
 use crate::texture::{GpuTexture2D, LightmapBinding, LightmapParams};
 
 /// Resolved GPU textures of one `@group(1)` material bind group.
@@ -56,6 +58,13 @@ impl LightmapCache {
             seen.push(intensity);
             seen.len() - 1
         }) as u32
+    }
+}
+
+impl MatTexKey {
+    /// Whether the bind group binds a lightmap.
+    pub(super) fn is_lightmapped(&self) -> bool {
+        self.lightmap.is_some()
     }
 }
 
@@ -157,11 +166,105 @@ impl Renderer {
         }
         instance.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset)
     }
+
+    /// The draw uniforms and material bind group key of the skinned mesh `entry`, uploaded as
+    /// `mesh_id`. A lightmapped entry also gets its lightmap UV stream.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn skinned_surface(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        entry: &SkinnedMeshEntry,
+        joint_matrices: &[Mat4],
+        mesh_id: u64,
+        frame: u64,
+    ) -> (SkinnedDrawUniforms, MatTexKey) {
+        let material = &entry.material;
+        let uniforms = SkinnedDrawUniforms::from_standard_material(joint_matrices, material)
+            .with_receive_shadow(entry.receive_shadow);
+        let tex = self.resolve_mesh_textures(device, queue, scene, material, entry.lightmap, frame);
+        let Some(lightmap) = entry.lightmap.filter(|_| tex.is_lightmapped()) else {
+            return (uniforms, tex);
+        };
+        if let Some(pass) = &mut self.skinned_pass {
+            pass.ensure_lightmap_uvs(device, mesh_id, &entry.base_mesh);
+        }
+        let uniforms = uniforms.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset);
+        (uniforms, tex)
+    }
+}
+
+/// Headless drawing shared by the GPU tests of this module and its siblings.
+#[cfg(test)]
+pub(super) mod test_support {
+    use relic_core::glam::Vec3;
+    use relic_core::{OrthographicCamera, Scene};
+
+    use super::Renderer;
+    use crate::{GpuContext, OffscreenTarget, TargetFormats};
+
+    /// A headless GPU, or `None` (with a note) where there is no adapter.
+    pub(in crate::renderer) fn gpu() -> Option<GpuContext> {
+        GpuContext::headless()
+            .inspect_err(|e| eprintln!("skipping GPU test: {e}"))
+            .ok()
+    }
+
+    /// Renders `scene` once, looking straight down at the origin.
+    pub(in crate::renderer) fn draw(gpu: &GpuContext, renderer: &mut Renderer, scene: &Scene) {
+        let target = OffscreenTarget::new(&gpu.device, 64, 64, TargetFormats::default());
+        let camera = OrthographicCamera::new(1.0, 1.0, 0.1, 25.0).look_at_with_up(
+            Vec3::new(0.0, 6.0, 0.0),
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+        );
+        renderer.render(&gpu.device, &gpu.queue, scene, &camera, &target);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use relic_core::{Lightmap, Scene, Skeleton, SkinnedMesh, Texture2D, plane_mesh};
+
+    use super::test_support::{draw, gpu};
     use super::*;
+
+    #[test]
+    fn a_skinned_mesh_gets_a_lightmap_uv_stream_only_once_it_is_lightmapped() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::new(&gpu.device, crate::TargetFormats::default());
+        let mut scene = Scene::new();
+        let map = Lightmap::new(scene.add_texture(Texture2D::from_rgba8(1, 1, vec![255; 4])));
+        // A second UV set alone must not cost a stream.
+        let mesh = plane_mesh(2.0, 2.0).with_lightmap_uvs(vec![[0.5, 0.5]; 4]);
+        let node = scene.add_skinned_mesh(
+            SkinnedMesh::new(
+                mesh,
+                vec![[0; 4]; 4],
+                vec![[1.0, 0.0, 0.0, 0.0]; 4],
+                Skeleton::new(Vec::new(), Vec::new()),
+                StandardMaterial::default(),
+            )
+            .with_frustum_culled(false),
+        );
+        let streams = |renderer: &Renderer| {
+            let pass = renderer.skinned_pass.as_ref();
+            pass.map_or(0, crate::SkinnedMeshPass::lightmap_uv_stream_count)
+        };
+
+        draw(&gpu, &mut renderer, &scene);
+        assert_eq!(streams(&renderer), 0, "no stream without a lightmap");
+
+        // A lightmap switched off by its intensity is no lightmap either.
+        for (intensity, expected) in [(0.0, 0), (1.0, 1)] {
+            if let Some(mut node) = scene.node_mut_by_id(node) {
+                node.set_lightmap(Some(map.with_intensity(intensity)));
+            }
+            draw(&gpu, &mut renderer, &scene);
+            assert_eq!(streams(&renderer), expected, "intensity {intensity}");
+        }
+    }
 
     const MAPS: [Option<u64>; 5] = [Some(7), None, None, None, None];
 

@@ -2,8 +2,9 @@
 //! screen-space refractive transmission with volume absorption, split-sum IBL) + 16-tile 9-tap
 //! PCF CSM/point/spot shadow WGSL shader modules for [`super::InstancedMeshPass`] and
 //! [`crate::VatMeshPass`]. Area lights, anisotropy, and iridescence come from
-//! [`super::physical_wgsl`].
+//! [`super::physical_wgsl`], and lightmaps from [`super::lightmap_wgsl`].
 
+pub(crate) use super::lightmap_wgsl::LIGHTMAP_WGSL;
 pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
 
 use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
@@ -55,10 +56,6 @@ struct Uniforms {
 @group(1) @binding(3) var roughness_tex: texture_2d<f32>;
 @group(1) @binding(4) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;
-@group(1) @binding(6) var lightmap_tex: texture_2d<f32>;
-// `x` lightmap intensity (`0.0` = no lightmap).
-@group(1) @binding(7) var<uniform> lightmap_params: vec4<f32>;
-@group(1) @binding(8) var lightmap_sampler: sampler;
 
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -135,7 +132,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.cutoff_thickness = vec2<f32>(v.inst_shadow_flags.z, v.inst_shadow_flags.w);
     out.volume_iridescence = v.inst_volume_iridescence;
     out.aniso_film = v.inst_aniso_film;
-    out.lightmap_uv = v.lightmap_uv * v.inst_lightmap.xy + v.inst_lightmap.zw;
+    out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, v.inst_lightmap);
     return out;
 }
 "#;
@@ -476,7 +473,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
     let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
     let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
-    let lightmap_sample = textureSample(lightmap_tex, lightmap_sampler, in.lightmap_uv);
+    let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
@@ -772,12 +769,9 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
             }
         }
 
-        // Baked diffuse light: a texel of 1.0 lights the surface like white ambient light.
-        let lightmap_scale = max(lightmap_params.x, 0.0);
-        if lightmap_scale > 0.0 {
-            ambient_diff += kd_env * (1.0 - transmission) * albedo
-                * (max(lightmap_sample.rgb, vec3<f32>(0.0)) * lightmap_scale) * ao * cc_atten;
-        }
+        ambient_diff += lightmap_diffuse(
+            lightmap_sample, kd_env * (1.0 - transmission) * albedo * ao * cc_atten,
+        );
 
         var transmitted = vec3<f32>(0.0);
         if transmission > 0.001 {
@@ -849,7 +843,7 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
 /// The lit fragment stage shared by [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
 pub(crate) fn mesh_fragment_wgsl() -> String {
     format!(
-        "{MESH_FRAGMENT_HEAD_WGSL}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}",
+        "{MESH_FRAGMENT_HEAD_WGSL}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL)
     )
 }

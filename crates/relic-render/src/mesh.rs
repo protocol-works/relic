@@ -876,6 +876,7 @@ impl MeshUniforms {
 
 pub(crate) mod instance_ext;
 pub(crate) mod lightmap_uv;
+pub(crate) mod lightmap_wgsl;
 pub(crate) mod physical_wgsl;
 mod retained;
 mod shared;

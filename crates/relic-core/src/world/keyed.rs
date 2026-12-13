@@ -579,6 +579,8 @@ impl Scene {
             receive_shadow: vat.receive_shadow,
             frustum_culled: vat.frustum_culled,
             outlined: vat.outlined,
+            lightmap: vat.lightmap,
+            lightmap_uvs: vat.lightmap_uvs,
         });
         self.set_node_attachment(id, Some(NodeAttachment::VatMesh(idx)));
         NodeMut { scene: self, id }
@@ -1016,13 +1018,23 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Sets (or with `None` removes) the baked [`Lightmap`] of a mesh node.
+    /// Sets (or with `None` removes) the baked [`Lightmap`] of a mesh, skinned mesh or VAT
+    /// mesh node.
     #[inline]
     pub fn set_lightmap(&mut self, lightmap: Option<Lightmap>) -> &mut Self {
-        if let Some(NodeAttachment::Mesh(i)) = self.scene.node_attachment(self.id)
-            && let Some(e) = self.scene.meshes.get_mut(i)
-        {
-            e.lightmap = lightmap;
+        let scene = &mut *self.scene;
+        let slot = match scene.node_attachment(self.id) {
+            Some(NodeAttachment::Mesh(i)) => scene.meshes.get_mut(i).map(|e| &mut e.lightmap),
+            Some(NodeAttachment::SkinnedMesh(i)) => {
+                scene.skinned_meshes.get_mut(i).map(|e| &mut e.lightmap)
+            }
+            Some(NodeAttachment::VatMesh(i)) => {
+                scene.vat_meshes.get_mut(i).map(|e| &mut e.lightmap)
+            }
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            *slot = lightmap;
         }
         self
     }

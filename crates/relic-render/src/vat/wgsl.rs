@@ -159,6 +159,8 @@ struct VatVertIn {
     @location(11) inst_sheen: vec4<f32>,
     @location(12) inst_volume_iridescence: vec4<f32>,
     @location(13) inst_aniso_film: vec4<f32>,
+    @location(14) inst_lightmap: vec4<f32>,
+    @location(15) lightmap_uv: vec2<f32>,
 };
 
 @vertex
@@ -187,6 +189,7 @@ fn vs_main(v: VatVertIn) -> VertOut {
     out.cutoff_thickness = vec2<f32>(v.inst_shadow_flags.z, v.inst_shadow_flags.w);
     out.volume_iridescence = v.inst_volume_iridescence;
     out.aniso_film = v.inst_aniso_film;
+    out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, v.inst_lightmap);
     return out;
 }
 "#;
