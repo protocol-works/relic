@@ -7,6 +7,7 @@
 pub(crate) use super::lightmap_wgsl::LIGHTMAP_WGSL;
 pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
 
+use crate::irradiance_volume::IRRADIANCE_VOLUME_WGSL;
 use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
 
 pub(crate) const MESH_COMMON_HEADER_WGSL: &str = r#"
@@ -37,6 +38,9 @@ struct Uniforms {
     camera_forward: vec4<f32>,
     light_grid: vec4<f32>,
     light_slices: vec4<f32>,
+    irr_origin: vec4<f32>,
+    irr_inv_size: vec4<f32>,
+    irr_counts: vec4<f32>,
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
 };
@@ -769,8 +773,9 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
             }
         }
 
-        ambient_diff += lightmap_diffuse(
+        ambient_diff += baked_diffuse(
             lightmap_sample, kd_env * (1.0 - transmission) * albedo * ao * cc_atten,
+            in.world_pos, n,
         );
 
         var transmitted = vec3<f32>(0.0);
@@ -843,7 +848,7 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
 /// The lit fragment stage shared by [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
 pub(crate) fn mesh_fragment_wgsl() -> String {
     format!(
-        "{MESH_FRAGMENT_HEAD_WGSL}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
+        "{MESH_FRAGMENT_HEAD_WGSL}{}{MESH_FRAGMENT_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{IRRADIANCE_VOLUME_WGSL}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL)
     )
 }

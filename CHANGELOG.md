@@ -16,6 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FeatureScene::set_detail` and `FeatureDeck::set_detail` tell a feature scene how much its
   host can afford (`Detail::Low`, `Balanced`, `High`).
 
+### Added — Irradiance Volume
+
+- `IrradianceVolume` (`Scene::with_irradiance_volume`, `Scene::irradiance_volume`): a grid of
+  `AmbientCube` probes over a world-space box. Every lit mesh without a lightmap receives the
+  light of the probes around it as diffuse light, so objects that move through a baked scene no
+  longer look detached from it. Instanced, batched, skinned and VAT meshes all read it.
+- `IrradianceVolume::from_fn` bakes the probes from a closure, `set_probe` edits one, and
+  `sample` reads the same light on the CPU, for example to tint particles or fog. Changing
+  `intensity` uploads nothing. A mesh whose lightmap is faded to intensity `0.0` still counts
+  as lightmapped and does not read the volume.
+- The probes are stored in a 2D atlas, so the volume works within `downlevel_defaults` and
+  needs no 3D texture.
+- The `lightmap` example gained a third row: moving spheres lit by a volume baked in the example.
+- Cost for scenes without a volume: one uniform test per fragment, within the run-to-run
+  noise of a `bench_engine` PBR frame.
+
 ### Added — Lightmaps
 
 - `Lightmap` (`Mesh::with_lightmap`, `NodeMut::set_lightmap`): light baked into a texture and

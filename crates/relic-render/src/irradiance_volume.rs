@@ -1,0 +1,244 @@
+//! GPU side of [`relic_core::IrradianceVolume`]: the probe atlas, its upload cache, the WGSL
+//! that reads it, and the per-frame bindings shared by the lit forward passes.
+//!
+//! The probes live in a 2D `Rgba16Float` atlas (see [`IrradianceVolume::atlas_rgba`]), so the
+//! volume needs no 3D texture. The shader reads three faces in each of the two `Z` slices
+//! around a fragment: the sampler blends along `X` and `Y`, the shader along `Z`. The upload
+//! stores half floats and clamps negative values to zero.
+
+use relic_core::IrradianceVolume;
+
+use crate::ibl::f32_to_f16_clamped;
+use crate::light_clusters::LightClusterBinding;
+use crate::mesh::SharedMeshResources;
+
+/// Binding of the probe atlas in the scene bind group (`@group(0)`).
+pub(crate) const IRRADIANCE_VOLUME_BINDING: u32 = 10;
+
+const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Probe lookup shared by every lit forward fragment shader. It relies on the including module
+/// for `u` and `ibl_sampler`.
+pub(crate) const IRRADIANCE_VOLUME_WGSL: &str = r#"
+@group(0) @binding(10) var irradiance_volume_atlas: texture_2d<f32>;
+
+// `origin` is the texel where face 0 of a slice starts, `cell` the position inside the slice.
+fn irradiance_volume_face(origin: vec2<f32>, cell: vec2<f32>, face: f32) -> vec3<f32> {
+    let counts = u.irr_counts.xyz;
+    let size = vec2<f32>(counts.x * u.irr_counts.w, counts.y * 6.0 * u.irr_inv_size.w);
+    let uv = (origin + vec2<f32>(cell.x, face * counts.y + cell.y)) / size;
+    return textureSampleLevel(irradiance_volume_atlas, ibl_sampler, uv, 0.0).rgb;
+}
+
+fn irradiance_volume_slice(cell: vec2<f32>, slice: f32, n: vec3<f32>) -> vec3<f32> {
+    // Slices fill the atlas row by row, `irr_counts.w` to a row.
+    let slice_row = floor((slice + 0.5) / u.irr_counts.w);
+    let slice_column = slice - slice_row * u.irr_counts.w;
+    let origin = vec2<f32>(slice_column * u.irr_counts.x, slice_row * 6.0 * u.irr_counts.y);
+    let weight = n * n;
+    let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
+    return weight.x * irradiance_volume_face(origin, cell, face.x)
+        + weight.y * irradiance_volume_face(origin, cell, face.y)
+        + weight.z * irradiance_volume_face(origin, cell, face.z);
+}
+
+// Baked light received at `world_pos` by a surface with unit normal `n`; zero with no volume.
+fn irradiance_volume_light(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let intensity = u.irr_origin.w;
+    if intensity <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let counts = u.irr_counts.xyz;
+    let t = clamp((world_pos - u.irr_origin.xyz) * u.irr_inv_size.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let grid = t * (counts - vec3<f32>(1.0));
+    // Texel centres: half a texel inside the slice, so the filter never reads a neighbour slice.
+    let cell = grid.xy + vec2<f32>(0.5);
+    let z0 = floor(grid.z);
+    let z1 = min(z0 + 1.0, counts.z - 1.0);
+    let near = irradiance_volume_slice(cell, z0, n);
+    let far = irradiance_volume_slice(cell, z1, n);
+    return mix(near, far, grid.z - z0) * intensity;
+}
+"#;
+
+/// Probe atlas and addressing terms bound by the lit forward passes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IrradianceVolumeBinding {
+    /// `Rgba16Float` probe atlas view, bound at [`IRRADIANCE_VOLUME_BINDING`].
+    pub(crate) view: wgpu::TextureView,
+    /// `xyz` minimum corner of the box, `w` intensity (`> 0.0`).
+    pub(crate) origin: [f32; 4],
+    /// `xyz` reciprocal of the box size (`0.0` on an axis with no extent), `w` rows of `Z`
+    /// slices in the atlas.
+    pub(crate) inv_size: [f32; 4],
+    /// `xyz` probes along each axis, `w` `Z` slices in one row of the atlas.
+    pub(crate) counts: [f32; 4],
+}
+
+/// What a lit forward pass binds for one frame besides lights, shadows and the environment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct LitFrameBindings {
+    /// Light cluster masks (`None` visits every light).
+    pub(crate) clusters: Option<LightClusterBinding>,
+    /// Baked probe light (`None` adds none).
+    pub(crate) irradiance: Option<IrradianceVolumeBinding>,
+}
+
+impl LitFrameBindings {
+    /// The cluster-mask view to bind, or a placeholder.
+    pub(crate) fn clusters_view<'a>(
+        &'a self,
+        shared: &'a SharedMeshResources,
+    ) -> &'a wgpu::TextureView {
+        match &self.clusters {
+            Some(clusters) => &clusters.view,
+            None => shared.dummy_clusters_view(),
+        }
+    }
+
+    /// The probe atlas view to bind, or a placeholder the shader never reads.
+    pub(crate) fn irradiance_view<'a>(
+        &'a self,
+        shared: &'a SharedMeshResources,
+    ) -> &'a wgpu::TextureView {
+        match &self.irradiance {
+            Some(volume) => &volume.view,
+            None => shared.dummy_ibl().grab_view(),
+        }
+    }
+}
+
+/// Bind-group layout entry of the probe atlas.
+pub(crate) fn irradiance_volume_entry() -> wgpu::BindGroupLayoutEntry {
+    crate::texture::sampled_texture_entry(IRRADIANCE_VOLUME_BINDING)
+}
+
+#[derive(Debug)]
+struct UploadedAtlas {
+    content_id: u64,
+    size: [u32; 2],
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Uploads the scene's volume when its probes change and hands out its binding.
+#[derive(Debug, Default)]
+pub(crate) struct IrradianceVolumeCache {
+    atlas: Option<UploadedAtlas>,
+}
+
+impl IrradianceVolumeCache {
+    /// The binding for `volume`, uploading its probes if they changed since the last call.
+    ///
+    /// Returns `None`, so the passes add no probe light, when there is no volume, its intensity
+    /// is zero, or its atlas is larger than the device's 2D texture limit. A scene without a
+    /// volume also releases the atlas.
+    ///
+    /// The cache holds one atlas: a renderer that alternates between scenes with different
+    /// volumes uploads on every switch.
+    pub(crate) fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: Option<&IrradianceVolume>,
+    ) -> Option<IrradianceVolumeBinding> {
+        let Some(volume) = volume else {
+            self.atlas = None;
+            return None;
+        };
+        let intensity = volume.effective_intensity();
+        let size = volume.atlas_size();
+        let limit = device.limits().max_texture_dimension_2d;
+        if intensity <= 0.0 || size[0] > limit || size[1] > limit {
+            return None;
+        }
+        let current = self
+            .atlas
+            .as_ref()
+            .is_some_and(|atlas| atlas.content_id == volume.content_id() && atlas.size == size);
+        if !current {
+            self.upload(device, queue, volume, size);
+        }
+        let view = self.atlas.as_ref()?.view.clone();
+        let extent = volume.max() - volume.min();
+        let inv = |axis: usize| {
+            if extent[axis] > 0.0 {
+                1.0 / extent[axis]
+            } else {
+                0.0
+            }
+        };
+        let min = volume.min();
+        let [nx, ny, nz] = volume.counts();
+        Some(IrradianceVolumeBinding {
+            view,
+            origin: [min.x, min.y, min.z, intensity],
+            inv_size: [inv(0), inv(1), inv(2), volume.atlas_slice_rows() as f32],
+            counts: [
+                nx as f32,
+                ny as f32,
+                nz as f32,
+                volume.atlas_slices_per_row() as f32,
+            ],
+        })
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: &IrradianceVolume,
+        size: [u32; 2],
+    ) {
+        let extent = wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        };
+        // A same-sized atlas is rewritten in place, so bind groups that hold its view stay valid.
+        if self.atlas.as_ref().is_none_or(|atlas| atlas.size != size) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("relic-irradiance-volume-atlas"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ATLAS_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.atlas = Some(UploadedAtlas {
+                content_id: 0,
+                size,
+                texture,
+                view,
+            });
+        }
+        let Some(atlas) = &mut self.atlas else {
+            return;
+        };
+        let texels: Vec<u16> = volume
+            .atlas_rgba()
+            .iter()
+            .flatten()
+            .map(|value| f32_to_f16_clamped(value.max(0.0)))
+            .collect();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &atlas.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size[0] * 8),
+                rows_per_image: Some(size[1]),
+            },
+            extent,
+        );
+        atlas.content_id = volume.content_id();
+    }
+}

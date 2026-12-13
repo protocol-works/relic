@@ -18,6 +18,10 @@ pub(super) struct MatTexKey {
     maps: [Option<u64>; 5],
     /// `content_id` of the lightmap and the [`LightmapCache`] slot of its intensity.
     lightmap: Option<(u64, u32)>,
+    /// The mesh has a lightmap that contributes nothing: its intensity is zero or its texture
+    /// is gone. The bind group samples no lightmap texture, but tells the shader that the mesh
+    /// is lightmapped, so it does not read the irradiance volume instead.
+    lightmap_off: bool,
 }
 
 /// Intensity uniforms of the lightmapped bind groups.
@@ -32,6 +36,8 @@ pub(super) struct LightmapCache {
     seen: HashMap<([Option<u64>; 5], u64), Vec<u32>>,
     /// The uniform of each lightmapped bind group and the intensity bits it holds.
     params: HashMap<MatTexKey, (LightmapParams, u32)>,
+    /// The uniform shared by every bind group whose lightmap is switched off by its intensity.
+    off: Option<LightmapParams>,
 }
 
 impl LightmapCache {
@@ -62,7 +68,7 @@ impl LightmapCache {
 }
 
 impl MatTexKey {
-    /// Whether the bind group binds a lightmap.
+    /// Whether the bind group samples a lightmap texture, and so needs lightmap UVs.
     pub(super) fn is_lightmapped(&self) -> bool {
         self.lightmap.is_some()
     }
@@ -71,6 +77,7 @@ impl MatTexKey {
 pub(super) const NO_TEXTURES: MatTexKey = MatTexKey {
     maps: [None; 5],
     lightmap: None,
+    lightmap_off: false,
 };
 
 impl Renderer {
@@ -123,11 +130,17 @@ impl Renderer {
                 *held = bits;
             }
         }
+        if lightmap.is_some() && tex.lightmap.is_none() {
+            tex.lightmap_off = true;
+            let off = &mut self.lightmaps.off;
+            off.get_or_insert_with(|| LightmapParams::new(device, 0.0));
+        }
         if tex == NO_TEXTURES {
             return tex;
         }
         let textures = &self.textures;
         let lightmap_params = &self.lightmaps.params;
+        let lightmap_off = self.lightmaps.off.as_ref().filter(|_| tex.lightmap_off);
         let defaults = &self.mesh_shared.resources().defaults;
         let entry = self.material_bgs.entry(tex).or_insert_with(|| {
             let sampler = tex
@@ -140,6 +153,8 @@ impl Renderer {
                 let (params, _) = lightmap_params.get(&tex)?;
                 Some(LightmapBinding::new(textures.get(Some(key))?, params))
             });
+            let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
+            let lightmap = lightmap.or(off);
             Cached::new(
                 defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap),
                 frame,
