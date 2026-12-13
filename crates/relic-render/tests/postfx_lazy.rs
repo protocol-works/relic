@@ -1,16 +1,17 @@
 //! GPU tests for [`EffectComposer`]'s lazy, opt-in stages: contact shadows, screen-space
-//! reflections, depth-of-field bokeh, and SMAA.
+//! reflections, light shafts, depth-of-field bokeh, and SMAA.
 //!
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
 use relic_core::glam::{Quat, Vec3};
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry,
-    Scene, StandardMaterial,
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, OrthographicCamera,
+    PerspectiveCamera, PlaneGeometry, Scene, SpotLight, StandardMaterial,
 };
 use relic_render::{
     BokehConfig, ContactShadowConfig, EffectComposer, GpuContext, InstanceData, InstancedMeshPass,
-    Lighting, OffscreenTarget, PostProcessConfig, Renderer, SmaaConfig, SsrConfig, TargetFormats,
+    LightShaftConfig, Lighting, OffscreenTarget, PostProcessConfig, Renderer, SmaaConfig,
+    SsrConfig, TargetFormats,
 };
 
 const W: u32 = 256;
@@ -201,6 +202,7 @@ fn lazy_stages_allocate_nothing_until_enabled_and_free_everything_when_disabled(
     assert!(!rig.composer.has_contact_shadow_attachments());
     assert!(!rig.composer.has_ssr_attachments());
     assert!(!rig.composer.has_bokeh_attachments());
+    assert!(!rig.composer.has_light_shaft_attachments());
     assert!(!rig.composer.has_smaa_attachments());
     assert!(!rig.composer.needs_scene_depth());
 
@@ -690,4 +692,220 @@ fn smaa_smooths_stair_stepped_edges_and_leaves_flat_regions_untouched() {
             "flat pixel ({x}, {y}) changed"
         );
     }
+}
+
+/// Haze marched just past the roof, so the two units a slat shadows are a large share of a ray.
+fn shafts() -> LightShaftConfig {
+    LightShaftConfig::new()
+        .with_intensity(1.0)
+        .with_density(0.05)
+        .with_max_distance(8.0)
+}
+
+/// World-space points at eye height under a slat and under a gap of [`slatted_roof`].
+const UNDER_SLAT: Vec3 = Vec3::new(0.0, 1.5, 0.0);
+const UNDER_GAP: Vec3 = Vec3::new(1.0, 1.5, 0.0);
+
+/// A roof of three slats with two gaps above an empty, black room, seen along the slats.
+fn slatted_roof() -> (Scene, Camera) {
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.05))
+        .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0));
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(12.0, 12.0),
+            StandardMaterial::dielectric_hex(0x808080, 0.9),
+        )
+        .with_xyz(0.0, -1.0, 0.0),
+    );
+    for x in [-2.0, 0.0, 2.0] {
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(1.0, 0.1, 2.0), StandardMaterial::ceramic())
+                .with_xyz(x, 3.0, 0.0),
+        );
+    }
+    let cam = PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 1.5, 6.0), UNDER_SLAT)
+        .into_camera();
+    (scene, cam)
+}
+
+/// Luma at the two probe points of [`slatted_roof`]: `(under a slat, under a gap)`.
+fn slat_and_gap(frame: &Frame, cam: &Camera) -> (f32, f32) {
+    (
+        luma(frame.at(cam, UNDER_SLAT, 2)),
+        luma(frame.at(cam, UNDER_GAP, 2)),
+    )
+}
+
+#[test]
+fn light_shafts_show_sunlight_through_the_gaps_of_an_occluder() {
+    let Some(gpu) = gpu() else { return };
+    for (samples, cascades) in [(1, 1), (4, 1), (1, 3)] {
+        let (mut scene, cam) = slatted_roof();
+        scene.directional_light = DirectionalLight::new(Vec3::Y, 1.5)
+            .with_cast_shadow(true)
+            .with_csm(cascades, 30.0);
+        let mut rig = Rig::new(&gpu, samples);
+        let off = rig.render(&scene, &cam, bare());
+        assert!(!rig.composer.has_light_shaft_attachments());
+        let on = rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+        assert!(rig.composer.has_light_shaft_attachments());
+
+        let (slat_off, gap_off) = slat_and_gap(&off, &cam);
+        let (slat_on, gap_on) = slat_and_gap(&on, &cam);
+        let case = format!("{samples}x, {cascades} cascade(s)");
+        assert!(
+            slat_off < 2.0 && gap_off < 2.0,
+            "{case}: the room is empty without haze: slat={slat_off:.1}, gap={gap_off:.1}"
+        );
+        assert!(
+            gap_on > slat_on + 12.0,
+            "{case}: light must fall through the gap only: slat={slat_on:.1}, gap={gap_on:.1}"
+        );
+        // Haze in front of the roof is lit everywhere, so the shadowed column brightens too.
+        assert!(
+            slat_on > slat_off + 4.0,
+            "{case}: open haze before the roof must glow: off={slat_off:.1}, on={slat_on:.1}"
+        );
+
+        rig.render(&scene, &cam, bare());
+        assert!(!rig.composer.has_light_shaft_attachments());
+    }
+}
+
+/// Shafts are carved by shadow maps: a light that casts no shadow has none to march through.
+#[test]
+fn light_shafts_add_nothing_when_the_light_casts_no_shadow() {
+    let Some(gpu) = gpu() else { return };
+    let (mut scene, cam) = slatted_roof();
+    scene.directional_light = DirectionalLight::new(Vec3::Y, 1.5).with_cast_shadow(false);
+    let mut rig = Rig::new(&gpu, 1);
+    let off = rig.render(&scene, &cam, bare());
+    let on = rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+    assert!(!rig.composer.has_light_shaft_attachments());
+    assert!(!rig.composer.has_lazy_stage_pipelines());
+    assert_eq!(on.max_diff(&off), 0);
+}
+
+/// The shadow maps handed to the composer belong to one frame. A composer post-processed again
+/// without being fed must not march the previous frame's lights or keep the atlas alive.
+#[test]
+fn light_shaft_sources_are_used_for_one_frame_only() {
+    let Some(gpu) = gpu() else { return };
+    let (mut scene, cam) = slatted_roof();
+    scene.directional_light = DirectionalLight::new(Vec3::Y, 1.5).with_cast_shadow(true);
+    let mut rig = Rig::new(&gpu, 1);
+    rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+    assert!(rig.composer.has_light_shaft_attachments());
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    rig.composer
+        .encode_post(&gpu.device, &gpu.queue, &mut encoder, &cam, &rig.output);
+    gpu.queue.submit([encoder.finish()]);
+    assert!(
+        !rig.composer.has_light_shaft_attachments(),
+        "a frame without sources must not run the stage"
+    );
+}
+
+/// Shaft light is marched at half resolution and blurred, so it must be kept from spreading
+/// across a depth edge. A black panel stands just in front of the camera under a canopy that
+/// shades the haze before it, so the panel shows no shaft light of its own, while the haze
+/// beside it glows. Run with both projections, which linearize depth differently.
+#[test]
+fn light_shafts_do_not_bleed_onto_a_near_surface_across_its_edge() {
+    let Some(gpu) = gpu() else { return };
+    let eye = Vec3::new(0.0, 1.5, 6.0);
+    let aspect = W as f32 / H as f32;
+    let cameras = [
+        (
+            "perspective",
+            // The panel's edge at x = 0.1 lines up with the gap between the slats behind it.
+            0.1,
+            PerspectiveCamera::new(0.7, aspect, 0.1, 60.0)
+                .look_at(eye, UNDER_SLAT)
+                .into_camera(),
+        ),
+        (
+            "orthographic",
+            0.8,
+            OrthographicCamera::new(2.2, aspect, 0.1, 60.0)
+                .look_at(eye, UNDER_SLAT)
+                .into_camera(),
+        ),
+    ];
+    for (name, edge_x, cam) in cameras {
+        let (mut scene, _) = slatted_roof();
+        scene.directional_light = DirectionalLight::new(Vec3::Y, 1.5).with_cast_shadow(true);
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(3.0, 2.0, 0.1),
+                StandardMaterial::dielectric_hex(0x000000, 1.0),
+            )
+            .with_xyz(edge_x - 1.5, 1.5, 5.2),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(12.0, 0.1, 3.4),
+                StandardMaterial::ceramic(),
+            )
+            .with_xyz(0.0, 3.6, 5.5),
+        );
+        let mut rig = Rig::new(&gpu, 1);
+        let off = rig.render(&scene, &cam, bare());
+        let on = rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+
+        let [edge, y] = cam
+            .project_to_screen(Vec3::new(edge_x, 1.5, 5.25), W as f32, H as f32)
+            .expect("the panel edge is on screen");
+        let (edge, y) = (edge.round() as u32, y.round() as u32);
+        // Shaft light added three pixels inside the panel and four pixels outside it.
+        let inside = on.luma(edge - 3, y) - off.luma(edge - 3, y);
+        let outside = on.luma(edge + 4, y) - off.luma(edge + 4, y);
+        assert!(
+            outside > 40.0,
+            "{name}: haze beside the panel must glow: added {outside:.1}"
+        );
+        assert!(
+            inside.abs() < 3.0,
+            "{name}: the glow must stop at the panel edge: added {inside:.1} on the panel"
+        );
+    }
+}
+
+#[test]
+fn light_shafts_follow_a_shadow_casting_spot_light_only_when_asked() {
+    let Some(gpu) = gpu() else { return };
+    let (mut scene, cam) = slatted_roof();
+    scene.add_spot_light(
+        SpotLight::new(
+            Vec3::new(0.0, 9.0, 0.0),
+            Vec3::NEG_Y,
+            0xffffff,
+            60.0,
+            30.0,
+            0.6,
+        )
+        .with_cast_shadow(true),
+    );
+    let mut rig = Rig::new(&gpu, 1);
+    let off = rig.render(&scene, &cam, bare());
+    let on = rig.render(&scene, &cam, bare().with_light_shafts(shafts()));
+    let (slat_on, gap_on) = slat_and_gap(&on, &cam);
+    assert!(
+        gap_on > slat_on + 12.0,
+        "the spot must shine through the gap only: slat={slat_on:.1}, gap={gap_on:.1}"
+    );
+
+    let directional_only = rig.render(
+        &scene,
+        &cam,
+        bare().with_light_shafts(shafts().with_spot_lights(false)),
+    );
+    assert!(!rig.composer.has_light_shaft_attachments());
+    assert_eq!(directional_only.max_diff(&off), 0);
 }

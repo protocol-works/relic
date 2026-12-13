@@ -1,5 +1,5 @@
 //! Shared plumbing for [`super::EffectComposer`]'s lazy, opt-in stages (contact shadows, SSR,
-//! bokeh, SMAA): the per-frame [`StageCx`], fullscreen-pass helpers, and bind-group layout entries.
+//! light shafts, bokeh, SMAA): the per-frame [`StageCx`], fullscreen-pass helpers, and bind-group layout entries.
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;

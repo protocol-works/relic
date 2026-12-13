@@ -606,7 +606,9 @@ mod tests {
         let mut rt = runtime();
         let scenes: Vec<_> = SceneKind::all().collect();
         assert!(scenes.len() > 9);
-        for (&scene, letter) in scenes[9..].iter().zip('a'..) {
+        let letters = relic_example_scenes::SceneShortcut::LETTERS;
+        for (&scene, letter) in scenes[9..].iter().zip(letters) {
+            let letter = letter.to_ascii_lowercase();
             press(&mut rt, Key::Command(letter), true);
             assert_eq!(rt.state.scene, scene, "primary modifier + {letter}");
             press(&mut rt, Key::Text("1".into()), false);

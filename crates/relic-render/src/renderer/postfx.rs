@@ -1,10 +1,12 @@
-//! [`Renderer`] passes that feed [`EffectComposer`] stages with scene geometry: the selection
-//! outline silhouette mask and the screen-space reflection surface prepass.
+//! [`Renderer`] entry points that render a scene through an [`EffectComposer`], and the passes
+//! that feed its stages with scene data: the selection outline silhouette mask, the screen-space
+//! reflection surface prepass, and the shadow maps behind light shafts.
 
 use relic_core::{Camera, Scene};
 
 use super::Renderer;
-use crate::post::EffectComposer;
+use crate::post::{EffectComposer, LightShaftSources};
+use crate::target::OffscreenTarget;
 
 /// Direction toward the light that casts contact shadows: the scene's directional light, or
 /// `None` when it adds no radiance and so casts no shadow.
@@ -14,6 +16,119 @@ pub(super) fn contact_shadow_light(scene: &Scene) -> Option<glam::Vec3> {
 }
 
 impl Renderer {
+    /// Renders `scene` into `composer.hdr_target()` in linear HDR mode (`hdr_output = true`),
+    /// stamps any visible [`Scene::outlined_nodes`] into `composer`'s silhouette mask, and
+    /// executes `composer`'s SSAO, bloom, tone-mapping, anti-aliasing, selection outline, and
+    /// enabled opt-in stages into `output_target` on `encoder`.
+    pub fn encode_with_composer(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        output_target: &OffscreenTarget,
+    ) {
+        self.encode_with_composer_and_custom_draws(
+            composer,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            output_target,
+            |_, _| {},
+        );
+    }
+
+    /// Like [`Self::encode_with_composer`], invoking `custom_draws(renderer, &mut hdr_pass)` inside
+    /// `composer.hdr_target()` before HDR post-processing (SSAO, Bloom, ToneMapping, FXAA, and
+    /// selection outlines).
+    pub fn encode_with_composer_and_custom_draws(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        output_target: &OffscreenTarget,
+        custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
+    ) {
+        composer.ensure_size(device, output_target.width(), output_target.height());
+        let cfg = *composer.config();
+        let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
+        let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
+        composer.set_contact_shadow_light(contact_shadow_light(scene));
+        let depth_reader = composer.needs_scene_depth();
+        let prev_hdr = self.hdr_output;
+        self.hdr_output = true;
+        self.encode_into_with_custom_draws_inner(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            composer.hdr_target(),
+            |r| ssao_active || depth_reader || (outline_enabled && r.has_outlined_draws()),
+            custom_draws,
+        );
+        self.hdr_output = prev_hdr;
+        self.feed_light_shafts(composer);
+        self.encode_ssr_surface_if_needed(composer, device, queue, encoder, camera);
+
+        let stamped =
+            self.encode_outline_mask_if_needed(composer, device, queue, encoder, scene, camera);
+        let prev_outline = composer.config().outline.enabled;
+        if prev_outline && !stamped {
+            composer.config_mut().outline.enabled = false;
+        }
+        composer.encode_post(device, queue, encoder, camera, output_target);
+        composer.config_mut().outline.enabled = prev_outline;
+    }
+
+    /// One-call HDR post-processed render: renders `scene` through `composer` (SSAO + HDR Bloom +
+    /// Tone Mapping + FXAA) into `output_target` and submits to `queue`.
+    pub fn render_with_composer(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        output_target: &OffscreenTarget,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-scene-composer"),
+        });
+        self.encode_with_composer(
+            composer,
+            device,
+            queue,
+            &mut encoder,
+            scene,
+            camera,
+            output_target,
+        );
+        queue.submit([encoder.finish()]);
+    }
+
+    /// Hands `composer` this frame's shadow atlas and shadow-casting lights for light shafts, or
+    /// nothing while the stage is off or no light casts a shadow.
+    fn feed_light_shafts(&self, composer: &mut EffectComposer) {
+        let wanted = composer.config().light_shafts.enabled
+            && self.shadow_count > 0
+            && self.shadow_atlas.has_atlas();
+        composer.set_light_shaft_sources(wanted.then(|| {
+            LightShaftSources::new(
+                self.shadow_atlas.view().clone(),
+                self.shadow_atlas.sampler().clone(),
+                self.shaft_lights,
+            )
+        }));
+    }
+
     pub(super) fn encode_outline_mask_if_needed(
         &self,
         composer: &mut EffectComposer,

@@ -107,11 +107,14 @@ The frame then records four phases:
    particles.
 4. **Post-processing (optional).** `EffectComposer` takes the linear HDR frame through SSAO, bloom,
    exposure and tone mapping (ACES, AgX or Reinhard), FXAA, and selection outlines for
-   `Scene::outlined_nodes`. Four opt-in stages allocate nothing until enabled. Three rewrite the
+   `Scene::outlined_nodes`. Further opt-in stages allocate nothing until enabled. Four rewrite the
    HDR color between SSAO and bloom, in this order: contact shadows (which also fold SSAO into
-   the color so later stages reflect and defocus it), screen-space reflections, then depth of
-   field. SSR receivers come from a surface prepass of the opaque instanced meshes, drawn right
-   after the scene pass. The fourth, SMAA 1×, replaces FXAA on the tone-mapped image.
+   the color so later stages reflect and defocus it), screen-space reflections, light shafts,
+   then depth of field. SSR receivers come from a surface prepass of the opaque instanced
+   meshes, drawn right after the scene pass. Light shafts march view rays through a uniform haze
+   at half resolution and read the shadow atlas the scene pass was lit with, so they need a
+   directional or spot light that casts a shadow. The last stage, SMAA 1×, replaces FXAA on the
+   tone-mapped image.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

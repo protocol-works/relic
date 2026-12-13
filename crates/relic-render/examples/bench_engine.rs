@@ -54,9 +54,9 @@ use relic_physics::{
     ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
 };
 use relic_render::{
-    BloomConfig, EffectComposer, GpuContext, OffscreenTarget, OutlineConfig, PointInstance,
-    PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort, SplatSortMode, SsaoConfig,
-    TargetFormats,
+    BloomConfig, EffectComposer, GpuContext, LightShaftConfig, OffscreenTarget, OutlineConfig,
+    PointInstance, PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort, SplatSortMode,
+    SsaoConfig, TargetFormats,
 };
 #[cfg(feature = "compute")]
 use relic_render::{
@@ -305,8 +305,16 @@ fn bench_scene_frame(
     camera: &Camera,
     light_culling: bool,
 ) -> Result<Stats, Box<dyn Error>> {
-    let mut scene = scene;
-    bench_animated_frame(gpu, target, &mut scene, camera, light_culling, |_, _| {})
+    let (mut scene, fx) = (scene, pbr_bench_postfx());
+    bench_animated_frame(
+        gpu,
+        target,
+        &mut scene,
+        camera,
+        light_culling,
+        fx,
+        |_, _| {},
+    )
 }
 
 /// [`bench_scene_frame`] for a scene that `animate(scene, frame)` changes before each frame.
@@ -317,6 +325,7 @@ fn bench_animated_frame<S: std::ops::Deref<Target = Scene>>(
     scene: &mut S,
     camera: &Camera,
     light_culling: bool,
+    postfx: PostProcessConfig,
     mut animate: impl FnMut(&mut S, usize),
 ) -> Result<Stats, Box<dyn Error>> {
     let mut renderer = Renderer::new(&gpu.device, target.formats());
@@ -326,7 +335,7 @@ fn bench_animated_frame<S: std::ops::Deref<Target = Scene>>(
         target.width(),
         target.height(),
         target.formats().samples,
-        pbr_bench_postfx(),
+        postfx,
     );
     let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
     for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
@@ -1311,6 +1320,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "   └─ Same frame with 3 lights, 2 of them culled   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 few_ms.median, few_ms.mean, few_ms.p90
             );
+            // The same frame with the spot casting a shadow too, then with light shafts from both.
+            let (mut shaft_scene, shaft_camera, _) = build_synthetic_128_light_pbr_scene(0);
+            for spot in shaft_scene.spot_lights_mut() {
+                spot.cast_shadow = true;
+            }
+            for (label, fx) in [
+                ("Spot shadow on (shafts baseline) ", pbr_bench_postfx()),
+                (
+                    "Light shafts from sun + spot     ",
+                    pbr_bench_postfx().with_light_shafts(LightShaftConfig::new()),
+                ),
+            ] {
+                let (mut scene, camera) = (&shaft_scene, &shaft_camera);
+                let ms =
+                    bench_animated_frame(&gpu, &target, &mut scene, camera, true, fx, |_, _| {})?;
+                println!(
+                    "      · {label}            : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+                    ms.median, ms.mean, ms.p90
+                );
+            }
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",
@@ -1433,6 +1462,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &mut scene,
                     &camera,
                     true,
+                    pbr_bench_postfx(),
                     |scene, frame| animate_scatter(scene, root, motion, frame),
                 )?;
                 println!(
