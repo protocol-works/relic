@@ -1,6 +1,7 @@
 //! Headless comparison of realtime and baked lighting (`lightmap`).
 //!
-//! Renders the same room twice into one PNG, top to bottom:
+//! Renders the same room twice into one PNG, top to bottom. The room holds regular meshes, a
+//! skinned sphere posed by its joint and a rippled VAT sheet, and all of them take a lightmap:
 //!
 //! 1. lit at runtime by a shadow-mapped directional light and a flat ambient term;
 //! 2. lit by lightmaps alone, with every runtime light switched off. A small ray caster in this
@@ -17,11 +18,12 @@ use std::error::Error;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    AmbientLight, DirectionalLight, Geometry, Lightmap, Mesh, PerspectiveCamera, PlaneGeometry,
-    Ray, Scene, SphereGeometry, StandardMaterial, Texture2D, TextureWrap, Transform,
+    Aabb, AmbientLight, DirectionalLight, Geometry, Lightmap, Mesh, PerspectiveCamera,
+    PlaneGeometry, Ray, Scene, Skeleton, SkinnedMesh, SphereGeometry, StandardMaterial, Texture2D,
+    TextureWrap, Transform, VatMesh, VatSource, pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -44,9 +46,22 @@ const SKY_SAMPLES: u32 = 36;
 /// Brightest value a baked texel can hold; the lightmap intensity restores it.
 const BAKE_RANGE: f32 = 2.0;
 
+/// Control points per side of the VAT sheet.
+const SHEET_GRID: u32 = 24;
+
+/// Which pass draws a part of the room.
+enum Pass {
+    /// A regular mesh.
+    Mesh(Geometry),
+    /// A skinned mesh bound to one joint, which carries the part's transform.
+    Skinned(Geometry),
+    /// A VAT sheet whose control points are sampled from the part's surface.
+    Vat,
+}
+
 /// One mesh of the room and the surface point behind each of its lightmap UVs.
 struct Part {
-    geometry: Geometry,
+    pass: Pass,
     color: [f32; 3],
     transform: Transform,
     /// Lightmap resolution.
@@ -71,17 +86,31 @@ fn sphere_surface(u: f32, v: f32, radius: f32) -> (Vec3, Vec3) {
     (n * radius, n)
 }
 
+/// A point of a rippled square sheet of half extent `half`, laid out like a VAT grid: `u` along
+/// `+X` and `v` along `+Z`.
+fn sheet_surface(u: f32, v: f32, half: f32) -> (Vec3, Vec3) {
+    let at = |u: f32, v: f32| {
+        let height = 0.16 * (u * TAU * 1.5).sin() * (v * TAU).cos();
+        Vec3::new((u * 2.0 - 1.0) * half, height, (v * 2.0 - 1.0) * half)
+    };
+    let (du, dv) = (
+        at(u + 1e-3, v) - at(u - 1e-3, v),
+        at(u, v + 1e-3) - at(u, v - 1e-3),
+    );
+    (at(u, v), dv.cross(du).normalize())
+}
+
 fn room() -> Vec<Part> {
     let plane = |color, transform| Part {
-        geometry: PlaneGeometry::new(10.0, 10.0),
+        pass: Pass::Mesh(PlaneGeometry::new(10.0, 10.0)),
         color,
         transform,
         size: (128, 128),
         surface: plane_surface,
         extent: 5.0,
     };
-    let sphere = |radius: f32, color, x: f32, z: f32| Part {
-        geometry: SphereGeometry::new(radius, 48),
+    let sphere = |pass: fn(Geometry) -> Pass, radius: f32, color, x: f32, z: f32| Part {
+        pass: pass(SphereGeometry::new(radius, 48)),
         color,
         transform: Transform::from_xyz(x, radius, z),
         size: (96, 48),
@@ -95,9 +124,17 @@ fn room() -> Vec<Part> {
     vec![
         plane([0.78, 0.76, 0.72], Transform::IDENTITY),
         plane([0.7, 0.72, 0.76], wall),
-        sphere(1.0, [0.86, 0.36, 0.2], -1.8, -1.0),
-        sphere(0.7, [0.2, 0.62, 0.66], 0.6, 0.9),
-        sphere(0.45, [0.9, 0.9, 0.9], 2.2, -0.3),
+        sphere(Pass::Mesh, 1.0, [0.86, 0.36, 0.2], -1.8, -1.0),
+        sphere(Pass::Skinned, 0.7, [0.2, 0.62, 0.66], 0.6, 0.9),
+        sphere(Pass::Mesh, 0.45, [0.9, 0.9, 0.9], 2.2, -0.3),
+        Part {
+            pass: Pass::Vat,
+            color: [0.82, 0.7, 0.3],
+            transform: Transform::from_xyz(2.9, 1.5, -2.6),
+            size: (96, 96),
+            surface: sheet_surface,
+            extent: 1.2,
+        },
     ]
 }
 
@@ -121,12 +158,51 @@ fn build_scene(parts: &[Part], lightmaps: Option<Vec<Texture2D>>) -> Scene {
         let material = StandardMaterial::new(part.color, 0.0, 0.9)
             .with_rim(0.0)
             .with_double_sided(true);
-        let mut mesh = Mesh::new(part.geometry.clone(), material).with_transform(part.transform);
-        if let Some(texture) = lightmaps.as_mut().and_then(Iterator::next) {
-            let id = scene.add_texture(texture);
-            mesh = mesh.with_lightmap(Lightmap::new(id).with_intensity(BAKE_RANGE));
+        let texture = lightmaps.as_mut().and_then(Iterator::next);
+        let lightmap = texture
+            .map(|texture| Lightmap::new(scene.add_texture(texture)).with_intensity(BAKE_RANGE));
+        match &part.pass {
+            Pass::Mesh(geometry) => {
+                let mut mesh = Mesh::new(geometry.clone(), material).with_transform(part.transform);
+                mesh.lightmap = lightmap;
+                scene.add_mesh(mesh);
+            }
+            Pass::Skinned(geometry) => {
+                let mesh = geometry.to_mesh_data();
+                let count = mesh.vertices.len();
+                let joint = scene.add_group("joint", part.transform);
+                let mut skin = SkinnedMesh::new(
+                    mesh,
+                    vec![[0; 4]; count],
+                    vec![[1.0, 0.0, 0.0, 0.0]; count],
+                    Skeleton::new(vec![joint], vec![Mat4::IDENTITY]),
+                    material,
+                );
+                skin.lightmap = lightmap;
+                scene.add_skinned_mesh(skin);
+            }
+            Pass::Vat => {
+                let half = Vec3::new(part.extent, 0.5, part.extent);
+                let bounds = Aabb::new(-half, half);
+                let span = (SHEET_GRID - 1) as f32;
+                let points: Vec<Vec3> = (0..SHEET_GRID * SHEET_GRID)
+                    .map(|i| {
+                        let (u, v) = ((i % SHEET_GRID) as f32, (i / SHEET_GRID) as f32);
+                        (part.surface)(u / span, v / span, part.extent).0
+                    })
+                    .collect();
+                let positions = pack_vat_position_texture(SHEET_GRID, SHEET_GRID, bounds, &points);
+                let source = VatSource::from_texture(
+                    scene.add_texture(positions),
+                    SHEET_GRID,
+                    SHEET_GRID,
+                    bounds,
+                );
+                let mut sheet = VatMesh::new(source, material).with_transform(part.transform);
+                sheet.lightmap = lightmap;
+                scene.add_vat_mesh(sheet);
+            }
         }
-        scene.add_mesh(mesh);
     }
     scene
 }

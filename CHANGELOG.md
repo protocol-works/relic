@@ -29,9 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - glTF import reads a mesh's second UV set (`TEXCOORD_1`) into `MeshData::lightmap_uvs`, and
   `GlbBuilder`, `write_glb` and `GltfExporter` write it back, so a scene unwrapped for baking in
   another tool keeps its lightmap UVs. The lightmap texture is still attached in code.
-- `relic-render` example `lightmap`: one room lit at runtime and by baked lightmaps.
+- Skinned and VAT meshes take a lightmap too (`SkinnedMesh::with_lightmap`,
+  `VatMesh::with_lightmap`; `NodeMut::set_lightmap` covers all three), lit the same way as a
+  regular mesh. A skinned mesh reads the second UV set of its base mesh.
+  `VatMesh::with_lightmap_uvs` gives a VAT surface one, with a UV per control point; without
+  it the lightmap is read through the grid's own UVs. Neither kind uploads a UV stream until it
+  is lightmapped. `InstancedMesh`, `BatchedMesh` and `Lod` nodes do not read lightmaps.
+- `relic-render` example `lightmap`: one room lit at runtime and by baked lightmaps, with a
+  skinned sphere and a VAT sheet among its meshes.
+- `bench_engine` times a frame of skinned meshes and one of VAT sheets (`--skinned-vat-only`
+  runs just those).
 - Cost for scenes without lightmaps: the lit mesh shader reads one more texture per fragment,
-  about 1–2% of a `bench_engine` PBR frame.
+  about 1–2% of a `bench_engine` PBR frame, and the same on the skinned frame. The VAT frame
+  is unchanged.
 
 ### Changed — Mesh & Instance Layout (Breaking)
 
@@ -41,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DefaultTextures` gained the lightmap texture, uniform and sampler at bindings `6..=8`
   (`DefaultTextures::create_lightmapped_material_bind_group`, `LightmapBinding`,
   `LightmapParams`).
+- `SkinnedMesh`, `SkinnedMeshEntry`, `VatMesh` and `VatMeshEntry` (`lightmap`; the VAT pair
+  also `lightmap_uvs`), `SkinnedDrawUniforms` (`lightmap_transform`) and
+  `VatCarrierKey` (`lightmap_uvs`) gained a field. A standalone `SkinnedMeshPass` or
+  `VatMeshPass` drawn with a lightmapped bind group needs its `ensure_lightmap_uvs` first.
 
 ### Added — InstancedMesh
 

@@ -362,6 +362,7 @@ pub struct Renderer {
     opaque_skinned_count: usize,
     vat_pass: Option<VatMeshPass>,
     video_vat_cache: DecodedVideoVatCache,
+    vat_lightmap_uvs: vat_encode::VatLightmapUvs,
     vat_state: VatFrameState,
     shader_pass: Option<ShaderPass>,
     sprites: Option<SpritePass>,
@@ -448,6 +449,7 @@ impl Renderer {
             opaque_skinned_count: 0,
             vat_pass: None,
             video_vat_cache: DecodedVideoVatCache::default(),
+            vat_lightmap_uvs: vat_encode::VatLightmapUvs::default(),
             vat_state: VatFrameState::default(),
             shader_pass: None,
             sprites: None,
@@ -980,10 +982,8 @@ impl Renderer {
             self.stats.instances += 1;
             let (mesh_id, tri_count) = self.ensure_skinned_mesh(device, queue, entry, frame);
             let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
-            let uniforms =
-                SkinnedDrawUniforms::from_standard_material(&joint_matrices, &entry.material)
-                    .with_receive_shadow(entry.receive_shadow);
-            let tex = self.resolve_material_textures(device, queue, scene, &entry.material, frame);
+            let (uniforms, tex) =
+                self.skinned_surface(device, queue, scene, entry, &joint_matrices, mesh_id, frame);
             let item = SkinnedItem {
                 mesh_id,
                 tri_count,
@@ -2229,7 +2229,7 @@ impl Renderer {
         });
         self.textures.map.retain(|_, t| fresh(t.last_used));
         self.offscreen.evict(fresh, &mut self.textures);
-        self.video_vat_cache.evict_stale(frame);
+        self.evict_vat_caches(frame);
         self.material_bgs.retain(|_, b| fresh(b.last_used));
         self.lightmaps.evict(&self.material_bgs);
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));

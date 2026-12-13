@@ -1,9 +1,10 @@
-//! Baked lighting for static meshes: a [`Lightmap`] texture read through a mesh's second UV set.
+//! Baked lighting: a [`Lightmap`] texture read through a mesh's second UV set.
 
 use crate::texture::TextureId;
 use crate::world::Mesh;
 
-/// Light baked into a texture, added to a [`Mesh`] as diffuse light it receives.
+/// Light baked into a texture, added to a [`Mesh`], [`crate::SkinnedMesh`] or
+/// [`crate::VatMesh`] as diffuse light it receives.
 ///
 /// The texture holds the light that arrives at each point of the surface: a texel of `1.0`
 /// times [`Self::intensity`] shows the surface in its own base color, the way a white ambient
@@ -12,13 +13,16 @@ use crate::world::Mesh;
 /// mode and filter, so a clamped atlas does not bleed across its border.
 ///
 /// The mesh is read through [`crate::MeshData::lightmap_uvs`], or through its first UV set when
-/// it has no second one. [`Self::uv_scale`] and [`Self::uv_offset`] then place those UVs inside
-/// the texture, so meshes that share one geometry can each own a rectangle of a shared atlas.
+/// it has no second one. A skinned mesh uses the second UV set of its base mesh, and a VAT mesh
+/// the one given to [`crate::VatMesh::with_lightmap_uvs`]. [`Self::uv_scale`] and
+/// [`Self::uv_offset`] then place those UVs inside the texture, so meshes that share one
+/// geometry can each own a rectangle of a shared atlas.
 ///
 /// A lightmap adds to the scene's lights rather than replacing them: turn off the lights and
 /// ambient terms that were baked into it. It applies to meshes drawn with a
 /// [`crate::StandardMaterial`]; transmissive surfaces let it through like any other diffuse
-/// light, and unlit materials ignore it.
+/// light, and unlit materials ignore it. [`crate::InstancedMesh`], [`crate::BatchedMesh`] and
+/// [`crate::Lod`] nodes do not read lightmaps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lightmap {
     /// The baked texture.
@@ -120,6 +124,76 @@ mod tests {
             node.set_lightmap(None);
         }
         assert_eq!(scene.mesh_mut(node).and_then(|m| m.lightmap), None);
+    }
+
+    #[test]
+    fn skinned_and_vat_meshes_carry_a_lightmap_that_set_lightmap_changes() {
+        use crate::{Aabb, Skeleton, SkinnedMesh, VatMesh, VatSource};
+        let mut scene = Scene::new();
+        let texture = scene.add_texture(Texture2D::from_rgba8(1, 1, vec![255; 4]));
+        let map = Lightmap::new(texture).with_uv_rect([0.5, 0.0], [0.5, 1.0]);
+        let quad = MeshData::unit_plane();
+        let count = quad.vertices.len();
+        let skin = SkinnedMesh::new(
+            quad,
+            vec![[0; 4]; count],
+            vec![[1.0, 0.0, 0.0, 0.0]; count],
+            Skeleton::new(Vec::new(), Vec::new()),
+            StandardMaterial::default(),
+        );
+        let skinned = scene.add_skinned_mesh(skin.with_lightmap(map));
+        let source =
+            VatSource::from_texture(texture, 2, 2, Aabb::new([0.0; 3].into(), [1.0; 3].into()));
+        let vat = scene
+            .add_vat_mesh(VatMesh::new(source, StandardMaterial::default()).with_lightmap(map));
+        assert_eq!(
+            scene.skinned_mesh(skinned).and_then(|e| e.lightmap),
+            Some(map)
+        );
+        assert_eq!(scene.vat_meshes()[0].lightmap, Some(map));
+
+        for node in [skinned, vat] {
+            if let Some(mut node) = scene.node_mut_by_id(node) {
+                node.set_lightmap(None);
+            }
+        }
+        assert_eq!(scene.skinned_mesh(skinned).and_then(|e| e.lightmap), None);
+        assert_eq!(scene.vat_meshes()[0].lightmap, None);
+    }
+
+    #[test]
+    fn vat_lightmap_uvs_are_interpolated_between_control_points() {
+        use crate::{Aabb, VatMesh, VatSource};
+        let mut scene = Scene::new();
+        let texture = scene.add_texture(Texture2D::from_rgba8(1, 1, vec![255; 4]));
+        let source =
+            VatSource::from_texture(texture, 3, 2, Aabb::new([0.0; 3].into(), [1.0; 3].into()));
+        let sheet = VatMesh::new(source, StandardMaterial::default()).with_subdivision(2);
+        // Two rows of three control points; `u` jumps unevenly so a per-cell lerp shows.
+        let uvs = vec![
+            [0.0, 0.0],
+            [0.2, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.2, 1.0],
+            [1.0, 1.0],
+        ];
+        scene.add_vat_mesh(sheet.clone().with_lightmap_uvs(uvs));
+        let entry = &scene.vat_meshes()[0];
+        assert!(entry.has_lightmap_uvs());
+        let fine = entry.subdivided_lightmap_uvs().unwrap_or_default();
+        // 5 x 3 vertices, row by row.
+        assert_eq!(fine.len(), 15);
+        let row: Vec<f32> = fine[..5].iter().map(|uv| uv[0]).collect();
+        assert_eq!(row, [0.0, 0.1, 0.2, 0.6, 1.0]);
+        assert_eq!(fine[5], [0.0, 0.5]);
+        assert_eq!(fine[14], [1.0, 1.0]);
+
+        // A set that does not match the control grid is ignored.
+        scene.add_vat_mesh(sheet.with_lightmap_uvs(vec![[0.5, 0.5]; 5]));
+        let wrong = &scene.vat_meshes()[1];
+        assert!(!wrong.has_lightmap_uvs());
+        assert_eq!(wrong.subdivided_lightmap_uvs(), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! WGSL shaders for [`super::SkinnedMeshPass`].
 
 use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
-use crate::mesh::wgsl::{MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL};
+use crate::mesh::wgsl::{LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL};
 
 /// The lit skinned shader up to the light loop, which [`build_skinned_wgsl`] splices in.
 const SKINNED_HEAD_WGSL: &str = r#"
@@ -47,6 +47,7 @@ struct SkinnedDrawUniforms {
     extra_params: vec4<f32>,
     volume_iridescence: vec4<f32>,
     aniso_film: vec4<f32>,
+    lightmap_transform: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -73,6 +74,7 @@ struct VertIn {
     @location(2) uv: vec2<f32>,
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
+    @location(5) lightmap_uv: vec2<f32>,
 };
 
 struct VertOut {
@@ -83,6 +85,7 @@ struct VertOut {
     @location(3) uv: vec2<f32>,
     @location(4) emissive_fog_shadow: vec3<f32>,
     @location(5) mat_params: vec4<f32>,
+    @location(6) lightmap_uv: vec2<f32>,
 };
 
 fn rotate_env_y(v: vec3<f32>, cos_yaw: f32, sin_yaw: f32) -> vec3<f32> {
@@ -122,6 +125,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.uv = v.uv * skin.uv_transform.xy + skin.uv_transform.zw;
     out.emissive_fog_shadow = skin.emissive_fog_shadow.xyz;
     out.mat_params = skin.material_params;
+    out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, skin.lightmap_transform);
     return out;
 }
 
@@ -452,13 +456,14 @@ fn perturb_normal(
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    // CRITICAL PORTABILITY: sample all 5 material textures and compute derivatives unconditionally
+    // CRITICAL PORTABILITY: sample all 6 material textures and compute derivatives unconditionally
     // in uniform control flow at the top of `fs_main`.
     let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
     let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
     let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
     let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
     let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+    let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
@@ -598,6 +603,10 @@ const SKINNED_TAIL_WGSL: &str = r#"
             }
         }
 
+        ambient_diff += lightmap_diffuse(
+            lightmap_sample, kd_env * (1.0 - transmission) * albedo * ao * cc_atten,
+        );
+
         var transmitted = vec3<f32>(0.0);
         if transmission > 0.001 {
             let eta = 1.0 / max(ior, 1.0);
@@ -664,7 +673,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
 /// shares with the instanced mesh shader.
 pub(super) fn build_skinned_wgsl() -> String {
     format!(
-        "{SKINNED_HEAD_WGSL}{}{SKINNED_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}",
+        "{SKINNED_HEAD_WGSL}{}{SKINNED_TAIL_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}",
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL)
     )
 }
