@@ -1,5 +1,6 @@
 //! The quality pane: presets, the device they were recommended for, a live switch for each
-//! [`QualitySettings`] field, and the film grain and vignette switches. Every control takes effect on the next frame.
+//! [`QualitySettings`] field, and the film grain and vignette switches. Every control takes
+//! effect on the next frame.
 
 use relic_example_scenes::format_particle_count;
 use relic_rune::prelude::*;

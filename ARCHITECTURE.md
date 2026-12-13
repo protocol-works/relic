@@ -114,10 +114,9 @@ The frame then records four phases:
    meshes, drawn right after the scene pass. Light shafts march view rays through a uniform haze
    at half resolution and read the shadow atlas the scene pass was lit with, so they need a
    directional or spot light that casts a shadow. The last stage, SMAA 1×, replaces FXAA on the
-   tone-mapped image. Film
-   grain and a vignette are opt-in parts of the tone-mapping pass itself. Grain depends only on
-   pixel position and a seed the application sets, so it holds still between frames and never
-   asks for a redraw.
+   tone-mapped image. Film grain and a vignette are opt-in parts of the tone-mapping pass
+   itself. Grain depends only on pixel position and a seed the application sets, so it holds
+   still between frames and never asks for a redraw.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.
