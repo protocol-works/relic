@@ -166,9 +166,7 @@ where
             "--physics" | "--arena" | "--tier4" => args.scene = SceneKind::Tier4Arena,
             "--postfx" => args.postfx = Some(true),
             "--no-postfx" => args.postfx = Some(false),
-            "--contact-shadows" => args.fx.contact_shadows = true,
-            "--ssr" => args.fx.ssr = true,
-            "--smaa" => args.fx.smaa = true,
+            switch if args.fx.set_switch(switch) => {}
             "--bokeh" => args.fx.bokeh_focus = Some(next_val()?.parse::<f32>()?),
             "--wireframe" => args.wireframe = true,
             "--no-shadows" => args.no_shadows = true,
@@ -213,7 +211,7 @@ where
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--contact-shadows] [--ssr] [--bokeh FOCUS_DISTANCE] [--smaa] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--contact-shadows] [--ssr] [--bokeh FOCUS_DISTANCE] [--smaa] [--film-grain] [--vignette] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -2153,8 +2151,16 @@ mod tests {
             );
         }
 
-        let lazy = parse_args_from(["--ssr", "--contact-shadows", "--smaa", "--bokeh", "6.5"])
-            .expect("lazy postfx CLI");
+        let lazy = parse_args_from([
+            "--ssr",
+            "--contact-shadows",
+            "--smaa",
+            "--bokeh",
+            "6.5",
+            "--film-grain",
+            "--vignette",
+        ])
+        .expect("lazy postfx CLI");
         let mut lazy_world = DemoWorld::new(lazy.scene, false);
         assert!(
             !lazy_world.postfx_config.ssr.enabled,
@@ -2164,6 +2170,7 @@ mod tests {
         let lazy_cfg = lazy_world.active_postfx().expect("postfx on");
         assert!(lazy_cfg.ssr.enabled && lazy_cfg.contact_shadows.enabled && lazy_cfg.smaa.enabled);
         assert!(lazy_cfg.bokeh.enabled);
+        assert!(lazy_cfg.film_grain.enabled && lazy_cfg.vignette.enabled);
         assert_eq!(lazy_cfg.bokeh.focus_distance, 6.5);
 
         let no_fx = parse_args_from(["--sculpture", "--no-postfx"]).expect("no-postfx CLI");

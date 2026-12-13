@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FeatureScene::set_detail` and `FeatureDeck::set_detail` tell a feature scene how much its
   host can afford (`Detail::Low`, `Balanced`, `High`).
 
+### Added — Film Grain & Vignette
+
+- `PostProcessConfig::with_film_grain(FilmGrainConfig)` adds monochrome grain to the tone-mapped
+  image, which hides banding in dark gradients. The grain is hashed from pixel position and
+  `FilmGrainConfig::seed`, so a headless render is repeatable and the grain holds still until
+  the application changes the seed. It is added after the anti-aliasing luma is taken, so FXAA
+  and SMAA do not mistake it for edges.
+- `PostProcessConfig::with_vignette(VignetteConfig)` darkens the image toward the frame edges
+  with a configurable intensity, start radius and falloff width.
+- Both are off by default and leave the output unchanged while off. `demo` takes `--film-grain`
+  and `--vignette`.
+
 ### Added — Irradiance Volume
 
 - `IrradianceVolume` (`Scene::with_irradiance_volume`, `Scene::irradiance_volume`): a grid of

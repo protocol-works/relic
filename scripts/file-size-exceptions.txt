@@ -2,7 +2,7 @@
 # Refresh with scripts/file-size.sh --update-exceptions.
 crates/relic-core/src/assets.rs 5111
 crates/relic-physics/src/collide.rs 1980
-crates/relic-render/src/post.rs 1760
-crates/relic-render/src/renderer.rs 2508
-examples/demo/src/main.rs 1934
+crates/relic-render/src/post.rs 1747
+crates/relic-render/src/renderer.rs 2507
+examples/demo/src/main.rs 1932
 examples/rune-embed/src/main.rs 3388

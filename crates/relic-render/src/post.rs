@@ -9,6 +9,9 @@
 //! pipelines and allocates its render targets only once enabled, and frees the targets as soon
 //! as it is disabled.
 //!
+//! Film grain ([`FilmGrainConfig`]) and a vignette ([`VignetteConfig`]) are opt-in parts of the
+//! tone-mapping composite and need no targets of their own.
+//!
 //! Requires only [`wgpu::Features::empty()`] and [`wgpu::Limits::downlevel_defaults()`], supporting
 //! both `1×` and `4×` MSAA HDR scene targets (`Rgba16Float` + `Depth32Float`).
 
@@ -28,8 +31,10 @@ use crate::texture::sampled_texture_entry;
 
 mod bokeh;
 mod chain;
+mod composite;
 mod config;
 mod contact;
+mod film;
 mod outline;
 mod shaders;
 mod smaa;
@@ -41,10 +46,13 @@ mod stage;
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
+pub use film::{FilmGrainConfig, VignetteConfig};
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
 
+use composite::CompositeUniforms;
+use film::FILM_WGSL;
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{
     AO_RAW_FORMAT, BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL,
@@ -84,15 +92,6 @@ struct BloomPassUniforms {
     texel_threshold: [f32; 4],
     /// `[tent_radius, upsample_weight, 0.0, 0.0]`.
     params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct CompositeUniforms {
-    /// `[exposure, bloom_intensity, ssao_enabled, bloom_enabled]`.
-    params: [f32; 4],
-    /// `[tone_mapping_code, 0.0, 0.0, 0.0]`.
-    mode: [f32; 4],
 }
 
 #[repr(C)]
@@ -720,7 +719,7 @@ impl EffectComposer {
 
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-composite-shader"),
-            source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{FILM_WGSL}{COMPOSITE_WGSL}").into()),
         });
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-composite-bgl"),
@@ -1667,24 +1666,12 @@ impl EffectComposer {
         };
         self.ensure_composite_pipeline(device, composite_dst_format);
 
-        let comp_u = CompositeUniforms {
-            params: [
-                self.config.exposure.max(0.0),
-                self.config.bloom.intensity.max(0.0),
-                if run_ssao && !self.lazy.ao_folded {
-                    1.0
-                } else {
-                    0.0
-                },
-                if run_bloom { 1.0 } else { 0.0 },
-            ],
-            mode: [
-                self.config.tone_mapping.code(),
-                if run_ldr { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
-            ],
-        };
+        let comp_u = CompositeUniforms::new(
+            &self.config,
+            run_ssao && !self.lazy.ao_folded,
+            run_bloom,
+            run_ldr,
+        );
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
         if let Some(comp_pipeline) = self.composite_pipelines.get(&composite_dst_format) {
@@ -1776,8 +1763,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<SsaoUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>(), 32);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 32);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<FxaaUniforms>(), 16);
         assert_eq!(std::mem::size_of::<FxaaUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<OutlineCameraUniforms>(), 64);

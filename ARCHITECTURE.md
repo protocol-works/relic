@@ -111,7 +111,10 @@ The frame then records four phases:
    HDR color between SSAO and bloom, in this order: contact shadows (which also fold SSAO into
    the color so later stages reflect and defocus it), screen-space reflections, then depth of
    field. SSR receivers come from a surface prepass of the opaque instanced meshes, drawn right
-   after the scene pass. The fourth, SMAA 1×, replaces FXAA on the tone-mapped image.
+   after the scene pass. The fourth, SMAA 1×, replaces FXAA on the tone-mapped image. Film
+   grain and a vignette are opt-in parts of the tone-mapping pass itself. Grain depends only on
+   pixel position and a seed the application sets, so it holds still between frames and never
+   asks for a redraw.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

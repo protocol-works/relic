@@ -102,9 +102,9 @@ pub use mesh::{
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
     BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer,
-    MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS,
-    OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig, SmaaConfig,
-    SsaoConfig, SsrConfig, SsrSurfacePipeline, ToneMapping,
+    FilmGrainConfig, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS, MAX_SMAA_SEARCH_STEPS,
+    MAX_SSR_STEPS, OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig,
+    SmaaConfig, SsaoConfig, SsrConfig, SsrSurfacePipeline, ToneMapping, VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};

@@ -26,6 +26,7 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **`EffectComposer`:** HDR post-processing with SSAO, bloom, ACES / AgX / Reinhard tone mapping,
   FXAA and selection outlines. Contact shadows, screen-space reflections, depth of field and SMAA
   are opt-in through `PostProcessConfig` and allocate nothing until enabled.
+  Film grain and a vignette are opt-in too, as part of the tone-mapping pass.
 - **`SplatPass`:** depth-sorted anisotropic Gaussian splats that depth-test against the scene.
 - **`GpuContext`:** device setup, headless or windowed. Optional features such as compressed
   textures are opt-in through `GpuContextOptions` and masked by what the adapter offers.
