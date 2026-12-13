@@ -21,6 +21,7 @@ use super::texture_cache::TextureCache;
 use super::{GeoKey, RenderStats, Renderer};
 use crate::context::TargetFormats;
 use crate::ibl::{CubeProbe, IblEnvironment, ProbeBaker, TransmissionGrabChain};
+use crate::irradiance_volume::LitFrameBindings;
 use crate::reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
@@ -162,6 +163,18 @@ impl OffscreenViews {
         };
         let (_, probe) = self.probed_geometry.get(node)?;
         self.probes.get(probe).map(|slot| slot.probe.env())
+    }
+
+    /// Points the mirrors of the main view at the probe volume of `lit`.
+    pub(super) fn set_mirror_probe_light(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lit: &LitFrameBindings,
+    ) {
+        if let Some(mirror_pass) = &mut self.mirror_pass {
+            mirror_pass.set_probe_light(device, queue, lit.irradiance.as_ref(), lit.tints_fog());
+        }
     }
 
     /// Records the mirrors of the main view into `pass`.

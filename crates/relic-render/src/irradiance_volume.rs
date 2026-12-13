@@ -5,6 +5,9 @@
 //! volume needs no 3D texture. The shader reads three faces in each of the two `Z` slices
 //! around a fragment: the sampler blends along `X` and `Y`, the shader along `Z`. The upload
 //! stores half floats and clamps negative values to zero.
+//!
+//! The lit mesh passes bind the atlas in their scene bind group. The sprite and point passes,
+//! which have no such group, bind it through a [`ProbeLightGroup`].
 
 use relic_core::IrradianceVolume;
 
@@ -12,29 +15,35 @@ use crate::ibl::f32_to_f16_clamped;
 use crate::light_clusters::LightClusterBinding;
 use crate::mesh::SharedMeshResources;
 
+mod probe_group;
+
+pub(crate) use probe_group::{ProbeLightGroup, ProbeShader, probe_light_wgsl, probe_variant_wgsl};
+
 /// Binding of the probe atlas in the scene bind group (`@group(0)`).
 pub(crate) const IRRADIANCE_VOLUME_BINDING: u32 = 10;
 
 const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// Probe lookup shared by every lit forward fragment shader. It relies on the including module
-/// for `u` and `ibl_sampler`.
-pub(crate) const IRRADIANCE_VOLUME_WGSL: &str = r#"
-@group(0) @binding(10) var irradiance_volume_atlas: texture_2d<f32>;
-
+/// The probe lookup, with `{U}` for the uniform that holds `irr_origin`, `irr_inv_size` and
+/// `irr_counts`, and `{S}` for a filtering sampler. It reads `irradiance_volume_atlas`.
+const IRRADIANCE_VOLUME_CORE_WGSL: &str = r#"
 // `origin` is the texel where face 0 of a slice starts, `cell` the position inside the slice.
 fn irradiance_volume_face(origin: vec2<f32>, cell: vec2<f32>, face: f32) -> vec3<f32> {
-    let counts = u.irr_counts.xyz;
-    let size = vec2<f32>(counts.x * u.irr_counts.w, counts.y * 6.0 * u.irr_inv_size.w);
+    let counts = {U}.irr_counts.xyz;
+    let size = vec2<f32>(counts.x * {U}.irr_counts.w, counts.y * 6.0 * {U}.irr_inv_size.w);
     let uv = (origin + vec2<f32>(cell.x, face * counts.y + cell.y)) / size;
-    return textureSampleLevel(irradiance_volume_atlas, ibl_sampler, uv, 0.0).rgb;
+    return textureSampleLevel(irradiance_volume_atlas, {S}, uv, 0.0).rgb;
+}
+
+// The texel where `slice` starts. Slices fill the atlas row by row, `irr_counts.w` to a row.
+fn irradiance_volume_slice_origin(slice: f32) -> vec2<f32> {
+    let slice_row = floor((slice + 0.5) / {U}.irr_counts.w);
+    let slice_column = slice - slice_row * {U}.irr_counts.w;
+    return vec2<f32>(slice_column * {U}.irr_counts.x, slice_row * 6.0 * {U}.irr_counts.y);
 }
 
 fn irradiance_volume_slice(cell: vec2<f32>, slice: f32, n: vec3<f32>) -> vec3<f32> {
-    // Slices fill the atlas row by row, `irr_counts.w` to a row.
-    let slice_row = floor((slice + 0.5) / u.irr_counts.w);
-    let slice_column = slice - slice_row * u.irr_counts.w;
-    let origin = vec2<f32>(slice_column * u.irr_counts.x, slice_row * 6.0 * u.irr_counts.y);
+    let origin = irradiance_volume_slice_origin(slice);
     let weight = n * n;
     let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
     return weight.x * irradiance_volume_face(origin, cell, face.x)
@@ -42,22 +51,79 @@ fn irradiance_volume_slice(cell: vec2<f32>, slice: f32, n: vec3<f32>) -> vec3<f3
         + weight.z * irradiance_volume_face(origin, cell, face.z);
 }
 
+// The mean of the six faces of a slice: light from all directions at once.
+fn irradiance_volume_slice_mean(cell: vec2<f32>, slice: f32) -> vec3<f32> {
+    let origin = irradiance_volume_slice_origin(slice);
+    var sum = vec3<f32>(0.0);
+    for (var face = 0.0; face < 5.5; face += 1.0) {
+        sum += irradiance_volume_face(origin, cell, face);
+    }
+    return sum / 6.0;
+}
+
+// Position of `world_pos` in the probe grid, clamped to the box.
+fn irradiance_volume_grid(world_pos: vec3<f32>) -> vec3<f32> {
+    let t = clamp((world_pos - {U}.irr_origin.xyz) * {U}.irr_inv_size.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    return t * ({U}.irr_counts.xyz - vec3<f32>(1.0));
+}
+
 // Baked light received at `world_pos` by a surface with unit normal `n`; zero with no volume.
 fn irradiance_volume_light(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let intensity = u.irr_origin.w;
+    let intensity = {U}.irr_origin.w;
     if intensity <= 0.0 {
         return vec3<f32>(0.0);
     }
-    let counts = u.irr_counts.xyz;
-    let t = clamp((world_pos - u.irr_origin.xyz) * u.irr_inv_size.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
-    let grid = t * (counts - vec3<f32>(1.0));
+    let grid = irradiance_volume_grid(world_pos);
     // Texel centres: half a texel inside the slice, so the filter never reads a neighbour slice.
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
-    let z1 = min(z0 + 1.0, counts.z - 1.0);
+    let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
     let near = irradiance_volume_slice(cell, z0, n);
     let far = irradiance_volume_slice(cell, z1, n);
     return mix(near, far, grid.z - z0) * intensity;
+}
+
+// Baked light received at `world_pos` from all directions at once; zero with no volume.
+fn irradiance_volume_ambient(world_pos: vec3<f32>) -> vec3<f32> {
+    let intensity = {U}.irr_origin.w;
+    if intensity <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let grid = irradiance_volume_grid(world_pos);
+    let cell = grid.xy + vec2<f32>(0.5);
+    let z0 = floor(grid.z);
+    let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
+    let near = irradiance_volume_slice_mean(cell, z0);
+    let far = irradiance_volume_slice_mean(cell, z1);
+    return mix(near, far, grid.z - z0) * intensity;
+}
+"#;
+
+/// [`IRRADIANCE_VOLUME_CORE_WGSL`] reading the uniform `uniform` through the sampler `sampler`.
+fn irradiance_volume_core_wgsl(uniform: &str, sampler: &str) -> String {
+    IRRADIANCE_VOLUME_CORE_WGSL
+        .replace("{U}", uniform)
+        .replace("{S}", sampler)
+}
+
+/// Probe lookup shared by every lit forward fragment shader. It relies on the including module
+/// for `u` and `ibl_sampler`.
+pub(crate) fn lit_irradiance_volume_wgsl() -> String {
+    format!(
+        "@group(0) @binding(10) var irradiance_volume_atlas: texture_2d<f32>;\n{}\n{LIT_FOG_WGSL}",
+        irradiance_volume_core_wgsl("u", "ibl_sampler")
+    )
+}
+
+/// The fog colour of a lit forward fragment shader.
+const LIT_FOG_WGSL: &str = r#"
+// The scene's fog colour at `world_pos`: multiplied by the probe light there when the fog
+// opted in to it (`irr_fog.x`).
+fn fog_color_at(world_pos: vec3<f32>) -> vec3<f32> {
+    if u.irr_fog.x > 0.5 {
+        return u.fog_color.rgb * irradiance_volume_ambient(world_pos);
+    }
+    return u.fog_color.rgb;
 }
 "#;
 
@@ -82,6 +148,8 @@ pub(crate) struct LitFrameBindings {
     pub(crate) clusters: Option<LightClusterBinding>,
     /// Baked probe light (`None` adds none).
     pub(crate) irradiance: Option<IrradianceVolumeBinding>,
+    /// Whether the scene's fog takes the probe light ([`relic_core::Fog::probe_light`]).
+    pub(crate) fog_probe_light: bool,
 }
 
 impl LitFrameBindings {
@@ -105,6 +173,11 @@ impl LitFrameBindings {
             Some(volume) => &volume.view,
             None => shared.dummy_ibl().grab_view(),
         }
+    }
+
+    /// Whether fog is multiplied by probe light this frame: it opted in and there is a volume.
+    pub(crate) fn tints_fog(&self) -> bool {
+        self.fog_probe_light && self.irradiance.is_some()
     }
 }
 

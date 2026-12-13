@@ -37,6 +37,9 @@ pub struct Sprite {
     pub pickable: bool,
     /// Whether camera frustum culling may skip this sprite when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Whether the scene's [`crate::IrradianceVolume`] lights this sprite (`false` by default).
+    /// See [`Self::with_probe_light`].
+    pub probe_light: bool,
 }
 
 impl Sprite {
@@ -55,6 +58,7 @@ impl Sprite {
             cylindrical: false,
             pickable: true,
             frustum_culled: true,
+            probe_light: false,
         }
     }
 
@@ -118,6 +122,19 @@ impl Sprite {
     #[must_use]
     pub fn with_cylindrical(mut self, cylindrical: bool) -> Self {
         self.cylindrical = cylindrical;
+        self
+    }
+
+    /// Lights the sprite with the scene's [`crate::IrradianceVolume`].
+    ///
+    /// When enabled, the sprite's colour is multiplied by the light of the probes around its
+    /// centre, averaged over all directions ([`crate::IrradianceVolume::sample_ambient`]), so
+    /// smoke or dust darkens in shadow and takes the colour of nearby surfaces. Leave it off for
+    /// sprites that emit light, such as flares. Without a volume on the scene the sprite is
+    /// unchanged.
+    #[must_use]
+    pub fn with_probe_light(mut self, probe_light: bool) -> Self {
+        self.probe_light = probe_light;
         self
     }
 
@@ -196,6 +213,8 @@ pub struct SpriteEntry {
     pub pickable: bool,
     /// Whether camera frustum culling applies to this sprite.
     pub frustum_culled: bool,
+    /// Whether the scene's [`crate::IrradianceVolume`] lights this sprite.
+    pub probe_light: bool,
 }
 
 /// One colored endpoint vertex of a [`LineSegments`] object.
@@ -429,6 +448,9 @@ pub struct PointsMaterial {
     pub depth_write: bool,
     /// Optional sprite texture (`None` renders procedural anti-aliased soft circular discs).
     pub texture: Option<TextureId>,
+    /// Whether the scene's [`crate::IrradianceVolume`] lights the particles (`false` by
+    /// default). See [`Self::with_probe_light`].
+    pub probe_light: bool,
 }
 
 impl Default for PointsMaterial {
@@ -449,6 +471,7 @@ impl PointsMaterial {
             blend_mode: BlendMode::Alpha,
             depth_write: false,
             texture: None,
+            probe_light: false,
         }
     }
 
@@ -496,6 +519,19 @@ impl PointsMaterial {
     #[must_use]
     pub const fn with_texture(mut self, texture: TextureId) -> Self {
         self.texture = Some(texture);
+        self
+    }
+
+    /// Lights the particles with the scene's [`crate::IrradianceVolume`].
+    ///
+    /// When enabled, each particle's colour is multiplied by the light of the probes around
+    /// it, averaged over all directions ([`crate::IrradianceVolume::sample_ambient`]). Leave it
+    /// off for particles that emit light, such as sparks. Without a volume on the scene the
+    /// particles are unchanged.
+    #[inline]
+    #[must_use]
+    pub const fn with_probe_light(mut self, probe_light: bool) -> Self {
+        self.probe_light = probe_light;
         self
     }
 

@@ -12,6 +12,10 @@ use relic_core::{Camera, Fog, ReflectorEntry};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::irradiance_volume::{IrradianceVolumeBinding, ProbeLightGroup, probe_light_wgsl};
+
+/// Bind group index of the pass's [`ProbeLightGroup`].
+const PROBE_GROUP: u32 = 1;
 use crate::texture::sampled_texture_entry;
 
 /// Most planar mirrors a [`crate::Renderer`] reflects in one frame; further ones are not drawn.
@@ -79,7 +83,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let fog_range = u.size_fog.w;
     if fog_range > 0.0001 {
         let fog = clamp((dist - u.size_fog.z) / fog_range, 0.0, 1.0);
-        rgb = mix(rgb, u.fog_color.rgb, fog);
+        rgb = mix(rgb, u.fog_color.rgb * probe_tint(in.world_pos).fog, fog);
     }
     return vec4<f32>(rgb, 1.0);
 }
@@ -149,6 +153,7 @@ pub struct ReflectorPass {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
+    probe_light: ProbeLightGroup,
 }
 
 impl ReflectorPass {
@@ -156,7 +161,9 @@ impl ReflectorPass {
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-reflector-shader"),
-            source: wgpu::ShaderSource::Wgsl(REFLECTOR_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)).into(),
+            ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-reflector-bgl"),
@@ -171,9 +178,10 @@ impl ReflectorPass {
                 sampled_texture_entry(2),
             ],
         });
+        let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::FRAGMENT);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-reflector-pl"),
-            bind_group_layouts: &[Some(&bgl)],
+            bind_group_layouts: &[Some(&bgl), Some(probe_light.layout())],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -214,7 +222,20 @@ impl ReflectorPass {
             bgl,
             pipeline,
             sampler,
+            probe_light,
         }
+    }
+
+    /// Points the pass at the scene's probe volume for this frame (`None` leaves the fog as it
+    /// is) and says whether the fog over the mirrors takes its light.
+    pub(crate) fn set_probe_light(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: Option<&IrradianceVolumeBinding>,
+        tint_fog: bool,
+    ) {
+        self.probe_light.set(device, queue, volume, tint_fog);
     }
 
     /// Bilinear clamping sampler for a reflection without a mip pyramid.
@@ -243,6 +264,7 @@ impl ReflectorPass {
         };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        self.probe_light.bind_for_draw(pass, PROBE_GROUP, false);
         pass.draw(0..6, 0..1);
     }
 }

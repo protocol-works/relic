@@ -20,6 +20,10 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **Irradiance volume:** `Scene::irradiance_volume`, a grid of baked probes that lights every
   mesh without a lightmap: anything that moves, and the `InstancedMesh`, `BatchedMesh` and
   `Lod` nodes that cannot take one. It is stored in a 2D atlas, so it needs no 3D texture.
+  Distance fog, sprites, point clouds and compute particles can opt in to the same light,
+  averaged over all directions (`Fog::with_probe_light`, `Sprite::with_probe_light`,
+  `PointsMaterial::with_probe_light`, `GpuParticleParams::with_probe_light`), and custom
+  shaders read it through `SHADER_PROBE_LIGHT_WGSL`.
 - **Shadows:** one PCF atlas for cascaded directional, spot and six-face point-light shadows,
   including alpha-cutout casters.
 - **Environment:** `IblCache` image-based lighting and a blurrable `SkyboxPass`.

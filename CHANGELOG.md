@@ -22,6 +22,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Feature scene `baked-light` in `demo` and `rune-embed`: the same room, switched between
   runtime lights and a bake made on the spot.
 
+### Added — Probe Light on Fog, Sprites, Points and GPU Particles
+
+- `Fog::with_probe_light`, `Sprite::with_probe_light` and `PointsMaterial::with_probe_light`
+  opt in to the light of the scene's `IrradianceVolume`. The fog colour, or the sprite's or
+  particle's own colour, is multiplied by the light of the probes around it, averaged over all
+  directions, so fog and smoke are dark in shadow and take the colour of nearby surfaces. All
+  three are off by default and unchanged without a volume.
+- Probe-lit fog covers meshes, sprites, points, lines and reflectors. Ribbons draw no fog.
+- Fragment-only custom shaders gained `relic_fog_color(world_pos)`, the fog colour as the
+  built-in materials draw it, and `relic_probe_light(world_pos, normal)` and
+  `relic_probe_ambient(world_pos)`, which read the volume (`SHADER_PROBE_LIGHT_WGSL`). These,
+  and the names `probe`, `probe_sampler`, `probe_tint`, `ProbeLight`, `ProbeTint` and
+  `irradiance_volume_*`, are now taken in a fragment-only shader. `ShaderPass` pipelines have a
+  third bind group for the probes.
+- `GpuParticleParams::with_probe_light` lights compute particles by the volume given to
+  `GpuParticleSystem::set_irradiance_volume`. `GpuParticleParams` gained a public `probe_light`
+  field.
+- `IrradianceVolume::sample_ambient` and `AmbientCube::mean` read the same direction-less light
+  on the CPU.
+- The `lightmap` example gained two rows: fog over a floor grid and a mirror, dust and smoke,
+  without and with probe light.
+- `Fog`, `Sprite`, `SpriteEntry` and `PointsMaterial` gained a public `probe_light` field: code
+  that builds them with a struct literal must set it.
+
 ### Added — WebP Decoding (`relic-image` `webp` Feature)
 
 - Opt-in `webp` feature on `relic-image` (and on the `relic` facade): `decode_webp` /
@@ -81,7 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   light of the probes around it as diffuse light, so objects that move through a baked scene no
   longer look detached from it. Instanced, batched, skinned and VAT meshes all read it.
 - `IrradianceVolume::from_fn` bakes the probes from a closure, `set_probe` edits one, and
-  `sample` reads the same light on the CPU, for example to tint particles or fog. Changing
+  `sample` reads the same light on the CPU. Changing
   `intensity` uploads nothing. A mesh whose lightmap is faded to intensity `0.0` still counts
   as lightmapped and does not read the volume.
 - The probes are stored in a 2D atlas, so the volume works within `downlevel_defaults` and
