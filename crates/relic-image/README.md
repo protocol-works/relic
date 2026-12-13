@@ -83,9 +83,9 @@ recognize them too.
   code.
 * Malformed, truncated, or unsupported files return `ImageError`. A JPEG without an end-of-image
   marker counts as truncated, and so does a WebP shorter than its RIFF header or one of its chunks
-  declares. Decoding is meant never to panic: the test suite cuts its small
-  fixtures short at every length (the large one at intervals) and flips bytes throughout them,
-  with PNG checksums repaired so the damage reaches the chunk parsers.
+  declares. Decoding is meant never to panic: the test suite cuts its small fixtures short at every
+  length (the large one at intervals) and flips bytes throughout them, with PNG checksums repaired
+  so the damage reaches the chunk parsers.
 * `DecodeLimits` caps the decoded size before any pixel buffer is allocated (`8192 × 8192` pixels
   by default); use the `*_with_limits` functions to change it. Within the cap, memory follows the
   size a file declares, and a few kilobytes can validly declare the full cap. Peak memory while
@@ -95,9 +95,9 @@ recognize them too.
 * Gamma, color-profile and EXIF orientation metadata is ignored.
 
 The `relic` facade re-exports this crate as `relic::image` (and its main items in
-`relic::prelude`) behind its opt-in `image` feature; its `ktx2` and `webp` features add KTX2 and WebP support.
-`decode_png` and `decode_jpeg` are not in the prelude: `relic-core` has a small PNG codec of its
-own for glTF export, and the prelude's `decode_png` is that one (non-interlaced files only, `None`
-on failure). Use `relic::image::decode_png` or `decode_image` for the full decoder.
+`relic::prelude`) behind its opt-in `image` feature; its `ktx2` and `webp` features add KTX2 and
+WebP support. `decode_png` and `decode_jpeg` are not in the prelude: `relic-core` has a small PNG
+codec of its own for glTF export, and the prelude's `decode_png` is that one (non-interlaced files
+only, `None` on failure). Use `relic::image::decode_png` or `decode_image` for the full decoder.
 
 Licensed under MIT OR Apache-2.0.

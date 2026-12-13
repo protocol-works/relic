@@ -67,30 +67,25 @@ batch per parameter set; custom `MeshData` batches per `Arc`. Textures upload on
 resources unused for a bounded number of frames are evicted. `RenderStats` reports what each frame
 drew.
 
-An `InstancedMesh` is one node and one batch whose instance buffer persists across frames. The
-mesh's `InstanceBvh` orders instances into spatial chunks: the renderer uploads only the chunks
-written since the last frame, and culls chunks, not instances, against the camera and each shadow
-view. The same index answers `Scene::pick`. A `BatchedMesh` is one node of several geometries
-under one material: each geometry's instances are kept, uploaded, culled and picked this way, in a
-batch of their own, and an instance keeps its id when it changes geometry.
+An `InstancedMesh` is one node and one batch whose instance buffer persists across frames. Its
+`InstanceBvh` orders instances into spatial chunks, so the renderer uploads only the chunks written
+since the last frame and culls whole chunks against the camera and each shadow view; the same index
+answers `Scene::pick`. A `BatchedMesh` does this per geometry, for several geometries under one
+material.
 
-Before the main view, the renderer draws the scene's offscreen views that are due. Each is a
-complete frame of its own, submitted ahead of the main one and never read back:
+Offscreen views that are due are drawn before the main view, each as a complete frame that is never
+read back:
 
-- a `RenderTarget` draws another camera of the same scene, or a scene of its own through a nested
-  renderer (to a bounded depth), into a texture any material map can show;
-- a `CubeCamera` draws six faces from a point and convolves them into a local environment that
-  lights the meshes bound to it instead of the scene's;
-- each visible `Reflector` draws the scene from the camera reflected in its plane, with an oblique
-  near plane so nothing behind the mirror shows, into a mip pyramid the mirror samples by
+- a `RenderTarget` films the scene, or a scene of its own, from another camera into a texture any
+  material map can show;
+- a `CubeCamera` captures a local environment for the meshes bound to it;
+- a visible `Reflector` draws the scene mirrored in its plane into a mip pyramid it samples by
   roughness.
 
-A `RefreshPolicy` decides how often a target or probe is redrawn, and a probe is captured only
-while a mesh is bound to it. View state is kept per scene, and released when the view is removed
-from the scene or has gone unused for the eviction horizon. Offscreen views shade without light
-culling and do not draw mirrors. A target reads as black inside its own view and sees other
-targets as they were last drawn, so two targets that film each other trail by a frame per
-bounce instead of recursing within one.
+A `RefreshPolicy` sets how often each is redrawn, and its GPU state is released when the view leaves
+the scene or goes unused. Offscreen views shade without light culling and draw no mirrors. A target
+sees itself as black and other targets as last drawn, so targets that film each other trail by a
+frame instead of recursing.
 
 The frame then records four phases:
 
@@ -107,54 +102,36 @@ The frame then records four phases:
    particles.
 4. **Post-processing (optional).** `EffectComposer` takes the linear HDR frame through SSAO, bloom,
    exposure and tone mapping (ACES, AgX or Reinhard), FXAA, and selection outlines for
-   `Scene::outlined_nodes`. Further opt-in stages allocate nothing until enabled. Four rewrite the
-   HDR color between SSAO and bloom, in this order: contact shadows (which also fold SSAO into
-   the color so later stages reflect and defocus it), screen-space reflections, light shafts,
-   then depth of field. SSR receivers come from a surface prepass of the opaque instanced
-   meshes, drawn right after the scene pass. Light shafts march view rays through a uniform haze
-   at half resolution and read the shadow atlas the scene pass was lit with, so they need a
-   directional or spot light that casts a shadow. The last stage, SMAA 1×, replaces FXAA on the
-   tone-mapped image. Film grain and a vignette are opt-in parts of the tone-mapping pass
-   itself. Grain depends only on pixel position and a seed the application sets, so it holds
-   still between frames and never asks for a redraw.
+   `Scene::outlined_nodes`. Opt-in stages allocate nothing until enabled: contact shadows,
+   screen-space reflections, light shafts and depth of field rewrite the HDR color between SSAO and
+   bloom, in that order; SMAA replaces FXAA; film grain and a vignette are part of the tone-mapping
+   pass. Light shafts read the shadow atlas, so they need a light that casts a shadow.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.
 
-Lights are culled per cluster. The renderer bins the range sphere of each point and spot light
-into a grid of screen tiles and view-depth slices on the CPU and uploads one light bit mask per
-cluster as an `Rgba32Uint` texture; a fragment loads the mask of its cluster and shades only those
-lights. The masks are conservative and the shader keeps its exact range test, so culling never
-changes the image. Lights without a cutoff range, directional lights and the hemisphere light are
-in every cluster. Culling applies to frames encoded into an `OffscreenTarget`, whose size maps
-fragment coordinates to tiles; `Renderer::prepare` + `draw` into your own pass shade unculled.
+Point and spot lights are culled per cluster: the renderer bins each light's range sphere into
+screen tiles and depth slices on the CPU and uploads a bit mask per cluster, and a fragment shades
+only the lights in its cluster. The masks are conservative and the shader keeps its exact range
+test, so culling never changes the image. Culling needs an `OffscreenTarget`; `Renderer::prepare` +
+`draw` into your own pass shade unculled.
 
 ### Shading
 
 Each instance carries its transform and material parameters. The fragment shader evaluates:
 
 - **Direct light:** Cook-Torrance GGX with an IOR-derived Fresnel term, plus the `PhysicalMaterial`
-  lobes: a clearcoat layer, a Charlie cloth sheen, anisotropic GGX, and thin-film iridescence.
-  Each lobe is skipped when its factor is zero. `RectAreaLight` panels are integrated with
-  linearly transformed cosines from a table embedded in `relic-render`
-  (`examples/ltc_fit.rs` regenerates it); they cast no shadows.
+  lobes (clearcoat, cloth sheen, anisotropy, thin-film iridescence), each skipped when its factor
+  is zero. `RectAreaLight` panels are integrated with linearly transformed cosines and cast no
+  shadows.
 - **Transmission:** refracted scene color, absorbed along `thickness` by the material's volume
-  attenuation (Beer–Lambert).
+  attenuation.
 - **Image-based light:** a split-sum BRDF lookup with prefiltered specular and diffuse irradiance
   cubemaps from `IblCache` when `Scene::environment` is set, and an analytic hemisphere and softbox
   model when it is not.
-- **Baked light:** the mesh's `Lightmap`, or without one the scene's `IrradianceVolume`. Its
-  ambient-cube probes sit in a 2D atlas of `Z` slices: the sampler blends along `X` and `Y`,
-  and the shader blends the two nearest slices and the three faces the normal leans toward.
-- **Probe light without a normal:** fog, sprites, points and compute particles that opt in are
-  multiplied by the mean of a probe's six faces. Lit mesh shaders read it per fragment for the
-  fog colour. Every other pass reads the atlas through a small bind group of its own, with one
-  bind group for draws the probes light and one for draws they do not, so instances carry no
-  flag. The sprite, point and particle passes read it once per billboard, at its centre, and
-  the line pass at each end of a segment; only a second variant of their pipelines declares
-  the group, so draws that use no probe light run the plain shader. The mirror and
-  custom-shader passes read it per fragment. `GpuParticleSystem` is drawn by the application,
-  so it uploads its own copy of the volume it is given.
+- **Baked light:** the mesh's `Lightmap`, or without one the scene's `IrradianceVolume`, a grid of
+  ambient-cube probes stored in a 2D atlas. Fog, sprites, points and particles that opt in take
+  the volume's light averaged over all directions.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
 - **Shadows:** 3×3 hardware PCF across every shadow slot.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then

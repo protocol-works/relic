@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | [`relic-core`](crates/relic-core) | Keyed `Scene` and `SceneHost`, geometry, curves and 3D text, materials, lights, animation, picking, gizmos, and file loaders | `glam` |
 | [`relic-physics`](crates/relic-physics) | Deterministic rigid bodies, joints and queries, damped springs, camera rigs | `relic-core` |
 | [`relic-render`](crates/relic-render) | `Renderer`, shadows, IBL, refraction, post-processing, Gaussian splats, embeddable viewports | `relic-core`, `wgpu` |
-| [`relic-image`](crates/relic-image) | PNG, JPEG and KTX2 decoding into `Texture2D` | `relic-core` |
+| [`relic-image`](crates/relic-image) | PNG, JPEG, KTX2 and WebP decoding into `Texture2D` | `relic-core` |
 | [`relic`](crates/relic) | Facade: `use relic::prelude::*;` ([guide](crates/relic/README.md)) | the four above |
 | [`relic-rune`](crates/relic-rune) | Rune bridge: `App::with_relic()` and `.with_scene3d(...)` ([guide](crates/relic-rune/README.md)) | `relic`, `rune` |
 
@@ -131,9 +131,9 @@ relic = { git = "https://github.com/protocol-works/relic" }
 relic-rune = { git = "https://github.com/protocol-works/relic" }
 ```
 
-`relic` features: `compute` (GPU particles and cloth), `image` (PNG and JPEG textures), `ktx2`, `webp`.
-The GPU-free crates (`relic-core`, `relic-physics`, `relic-image`) can be used on their own. Relic
-pins `wgpu ~30.0` and `glam 0.34` and re-exports both (`relic::wgpu`, `relic::glam`).
+`relic` features: `compute` (GPU particles and cloth), `image` (PNG and JPEG textures), `ktx2` and
+`webp`. The GPU-free crates (`relic-core`, `relic-physics`, `relic-image`) can be used on their own.
+Relic pins `wgpu ~30.0` and `glam 0.34` and re-exports both (`relic::wgpu`, `relic::glam`).
 
 ## Use it with your agent
 
