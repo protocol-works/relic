@@ -12,6 +12,7 @@ mod camera_rigs;
 mod geometry;
 mod gltf_export;
 mod instancing;
+mod light_shafts;
 mod primitives;
 mod reflections;
 mod splats;
@@ -31,6 +32,7 @@ pub use camera_rigs::{CameraRigs, RigKind};
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use instancing::Instancing;
+pub use light_shafts::LightShaftHall;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
 pub use splats::GaussianSplats;
@@ -101,6 +103,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: Batching::INFO,
         build: || Box::new(Batching::new()),
+    },
+    FeatureEntry {
+        info: LightShaftHall::INFO,
+        build: || Box::new(LightShaftHall::new()),
     },
 ];
 
@@ -427,6 +433,20 @@ pub struct SplatLayer<'a> {
     pub revision: u64,
 }
 
+/// Volumetric light shafts a scene asks its host to draw (see [`FeatureScene::light_shafts`]):
+/// a uniform haze lit by the scene's shadow-casting lights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightShafts {
+    /// Brightness multiplier of the scattered light.
+    pub intensity: f32,
+    /// Fraction of light the haze scatters per world unit.
+    pub density: f32,
+    /// Longest distance marched along a view ray, in world units.
+    pub max_distance: f32,
+    /// Forward-scattering bias in `-0.95..=0.95`; `0.0` scatters evenly.
+    pub anisotropy: f32,
+}
+
 /// How much a host can afford to draw: its quality preset, as far as a scene's own content
 /// (how many instances, how many particles) is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,6 +554,12 @@ pub trait FeatureScene {
     fn click(&mut self, ray: &Ray) -> bool {
         let _ = ray;
         false
+    }
+
+    /// The light shafts the host should draw over the scene right now, if any. Hosts without a
+    /// light-shaft pass ignore it and show the scene without them.
+    fn light_shafts(&self) -> Option<LightShafts> {
+        None
     }
 
     /// A splat cloud for the host to draw over the scene, if there is one right now.

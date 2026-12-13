@@ -7,12 +7,26 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     ControlInput, ControlKind, Detail, FeatureDeck, FeatureId, FeatureScene, Gesture, HostSetup,
-    SceneKind,
+    LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
 use super::quality::QualityPreset;
 use super::{AppState, ORBIT_SENSITIVITY};
+
+/// `config` with the light shafts a feature scene asks for switched on.
+fn with_light_shafts(config: PostProcessConfig, shafts: Option<LightShafts>) -> PostProcessConfig {
+    let Some(shafts) = shafts else {
+        return config;
+    };
+    config.with_light_shafts(
+        LightShaftConfig::new()
+            .with_intensity(shafts.intensity)
+            .with_density(shafts.density)
+            .with_max_distance(shafts.max_distance)
+            .with_anisotropy(shafts.anisotropy),
+    )
+}
 
 static FONT: OnceLock<Option<relic::core::Font>> = OnceLock::new();
 
@@ -233,6 +247,16 @@ impl AppState {
                 .map_err(|error| format!("{setting}: {error}"))?;
         }
         Ok(())
+    }
+
+    /// `config` with the effects the active scene itself asks for.
+    pub(crate) fn scene_postfx(&self, config: PostProcessConfig) -> PostProcessConfig {
+        match self.scene {
+            SceneKind::Feature(id) => {
+                with_light_shafts(config, self.features.get(id).light_shafts())
+            }
+            _ => config,
+        }
     }
 
     /// The active camera: the feature scene's own if it has one, else the orbit camera, pulled

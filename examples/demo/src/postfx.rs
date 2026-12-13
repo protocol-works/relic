@@ -1,7 +1,9 @@
 //! Per-scene post-processing presets and the CLI switches for the opt-in effects.
 
 use relic::prelude::*;
-use relic_example_scenes::{DEFAULT_TIER2_EXPOSURE, SceneKind};
+use relic_example_scenes::{DEFAULT_TIER2_EXPOSURE, LightShafts, SceneKind};
+
+use super::DemoWorld;
 
 /// Opt-in post-processing effects requested on the command line.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -38,6 +40,35 @@ impl LazyFx {
             );
         }
         config
+    }
+}
+
+/// `config` with the light shafts a feature scene asks for switched on.
+pub(crate) fn with_light_shafts(
+    config: PostProcessConfig,
+    shafts: Option<LightShafts>,
+) -> PostProcessConfig {
+    let Some(shafts) = shafts else {
+        return config;
+    };
+    config.with_light_shafts(
+        LightShaftConfig::new()
+            .with_intensity(shafts.intensity)
+            .with_density(shafts.density)
+            .with_max_distance(shafts.max_distance)
+            .with_anisotropy(shafts.anisotropy),
+    )
+}
+
+impl DemoWorld {
+    /// `config` with the effects the active scene itself asks for.
+    pub(crate) fn scene_postfx(&self, config: PostProcessConfig) -> PostProcessConfig {
+        match self.scene {
+            SceneKind::Feature(id) => {
+                with_light_shafts(config, self.features.get(id).light_shafts())
+            }
+            _ => config,
+        }
     }
 }
 

@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a literal needs it, `PostProcessConfig::new()` and the `with_*` builders do not.
 - `relic-render` example `light_shafts`: one hall with the stage off, on, and on without a
   shadow. `bench_engine` times the 3-light PBR frame with light shafts on.
+- Feature scene `light-shafts` in `demo` and `rune-embed`: a colonnade with a sweeping sun.
+  `FeatureScene::light_shafts` lets a feature scene ask its host for the pass, and scene
+  shortcuts gain an eighth letter (`I`) for it.
 
 ### Changed — Instancing Scene Follows the Quality Preset
 

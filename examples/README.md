@@ -42,6 +42,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `area-lights` | Rectangular area lights over brushed metal, thin-film iridescence and absorbing glass | Softbox width, intensity, floor roughness, anisotropy, brush angle, film thickness, tint distance, helpers, sway |
 | `instancing` | An island of up to 100k columns in one `InstancedMesh` node; hover lifts the column under the pointer, click paints it | Instance count, ripple, culling, clear paint |
 | `batching` | Up to 60k props of five shapes in one `BatchedMesh` node; hover marks the prop under the pointer, click turns it into the next shape | Instance count, arrangement, culling, reset shapes |
+| `light-shafts` | Low sun through a colonnade, with the haze showing a beam in each gap between columns | Shafts on / off, haze, sun height, sun shadow, sun sweep |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
