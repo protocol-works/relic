@@ -15,6 +15,7 @@
 mod cloth;
 mod cloth_wgsl;
 mod colliders;
+mod particle_probe_light;
 mod particles;
 mod trimesh_stamp;
 

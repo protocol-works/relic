@@ -1134,12 +1134,13 @@ impl Fog {
 
     /// Lets the fog take the baked light of the scene's [`crate::IrradianceVolume`].
     ///
-    /// When enabled, the fog over a mesh, sprite or point is [`Self::color`] multiplied by the
-    /// light of the probes at that surface, averaged over all directions
+    /// When enabled, the fog over a mesh, sprite, point, line or reflector is [`Self::color`]
+    /// multiplied by the light of the probes at that surface, averaged over all directions
     /// ([`crate::IrradianceVolume::sample_ambient`]): fog in a dark corner is dark and fog beside
     /// a coloured wall takes its colour. Probe light of `1.0` shows the fog in its own colour.
-    /// Without a volume on the scene the fog is unchanged. Lines, ribbons, reflectors and
-    /// custom shader materials always fade to the plain [`Self::color`].
+    /// Without a volume on the scene the fog is unchanged. A custom shader material draws its
+    /// own fog: one written against the renderer's prelude reads this colour from
+    /// `relic_fog_color(world_pos)`.
     #[must_use]
     pub const fn with_probe_light(mut self, probe_light: bool) -> Self {
         self.probe_light = probe_light;

@@ -1,21 +1,21 @@
-//! The probe atlas for passes that draw unlit billboards ([`crate::SpritePass`],
-//! [`crate::PointsPass`]): one small bind group at `@group(2)`, read in the vertex stage once
-//! per billboard, at its centre. Only the probe variant of a pass's shader declares the group
-//! ([`billboard_wgsl`]); draws that use no probe light run the plain variant.
+//! The probe atlas for passes that have no lit scene bind group: one small bind group of their
+//! own, a [`ProbeLightGroup`], through which they read the scene's irradiance volume.
 //!
-//! A billboard has no normal, so it takes the light of the probes around it from all directions
-//! at once. Each pass owns a [`ProbeLightGroup`] with two bind groups: one whose draws are lit
-//! by the probes and one whose draws are not. A draw picks between them, so instances carry no
-//! extra data. Both tint the fog when the scene's fog opted in.
+//! What such a pass draws has no normal, so it takes the light of the probes around it from all
+//! directions at once. The group holds two bind groups: one whose draws are lit by the probes
+//! and one whose draws are not. A draw picks between them, so instances carry no extra data.
+//! Both tint the fog when the scene's fog opted in.
+//!
+//! [`crate::SpritePass`], [`crate::PointsPass`], [`crate::LinePass`] and the compute particle
+//! pass read it in the vertex stage, in a second variant of their shader
+//! ([`probe_variant_wgsl`]), so draws that use no probe light run the plain variant. The mirror
+//! and custom-shader passes read it per fragment ([`probe_light_wgsl`]).
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use super::{ATLAS_FORMAT, IrradianceVolumeBinding, irradiance_volume_core_wgsl};
 use crate::context::uniform_entry;
-
-/// Bind group index of a [`ProbeLightGroup`].
-pub(crate) const PROBE_LIGHT_GROUP: u32 = 2;
 
 /// Uniform block of a [`ProbeLightGroup`] (64 bytes, 16-byte aligned).
 #[repr(C)]
@@ -33,15 +33,40 @@ struct ProbeLightUniforms {
 
 const _: () = assert!(std::mem::size_of::<ProbeLightUniforms>() == 64);
 
-/// One of the two shaders of a billboard pass, from its `template`: the plain one when `probe`
-/// is `false`, and otherwise the one that reads the group, for draws the probes light or whose
-/// fog they tint. Draws that use no probe light keep the plain shader, so they pay nothing.
+/// How the shader template of a pass takes probe light in its vertex stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProbeShader {
+    /// Bind group index of the pass's [`ProbeLightGroup`].
+    pub(crate) group: u32,
+    /// First of the two `@location`s the probe variant adds to the vertex output.
+    pub(crate) first_location: u32,
+    /// WGSL expression, in the vertex stage, of the world position to read the probes at.
+    pub(crate) sample_at: &'static str,
+    /// Whether one read serves the whole primitive (a billboard, read at its centre) rather
+    /// than being blended between vertices.
+    pub(crate) flat: bool,
+}
+
+impl ProbeShader {
+    /// A billboard pass whose vertex stage names the billboard's centre `world_center`.
+    pub(crate) const fn billboard(first_location: u32) -> Self {
+        Self {
+            group: 2,
+            first_location,
+            sample_at: "world_center",
+            flat: true,
+        }
+    }
+}
+
+/// One of the two shaders of a pass, from its `template`: the plain one when `probe` is
+/// `false`, and otherwise the one that reads the group, for draws the probes light or whose fog
+/// they tint. Draws that use no probe light keep the plain shader, so they pay nothing.
 ///
-/// The template marks where probe light enters: `//PROBE_VARYINGS` in the vertex output (two
-/// `vec3`s from `@location(first_location)`), `//PROBE_VERTEX` in the vertex stage, where
-/// `world_center` is the billboard's centre and `out` the output, and `/*PROBE_SURFACE*/` and
+/// The template marks where probe light enters: `//PROBE_VARYINGS` in the vertex output,
+/// `//PROBE_VERTEX` in the vertex stage, whose output is `out`, and `/*PROBE_SURFACE*/` and
 /// `/*PROBE_FOG*/` after the colour and fog colour of the fragment stage, whose input is `in`.
-pub(crate) fn billboard_wgsl(template: &str, probe: bool, first_location: u32) -> String {
+pub(crate) fn probe_variant_wgsl(template: &str, probe: bool, shader: ProbeShader) -> String {
     if !probe {
         return [
             "//PROBE_VARYINGS",
@@ -52,25 +77,34 @@ pub(crate) fn billboard_wgsl(template: &str, probe: bool, first_location: u32) -
         .iter()
         .fold(template.to_owned(), |wgsl, marker| wgsl.replace(marker, ""));
     }
+    let first = shader.first_location;
+    let interpolate = if shader.flat {
+        " @interpolate(flat)"
+    } else {
+        ""
+    };
     let varyings = format!(
-        "@location({first_location}) @interpolate(flat) surface_light: vec3<f32>,\n    \
-         @location({}) @interpolate(flat) fog_light: vec3<f32>,",
-        first_location + 1
+        "@location({first}){interpolate} surface_light: vec3<f32>,\n    \
+         @location({}){interpolate} fog_light: vec3<f32>,",
+        first + 1
     );
-    // Probe light is read once per billboard, at its centre.
-    let vertex = "let tint = probe_tint(world_center);\n    \
-                  out.surface_light = tint.surface;\n    \
-                  out.fog_light = tint.fog;";
+    let vertex = format!(
+        "let tint = probe_tint({});\n    \
+         out.surface_light = tint.surface;\n    \
+         out.fog_light = tint.fog;",
+        shader.sample_at
+    );
     let wgsl = template
         .replace("//PROBE_VARYINGS", &varyings)
-        .replace("//PROBE_VERTEX", vertex)
+        .replace("//PROBE_VERTEX", &vertex)
         .replace("/*PROBE_SURFACE*/", " * in.surface_light")
         .replace("/*PROBE_FOG*/", " * in.fog_light");
-    format!("{wgsl}\n{}", probe_light_wgsl())
+    format!("{wgsl}\n{}", probe_light_wgsl(shader.group))
 }
 
-/// Declares the group, the probe lookup and `probe_tint` for a billboard shader.
-fn probe_light_wgsl() -> String {
+/// Declares a [`ProbeLightGroup`] at `@group(group)`, the probe lookups
+/// (`irradiance_volume_light`, `irradiance_volume_ambient`) and `probe_tint`.
+pub(crate) fn probe_light_wgsl(group: u32) -> String {
     format!(
         r#"
 struct ProbeLight {{
@@ -80,9 +114,9 @@ struct ProbeLight {{
     irr_flags: vec4<f32>,
 }};
 
-@group(2) @binding(0) var<uniform> probe: ProbeLight;
-@group(2) @binding(1) var irradiance_volume_atlas: texture_2d<f32>;
-@group(2) @binding(2) var probe_sampler: sampler;
+@group({group}) @binding(0) var<uniform> probe: ProbeLight;
+@group({group}) @binding(1) var irradiance_volume_atlas: texture_2d<f32>;
+@group({group}) @binding(2) var probe_sampler: sampler;
 {}
 // What probe light multiplies at one point: `surface` the colour drawn there, `fog` the fog
 // colour. Both are 1.0 unless the draw or the fog opted in and the scene has a volume.
@@ -109,7 +143,8 @@ fn probe_tint(world_pos: vec3<f32>) -> ProbeTint {{
     )
 }
 
-/// The `@group(2)` bind groups through which a billboard pass reads the scene's probes.
+/// The bind groups through which a pass without a lit scene bind group reads the scene's
+/// probes.
 #[derive(Debug)]
 pub(crate) struct ProbeLightGroup {
     layout: wgpu::BindGroupLayout,
@@ -125,9 +160,9 @@ pub(crate) struct ProbeLightGroup {
 }
 
 impl ProbeLightGroup {
-    /// A group with no volume: its draws are left as they are.
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let vertex = wgpu::ShaderStages::VERTEX;
+    /// A group with no volume, so its draws are left as they are, read by the shader `stages`.
+    pub(crate) fn new(device: &wgpu::Device, stages: wgpu::ShaderStages) -> Self {
+        let vertex = stages;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-probe-light-bgl"),
             entries: &[
@@ -264,9 +299,10 @@ impl ProbeLightGroup {
         flags[0] > 0.5 || flags[1] > 0.5
     }
 
-    /// Binds the group for the draws that follow; `lit` multiplies their colour by probe light.
-    pub(crate) fn bind_for_draw(&self, pass: &mut wgpu::RenderPass<'_>, lit: bool) {
-        pass.set_bind_group(PROBE_LIGHT_GROUP, &self.bind_groups[usize::from(lit)], &[]);
+    /// Binds the group at index `group` for the draws that follow; `lit` multiplies their
+    /// colour by probe light.
+    pub(crate) fn bind_for_draw(&self, pass: &mut wgpu::RenderPass<'_>, group: u32, lit: bool) {
+        pass.set_bind_group(group, &self.bind_groups[usize::from(lit)], &[]);
     }
 }
 
@@ -283,11 +319,11 @@ mod tests {
 
     #[test]
     fn the_plain_billboard_shader_carries_nothing_of_the_probe_path() {
-        let plain = billboard_wgsl(TEMPLATE, false, 3);
+        let plain = probe_variant_wgsl(TEMPLATE, false, ProbeShader::billboard(3));
         assert!(!plain.to_lowercase().contains("probe"), "{plain}");
         assert!(plain.contains("let c = base + fog;"));
 
-        let probe = billboard_wgsl(TEMPLATE, true, 3);
+        let probe = probe_variant_wgsl(TEMPLATE, true, ProbeShader::billboard(3));
         assert!(!probe.contains("PROBE"), "every marker is replaced");
         assert!(probe.contains("@location(3) @interpolate(flat) surface_light"));
         assert!(probe.contains("@location(4) @interpolate(flat) fog_light"));

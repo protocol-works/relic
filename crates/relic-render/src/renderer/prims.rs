@@ -12,7 +12,7 @@ use super::Renderer;
 
 impl Renderer {
     /// Uploads this frame's lines, sprites and points, creating each pass on first use, and
-    /// points the sprite and point passes at the probe volume of `lit`.
+    /// points the three passes and the main view's mirrors at the probe volume of `lit`.
     pub(super) fn upload_prims(
         &mut self,
         device: &wgpu::Device,
@@ -22,18 +22,21 @@ impl Renderer {
         fog: Option<Fog>,
         lit: &LitFrameBindings,
     ) {
+        let volume = lit.irradiance.as_ref();
+        let tint_fog = lit.tints_fog();
+        self.offscreen.set_mirror_probe_light(device, queue, lit);
         if !self.line_verts.is_empty() {
             let lines = self
                 .lines
                 .get_or_insert_with(|| LinePass::new(device, formats, 4096));
             lines.ensure_capacity(device, self.line_verts.len());
             lines.upload(queue, camera, fog, &self.line_verts);
+            lines.set_probe_light(device, queue, volume, tint_fog);
         } else if let Some(lines) = &mut self.lines {
             lines.upload(queue, camera, fog, &[]);
+            lines.set_probe_light(device, queue, volume, tint_fog);
         }
 
-        let volume = lit.irradiance.as_ref();
-        let tint_fog = lit.tints_fog();
         if !self.sprite_instances.is_empty() {
             let sprites = self
                 .sprites

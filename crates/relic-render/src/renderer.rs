@@ -1746,7 +1746,7 @@ impl Renderer {
                 .collect();
             self.shader_pass
                 .get_or_insert_with(|| ShaderPass::new(device, formats))
-                .prepare_stamped(device, queue, &relic_scene, &calls, frame);
+                .prepare_lit(device, queue, &relic_scene, &calls, frame, &lit);
         }
 
         // Ribbons.
