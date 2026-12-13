@@ -522,7 +522,7 @@ impl DemoWorld {
         } else {
             cfg.outline = OutlineConfig::disabled();
         }
-        Some(cfg)
+        Some(self.scene_postfx(cfg))
     }
 
     fn active_scene(&self) -> &Scene {

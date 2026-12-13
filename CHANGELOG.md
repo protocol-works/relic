@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Volumetric Light Shafts
+
+- `LightShaftConfig` (`PostProcessConfig::with_light_shafts`): an opt-in `EffectComposer` stage
+  that marches view rays through a uniform haze and samples the shadow maps of directional
+  lights (single map or cascades) and, unless `with_spot_lights(false)`, spot lights, so light
+  passing an occluder with gaps forms visible beams. A light without a shadow forms none. The
+  march runs at half resolution with dithered steps and a depth-aware blur, compiles and
+  allocates only once enabled, and frees its targets when disabled.
+- `Renderer` feeds the stage each frame; a standalone composer calls
+  `EffectComposer::set_light_shaft_sources` with `LightShaftSources`.
+- `PostProcessConfig` has a new public field (`light_shafts`); code that builds the struct with
+  a literal needs it, `PostProcessConfig::new()` and the `with_*` builders do not.
+- `relic-render` example `light_shafts`: one hall with the stage off, on, and on without a
+  shadow. `bench_engine` times the 3-light PBR frame with light shafts on.
+- Feature scene `light-shafts` in `demo` and `rune-embed`: a colonnade with a sweeping sun.
+  `FeatureScene::light_shafts` lets a feature scene ask its host for the pass, and scene
+  shortcuts gain an eighth letter (`I`) for it.
+
 ### Changed — Instancing Scene Follows the Quality Preset
 
 - In `rune-embed` the `instancing` scene starts with 5k columns on the `Low` preset, 20k on

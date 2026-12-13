@@ -24,8 +24,9 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   including alpha-cutout casters.
 - **Environment:** `IblCache` image-based lighting and a blurrable `SkyboxPass`.
 - **`EffectComposer`:** HDR post-processing with SSAO, bloom, ACES / AgX / Reinhard tone mapping,
-  FXAA and selection outlines. Contact shadows, screen-space reflections, depth of field and SMAA
-  are opt-in through `PostProcessConfig` and allocate nothing until enabled.
+  FXAA and selection outlines. Contact shadows, screen-space reflections, volumetric light
+  shafts, depth of field and SMAA are opt-in through `PostProcessConfig` and allocate nothing
+  until enabled.
   Film grain and a vignette are opt-in too, as part of the tone-mapping pass.
 - **`SplatPass`:** depth-sorted anisotropic Gaussian splats that depth-test against the scene.
 - **`GpuContext`:** device setup, headless or windowed. Optional features such as compressed

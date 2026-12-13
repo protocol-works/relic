@@ -4,6 +4,7 @@
 use super::bokeh::BokehConfig;
 use super::contact::ContactShadowConfig;
 use super::film::{FilmGrainConfig, VignetteConfig};
+use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
 
@@ -313,6 +314,8 @@ pub struct PostProcessConfig {
     pub contact_shadows: ContactShadowConfig,
     /// Screen-space reflections (`enabled = false` by default).
     pub ssr: SsrConfig,
+    /// Volumetric light shafts from shadow-casting lights (`enabled = false` by default).
+    pub light_shafts: LightShaftConfig,
     /// Physical depth-of-field bokeh (`enabled = false` by default).
     pub bokeh: BokehConfig,
     /// SMAA 1× morphological anti-aliasing (`enabled = false` by default; replaces FXAA when
@@ -355,6 +358,7 @@ impl PostProcessConfig {
             outline: OutlineConfig::disabled(),
             contact_shadows: ContactShadowConfig::disabled(),
             ssr: SsrConfig::disabled(),
+            light_shafts: LightShaftConfig::disabled(),
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
             film_grain: FilmGrainConfig::disabled(),
@@ -455,6 +459,14 @@ impl PostProcessConfig {
     #[must_use]
     pub const fn with_ssr(mut self, ssr: SsrConfig) -> Self {
         self.ssr = ssr;
+        self
+    }
+
+    /// Replaces the [`LightShaftConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_light_shafts(mut self, light_shafts: LightShaftConfig) -> Self {
+        self.light_shafts = light_shafts;
         self
     }
 
