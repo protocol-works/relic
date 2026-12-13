@@ -335,7 +335,7 @@ fn format_is_sniffed_from_magic_bytes_and_unknown_data_is_rejected() {
         Some(ImageFormat::Jpeg)
     );
     assert_eq!(ImageFormat::from_mime("IMAGE/Png"), Some(ImageFormat::Png));
-    assert_eq!(ImageFormat::from_mime("image/webp"), None);
+    assert_eq!(ImageFormat::from_mime("image/gif"), None);
     assert_eq!(ImageFormat::Png.mime(), "image/png");
 
     assert_eq!(decode_image(&png).expect("png").rgba(), &[1, 2, 3, 4]);
@@ -876,4 +876,20 @@ fn ktx2_files_are_recognized_but_need_the_ktx2_feature() {
         other => panic!("expected an unsupported error, got {other:?}"),
     }
     assert!(image_decoder(&file, Some("image/ktx2")).is_none());
+}
+
+#[cfg(not(feature = "webp"))]
+#[test]
+fn webp_files_are_recognized_but_need_the_webp_feature() {
+    let file: &[u8] = include_bytes!("fixtures/gradient-lossless.webp");
+    assert_eq!(ImageFormat::sniff(file), Some(ImageFormat::WebP));
+    assert_eq!(
+        ImageFormat::from_mime("image/webp"),
+        Some(ImageFormat::WebP)
+    );
+    match decode_image(file) {
+        Err(ImageError::Unsupported(message)) => assert!(message.contains("webp"), "{message}"),
+        other => panic!("expected an unsupported error, got {other:?}"),
+    }
+    assert!(image_decoder(file, Some("image/webp")).is_none());
 }

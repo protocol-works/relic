@@ -131,7 +131,7 @@ relic = { git = "https://github.com/protocol-works/relic" }
 relic-rune = { git = "https://github.com/protocol-works/relic" }
 ```
 
-`relic` features: `compute` (GPU particles and cloth), `image` (PNG and JPEG textures), `ktx2`.
+`relic` features: `compute` (GPU particles and cloth), `image` (PNG and JPEG textures), `ktx2`, `webp`.
 The GPU-free crates (`relic-core`, `relic-physics`, `relic-image`) can be used on their own. Relic
 pins `wgpu ~30.0` and `glam 0.34` and re-exports both (`relic::wgpu`, `relic::glam`).
 

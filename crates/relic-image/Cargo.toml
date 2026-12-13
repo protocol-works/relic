@@ -1,6 +1,6 @@
 [package]
 name = "relic-image"
-description = "Relic image: PNG and JPEG decoding into relic-core Texture2D. No GPU required."
+description = "Relic image: PNG and JPEG decoding into relic-core Texture2D, with opt-in KTX2 and WebP. No GPU required."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -17,10 +17,13 @@ default = []
 # KTX2 containers: raw RGB(A)8, BC1/3/4/5/7, and ASTC LDR payloads decoded to RGBA8 in software,
 # with zstd / zlib level supercompression.
 ktx2 = ["dep:astc-decode", "dep:bcdec_rs", "dep:miniz_oxide", "dep:ruzstd"]
+# WebP files: lossy (VP8) and lossless (VP8L), with or without alpha, decoded to RGBA8.
+webp = ["dep:image-webp"]
 
 [dependencies]
 astc-decode = { workspace = true, optional = true }
 bcdec_rs = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
 miniz_oxide = { workspace = true, optional = true }
 png.workspace = true
 relic-core.workspace = true

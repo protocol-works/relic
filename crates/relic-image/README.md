@@ -1,8 +1,8 @@
 # relic-image
 
 GPU-free image decoding for [Relic](https://github.com/protocol-works/relic): turns encoded **PNG**
-and **JPEG** files, and with the `ktx2` feature **KTX2** texture containers, into
-`relic_core::Texture2D` values.
+and **JPEG** files, and with the `ktx2` and `webp` features **KTX2** texture containers and
+**WebP** files, into `relic_core::Texture2D` values.
 
 `relic-core` depends only on `glam` and leaves compressed image formats to a caller-supplied
 `ImageDecoder`. This crate is that decoder.
@@ -57,6 +57,19 @@ software, so the result works on every GPU:
 * Cube maps, texture arrays, 3D textures, HDR formats (BC6H, ASTC HDR), and Basis Universal
   payloads return `ImageError::Unsupported`.
 
+## WebP (`webp` feature)
+
+```toml
+relic-image = { git = "https://github.com/protocol-works/relic", features = ["webp"] }
+```
+
+`decode_webp` / `Texture2D::from_webp_bytes` read lossy and lossless WebP files, with or without
+alpha, into RGBA8 flagged as sRGB color like PNG and JPEG. `decode_image` and `image_decoder`
+recognize them too.
+
+* Animations return `ImageError::Unsupported`.
+* A file is refused when its bitstream declares a different size than its canvas.
+
 ## Untrusted input
 
 * `#![forbid(unsafe_code)]`. PNG uses the [`png`](https://crates.io/crates/png) crate and JPEG uses
@@ -66,19 +79,23 @@ software, so the result works on every GPU:
   [`astc-decode`](https://crates.io/crates/astc-decode)) and zlib inflater
   ([`miniz_oxide`](https://crates.io/crates/miniz_oxide)) contain no `unsafe`; the Zstandard
   decoder ([`ruzstd`](https://crates.io/crates/ruzstd)) uses `unsafe` in its output buffers.
+  WebP uses [`image-webp`](https://crates.io/crates/image-webp), which forbids `unsafe` in its own
+  code.
 * Malformed, truncated, or unsupported files return `ImageError`. A JPEG without an end-of-image
-  marker counts as truncated. Decoding is meant never to panic: the test suite cuts its small
+  marker counts as truncated, and so does a WebP shorter than its RIFF header or one of its chunks
+  declares. Decoding is meant never to panic: the test suite cuts its small
   fixtures short at every length (the large one at intervals) and flips bytes throughout them,
   with PNG checksums repaired so the damage reaches the chunk parsers.
 * `DecodeLimits` caps the decoded size before any pixel buffer is allocated (`8192 × 8192` pixels
   by default); use the `*_with_limits` functions to change it. Within the cap, memory follows the
   size a file declares, and a few kilobytes can validly declare the full cap. Peak memory while
   decoding is two to three times the decoded RGBA8 size, up to about `700 MiB` at the default cap,
-  so lower the cap for untrusted files.
+  so lower the cap for untrusted files. A WebP bitstream's own frame size is held to the cap as
+  well, since the decoder sizes its working memory from it.
 * Gamma, color-profile and EXIF orientation metadata is ignored.
 
 The `relic` facade re-exports this crate as `relic::image` (and its main items in
-`relic::prelude`) behind its opt-in `image` feature; its `ktx2` feature adds KTX2 support.
+`relic::prelude`) behind its opt-in `image` feature; its `ktx2` and `webp` features add KTX2 and WebP support.
 `decode_png` and `decode_jpeg` are not in the prelude: `relic-core` has a small PNG codec of its
 own for glTF export, and the prelude's `decode_png` is that one (non-interlaced files only, `None`
 on failure). Use `relic::image::decode_png` or `decode_image` for the full decoder.

@@ -33,7 +33,9 @@ step "clippy-image" cargo clippy -p relic-image -p relic --features relic/image 
 step "test-image" cargo test -p relic-image
 step "clippy-ktx2" cargo clippy -p relic-image -p relic --features relic/ktx2 --all-targets -- -D warnings
 step "test-ktx2" cargo test -p relic-image --features ktx2
-step "doc-ktx2" env RUSTDOCFLAGS="-D warnings" cargo doc -p relic-image -p relic --features relic/ktx2 --no-deps
+step "clippy-webp" cargo clippy -p relic-image -p relic --features relic/webp --all-targets -- -D warnings
+step "test-webp" cargo test -p relic-image --features webp
+step "doc-image-formats" env RUSTDOCFLAGS="-D warnings" cargo doc -p relic-image -p relic --features relic/ktx2,relic/webp --no-deps
 
 step "clippy-rune" cargo clippy --offline --manifest-path examples/rune-embed/Cargo.toml -p relic-rune -p relic-example-rune-embed --features relic-rune/compute --all-targets -- -D warnings
 step "test-rune" cargo test --offline --manifest-path examples/rune-embed/Cargo.toml -p relic-rune -p relic-example-rune-embed
