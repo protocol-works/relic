@@ -1,6 +1,7 @@
 //! Alpha-to-coverage cutouts (`StandardMaterial::with_alpha_to_coverage`): the edge of a cutout
-//! is anti-aliased on a multisampled target, falls back to the hard discard on a single-sample
-//! one, and still casts a cutout shadow.
+//! is anti-aliased on a multisampled target, a small-featured cutout stays covered when it is
+//! drawn small, the edge falls back to the hard discard on a single-sample target, and it still
+//! casts a cutout shadow.
 //!
 //! Skips (passes) when no GPU adapter is available.
 
@@ -120,6 +121,63 @@ fn coverage_cutout_edges_are_anti_aliased_on_a_multisampled_target() {
             "{name} disc covers {area:.0} px, expected {disc:.0}"
         );
     }
+}
+
+/// Soft-edged dots on a 16-texel grid covering about two fifths of a 256² texture, the kind of
+/// fine detail its mips average away.
+fn dots_texture() -> Texture2D {
+    let (size, period) = (256_u32, 16.0_f32);
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for i in 0..size * size {
+        let u = (((i % size) as f32 + 0.5) % period) / period - 0.5;
+        let v = (((i / size) as f32 + 0.5) % period) / period - 0.5;
+        let inside = (0.36 - (u * u + v * v).sqrt()) * period;
+        let alpha = (inside * 0.5 + 0.5).clamp(0.0, 1.0);
+        rgba.extend_from_slice(&[255, 255, 255, (alpha * 255.0) as u8]);
+    }
+    Texture2D::from_rgba8(size, size, rgba)
+}
+
+/// Share of a dotted card of `width` (the view is 2 wide) that is drawn, on a 4× target.
+fn dotted_share(gpu: &GpuContext, width: f32, alpha_to_coverage: bool) -> f32 {
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let dots = scene.add_texture(dots_texture());
+    scene.add(Mesh::new(
+        PlaneGeometry::new(width, width),
+        StandardMaterial::dielectric([1.0, 1.0, 1.0], 1.0)
+            .with_rim(0.0)
+            .with_map(dots)
+            .with_alpha_cutoff(0.5)
+            .with_alpha_to_coverage(alpha_to_coverage),
+    ));
+    let rgba = render(gpu, &scene, 4);
+    let drawn: f32 = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| f32::from(px[0]) / 255.0)
+        .sum();
+    drawn / (width * 0.5 * SIZE as f32).powi(2)
+}
+
+#[test]
+fn a_small_featured_cutout_drawn_small_keeps_its_coverage() {
+    let Some(gpu) = gpu() else { return };
+    // Close up, the dots cover a share of the card either way.
+    let near = dotted_share(&gpu, 2.0, true);
+    assert!(near > 0.3, "got {near}");
+    // A quarter of that size, eight texels fall in a pixel: the mip averages the dots to an
+    // alpha below the cutoff, so the discard loses the whole card. Coverage raises the alpha
+    // with the mip level and keeps it.
+    let far_discard = dotted_share(&gpu, 0.5, false);
+    let far_coverage = dotted_share(&gpu, 0.5, true);
+    assert!(far_discard < 0.05, "got {far_discard}");
+    assert!(
+        far_coverage > near,
+        "the distant card keeps at least the share it covers close up: {far_coverage} vs {near}"
+    );
 }
 
 #[test]

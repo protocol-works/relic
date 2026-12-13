@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use relic_core::glam::{Mat4, Vec3};
+use relic_core::glam::{Mat4, Quat, Vec3};
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, DirectionalLight, GeometryVideo, GeometryVideoConfig,
     InstancedMesh, Mesh, OrthographicCamera, PlaneGeometry, PointLight, Scene, Skeleton,
@@ -130,6 +130,33 @@ fn what_stands_between_the_light_and_a_translucent_card_shadows_it() {
     assert!(
         shadowed[0] < 0.15 * lit[0],
         "the slab's shadow shows through the card: {shadowed:?} vs {lit:?}"
+    );
+}
+
+#[test]
+fn a_cutout_leaf_under_a_low_sun_behind_it_does_not_shadow_itself() {
+    let Some(gpu) = gpu() else { return };
+    // A double-sided cutout casts from both faces, so the side away from the sun is in the
+    // card's own shadow unless the lookup is made from the lit side. A low sun is the hard case:
+    // the normal offset then reaches furthest along the light.
+    let low_sun = |cast_shadow: bool| {
+        let dir = Quat::from_rotation_x(75_f32.to_radians()) * Vec3::NEG_Y;
+        DirectionalLight::new(dir, 1.0).with_cast_shadow(cast_shadow)
+    };
+    let leaf = white()
+        .with_alpha_cutoff(0.5)
+        .with_translucency(0.6, 0xffffff);
+    let through = |cast_shadow: bool| {
+        let mut scene = dark_scene().with_directional_light(low_sun(cast_shadow));
+        scene.add(card(leaf));
+        Frame::render(&gpu, &scene).at(0.0, 0.0)
+    };
+    let unshadowed = through(false);
+    assert!(unshadowed[0] > 40.0, "got {unshadowed:?}");
+    let shadowed = through(true);
+    assert!(
+        (shadowed[0] - unshadowed[0]).abs() < 4.0,
+        "the leaf darkens itself: {shadowed:?} vs {unshadowed:?}"
     );
 }
 
