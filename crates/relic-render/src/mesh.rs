@@ -798,6 +798,8 @@ pub(crate) struct MeshUniforms {
     irr_inv_size: [f32; 4],
     /// [`crate::irradiance_volume::IrradianceVolumeBinding::counts`].
     irr_counts: [f32; 4],
+    /// `x` is `1.0` when the fog colour is multiplied by the probe light.
+    irr_fog: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
 }
@@ -869,6 +871,7 @@ impl MeshUniforms {
             irr_origin: [0.0; 4],
             irr_inv_size: [0.0; 4],
             irr_counts: [0.0; 4],
+            irr_fog: [0.0; 4],
             lights,
             shadows: scene.shadows,
         }
@@ -884,6 +887,7 @@ impl MeshUniforms {
             self.irr_origin = volume.origin;
             self.irr_inv_size = volume.inv_size;
             self.irr_counts = volume.counts;
+            self.irr_fog[0] = f32::from(u8::from(frame.fog_probe_light));
         }
         self
     }
@@ -1517,7 +1521,7 @@ mod tests {
         assert!(std::mem::size_of::<GpuLight>() <= 16_384);
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 9744);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 9760);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 

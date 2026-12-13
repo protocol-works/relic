@@ -665,6 +665,7 @@ impl Scene {
             cylindrical: sprite.cylindrical,
             pickable: sprite.pickable,
             frustum_culled: sprite.frustum_culled,
+            probe_light: sprite.probe_light,
         };
         if !is_new {
             if let Some(t) = self.graph.transform_mut(id) {

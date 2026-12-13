@@ -58,6 +58,18 @@ impl AmbientCube {
         }
         out
     }
+
+    /// Light received from all directions at once: the mean of the six faces. It is what a
+    /// camera-facing billboard or a volume of fog receives, having no single normal.
+    pub fn mean(&self) -> [f32; 3] {
+        let mut out = [0.0; 3];
+        for face in &self.faces {
+            for (sum, value) in out.iter_mut().zip(face) {
+                *sum += value / 6.0;
+            }
+        }
+        out
+    }
 }
 
 /// A regular grid of [`AmbientCube`] probes over a world-space box, lighting what a
@@ -73,9 +85,14 @@ impl AmbientCube {
 /// Probes sit on the corners of the grid: the first is at the box minimum and the last at its
 /// maximum on each axis. An axis with one probe is constant along that axis.
 ///
+/// Things with no normal can opt in to the same light, averaged over all directions
+/// ([`Self::sample_ambient`]): distance fog with [`crate::Fog::with_probe_light`], sprites with
+/// [`crate::Sprite::with_probe_light`] and point clouds with
+/// [`crate::PointsMaterial::with_probe_light`].
+///
 /// The renderer stores the probes in a 2D texture ([`Self::atlas_rgba`]), so the volume needs no
-/// 3D texture support. Use [`Self::sample`] to read the same light on the CPU, for example to
-/// tint particles or fog.
+/// 3D texture support. [`Self::sample`] and [`Self::sample_ambient`] read the same light on the
+/// CPU.
 #[derive(Clone, Debug)]
 pub struct IrradianceVolume {
     min: Vec3,
@@ -213,6 +230,18 @@ impl IrradianceVolume {
     /// shades it. The renderer additionally stores the probes as half floats and treats
     /// negative light as none.
     pub fn sample(&self, position: Vec3, normal: Vec3) -> [f32; 3] {
+        self.blend(position, |probe| probe.evaluate(normal))
+    }
+
+    /// Light received at `position` from all directions at once ([`AmbientCube::mean`]),
+    /// blended and scaled like [`Self::sample`]. Fog, sprites and point clouds that opt in to
+    /// probe light are multiplied by it.
+    pub fn sample_ambient(&self, position: Vec3) -> [f32; 3] {
+        self.blend(position, AmbientCube::mean)
+    }
+
+    /// `light` of the eight probes around `position`, blended and scaled by the intensity.
+    fn blend(&self, position: Vec3, light: impl Fn(&AmbientCube) -> [f32; 3]) -> [f32; 3] {
         let size = self.max - self.min;
         let mut low = [0u32; 3];
         let mut high = [0u32; 3];
@@ -244,7 +273,7 @@ impl IrradianceVolume {
                 continue;
             }
             if let Some(probe) = self.probe(index) {
-                let light = probe.evaluate(normal);
+                let light = light(probe);
                 for (sum, value) in out.iter_mut().zip(light) {
                     *sum += weight * value;
                 }
@@ -341,6 +370,29 @@ mod tests {
         // The weights of a unit normal sum to one, so uniform light stays uniform.
         let grey = AmbientCube::uniform([0.25; 3]);
         assert!(close(grey.evaluate(Vec3::new(0.3, -0.8, 0.5)), [0.25; 3]));
+        assert!(close(grey.mean(), [0.25; 3]));
+        assert!(close(cube.mean(), [1.0 / 6.0; 3]));
+    }
+
+    #[test]
+    fn sample_ambient_is_the_mean_of_the_faces_between_probes() {
+        // Black at x = 0; at x = 4 only the +X face is lit, so its mean is a sixth of it.
+        let volume = IrradianceVolume::from_fn(
+            Vec3::ZERO,
+            Vec3::new(4.0, 0.0, 0.0),
+            [2, 1, 1],
+            |position| {
+                let mut cube = AmbientCube::BLACK;
+                cube.faces[0] = [position.x * 1.5, 0.0, position.x * 3.0];
+                cube
+            },
+        )
+        .with_intensity(2.0);
+        assert!(close(
+            volume.sample_ambient(Vec3::new(2.0, 1.0, 1.0)),
+            [1.0, 0.0, 2.0]
+        ));
+        assert!(close(volume.sample_ambient(Vec3::NEG_X), [0.0; 3]));
     }
 
     #[test]

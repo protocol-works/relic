@@ -141,6 +141,12 @@ Each instance carries its transform and material parameters. The fragment shader
 - **Baked light:** the mesh's `Lightmap`, or without one the scene's `IrradianceVolume`. Its
   ambient-cube probes sit in a 2D atlas of `Z` slices: the sampler blends along `X` and `Y`,
   and the shader blends the two nearest slices and the three faces the normal leans toward.
+- **Probe light without a normal:** fog, sprites and points that opt in are multiplied by the
+  mean of a probe's six faces. Lit mesh shaders read it per fragment for the fog colour. The
+  sprite and point passes read it once per billboard, at its centre, through their own small
+  bind group, with one bind group for draws the probes light and one for draws they do not, so
+  instances carry no flag. Only a second variant of their pipelines declares that group: draws
+  that use no probe light run the plain shader.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
 - **Shadows:** 3×3 hardware PCF across every shadow slot.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then

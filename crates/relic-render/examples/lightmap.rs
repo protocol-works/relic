@@ -1,6 +1,6 @@
 //! Headless comparison of realtime and baked lighting (`lightmap`).
 //!
-//! Renders the same room three times into one PNG, top to bottom. The room holds regular
+//! Renders the same room five times into one PNG, top to bottom. The room holds regular
 //! meshes, a skinned sphere posed by its joint and a rippled VAT sheet, and all of them take a
 //! lightmap:
 //!
@@ -10,7 +10,10 @@
 //!    are soft and surfaces darken where they meet. The three small spheres stand for objects
 //!    that move: they have no lightmap, so they stay black;
 //! 3. the same, plus an irradiance volume baked by the same ray caster. Each moving sphere now
-//!    receives the light of the probes around it, including the one in the large sphere's shadow.
+//!    receives the light of the probes around it, including the one in the large sphere's shadow;
+//! 4. the same, plus distance fog, two clouds of dust and two plumes of smoke that ignore the
+//!    volume: the fog is one flat colour and the dust and smoke in the shadows glow;
+//! 5. the same, with the fog, the dust and the smoke taking the light of the probes.
 //!
 //! ```bash
 //! cargo run -p relic-render --example lightmap --release -- --out target/lightmap.png
@@ -22,13 +25,13 @@ use std::error::Error;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    Aabb, AmbientCube, AmbientLight, DirectionalLight, Geometry, IrradianceVolume, Lightmap, Mesh,
-    PerspectiveCamera, PlaneGeometry, Ray, Scene, Skeleton, SkinnedMesh, SphereGeometry,
-    StandardMaterial, Texture2D, TextureWrap, Transform, VatMesh, VatSource,
-    pack_vat_position_texture,
+    Aabb, AmbientCube, AmbientLight, DirectionalLight, Fog, Geometry, IrradianceVolume, Lightmap,
+    Mesh, PerspectiveCamera, PlaneGeometry, Points, PointsMaterial, Ray, Scene, Skeleton,
+    SkinnedMesh, SphereGeometry, Sprite, StandardMaterial, Texture2D, TextureWrap, Transform,
+    VatMesh, VatSource, pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -76,6 +79,17 @@ const MOVERS: [Vec3; 3] = [
     Vec3::new(-0.7, 0.45, -1.9),
     Vec3::new(-2.6, 2.6, 1.2),
 ];
+
+/// Centre and radius of each cloud of dust: in the large sphere's shadow and in the open.
+const DUST_CLOUDS: [(Vec3, f32); 2] = [
+    (Vec3::new(-0.3, 0.7, -2.3), 0.75),
+    (Vec3::new(2.3, 0.9, 2.0), 0.75),
+];
+const DUST_PER_CLOUD: i32 = 260;
+/// Foot of each plume of smoke: in the large sphere's shadow by the wall and in the open.
+const SMOKE_PLUMES: [Vec3; 2] = [Vec3::new(-0.5, 0.4, -3.7), Vec3::new(3.7, 0.4, 1.0)];
+const SMOKE_PUFFS: i32 = 7;
+const FOG_COLOR: [f32; 3] = [0.5, 0.56, 0.66];
 
 /// One mesh of the room and the surface point behind each of its lightmap UVs.
 struct Part {
@@ -237,6 +251,54 @@ fn with_movers(mut room: Scene, volume: Option<IrradianceVolume>) -> Scene {
     room
 }
 
+/// A round puff that fades out toward its edge.
+fn puff_texture() -> Texture2D {
+    const SIZE: u32 = 64;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for i in 0..SIZE * SIZE {
+        let at = |k: u32| (k as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+        let r2 = at(i % SIZE).powi(2) + at(i / SIZE).powi(2);
+        let alpha = (1.0 - r2).clamp(0.0, 1.0).powi(2);
+        rgba.extend([255, 255, 255, (alpha * 255.0).round() as u8]);
+    }
+    Texture2D::from_rgba8(SIZE, SIZE, rgba).with_wrap(TextureWrap::ClampToEdge)
+}
+
+/// Adds distance fog, dust and smoke to `room`. With `probe_light` all three take the light of
+/// the room's irradiance volume; without it they are drawn in their own colour.
+fn with_haze(mut room: Scene, probe_light: bool) -> Scene {
+    room.fog = Some(Fog::from_linear(FOG_COLOR, 6.0, 18.0).with_probe_light(probe_light));
+    for (cloud, (center, radius)) in DUST_CLOUDS.into_iter().enumerate() {
+        let seed = cloud as i32 * 4;
+        let positions = (0..DUST_PER_CLOUD)
+            .map(|i| {
+                let offset = Vec3::new(hash(i, seed), hash(i, seed + 1), hash(i, seed + 2));
+                // Cubing the distance gathers the dust toward the middle of the cloud.
+                center + (offset * 2.0 - 1.0) * radius * hash(i, seed + 3).powi(3).max(0.15)
+            })
+            .collect();
+        let material = PointsMaterial::new([0.95, 0.93, 0.88], 0.07)
+            .with_opacity(0.85)
+            .with_probe_light(probe_light);
+        room.add_points(Points::new(positions, material));
+    }
+    let puff = room.add_texture(puff_texture());
+    for (plume, foot) in SMOKE_PLUMES.into_iter().enumerate() {
+        for i in 0..SMOKE_PUFFS {
+            let rise = i as f32 / (SMOKE_PUFFS - 1) as f32;
+            let sway = (hash(i, 20 + plume as i32) - 0.5) * 0.5;
+            let size = 0.7 + rise * 0.7;
+            room.add_sprite(
+                Sprite::new(Vec2::splat(size), [0.9, 0.9, 0.92, 0.5])
+                    .with_texture(puff)
+                    .with_position(foot + Vec3::new(sway, rise * 2.1, sway * 0.5))
+                    .with_probe_light(probe_light),
+            );
+        }
+    }
+    room
+}
+
 /// Whether nothing in `scene` blocks `ray` before it has travelled `reach`.
 fn unblocked(scene: &Scene, ray: &Ray, reach: f32) -> bool {
     scene.pick(ray).is_none_or(|hit| hit.distance >= reach)
@@ -358,10 +420,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let lightmaps = parts.iter().map(|part| bake(&room, part)).collect();
     let volume = bake_volume(&room);
     let baked_room = build_room(&parts, Some(lightmaps));
+    let probed_room = with_movers(baked_room.clone(), Some(volume));
     let rows = [
         with_movers(room, None),
-        with_movers(baked_room.clone(), None),
-        with_movers(baked_room, Some(volume)),
+        with_movers(baked_room, None),
+        probed_room.clone(),
+        with_haze(probed_room.clone(), false),
+        with_haze(probed_room, true),
     ];
 
     let height = ROW_HEIGHT * rows.len() as u32 + GAP * (rows.len() as u32 - 1);

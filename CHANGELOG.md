@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Probe Light on Fog, Sprites and Points
+
+- `Fog::with_probe_light`, `Sprite::with_probe_light` and `PointsMaterial::with_probe_light`
+  opt in to the light of the scene's `IrradianceVolume`. The fog colour, or the sprite's or
+  particle's own colour, is multiplied by the light of the probes around it, averaged over all
+  directions, so fog and smoke are dark in shadow and take the colour of nearby surfaces. All
+  three are off by default and unchanged without a volume.
+- Probe-lit fog covers meshes, sprites and points. Lines, ribbons, reflectors and custom shader
+  materials still fade to the plain fog colour, and `GpuParticleSystem` does not read the volume.
+- `IrradianceVolume::sample_ambient` and `AmbientCube::mean` read the same direction-less light
+  on the CPU.
+- The `lightmap` example gained two rows: fog, dust and smoke without and with probe light.
+- `Fog`, `Sprite`, `SpriteEntry` and `PointsMaterial` gained a public `probe_light` field: code
+  that builds them with a struct literal must set it.
+
 ### Changed — Instancing Scene Follows the Quality Preset
 
 - In `rune-embed` the `instancing` scene starts with 5k columns on the `Low` preset, 20k on
@@ -23,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   light of the probes around it as diffuse light, so objects that move through a baked scene no
   longer look detached from it. Instanced, batched, skinned and VAT meshes all read it.
 - `IrradianceVolume::from_fn` bakes the probes from a closure, `set_probe` edits one, and
-  `sample` reads the same light on the CPU, for example to tint particles or fog. Changing
+  `sample` reads the same light on the CPU. Changing
   `intensity` uploads nothing. A mesh whose lightmap is faded to intensity `0.0` still counts
   as lightmapped and does not read the volume.
 - The probes are stored in a 2D atlas, so the volume works within `downlevel_defaults` and

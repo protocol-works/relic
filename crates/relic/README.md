@@ -130,7 +130,7 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `ShadowMaterial` | `Mesh::shadow_catcher(geometry, ShadowMaterial::new())` |
 | `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
 | `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))` on a `Mesh`, `SkinnedMesh` or `VatMesh`, read through `MeshData::with_lightmap_uvs`, a glTF `TEXCOORD_1` set or `VatMesh::with_lightmap_uvs` |
-| `LightProbe`, as a grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))`; `volume.sample(position, normal)` reads it on the CPU |
+| `LightProbe`, as a grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))`; `volume.sample(position, normal)` reads it on the CPU. `Fog::with_probe_light(true)`, `Sprite::with_probe_light(true)` and `PointsMaterial::with_probe_light(true)` light fog, sprites and points with it |
 | `InstancedMesh` | `scene.add_instanced_mesh(InstancedMesh::new(geometry, material, count))`, then `set_matrix_at` / `set_color_at`; `hit.instance_id` names the picked instance |
 | `BatchedMesh` | `scene.add_batched_mesh(BatchedMesh::from_geometries(geometries, material))`, then `add_instance(geometry_id, matrix)`; `geometry_id_at(hit.instance_id)` names the picked geometry |
 | `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |

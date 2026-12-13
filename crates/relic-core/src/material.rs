@@ -1106,6 +1106,9 @@ pub struct Fog {
     pub near: f32,
     /// Distance where fog reaches 100%.
     pub far: f32,
+    /// Whether the fog takes the baked light of the scene's [`crate::IrradianceVolume`]
+    /// (`false` by default). See [`Self::with_probe_light`].
+    pub probe_light: bool,
 }
 
 impl Fog {
@@ -1115,12 +1118,32 @@ impl Fog {
             color: srgb_to_linear(hex_rgb(hex_srgb)),
             near,
             far,
+            probe_light: false,
         }
     }
 
     /// Creates linear distance fog from an already-linear RGB triple.
     pub const fn from_linear(color: [f32; 3], near: f32, far: f32) -> Self {
-        Self { color, near, far }
+        Self {
+            color,
+            near,
+            far,
+            probe_light: false,
+        }
+    }
+
+    /// Lets the fog take the baked light of the scene's [`crate::IrradianceVolume`].
+    ///
+    /// When enabled, the fog over a mesh, sprite or point is [`Self::color`] multiplied by the
+    /// light of the probes at that surface, averaged over all directions
+    /// ([`crate::IrradianceVolume::sample_ambient`]): fog in a dark corner is dark and fog beside
+    /// a coloured wall takes its colour. Probe light of `1.0` shows the fog in its own colour.
+    /// Without a volume on the scene the fog is unchanged. Lines, ribbons, reflectors and
+    /// custom shader materials always fade to the plain [`Self::color`].
+    #[must_use]
+    pub const fn with_probe_light(mut self, probe_light: bool) -> Self {
+        self.probe_light = probe_light;
+        self
     }
 }
 

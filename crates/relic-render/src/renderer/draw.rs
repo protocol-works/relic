@@ -179,12 +179,13 @@ impl Renderer {
                             .tex
                             .and_then(|k| self.sprite_bgs.get(&k))
                             .map(|c| &c.value);
-                        sprites.draw_range(
+                        sprites.draw_range_probe_lit(
                             pass,
                             sprite.range.clone(),
                             bg,
                             sprite.additive,
                             sprite.depth_write,
+                            sprite.probe_lit,
                         );
                     }
                 }
@@ -198,12 +199,13 @@ impl Renderer {
                     .tex
                     .and_then(|k| self.points_bgs.get(&k))
                     .map(|c| &c.value);
-                points.draw_range(
+                points.draw_range_probe_lit(
                     pass,
                     draw.range.clone(),
                     bg,
                     draw.additive,
                     draw.depth_write,
+                    draw.probe_lit,
                 );
             }
         }

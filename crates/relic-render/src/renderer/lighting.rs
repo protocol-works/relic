@@ -283,6 +283,7 @@ impl Renderer {
         let frame = LitFrameBindings {
             clusters,
             irradiance,
+            fog_probe_light: scene.fog.is_some_and(|fog| fog.probe_light),
         };
         (lighting, shadow_frustums, frame)
     }

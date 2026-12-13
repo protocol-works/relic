@@ -166,6 +166,7 @@ struct PrimDraw {
     tex: Option<u64>,
     additive: bool,
     depth_write: bool,
+    probe_lit: bool,
 }
 
 /// One draw of the back-to-front sorted screen-space refractive transmission sub-phase.
@@ -259,7 +260,7 @@ enum SortedKind {
     Vat(VatItem),
     Skinned(Box<SkinnedItem>),
     Shader(ShaderItem),
-    Sprite(SpriteInstance, Option<u64>, bool, bool),
+    Sprite(SpriteInstance, Option<u64>, [bool; 3]),
 }
 
 /// A transparent draw awaiting back-to-front sorting.
@@ -1065,14 +1066,14 @@ impl Renderer {
             if let Some(key) = tex {
                 self.ensure_prim_bind_group(device, key, true, frame);
             }
+            let additive = entry.blend_mode == BlendMode::Additive;
             sorted.push(SortedItem {
                 depth: view_depth(pos),
                 order: sorted.len(),
                 kind: SortedKind::Sprite(
                     instance,
                     tex,
-                    entry.blend_mode == BlendMode::Additive,
-                    entry.depth_write,
+                    [additive, entry.depth_write, entry.probe_light],
                 ),
             });
         }
@@ -1140,13 +1141,15 @@ impl Renderer {
                 tex,
                 additive: mat.blend_mode == BlendMode::Additive,
                 depth_write: mat.depth_write,
+                probe_lit: mat.probe_light,
             };
             match self.points_draws.last_mut() {
                 Some(last)
                     if last.range.end == start
                         && last.tex == draw.tex
                         && last.additive == draw.additive
-                        && last.depth_write == draw.depth_write =>
+                        && last.depth_write == draw.depth_write
+                        && last.probe_lit == draw.probe_lit =>
                 {
                     last.range.end = end;
                 }
@@ -1396,7 +1399,7 @@ impl Renderer {
                         _ => self.sorted_draws.push(SortedDraw::Shader(index..index + 1)),
                     }
                 }
-                SortedKind::Sprite(instance, tex, additive, depth_write) => {
+                SortedKind::Sprite(instance, tex, [additive, depth_write, probe_lit]) => {
                     let start = self.sprite_instances.len() as u32;
                     self.sprite_instances.push(instance);
                     let draw = PrimDraw {
@@ -1404,12 +1407,14 @@ impl Renderer {
                         tex,
                         additive,
                         depth_write,
+                        probe_lit,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Sprite(last))
                             if last.tex == tex
                                 && last.additive == additive
                                 && last.depth_write == depth_write
+                                && last.probe_lit == probe_lit
                                 && last.range.end == start =>
                         {
                             last.range.end = start + 1;
@@ -1697,35 +1702,7 @@ impl Renderer {
         }
 
         let fog = scene.fog;
-        if !self.line_verts.is_empty() {
-            let lines = self
-                .lines
-                .get_or_insert_with(|| LinePass::new(device, formats, 4096));
-            lines.ensure_capacity(device, self.line_verts.len());
-            lines.upload(queue, camera, fog, &self.line_verts);
-        } else if let Some(lines) = &mut self.lines {
-            lines.upload(queue, camera, fog, &[]);
-        }
-
-        if !self.sprite_instances.is_empty() {
-            let sprites = self
-                .sprites
-                .get_or_insert_with(|| SpritePass::new(device, formats, 256));
-            sprites.ensure_capacity(device, self.sprite_instances.len());
-            sprites.upload(queue, camera, fog, &self.sprite_instances);
-        } else if let Some(sprites) = &mut self.sprites {
-            sprites.upload(queue, camera, fog, &[]);
-        }
-
-        if !self.point_instances.is_empty() {
-            let points = self
-                .points
-                .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
-            points.ensure_capacity(device, self.point_instances.len());
-            points.upload(queue, camera, self.viewport, fog, &self.point_instances);
-        } else if let Some(points) = &mut self.points {
-            points.upload(queue, camera, self.viewport, fog, &[]);
-        }
+        self.upload_prims(device, queue, camera, formats, fog, &lit);
 
         // Custom shader draws (opaque first, then transparent in sorted order).
         let mut shader_tri_counts: Vec<u64> = Vec::with_capacity(shader_items.len());
@@ -2496,6 +2473,7 @@ mod lighting;
 mod material_cache;
 mod offscreen;
 mod postfx;
+mod prims;
 mod skin_cache;
 mod stats;
 mod texture_cache;
