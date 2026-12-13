@@ -25,19 +25,15 @@ and glTF Export scenes (default: the first common system font found).
 
 ## Phones and render quality
 
-A window the size of a phone gets a compact HUD: the view stays clear, and **Scenes**,
-**Controls** and **Quality** chips open one panel at a time. Drag orbits, pinch zooms, and the
-dock's Orbit / Pan button switches what a drag does.
+A phone-sized window gets a compact HUD: **Scenes**, **Controls** and **Quality** chips open one
+panel at a time, drag orbits, pinch zooms, and the dock's Orbit / Pan button switches what a drag
+does.
 
-The quality pane (`Q`, or the Quality button) switches render scale, MSAA, post-processing and
-its effects, and the Physics scene's GPU particle count while the scene runs. Its `Low`,
-`Balanced` and `High` presets fill those in; `Auto` picks the preset from the device and steps
-down one while frames stay slow. A scene's own effect switches still apply: an effect draws when
-both the scene and the pane have it on.
-
-A preset also sizes the content of scenes whose cost does not shrink with the resolution: the
-Instancing scene starts with 5k columns on `Low`, 20k on `Balanced` and 50k on `High`. A count
-picked in the scene's own controls stays.
+The quality pane (`Q`) sets render scale, MSAA, the post-processing effects and the Physics scene's
+particle count while the scene runs. Its `Low`, `Balanced` and `High` presets fill those in, and
+also size scenes whose cost does not shrink with resolution, such as Instancing. `Auto` picks a
+preset from the device and steps down while frames stay slow. An effect draws when both the scene
+and the pane have it on.
 
 ```bash
 just rune-embed --quality low                                 # auto (default) | low | balanced | high

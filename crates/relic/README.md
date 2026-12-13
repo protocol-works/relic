@@ -130,10 +130,10 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `Reflector` | `scene.add_reflector(Reflector::new(width, depth))` |
 | `ShadowMaterial` | `Mesh::shadow_catcher(geometry, ShadowMaterial::new())` |
 | `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
-| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))` on a `Mesh`, `SkinnedMesh` or `VatMesh`, read through `MeshData::with_lightmap_uvs`, a glTF `TEXCOORD_1` set or `VatMesh::with_lightmap_uvs` |
-| `LightProbe`, as a grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))`; `volume.sample(position, normal)` reads it on the CPU. `Fog::with_probe_light(true)`, `Sprite::with_probe_light(true)` and `PointsMaterial::with_probe_light(true)` light fog, sprites and points with it; a `ShaderMaterial` reads it with `relic_probe_light(world_pos, normal)` and `relic_fog_color(world_pos)` |
-| `InstancedMesh` | `scene.add_instanced_mesh(InstancedMesh::new(geometry, material, count))`, then `set_matrix_at` / `set_color_at`; `hit.instance_id` names the picked instance |
-| `BatchedMesh` | `scene.add_batched_mesh(BatchedMesh::from_geometries(geometries, material))`, then `add_instance(geometry_id, matrix)`; `geometry_id_at(hit.instance_id)` names the picked geometry |
+| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))`, read through `MeshData::with_lightmap_uvs` or a glTF `TEXCOORD_1` set |
+| `LightProbe`, as a grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))` |
+| `InstancedMesh` | `scene.add_instanced_mesh(InstancedMesh::new(geometry, material, count))`, then `set_matrix_at` / `set_color_at` |
+| `BatchedMesh` | `scene.add_batched_mesh(BatchedMesh::from_geometries(geometries, material))`, then `add_instance(geometry_id, matrix)` |
 | `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |
 | `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` |
 | 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |

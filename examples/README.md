@@ -66,7 +66,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 
 | Example | Shows |
 | --- | --- |
-| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` for post-processing, lights, points, compute, physics, BVH, splats, instanced scatter, and skinned and VAT meshes. Takes no `--out`; add `--features compute`, `-- --cpu-only` for just physics and raycasts, and `-- --skinned-vat-only` for just the skinned and VAT frames |
+| [`bench_engine`](../crates/relic-render/examples/bench_engine.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` across the renderer, physics, raycasts and splats. Takes no `--out`; add `--features compute`. `-- --cpu-only` and `-- --skinned-vat-only` run a subset |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |
@@ -74,7 +74,8 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`image_textures`](../crates/relic-render/examples/image_textures.rs) | PNG, JPEG and KTX2 textures decoded by `relic-image`; `--decoded` forces RGBA8 over compressed upload |
 | [`texture_filtering`](../crates/relic-render/examples/texture_filtering.rs) | No mips, trilinear, and 16× anisotropic filtering on one grazing-angle floor |
 | [`light_shafts`](../crates/relic-render/examples/light_shafts.rs) | One hall with light shafts off, on, and on with the sun's shadow off, which leaves no shafts |
-| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room of regular, skinned and VAT meshes lit by a shadow-mapped light, then by lightmaps baked in the example with every runtime light off, then with an irradiance volume lighting the spheres that have no lightmap, then with fog over a floor grid and a mirror, dust and smoke that ignore the volume and that take its light |
+| [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room under a live light, then lit only by baked lightmaps, then with an irradiance volume for the meshes that have none, then with probe-lit fog, dust and smoke |
+| [`ltc_fit`](../crates/relic-render/examples/ltc_fit.rs) | Not a render: regenerates the lookup table `relic-render` embeds for `RectAreaLight` shading |
 
 ## Headless verification
 
@@ -116,8 +117,8 @@ full-window snapshot.
 - **Sculpture:** `X` shatters, `R` rebuilds.
 - **Materials / Raycast:** `R` sends a wave; `[` / `]` steps dynamic lights in Raycast.
 - **PostFX:** `C` (or `R` in `demo`) crossfades clips; `[` / `]` steps exposure.
-- **Studio:** `W` / `E` / `S` (or `M`) gizmo mode, `L` world or local space, `H` debug helpers, `I` (or `R`
-  in `demo`) cycles environments, `[` / `]` skybox blur.
+- **Studio:** `W` / `E` / `S` (or `M`) gizmo mode, `L` world or local space, `H` debug helpers, `I`
+  (or `R` in `demo`) cycles environments, `[` / `]` skybox blur.
 - **Physics:** `Space` fires a cannonball (`U` is the turntable in `rune-embed`), `R` resets, `C`
   toggles cloth, `G` particles, `[` / `]` wind.
 
