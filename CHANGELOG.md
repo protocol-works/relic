@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_double_sided`. A refractive material (`with_transmission`) ignores it, and rectangular
   area lights are not transmitted.
 - `InstanceData::with_translucency` and `SkinnedDrawUniforms::with_translucency` for code that
-  fills the passes itself. `StandardMaterial` gained public `translucency` and
+  fills the passes itself; translucency and the refractive volume builders (`with_transmission`,
+  `with_thickness`, `with_volume_absorption`) replace each other, so the later call wins.
+  `StandardMaterial` gained public `translucency` and
   `translucency_color` fields, which breaks struct-literal construction.
 - `relic-render` example `translucency`: a tree against the sun and a paper screen in front of
   a lamp, opaque and translucent.

@@ -112,10 +112,12 @@ impl InstanceData {
 
     /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
     /// `absorption` per world unit and colour channel (see
-    /// [`relic_core::StandardMaterial::attenuation_coefficient`]); zero keeps it clear.
+    /// [`relic_core::StandardMaterial::attenuation_coefficient`]); zero keeps it clear. Ends any
+    /// [`Self::with_translucency`].
     #[inline]
     #[must_use]
     pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
+        self.clear_translucency();
         self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
         self
     }
@@ -124,18 +126,30 @@ impl InstanceData {
     /// cross it per **linear** RGB channel (see
     /// [`relic_core::StandardMaterial::with_translucency`]); all zero keeps it opaque.
     ///
-    /// Translucency takes the place of the refractive volume: it overwrites the thickness and
-    /// absorption set by [`Self::with_transmission`] and [`Self::with_volume_absorption`], so
-    /// call it last and leave `transmission` at zero.
+    /// Translucency and the refractive volume share their parameters, so the later call wins:
+    /// this one turns transmission off and replaces the thickness and absorption, and a later
+    /// [`Self::with_transmission`], [`Self::with_thickness`] or
+    /// [`Self::with_volume_absorption`] ends the translucency and starts from a clear volume.
     #[inline]
     #[must_use]
     pub fn with_translucency(mut self, through: [f32; 3]) -> Self {
         let through = pack_translucency(through);
         if through.iter().any(|share| *share > 0.0) {
+            self.physical_params[2] = 0.0;
             self.volume_iridescence[..3].copy_from_slice(&through);
             self.shadow_flags[3] = TRANSLUCENT_THICKNESS;
         }
         self
+    }
+
+    /// Turns a translucent instance back into a clear, zero-thickness volume, so the volume
+    /// builders never read translucency as absorption or a negative thickness.
+    #[inline]
+    pub(crate) fn clear_translucency(&mut self) {
+        if self.shadow_flags[3] < 0.0 {
+            self.shadow_flags[3] = 0.0;
+            self.volume_iridescence[..3].fill(0.0);
+        }
     }
 
     /// Sets the depth of the refractive volume in world units. A translucent instance has no
@@ -268,6 +282,29 @@ mod tests {
         let mut refractive = instance();
         refractive.set_volume_thickness(2.0);
         assert_eq!(refractive.shadow_flags[3], 2.0);
+    }
+
+    #[test]
+    fn the_later_of_translucency_and_a_volume_builder_wins() {
+        let glass = instance().with_transmission(1.0, 1.5, 0.5);
+        let leaf = glass.with_translucency([0.5, 0.4, 0.1]);
+        // Translucency last: transmission off, the slot holds its shares.
+        assert_eq!(leaf.physical_params[2], 0.0);
+        assert_eq!(leaf.shadow_flags[3], TRANSLUCENT_THICKNESS);
+        assert_eq!(&leaf.volume_iridescence[..3], &[0.5, 0.4, 0.1]);
+        // A volume builder last: translucency ends and the volume starts clear.
+        let thick = leaf.with_thickness(0.25);
+        assert_eq!(thick.shadow_flags[3], 0.25);
+        assert_eq!(&thick.volume_iridescence[..3], &[0.0; 3]);
+        let clear = leaf.with_transmission(1.0, 1.5, 0.5);
+        assert_eq!(clear.physical_params[2], 1.0);
+        assert_eq!(clear.shadow_flags[3], 0.5);
+        assert_eq!(&clear.volume_iridescence[..3], &[0.0; 3]);
+        let tinted = leaf.with_volume_absorption([0.0, 2.0, 0.0]);
+        assert_eq!(tinted.shadow_flags[3], 0.0);
+        assert_eq!(&tinted.volume_iridescence[..3], &[0.0, 2.0, 0.0]);
+        // A refractive volume is left alone by the volume builders.
+        assert_eq!(glass.with_volume_absorption([0.0; 3]).shadow_flags[3], 0.5);
     }
 
     #[test]

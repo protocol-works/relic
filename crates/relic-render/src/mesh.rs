@@ -508,10 +508,12 @@ impl InstanceData {
     }
 
     /// Configures screen-space optical refractive transmission (`transmission` in `0.0..=1.0`,
-    /// `ior` in `1.0..=2.5`, and world refraction `thickness >= 0.0`).
+    /// `ior` in `1.0..=2.5`, and world refraction `thickness >= 0.0`). Ends any
+    /// [`Self::with_translucency`].
     #[inline]
     #[must_use]
     pub fn with_transmission(mut self, transmission: f32, ior: f32, thickness: f32) -> Self {
+        self.clear_translucency();
         self.physical_params[2] = transmission.clamp(0.0, 1.0);
         self.physical_params[3] = ior.clamp(1.0, 2.5);
         self.shadow_flags[3] = thickness.max(0.0);
@@ -526,10 +528,12 @@ impl InstanceData {
         self
     }
 
-    /// Sets the world-space refraction ray thickness (`>= 0.0`).
+    /// Sets the world-space refraction ray thickness (`>= 0.0`). Ends any
+    /// [`Self::with_translucency`].
     #[inline]
     #[must_use]
     pub fn with_thickness(mut self, thickness: f32) -> Self {
+        self.clear_translucency();
         self.shadow_flags[3] = thickness.max(0.0);
         self
     }
