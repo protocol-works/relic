@@ -8,7 +8,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2};
-use relic_core::Camera;
+use relic_core::{Camera, Scene};
 
 use super::stage::{
     StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
@@ -29,7 +29,19 @@ struct TaaUniforms {
     viewport: [f32; 4],
     /// `[still weight, motion weight, object motion, reset]`.
     params: [f32; 4],
+    /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
+    /// suppression, unused]`.
+    clip: [f32; 4],
 }
+
+/// History clipping while anything moves: a tight variance box inside the neighbourhood's
+/// bounds, with luminance weighting against fireflies.
+const MOVING_CLIP: [f32; 4] = [1.25, 1.0, 1.0, 0.0];
+/// History clipping while camera and objects hold still and nothing animates without motion
+/// vectors: a wider box, so detail thinner than a pixel (which lands in a different pixel every
+/// jittered frame) keeps more of its accumulated coverage, and a plain mean, so HDR highlights
+/// keep their energy.
+const STILL_CLIP: [f32; 4] = [4.0, 0.0, 0.0, 0.0];
 
 #[derive(Debug)]
 struct ResolvePipeline {
@@ -136,6 +148,11 @@ pub(super) struct TaaStage {
     objects_moved: bool,
     /// Whether the velocity prepass ran this frame.
     stamped: bool,
+    /// Scene time of the last frame, to notice time-driven animation.
+    prev_time: Option<f32>,
+    /// Whether the scene may animate in ways velocity does not capture (skinned or VAT meshes,
+    /// a changing scene time), so history is clipped as tightly as under motion.
+    unvectored: bool,
 }
 
 impl TaaStage {
@@ -151,6 +168,8 @@ impl TaaStage {
             prev_camera: None,
             objects_moved: false,
             stamped: false,
+            prev_time: None,
+            unvectored: false,
         }
     }
 
@@ -229,10 +248,8 @@ impl TaaStage {
         self.check_continuity(&camera, samples);
         let view_proj = camera.view_proj();
         let prev_view_proj = self.prev_camera.map_or(view_proj, |c| c.view_proj());
-        let camera_moved = !matrices_close(prev_view_proj, view_proj);
-        let blend = self
-            .history
-            .advance(samples, camera_moved || self.objects_moved);
+        let moving = !matrices_close(prev_view_proj, view_proj) || self.objects_moved;
+        let blend = self.history.advance(samples, moving);
         let stamped = std::mem::take(&mut self.stamped);
         self.objects_moved = false;
         self.prev_camera = Some(camera);
@@ -251,6 +268,11 @@ impl TaaStage {
                 if stamped { 1.0 } else { 0.0 },
                 if blend.reset { 1.0 } else { 0.0 },
             ],
+            clip: if moving || self.unvectored {
+                MOVING_CLIP
+            } else {
+                STILL_CLIP
+            },
         };
         cx.queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
@@ -280,6 +302,8 @@ impl TaaStage {
         self.prev_camera = None;
         self.objects_moved = false;
         self.stamped = false;
+        self.prev_time = None;
+        self.unvectored = false;
     }
 
     pub(super) fn has_attachments(&self) -> bool {
@@ -407,6 +431,20 @@ impl EffectComposer {
         true
     }
 
+    /// Notes whether `scene` may animate in ways the velocity prepass does not capture (skinned
+    /// or VAT meshes, a changing scene time); TAA then clips its history as under motion.
+    pub(crate) fn note_taa_scene(&mut self, scene: &Scene) {
+        let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
+            return;
+        };
+        let time_changed = stage
+            .prev_time
+            .is_some_and(|t| t.to_bits() != scene.time.to_bits());
+        stage.prev_time = Some(scene.time);
+        stage.unvectored =
+            time_changed || !scene.skinned_meshes().is_empty() || !scene.vat_meshes().is_empty();
+    }
+
     /// The velocity prepass pipeline, once TAA has been enabled.
     pub(crate) fn taa_velocity_pipeline(&self) -> Option<&TaaVelocityPipeline> {
         self.lazy.taa.as_ref().map(|s| &s.velocity)
@@ -451,7 +489,7 @@ mod tests {
 
     #[test]
     fn taa_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<TaaUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<TaaUniforms>(), 112);
         assert_eq!(std::mem::size_of::<TaaUniforms>() % 16, 0);
     }
 }

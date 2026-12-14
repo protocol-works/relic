@@ -66,6 +66,9 @@ struct TaaUniforms {
     viewport: vec4<f32>,
     /// `[still weight, motion weight, object motion, reset]`.
     params: vec4<f32>,
+    /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
+    /// suppression, unused]`.
+    clip: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: TaaUniforms;
@@ -74,8 +77,6 @@ struct TaaUniforms {
 @group(0) @binding(4) var lin_sampler: sampler;
 @group(0) @binding(5) var velocity_tex: texture_2d<f32>;
 @group(0) @binding(6) var motion_depth_tex: texture_depth_2d;
-
-const CLIP_GAMMA: f32 = 1.25;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -179,11 +180,13 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let history = sample_history(history_uv);
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
 
-    // Variance clipping: the moment box, kept inside the neighbourhood's bounds.
+    // Variance clipping: the moment box, kept inside the neighbourhood's bounds while anything
+    // moves and wider while everything holds still.
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
-    let box_lo = max(mean - CLIP_GAMMA * sigma, lo);
-    let box_hi = min(mean + CLIP_GAMMA * sigma, hi);
+    let bounded = u.clip.y > 0.5;
+    let box_lo = select(mean - u.clip.x * sigma, max(mean - u.clip.x * sigma, lo), bounded);
+    let box_hi = select(mean + u.clip.x * sigma, min(mean + u.clip.x * sigma, hi), bounded);
     let clipped = clip_to_box(box_lo, box_hi, rgb_to_ycocg(history.rgb));
     let history_rgb = max(ycocg_to_rgb(clipped), vec3<f32>(0.0));
     let history_alpha = clamp(history.a, alpha_lo, alpha_hi);
@@ -193,11 +196,12 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     var weight = max(u.params.x, u.params.y * clamp(motion_px, 0.0, 1.0));
     weight = select(weight, 1.0, off_screen || u.params.w > 0.5);
 
-    // Luminance-weighted blend above display white: a lone HDR firefly cannot dominate the
-    // average, while the displayable range keeps an exact mean of its jittered samples.
+    // While anything moves, a luminance-weighted blend above display white keeps a lone HDR
+    // firefly from dominating; at rest the plain mean of the jittered samples is kept.
     let cur_rgb = max(current.rgb, vec3<f32>(0.0));
-    let w_cur = weight / (1.0 + max(rgb_to_ycocg(cur_rgb).x - 1.0, 0.0));
-    let w_hist = (1.0 - weight) / (1.0 + max(clipped.x - 1.0, 0.0));
+    let firefly = u.clip.z;
+    let w_cur = weight / (1.0 + firefly * max(rgb_to_ycocg(cur_rgb).x - 1.0, 0.0));
+    let w_hist = (1.0 - weight) / (1.0 + firefly * max(clipped.x - 1.0, 0.0));
     let rgb = (cur_rgb * w_cur + history_rgb * w_hist) / max(w_cur + w_hist, 1e-6);
     return vec4<f32>(rgb, mix(history_alpha, current.a, weight));
 }

@@ -61,6 +61,7 @@ impl Renderer {
         // the selection outline, an overlay on the finished image, keeps the original one.
         let jittered = composer.taa_jittered_camera(camera);
         self.begin_motion_frame(composer);
+        composer.note_taa_scene(scene);
         let cfg = *composer.config();
         let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
         let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
