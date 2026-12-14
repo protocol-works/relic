@@ -872,6 +872,8 @@ struct WindowGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     viewport: EmbeddedViewport,
+    /// The scene last drawn, so switching scenes drops the TAA history.
+    drawn_scene: Option<SceneKind>,
     #[cfg(feature = "compute")]
     compute: Tier4ComputeGpu,
     window: Arc<Window>,
@@ -942,6 +944,7 @@ impl WindowGpu {
             device,
             queue,
             viewport,
+            drawn_scene: None,
             #[cfg(feature = "compute")]
             compute: Tier4ComputeGpu::default(),
             window,
@@ -993,6 +996,9 @@ impl WindowGpu {
                 label: Some("relic-demo-frame-encoder"),
             });
         self.viewport.set_post_processing(world.active_postfx());
+        if self.drawn_scene.replace(world.scene) != Some(world.scene) {
+            self.viewport.reset_taa_history();
+        }
 
         if world.tier4_needs_gpu_reset {
             world.tier4_needs_gpu_reset = false;

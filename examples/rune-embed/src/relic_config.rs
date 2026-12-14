@@ -1,7 +1,7 @@
 //! The `RelicConfig` of the app: per-frame stepping, quality, GPU compute and splats, and the
 //! 3D viewport's draw.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use relic_example_scenes::SceneKind;
@@ -18,6 +18,8 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
     let compute_release = Rc::clone(&compute);
     let splats = Rc::new(RefCell::new(FeatureSplats::default()));
     let splats_release = Rc::clone(&splats);
+    // The scene last drawn, so switching scenes drops the TAA history.
+    let drawn_scene = Cell::new(None);
 
     RelicConfig::<AppState>::new()
         .on_release_gpu(move || {
@@ -64,6 +66,9 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             }
 
             let postfx = state.active_postfx();
+            if drawn_scene.replace(Some(state.scene)) != Some(state.scene) {
+                frame.pool_mut().reset_slot_taa_history(RELIC_SLOT);
+            }
             let is_tier4 = state.scene == SceneKind::Tier4Arena;
             if is_tier4 {
                 let scene_formats = frame.active_scene_formats(RELIC_SLOT, postfx);
