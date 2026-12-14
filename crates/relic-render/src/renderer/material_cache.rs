@@ -201,42 +201,8 @@ impl Renderer {
         for (slot, id) in tex.maps.iter_mut().zip(ids) {
             *slot = self.textures.resolve(device, queue, scene, id, frame);
         }
-        if let Some(lightmap) = lightmap.filter(|l| l.intensity > 0.0)
-            && let id = Some(lightmap.texture)
-            && let Some(map) = self.textures.resolve(device, queue, scene, id, frame)
-        {
-            // The bicubic read blends bilinear reads, which a nearest-filtered texture lacks.
-            let nearest = scene
-                .texture(lightmap.texture)
-                .is_some_and(|texture| texture.filter() == TextureFilter::Nearest);
-            let uniform = LightmapUniform {
-                intensity: lightmap.intensity.to_bits(),
-                filter: if nearest {
-                    LightmapFilter::Texture
-                } else {
-                    lightmap.filter
-                },
-            };
-            tex.lightmap = Some((map, self.lightmaps.slot(tex.maps, map, uniform)));
-            tex.lightmap_direction = lightmap
-                .direction
-                .and_then(|id| self.textures.resolve(device, queue, scene, Some(id), frame));
-            // Whether a direction is bound is part of the key, so it never changes for a uniform.
-            let directional = tex.lightmap_direction.is_some();
-            let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
-                let params = LightmapParams::new(device, lightmap.intensity);
-                params.set_filter(queue, uniform.filter);
-                params.set_directional(queue, directional);
-                (params, uniform)
-            });
-            if held.intensity != uniform.intensity {
-                params.set_intensity(queue, lightmap.intensity);
-            }
-            if held.filter != uniform.filter {
-                params.set_filter(queue, uniform.filter);
-            }
-            *held = uniform;
-        }
+        // Surface detail is part of the key, so it is settled before the lightmap uniform is
+        // stored under that key.
         if material.has_surface_detail() {
             let detail = material.detail_map.filter(|d| d.is_active());
             let texture = detail.and_then(|d| {
@@ -273,6 +239,42 @@ impl Renderer {
                 group.params.set(queue, &uniform);
                 group.held = bits;
             }
+        }
+        if let Some(lightmap) = lightmap.filter(|l| l.intensity > 0.0)
+            && let id = Some(lightmap.texture)
+            && let Some(map) = self.textures.resolve(device, queue, scene, id, frame)
+        {
+            // The bicubic read blends bilinear reads, which a nearest-filtered texture lacks.
+            let nearest = scene
+                .texture(lightmap.texture)
+                .is_some_and(|texture| texture.filter() == TextureFilter::Nearest);
+            let uniform = LightmapUniform {
+                intensity: lightmap.intensity.to_bits(),
+                filter: if nearest {
+                    LightmapFilter::Texture
+                } else {
+                    lightmap.filter
+                },
+            };
+            tex.lightmap = Some((map, self.lightmaps.slot(tex.maps, map, uniform)));
+            tex.lightmap_direction = lightmap
+                .direction
+                .and_then(|id| self.textures.resolve(device, queue, scene, Some(id), frame));
+            // Whether a direction is bound is part of the key, so it never changes for a uniform.
+            let directional = tex.lightmap_direction.is_some();
+            let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
+                let params = LightmapParams::new(device, lightmap.intensity);
+                params.set_filter(queue, uniform.filter);
+                params.set_directional(queue, directional);
+                (params, uniform)
+            });
+            if held.intensity != uniform.intensity {
+                params.set_intensity(queue, lightmap.intensity);
+            }
+            if held.filter != uniform.filter {
+                params.set_filter(queue, uniform.filter);
+            }
+            *held = uniform;
         }
         if lightmap.is_some() && tex.lightmap.is_none() {
             tex.lightmap_off = true;
@@ -526,6 +528,38 @@ mod tests {
             held.detail_uv[2], 0.29,
             "the uniform follows the last offset"
         );
+    }
+
+    #[test]
+    fn a_lightmapped_mesh_with_surface_detail_keeps_its_lightmap() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::new(&gpu.device, crate::TargetFormats::default());
+        let mut scene = Scene::new();
+        let map = Lightmap::new(scene.add_texture(Texture2D::from_rgba8(1, 1, vec![255; 4])));
+        let grain = scene.add_texture(Texture2D::from_rgba8(1, 1, vec![128; 4]));
+        let material =
+            StandardMaterial::default().with_detail_map(relic_core::DetailMap::new(grain));
+        let plane = relic_core::PlaneGeometry::new(2.0, 2.0);
+        let node = scene.add_mesh(relic_core::Mesh::new(plane, material));
+        if let Some(mut node) = scene.node_mut_by_id(node) {
+            node.set_lightmap(Some(map));
+        }
+        for _ in 0..3 {
+            draw(&gpu, &mut renderer, &scene);
+            let lit: Vec<_> = renderer
+                .material_bgs
+                .keys()
+                .filter(|key| key.is_lightmapped())
+                .collect();
+            assert_eq!(lit.len(), 1, "the mesh is drawn lightmapped");
+            assert!(lit[0].detail.is_some(), "and with its detail");
+            // Its bind group found its lightmap uniform, which survives eviction rather than
+            // being built again every frame.
+            assert!(
+                renderer.lightmaps.params.contains_key(lit[0]),
+                "the lightmap uniform is stored under the drawn key"
+            );
+        }
     }
 
     #[test]
