@@ -9,30 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — Detail Maps and Parallax Occlusion
 
-- `DetailMap` (`StandardMaterial::with_detail_map`) tiles a finer texture over a material's
-  base maps at its own UV scale and offset: a grey detail albedo multiplied in around mid-grey
-  (`DETAIL_NEUTRAL`, `128`, changes nothing) and a detail normal blended over the base normal by
-  reoriented normal mapping, each with its own strength, optionally masked by the alpha of the
-  roughness map. Tiled at a scale that does not divide the base one, it breaks up how stone,
-  brick, lawn and concrete textures repeat at a distance and adds grain up close.
-- `Parallax` (`StandardMaterial::with_parallax`) makes the height in the alpha of the normal
-  map look recessed: the view ray is marched through it in more layers at grazing angles
-  (`min_steps`..`max_steps`), the hit is refined between the last two layers, and the effect
-  fades out between two distances from the camera. Mortar, grout and cracks sink behind their
-  edges. Silhouettes keep their shape and there is no self-shadowing.
-- `Texture2D::pack_detail_map` packs a detail albedo and detail normal map into the one RGBA
-  texture a `DetailMap` reads, and `Texture2D::with_height_in_alpha` puts a height map into a
-  normal map's alpha. A normal map without alpha reads as flat, so it never shifts.
-- Both are off by default and cost nothing until used: a material with neither draws with the
-  unchanged lit shader, and only materials with one take a shader variant
-  (`MeshPipelineKey::with_surface_detail`) that reads its maps with explicit gradients at the
-  shifted UV. The material bind group layout gains the packed detail texture, its sampler and
-  a uniform at `binding 10..=12` (`DefaultTextures::create_surface_material_bind_group`,
-  `SurfaceDetailBinding`, `SurfaceDetailParams`, `SurfaceDetailUniform`), so the lit fragment
-  stage now samples all 16 textures `Limits::downlevel_defaults()` allows.
-- `StandardMaterial::detail_map`, `StandardMaterial::parallax` and
-  `MeshPipelineKey::surface_detail` are new public fields; each breaks struct-literal
-  construction of its type. Skinned, vertex-animated and custom-shader meshes ignore both.
+- `DetailMap` (`StandardMaterial::with_detail_map`) tiles a finer texture over a material at its
+  own UV scale and offset: a grey albedo multiplied in around mid-grey and a normal blended over
+  the base normal, optionally masked by the roughness map's alpha. It breaks up visible tiling
+  at a distance and adds grain up close.
+- `Parallax` (`StandardMaterial::with_parallax`) recesses a surface by the height in its normal
+  map's alpha, marching more layers at grazing angles, refining the hit and fading out with
+  distance. Silhouettes keep their shape and there is no self-shadowing.
+- `Texture2D::pack_detail_map` and `Texture2D::with_height_in_alpha` build the textures they read.
+- Materials without either draw exactly as before. Only those with one take a shader variant
+  (`MeshPipelineKey::with_surface_detail`) that binds an extra `@group(2)`; the material layout
+  every other pipeline uses is unchanged. Skinned and vertex-animated meshes ignore both.
+- **Breaking:** `StandardMaterial::detail_map`, `StandardMaterial::parallax` and
+  `MeshPipelineKey::surface_detail` are new public fields, so struct literals of those types
+  must add them.
 
 ### Added — Directional Lightmaps
 
