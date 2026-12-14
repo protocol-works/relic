@@ -129,7 +129,10 @@ camera, at a cost that grows with the number of scene entries rather than vertic
 polylines, short and rebuilt every frame, are compared point by point), and nothing while TAA
 is off. Camera motion reopens accumulation and the history follows it. Any other change
 reopens it too and, once a frame passes without one, starts the running average over, so at rest
-nothing of what came before survives; meshes that move are kept sharp by the velocity prepass
+nothing of what came before survives; while the fresh pass accumulates, the image shown fades
+into it from the one shown when it began, with the fresh share growing with its samples, so a
+restart never shows one raw aliased frame (a camera cut, resize or explicit reset starts over
+outright); meshes that move are kept sharp by the velocity prepass
 meanwhile, but their shadows, reflections and what they uncover are not reprojected. History is
 clipped as tightly as under motion while anything changes, and while skinned or VAT meshes are
 present; with everything still, the clip widens and drops its firefly weighting, so detail

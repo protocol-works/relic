@@ -58,7 +58,8 @@ fn fs_velocity(in: VertOut) -> @location(0) vec4<f32> {
 "#;
 
 /// History resolve: reprojects the history by velocity, clips it to the current 3×3
-/// neighbourhood in YCoCg, and blends with luminance-weighted HDR weights. Expects the shared
+/// neighbourhood in YCoCg, and blends with luminance-weighted HDR weights; and the present pass
+/// of a fading restart. Expects the shared
 /// fullscreen vertex stage and the scene `load_depth` declaration at binding `1`.
 pub(super) const TAA_RESOLVE_WGSL: &str = r#"
 struct TaaUniforms {
@@ -67,7 +68,7 @@ struct TaaUniforms {
     /// `[still weight, motion weight, object motion, reset]`.
     params: vec4<f32>,
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
-    /// suppression, unused]`.
+    /// suppression, share of the history in the presented image]`.
     clip: vec4<f32>,
 };
 
@@ -77,6 +78,7 @@ struct TaaUniforms {
 @group(0) @binding(4) var lin_sampler: sampler;
 @group(0) @binding(5) var velocity_tex: texture_2d<f32>;
 @group(0) @binding(6) var motion_depth_tex: texture_depth_2d;
+@group(0) @binding(7) var backdrop_tex: texture_2d<f32>;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -204,5 +206,13 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let w_hist = (1.0 - weight) / (1.0 + firefly * max(clipped.x - 1.0, 0.0));
     let rgb = (cur_rgb * w_cur + history_rgb * w_hist) / max(w_cur + w_hist, 1e-6);
     return vec4<f32>(rgb, mix(history_alpha, current.a, weight));
+}
+
+/// During a fading restart: the image shown when the restart began, faded into the fresh
+/// running average the resolve just wrote to the history.
+@fragment
+fn fs_taa_present(in: FsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(in.position.xy);
+    return mix(textureLoad(backdrop_tex, px, 0), textureLoad(history_tex, px, 0), u.clip.w);
 }
 "#;

@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moved, hidden or restyled, wherever it is drawn: main view, shadows, mirrors, water, render
   targets) or to the post settings before the resolve (ambient occlusion, contact shadows, SSR,
   light shafts, depth of field); after an edit the average starts over, so nothing of the old
-  content remains. ARCHITECTURE.md tables what is compared and how; the check costs nothing
+  content remains, and the image fades into the fresh pass rather than dropping to one raw
+  aliased frame. ARCHITECTURE.md tables what is compared and how; the check costs nothing
   while TAA is off and grows with the number of entries, not vertices, while it is on (ribbon
   polylines, rebuilt every frame, are compared point by point).
   `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool` and

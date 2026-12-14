@@ -207,6 +207,25 @@ pub(crate) enum TaaPhase {
         /// Frames blended into the history since it was last emptied.
         age: u32,
     },
+    /// The fresh pass after [`Self::Restarting`], with nothing changed since it began. The
+    /// history holds its running average of `age` frames; what is presented fades from the
+    /// image shown when the pass began to that average ([`fade_share`]), so the restart does not
+    /// pop to one raw aliased frame, and ends exactly on it.
+    Fading {
+        /// Frames in the fresh average, all of them still.
+        age: u32,
+    },
+}
+
+/// Share of the fresh running average in the presented image after `age` of `samples` frames
+/// of a fading restart ([`TaaPhase::Fading`]); the rest is the image shown when the restart
+/// began. Grows with the square of the samples taken, as the average's error falls about
+/// inversely with them, so no frame of the fade shows more of the raw frames' aliasing than
+/// the image it fades from; reaches exactly `1` on the last frame of the pass.
+#[must_use]
+pub(crate) fn fade_share(age: u32, samples: u32) -> f32 {
+    let t = age as f32 / samples.max(1) as f32;
+    (t * t).min(1.0)
 }
 
 /// What changed in one frame, as far as [`TaaHistory`] is concerned.
@@ -225,6 +244,15 @@ pub(crate) enum TaaChange {
 /// What one accumulated frame does with the history, from [`TaaHistory::advance`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TaaBlend {
+    /// `true` on the first frame of a fading restart: the image presented so far is kept as the
+    /// image the fade starts from, before this frame is resolved.
+    pub(crate) capture: bool,
+    /// `true` when a change ends a fade early: the image presented so far, rather than the
+    /// fresh average, becomes the history this frame blends into, so the change does not pop.
+    pub(crate) adopt: bool,
+    /// Share of the history in the presented image; the rest is the captured image (`1.0`
+    /// outside a fade).
+    pub(crate) present: f32,
     /// `true` when the history is discarded and the frame is taken as is.
     pub(crate) reset: bool,
     /// `true` when the history has converged and nothing changed: the converged image stands
@@ -245,7 +273,9 @@ pub(crate) struct TaaBlend {
 /// Motion reopens accumulation and keeps the history, which reprojection follows. A content
 /// change ([`TaaChange::Content`]) keeps the history only while the change goes on; once it has
 /// stopped for a frame, accumulation starts over from jitter sample `0`, so the pass that follows
-/// converges to exactly the image a fresh one would.
+/// converges to exactly the image a fresh one would; meanwhile the presented image fades into it
+/// from the one shown before ([`TaaPhase::Fading`]). Resets (first frame, camera cut, resize,
+/// [`Self::reset`]) have nothing worth fading from and start over outright.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TaaHistory {
     phase: TaaPhase,
@@ -280,14 +310,20 @@ impl TaaHistory {
     /// Records one rendered frame of a `samples`-long sequence in which `change` happened and
     /// returns how to blend it.
     pub(crate) fn advance(&mut self, samples: u32, change: TaaChange) -> TaaBlend {
-        use TaaPhase::{Accumulating, Changed, Converged, Empty, Restarting};
+        use TaaPhase::{Accumulating, Changed, Converged, Empty, Fading, Restarting};
         let samples = samples.max(1);
         let quiet = change == TaaChange::None;
         let hold = self.converged() && quiet;
+        let capture = quiet && matches!(self.phase, Restarting { .. });
+        let fading = matches!(self.phase, Fading { .. });
+        let adopt = fading && !quiet;
         let (age, still) = match self.phase {
             Restarting { .. } if quiet => (0, 0),
             Empty => (0, 0),
             Accumulating { age, still } => (age, still),
+            Fading { age } if quiet => (age, age),
+            // The adopted image counts as a full pass.
+            Fading { .. } => (samples, 0),
             Converged { age } => (age, samples),
             Changed { age } | Restarting { age } => (age, 0),
         };
@@ -299,6 +335,7 @@ impl TaaHistory {
             TaaChange::Motion if pending => Changed { age },
             TaaChange::None if matches!(self.phase, Changed { .. }) => Restarting { age },
             _ if still >= samples => Converged { age },
+            TaaChange::None if capture || fading => Fading { age },
             _ => Accumulating { age, still },
         };
         self.sequence = if matches!(self.phase, Restarting { .. }) {
@@ -307,6 +344,12 @@ impl TaaHistory {
             (self.sequence + 1) % samples
         };
         TaaBlend {
+            capture,
+            adopt,
+            present: match self.phase {
+                Fading { age } => fade_share(age, samples),
+                _ => 1.0,
+            },
             reset: age == 1,
             hold,
             weight: (1.0 / age as f32).max(1.0 / samples as f32),
@@ -525,18 +568,63 @@ mod tests {
         assert!(!blend.reset);
         assert!(matches!(history.phase(), TaaPhase::Restarting { .. }));
         assert_eq!(history.jitter_index(), 0);
-        // ... where the next quiet frame starts a fresh running average, as after a reset.
+        // ... where the next quiet frame starts a fresh running average, as after a reset,
+        // presented as a fade from the image shown so far that ends exactly on the average.
         let mut fresh = TaaHistory::default();
         for n in 1..=8 {
             assert!(!history.converged());
             let blend = history.advance(8, TaaChange::None);
+            let reference = fresh.advance(8, TaaChange::None);
             assert_eq!(
-                blend,
-                fresh.advance(8, TaaChange::None),
+                (blend.reset, blend.weight, blend.hold),
+                (reference.reset, reference.weight, reference.hold),
                 "frame {n} as a fresh pass"
             );
             assert_eq!(history.jitter_index(), fresh.jitter_index());
+            assert_eq!(
+                blend.capture,
+                n == 1,
+                "frame {n} keeps the image it fades from"
+            );
+            assert!(!blend.adopt && !reference.capture);
+            assert_eq!(reference.present, 1.0);
+            assert_eq!(blend.present, fade_share(n, 8), "frame {n}");
         }
         assert!(history.converged(), "one fresh pass");
+        assert_eq!(
+            fade_share(8, 8),
+            1.0,
+            "the last frame presents the average itself"
+        );
+    }
+
+    #[test]
+    fn a_fade_grows_the_fresh_share_and_a_change_during_it_adopts_what_is_shown() {
+        let shares: Vec<f32> = (1..=8).map(|n| fade_share(n, 8)).collect();
+        assert!(shares.windows(2).all(|w| w[0] < w[1]), "{shares:?}");
+        assert!(
+            shares[0] < 0.02,
+            "the first raw frame barely shows: {shares:?}"
+        );
+        for change in [TaaChange::Motion, TaaChange::Content] {
+            let mut history = TaaHistory::default();
+            for step in [TaaChange::None, TaaChange::Content, TaaChange::None] {
+                history.advance(8, step);
+            }
+            let start = history.advance(8, TaaChange::None);
+            assert!(start.capture && start.reset);
+            history.advance(8, TaaChange::None);
+            assert_eq!(history.phase(), TaaPhase::Fading { age: 2 });
+            // A change mid-fade continues from the presented image, as from a full pass.
+            let blend = history.advance(8, change);
+            assert!(blend.adopt && !blend.reset && !blend.capture, "{change:?}");
+            assert_eq!(blend.present, 1.0);
+            assert_eq!(blend.weight, 1.0 / 8.0, "{change:?}");
+        }
+        // Hard resets do not fade.
+        let mut history = TaaHistory::default();
+        let first = history.advance(8, TaaChange::None);
+        assert!(!first.capture);
+        assert_eq!(first.present, 1.0);
     }
 }

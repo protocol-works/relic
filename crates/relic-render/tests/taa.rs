@@ -236,6 +236,55 @@ fn a_moving_object_keeps_accumulation_open_leaves_no_trail_and_then_rests() {
 }
 
 #[test]
+fn an_object_that_stops_fades_into_the_fresh_pass_without_a_raw_frame() {
+    let Some(gpu) = gpu() else { return };
+    let (mut scene, node) = comb();
+    let cam = camera();
+    let config = taa().with_taa(TaaConfig::new().with_samples(8));
+    let place = |scene: &mut Scene, i: u32| {
+        if let Some(transform) = scene.transform_mut(node) {
+            transform.position = Vec3::new(-0.6 + i as f32 * 0.07, 0.0, 0.0);
+            transform.rotation = Quat::from_rotation_z(0.3 + i as f32 * 0.01);
+        }
+    };
+    // The image it ends on: a fresh pass with the comb where it stops.
+    place(&mut scene, 3);
+    let (fresh, _) = Rig::new(&gpu, W, H, 1).converge(&scene, &cam, config);
+    let raw = Rig::new(&gpu, W, H, 1).render(&scene, &cam, config);
+    place(&mut scene, 0);
+    let mut rig = Rig::new(&gpu, W, H, 1);
+    rig.converge(&scene, &cam, config);
+    let mut moving = 0.0;
+    for i in 1..=3 {
+        place(&mut scene, i);
+        moving = rig.render(&scene, &cam, config).error(&fresh);
+    }
+    let mut errors = Vec::new();
+    while rig.composer.taa_settling() {
+        assert!(errors.len() < 40, "never rested");
+        errors.push(rig.render(&scene, &cam, config).error(&fresh));
+    }
+    let at_rest = rig.render(&scene, &cam, config);
+    eprintln!(
+        "raw {:.4}, last moving {moving:.4}, after the stop {errors:.4?}",
+        raw.error(&fresh)
+    );
+    let bound = moving * 1.1 + 0.0005;
+    assert!(
+        raw.error(&fresh) > bound,
+        "the bound would catch a raw frame: {} against {bound}",
+        raw.error(&fresh)
+    );
+    let worst = errors.iter().copied().fold(0.0, f32::max);
+    assert!(
+        worst <= bound,
+        "after the stop {worst} against {moving} while moving"
+    );
+    let (mean, max) = (at_rest.error(&fresh), at_rest.max_error(&fresh));
+    assert!(mean < 0.001 && max < 0.02, "at rest {mean} / {max}");
+}
+
+#[test]
 fn a_viewport_slot_settles_before_a_single_frame_capture() {
     let Some(gpu) = gpu() else { return };
     let scene = wires();

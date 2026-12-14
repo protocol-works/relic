@@ -31,7 +31,7 @@ struct TaaUniforms {
     /// `[still weight, motion weight, object motion, reset]`.
     params: [f32; 4],
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
-    /// suppression, unused]`.
+    /// suppression, share of the history in the presented image]`.
     clip: [f32; 4],
 }
 
@@ -40,6 +40,9 @@ struct ResolvePipeline {
     msaa: bool,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    /// Fades the captured image into the history during a fading restart.
+    present_bgl: wgpu::BindGroupLayout,
+    present: wgpu::RenderPipeline,
 }
 
 /// A screen-sized texture of the stage.
@@ -84,8 +87,10 @@ struct TaaTargets {
     height: u32,
     /// Resolve output: the HDR chain's tail, read by bloom and the composite.
     out: Target,
-    /// Last frame's resolve output.
+    /// The running average: last frame's resolve output.
     history: Target,
+    /// The image presented when a fading restart began (`TaaPhase::Fading`).
+    backdrop: Target,
     /// Screen-space motion of moved instanced meshes.
     velocity: Target,
     /// Depth of the velocity prepass, compared with scene depth to tell whose motion a pixel
@@ -94,8 +99,8 @@ struct TaaTargets {
 }
 
 impl TaaTargets {
-    /// Bytes per pixel: two `Rgba16Float` colors, `Rg16Float` velocity and `Depth32Float`.
-    const BYTES_PER_PIXEL: u64 = 8 + 8 + 4 + 4;
+    /// Bytes per pixel: three `Rgba16Float` colors, `Rg16Float` velocity and `Depth32Float`.
+    const BYTES_PER_PIXEL: u64 = 8 + 8 + 8 + 4 + 4;
 
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let size = (width.max(1), height.max(1));
@@ -117,6 +122,13 @@ impl TaaTargets {
                 HDR_COLOR_FORMAT,
                 wgpu::TextureUsages::COPY_DST,
             ),
+            backdrop: Target::new(
+                device,
+                "relic-taa-backdrop",
+                size,
+                HDR_COLOR_FORMAT,
+                wgpu::TextureUsages::COPY_DST,
+            ),
             velocity: Target::new(device, "relic-taa-velocity", size, VELOCITY_FORMAT, none),
             motion_depth: Target::new(device, "relic-taa-motion-depth", size, DEPTH_FORMAT, none),
         }
@@ -131,6 +143,7 @@ pub(super) struct TaaStage {
     velocity: TaaVelocityPipeline,
     targets: Option<TaaTargets>,
     bind_group: Option<wgpu::BindGroup>,
+    present_bind_group: Option<wgpu::BindGroup>,
     history: TaaHistory,
     /// Sequence length the history was accumulated with.
     samples: u32,
@@ -160,6 +173,7 @@ impl TaaStage {
             velocity: TaaVelocityPipeline::new(device),
             targets: None,
             bind_group: None,
+            present_bind_group: None,
             history: TaaHistory::default(),
             samples: 0,
             prev_camera: None,
@@ -194,6 +208,7 @@ impl TaaStage {
         if !fits {
             self.targets = Some(TaaTargets::new(device, width, height));
             self.bind_group = None;
+            self.present_bind_group = None;
             self.history.reset();
             self.prev_camera = None;
         }
@@ -208,9 +223,11 @@ impl TaaStage {
         if self.pipeline.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
             self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa));
             self.bind_group = None;
+            self.present_bind_group = None;
         }
         if cx.rebuild {
             self.bind_group = None;
+            self.present_bind_group = None;
         }
         self.ensure_targets(cx.device, cx.width, cx.height);
         let (Some(pipe), Some(t)) = (&self.pipeline, &self.targets) else {
@@ -230,6 +247,18 @@ impl TaaStage {
                     view_entry(6, &t.motion_depth.view),
                 ],
             }));
+        }
+        if self.present_bind_group.is_none() {
+            self.present_bind_group =
+                Some(cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-taa-present-bg"),
+                    layout: &pipe.present_bgl,
+                    entries: &[
+                        buffer_entry(0, &self.ubo),
+                        view_entry(3, &t.history.view),
+                        view_entry(7, &t.backdrop.view),
+                    ],
+                }));
         }
         t.out.view.clone()
     }
@@ -272,9 +301,12 @@ impl TaaStage {
             // The output still holds the converged image this frame would only disturb.
             return;
         }
-        let (Some(pipe), Some(t), Some(bind_group)) =
-            (&self.pipeline, &self.targets, &self.bind_group)
-        else {
+        let (Some(pipe), Some(t), Some(bind_group), Some(present_bind_group)) = (
+            &self.pipeline,
+            &self.targets,
+            &self.bind_group,
+            &self.present_bind_group,
+        ) else {
             return;
         };
         let uniforms = TaaUniforms {
@@ -287,10 +319,34 @@ impl TaaStage {
                 if stamped { 1.0 } else { 0.0 },
                 if blend.reset { 1.0 } else { 0.0 },
             ],
-            clip: clip_params(change != TaaChange::None, self.scene.unvectored),
+            clip: {
+                let [size, bounded, firefly, _] =
+                    clip_params(change != TaaChange::None, self.scene.unvectored);
+                [size, bounded, firefly, blend.present]
+            },
         };
         cx.queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        let size = wgpu::Extent3d {
+            width: t.width,
+            height: t.height,
+            depth_or_array_layers: 1,
+        };
+        // The output still holds the image presented last frame.
+        if blend.capture {
+            encoder.copy_texture_to_texture(
+                t.out.texture.as_image_copy(),
+                t.backdrop.texture.as_image_copy(),
+                size,
+            );
+        }
+        if blend.adopt {
+            encoder.copy_texture_to_texture(
+                t.out.texture.as_image_copy(),
+                t.history.texture.as_image_copy(),
+                size,
+            );
+        }
         fullscreen_pass(
             encoder,
             "relic-taa-resolve-pass",
@@ -301,18 +357,24 @@ impl TaaStage {
         encoder.copy_texture_to_texture(
             t.out.texture.as_image_copy(),
             t.history.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: t.width,
-                height: t.height,
-                depth_or_array_layers: 1,
-            },
+            size,
         );
+        if blend.present < 1.0 {
+            fullscreen_pass(
+                encoder,
+                "relic-taa-present-pass",
+                &t.out.view,
+                &pipe.present,
+                present_bind_group,
+            );
+        }
     }
 
     /// Frees the screen-sized targets and the history (the compiled pipelines stay warm).
     pub(super) fn release(&mut self) {
         self.targets = None;
         self.bind_group = None;
+        self.present_bind_group = None;
         self.history.reset();
         self.prev_camera = None;
         self.objects_moved = false;
@@ -356,10 +418,28 @@ impl TaaStage {
             "fs_taa",
             HDR_COLOR_FORMAT,
         );
+        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-taa-present-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                sampled_texture_entry(3),
+                sampled_texture_entry(7),
+            ],
+        });
+        let present = fullscreen_pipeline(
+            device,
+            "relic-taa-present-pipeline",
+            &present_bgl,
+            &shader,
+            "fs_taa_present",
+            HDR_COLOR_FORMAT,
+        );
         ResolvePipeline {
             msaa,
             bgl,
             pipeline,
+            present_bgl,
+            present,
         }
     }
 }
