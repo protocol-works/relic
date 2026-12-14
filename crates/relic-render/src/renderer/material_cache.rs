@@ -456,8 +456,10 @@ mod tests {
     #[test]
     fn surface_detail_ids_follow_the_uniform_and_the_live_bind_groups() {
         let mut cache = SurfaceDetailCache::default();
-        let mut shallow = SurfaceDetailUniform::default();
-        shallow.parallax = [0.02, 8.0, 32.0, 0.0];
+        let shallow = SurfaceDetailUniform {
+            parallax: [0.02, 8.0, 32.0, 0.0],
+            ..SurfaceDetailUniform::default()
+        };
         let mut deep = shallow;
         deep.parallax[0] = 0.05;
         let (a, b) = (cache.id(&shallow), cache.id(&deep));
