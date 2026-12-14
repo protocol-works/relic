@@ -155,6 +155,11 @@ thinner than a pixel and HDR highlights keep their accumulated coverage and ener
 | Custom draws, splats, compute particles, other GPU-side writes, a separate render-target scene changed in place, `Renderer::ibl_cache_mut` | `EffectComposer::note_taa_content_changed` |
 
 Hosts reset the history themselves on cuts the camera check cannot see, such as a scene switch.
+The image a restart fades from is kept in one more HDR texture, allocated on the first restart
+and freed with TAA's other targets, so a view that converges and stays still never holds it.
+The field-by-field comparisons live in `relic-core` as `#[doc(hidden)] pub` items
+(`draws_like`, `copy_from`, `draw_settings`, `InstanceDraw`); they are renderer-internal and
+not covered by semver.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

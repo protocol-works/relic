@@ -89,8 +89,9 @@ struct TaaTargets {
     out: Target,
     /// The running average: last frame's resolve output.
     history: Target,
-    /// The image presented when a fading restart began (`TaaPhase::Fading`).
-    backdrop: Target,
+    /// The image presented when a fading restart began (`TaaPhase::Fading`), allocated on the
+    /// first restart: a view that converges and stays still never needs it.
+    backdrop: Option<Target>,
     /// Screen-space motion of moved instanced meshes.
     velocity: Target,
     /// Depth of the velocity prepass, compared with scene depth to tell whose motion a pixel
@@ -99,8 +100,10 @@ struct TaaTargets {
 }
 
 impl TaaTargets {
-    /// Bytes per pixel: three `Rgba16Float` colors, `Rg16Float` velocity and `Depth32Float`.
-    const BYTES_PER_PIXEL: u64 = 8 + 8 + 8 + 4 + 4;
+    /// Bytes per pixel: two `Rgba16Float` colors, `Rg16Float` velocity and `Depth32Float`.
+    const BYTES_PER_PIXEL: u64 = 8 + 8 + 4 + 4;
+    /// Bytes per pixel of the `Rgba16Float` backdrop, once allocated.
+    const BACKDROP_BYTES_PER_PIXEL: u64 = 8;
 
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let size = (width.max(1), height.max(1));
@@ -122,13 +125,7 @@ impl TaaTargets {
                 HDR_COLOR_FORMAT,
                 wgpu::TextureUsages::COPY_DST,
             ),
-            backdrop: Target::new(
-                device,
-                "relic-taa-backdrop",
-                size,
-                HDR_COLOR_FORMAT,
-                wgpu::TextureUsages::COPY_DST,
-            ),
+            backdrop: None,
             velocity: Target::new(device, "relic-taa-velocity", size, VELOCITY_FORMAT, none),
             motion_depth: Target::new(device, "relic-taa-motion-depth", size, DEPTH_FORMAT, none),
         }
@@ -248,19 +245,36 @@ impl TaaStage {
                 ],
             }));
         }
-        if self.present_bind_group.is_none() {
-            self.present_bind_group =
-                Some(cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("relic-taa-present-bg"),
-                    layout: &pipe.present_bgl,
-                    entries: &[
-                        buffer_entry(0, &self.ubo),
-                        view_entry(3, &t.history.view),
-                        view_entry(7, &t.backdrop.view),
-                    ],
-                }));
-        }
         t.out.view.clone()
+    }
+
+    /// Allocates the backdrop of a fading restart, and the present pass's bind group, unless
+    /// they exist.
+    fn ensure_backdrop(&mut self, device: &wgpu::Device) {
+        let (Some(pipe), Some(t)) = (&self.pipeline, &mut self.targets) else {
+            return;
+        };
+        let backdrop = t.backdrop.get_or_insert_with(|| {
+            self.present_bind_group = None;
+            Target::new(
+                device,
+                "relic-taa-backdrop",
+                (t.width, t.height),
+                HDR_COLOR_FORMAT,
+                wgpu::TextureUsages::COPY_DST,
+            )
+        });
+        if self.present_bind_group.is_none() {
+            self.present_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("relic-taa-present-bg"),
+                layout: &pipe.present_bgl,
+                entries: &[
+                    buffer_entry(0, &self.ubo),
+                    view_entry(3, &t.history.view),
+                    view_entry(7, &backdrop.view),
+                ],
+            }));
+        }
     }
 
     /// Advances the history, resolves this frame into the output, and copies the output into
@@ -301,12 +315,12 @@ impl TaaStage {
             // The output still holds the converged image this frame would only disturb.
             return;
         }
-        let (Some(pipe), Some(t), Some(bind_group), Some(present_bind_group)) = (
-            &self.pipeline,
-            &self.targets,
-            &self.bind_group,
-            &self.present_bind_group,
-        ) else {
+        if blend.capture {
+            self.ensure_backdrop(cx.device);
+        }
+        let (Some(pipe), Some(t), Some(bind_group)) =
+            (&self.pipeline, &self.targets, &self.bind_group)
+        else {
             return;
         };
         let uniforms = TaaUniforms {
@@ -333,10 +347,12 @@ impl TaaStage {
             depth_or_array_layers: 1,
         };
         // The output still holds the image presented last frame.
-        if blend.capture {
+        if blend.capture
+            && let Some(backdrop) = &t.backdrop
+        {
             encoder.copy_texture_to_texture(
                 t.out.texture.as_image_copy(),
-                t.backdrop.texture.as_image_copy(),
+                backdrop.texture.as_image_copy(),
                 size,
             );
         }
@@ -359,7 +375,9 @@ impl TaaStage {
             t.history.texture.as_image_copy(),
             size,
         );
-        if blend.present < 1.0 {
+        if blend.present < 1.0
+            && let Some(present_bind_group) = &self.present_bind_group
+        {
             fullscreen_pass(
                 encoder,
                 "relic-taa-present-pass",
@@ -392,7 +410,11 @@ impl TaaStage {
 
     pub(super) fn bytes(&self) -> u64 {
         self.targets.as_ref().map_or(0, |t| {
-            u64::from(t.width) * u64::from(t.height) * TaaTargets::BYTES_PER_PIXEL
+            let per_pixel = TaaTargets::BYTES_PER_PIXEL
+                + t.backdrop
+                    .as_ref()
+                    .map_or(0, |_| TaaTargets::BACKDROP_BYTES_PER_PIXEL);
+            u64::from(t.width) * u64::from(t.height) * per_pixel
         })
     }
 
@@ -511,8 +533,7 @@ impl EffectComposer {
         }
     }
 
-    /// Returns `true` if the TAA output, history, velocity and motion-depth targets are
-    /// allocated.
+    /// Returns `true` if TAA's screen-sized targets are allocated.
     pub fn has_taa_attachments(&self) -> bool {
         self.lazy.taa.as_ref().is_some_and(|s| s.has_attachments())
     }

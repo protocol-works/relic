@@ -284,6 +284,101 @@ fn an_object_that_stops_fades_into_the_fresh_pass_without_a_raw_frame() {
     assert!(mean < 0.001 && max < 0.02, "at rest {mean} / {max}");
 }
 
+/// The comb moved over three frames and stopped, under `rig`, rendered up to and including the
+/// first frame of the fading restart; returns that frame and the bound on a frame-to-frame
+/// change of the stop test (its last moving frame's error plus margin).
+fn stop_into_a_fade(
+    rig: &mut Rig<'_>,
+    scene: &mut Scene,
+    node: NodeId,
+    cam: &relic_core::Camera,
+    config: PostProcessConfig,
+) -> (Frame, f32) {
+    let place = |scene: &mut Scene, i: u32| {
+        if let Some(transform) = scene.transform_mut(node) {
+            transform.position = Vec3::new(-0.6 + i as f32 * 0.07, 0.0, 0.0);
+            transform.rotation = Quat::from_rotation_z(0.3 + i as f32 * 0.01);
+        }
+    };
+    place(scene, 3);
+    let (fresh, _) = Rig::new(rig.gpu, W, H, 1).converge(scene, cam, config);
+    place(scene, 0);
+    rig.converge(scene, cam, config);
+    let mut moving = 0.0;
+    for i in 1..=3 {
+        place(scene, i);
+        moving = rig.render(scene, cam, config).error(&fresh);
+    }
+    // The quiet frame that ends the change, then the fade's first, youngest frame.
+    rig.render(scene, cam, config);
+    let first = rig.render(scene, cam, config);
+    assert!(rig.composer.taa_settling(), "fading");
+    (first, moving * 1.1 + 0.0005)
+}
+
+#[test]
+fn a_change_during_a_fade_continues_from_the_image_shown() {
+    let Some(gpu) = gpu() else { return };
+    let config = taa().with_taa(TaaConfig::new().with_samples(8));
+    let cam = camera();
+    let nudged = cam.look_at(cam.eye + Vec3::new(0.002, 0.0, 0.0), cam.target);
+    type Edit<'a> = &'a dyn Fn(&mut Scene) -> relic_core::Camera;
+    let edits: [(&str, Edit<'_>); 2] = [
+        ("content edit", &|scene| {
+            scene.time += 0.5;
+            cam
+        }),
+        ("camera nudge", &|_| nudged),
+    ];
+    let mut jumps = Vec::new();
+    for (name, edit) in edits {
+        let (mut scene, node) = comb();
+        let mut rig = Rig::new(&gpu, W, H, 1);
+        let (shown, bound) = stop_into_a_fade(&mut rig, &mut scene, node, &cam, config);
+        let camera = edit(&mut scene);
+        let next = rig.render(&scene, &camera, config);
+        let jump = next.error(&shown);
+        eprintln!("{name}: jump {jump:.4}, bound {bound:.4}");
+        jumps.push((name, jump, bound));
+    }
+    for (name, jump, bound) in jumps {
+        assert!(jump <= bound, "{name}: jumped {jump} from the image shown");
+    }
+}
+
+#[test]
+fn the_fade_backdrop_is_allocated_by_the_first_restart_only_and_freed_with_taa() {
+    let Some(gpu) = gpu() else { return };
+    let config = taa().with_taa(TaaConfig::new().with_samples(8));
+    let cam = camera();
+    let (mut scene, node) = comb();
+    let mut rig = Rig::new(&gpu, W, H, 1);
+    rig.converge(&scene, &cam, config);
+    rig.render(&scene, &cam, config);
+    let still = rig.composer.estimated_post_attachment_bytes();
+    assert!(still > 0);
+    stop_into_a_fade(&mut rig, &mut scene, node, &cam, config);
+    let fading = rig.composer.estimated_post_attachment_bytes();
+    assert_eq!(
+        fading - still,
+        u64::from(W * H) * 8,
+        "a restart adds one Rgba16Float backdrop"
+    );
+    rig.converge(&scene, &cam, config);
+    assert_eq!(
+        rig.composer.estimated_post_attachment_bytes(),
+        fading,
+        "kept"
+    );
+    rig.render(&scene, &cam, bare());
+    assert_eq!(
+        rig.composer.estimated_post_attachment_bytes(),
+        0,
+        "TAA off frees it"
+    );
+    assert!(!rig.composer.has_taa_attachments());
+}
+
 #[test]
 fn a_viewport_slot_settles_before_a_single_frame_capture() {
     let Some(gpu) = gpu() else { return };
