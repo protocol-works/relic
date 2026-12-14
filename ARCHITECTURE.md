@@ -123,8 +123,14 @@ the current 3×3 neighbourhood in YCoCg, and blends. TAA supersedes FXAA and SMA
 resolves underneath.
 
 A still view converges after one pass through the sequence and then reports itself settled
-(`EffectComposer::taa_settling`), so a host can rest; a later redraw blends one more pass into the
-history rather than starting again. A camera cut, resize or toggle resets the history.
+(`EffectComposer::taa_settling`), so a host can rest. A later redraw in which nothing moved or
+changed blends one more sample and stays settled. Motion, or a change the velocity prepass does
+not carry (scene time, lights, materials, morph weights, `InstancedMesh` and `BatchedMesh`
+updates), reopens accumulation without dropping the history and clips it as tightly as motion;
+skinned and VAT meshes keep the tight clip while present. With everything still, the clip widens
+and drops its firefly weighting, so detail thinner than a pixel and HDR highlights keep their
+accumulated coverage and energy. A camera cut, resize or toggle resets the history, and hosts
+reset it themselves on cuts the camera check cannot see, such as a scene switch.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

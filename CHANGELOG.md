@@ -18,17 +18,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it sits in the frame.
 - It costs GPU only while it converges. A still view settles after one pass through the jitter
   sequence (`TaaConfig::samples`, 16 frames by default) and `EffectComposer::taa_settling()`
-  turns `false`; `relic-rune` keeps drawing until then and then rests. A later redraw blends
-  in without restarting. `ViewportPool::settle_slot_taa` converges a viewport before a
-  single-frame capture, and `relic-rune`, `demo` and `rune-embed` use it for `--snap`.
+  turns `false`; `relic-rune` keeps drawing until then and then rests. A redraw in which nothing
+  changed, such as one for the UI alone, stays settled; motion, a new scene time, or an edit of a
+  light, material, morph weight or `InstancedMesh` / `BatchedMesh` starts one more pass.
+  `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture and draws
+  nothing once it has; `relic-rune`, `demo` and `rune-embed` converge before `--snap`.
+  `EmbeddedViewport::reset_taa_history` and `ViewportPool::reset_slot_taa_history` drop the
+  history on a cut the camera check cannot see; `demo` and `rune-embed` call them when switching
+  scenes.
 - While off nothing is compiled, allocated or jittered, and frames are unchanged. On, each frame
   costs about 1.4 ms more than FXAA at 2560×1440 with 4× MSAA on an Apple M5
-  (`bench_engine`, 15.35 against 13.91 ms/frame median), plus a velocity prepass in frames
-  where meshes move.
+  (`bench_engine`, 15.35 against 13.91 ms/frame median), plus a velocity prepass that redraws
+  only the meshes that moved, in frames where any did (15.38 ms/frame with one object moving).
 - Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom shaders
-  are reprojected by camera motion only; highlights thinner than a pixel come out dimmer than in
-  a supersampled image; light or material changes without motion take a pass of the sequence to
-  fade in.
+  are reprojected by camera motion only, and history is clipped tightly while they animate, so
+  they may soften but leave no trails. Custom draws (`encode_with_composer_and_custom_draws`,
+  splats, compute particles) use the camera the app passes, without jitter, so TAA does not
+  anti-alias them. Highlights thinner than a pixel come out dimmer than in a supersampled image.
 - `Camera::jitter` (`Camera::with_jitter`) offsets the projection by a fraction of a pixel in
   NDC. `Camera` and `PostProcessConfig` (`taa`) have new public fields, which break struct
   literals of either.
