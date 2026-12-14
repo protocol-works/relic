@@ -128,7 +128,7 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
     let camera = world.rig.camera(target.aspect());
     // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
     // the capture is the settled image (one frame when TAA is off).
-    for _ in 0..MAX_TAA_SAMPLES {
+    for _ in 0..MAX_TAA_SETTLE_FRAMES {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

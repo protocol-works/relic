@@ -778,7 +778,8 @@ impl ViewportPool {
 
     /// Brings `slot`'s temporal anti-aliasing to convergence before a single-frame capture:
     /// while [`Self::slot_taa_settling`] is `true`, encodes and submits frames, each in its own
-    /// command buffer, up to [`crate::MAX_TAA_SAMPLES`] of them. The caller then encodes the
+    /// command buffer, up to [`crate::MAX_TAA_SETTLE_FRAMES`] of them, enough to converge after
+    /// any edit. The caller then encodes the
     /// captured frame as usual. Returns the number of frames drawn: `0` when the slot has TAA
     /// off or has already converged. Interactive hosts don't need this: they keep requesting
     /// frames while TAA settles.
@@ -793,7 +794,7 @@ impl ViewportPool {
         destination_format: wgpu::TextureFormat,
     ) -> u32 {
         let mut frames = 0;
-        while frames < crate::MAX_TAA_SAMPLES && self.slot_taa_settling(slot) {
+        while frames < crate::MAX_TAA_SETTLE_FRAMES && self.slot_taa_settling(slot) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("relic_taa_settle"),
             });
