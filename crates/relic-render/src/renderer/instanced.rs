@@ -406,6 +406,10 @@ impl Renderer {
         if plan == Sync::Nothing {
             return previous.and_then(|state| state.world_aabb);
         }
+        if previous.is_some() {
+            // Moved, edited or restyled instances, which carry no motion vectors.
+            self.motion.note_change();
+        }
 
         let composer = Composer {
             template: InstanceData::for_material(

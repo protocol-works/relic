@@ -187,7 +187,8 @@ impl EffectComposer {
     }
 
     /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, bokeh, SMAA, TAA)
-    /// has been created and compiled its pipelines. A composer whose config never enabled one returns `false`.
+    /// has been created and compiled its pipelines. A composer whose config never enabled one
+    /// returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
         self.lazy.occlusion.is_some()
             || self.lazy.ssr.is_some()

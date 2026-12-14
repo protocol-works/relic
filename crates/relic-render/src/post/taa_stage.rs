@@ -16,6 +16,7 @@ use super::stage::{
 };
 use super::taa::{TaaConfig, TaaHistory, is_camera_cut, reprojection_matrix, taa_jitter_ndc};
 use super::taa_velocity::{TaaVelocityPipeline, VELOCITY_FORMAT};
+use super::taa_watch::{SceneChange, SceneWatch, clip_params};
 use super::taa_wgsl::TAA_RESOLVE_WGSL;
 use super::{EffectComposer, HDR_COLOR_FORMAT};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
@@ -33,15 +34,6 @@ struct TaaUniforms {
     /// suppression, unused]`.
     clip: [f32; 4],
 }
-
-/// History clipping while anything moves: a tight variance box inside the neighbourhood's
-/// bounds, with luminance weighting against fireflies.
-const MOVING_CLIP: [f32; 4] = [1.25, 1.0, 1.0, 0.0];
-/// History clipping while camera and objects hold still and nothing animates without motion
-/// vectors: a wider box, so detail thinner than a pixel (which lands in a different pixel every
-/// jittered frame) keeps more of its accumulated coverage, and a plain mean, so HDR highlights
-/// keep their energy.
-const STILL_CLIP: [f32; 4] = [4.0, 0.0, 0.0, 0.0];
 
 #[derive(Debug)]
 struct ResolvePipeline {
@@ -146,13 +138,14 @@ pub(super) struct TaaStage {
     prev_camera: Option<Camera>,
     /// Whether an instanced mesh moved this frame.
     objects_moved: bool,
+    /// Whether the renderer saw content change this frame that motion vectors do not carry (a
+    /// material edit, an `InstancedMesh` or `BatchedMesh` update, a mesh added or removed).
+    content_changed: bool,
     /// Whether the velocity prepass ran this frame.
     stamped: bool,
-    /// Scene time of the last frame, to notice time-driven animation.
-    prev_time: Option<f32>,
-    /// Whether the scene may animate in ways velocity does not capture (skinned or VAT meshes,
-    /// a changing scene time), so history is clipped as tightly as under motion.
-    unvectored: bool,
+    /// Scene-level changes since the last frame.
+    watch: SceneWatch,
+    scene: SceneChange,
 }
 
 impl TaaStage {
@@ -167,9 +160,10 @@ impl TaaStage {
             samples: 0,
             prev_camera: None,
             objects_moved: false,
+            content_changed: false,
             stamped: false,
-            prev_time: None,
-            unvectored: false,
+            watch: SceneWatch::default(),
+            scene: SceneChange::default(),
         }
     }
 
@@ -248,10 +242,12 @@ impl TaaStage {
         self.check_continuity(&camera, samples);
         let view_proj = camera.view_proj();
         let prev_view_proj = self.prev_camera.map_or(view_proj, |c| c.view_proj());
-        let moving = !matrices_close(prev_view_proj, view_proj) || self.objects_moved;
-        let blend = self.history.advance(samples, moving);
+        let changing = !matrices_close(prev_view_proj, view_proj)
+            || std::mem::take(&mut self.objects_moved)
+            || std::mem::take(&mut self.content_changed)
+            || self.scene.changed;
+        let blend = self.history.advance(samples, changing);
         let stamped = std::mem::take(&mut self.stamped);
-        self.objects_moved = false;
         self.prev_camera = Some(camera);
         let (Some(pipe), Some(t), Some(bind_group)) =
             (&self.pipeline, &self.targets, &self.bind_group)
@@ -268,11 +264,7 @@ impl TaaStage {
                 if stamped { 1.0 } else { 0.0 },
                 if blend.reset { 1.0 } else { 0.0 },
             ],
-            clip: if moving || self.unvectored {
-                MOVING_CLIP
-            } else {
-                STILL_CLIP
-            },
+            clip: clip_params(changing, self.scene.unvectored),
         };
         cx.queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
@@ -301,9 +293,10 @@ impl TaaStage {
         self.history.reset();
         self.prev_camera = None;
         self.objects_moved = false;
+        self.content_changed = false;
         self.stamped = false;
-        self.prev_time = None;
-        self.unvectored = false;
+        self.watch.reset();
+        self.scene = SceneChange::default();
     }
 
     pub(super) fn has_attachments(&self) -> bool {
@@ -376,7 +369,8 @@ impl EffectComposer {
 
     /// Returns `true` while TAA is enabled and its history has not yet converged, so the host
     /// should draw another frame. A still scene converges after [`super::TaaConfig::samples`]
-    /// frames; any later frame starts one more pass through the jitter sequence.
+    /// frames. A later frame in which nothing moved or changed keeps it converged; motion or a
+    /// change of the scene's content starts one more pass through the jitter sequence.
     pub fn taa_settling(&self) -> bool {
         self.config.taa.enabled
             && !self
@@ -393,6 +387,7 @@ impl EffectComposer {
         if let Some(stage) = &mut self.lazy.taa {
             stage.history.reset();
             stage.prev_camera = None;
+            stage.watch.reset();
         }
     }
 
@@ -402,22 +397,24 @@ impl EffectComposer {
         self.lazy.taa.as_ref().is_some_and(|s| s.has_attachments())
     }
 
-    /// Records whether an instanced mesh moved this frame and, if one did, readies the velocity
-    /// prepass for the jittered `camera` the scene was drawn with. Returns `true` when the
-    /// renderer should stamp moved meshes with [`Self::taa_velocity_pipeline`] into
-    /// [`Self::begin_taa_velocity`].
+    /// Records whether an instanced mesh moved this frame and whether other content changed (a
+    /// material edit, an instanced or batched mesh update) and, if a mesh moved, readies the
+    /// velocity prepass for the jittered `camera` the scene was drawn with. Returns `true` when the renderer should
+    /// stamp moved meshes with [`Self::taa_velocity_pipeline`] into [`Self::begin_taa_velocity`].
     pub(crate) fn prepare_taa_velocity(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &Camera,
         objects_moved: bool,
+        content_changed: bool,
     ) -> bool {
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return false;
         };
         stage.objects_moved = objects_moved;
+        stage.content_changed = content_changed;
         if !objects_moved {
             return false;
         }
@@ -431,18 +428,14 @@ impl EffectComposer {
         true
     }
 
-    /// Notes whether `scene` may animate in ways the velocity prepass does not capture (skinned
-    /// or VAT meshes, a changing scene time); TAA then clips its history as under motion.
+    /// Compares `scene` with the last frame for changes the velocity prepass does not capture
+    /// (scene time, morph weights, lights) and notes whether it holds skinned or VAT meshes; TAA
+    /// then reopens accumulation or clips its history as under motion.
     pub(crate) fn note_taa_scene(&mut self, scene: &Scene) {
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return;
         };
-        let time_changed = stage
-            .prev_time
-            .is_some_and(|t| t.to_bits() != scene.time.to_bits());
-        stage.prev_time = Some(scene.time);
-        stage.unvectored =
-            time_changed || !scene.skinned_meshes().is_empty() || !scene.vat_meshes().is_empty();
+        stage.scene = stage.watch.observe(scene);
     }
 
     /// The velocity prepass pipeline, once TAA has been enabled.

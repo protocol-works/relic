@@ -45,6 +45,7 @@ mod stage;
 mod taa;
 mod taa_stage;
 mod taa_velocity;
+mod taa_watch;
 mod taa_wgsl;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};

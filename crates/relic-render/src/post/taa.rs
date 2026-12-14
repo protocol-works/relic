@@ -89,9 +89,15 @@ impl TaaConfig {
         self.samples.clamp(2, MAX_TAA_SAMPLES)
     }
 
-    /// Blend weight of the current frame for a pixel in motion (`1 - feedback`).
+    /// Blend weight of the current frame for a pixel in motion (`1 - feedback`). A feedback that
+    /// is not a finite number falls back to the default.
     pub(super) fn motion_weight(&self) -> f32 {
-        1.0 - self.feedback.clamp(0.0, 0.98)
+        let feedback = if self.feedback.is_finite() {
+            self.feedback
+        } else {
+            Self::new().feedback
+        };
+        1.0 - feedback.clamp(0.0, 0.98)
     }
 }
 
@@ -202,9 +208,10 @@ pub(crate) struct TaaBlend {
 /// the history each frame keeps, and when accumulation has converged.
 ///
 /// After a reset the weights form a running average, so one still pass through the sequence
-/// yields its exact mean; after that the weight stays at `1 / samples`. Any redraw after
-/// convergence starts another pass that keeps the history, so the image does not shimmer and a
-/// change no motion test can see (a material edit, say) still settles fully.
+/// yields its exact mean; after that the weight stays at `1 / samples`. A redraw after
+/// convergence in which nothing changed blends one more sample at that weight and stays
+/// converged, so a host that redraws for other reasons (its UI, say) does not draw extra frames.
+/// Motion or a change of the scene's content reopens accumulation and keeps the history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TaaHistory {
     phase: TaaPhase,
@@ -236,17 +243,18 @@ impl TaaHistory {
         matches!(self.phase, TaaPhase::Converged { .. })
     }
 
-    /// Records one rendered frame of a `samples`-long sequence in which the camera or an object
-    /// `moving`, and returns how to blend it.
-    pub(crate) fn advance(&mut self, samples: u32, moving: bool) -> TaaBlend {
+    /// Records one rendered frame of a `samples`-long sequence and returns how to blend it.
+    /// `changing` is `true` when the camera or an object moved or the scene's content changed
+    /// this frame.
+    pub(crate) fn advance(&mut self, samples: u32, changing: bool) -> TaaBlend {
         let samples = samples.max(1);
         let (age, still) = match self.phase {
             TaaPhase::Empty => (0, 0),
             TaaPhase::Accumulating { age, still } => (age, still),
-            TaaPhase::Converged { age } => (age, 0),
+            TaaPhase::Converged { age } => (age, samples),
         };
         let age = age.saturating_add(1);
-        let still = if moving { 0 } else { still.saturating_add(1) };
+        let still = if changing { 0 } else { still.saturating_add(1) };
         self.phase = if still >= samples {
             TaaPhase::Converged { age }
         } else {
@@ -405,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn motion_holds_accumulation_open_and_a_redraw_after_convergence_keeps_the_history() {
+    fn motion_holds_accumulation_open_a_still_redraw_stays_converged_and_a_change_reopens_it() {
         let mut history = TaaHistory::default();
         for _ in 0..20 {
             history.advance(8, true);
@@ -417,16 +425,39 @@ mod tests {
         assert!(!history.converged());
         history.advance(8, false);
         assert!(history.converged());
-        // A redraw at rest restarts the still run but keeps the history and its low weight.
+        // A redraw at rest blends one more sample at the low weight and stays converged.
         let blend = history.advance(8, false);
         assert!(!blend.reset);
         assert_eq!(blend.weight, 1.0 / 8.0);
+        assert_eq!(history.phase(), TaaPhase::Converged { age: 29 });
+        // A change reopens accumulation, keeping the history, for one more still pass.
+        let blend = history.advance(8, true);
+        assert!(!blend.reset);
         assert_eq!(
             history.phase(),
-            TaaPhase::Accumulating { age: 29, still: 1 }
+            TaaPhase::Accumulating { age: 30, still: 0 }
         );
+        for _ in 0..7 {
+            history.advance(8, false);
+        }
+        assert!(!history.converged());
+        history.advance(8, false);
+        assert!(history.converged());
         history.reset();
         assert_eq!(history.phase(), TaaPhase::Empty);
         assert!(history.advance(8, false).reset);
+    }
+
+    #[test]
+    fn a_feedback_that_is_not_a_number_falls_back_to_the_default() {
+        let default = TaaConfig::new().motion_weight();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(TaaConfig::new().with_feedback(bad).motion_weight(), default);
+        }
+        assert_eq!(
+            TaaConfig::new().with_feedback(2.0).motion_weight(),
+            1.0 - 0.98
+        );
+        assert_eq!(TaaConfig::new().with_feedback(-1.0).motion_weight(), 1.0);
     }
 }
