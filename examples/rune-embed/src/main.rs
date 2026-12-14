@@ -42,10 +42,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
-use std::error::Error;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
@@ -67,15 +64,17 @@ mod feature_host;
 mod feature_panel;
 mod hud;
 mod quality;
+mod relic_config;
 mod scene_menu;
 mod settings_panel;
+mod snap;
 mod snap_scenes;
 
-use compute_gpu::Tier4ComputeGpu;
-use feature_host::FeatureSplats;
 pub use hud::view;
 use hud::{HudLayout, HudPanel};
 use quality::{DeviceProfile, Quality, QualityPreset, QualitySettings};
+use relic_config::build_relic_config;
+use snap::run_headless_snap;
 
 const RELIC_SLOT: u32 = 1;
 const VIEWPORT_KEY: &str = "relic-3d-viewport";
@@ -2807,104 +2806,6 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn build_relic_config() -> RelicConfig<AppState> {
-    let compute = Rc::new(RefCell::new(Tier4ComputeGpu::default()));
-    let compute_release = Rc::clone(&compute);
-    let splats = Rc::new(RefCell::new(FeatureSplats::default()));
-    let splats_release = Rc::clone(&splats);
-
-    RelicConfig::<AppState>::new()
-        .on_release_gpu(move || {
-            compute_release.borrow_mut().reset();
-            splats_release.borrow_mut().reset();
-        })
-        .on_frame(move |state: &mut AppState, frame| {
-            if let Some(rect) = frame.slot_rect(RELIC_SLOT) {
-                state.resize_viewport(rect[2], rect[3]);
-            }
-
-            if state.quality.needs_profile() {
-                let info = frame.device().adapter_info();
-                state.detect_device(DeviceProfile::classify(
-                    info.device_type,
-                    &info.name,
-                    &quality::host_hints(),
-                ));
-            }
-            let dt = frame.dt();
-            state.step(dt);
-            // After the step, which may have stepped the automatic preset down.
-            if state.quality.settings().apply_to(frame.pool_mut()) {
-                compute.borrow_mut().reset();
-                splats.borrow_mut().reset();
-            }
-            frame.set_animating(state.is_moving());
-
-            if state.tier4_needs_gpu_reset {
-                state.tier4_needs_gpu_reset = false;
-                compute.borrow_mut().reset();
-            }
-
-            let Some((px_w, px_h)) = frame.slot_render_size(RELIC_SLOT) else {
-                // Not laid out yet, so nothing was drawn: ask for the frame that will be, or a
-                // scene at rest would leave its first, empty frame on screen until an input.
-                frame.set_animating(true);
-                return;
-            };
-            let aspect = px_w.clamp(64, 3840) as f32 / px_h.clamp(64, 2160).max(1) as f32;
-            let camera = state.camera(aspect);
-            if state.scene == SceneKind::Tier3Studio {
-                state.tier3.sync_overlays(&camera);
-            }
-
-            let postfx = state.active_postfx();
-            let is_tier4 = state.scene == SceneKind::Tier4Arena;
-            if is_tier4 {
-                let scene_formats = frame.active_scene_formats(RELIC_SLOT, postfx);
-                let (device, queue, encoder) = frame.gpu_parts();
-                compute.borrow_mut().prepare_and_step(
-                    device,
-                    queue,
-                    encoder,
-                    scene_formats,
-                    &state.tier4,
-                    dt,
-                );
-            }
-
-            if matches!(state.scene, SceneKind::Feature(_)) {
-                let formats = frame.active_scene_formats(RELIC_SLOT, postfx);
-                let (device, queue, encoder) = frame.gpu_parts();
-                let viewport = [px_w as f32, px_h as f32];
-                splats
-                    .borrow_mut()
-                    .prepare(device, queue, encoder, formats, state, &camera, viewport);
-            } else {
-                splats.borrow_mut().skip();
-            }
-
-            let queue_ref = frame.queue();
-            let compute_ref = compute.borrow();
-            let splats_ref = splats.borrow();
-            let tier4_ref = &state.tier4;
-            let active_scene = state.active_scene();
-            if let Some(stats) = frame.present_scene_with_custom_draws(
-                RELIC_SLOT,
-                active_scene,
-                &camera,
-                postfx,
-                |renderer, pass| {
-                    if is_tier4 {
-                        compute_ref.draw_into(queue_ref, renderer, pass, &camera, tier4_ref);
-                    }
-                    splats_ref.draw_into(renderer, pass);
-                },
-            ) {
-                state.render_stats = snapshot_from_gpu_stats(stats);
-            }
-        })
-}
-
 fn initial_state() -> AppState {
     let mut s = AppState::default();
     if let Some(&cfg) = START_CONFIG.get() {
@@ -3122,161 +3023,6 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
         png.extend_from_slice(&crc32(&[&tag, &data]).to_be_bytes());
     }
     Ok(png)
-}
-
-/// Renders the 3D viewport of `cfg` headlessly (no window) and writes it to `out` as PNG.
-fn run_headless_snap(
-    out: &Path,
-    cfg: StartupConfig,
-    size: (u32, u32),
-    sim_steps: u32,
-) -> Result<(), Box<dyn Error>> {
-    let gpu = GpuContext::headless_with(GpuContextOptions::new().with_compute(true))?;
-    let formats = TargetFormats {
-        samples: cfg.quality.quality().settings().samples(),
-        ..TargetFormats::default()
-    };
-    let target = OffscreenTarget::new(&gpu.device, size.0, size.1, formats);
-    let mut renderer = Renderer::new(&gpu.device, target.formats());
-    let mut compute = Tier4ComputeGpu::default();
-    let mut splats = FeatureSplats::default();
-
-    let scene = cfg.scene.unwrap_or(SceneKind::Sculpture);
-    let mut state = AppState {
-        viewport_size: [size.0 as f32, size.1 as f32],
-        ..AppState::default()
-    };
-    state.apply_startup(StartupConfig {
-        scene: Some(scene),
-        ..cfg
-    });
-    let mut composer = state.active_postfx().map(|postfx_cfg| {
-        EffectComposer::with_config(
-            &gpu.device,
-            target.width(),
-            target.height(),
-            target.formats().samples,
-            postfx_cfg,
-        )
-    });
-    let scene_formats = composer
-        .as_ref()
-        .map_or_else(|| target.formats(), |c| c.hdr_target().formats());
-    if state.scene == SceneKind::Tier4Arena {
-        let mut init_enc = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("relic-rune-snap-compute-init"),
-            });
-        compute.prepare_and_step(
-            &gpu.device,
-            &gpu.queue,
-            &mut init_enc,
-            scene_formats,
-            &state.tier4,
-            0.0,
-        );
-        gpu.queue.submit([init_enc.finish()]);
-    }
-    for _ in 0..sim_steps {
-        state.step(1.0 / 60.0);
-        if state.scene == SceneKind::Tier4Arena {
-            let mut step_enc = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("relic-rune-snap-compute-step"),
-                });
-            compute.prepare_and_step(
-                &gpu.device,
-                &gpu.queue,
-                &mut step_enc,
-                scene_formats,
-                &state.tier4,
-                1.0 / 60.0,
-            );
-            gpu.queue.submit([step_enc.finish()]);
-        }
-    }
-
-    let camera = state.camera(target.aspect());
-    if state.scene == SceneKind::Tier3Studio {
-        state.tier3.sync_overlays(&camera);
-    }
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-rune-headless-snap"),
-        });
-
-    if state.scene == SceneKind::Tier4Arena {
-        compute.prepare_and_step(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            scene_formats,
-            &state.tier4,
-            0.0,
-        );
-    }
-    let viewport = [size.0 as f32, size.1 as f32];
-    splats.prepare(
-        &gpu.device,
-        &gpu.queue,
-        &mut encoder,
-        scene_formats,
-        &mut state,
-        &camera,
-        viewport,
-    );
-
-    if let Some(composer) = &mut composer {
-        renderer.encode_with_composer_and_custom_draws(
-            composer,
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            state.active_scene(),
-            &camera,
-            &target,
-            |r, pass| {
-                if state.scene == SceneKind::Tier4Arena {
-                    compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
-                }
-                splats.draw_into(r, pass);
-            },
-        );
-    } else {
-        renderer.encode_into_with_custom_draws(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            state.active_scene(),
-            &camera,
-            &target,
-            |r, pass| {
-                if state.scene == SceneKind::Tier4Arena {
-                    compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
-                }
-                splats.draw_into(r, pass);
-            },
-        );
-    }
-    gpu.queue.submit([encoder.finish()]);
-    let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
-    let png = encode_png(target.width(), target.height(), &rgba)?;
-    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(out, png)?;
-    println!(
-        "wrote {} ({}x{}, scene={scene:?}, draws={}, particles={})",
-        out.display(),
-        target.width(),
-        target.height(),
-        renderer.stats().draw_calls,
-        renderer.stats().particles,
-    );
-    Ok(())
 }
 
 /// The quality a run starts on: what `--quality` (or the page's `?quality=`) asks for, else

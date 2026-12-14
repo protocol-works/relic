@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    ControlInput, ControlKind, Detail, FeatureDeck, FeatureId, FeatureScene, Gesture, HostSetup,
-    LightShafts, SceneKind,
+    AntiAliasing, ControlInput, ControlKind, Detail, FeatureDeck, FeatureId, FeatureScene, Gesture,
+    HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -26,6 +26,17 @@ fn with_light_shafts(config: PostProcessConfig, shafts: Option<LightShafts>) -> 
             .with_max_distance(shafts.max_distance)
             .with_anisotropy(shafts.anisotropy),
     )
+}
+
+/// `config` with the anti-aliasing mode a feature scene asks for, in place of the default FXAA.
+fn with_anti_aliasing(config: PostProcessConfig, mode: Option<AntiAliasing>) -> PostProcessConfig {
+    let Some(mode) = mode else {
+        return config;
+    };
+    config
+        .with_fxaa(mode == AntiAliasing::Fxaa)
+        .with_smaa(SmaaConfig::new().with_enabled(mode == AntiAliasing::Smaa))
+        .with_taa(TaaConfig::new().with_enabled(mode == AntiAliasing::Taa))
 }
 
 static FONT: OnceLock<Option<relic::core::Font>> = OnceLock::new();
@@ -253,7 +264,11 @@ impl AppState {
     pub(crate) fn scene_postfx(&self, config: PostProcessConfig) -> PostProcessConfig {
         match self.scene {
             SceneKind::Feature(id) => {
-                with_light_shafts(config, self.features.get(id).light_shafts())
+                let scene = self.features.get(id);
+                with_anti_aliasing(
+                    with_light_shafts(config, scene.light_shafts()),
+                    scene.anti_aliasing(),
+                )
             }
             _ => config,
         }

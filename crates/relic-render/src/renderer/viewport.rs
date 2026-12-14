@@ -99,6 +99,34 @@ impl EmbeddedViewport {
         self.renderer.stats()
     }
 
+    /// Returns `true` while temporal anti-aliasing ([`crate::TaaConfig`]) has not yet converged
+    /// on this viewport, so the host should draw another frame before resting. A viewport whose
+    /// TAA was enabled but has not drawn with it yet is settling too.
+    pub fn taa_settling(&self) -> bool {
+        self.post_config.is_some_and(|config| config.taa.enabled)
+            && self
+                .composer
+                .as_ref()
+                .is_none_or(|c| !c.config().taa.enabled || c.taa_settling())
+    }
+
+    /// Drops the temporal anti-aliasing history, so the next frame starts accumulating from
+    /// scratch. Call it when the content switches to an unrelated scene that the automatic
+    /// camera-cut check cannot see, such as a scene switch under a camera that did not move.
+    pub fn reset_taa_history(&mut self) {
+        if let Some(composer) = &mut self.composer {
+            composer.reset_taa_history();
+        }
+    }
+
+    /// [`EffectComposer::note_taa_content_changed`]: the next frame differs from the last in a
+    /// way the renderer cannot see, such as what custom draws draw.
+    pub fn note_taa_content_changed(&mut self) {
+        if let Some(composer) = &mut self.composer {
+            composer.note_taa_content_changed();
+        }
+    }
+
     /// Enables, updates, or disables (`None`) HDR post-processing ([`EffectComposer`]: SSAO, Bloom,
     /// ACES/AgX/Reinhard Tone Mapping, Exposure, and FXAA) on this viewport.
     pub fn set_post_processing(&mut self, config: Option<PostProcessConfig>) {
@@ -652,6 +680,69 @@ impl ViewportPool {
     #[inline]
     pub fn slot_stats(&self, slot: u32) -> Option<RenderStats> {
         self.slots.get(&slot).map(|entry| entry.viewport.stats())
+    }
+
+    /// [`EmbeddedViewport::taa_settling`] of `slot`: `true` while its temporal anti-aliasing
+    /// still wants frames. A slot not yet allocated is settling if its post-processing has TAA
+    /// enabled.
+    pub fn slot_taa_settling(&self, slot: u32) -> bool {
+        match self.slots.get(&slot) {
+            Some(entry) => entry.viewport.taa_settling(),
+            None => self
+                .slot_post_processing(slot)
+                .is_some_and(|config| config.taa.enabled),
+        }
+    }
+
+    /// [`EmbeddedViewport::note_taa_content_changed`] of `slot` (nothing for an unknown slot).
+    pub fn note_slot_taa_content_changed(&mut self, slot: u32) {
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.viewport.note_taa_content_changed();
+        }
+    }
+
+    /// [`EmbeddedViewport::reset_taa_history`] of `slot` (nothing for an unknown slot).
+    pub fn reset_slot_taa_history(&mut self, slot: u32) {
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.viewport.reset_taa_history();
+        }
+    }
+
+    /// Brings `slot`'s temporal anti-aliasing to convergence before a single-frame capture:
+    /// while [`Self::slot_taa_settling`] is `true`, encodes and submits frames, each in its own
+    /// command buffer, up to [`crate::MAX_TAA_SAMPLES`] of them. The caller then encodes the
+    /// captured frame as usual. Returns the number of frames drawn: `0` when the slot has TAA
+    /// off or has already converged. Interactive hosts don't need this: they keep requesting
+    /// frames while TAA settles.
+    pub fn settle_slot_taa(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+    ) -> u32 {
+        let mut frames = 0;
+        while frames < crate::MAX_TAA_SAMPLES && self.slot_taa_settling(slot) {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic_taa_settle"),
+            });
+            self.encode_slot(
+                slot,
+                device,
+                queue,
+                &mut encoder,
+                scene,
+                camera,
+                pixel_size,
+                destination_format,
+            );
+            queue.submit(Some(encoder.finish()));
+            frames += 1;
+        }
+        frames
     }
 
     /// Sums [`RenderStats`] (`draw_calls`, `instances`, `triangles`, `particles`, etc.) across all

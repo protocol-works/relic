@@ -6,7 +6,7 @@
 use std::ops::{Deref, DerefMut};
 
 use glam::camera::rh::{proj::directx, view::look_at_mat4};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 
 /// Camera projection mode.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +49,10 @@ pub struct Camera {
     /// Optional world-space clip plane `(normal, d)` that replaces the near plane: only points
     /// with `normal · p + d >= 0` are drawn (see [`Self::with_clip_plane`]).
     pub clip_plane: Option<Vec4>,
+    /// Sub-pixel offset added to the projected position, in normalized device coordinates
+    /// (`2 / width` across is one pixel). Temporal anti-aliasing sets it for one frame at a time;
+    /// it is `Vec2::ZERO` otherwise (see [`Self::with_jitter`]).
+    pub jitter: Vec2,
 }
 
 impl Camera {
@@ -73,6 +77,7 @@ impl Camera {
                 far,
             },
             clip_plane: None,
+            jitter: Vec2::ZERO,
         }
     }
 
@@ -97,6 +102,7 @@ impl Camera {
                 far,
             },
             clip_plane: None,
+            jitter: Vec2::ZERO,
         }
     }
 
@@ -141,6 +147,16 @@ impl Camera {
         self
     }
 
+    /// Shifts the projected image by `ndc` normalized device coordinates (`+X` right, `+Y` up),
+    /// so that every pixel samples the scene at a sub-pixel offset. [`Self::proj_matrix`] and
+    /// [`Self::view_proj`] include the shift; the `unclipped_*` matrices, which culling and shadow
+    /// fitting use, do not. `Vec2::ZERO` removes it.
+    #[must_use]
+    pub fn with_jitter(mut self, ndc: Vec2) -> Self {
+        self.jitter = ndc;
+        self
+    }
+
     /// Unit forward vector (`target - eye`).
     pub fn forward(&self) -> Vec3 {
         (self.target - self.eye).normalize_or(Vec3::NEG_Z)
@@ -155,9 +171,14 @@ impl Camera {
     /// [`Self::clip_plane`] when one is set.
     pub fn proj_matrix(&self) -> Mat4 {
         let proj = self.unclipped_proj_matrix();
-        match self.clip_plane {
+        let proj = match self.clip_plane {
             Some(plane) => oblique_projection(proj, self.view_matrix(), plane),
             None => proj,
+        };
+        if self.jitter == Vec2::ZERO {
+            proj
+        } else {
+            jitter_matrix(self.jitter) * proj
         }
     }
 
@@ -227,6 +248,12 @@ impl Camera {
         let far = far_h.truncate() / far_h.w;
         Ray::new(near, far - near)
     }
+}
+
+/// Clip-space translation by `ndc` scaled by `w`, which shifts projected points by exactly `ndc`
+/// after the perspective divide and leaves depth unchanged.
+fn jitter_matrix(ndc: Vec2) -> Mat4 {
+    Mat4::from_translation(ndc.extend(0.0))
 }
 
 /// Skews `proj` so that its near plane coincides with the world-space plane `(normal, d)`
@@ -523,6 +550,46 @@ mod tests {
                 "+Y world must map to +Y NDC (no Vulkan Y-flip)"
             );
             assert!(up_ndc.z > 0.0 && up_ndc.z < 1.0);
+        }
+    }
+
+    #[test]
+    fn jitter_shifts_projected_points_by_the_same_ndc_offset_at_every_depth() {
+        let jitter = Vec2::new(0.25 * 2.0 / 640.0, -0.125 * 2.0 / 360.0);
+        for cam in [
+            Camera::perspective(
+                Vec3::new(1.0, 2.0, 6.0),
+                Vec3::ZERO,
+                Vec3::Y,
+                0.9,
+                16.0 / 9.0,
+                0.1,
+                50.0,
+            ),
+            Camera::orthographic(
+                Vec3::new(0.0, 3.0, 8.0),
+                Vec3::ZERO,
+                Vec3::Y,
+                4.0,
+                1.5,
+                0.1,
+                40.0,
+            ),
+        ] {
+            let jittered = cam.with_jitter(jitter);
+            for p in [
+                Vec3::new(0.3, -0.2, 0.1),
+                Vec3::new(-2.0, 1.0, -9.0),
+                Vec3::new(4.0, 0.5, -20.0),
+            ] {
+                let a = cam.view_proj().project_point3(p);
+                let b = jittered.view_proj().project_point3(p);
+                assert!((b.truncate() - a.truncate() - jitter).length() < 1e-6);
+                assert!((b.z - a.z).abs() < 1e-7, "jitter must not change depth");
+            }
+            // Culling and shadow fitting stay on the unjittered frustum.
+            assert_eq!(jittered.unclipped_view_proj(), cam.unclipped_view_proj());
+            assert_eq!(jittered.with_jitter(Vec2::ZERO), cam);
         }
     }
 }

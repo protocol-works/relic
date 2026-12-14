@@ -24,6 +24,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MeshPipelineKey::surface_detail` are new public fields, so struct literals of those types
   must add them.
 
+### Added — Temporal Anti-Aliasing
+
+- `TaaConfig` (`PostProcessConfig::with_taa`), off by default: the scene is drawn with a
+  Halton(2, 3) sub-pixel jitter and the `EffectComposer` accumulates the frames, which resolves
+  wires thinner than a pixel, alpha-cut fences and small highlights that FXAA and SMAA leave
+  crawling. Camera motion is reprojected for every pixel and the motion of opaque meshes through
+  a velocity prepass; history is clipped to each pixel's neighbourhood so motion leaves no
+  trails. TAA supersedes FXAA and SMAA while on; MSAA still runs. ARCHITECTURE.md describes where
+  it sits in the frame.
+- It costs GPU only while it converges. A still view settles after one pass through the jitter
+  sequence (`TaaConfig::samples`, 16 frames by default) and `EffectComposer::taa_settling()`
+  turns `false`; `relic-rune` keeps drawing until then and then rests. A redraw in which nothing
+  changed, such as one for the UI alone, keeps the converged image and stays settled. Camera
+  motion starts one more pass, and so does any edit to the scene (an entry added, removed,
+  moved, hidden or restyled, wherever it is drawn: main view, shadows, mirrors, water, render
+  targets) or to the post settings before the resolve (ambient occlusion, contact shadows, SSR,
+  light shafts, depth of field); after an edit the average starts over, so nothing of the old
+  content remains, and the image fades into the fresh pass rather than dropping to one raw
+  aliased frame. ARCHITECTURE.md tables what is compared and how; the check costs nothing
+  while TAA is off and grows with the number of entries, not vertices, while it is on (ribbon
+  polylines, rebuilt every frame, are compared point by point).
+  `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool` and
+  `RelicFrame` counterparts) covers what the renderer cannot see: custom draws, splats, compute
+  particles and other GPU-side writes.
+  `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture and draws
+  nothing once it has; `relic-rune`, `demo` and `rune-embed` converge before `--snap`.
+  `EmbeddedViewport::reset_taa_history` and `ViewportPool::reset_slot_taa_history` drop the
+  history on a cut the camera check cannot see; `demo` and `rune-embed` call them when switching
+  scenes.
+- While off nothing is compiled, allocated or jittered, and frames are unchanged. On, each frame
+  costs about 1.5 ms more than FXAA at 2560×1440 with 4× MSAA on an Apple M5 while it
+  converges or anything moves, including a velocity prepass that redraws only the meshes that
+  moved (`bench_engine`, 15.63 against 14.21 ms/frame median with one object moving). A redraw
+  at rest skips the resolve and costs about what FXAA does (14.01 ms/frame); the per-frame change
+  check adds CPU time that grows with the number of scene entries (about 1.6 ms for 50,000 mesh
+  nodes) but not with vertices (a still million-point cloud costs the same with TAA as without).
+- Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom shaders
+  are reprojected by camera motion only, and history is clipped tightly while they animate, so
+  they may soften but leave no trails. Custom draws (`encode_with_composer_and_custom_draws`,
+  splats, compute particles) use the camera the app passes, without jitter, so TAA does not
+  anti-alias them. Highlights thinner than a pixel come out dimmer than in a supersampled image.
+  Camera motion keeps the reprojected history, so after the camera stops a share of it stays in
+  the image at rest, slightly softer than a fresh pass, with a few pixels along thin bright
+  edges visibly off.
+- `Scene::primitives_revision` changes whenever line or point data may have changed, so
+  renderers can check a large cloud without reading it. Re-upserting identical lines or points
+  leaves it.
+- `Camera::jitter` (`Camera::with_jitter`) offsets the projection by a fraction of a pixel in
+  NDC. `Camera` and `PostProcessConfig` (`taa`) have new public fields, which break struct
+  literals of either.
+- Examples: the `fine-detail` feature scene compares no anti-aliasing, FXAA, SMAA and TAA, and
+  feature scenes can ask their host for an anti-aliasing mode (`FeatureScene::anti_aliasing`).
+  `demo` takes `--taa`. Scene shortcuts continue on `⌘K`.
+
 ### Added — Directional Lightmaps
 
 - Normal maps keep their relief under baked light. `BakeSettings::with_directional(true)` also

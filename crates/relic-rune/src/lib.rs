@@ -84,6 +84,9 @@ pub mod prelude {
 }
 
 #[cfg(test)]
+mod taa_tests;
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;

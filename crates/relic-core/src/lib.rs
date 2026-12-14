@@ -63,6 +63,7 @@ pub mod color;
 pub mod cull;
 pub mod curve;
 pub mod decal;
+mod draws_like;
 pub mod environment;
 pub mod extrude;
 pub mod font;
@@ -153,7 +154,7 @@ pub use gizmo::{
 };
 pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
-pub use instanced::{InstanceBvh, InstancedMesh};
+pub use instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel};

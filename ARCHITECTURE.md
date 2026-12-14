@@ -109,6 +109,58 @@ The frame then records four phases:
    bloom, in that order; SMAA replaces FXAA; film grain and a vignette are part of the tone-mapping
    pass. Light shafts read the shadow atlas, so they need a light that casts a shadow.
 
+#### Temporal anti-aliasing
+
+With `TaaConfig` enabled, every phase above draws with a sub-pixel jitter on the projection
+(`Camera::jitter`, a Halton(2, 3) sequence); culling, shadow fitting and the selection outline use
+the unjittered camera. After the opaque pass, a velocity prepass redraws the opaque instanced
+meshes that moved since the last frame with their current and previous placements. The resolve is
+the last stage of the HDR chain: it runs after the stages that rewrite HDR color, so screen-space
+effects are accumulated over the jitter like the scene, and before bloom and tone mapping, so it
+averages linear radiance and bloom spreads the anti-aliased result. It reprojects the history by
+depth and the camera's motion, or by the stamped velocity where it matches the depth, clips it to
+the current 3×3 neighbourhood in YCoCg, and blends. TAA supersedes FXAA and SMAA; MSAA still
+resolves underneath.
+
+A still view converges after one pass through the sequence and then reports itself settled
+(`EffectComposer::taa_settling`), so a host can rest; a later redraw in which nothing changed
+keeps the converged image as it is. Every frame is compared with the last, independently of the
+camera, at a cost that grows with the number of scene entries rather than vertices (ribbon
+polylines, short and rebuilt every frame, are compared point by point), and nothing while TAA
+is off. Camera motion reopens accumulation and the history follows it. Any other change
+reopens it too and, once a frame passes without one, starts the running average over, so at rest
+nothing of what came before survives; while the fresh pass accumulates, the image shown fades
+into it from the one shown when it began, with the fresh share growing with its samples, so a
+restart never shows one raw aliased frame (a camera cut, resize or explicit reset starts over
+outright); meshes that move are kept sharp by the velocity prepass
+meanwhile, but their shadows, reflections and what they uncover are not reprojected. History is
+clipped as tightly as under motion while anything changes, and while skinned or VAT meshes are
+present; with everything still, the clip widens and drops its firefly weighting, so detail
+thinner than a pixel and HDR highlights keep their accumulated coverage and energy.
+
+| Input | How TAA sees it |
+| --- | --- |
+| Camera placement and projection (field of view, aspect, clip planes, orthographic size) | motion: reprojected, history kept |
+| A camera cut, resize, render scale, MSAA sample count, TAA toggle or sample count | history reset |
+| Scene time, every light and its shadow settings, fog, background, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
+| Meshes, skinned, VAT and LOD meshes: geometry, material, lightmap, custom shader, morph targets and weights, environment probe, shadow and culling flags | compared by value; shared buffers (custom geometry, skin data, geometry videos) by identity |
+| The placement and visibility of every entry's node and of every skeleton joint | compared |
+| Sprites, ribbons (polylines point by point), reflectors, water surfaces, the outlined nodes | compared by value |
+| Line and point vertices | `Scene::primitives_revision`; their other settings by value |
+| `InstancedMesh` and `BatchedMesh` instances | each one's version; their other settings by value |
+| Textures added or replaced | content ids |
+| Render targets and cube cameras | settings, camera, the identity of a separate scene, refresh requests |
+| Post settings before the resolve: ambient occlusion, contact shadows, SSR, light shafts, depth of field, TAA's own | compared by value |
+| Post settings after the resolve: bloom, tone mapping, exposure, outline, FXAA, SMAA, film grain, vignette | cannot affect what TAA accumulates |
+| Custom draws, splats, compute particles, other GPU-side writes, a separate render-target scene changed in place, `Renderer::ibl_cache_mut` | `EffectComposer::note_taa_content_changed` |
+
+Hosts reset the history themselves on cuts the camera check cannot see, such as a scene switch.
+The image a restart fades from is kept in one more HDR texture, allocated on the first restart
+and freed with TAA's other targets, so a view that converges and stays still never holds it.
+The field-by-field comparisons live in `relic-core` as `#[doc(hidden)] pub` items
+(`draws_like`, `copy_from`, `draw_settings`, `InstanceDraw`); they are renderer-internal and
+not covered by semver.
+
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.
 
@@ -157,7 +209,8 @@ Each instance carries its transform and material parameters. The fragment shader
 `encode_frame` renders the scene and `blit` draws it into a pass the host already has open, with no
 pixel readback. `ViewportPool` manages one per slot for multi-viewport hosts. `relic-rune` drives
 that pool from Rune's compositor, and its `Compositor::animating()` returns `false` once springs,
-inertia, `cx.time()` readers and simulations settle, so an idle app draws nothing.
+inertia, `cx.time()` readers, simulations and temporal anti-aliasing settle, so an idle app draws
+nothing.
 
 ## Physics and compute
 

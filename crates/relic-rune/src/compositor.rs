@@ -274,6 +274,14 @@ impl<'a> RelicFrame<'a> {
         self.animating |= animating;
     }
 
+    /// Tells `slot`'s temporal anti-aliasing that its next frame differs from the last in a way
+    /// the renderer cannot see, such as what the custom draws of
+    /// [`Self::present_scene_with_custom_draws`] draw
+    /// ([`relic::prelude::EffectComposer::note_taa_content_changed`]).
+    pub fn note_taa_content_changed(&mut self, slot: u32) {
+        self.pool.note_slot_taa_content_changed(slot);
+    }
+
     /// Laid-out `[x, y, width, height]` rectangle in logical points for `rune::effect(slot)`, if
     /// mounted and non-empty in the current frame.
     pub fn slot_rect(&self, slot: u32) -> Option<[f32; 4]> {
@@ -353,8 +361,16 @@ impl<'a> RelicFrame<'a> {
             self.pool
                 .prepare_slot_blit(slot, self.device, self.layer_format);
         }
+        self.animating |= taa_wants_frames(self.pool, slot, rune::is_headless());
         self.pool.slot_stats(slot)
     }
+}
+
+/// Whether `slot`'s temporal anti-aliasing asks for another interactive frame: until its jitter
+/// sequence has been accumulated after the last change, then never, so a redraw for the UI alone
+/// lets the app rest again. Headless captures converge before they encode instead.
+pub(crate) fn taa_wants_frames(pool: &ViewportPool, slot: u32, headless: bool) -> bool {
+    !headless && pool.slot_taa_settling(slot)
 }
 
 struct RetainedSlotState<S: 'static> {
@@ -628,6 +644,7 @@ impl<S: 'static> RelicCompositor<S> {
     ) -> ReconcileOutcome {
         let mut needs_ui_sync = false;
         let mut any_animating = false;
+        let headless = rune::is_headless();
         let mut any_ui_tracks_3d = false;
         let current_epoch = self.epoch;
 
@@ -829,6 +846,18 @@ impl<S: 'static> RelicCompositor<S> {
                     None => self.pool.clear_slot_post_processing_override(info.mark),
                 }
                 let camera = slot_state.host.camera();
+                // A headless capture is one frame: converge temporal anti-aliasing first.
+                if headless {
+                    self.pool.settle_slot_taa(
+                        info.mark,
+                        gpu.device,
+                        gpu.queue,
+                        slot_state.host.scene(),
+                        &camera,
+                        info.pixel_size,
+                        gpu.surface_format,
+                    );
+                }
                 self.pool.encode_slot(
                     info.mark,
                     gpu.device,
@@ -843,6 +872,7 @@ impl<S: 'static> RelicCompositor<S> {
                     self.pool
                         .prepare_slot_blit(info.mark, gpu.device, gpu.layer_format);
                 }
+                any_animating |= taa_wants_frames(&self.pool, info.mark, headless);
                 recorded_stats = self.pool.slot_stats(info.mark);
             }
 

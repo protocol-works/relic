@@ -140,6 +140,7 @@ impl Scene {
                 }
             }
             NodeAttachment::Lines(i) => {
+                self.touch_primitives();
                 if i < self.lines.len() {
                     let _ = self.lines.swap_remove(i);
                     if let Some(swapped) = self.lines.get(i) {
@@ -148,6 +149,7 @@ impl Scene {
                 }
             }
             NodeAttachment::Points(i) => {
+                self.touch_primitives();
                 if i < self.points.len() {
                     let _ = self.points.swap_remove(i);
                     if let Some(swapped) = self.points.get(i) {
@@ -196,6 +198,7 @@ impl Scene {
         self.vat_meshes.clear();
         self.lods.clear();
         self.sprites.clear();
+        self.touch_primitives();
         self.lines.clear();
         self.points.clear();
         self.ribbons.clear();
@@ -725,11 +728,16 @@ impl Scene {
             if let Some(NodeAttachment::Lines(idx)) = self.node_attachment(id)
                 && let Some(slot) = self.lines.get_mut(idx)
             {
-                *slot = entry_val;
+                // Re-upserting the same data (a sync rerun) is not a change.
+                if *slot != entry_val {
+                    *slot = entry_val;
+                    self.touch_primitives();
+                }
                 return NodeMut { scene: self, id };
             }
             self.detach_node_attachment(id);
         }
+        self.touch_primitives();
         let idx = self.lines.len();
         self.lines.push(entry_val);
         self.set_node_attachment(id, Some(NodeAttachment::Lines(idx)));
@@ -774,11 +782,16 @@ impl Scene {
             if let Some(NodeAttachment::Points(idx)) = self.node_attachment(id)
                 && let Some(slot) = self.points.get_mut(idx)
             {
-                *slot = entry_val;
+                // Re-upserting the same data (a sync rerun) is not a change.
+                if *slot != entry_val {
+                    *slot = entry_val;
+                    self.touch_primitives();
+                }
                 return NodeMut { scene: self, id };
             }
             self.detach_node_attachment(id);
         }
+        self.touch_primitives();
         let idx = self.points.len();
         self.points.push(entry_val);
         self.set_node_attachment(id, Some(NodeAttachment::Points(idx)));

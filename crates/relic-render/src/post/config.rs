@@ -7,6 +7,7 @@ use super::film::{FilmGrainConfig, VignetteConfig};
 use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
+use super::taa::TaaConfig;
 
 /// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
 const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
@@ -321,6 +322,9 @@ pub struct PostProcessConfig {
     /// SMAA 1× morphological anti-aliasing (`enabled = false` by default; replaces FXAA when
     /// enabled).
     pub smaa: SmaaConfig,
+    /// Temporal anti-aliasing (`enabled = false` by default; replaces FXAA and SMAA when
+    /// enabled).
+    pub taa: TaaConfig,
     /// Film grain added after tone mapping (`enabled = false` by default).
     pub film_grain: FilmGrainConfig,
     /// Vignette applied after tone mapping (`enabled = false` by default).
@@ -361,6 +365,7 @@ impl PostProcessConfig {
             light_shafts: LightShaftConfig::disabled(),
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
+            taa: TaaConfig::disabled(),
             film_grain: FilmGrainConfig::disabled(),
             vignette: VignetteConfig::disabled(),
         }
@@ -484,6 +489,28 @@ impl PostProcessConfig {
     pub const fn with_smaa(mut self, smaa: SmaaConfig) -> Self {
         self.smaa = smaa;
         self
+    }
+
+    /// Replaces the [`TaaConfig`] (TAA takes over from FXAA and SMAA while enabled).
+    #[inline]
+    #[must_use]
+    pub const fn with_taa(mut self, taa: TaaConfig) -> Self {
+        self.taa = taa;
+        self
+    }
+
+    /// Whether SMAA runs: enabled, and not superseded by TAA.
+    #[inline]
+    #[must_use]
+    pub const fn smaa_active(&self) -> bool {
+        self.smaa.enabled && !self.taa.enabled
+    }
+
+    /// Whether FXAA runs: enabled, and not superseded by SMAA or TAA.
+    #[inline]
+    #[must_use]
+    pub const fn fxaa_active(&self) -> bool {
+        self.fxaa && !self.smaa.enabled && !self.taa.enabled
     }
 
     /// Replaces the [`FilmGrainConfig`].

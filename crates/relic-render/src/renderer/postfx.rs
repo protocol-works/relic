@@ -57,6 +57,11 @@ impl Renderer {
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
         composer.ensure_size(device, output_target.width(), output_target.height());
+        // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
+        // the selection outline, an overlay on the finished image, keeps the original one.
+        let jittered = composer.taa_jittered_camera(camera);
+        self.begin_motion_frame(composer);
+        composer.note_taa_scene(scene);
         let cfg = *composer.config();
         let ssao_active = cfg.ssao.enabled && cfg.ssao.intensity > 1e-4;
         let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
@@ -69,14 +74,15 @@ impl Renderer {
             queue,
             encoder,
             scene,
-            camera,
+            &jittered,
             composer.hdr_target(),
             |r| ssao_active || depth_reader || (outline_enabled && r.has_outlined_draws()),
             custom_draws,
         );
         self.hdr_output = prev_hdr;
         self.feed_light_shafts(composer);
-        self.encode_ssr_surface_if_needed(composer, device, queue, encoder, camera);
+        self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
+        self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
         let stamped =
             self.encode_outline_mask_if_needed(composer, device, queue, encoder, scene, camera);
@@ -84,7 +90,7 @@ impl Renderer {
         if prev_outline && !stamped {
             composer.config_mut().outline.enabled = false;
         }
-        composer.encode_post(device, queue, encoder, camera, output_target);
+        composer.encode_post(device, queue, encoder, &jittered, output_target);
         composer.config_mut().outline.enabled = prev_outline;
     }
 

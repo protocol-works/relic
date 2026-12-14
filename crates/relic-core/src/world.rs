@@ -77,6 +77,8 @@ pub struct Scene {
     outlined_nodes: Vec<NodeId>,
     pub(crate) offscreen: offscreen::OffscreenViews,
     removed_morph_epoch: u64,
+    /// Bumped whenever line or point data may have changed: see [`Self::primitives_revision`].
+    primitives_revision: u64,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
     pub(crate) node_to_key: HashMap<NodeId, Key3d>,
     pub(crate) node_attachments: Vec<Option<NodeAttachment>>,
@@ -131,6 +133,7 @@ impl Scene {
             outlined_nodes: Vec::new(),
             offscreen: offscreen::OffscreenViews::default(),
             removed_morph_epoch: 0,
+            primitives_revision: 0,
             key_to_node: HashMap::new(),
             node_to_key: HashMap::new(),
             node_attachments: Vec::new(),
@@ -601,6 +604,7 @@ impl Scene {
         };
         let even_len = lines.vertices.len() & !1;
         lines.vertices.truncate(even_len);
+        self.touch_primitives();
         let idx = self.lines.len();
         self.lines.push(LineEntry {
             node,
@@ -617,8 +621,10 @@ impl Scene {
         &self.lines
     }
 
-    /// Mutable access to the [`LineEntry`] attached to `id` in `O(1)`.
+    /// Mutable access to the [`LineEntry`] attached to `id` in `O(1)`. Counts as a change to
+    /// its data ([`Self::primitives_revision`]).
     pub fn lines_mut(&mut self, id: NodeId) -> Option<&mut LineEntry> {
+        self.touch_primitives();
         match self.node_attachment(id) {
             Some(NodeAttachment::Lines(i)) => self.lines.get_mut(i),
             _ => None,
@@ -632,6 +638,7 @@ impl Scene {
                 *slot = None;
             }
         }
+        self.touch_primitives();
         self.lines.clear();
     }
 
@@ -650,6 +657,7 @@ impl Scene {
             Some(p) => self.graph.add_child(p, points.name, points.transform),
             None => self.graph.add_root(points.name, points.transform),
         };
+        self.touch_primitives();
         let idx = self.points.len();
         self.points.push(PointsEntry {
             node,
@@ -667,8 +675,10 @@ impl Scene {
         &self.points
     }
 
-    /// Mutable access to the [`PointsEntry`] attached to `id` in `O(1)`.
+    /// Mutable access to the [`PointsEntry`] attached to `id` in `O(1)`. Counts as a change to
+    /// its data ([`Self::primitives_revision`]).
     pub fn points_mut(&mut self, id: NodeId) -> Option<&mut PointsEntry> {
+        self.touch_primitives();
         match self.node_attachment(id) {
             Some(NodeAttachment::Points(i)) => self.points.get_mut(i),
             _ => None,
@@ -682,7 +692,21 @@ impl Scene {
                 *slot = None;
             }
         }
+        self.touch_primitives();
         self.points.clear();
+    }
+
+    /// A number that changes whenever the vertex data of [`Self::lines`] or [`Self::points`]
+    /// may have changed: an entry added, removed or handed out by [`Self::lines_mut`] /
+    /// [`Self::points_mut`], or upserted with different data. Re-upserting identical data, as a
+    /// UI sync that restates the scene each redraw does, leaves it. Renderers compare it instead
+    /// of every vertex, so a large still cloud costs nothing to check.
+    pub fn primitives_revision(&self) -> u64 {
+        self.primitives_revision
+    }
+
+    pub(crate) fn touch_primitives(&mut self) {
+        self.primitives_revision = self.primitives_revision.wrapping_add(1);
     }
 
     /// Adds a 3D [`RibbonCurve`].
@@ -1862,5 +1886,62 @@ mod tests {
 
         scene.set_environment(None);
         assert!(scene.environment().is_none());
+    }
+
+    #[test]
+    fn the_primitives_revision_moves_with_every_write_to_line_or_point_data_only() {
+        let mut scene = Scene::new();
+        let mut last = scene.primitives_revision();
+        let mut moved = |scene: &Scene| {
+            let now = scene.primitives_revision();
+            std::mem::replace(&mut last, now) != now
+        };
+        let segment = [[Vec3::ZERO, Vec3::X]];
+        let lines = scene.add_lines(LineSegments::new(&segment, [1.0; 4]));
+        assert!(moved(&scene), "lines added");
+        let cloud = scene.add_points(Points::new(vec![Vec3::Y], PointsMaterial::default()));
+        assert!(moved(&scene), "points added");
+        let _ = scene.lines();
+        let _ = scene.points();
+        scene.material_mut(lines);
+        assert!(!moved(&scene), "reads and other edits leave it");
+        if let Some(points) = scene.points_mut(cloud) {
+            points.positions[0] = Vec3::Z;
+        }
+        assert!(moved(&scene), "points handed out");
+        scene.lines_mut(lines);
+        assert!(moved(&scene), "lines handed out");
+        scene.remove_node(cloud);
+        assert!(moved(&scene), "points removed");
+        scene.upsert_lines("wire", LineSegments::new(&segment, [1.0; 4]));
+        assert!(moved(&scene), "lines upserted");
+        scene.clear_lines();
+        assert!(moved(&scene), "lines cleared");
+    }
+
+    #[test]
+    fn re_upserting_the_same_lines_or_points_is_not_a_primitive_edit() {
+        let mut scene = Scene::new();
+        let segment = [[Vec3::ZERO, Vec3::X]];
+        let wire = || LineSegments::new(&segment, [1.0; 4]);
+        let cloud = || Points::new(vec![Vec3::Y], PointsMaterial::default());
+        scene.upsert_lines("wire", wire());
+        scene.upsert_points("cloud", cloud());
+        let settled = scene.primitives_revision();
+        // A UI sync that restates the scene must not read as an edit.
+        scene.upsert_lines("wire", wire());
+        scene.upsert_points("cloud", cloud());
+        assert_eq!(scene.primitives_revision(), settled, "identical re-upserts");
+        scene.upsert_lines(
+            "wire",
+            LineSegments::new(&[[Vec3::ZERO, Vec3::Y]], [1.0; 4]),
+        );
+        let after_lines = scene.primitives_revision();
+        assert_ne!(after_lines, settled, "different lines");
+        scene.upsert_points(
+            "cloud",
+            Points::new(vec![Vec3::Z], PointsMaterial::default()),
+        );
+        assert_ne!(scene.primitives_revision(), after_lines, "different points");
     }
 }

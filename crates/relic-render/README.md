@@ -33,6 +33,22 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   FXAA and selection outlines. Contact shadows, screen-space reflections, light shafts, depth of
   field, SMAA, film grain and a vignette are opt-in through `PostProcessConfig` and allocate
   nothing until enabled.
+- **Temporal anti-aliasing:** `PostProcessConfig::with_taa(TaaConfig::new())`, off by default. It
+  resolves thin wires, alpha-cut fences and small highlights that FXAA and SMAA leave crawling, at
+  the cost of a resolve pass, a velocity target and two HDR textures for its output and history,
+  plus a velocity prepass that redraws the meshes that moved, in frames where any did. It converges
+  over one pass through its jitter sequence (16 frames by default) and then rests: hosts that keep
+  drawing while `EffectComposer::taa_settling()` is `true` stop once it is `false`, a redraw with
+  nothing changed keeps it `false`, and motion or an edit to the scene or to the post settings
+  before the resolve starts one more pass (ARCHITECTURE.md tables what is compared). Call
+  `note_taa_content_changed` when what custom draws, splats or compute particles draw changes.
+  `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture, and
+  `reset_taa_history` drops the history on a cut the camera check cannot see, such as a scene
+  switch. Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom
+  shaders are reprojected by camera motion only, so their own motion relies on history clipping and
+  may soften; custom draws (`encode_with_composer_and_custom_draws`, splats, compute particles) use
+  the unjittered camera and get no anti-aliasing from TAA; and highlights thinner than a pixel come
+  out dimmer than in a supersampled image.
 - **`SplatPass`:** depth-sorted anisotropic Gaussian splats that depth-test against the scene.
 - **`GpuContext`:** device setup, headless or windowed. Optional features such as compressed
   textures are opt-in through `GpuContextOptions` and masked by what the adapter offers.

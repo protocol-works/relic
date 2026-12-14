@@ -1,6 +1,6 @@
 //! Orchestrates [`EffectComposer`]'s lazy, opt-in stages: the HDR chain (contact shadows →
-//! screen-space reflections → light shafts → depth of field) that runs between the scene render
-//! and bloom / tone mapping, and SMAA on the tone-mapped image.
+//! screen-space reflections → light shafts → depth of field → temporal anti-aliasing) that runs
+//! between the scene render and bloom / tone mapping, and SMAA on the tone-mapped image.
 //!
 //! Each stage is created, compiled, and allocated only once its config enables it, and its
 //! screen-sized targets are freed as soon as it is disabled.
@@ -16,11 +16,13 @@ use super::smaa::SmaaStage;
 use super::ssr::SsrStage;
 use super::ssr_surface::SsrSurfacePipeline;
 use super::stage::StageCx;
+use super::taa_stage::TaaStage;
 
 const OCCLUSION_BIT: u8 = 1;
 const SSR_BIT: u8 = 1 << 1;
 const BOKEH_BIT: u8 = 1 << 2;
 const SHAFT_BIT: u8 = 1 << 3;
+const TAA_BIT: u8 = 1 << 4;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -30,6 +32,7 @@ pub(super) struct LazyStages {
     shafts: Option<Box<ShaftStage>>,
     bokeh: Option<Box<BokehStage>>,
     smaa: Option<Box<SmaaStage>>,
+    pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
     /// Shadow maps and lights that form light shafts.
@@ -64,6 +67,9 @@ impl LazyStages {
         if let Some(stage) = &mut self.smaa {
             stage.release();
         }
+        if let Some(stage) = &mut self.taa {
+            stage.release();
+        }
         self.tail = None;
         self.mask = 0;
         self.ao_folded = false;
@@ -77,6 +83,7 @@ impl LazyStages {
             + self.shafts.as_ref().map_or(0, |s| s.bytes())
             + self.bokeh.as_ref().map_or(0, |s| s.bytes())
             + self.smaa.as_ref().map_or(0, |s| s.bytes())
+            + self.taa.as_ref().map_or(0, |s| s.bytes())
     }
 }
 
@@ -108,6 +115,7 @@ impl EffectComposer {
             || self.config.ssr.active()
             || self.config.light_shafts.active()
             || self.config.bokeh.active()
+            || self.config.taa.enabled
     }
 
     /// Lazily allocates the screen-space reflection surface prepass targets and compiles
@@ -178,22 +186,24 @@ impl EffectComposer {
         self.lazy.smaa.as_ref().is_some_and(|s| s.has_attachments())
     }
 
-    /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, bokeh, SMAA) has
-    /// been created
-    /// and compiled its pipelines. A composer whose config never enabled one returns `false`.
+    /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, bokeh, SMAA, TAA)
+    /// has been created and compiled its pipelines. A composer whose config never enabled one
+    /// returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
         self.lazy.occlusion.is_some()
             || self.lazy.ssr.is_some()
             || self.lazy.shafts.is_some()
             || self.lazy.bokeh.is_some()
             || self.lazy.smaa.is_some()
+            || self.lazy.taa.is_some()
     }
 
     /// Frees the targets of every lazy stage the current config disables.
     pub(super) fn release_disabled_lazy_stages(&mut self) {
         let cfg = self.config;
         let ssao = cfg.ssao.enabled && cfg.ssao.intensity > 0.0;
-        let hdr_reader = cfg.ssr.active() || cfg.light_shafts.active() || cfg.bokeh.active();
+        let hdr_reader =
+            cfg.ssr.active() || cfg.light_shafts.active() || cfg.bokeh.active() || cfg.taa.enabled;
         let mut chain_freed = false;
         if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
@@ -219,9 +229,15 @@ impl EffectComposer {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
-        if !cfg.smaa.enabled
+        if !cfg.smaa_active()
             && let Some(stage) = &mut self.lazy.smaa
         {
+            stage.release();
+        }
+        if !cfg.taa.enabled
+            && let Some(stage) = &mut self.lazy.taa
+        {
+            chain_freed |= stage.has_attachments();
             stage.release();
         }
         // The stage may be re-enabled before the next frame and allocate a new output while the
@@ -251,11 +267,15 @@ impl EffectComposer {
             });
         let shafts = shaft_sources.is_some();
         let bokeh = cfg.bokeh.active();
-        let occlusion = contact || (run_ssao && (ssr || shafts || bokeh));
+        let taa = cfg.taa.enabled;
+        // Ambient occlusion is folded into the HDR color before a stage that reads it, so it is
+        // reflected, defocused and accumulated together with the surfaces it darkens.
+        let occlusion = contact || (run_ssao && (ssr || shafts || bokeh || taa));
         let mask = (u8::from(occlusion) * OCCLUSION_BIT)
             | (u8::from(ssr) * SSR_BIT)
             | (u8::from(shafts) * SHAFT_BIT)
-            | (u8::from(bokeh) * BOKEH_BIT);
+            | (u8::from(bokeh) * BOKEH_BIT)
+            | (u8::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
             stage.release();
@@ -267,6 +287,9 @@ impl EffectComposer {
             stage.release();
         }
         if !bokeh && let Some(stage) = &mut self.lazy.bokeh {
+            stage.release();
+        }
+        if !taa && let Some(stage) = &mut self.lazy.taa {
             stage.release();
         }
 
@@ -330,6 +353,15 @@ impl EffectComposer {
                 .lazy
                 .bokeh
                 .get_or_insert_with(|| Box::new(BokehStage::new(device)))
+                .prepare(&cx, &color);
+        }
+        if taa {
+            // Last in the chain: everything that writes HDR color is accumulated, and bloom and
+            // tone mapping see the stable result.
+            color = self
+                .lazy
+                .taa
+                .get_or_insert_with(|| Box::new(TaaStage::new(device)))
                 .prepare(&cx, &color);
         }
 
@@ -396,6 +428,11 @@ impl EffectComposer {
         {
             stage.encode(&cx, encoder, &self.config.bokeh);
         }
+        if mask & TAA_BIT != 0
+            && let Some(stage) = &mut self.lazy.taa
+        {
+            stage.encode(&cx, encoder, &self.config);
+        }
     }
 
     /// Allocates (or frees) the SMAA targets over the LDR intermediate. `ldr_replaced` is `true`
@@ -410,7 +447,7 @@ impl EffectComposer {
             .attachments
             .fxaa
             .as_ref()
-            .filter(|_| self.config.smaa.enabled);
+            .filter(|_| self.config.smaa_active());
         let Some(ldr) = ldr else {
             if let Some(stage) = &mut self.lazy.smaa {
                 stage.release();
