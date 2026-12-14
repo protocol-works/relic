@@ -84,11 +84,21 @@ impl ViewportPool {
     /// copies it unscaled; any other slot renders its target at the scaled size and the blit
     /// filters it up. Slot targets are reallocated at the new size on the next encode.
     pub fn set_render_scale(&mut self, scale: f32) {
-        self.render_scale = if scale.is_finite() {
+        let scale = if scale.is_finite() {
             scale.clamp(Self::MIN_RENDER_SCALE, 1.0)
         } else {
             1.0
         };
+        if scale.to_bits() == self.render_scale.to_bits() {
+            return;
+        }
+        self.render_scale = scale;
+        // Every slot's scene renders at a new size on its next encode, which drops its TAA
+        // history: say so now, so `slot_taa_settling` asks for the frames that converge it.
+        for entry in self.slots.values_mut() {
+            entry.viewport.set_render_scale(scale);
+            entry.viewport.reset_taa_history();
+        }
     }
 
     /// The pixel size a slot laid out at `pixel_size` renders at under [`Self::render_scale`]:
