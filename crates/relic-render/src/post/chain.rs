@@ -431,7 +431,7 @@ impl EffectComposer {
         if mask & TAA_BIT != 0
             && let Some(stage) = &mut self.lazy.taa
         {
-            stage.encode(&cx, encoder, &self.config.taa);
+            stage.encode(&cx, encoder, &self.config);
         }
     }
 

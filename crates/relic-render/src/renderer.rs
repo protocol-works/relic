@@ -110,7 +110,7 @@ impl<T> Cached<T> {
 }
 
 /// One instanced PBR draw (`range` into a batch's instance buffer).
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 struct MeshDraw {
     key: GeoKey,
     range: Range<u32>,
@@ -119,7 +119,7 @@ struct MeshDraw {
 }
 
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 struct ShadowBatchDraw {
     key: GeoKey,
     range: Range<u32>,
@@ -127,7 +127,7 @@ struct ShadowBatchDraw {
 }
 
 /// One line draw (`range` into the line vertex buffer).
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 struct LineDraw {
     range: Range<u32>,
     blend: LineBlend,
@@ -135,7 +135,7 @@ struct LineDraw {
 }
 
 /// One billboard or particle draw (`range` into the sprite or points instance buffer).
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 struct PrimDraw {
     range: Range<u32>,
     tex: Option<u64>,
@@ -145,7 +145,7 @@ struct PrimDraw {
 }
 
 /// One draw of the back-to-front sorted screen-space refractive transmission sub-phase.
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 enum TransmissiveDraw {
     Mesh(MeshDraw),
     Vat(VatDraw),
@@ -153,7 +153,7 @@ enum TransmissiveDraw {
 }
 
 /// One draw of the back-to-front sorted transparent phase.
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 enum SortedDraw {
     Mesh(MeshDraw),
     Vat(VatDraw),
@@ -1436,7 +1436,6 @@ impl Renderer {
                 };
                 let inst_idx = batch.instances.len() as u32;
                 batch.instances.push(off.instance);
-                self.fold_offscreen_caster(&off.instance);
                 assigned_casters.push(AssignedCaster {
                     key: off.key,
                     inst_idx,
@@ -1652,8 +1651,6 @@ impl Renderer {
             );
         }
 
-        self.motion
-            .fold_view_items(scene, &skinned_items, &shader_items);
         // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
         if !skinned_items.is_empty() {
             let skin_calls: Vec<SkinnedDrawCall<'_>> = skinned_items

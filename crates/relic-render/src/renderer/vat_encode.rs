@@ -144,7 +144,7 @@ pub(super) enum ResolvedVatSourceKey {
     VideoCache(usize),
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct VatDraw {
     pub(super) source_slot: usize,
     pub(super) carrier: VatCarrierKey,

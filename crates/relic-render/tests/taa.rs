@@ -222,9 +222,13 @@ fn a_moving_object_keeps_accumulation_open_leaves_no_trail_and_then_rests() {
     let error = last.error(&reference);
     assert!(error < 0.009, "moving comb error {error}");
 
+    // Its shadow and what it uncovered are not reprojected: once it stops, one quiet frame,
+    // then a fresh pass.
     for _ in 0..8 {
         rig.render(&scene, &cam, config);
     }
+    assert!(rig.composer.taa_settling(), "a fresh pass after the motion");
+    rig.render(&scene, &cam, config);
     assert!(
         !rig.composer.taa_settling(),
         "rests once the object stopped"

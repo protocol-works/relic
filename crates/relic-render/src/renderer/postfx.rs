@@ -81,7 +81,7 @@ impl Renderer {
         );
         self.hdr_output = prev_hdr;
         self.feed_light_shafts(composer);
-        self.encode_taa_velocity(composer, device, queue, encoder, &jittered);
+        self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
         let stamped =

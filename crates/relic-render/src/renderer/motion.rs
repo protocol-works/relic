@@ -4,17 +4,18 @@
 //! While TAA is on, every opaque mesh drawn in the main view records where its node was last
 //! frame. When any of them moved, the previous placements are uploaded beside each batch's
 //! instance buffer and the instances that moved are redrawn into the composer's velocity target.
-//! Everything else that changes between frames (materials, textures, meshes added or removed,
-//! transparent meshes, `InstancedMesh` and `BatchedMesh` updates) is a content change, which
-//! motion vectors do not carry: the content signature (`taa_signature`) and `sync_instanced`
-//! report it. Nothing is recorded or allocated while TAA is off.
+//! Every edit of the scene, placements included, is also a content change
+//! ([`ContentWatch`](super::taa_signature::ContentWatch)): motion vectors keep moving meshes
+//! sharp, but their shadows, reflections and what they uncover are not reprojected, so
+//! accumulation starts over once the scene holds still. Nothing is recorded, compared or
+//! allocated while TAA is off.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use relic_core::{Camera, NodeId};
 
-use super::taa_signature::ContentSignature;
+use super::taa_signature::ContentWatch;
 
 use super::Renderer;
 use super::geo_key::GeoKey;
@@ -44,8 +45,8 @@ pub(super) struct MotionHistory {
     moved: bool,
     /// Whether an `InstancedMesh` or `BatchedMesh` was rewritten this frame.
     changed: bool,
-    /// What the main view drew, to compare with the last frame.
-    pub(super) signature: ContentSignature,
+    /// The scene as last frame left it, to compare with this frame.
+    content: ContentWatch,
 }
 
 /// Runs of consecutive indices in `sorted` that fall inside `range`.
@@ -90,7 +91,6 @@ impl MotionHistory {
         }
         self.cur.clear();
         self.moved = false;
-        self.signature.begin_view();
         for batch in self.batches.values_mut() {
             batch.prev.clear();
             batch.moved.clear();
@@ -98,23 +98,18 @@ impl MotionHistory {
         }
     }
 
-    /// Whether TAA is on, so motion and content are being tracked.
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled
-    }
-
     /// Notes a change that motion vectors do not carry, such as an updated `InstancedMesh`.
     pub(super) fn note_change(&mut self) {
         self.changed |= self.enabled;
     }
 
-    /// Whether this frame, drawn from the unjittered `view_proj`, moved a mesh, and whether it
-    /// changed content in another way. Call it once per frame, after the main view.
-    fn frame_changes(&mut self, view_proj: glam::Mat4) -> (bool, bool) {
+    /// Whether this frame moved a mesh the main view draws, and whether `scene` changed since
+    /// the last frame. Call it once per frame, after the main view. Does nothing while TAA is off.
+    fn frame_changes(&mut self, scene: &relic_core::Scene) -> (bool, bool) {
         if !self.enabled {
             return (false, false);
         }
-        let content = self.signature.changed(view_proj);
+        let content = self.content.observe(scene);
         (self.moved, self.changed || content)
     }
 
@@ -199,11 +194,10 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        scene: &relic_core::Scene,
         camera: &Camera,
     ) {
-        self.fold_content_signature();
-        let unjittered = camera.with_jitter(glam::Vec2::ZERO).view_proj();
-        let (moved, changed) = self.motion.frame_changes(unjittered);
+        let (moved, changed) = self.motion.frame_changes(scene);
         if !composer.prepare_taa_velocity(device, queue, camera, moved, changed) {
             return;
         }
@@ -291,7 +285,7 @@ mod tests {
             .map(|i| graph.add_root(format!("n{i}"), relic_core::Transform::default()))
             .collect();
         let key = GeoKey::Box;
-        let here = glam::Mat4::IDENTITY;
+        let here = &relic_core::Scene::new();
         let mut motion = MotionHistory::default();
         motion.begin_frame(true);
         motion.begin_view();
@@ -317,7 +311,7 @@ mod tests {
         assert_eq!(
             motion.frame_changes(here),
             (true, false),
-            "a recolour is left to the content signature"
+            "a recolour is left to the content watch"
         );
         assert_eq!(motion.batches[&key].moved, [1, 2, 4]);
         let runs: Vec<_> = runs_within(&motion.batches[&key].moved, 0..5).collect();
@@ -330,7 +324,7 @@ mod tests {
     #[test]
     fn an_updated_instanced_mesh_is_a_change_only_while_enabled() {
         let mut motion = MotionHistory::default();
-        let here = glam::Mat4::IDENTITY;
+        let here = &relic_core::Scene::new();
         motion.note_change();
         assert_eq!(motion.frame_changes(here), (false, false));
         motion.begin_frame(true);
@@ -342,5 +336,23 @@ mod tests {
             (false, false),
             "cleared each frame"
         );
+    }
+
+    #[test]
+    fn nothing_is_compared_while_taa_is_off() {
+        let scene = relic_core::Scene::new();
+        let mut motion = MotionHistory::default();
+        motion.begin_frame(false);
+        assert_eq!(motion.frame_changes(&scene), (false, false));
+        assert_eq!(
+            motion.content.observed(),
+            0,
+            "off: the scene is not compared"
+        );
+        motion.begin_frame(true);
+        motion.frame_changes(&scene);
+        assert_eq!(motion.content.observed(), 1, "on: once per frame");
+        motion.begin_frame(false);
+        assert_eq!(motion.content.observed(), 0, "turning off frees the copy");
     }
 }

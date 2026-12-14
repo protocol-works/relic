@@ -14,13 +14,11 @@ use super::stage::{
     StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
     sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
-use super::taa::{
-    TaaChange, TaaConfig, TaaHistory, is_camera_cut, reprojection_matrix, taa_jitter_ndc,
-};
+use super::taa::{TaaChange, TaaHistory, is_camera_cut, reprojection_matrix, taa_jitter_ndc};
 use super::taa_velocity::{TaaVelocityPipeline, VELOCITY_FORMAT};
-use super::taa_watch::{SceneChange, SceneWatch, clip_params};
+use super::taa_watch::{SceneChange, SceneWatch, UpstreamConfig, clip_params};
 use super::taa_wgsl::TAA_RESOLVE_WGSL;
-use super::{EffectComposer, HDR_COLOR_FORMAT};
+use super::{EffectComposer, HDR_COLOR_FORMAT, PostProcessConfig};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::texture::sampled_texture_entry;
 
@@ -140,11 +138,11 @@ pub(super) struct TaaStage {
     prev_camera: Option<Camera>,
     /// Whether an instanced mesh moved this frame.
     objects_moved: bool,
-    /// Whether the renderer saw this frame's draws change in a way motion vectors do not carry:
-    /// its content signature (every draw's pipeline, material textures and per-instance data
-    /// apart from velocity-tracked opaque placements) differs from the last frame under the same
-    /// camera, or an `InstancedMesh` / `BatchedMesh` was rewritten.
+    /// Whether the renderer saw an entry of the scene change since the last frame (its content
+    /// watch, `renderer/taa_signature.rs`).
     content_changed: bool,
+    /// Settings of the post stages before the resolve, last frame.
+    upstream: Option<UpstreamConfig>,
     /// Set by [`EffectComposer::note_taa_content_changed`] for what the renderer cannot see.
     external_change: bool,
     /// Whether the velocity prepass ran this frame.
@@ -167,6 +165,7 @@ impl TaaStage {
             prev_camera: None,
             objects_moved: false,
             content_changed: false,
+            upstream: None,
             external_change: false,
             stamped: false,
             watch: SceneWatch::default(),
@@ -242,8 +241,9 @@ impl TaaStage {
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        cfg: &TaaConfig,
+        post: &PostProcessConfig,
     ) {
+        let cfg = &post.taa;
         let samples = cfg.sample_count();
         let camera = cx.camera.with_jitter(Vec2::ZERO);
         self.check_continuity(&camera, samples);
@@ -251,9 +251,15 @@ impl TaaStage {
         let prev_view_proj = self.prev_camera.map_or(view_proj, |c| c.view_proj());
         let moved =
             !matrices_close(prev_view_proj, view_proj) | std::mem::take(&mut self.objects_moved);
+        let upstream = UpstreamConfig::of(post);
+        let restyled = self
+            .upstream
+            .replace(upstream)
+            .is_some_and(|u| u != upstream);
         let content = std::mem::take(&mut self.content_changed)
             | std::mem::take(&mut self.external_change)
-            | self.scene.changed;
+            | self.scene.changed
+            | restyled;
         let change = match (content, moved) {
             (true, _) => TaaChange::Content,
             (false, true) => TaaChange::Motion,
@@ -312,6 +318,7 @@ impl TaaStage {
         self.objects_moved = false;
         self.content_changed = false;
         self.external_change = false;
+        self.upstream = None;
         self.stamped = false;
         self.watch.reset();
         self.scene = SceneChange::default();
@@ -401,11 +408,12 @@ impl EffectComposer {
     /// Tells TAA that the next frame's image differs from the last for a reason the renderer
     /// cannot see, so its history is stale: what custom draws
     /// ([`crate::Renderer::encode_with_composer_and_custom_draws`]), splats or compute particles
-    /// draw, or GPU resources changed behind the scene's back. TAA then clips its history as
-    /// under motion and, once such changes stop, accumulates a fresh pass, and
-    /// [`Self::taa_settling`] turns `true` until it has. Edits to what the scene describes are
-    /// detected without this call (ARCHITECTURE.md lists what is compared), except that an edit
-    /// in a frame where the camera also moves counts as motion. Does nothing while TAA is off.
+    /// draw, other GPU-side writes, a separate render-target scene changed in place, or
+    /// [`crate::Renderer::ibl_cache_mut`] settings. TAA then clips its history as under motion
+    /// and, once such changes stop, accumulates a fresh pass, and [`Self::taa_settling`] turns
+    /// `true` until it has. The scene, the camera and the post settings before the resolve are
+    /// compared every frame without this call (ARCHITECTURE.md lists what is compared). Does
+    /// nothing while TAA is off.
     pub fn note_taa_content_changed(&mut self) {
         if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
             stage.external_change = true;

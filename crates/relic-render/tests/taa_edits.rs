@@ -8,11 +8,12 @@ mod taa_support;
 
 use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::{
-    AmbientLight, BoxGeometry, DirectionalLight, EnvironmentConfig, EnvironmentMap, InstancedMesh,
-    LineSegments, Mesh, NodeId, Points, PointsMaterial, RibbonCurve, Scene, Sprite,
-    StandardMaterial, Texture2D, TextureId,
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvironmentConfig, EnvironmentMap,
+    Geometry, InstancedMesh, Lightmap, LightmapFilter, LineSegments, Mesh, NodeId,
+    PerspectiveCamera, Points, PointsMaterial, Reflector, RibbonCurve, Scene, SphereGeometry,
+    Sprite, StandardMaterial, Texture2D, TextureId, Water, WaterSurface, plane_mesh,
 };
-use relic_render::TaaConfig;
+use relic_render::{BokehConfig, PostProcessConfig, TaaConfig};
 use taa_support::*;
 
 /// Mean and largest luma difference allowed between the image at rest and a fresh render. The
@@ -20,17 +21,26 @@ use taa_support::*;
 const NOISE_MEAN: f32 = 0.001;
 const NOISE_MAX: f32 = 0.02;
 
-/// A lit, textured slab behind thin emissive wires, a glass pane, and a few instanced bars,
-/// under image-based lighting.
+/// A scene, the camera and post settings it is drawn with, and its named nodes and textures.
 struct Studio {
     scene: Scene,
+    camera: Camera,
+    config: PostProcessConfig,
     slab: NodeId,
     glass: NodeId,
     bars: NodeId,
+    /// A lightmapped quad.
+    baked: NodeId,
     checker: TextureId,
     grid: TextureId,
 }
 
+fn config() -> PostProcessConfig {
+    taa().with_taa(TaaConfig::new().with_samples(8))
+}
+
+/// A lit, textured slab behind thin emissive wires, a glass pane, a few instanced bars and a
+/// lightmapped quad, under image-based lighting.
 fn studio() -> Studio {
     let mut scene = Scene::new()
         .with_background(0x000000)
@@ -64,11 +74,34 @@ fn studio() -> Studio {
         .with_xyz(-0.6, 0.3, 0.3),
     );
     let bars = scene.add_instanced_mesh(bars_at(0.6));
+    // Four big texels of red and blue light, so their filtering shows.
+    let light = scene.add_texture(Texture2D::from_rgba8(
+        2,
+        2,
+        vec![
+            255, 40, 40, 255, 40, 40, 255, 255, 40, 40, 255, 255, 255, 40, 40, 255,
+        ],
+    ));
+    let quad = plane_mesh(0.8, 0.8).with_lightmap_uvs(vec![
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [1.0, 1.0],
+    ]);
+    let baked = scene.add_mesh(
+        Mesh::new(Geometry::custom(quad), StandardMaterial::from_hex(0xffffff))
+            .with_lightmap(Lightmap::new(light))
+            .with_xyz(1.1, -0.5, 0.3)
+            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+    );
     Studio {
         scene,
+        camera: camera(),
+        config: config(),
         slab,
         glass,
         bars,
+        baked,
         checker,
         grid,
     }
@@ -98,21 +131,30 @@ struct Edited {
     fresh: Frame,
 }
 
+impl Edited {
+    fn errors(&self) -> (f32, f32) {
+        (
+            self.at_rest.error(&self.fresh),
+            self.at_rest.max_error(&self.fresh),
+        )
+    }
+}
+
+/// Converges `studio`, renders one frame after `edit`, converges again, and renders the edited
+/// studio fresh.
 fn converge_edit_and_rest(
     gpu: &relic_render::GpuContext,
     studio: &mut Studio,
     edit: impl FnOnce(&mut Studio),
 ) -> Edited {
-    let cam = camera();
-    let config = taa().with_taa(TaaConfig::new().with_samples(8));
     let mut rig = Rig::new(gpu, W, H, 1);
-    rig.converge(&studio.scene, &cam, config);
+    rig.converge(&studio.scene, &studio.camera, studio.config);
     assert!(!rig.composer.taa_settling(), "converged before the edit");
     edit(studio);
-    rig.render(&studio.scene, &cam, config);
+    rig.render(&studio.scene, &studio.camera, studio.config);
     let settling = rig.composer.taa_settling();
-    let (at_rest, _) = rig.converge(&studio.scene, &cam, config);
-    let (fresh, _) = Rig::new(gpu, W, H, 1).converge(&studio.scene, &cam, config);
+    let (at_rest, _) = rig.converge(&studio.scene, &studio.camera, studio.config);
+    let (fresh, _) = Rig::new(gpu, W, H, 1).converge(&studio.scene, &studio.camera, studio.config);
     Edited {
         settling,
         at_rest,
@@ -128,10 +170,7 @@ fn assert_noticed(name: &str, edit: impl FnOnce(&mut Studio)) {
 fn assert_noticed_in(name: &str, mut studio: Studio, edit: impl FnOnce(&mut Studio)) {
     let Some(gpu) = gpu() else { return };
     let edited = converge_edit_and_rest(&gpu, &mut studio, edit);
-    let (mean, max) = (
-        edited.at_rest.error(&edited.fresh),
-        edited.at_rest.max_error(&edited.fresh),
-    );
+    let (mean, max) = edited.errors();
     eprintln!(
         "{name}: settling {}, mean {mean:.5}, max {max:.4}",
         edited.settling
@@ -146,10 +185,7 @@ fn an_unedited_scene_rests_at_the_freshly_converged_image() {
     let Some(gpu) = gpu() else { return };
     let mut studio = studio();
     let edited = converge_edit_and_rest(&gpu, &mut studio, |_| {});
-    let (mean, max) = (
-        edited.at_rest.error(&edited.fresh),
-        edited.at_rest.max_error(&edited.fresh),
-    );
+    let (mean, max) = edited.errors();
     eprintln!("baseline: mean {mean:.5}, max {max:.4}");
     assert!(
         !edited.settling,
@@ -292,8 +328,7 @@ fn sprites_lines_points_and_ribbons_rest_and_their_edits_are_noticed() {
 fn an_explicit_note_covers_what_the_renderer_cannot_see() {
     let Some(gpu) = gpu() else { return };
     let studio = studio();
-    let cam = camera();
-    let config = taa().with_taa(TaaConfig::new().with_samples(8));
+    let (cam, config) = (studio.camera, studio.config);
     let mut rig = Rig::new(&gpu, W, H, 1);
     rig.converge(&studio.scene, &cam, config);
     // Custom draws changed, say: the app says so, and TAA wants frames again at once.
@@ -309,4 +344,202 @@ fn an_explicit_note_covers_what_the_renderer_cannot_see() {
         "the noted frame, one quiet frame, one pass"
     );
     assert!(!rig.composer.taa_settling());
+}
+
+#[test]
+fn a_material_roughness_edit_is_noticed() {
+    assert_noticed("roughness", |s| {
+        if let Some(material) = s.scene.material_mut(s.slab) {
+            material.roughness = 0.05;
+            material.metallic = 1.0;
+        }
+    });
+}
+
+#[test]
+fn a_lightmap_intensity_edit_is_noticed() {
+    assert_noticed("lightmap intensity", |s| {
+        if let Some(entry) = s.scene.mesh_mut(s.baked)
+            && let Some(lightmap) = &mut entry.lightmap
+        {
+            lightmap.intensity *= 4.0;
+        }
+    });
+}
+
+#[test]
+fn a_lightmap_filter_edit_is_noticed() {
+    assert_noticed("lightmap filter", |s| {
+        if let Some(entry) = s.scene.mesh_mut(s.baked)
+            && let Some(lightmap) = &mut entry.lightmap
+        {
+            lightmap.filter = LightmapFilter::Bicubic;
+        }
+    });
+}
+
+#[test]
+fn an_ambient_occlusion_setting_before_the_resolve_is_noticed() {
+    let mut occluded = studio();
+    occluded.config.ssao = PostProcessConfig::new().ssao;
+    occluded.config.ssao.intensity = 0.2;
+    assert_noticed_in("ssao intensity", occluded, |s| {
+        s.config.ssao.intensity = 2.0;
+    });
+}
+
+#[test]
+fn a_depth_of_field_focus_change_is_noticed() {
+    let mut focused = studio();
+    let bokeh = BokehConfig::new()
+        .with_focus_distance(4.0)
+        .with_aperture_fstop(1.4);
+    focused.config = focused.config.with_bokeh(bokeh);
+    assert_noticed_in("focus distance", focused, |s| {
+        s.config.bokeh.focus_distance = 1.0;
+    });
+}
+
+#[test]
+fn a_settings_change_after_the_resolve_is_not_a_content_change() {
+    let Some(gpu) = gpu() else { return };
+    let mut studio = studio();
+    let edited = converge_edit_and_rest(&gpu, &mut studio, |s| {
+        s.config.exposure *= 2.0;
+    });
+    assert!(!edited.settling, "exposure applies to the resolved image");
+    let (mean, max) = edited.errors();
+    assert!(mean < NOISE_MEAN && max < NOISE_MAX, "{mean} / {max}");
+}
+
+/// A floor mirror and a pool of water seen from above, with a glowing ball over the camera's
+/// view: it shows only in the mirror and casts no shadow.
+fn pond() -> (Studio, NodeId, NodeId, NodeId) {
+    let mut studio = studio();
+    let mut scene = Scene::new()
+        .with_background(0x101820)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.4));
+    let mirror = scene.add_reflector(
+        Reflector::new(3.0, 6.0)
+            .with_position(Vec3::new(-1.6, -1.0, -1.0))
+            .with_reflectivity(0.9),
+    );
+    let water = scene.add_water(
+        Water::new(3.0, 6.0)
+            .with_position(Vec3::new(1.6, -1.0, -1.0))
+            .with_surface(WaterSurface::lake()),
+    );
+    let ball = scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.4, 24),
+            StandardMaterial::emissive_hex(0xffa040, 2.0),
+        )
+        .with_cast_shadow(false)
+        .with_xyz(-1.6, 1.6, -3.0),
+    );
+    studio.scene = scene;
+    studio.camera = PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 30.0)
+        .look_at(Vec3::new(0.0, 0.2, 3.0), Vec3::new(0.0, -0.6, 0.0))
+        .into_camera();
+    (studio, mirror, water, ball)
+}
+
+#[test]
+fn the_ball_is_seen_only_in_the_mirror() {
+    let Some(gpu) = gpu() else { return };
+    let (with_ball, _, _, ball) = pond();
+    let (mut without, ..) = pond();
+    without.scene.set_visible(ball, false);
+    let frame = |s: &Studio| Rig::new(&gpu, W, H, 1).render(&s.scene, &s.camera, s.config);
+    let (a, b) = (frame(&with_ball), frame(&without));
+    // Only the reflection differs, low in the frame.
+    let top = (0..W)
+        .map(|x| (a.luma(x, 2) - b.luma(x, 2)).abs())
+        .fold(0.0, f32::max);
+    assert!(a.max_error(&b) > 0.1, "the ball shows in the mirror");
+    assert!(top < 1e-4, "but not directly");
+}
+
+#[test]
+fn a_mirror_tint_edit_is_noticed() {
+    let (pond, mirror, ..) = pond();
+    assert_noticed_in("mirror tint", pond, move |s| {
+        if let Some(entry) = s.scene.reflector_mut(mirror) {
+            entry.color = [0.4, 1.0, 0.4];
+            entry.reflectivity = 0.5;
+        }
+    });
+}
+
+#[test]
+fn an_object_seen_only_in_a_mirror_moving_is_noticed() {
+    let (pond, _, _, ball) = pond();
+    assert_noticed_in("mirrored ball moved", pond, move |s| {
+        if let Some(transform) = s.scene.transform_mut(ball) {
+            transform.position.x += 0.6;
+        }
+    });
+}
+
+#[test]
+fn a_water_surface_colour_edit_is_noticed() {
+    let (pond, _, water, _) = pond();
+    assert_noticed_in("water colour", pond, move |s| {
+        if let Some(entry) = s.scene.water_mut(water) {
+            entry.surface.shallow_color = [0.8, 0.2, 0.1];
+            entry.surface.deep_color = [0.3, 0.0, 0.1];
+        }
+    });
+}
+
+#[test]
+fn a_field_of_view_change_is_motion_and_settles() {
+    let Some(gpu) = gpu() else { return };
+    let mut studio = studio();
+    let edited = converge_edit_and_rest(&gpu, &mut studio, |s| {
+        s.camera = PerspectiveCamera::new(0.6, W as f32 / H as f32, 0.1, 30.0)
+            .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
+            .into_camera();
+    });
+    let (mean, max) = edited.errors();
+    eprintln!(
+        "fov: settling {}, mean {mean:.5}, max {max:.4}",
+        edited.settling
+    );
+    assert!(edited.settling, "a zoom reopens accumulation");
+    // As after any camera motion, the history is reprojected rather than dropped, so part of it
+    // stays at rest (a 0.06-unit pan leaves a mean of about 0.004 here).
+    assert!(mean < 0.008, "mean error {mean} at rest");
+}
+
+#[test]
+fn an_edit_made_while_the_camera_moves_is_cleaned_up_at_rest() {
+    let Some(gpu) = gpu() else { return };
+    let nudge = |studio: &mut Studio, recolour: bool| {
+        let mut rig = Rig::new(&gpu, W, H, 1);
+        rig.converge(&studio.scene, &studio.camera, studio.config);
+        for step in 1..=3 {
+            studio.camera = PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 30.0)
+                .look_at(Vec3::new(step as f32 * 0.02, 0.0, 4.0), Vec3::ZERO)
+                .into_camera();
+            if recolour
+                && step == 2
+                && let Some(material) = studio.scene.material_mut(studio.slab)
+            {
+                material.color = [1.0, 0.3, 0.1];
+            }
+            rig.render(&studio.scene, &studio.camera, studio.config);
+        }
+        let (at_rest, _) = rig.converge(&studio.scene, &studio.camera, studio.config);
+        let (fresh, _) =
+            Rig::new(&gpu, W, H, 1).converge(&studio.scene, &studio.camera, studio.config);
+        (at_rest.error(&fresh), at_rest.max_error(&fresh))
+    };
+    let (mean, max) = nudge(&mut studio(), true);
+    let moved_only = nudge(&mut studio(), false);
+    eprintln!("edit while moving: mean {mean:.5}, max {max:.4}; moved only {moved_only:?}");
+    assert!(
+        mean < NOISE_MEAN && max < NOISE_MAX,
+        "the edit is gone at rest"
+    );
 }

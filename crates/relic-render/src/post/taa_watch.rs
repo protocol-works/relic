@@ -1,14 +1,64 @@
-//! What temporal anti-aliasing needs to know about a scene beyond its draws: whether its
-//! scene-wide state changed since the last frame (scene time, morph weights, lights, fog,
-//! background, environment, irradiance volume, box bevel), and whether it holds geometry that
-//! animates without motion vectors (skinned and VAT meshes). Changes to what is drawn (meshes,
-//! materials, textures, instances, sprites, lines, points, ribbons) are compared by the
-//! renderer's content signature instead.
+//! What temporal anti-aliasing needs to know beyond the scene's entries: whether the scene-wide
+//! state changed since the last frame (scene time, morph weights, lights, fog, background,
+//! environment, irradiance volume, box bevel), whether the scene holds geometry that animates
+//! without motion vectors (skinned and VAT meshes), and the settings of the post stages that run
+//! before the resolve. The entries themselves (meshes, materials, textures, instances, sprites,
+//! lines, points, ribbons, mirrors, water, offscreen views, placements) are compared by the
+//! renderer's content watch.
 
 use relic_core::{
     AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, RectAreaLight, Scene,
     SpotLight,
 };
+
+use super::{
+    BokehConfig, ContactShadowConfig, LightShaftConfig, PostProcessConfig, SsaoConfig, SsrConfig,
+    TaaConfig,
+};
+
+/// The settings of the post stages whose output the resolve accumulates: ambient occlusion,
+/// contact shadows, screen-space reflections, light shafts and depth of field run before it,
+/// and TAA's own. Bloom, tone mapping, exposure, the outline, FXAA, SMAA, film grain and the
+/// vignette run after it on the resolved image and are left out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct UpstreamConfig {
+    ssao: SsaoConfig,
+    contact_shadows: ContactShadowConfig,
+    ssr: SsrConfig,
+    light_shafts: LightShaftConfig,
+    bokeh: BokehConfig,
+    taa: TaaConfig,
+}
+
+impl UpstreamConfig {
+    pub(super) fn of(config: &PostProcessConfig) -> Self {
+        // Exhaustive, so a new stage has to be placed on one side of the resolve.
+        let PostProcessConfig {
+            ssao,
+            bloom: _,
+            tone_mapping: _,
+            exposure: _,
+            fxaa: _,
+            outline: _,
+            contact_shadows,
+            ssr,
+            light_shafts,
+            bokeh,
+            smaa: _,
+            taa,
+            film_grain: _,
+            vignette: _,
+        } = *config;
+        Self {
+            ssao,
+            contact_shadows,
+            ssr,
+            light_shafts,
+            bokeh,
+            taa,
+        }
+    }
+}
 
 /// History clipping while anything moves or changes, or while the scene holds geometry that
 /// animates without motion vectors: a tight variance box inside the neighbourhood's bounds, with
@@ -153,6 +203,27 @@ mod tests {
     use relic_core::{BoxGeometry, Mesh, Skeleton, SkinnedMesh, StandardMaterial, sphere_mesh};
 
     use super::*;
+
+    #[test]
+    fn only_settings_of_stages_before_the_resolve_count() {
+        let base = PostProcessConfig::new().with_taa(TaaConfig::new());
+        let of = |config: PostProcessConfig| UpstreamConfig::of(&config);
+        let mut after = base;
+        after.exposure *= 2.0;
+        after.bloom.intensity *= 2.0;
+        after.fxaa = !after.fxaa;
+        assert_eq!(
+            of(base),
+            of(after),
+            "tone mapping and bloom run on the resolved image"
+        );
+        let mut ssao = base;
+        ssao.ssao.intensity *= 2.0;
+        assert_ne!(of(base), of(ssao));
+        let mut focus = base;
+        focus.bokeh.focus_distance *= 0.5;
+        assert_ne!(of(base), of(focus));
+    }
 
     #[test]
     fn the_clip_is_tight_whenever_anything_moves_changes_or_animates_without_vectors() {

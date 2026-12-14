@@ -1,308 +1,534 @@
-//! The content signature temporal anti-aliasing compares between frames to notice edits that
-//! motion vectors do not carry.
+//! What temporal anti-aliasing compares between frames to notice edits that motion vectors do
+//! not carry.
 //!
-//! While TAA is on, the renderer folds what the main view draws into one hash: every draw list
-//! (opaque, transmissive, sorted transparent, VAT, lines, points, sprites, outlines, shadow
-//! casters) with each draw's geometry, pipeline and material textures (by content id, so a
-//! replaced or swapped texture changes it), the per-instance data of every draw, the vertices of
-//! lines and ribbons, and the uniforms of skinned and custom-shader draws. Only the placement of
-//! opaque meshes is left out, as the velocity prepass reprojects it. Two frames drawn from the
-//! same camera with different signatures have different content. Under a moving camera,
-//! culling and sorting change the lists, so the comparison waits for a frame whose camera
-//! matches the last one; the moving frames are clipped as motion meanwhile.
+//! While TAA is on, [`ContentWatch`] keeps the last frame's copy of every scene entry that can be
+//! drawn, wherever it is drawn (main view, shadow maps, mirrors, water, render targets, cube
+//! cameras), and compares the scene with it once per frame: meshes, skinned, VAT and LOD meshes,
+//! sprites, reflectors, water, ribbons and the settings of lines, points, instanced and batched
+//! meshes by value; the placement and visibility of every entry's node (and every joint of a
+//! skeleton); texture content ids; render targets and cube cameras; the outlined nodes. Large
+//! shared buffers (custom geometry, morph targets, skin data, geometry videos) count by identity,
+//! as the renderer uploads them by identity; line and point vertices count by
+//! [`Scene::primitives_revision`], and instance data by each `InstancedMesh` / `BatchedMesh`
+//! version. The comparison is independent of the camera, so it costs `O(entries)`, never
+//! `O(vertices)`, and nothing at all while TAA is off. A still scene copies nothing.
 
-use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use glam::Mat4;
-use relic_core::Scene;
+use relic_core::{
+    BlendMode, Camera, CubeCamera, CubeCameraId, Geometry, LodEntry, MeshEntry, NodeId,
+    PointsMaterial, RefreshPolicy, RenderTargetId, Scene, SkinnedMeshEntry, StandardMaterial,
+    VatMeshEntry, VatSource,
+};
 
-use super::motion::MotionHistory;
-use super::{Renderer, ShaderItem, SkinnedItem, SortedDraw, TransmissiveDraw};
-use crate::mesh::InstanceData;
+/// A geometry as the renderer tells it apart: shared custom data by identity, shapes by value.
+#[derive(Clone, Debug, PartialEq)]
+enum GeometryIdentity {
+    Shared(usize),
+    Shape(Geometry),
+}
 
-/// A fast word-at-a-time hasher (FxHash-style) for change detection, not for hash tables.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FoldHasher(u64);
-
-const SEED: u64 = 0x243F_6A88_85A3_08D3;
-const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
-
-impl Default for FoldHasher {
-    fn default() -> Self {
-        Self(SEED)
+fn identity(geometry: &Geometry) -> GeometryIdentity {
+    match geometry {
+        Geometry::Custom(data) => GeometryIdentity::Shared(Arc::as_ptr(data) as usize),
+        shape => GeometryIdentity::Shape(shape.clone()),
     }
 }
 
-impl FoldHasher {
-    #[inline]
-    fn add(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(MULTIPLIER);
+fn same_geometry(a: &Geometry, b: &Geometry) -> bool {
+    match (a, b) {
+        (Geometry::Custom(a), Geometry::Custom(b)) => Arc::ptr_eq(a, b),
+        (Geometry::Custom(_), _) | (_, Geometry::Custom(_)) => false,
+        _ => a == b,
     }
 }
 
-impl Hasher for FoldHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        let (words, tail) = bytes.as_chunks::<8>();
-        for word in words {
-            self.add(u64::from_le_bytes(*word));
+fn same_mesh(a: &MeshEntry, b: &MeshEntry) -> bool {
+    // Only crate-private caches derived from these fields are left out.
+    let MeshEntry {
+        node,
+        geometry,
+        material,
+        shader,
+        morph_targets,
+        morph_weights,
+        morph_generation,
+        pickable,
+        cast_shadow,
+        receive_shadow,
+        frustum_culled,
+        env_probe,
+        lightmap,
+        ..
+    } = a;
+    *node == b.node
+        && same_geometry(geometry, &b.geometry)
+        && *material == b.material
+        && *shader == b.shader
+        && Arc::ptr_eq(morph_targets, &b.morph_targets)
+        && *morph_weights == b.morph_weights
+        && *morph_generation == b.morph_generation
+        && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
+            == [
+                b.pickable,
+                b.cast_shadow,
+                b.receive_shadow,
+                b.frustum_culled,
+            ]
+        && *env_probe == b.env_probe
+        && *lightmap == b.lightmap
+}
+
+fn same_skinned(a: &SkinnedMeshEntry, b: &SkinnedMeshEntry) -> bool {
+    let SkinnedMeshEntry {
+        node,
+        base_mesh,
+        joints,
+        weights,
+        morph_targets,
+        morph_weights,
+        morph_generation,
+        skeleton,
+        material,
+        cast_shadow,
+        receive_shadow,
+        pickable,
+        frustum_culled,
+        lightmap,
+        ..
+    } = a;
+    *node == b.node
+        && Arc::ptr_eq(base_mesh, &b.base_mesh)
+        && Arc::ptr_eq(joints, &b.joints)
+        && Arc::ptr_eq(weights, &b.weights)
+        && Arc::ptr_eq(morph_targets, &b.morph_targets)
+        && *morph_weights == b.morph_weights
+        && *morph_generation == b.morph_generation
+        && *skeleton == b.skeleton
+        && *material == b.material
+        && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
+            == [
+                b.pickable,
+                b.cast_shadow,
+                b.receive_shadow,
+                b.frustum_culled,
+            ]
+        && *lightmap == b.lightmap
+}
+
+fn same_vat_source(a: &VatSource, b: &VatSource) -> bool {
+    match (a, b) {
+        (
+            VatSource::Video {
+                video,
+                time,
+                frequency_cutoff,
+            },
+            VatSource::Video {
+                video: other,
+                time: other_time,
+                frequency_cutoff: other_cutoff,
+            },
+        ) => {
+            Arc::ptr_eq(video, other)
+                && time.to_bits() == other_time.to_bits()
+                && frequency_cutoff.to_bits() == other_cutoff.to_bits()
         }
-        let mut last = [0_u8; 8];
-        last[..tail.len()].copy_from_slice(tail);
-        self.add(u64::from_le_bytes(last) ^ (tail.len() as u64) << 56);
-    }
-
-    fn write_u8(&mut self, i: u8) {
-        self.add(u64::from(i));
-    }
-
-    fn write_u32(&mut self, i: u32) {
-        self.add(u64::from(i));
-    }
-
-    fn write_u64(&mut self, i: u64) {
-        self.add(i);
-    }
-
-    fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
+        (VatSource::Texture { .. }, VatSource::Texture { .. }) => a == b,
+        _ => false,
     }
 }
 
-/// Folds `items` as raw bytes.
-fn fold_pod<T: bytemuck::Pod>(hasher: &mut FoldHasher, items: &[T]) {
-    hasher.write_usize(items.len());
-    hasher.write(bytemuck::cast_slice(items));
+fn same_vat(a: &VatMeshEntry, b: &VatMeshEntry) -> bool {
+    let VatMeshEntry {
+        node,
+        source,
+        subdivision,
+        material,
+        double_sided,
+        pickable,
+        cast_shadow,
+        receive_shadow,
+        frustum_culled,
+        outlined,
+        lightmap,
+        lightmap_uvs,
+        ..
+    } = a;
+    *node == b.node
+        && same_vat_source(source, &b.source)
+        && *subdivision == b.subdivision
+        && *material == b.material
+        && [
+            *double_sided,
+            *pickable,
+            *cast_shadow,
+            *receive_shadow,
+            *frustum_culled,
+            *outlined,
+        ] == [
+            b.double_sided,
+            b.pickable,
+            b.cast_shadow,
+            b.receive_shadow,
+            b.frustum_culled,
+            b.outlined,
+        ]
+        && *lightmap == b.lightmap
+        && Arc::ptr_eq(lightmap_uvs, &b.lightmap_uvs)
 }
 
-/// Folds an opaque instance without its placement, which the velocity prepass reprojects.
-fn fold_unplaced(hasher: &mut FoldHasher, instance: &InstanceData) {
-    hasher.write_u32(instance.pos_emissive[3].to_bits());
-    hasher.write_u32(instance.scale_fog[3].to_bits());
-    let placement = std::mem::offset_of!(InstanceData, color_metallic);
-    hasher.write(&bytemuck::bytes_of(instance)[placement..]);
+fn same_lod(a: &LodEntry, b: &LodEntry) -> bool {
+    let LodEntry {
+        node,
+        levels,
+        material,
+        hysteresis,
+        cast_shadow,
+        receive_shadow,
+        pickable,
+        frustum_culled,
+        ..
+    } = a;
+    *node == b.node
+        && levels.len() == b.levels.len()
+        && levels.iter().zip(&b.levels).all(|(a, b)| {
+            a.min_distance.to_bits() == b.min_distance.to_bits()
+                && same_geometry(&a.geometry, &b.geometry)
+        })
+        && *material == b.material
+        && hysteresis.to_bits() == b.hysteresis.to_bits()
+        && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
+            == [
+                b.pickable,
+                b.cast_shadow,
+                b.receive_shadow,
+                b.frustum_culled,
+            ]
 }
 
-/// The content signature of the frames drawn while TAA is on.
+/// Settings of an `InstancedMesh` or one geometry of a `BatchedMesh`; its instance data counts
+/// by `version`.
+#[derive(Clone, Debug, PartialEq)]
+struct InstancesKey {
+    node: NodeId,
+    version: u64,
+    geometry: Option<GeometryIdentity>,
+    material: StandardMaterial,
+    flags: [bool; 4],
+}
+
+/// Settings of a render target; what it shows of the main scene is compared with the scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TargetKey {
+    id: RenderTargetId,
+    size: (u32, u32),
+    camera: Camera,
+    /// Identity of the scene it draws instead of the main one.
+    scene: Option<usize>,
+    refresh: RefreshPolicy,
+    revision: u32,
+}
+
+/// Keeps `kept` equal to `current`, cloning only the entries that differ; returns whether any
+/// did.
+fn sync_entries<T: Clone>(kept: &mut Vec<T>, current: &[T], same: fn(&T, &T) -> bool) -> bool {
+    let mut changed = kept.len() != current.len();
+    kept.truncate(current.len());
+    for (i, entry) in current.iter().enumerate() {
+        match kept.get_mut(i) {
+            Some(old) if same(old, entry) => {}
+            Some(old) => {
+                *old = entry.clone();
+                changed = true;
+            }
+            None => kept.push(entry.clone()),
+        }
+    }
+    changed
+}
+
+/// Keeps `kept` equal to `current`; returns whether it differed. Allocates only to grow.
+fn sync_keys<K: PartialEq>(kept: &mut Vec<K>, current: impl Iterator<Item = K>) -> bool {
+    let mut changed = false;
+    let mut len = 0;
+    for key in current {
+        match kept.get_mut(len) {
+            Some(old) if *old == key => {}
+            Some(old) => {
+                *old = key;
+                changed = true;
+            }
+            None => {
+                kept.push(key);
+                changed = true;
+            }
+        }
+        len += 1;
+    }
+    changed |= kept.len() != len;
+    kept.truncate(len);
+    changed
+}
+
+/// The last observed frame's copy of what [`ContentWatch::observe`] compares.
 #[derive(Debug, Default)]
-pub(super) struct ContentSignature {
-    /// The main view's signature so far: reset at the start of every view.
-    hasher: FoldHasher,
-    /// Unjittered view-projection and signature of the last frame.
-    last: Option<(Mat4, u64)>,
+pub(super) struct ContentWatch {
+    seen: bool,
+    /// Frames compared since TAA was turned on, for tests.
+    observed: u64,
+    meshes: Vec<MeshEntry>,
+    skinned: Vec<SkinnedMeshEntry>,
+    vats: Vec<VatMeshEntry>,
+    lods: Vec<LodEntry>,
+    sprites: Vec<relic_core::SpriteEntry>,
+    reflectors: Vec<relic_core::ReflectorEntry>,
+    waters: Vec<relic_core::WaterEntry>,
+    ribbons: Vec<relic_core::RibbonCurve>,
+    lines: Vec<(NodeId, BlendMode, bool)>,
+    points: Vec<(NodeId, PointsMaterial)>,
+    instances: Vec<InstancesKey>,
+    targets: Vec<TargetKey>,
+    cube_cameras: Vec<(CubeCameraId, CubeCamera)>,
+    textures: Vec<u64>,
+    outlined: Vec<NodeId>,
+    primitives: u64,
+    placements: Vec<(NodeId, Mat4, bool)>,
 }
 
-impl ContentSignature {
-    /// Starts one view of the frame.
-    pub(super) fn begin_view(&mut self) {
-        self.hasher = FoldHasher::default();
-    }
-
-    /// Ends the frame drawn from the unjittered `view_proj`: whether its content differs from
-    /// the last frame's, which can only be told when both were drawn from the same camera.
-    pub(super) fn changed(&mut self, view_proj: Mat4) -> bool {
-        let signature = self.hasher.finish();
-        let changed = self
-            .last
-            .is_some_and(|(camera, last)| camera.abs_diff_eq(view_proj, 1e-6) && last != signature);
-        self.last = Some((view_proj, signature));
-        changed
-    }
-
-    /// Folds the skinned and custom-shader draws of the view, which the renderer does not keep.
-    pub(super) fn fold_items(
-        &mut self,
-        scene: &Scene,
-        skinned: &[SkinnedItem],
-        shaders: &[ShaderItem],
-    ) {
-        let hasher = &mut self.hasher;
-        for item in skinned {
-            hasher.write_u64(item.mesh_id);
-            fold_pod(hasher, std::slice::from_ref(&item.uniforms));
-            item.pipeline.hash(hasher);
-            item.tex.hash(hasher);
-            hasher.write_u8(u8::from(item.cast_shadow));
-        }
-        for item in shaders {
-            item.key.hash(hasher);
-            item.pipeline.hash(hasher);
-            item.tex.hash(hasher);
-            fold_pod(hasher, &item.world.to_cols_array());
-            if let Some(shader) = scene
-                .meshes()
-                .get(item.entry_index)
-                .and_then(|entry| entry.shader.as_ref())
-            {
-                // By content, like the shader pass's module cache: a source rebuilt each frame
-                // is not a change.
-                hasher.write(shader.wgsl.as_bytes());
-                fold_pod(hasher, &shader.uniforms);
+impl ContentWatch {
+    /// Compares `scene` with the last observed frame and keeps it; whether anything differed.
+    /// The first frame after TAA was turned on reports no change.
+    pub(super) fn observe(&mut self, scene: &Scene) -> bool {
+        self.observed += 1;
+        let mut changed = false;
+        changed |= sync_entries(&mut self.meshes, scene.meshes(), same_mesh);
+        changed |= sync_entries(&mut self.skinned, scene.skinned_meshes(), same_skinned);
+        changed |= sync_entries(&mut self.vats, scene.vat_meshes(), same_vat);
+        changed |= sync_entries(&mut self.lods, scene.lods(), same_lod);
+        changed |= sync_entries(&mut self.sprites, scene.sprites(), PartialEq::eq);
+        changed |= sync_entries(&mut self.reflectors, scene.reflectors(), PartialEq::eq);
+        changed |= sync_entries(&mut self.waters, scene.waters(), PartialEq::eq);
+        changed |= sync_entries(&mut self.ribbons, scene.ribbons(), PartialEq::eq);
+        changed |= sync_keys(
+            &mut self.lines,
+            scene
+                .lines()
+                .iter()
+                .map(|l| (l.node, l.blend_mode, l.depth_write)),
+        );
+        changed |= sync_keys(
+            &mut self.points,
+            scene.points().iter().map(|p| (p.node, p.material)),
+        );
+        let instanced = scene.instanced_meshes().iter().map(|e| {
+            let m = &e.mesh;
+            InstancesKey {
+                node: e.node,
+                version: m.version(),
+                geometry: Some(identity(m.geometry())),
+                material: m.material,
+                flags: [
+                    m.pickable,
+                    m.cast_shadow,
+                    m.receive_shadow,
+                    m.frustum_culled,
+                ],
             }
-        }
-    }
-}
-
-impl Renderer {
-    /// Folds the draw lists of the main view into its content signature.
-    pub(super) fn fold_content_signature(&mut self) {
-        let hasher = &mut self.motion.signature.hasher;
-        let instances = |key, range: &std::ops::Range<u32>| {
-            self.batches
-                .get(key)
-                .and_then(|batch| {
-                    batch
-                        .instances
-                        .get(range.start as usize..range.end as usize)
+        });
+        let batched = scene.batched_meshes().iter().flat_map(|e| {
+            let m = &e.mesh;
+            (0..m.geometry_count() as u32)
+                .filter_map(|id| m.part(id))
+                .map(move |part| InstancesKey {
+                    node: e.node,
+                    version: part.version(),
+                    geometry: Some(identity(part.geometry())),
+                    material: m.material,
+                    flags: [
+                        m.pickable,
+                        m.cast_shadow,
+                        m.receive_shadow,
+                        m.frustum_culled,
+                    ],
                 })
-                .unwrap_or_default()
-        };
-        for draw in &self.opaque_draws {
-            draw.hash(hasher);
-            for instance in instances(&draw.key, &draw.range) {
-                fold_unplaced(hasher, instance);
-            }
-        }
-        let vat = &self.vat_state;
-        let vat_instances = |range: &std::ops::Range<u32>| {
-            vat.instances
-                .get(range.start as usize..range.end as usize)
-                .unwrap_or_default()
-        };
-        for draw in &self.transmissive_draws {
-            draw.hash(hasher);
-            match draw {
-                TransmissiveDraw::Mesh(mesh) => fold_pod(hasher, instances(&mesh.key, &mesh.range)),
-                TransmissiveDraw::Vat(draw) => fold_pod(hasher, vat_instances(&draw.range)),
-                TransmissiveDraw::Skinned(_) => {}
-            }
-        }
-        for draw in &self.sorted_draws {
-            draw.hash(hasher);
-            match draw {
-                SortedDraw::Mesh(mesh) => fold_pod(hasher, instances(&mesh.key, &mesh.range)),
-                SortedDraw::Vat(draw) => fold_pod(hasher, vat_instances(&draw.range)),
-                SortedDraw::Sprite(sprite) => {
-                    let range = sprite.range.start as usize..sprite.range.end as usize;
-                    fold_pod(hasher, self.sprite_instances.get(range).unwrap_or_default());
-                }
-                SortedDraw::Skinned(_) | SortedDraw::Shader(_) => {}
-            }
-        }
-        for draw in &vat.opaque_draws {
-            draw.hash(hasher);
-            fold_pod(hasher, vat_instances(&draw.range));
-        }
-        for (source, uniforms) in &vat.sources {
-            source.hash(hasher);
-            fold_pod(hasher, std::slice::from_ref(uniforms));
-        }
-        self.opaque_line_draws.hash(hasher);
-        self.transparent_line_draws.hash(hasher);
-        self.points_draws.hash(hasher);
-        self.outline_mesh_draws.hash(hasher);
-        self.outline_skinned_draws.hash(hasher);
-        self.shadow_draws.hash(hasher);
-        fold_pod(hasher, &self.line_verts);
-        fold_pod(hasher, &self.point_instances);
-        fold_pod(hasher, &self.ribbon_verts);
-        hasher.write_u8(u8::from(self.skybox_active));
+        });
+        changed |= sync_keys(&mut self.instances, instanced.chain(batched));
+        changed |= sync_keys(
+            &mut self.targets,
+            scene.render_targets().map(|(id, t)| TargetKey {
+                id,
+                size: (t.width, t.height),
+                camera: t.camera,
+                scene: t.scene.as_ref().map(|s| Arc::as_ptr(s) as usize),
+                refresh: t.refresh,
+                revision: t.revision(),
+            }),
+        );
+        changed |= sync_keys(
+            &mut self.cube_cameras,
+            scene.cube_cameras().map(|(id, c)| (id, *c)),
+        );
+        changed |= sync_keys(
+            &mut self.textures,
+            scene
+                .textures()
+                .iter()
+                .map(relic_core::Texture2D::content_id),
+        );
+        changed |= sync_keys(&mut self.outlined, scene.outlined_nodes().iter().copied());
+        let primitives = scene.primitives_revision();
+        changed |= std::mem::replace(&mut self.primitives, primitives) != primitives;
+        changed |= sync_keys(&mut self.placements, placements(scene));
+        let first = !std::mem::replace(&mut self.seen, true);
+        changed && !first
     }
 
-    /// Folds an opaque shadow caster outside the camera, which no draw list of the main view
-    /// holds and whose placement has no motion vectors.
-    pub(super) fn fold_offscreen_caster(&mut self, instance: &InstanceData) {
-        if self.motion.enabled() {
-            fold_pod(
-                &mut self.motion.signature.hasher,
-                std::slice::from_ref(instance),
-            );
-        }
+    /// Frames compared since TAA was turned on.
+    #[cfg(test)]
+    pub(super) fn observed(&self) -> u64 {
+        self.observed
     }
 }
 
-impl MotionHistory {
-    /// Folds the skinned and custom-shader draws of the main view while TAA is on.
-    pub(super) fn fold_view_items(
-        &mut self,
-        scene: &Scene,
-        skinned: &[SkinnedItem],
-        shaders: &[ShaderItem],
-    ) {
-        if self.enabled() {
-            self.signature.fold_items(scene, skinned, shaders);
-        }
-    }
+/// The world placement and visibility of every drawable entry's node and every skeleton joint.
+fn placements(scene: &Scene) -> impl Iterator<Item = (NodeId, Mat4, bool)> + '_ {
+    let graph = scene.graph();
+    let joints = scene
+        .skinned_meshes()
+        .iter()
+        .flat_map(|s| s.skeleton.joints.iter().copied());
+    scene
+        .meshes()
+        .iter()
+        .map(|e| e.node)
+        .chain(scene.skinned_meshes().iter().map(|e| e.node))
+        .chain(joints)
+        .chain(scene.vat_meshes().iter().map(|e| e.node))
+        .chain(scene.lods().iter().map(|e| e.node))
+        .chain(scene.sprites().iter().map(|e| e.node))
+        .chain(scene.lines().iter().map(|e| e.node))
+        .chain(scene.points().iter().map(|e| e.node))
+        .chain(scene.instanced_meshes().iter().map(|e| e.node))
+        .chain(scene.batched_meshes().iter().map(|e| e.node))
+        .chain(scene.reflectors().iter().map(|e| e.node))
+        .chain(scene.waters().iter().map(|e| e.node))
+        .map(move |node| (node, graph.world_matrix(node), graph.world_visible(node)))
 }
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
+    use relic_core::{
+        BoxGeometry, InstancedMesh, LineSegments, Mesh, Points, Sprite, StandardMaterial, Texture2D,
+    };
+
     use super::*;
 
+    /// Each edit is a change once, and the frame after it is not.
     #[test]
-    fn the_signature_compares_frames_from_the_same_camera_only() {
-        let mut signature = ContentSignature::default();
-        let fold = |signature: &mut ContentSignature, value: u64| {
-            signature.begin_view();
-            signature.hasher.write_u64(value);
-        };
-        let here = Mat4::IDENTITY;
-        let there = Mat4::from_translation(glam::Vec3::X);
-        fold(&mut signature, 1);
-        assert!(!signature.changed(here), "first frame");
-        fold(&mut signature, 1);
-        assert!(!signature.changed(here), "same content");
-        fold(&mut signature, 2);
-        assert!(signature.changed(here), "different content, same camera");
-        fold(&mut signature, 3);
-        assert!(
-            !signature.changed(there),
-            "the camera moved: not comparable"
-        );
-        fold(&mut signature, 3);
-        assert!(!signature.changed(there));
+    fn every_kind_of_edit_is_a_change_and_an_unchanged_frame_is_not() {
+        let mut scene = Scene::new();
+        let cube = scene.add_mesh(Mesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::default(),
+        ));
+        let segment = [[Vec3::ZERO, Vec3::X]];
+        let wire = scene.add_lines(LineSegments::new(&segment, [1.0; 4]));
+        let cloud = scene.add_points(Points::new(vec![Vec3::Y], PointsMaterial::default()));
+        let tex = scene.add_texture(Texture2D::checkerboard(8, 2, 0xffffff, 0x000000));
+        let mut watch = ContentWatch::default();
+        assert!(!watch.observe(&scene), "first frame");
+        assert!(!watch.observe(&scene), "nothing changed");
+        type Edit = Box<dyn Fn(&mut Scene)>;
+        let mut edits: Vec<(&str, Edit)> = vec![
+            (
+                "roughness",
+                Box::new(move |s| {
+                    if let Some(m) = s.material_mut(cube) {
+                        m.roughness = 0.9;
+                    }
+                }),
+            ),
+            (
+                "placement",
+                Box::new(move |s| {
+                    if let Some(t) = s.transform_mut(cube) {
+                        t.position.x += 1.0;
+                    }
+                }),
+            ),
+            (
+                "hidden",
+                Box::new(move |s| {
+                    s.set_visible(cube, false);
+                }),
+            ),
+            (
+                "line vertices",
+                Box::new(move |s| {
+                    if let Some(l) = s.lines_mut(wire) {
+                        l.vertices[0].pos[0] = 0.5;
+                    }
+                }),
+            ),
+            (
+                "point material",
+                Box::new(move |s| {
+                    if let Some(p) = s.points_mut(cloud) {
+                        p.material.size *= 2.0;
+                    }
+                }),
+            ),
+            (
+                "texture",
+                Box::new(move |s| {
+                    s.replace_texture(tex, Texture2D::checkerboard(8, 4, 0xff0000, 0x000000));
+                }),
+            ),
+            (
+                "sprite added",
+                Box::new(|s| {
+                    s.add_sprite(Sprite::new(glam::Vec2::ONE, [1.0; 4]));
+                }),
+            ),
+            (
+                "instanced added",
+                Box::new(|s| {
+                    s.add_instanced_mesh(InstancedMesh::new(
+                        BoxGeometry::new(1.0, 1.0, 1.0),
+                        StandardMaterial::default(),
+                        2,
+                    ));
+                }),
+            ),
+            ("outline", Box::new(move |s| s.set_outlined_nodes([cube]))),
+            (
+                "removed",
+                Box::new(move |s| {
+                    s.remove_node(cube);
+                }),
+            ),
+        ];
+        for (name, edit) in edits.drain(..) {
+            edit(&mut scene);
+            assert!(watch.observe(&scene), "{name}");
+            assert!(!watch.observe(&scene), "{name}: then still");
+        }
     }
 
     #[test]
-    fn opaque_placement_is_left_out_and_everything_else_counts() {
-        let hash = |instance: &InstanceData| {
-            let mut hasher = FoldHasher::default();
-            fold_unplaced(&mut hasher, instance);
-            hasher.finish()
-        };
-        let base = InstanceData::new(
-            glam::Vec3::ZERO,
-            glam::Vec3::ONE,
-            glam::Quat::IDENTITY,
-            [1.0; 3],
-        );
-        let moved = InstanceData::new(
-            glam::Vec3::X,
-            glam::Vec3::splat(2.0),
-            glam::Quat::from_rotation_z(0.3),
-            [1.0; 3],
-        );
-        assert_eq!(
-            hash(&base),
-            hash(&moved),
-            "placement is motion, not content"
-        );
-        let recolored = InstanceData::new(
-            glam::Vec3::ZERO,
-            glam::Vec3::ONE,
-            glam::Quat::IDENTITY,
-            [0.5; 3],
-        );
-        assert_ne!(hash(&base), hash(&recolored));
-        let mut glowing = base;
-        glowing.pos_emissive[3] = 2.0;
-        assert_ne!(
-            hash(&base),
-            hash(&glowing),
-            "emissive shares the position vector"
-        );
+    fn shared_buffers_count_by_identity_and_shapes_by_value() {
+        let data = Arc::new(relic_core::sphere_mesh(1.0, 6, 8));
+        let shared = Geometry::from_shared(Arc::clone(&data));
+        assert!(same_geometry(&shared, &Geometry::from_shared(data)));
+        assert!(!same_geometry(
+            &shared,
+            &Geometry::custom(relic_core::sphere_mesh(1.0, 6, 8))
+        ));
+        let small = BoxGeometry::new(1.0, 1.0, 1.0);
+        assert!(same_geometry(&small, &small.clone()));
+        assert!(!same_geometry(&small, &BoxGeometry::new(2.0, 1.0, 1.0)));
     }
 }
