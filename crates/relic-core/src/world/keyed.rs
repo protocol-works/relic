@@ -140,6 +140,7 @@ impl Scene {
                 }
             }
             NodeAttachment::Lines(i) => {
+                self.touch_primitives();
                 if i < self.lines.len() {
                     let _ = self.lines.swap_remove(i);
                     if let Some(swapped) = self.lines.get(i) {
@@ -148,6 +149,7 @@ impl Scene {
                 }
             }
             NodeAttachment::Points(i) => {
+                self.touch_primitives();
                 if i < self.points.len() {
                     let _ = self.points.swap_remove(i);
                     if let Some(swapped) = self.points.get(i) {
@@ -196,6 +198,7 @@ impl Scene {
         self.vat_meshes.clear();
         self.lods.clear();
         self.sprites.clear();
+        self.touch_primitives();
         self.lines.clear();
         self.points.clear();
         self.ribbons.clear();
@@ -711,6 +714,7 @@ impl Scene {
         let transform = lines.transform;
         let even_len = lines.vertices.len() & !1;
         lines.vertices.truncate(even_len);
+        self.touch_primitives();
         let (id, is_new) = self.ensure_keyed_node(parent, key, transform);
         let entry_val = LineEntry {
             node: id,
@@ -759,6 +763,7 @@ impl Scene {
         points: Points,
     ) -> NodeMut<'_> {
         let transform = points.transform;
+        self.touch_primitives();
         let (id, is_new) = self.ensure_keyed_node(parent, key, transform);
         let entry_val = PointsEntry {
             node: id,
