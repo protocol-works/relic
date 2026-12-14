@@ -1,7 +1,7 @@
 //! Per-scene post-processing presets and the CLI switches for the opt-in effects.
 
 use relic::prelude::*;
-use relic_example_scenes::{DEFAULT_TIER2_EXPOSURE, LightShafts, SceneKind};
+use relic_example_scenes::{AntiAliasing, DEFAULT_TIER2_EXPOSURE, LightShafts, SceneKind};
 
 use super::DemoWorld;
 
@@ -14,6 +14,8 @@ pub(crate) struct LazyFx {
     pub(crate) ssr: bool,
     /// `--smaa`
     pub(crate) smaa: bool,
+    /// `--taa`
+    pub(crate) taa: bool,
     /// `--bokeh FOCUS_DISTANCE`
     pub(crate) bokeh_focus: Option<f32>,
     /// `--film-grain`
@@ -30,6 +32,7 @@ impl LazyFx {
             "--contact-shadows" => &mut self.contact_shadows,
             "--ssr" => &mut self.ssr,
             "--smaa" => &mut self.smaa,
+            "--taa" => &mut self.taa,
             "--film-grain" => &mut self.film_grain,
             "--vignette" => &mut self.vignette,
             _ => return false,
@@ -48,6 +51,9 @@ impl LazyFx {
         }
         if self.smaa {
             config = config.with_smaa(SmaaConfig::new());
+        }
+        if self.taa {
+            config = config.with_taa(TaaConfig::new());
         }
         if let Some(focus) = self.bokeh_focus {
             config = config.with_bokeh(
@@ -85,12 +91,36 @@ pub(crate) fn with_light_shafts(
     )
 }
 
+/// `config` with the anti-aliasing a feature scene asks for, unless the command line already
+/// chose SMAA or TAA (`--smaa`, `--taa`).
+pub(crate) fn with_anti_aliasing(
+    config: PostProcessConfig,
+    mode: Option<AntiAliasing>,
+) -> PostProcessConfig {
+    let Some(mode) = mode else {
+        return config;
+    };
+    if config.smaa.enabled || config.taa.enabled {
+        return config;
+    }
+    let config = config.with_fxaa(mode == AntiAliasing::Fxaa);
+    match mode {
+        AntiAliasing::Smaa => config.with_smaa(SmaaConfig::new()),
+        AntiAliasing::Taa => config.with_taa(TaaConfig::new()),
+        AntiAliasing::Off | AntiAliasing::Fxaa => config,
+    }
+}
+
 impl DemoWorld {
     /// `config` with the effects the active scene itself asks for.
     pub(crate) fn scene_postfx(&self, config: PostProcessConfig) -> PostProcessConfig {
         match self.scene {
             SceneKind::Feature(id) => {
-                with_light_shafts(config, self.features.get(id).light_shafts())
+                let scene = self.features.get(id);
+                with_anti_aliasing(
+                    with_light_shafts(config, scene.light_shafts()),
+                    scene.anti_aliasing(),
+                )
             }
             _ => config,
         }

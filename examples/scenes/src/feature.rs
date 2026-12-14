@@ -10,6 +10,7 @@ mod area_lights;
 mod baked_light;
 mod batching;
 mod camera_rigs;
+mod fine_detail;
 mod geometry;
 mod gltf_export;
 mod instancing;
@@ -31,6 +32,7 @@ pub use area_lights::AreaLights;
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
+pub use fine_detail::FineDetail;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use instancing::Instancing;
@@ -113,6 +115,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: BakedLight::INFO,
         build: || Box::new(BakedLight::new()),
+    },
+    FeatureEntry {
+        info: FineDetail::INFO,
+        build: || Box::new(FineDetail::new()),
     },
 ];
 
@@ -453,6 +459,19 @@ pub struct LightShafts {
     pub anisotropy: f32,
 }
 
+/// An anti-aliasing mode a scene asks its host for (see [`FeatureScene::anti_aliasing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntiAliasing {
+    /// No post-process anti-aliasing (MSAA, if the host uses it, still applies).
+    Off,
+    /// Fast approximate anti-aliasing.
+    Fxaa,
+    /// Subpixel morphological anti-aliasing.
+    Smaa,
+    /// Temporal anti-aliasing: jittered frames accumulated until they converge.
+    Taa,
+}
+
 /// How much a host can afford to draw: its quality preset, as far as a scene's own content
 /// (how many instances, how many particles) is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -565,6 +584,12 @@ pub trait FeatureScene {
     /// The light shafts the host should draw over the scene right now, if any. Hosts without a
     /// light-shaft pass ignore it and show the scene without them.
     fn light_shafts(&self) -> Option<LightShafts> {
+        None
+    }
+
+    /// The anti-aliasing mode the host should use right now, or `None` for the host's own
+    /// choice. Hosts without post-processing ignore it.
+    fn anti_aliasing(&self) -> Option<AntiAliasing> {
         None
     }
 

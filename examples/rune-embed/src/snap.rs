@@ -88,66 +88,73 @@ pub(crate) fn run_headless_snap(
     if state.scene == SceneKind::Tier3Studio {
         state.tier3.sync_overlays(&camera);
     }
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-rune-headless-snap"),
-        });
+    // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
+    // the capture is the settled image (one frame when TAA is off).
+    for _ in 0..MAX_TAA_SAMPLES {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic-rune-headless-snap"),
+            });
 
-    if state.scene == SceneKind::Tier4Arena {
-        compute.prepare_and_step(
+        if state.scene == SceneKind::Tier4Arena {
+            compute.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                scene_formats,
+                &state.tier4,
+                0.0,
+            );
+        }
+        let viewport = [size.0 as f32, size.1 as f32];
+        splats.prepare(
             &gpu.device,
             &gpu.queue,
             &mut encoder,
             scene_formats,
-            &state.tier4,
-            0.0,
+            &mut state,
+            &camera,
+            viewport,
         );
-    }
-    let viewport = [size.0 as f32, size.1 as f32];
-    splats.prepare(
-        &gpu.device,
-        &gpu.queue,
-        &mut encoder,
-        scene_formats,
-        &mut state,
-        &camera,
-        viewport,
-    );
 
-    if let Some(composer) = &mut composer {
-        renderer.encode_with_composer_and_custom_draws(
-            composer,
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            state.active_scene(),
-            &camera,
-            &target,
-            |r, pass| {
-                if state.scene == SceneKind::Tier4Arena {
-                    compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
-                }
-                splats.draw_into(r, pass);
-            },
-        );
-    } else {
-        renderer.encode_into_with_custom_draws(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            state.active_scene(),
-            &camera,
-            &target,
-            |r, pass| {
-                if state.scene == SceneKind::Tier4Arena {
-                    compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
-                }
-                splats.draw_into(r, pass);
-            },
-        );
+        if let Some(composer) = &mut composer {
+            renderer.encode_with_composer_and_custom_draws(
+                composer,
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                state.active_scene(),
+                &camera,
+                &target,
+                |r, pass| {
+                    if state.scene == SceneKind::Tier4Arena {
+                        compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
+                    }
+                    splats.draw_into(r, pass);
+                },
+            );
+        } else {
+            renderer.encode_into_with_custom_draws(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                state.active_scene(),
+                &camera,
+                &target,
+                |r, pass| {
+                    if state.scene == SceneKind::Tier4Arena {
+                        compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
+                    }
+                    splats.draw_into(r, pass);
+                },
+            );
+        }
+        gpu.queue.submit([encoder.finish()]);
+        if !composer.as_ref().is_some_and(EffectComposer::taa_settling) {
+            break;
+        }
     }
-    gpu.queue.submit([encoder.finish()]);
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     let png = encode_png(target.width(), target.height(), &rgba)?;
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {

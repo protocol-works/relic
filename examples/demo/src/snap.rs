@@ -126,58 +126,65 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
 
     world.sync_tier3_for_aspect(target.aspect());
     let camera = world.rig.camera(target.aspect());
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-demo-snap-encoder"),
-        });
+    // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
+    // the capture is the settled image (one frame when TAA is off).
+    for _ in 0..MAX_TAA_SAMPLES {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic-demo-snap-encoder"),
+            });
 
-    #[cfg(feature = "compute")]
-    if world.scene == SceneKind::Tier4Arena {
-        compute_gpu.prepare_and_step(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            scene_formats,
-            &world.tier4,
-            0.0,
-        );
+        #[cfg(feature = "compute")]
+        if world.scene == SceneKind::Tier4Arena {
+            compute_gpu.prepare_and_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                scene_formats,
+                &world.tier4,
+                0.0,
+            );
+        }
+
+        if let Some(composer) = &mut composer {
+            renderer.encode_with_composer_and_custom_draws(
+                composer,
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                world.active_scene(),
+                &camera,
+                &target,
+                |_r, _pass| {
+                    #[cfg(feature = "compute")]
+                    if world.scene == SceneKind::Tier4Arena {
+                        compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
+                    }
+                },
+            );
+        } else {
+            renderer.encode_into_with_custom_draws(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                world.active_scene(),
+                &camera,
+                &target,
+                |_r, _pass| {
+                    #[cfg(feature = "compute")]
+                    if world.scene == SceneKind::Tier4Arena {
+                        compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
+                    }
+                },
+            );
+        }
+
+        gpu.queue.submit([encoder.finish()]);
+        if !composer.as_ref().is_some_and(EffectComposer::taa_settling) {
+            break;
+        }
     }
-
-    if let Some(composer) = &mut composer {
-        renderer.encode_with_composer_and_custom_draws(
-            composer,
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            world.active_scene(),
-            &camera,
-            &target,
-            |_r, _pass| {
-                #[cfg(feature = "compute")]
-                if world.scene == SceneKind::Tier4Arena {
-                    compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
-                }
-            },
-        );
-    } else {
-        renderer.encode_into_with_custom_draws(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            world.active_scene(),
-            &camera,
-            &target,
-            |_r, _pass| {
-                #[cfg(feature = "compute")]
-                if world.scene == SceneKind::Tier4Arena {
-                    compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
-                }
-            },
-        );
-    }
-
-    gpu.queue.submit([encoder.finish()]);
     world.render_stats = snapshot_from_gpu_stats(renderer.stats());
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;
     write_png(out, target.width(), target.height(), &rgba)?;
