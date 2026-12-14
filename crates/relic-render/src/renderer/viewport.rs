@@ -5,7 +5,7 @@ use relic_core::{Camera, Scene};
 
 use crate::blit::{BlitPass, BlitSource};
 use crate::context::{DEPTH_FORMAT, TargetFormats};
-use crate::post::{EffectComposer, PostProcessConfig};
+use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
 use crate::target::OffscreenTarget;
 
 use super::{RenderStats, Renderer};
@@ -151,7 +151,7 @@ impl EmbeddedViewport {
     /// Without upscaling the scene renders at the target size. See
     /// [`EffectComposer::set_render_scale`].
     pub fn set_render_scale(&mut self, scale: f32) {
-        self.render_scale = scale;
+        self.render_scale = sanitize_render_scale(scale);
     }
 
     /// Active [`PostProcessConfig`] if HDR post-processing is enabled.
@@ -299,9 +299,18 @@ impl EmbeddedViewport {
                     comp.set_config(cfg);
                     comp
                 }
-                None => self
-                    .composer
-                    .insert(EffectComposer::with_config(device, w, h, samples, cfg)),
+                None => {
+                    // Created at the size the scene will render at, so an upscaling composer
+                    // does not first allocate full-size targets it drops at once.
+                    let (cw, ch) = if cfg.taa.upscales() {
+                        let scale = self.render_scale;
+                        (scaled_extent(w, scale), scaled_extent(h, scale))
+                    } else {
+                        (w, h)
+                    };
+                    self.composer
+                        .insert(EffectComposer::with_config(device, cw, ch, samples, cfg))
+                }
             };
             composer.set_render_scale(self.render_scale);
             composer.ensure_output_size(device, w, h);

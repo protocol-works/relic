@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use relic_core::{Camera, Scene};
 
 use super::EmbeddedViewport;
-use crate::context::TargetFormats;
-use crate::post::{PostProcessConfig, scaled_extent};
-use crate::renderer::{RenderStats, Renderer};
 #[cfg(doc)]
-use crate::{blit::BlitPass, post::EffectComposer};
+use crate::blit::BlitPass;
+use crate::context::TargetFormats;
+use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
+use crate::renderer::{RenderStats, Renderer};
 
 #[derive(Debug)]
 struct ViewportSlotEntry {
@@ -65,7 +65,7 @@ impl ViewportPool {
     }
 
     /// Smallest [`Self::render_scale`]: a quarter of the laid-out size on each axis.
-    pub const MIN_RENDER_SCALE: f32 = 0.25;
+    pub const MIN_RENDER_SCALE: f32 = EffectComposer::MIN_RENDER_SCALE;
 
     /// Fraction of each slot's laid-out pixel size that its 3D passes render at (`1.0` by
     /// default).
@@ -84,11 +84,7 @@ impl ViewportPool {
     /// copies it unscaled; any other slot renders its target at the scaled size and the blit
     /// filters it up. Slot targets are reallocated at the new size on the next encode.
     pub fn set_render_scale(&mut self, scale: f32) {
-        let scale = if scale.is_finite() {
-            scale.clamp(Self::MIN_RENDER_SCALE, 1.0)
-        } else {
-            1.0
-        };
+        let scale = sanitize_render_scale(scale);
         if scale.to_bits() == self.render_scale.to_bits() {
             return;
         }

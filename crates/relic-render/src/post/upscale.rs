@@ -8,6 +8,20 @@
 
 use super::EffectComposer;
 
+/// Smallest render scale: a quarter of the output size on each axis.
+pub(crate) const MIN_RENDER_SCALE: f32 = 0.25;
+
+/// `scale` clamped to [`MIN_RENDER_SCALE`]`..=1.0`; a scale that is not a finite number means
+/// `1.0`.
+#[must_use]
+pub(crate) fn sanitize_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_RENDER_SCALE, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// `extent` scaled by `scale`, rounded, and never below one pixel.
 #[must_use]
 pub(crate) fn scaled_extent(extent: u32, scale: f32) -> u32 {
@@ -16,23 +30,19 @@ pub(crate) fn scaled_extent(extent: u32, scale: f32) -> u32 {
 
 impl EffectComposer {
     /// Smallest [`Self::render_scale`]: a quarter of the output size on each axis.
-    pub const MIN_RENDER_SCALE: f32 = 0.25;
+    pub const MIN_RENDER_SCALE: f32 = MIN_RENDER_SCALE;
 
     /// Renders the scene at `scale` times the output size on each axis while TAA upscales
     /// ([`super::TaaConfig::upscale`]), clamped to [`Self::MIN_RENDER_SCALE`]`..=1.0` (a
     /// non-finite `scale` means `1.0`). The resolve then reconstructs the output size from the
-    /// jittered frames, and materials sample their textures with a mip bias of `log2(scale)` so
-    /// they stay as sharp as at full resolution.
+    /// jittered frames, and mesh materials (standard, skinned, VAT) sample their textures with a
+    /// mip bias of `log2(scale)` so they stay as sharp as at full resolution.
     ///
     /// Without upscaling the scene renders at the output size whatever the scale. Takes effect
     /// at the next [`Self::ensure_output_size`] (which [`crate::Renderer::encode_with_composer`]
     /// calls every frame); a new internal size drops the TAA history.
     pub fn set_render_scale(&mut self, scale: f32) {
-        self.render_scale = if scale.is_finite() {
-            scale.clamp(Self::MIN_RENDER_SCALE, 1.0)
-        } else {
-            1.0
-        };
+        self.render_scale = sanitize_render_scale(scale);
     }
 
     /// The render scale set with [`Self::set_render_scale`] (`1.0` by default).
@@ -80,9 +90,9 @@ impl EffectComposer {
         self.config.taa.upscales() && self.hdr_size() != self.output_size
     }
 
-    /// Mip bias that materials sample their textures with: `log2` of the render scale while
-    /// TAA upscales, so the textures of the low-resolution frames are as sharp as at the output
-    /// resolution, and `0` otherwise.
+    /// Mip bias that mesh materials (standard, skinned, VAT) sample their textures with: `log2`
+    /// of the render scale while TAA upscales, so the textures of the low-resolution frames are
+    /// as sharp as at the output resolution, and `0` otherwise.
     #[must_use]
     pub fn texture_lod_bias(&self) -> f32 {
         if self.taa_upscaling() {

@@ -63,7 +63,7 @@ pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
 pub use taa::{MAX_TAA_SAMPLES, TaaConfig};
 pub(crate) use taa_velocity::TaaPrevInstance;
-pub(crate) use upscale::scaled_extent;
+pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use composite::CompositeUniforms;
 use film::FILM_WGSL;
