@@ -35,8 +35,9 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   history, plus a velocity prepass that redraws the meshes that moved, in frames where any did.
   It converges over one pass through its jitter sequence (16 frames by default) and then rests:
   hosts that keep drawing while `EffectComposer::taa_settling()` is `true` stop once it is
-  `false`, a redraw with nothing changed keeps it `false`, and motion or a content edit starts
-  one more pass. `ViewportPool::settle_slot_taa` converges a viewport before a single-frame
+  `false`, a redraw with nothing changed keeps it `false`, and motion or an edit to what the
+  renderer draws starts one more pass (ARCHITECTURE.md lists what is compared). Call
+  `note_taa_content_changed` when what custom draws, splats or compute particles draw changes. `ViewportPool::settle_slot_taa` converges a viewport before a single-frame
   capture, and `reset_taa_history` drops the history on a cut the camera check cannot see, such
   as a scene switch. Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry
   and custom shaders are reprojected by camera motion only, so their own motion relies on

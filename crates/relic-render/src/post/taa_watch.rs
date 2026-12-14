@@ -1,7 +1,9 @@
-//! What temporal anti-aliasing needs to know about a scene beyond motion vectors: whether its
-//! content changed since the last frame in a way that reprojection cannot follow (scene time,
-//! morph weights, lights), and whether it holds geometry that animates without motion vectors
-//! (skinned and VAT meshes).
+//! What temporal anti-aliasing needs to know about a scene beyond its draws: whether its
+//! scene-wide state changed since the last frame (scene time, morph weights, lights, fog,
+//! background, environment, irradiance volume, box bevel), and whether it holds geometry that
+//! animates without motion vectors (skinned and VAT meshes). Changes to what is drawn (meshes,
+//! materials, textures, instances, sprites, lines, points, ribbons) are compared by the
+//! renderer's content signature instead.
 
 use relic_core::{
     AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, RectAreaLight, Scene,
@@ -33,7 +35,7 @@ pub(super) fn clip_params(changing: bool, unvectored: bool) -> [f32; 4] {
 /// What [`SceneWatch::observe`] found in one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SceneChange {
-    /// The scene time, a morph weight or a light changed since the last frame.
+    /// The scene-wide state changed since the last frame.
     pub(super) changed: bool,
     /// The scene has skinned or VAT meshes, which animate without motion vectors.
     pub(super) unvectored: bool,
@@ -48,6 +50,11 @@ pub(super) struct SceneWatch {
     morphs: u64,
     background: [u32; 3],
     environment_intensity: u32,
+    box_bevel: u32,
+    /// Map content id and the bits of the scalar fields of [`Scene::environment`].
+    environment: Option<(u64, [u32; 4], bool)>,
+    /// Content id and intensity of [`Scene::irradiance_volume`].
+    irradiance: Option<(u64, u32)>,
     ambient: Option<AmbientLight>,
     hemisphere: Option<HemisphereLight>,
     directional: Option<DirectionalLight>,
@@ -83,14 +90,33 @@ impl SceneWatch {
 
     /// Compares `scene` with the last observed frame.
     pub(super) fn observe(&mut self, scene: &Scene) -> SceneChange {
+        let fold = |hash: u64, generation: u64| {
+            hash.wrapping_mul(0x0100_0000_01b3).wrapping_add(generation)
+        };
         let morphs = scene
             .meshes()
             .iter()
             .filter(|entry| entry.has_active_morphs())
-            .fold(0_u64, |hash, entry| {
-                hash.wrapping_mul(0x0100_0000_01b3)
-                    .wrapping_add(entry.morph_generation)
-            });
+            .map(|entry| entry.morph_generation)
+            .chain(scene.skinned_meshes().iter().map(|e| e.morph_generation))
+            .fold(0_u64, fold);
+        let environment = scene.environment.as_ref().map(|env| {
+            let scalars = [
+                env.intensity,
+                env.rotation_yaw,
+                env.background_blur,
+                env.background_intensity,
+            ];
+            (
+                env.map.content_id(),
+                scalars.map(f32::to_bits),
+                env.render_skybox,
+            )
+        });
+        let irradiance = scene
+            .irradiance_volume
+            .as_ref()
+            .map(|volume| (volume.content_id(), volume.intensity.to_bits()));
         let mut changed = false;
         changed |= update(&mut self.time, scene.time.to_bits());
         changed |= update(&mut self.morphs, morphs);
@@ -99,6 +125,9 @@ impl SceneWatch {
             &mut self.environment_intensity,
             scene.environment_intensity.to_bits(),
         );
+        changed |= update(&mut self.box_bevel, scene.box_bevel.to_bits());
+        changed |= update(&mut self.environment, environment);
+        changed |= update(&mut self.irradiance, irradiance);
         changed |= update(&mut self.ambient, Some(scene.ambient_light));
         changed |= update(&mut self.hemisphere, scene.hemisphere_light);
         changed |= update(&mut self.directional, Some(scene.directional_light));

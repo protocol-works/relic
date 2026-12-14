@@ -14,7 +14,9 @@ use super::stage::{
     StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
     sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
-use super::taa::{TaaConfig, TaaHistory, is_camera_cut, reprojection_matrix, taa_jitter_ndc};
+use super::taa::{
+    TaaChange, TaaConfig, TaaHistory, is_camera_cut, reprojection_matrix, taa_jitter_ndc,
+};
 use super::taa_velocity::{TaaVelocityPipeline, VELOCITY_FORMAT};
 use super::taa_watch::{SceneChange, SceneWatch, clip_params};
 use super::taa_wgsl::TAA_RESOLVE_WGSL;
@@ -138,9 +140,13 @@ pub(super) struct TaaStage {
     prev_camera: Option<Camera>,
     /// Whether an instanced mesh moved this frame.
     objects_moved: bool,
-    /// Whether the renderer saw content change this frame that motion vectors do not carry (a
-    /// material edit, an `InstancedMesh` or `BatchedMesh` update, a mesh added or removed).
+    /// Whether the renderer saw this frame's draws change in a way motion vectors do not carry:
+    /// its content signature (every draw's pipeline, material textures and per-instance data
+    /// apart from velocity-tracked opaque placements) differs from the last frame under the same
+    /// camera, or an `InstancedMesh` / `BatchedMesh` was rewritten.
     content_changed: bool,
+    /// Set by [`EffectComposer::note_taa_content_changed`] for what the renderer cannot see.
+    external_change: bool,
     /// Whether the velocity prepass ran this frame.
     stamped: bool,
     /// Scene-level changes since the last frame.
@@ -161,6 +167,7 @@ impl TaaStage {
             prev_camera: None,
             objects_moved: false,
             content_changed: false,
+            external_change: false,
             stamped: false,
             watch: SceneWatch::default(),
             scene: SceneChange::default(),
@@ -242,13 +249,23 @@ impl TaaStage {
         self.check_continuity(&camera, samples);
         let view_proj = camera.view_proj();
         let prev_view_proj = self.prev_camera.map_or(view_proj, |c| c.view_proj());
-        let changing = !matrices_close(prev_view_proj, view_proj)
-            || std::mem::take(&mut self.objects_moved)
-            || std::mem::take(&mut self.content_changed)
-            || self.scene.changed;
-        let blend = self.history.advance(samples, changing);
+        let moved =
+            !matrices_close(prev_view_proj, view_proj) | std::mem::take(&mut self.objects_moved);
+        let content = std::mem::take(&mut self.content_changed)
+            | std::mem::take(&mut self.external_change)
+            | self.scene.changed;
+        let change = match (content, moved) {
+            (true, _) => TaaChange::Content,
+            (false, true) => TaaChange::Motion,
+            (false, false) => TaaChange::None,
+        };
+        let blend = self.history.advance(samples, change);
         let stamped = std::mem::take(&mut self.stamped);
         self.prev_camera = Some(camera);
+        if blend.hold {
+            // The output still holds the converged image this frame would only disturb.
+            return;
+        }
         let (Some(pipe), Some(t), Some(bind_group)) =
             (&self.pipeline, &self.targets, &self.bind_group)
         else {
@@ -264,7 +281,7 @@ impl TaaStage {
                 if stamped { 1.0 } else { 0.0 },
                 if blend.reset { 1.0 } else { 0.0 },
             ],
-            clip: clip_params(changing, self.scene.unvectored),
+            clip: clip_params(change != TaaChange::None, self.scene.unvectored),
         };
         cx.queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
@@ -294,6 +311,7 @@ impl TaaStage {
         self.prev_camera = None;
         self.objects_moved = false;
         self.content_changed = false;
+        self.external_change = false;
         self.stamped = false;
         self.watch.reset();
         self.scene = SceneChange::default();
@@ -377,7 +395,21 @@ impl EffectComposer {
                 .lazy
                 .taa
                 .as_ref()
-                .is_some_and(|s| s.has_attachments() && s.history.converged())
+                .is_some_and(|s| s.has_attachments() && s.history.converged() && !s.external_change)
+    }
+
+    /// Tells TAA that the next frame's image differs from the last for a reason the renderer
+    /// cannot see, so its history is stale: what custom draws
+    /// ([`crate::Renderer::encode_with_composer_and_custom_draws`]), splats or compute particles
+    /// draw, or GPU resources changed behind the scene's back. TAA then clips its history as
+    /// under motion and, once such changes stop, accumulates a fresh pass, and
+    /// [`Self::taa_settling`] turns `true` until it has. Edits to what the scene describes are
+    /// detected without this call (ARCHITECTURE.md lists what is compared), except that an edit
+    /// in a frame where the camera also moves counts as motion. Does nothing while TAA is off.
+    pub fn note_taa_content_changed(&mut self) {
+        if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
+            stage.external_change = true;
+        }
     }
 
     /// Drops the TAA history, so the next frame starts accumulating from scratch. Call it on a
@@ -397,10 +429,11 @@ impl EffectComposer {
         self.lazy.taa.as_ref().is_some_and(|s| s.has_attachments())
     }
 
-    /// Records whether an instanced mesh moved this frame and whether other content changed (a
-    /// material edit, an instanced or batched mesh update) and, if a mesh moved, readies the
-    /// velocity prepass for the jittered `camera` the scene was drawn with. Returns `true` when the renderer should
-    /// stamp moved meshes with [`Self::taa_velocity_pipeline`] into [`Self::begin_taa_velocity`].
+    /// Records whether a mesh with motion vectors moved this frame and whether the renderer saw
+    /// a content change (see `TaaStage::content_changed`) and, if a mesh moved, readies the
+    /// velocity prepass for the jittered `camera` the scene was drawn with. Returns `true` when
+    /// the renderer should stamp moved meshes with [`Self::taa_velocity_pipeline`] into
+    /// [`Self::begin_taa_velocity`].
     pub(crate) fn prepare_taa_velocity(
         &mut self,
         device: &wgpu::Device,
@@ -428,9 +461,9 @@ impl EffectComposer {
         true
     }
 
-    /// Compares `scene` with the last frame for changes the velocity prepass does not capture
-    /// (scene time, morph weights, lights) and notes whether it holds skinned or VAT meshes; TAA
-    /// then reopens accumulation or clips its history as under motion.
+    /// Compares `scene`'s scene-wide state with the last frame (see `SceneWatch`) and notes
+    /// whether it holds skinned or VAT meshes; TAA then treats a difference as a content change
+    /// and clips its history as under motion while such meshes are present.
     pub(crate) fn note_taa_scene(&mut self, scene: &Scene) {
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return;

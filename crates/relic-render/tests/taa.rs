@@ -6,220 +6,12 @@
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
 use relic_core::glam::{Mat4, Quat, Vec3};
-use relic_core::{
-    BoxGeometry, Camera, InstancedMesh, Mesh, NodeId, PerspectiveCamera, Scene, StandardMaterial,
-};
-use relic_render::{
-    EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, RenderStats, Renderer,
-    SmaaConfig, TaaConfig, TargetFormats, ToneMapping, ViewportPool,
-};
+use relic_core::{BoxGeometry, InstancedMesh, Mesh, NodeId, Scene, StandardMaterial};
+use relic_render::{PostProcessConfig, RenderStats, SmaaConfig, TaaConfig, ViewportPool};
 
-const W: u32 = 192;
-const H: u32 = 128;
-/// Supersampling factor of the reference image, per axis.
-const SS: u32 = 8;
+mod taa_support;
 
-fn gpu() -> Option<GpuContext> {
-    match GpuContext::headless() {
-        Ok(gpu) => Some(gpu),
-        Err(e) => {
-            eprintln!("skipping GPU test: {e}");
-            None
-        }
-    }
-}
-
-/// No AA, no tone curve: displayed values are the linear HDR values, so averages compare.
-fn bare() -> PostProcessConfig {
-    PostProcessConfig::new()
-        .without_ssao()
-        .without_bloom()
-        .without_fxaa()
-        .with_tone_mapping(ToneMapping::None)
-}
-
-fn taa() -> PostProcessConfig {
-    bare().with_taa(TaaConfig::new())
-}
-
-/// A frame in linear `[0, 1]` RGB.
-struct Frame {
-    width: u32,
-    rgb: Vec<[f32; 3]>,
-}
-
-fn srgb_to_linear(c: u8) -> f32 {
-    let c = f32::from(c) / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-impl Frame {
-    fn from_rgba(width: u32, rgba: &[u8]) -> Self {
-        let rgb = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| [p[0], p[1], p[2]].map(srgb_to_linear))
-            .collect();
-        Self { width, rgb }
-    }
-
-    fn luma(&self, x: u32, y: u32) -> f32 {
-        let [r, g, b] = self.rgb[(y * self.width + x) as usize];
-        0.2126 * r + 0.7152 * g + 0.0722 * b
-    }
-
-    /// Box-filters `factor × factor` blocks: the supersampled reference.
-    fn downsample(&self, factor: u32) -> Self {
-        let width = self.width / factor;
-        let height = self.rgb.len() as u32 / self.width / factor;
-        let mut rgb = vec![[0.0; 3]; (width * height) as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let mut sum = [0.0; 3];
-                for sy in 0..factor {
-                    for sx in 0..factor {
-                        let p =
-                            self.rgb[((y * factor + sy) * self.width + x * factor + sx) as usize];
-                        for c in 0..3 {
-                            sum[c] += p[c];
-                        }
-                    }
-                }
-                rgb[(y * width + x) as usize] = sum.map(|s| s / (factor * factor) as f32);
-            }
-        }
-        Self { width, rgb }
-    }
-
-    /// Mean absolute luma difference to `other`.
-    fn error(&self, other: &Frame) -> f32 {
-        let n = self.rgb.len() as u32;
-        (0..n)
-            .map(|i| {
-                (self.luma(i % self.width, i / self.width)
-                    - other.luma(i % self.width, i / self.width))
-                .abs()
-            })
-            .sum::<f32>()
-            / n as f32
-    }
-
-    /// Sum of luma over the frame.
-    fn energy(&self) -> f32 {
-        let n = self.rgb.len() as u32;
-        (0..n)
-            .map(|i| self.luma(i % self.width, i / self.width))
-            .sum()
-    }
-
-    /// Largest absolute luma difference to `other`.
-    fn max_error(&self, other: &Frame) -> f32 {
-        let n = self.rgb.len() as u32;
-        (0..n)
-            .map(|i| {
-                (self.luma(i % self.width, i / self.width)
-                    - other.luma(i % self.width, i / self.width))
-                .abs()
-            })
-            .fold(0.0, f32::max)
-    }
-}
-
-struct Rig<'a> {
-    gpu: &'a GpuContext,
-    renderer: Renderer,
-    composer: EffectComposer,
-    output: OffscreenTarget,
-}
-
-impl<'a> Rig<'a> {
-    fn new(gpu: &'a GpuContext, width: u32, height: u32, samples: u32) -> Self {
-        let output = OffscreenTarget::new(
-            &gpu.device,
-            width,
-            height,
-            TargetFormats {
-                samples: 1,
-                ..TargetFormats::default()
-            },
-        );
-        Self {
-            gpu,
-            renderer: Renderer::new(&gpu.device, TargetFormats::default()),
-            composer: EffectComposer::with_config(&gpu.device, width, height, samples, bare()),
-            output,
-        }
-    }
-
-    fn render(&mut self, scene: &Scene, camera: &Camera, config: PostProcessConfig) -> Frame {
-        self.composer.set_config(config);
-        self.renderer.render_with_composer(
-            &mut self.composer,
-            &self.gpu.device,
-            &self.gpu.queue,
-            scene,
-            camera,
-            &self.output,
-        );
-        let rgba = self
-            .output
-            .read_rgba(&self.gpu.device, &self.gpu.queue)
-            .expect("readback");
-        Frame::from_rgba(self.output.width(), &rgba)
-    }
-
-    /// Renders until TAA stops asking for frames, returning the image and the frame count.
-    fn converge(
-        &mut self,
-        scene: &Scene,
-        camera: &Camera,
-        config: PostProcessConfig,
-    ) -> (Frame, u32) {
-        let mut frames = 1;
-        let mut frame = self.render(scene, camera, config);
-        while self.composer.taa_settling() {
-            assert!(frames < 200, "TAA never converged");
-            frame = self.render(scene, camera, config);
-            frames += 1;
-        }
-        (frame, frames)
-    }
-}
-
-fn camera() -> Camera {
-    PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 30.0)
-        .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
-        .into_camera()
-}
-
-/// Thin, slightly rotated emissive wires and a tilted slab on black: sub-pixel features and
-/// long stair-stepped edges. Their glow stays below display white, so the mean of displayed
-/// samples (the supersampled reference) is also the mean of the HDR values TAA accumulates.
-fn wires() -> Scene {
-    let mut scene = Scene::new().with_background(0x000000);
-    let white = StandardMaterial::emissive_hex(0xffffff, 0.3);
-    for i in 0..7 {
-        let x = -1.6 + i as f32 * 0.5;
-        // Wire widths fall from about one pixel to a third of one.
-        let width = 0.025 - i as f32 * 0.0025;
-        scene.add_mesh(
-            Mesh::new(BoxGeometry::new(width, 2.4, 0.02), white)
-                .with_xyz(x, 0.0, 0.0)
-                .with_rotation(Quat::from_rotation_z(0.06 + i as f32 * 0.05)),
-        );
-    }
-    scene.add_mesh(
-        Mesh::new(BoxGeometry::new(1.2, 0.6, 0.05), white)
-            .with_xyz(0.9, -0.9, 0.0)
-            .with_rotation(Quat::from_rotation_z(0.21)),
-    );
-    scene
-}
+use taa_support::*;
 
 #[test]
 fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
@@ -315,10 +107,10 @@ fn taa_converges_then_rests_through_redraws_until_the_content_changes() {
         "a redraw with nothing changed stays converged"
     );
     let shift = redraw.max_error(&converged);
-    // One new sample at weight 1/8 moves a pixel by at most an eighth of the scene's contrast.
-    assert!(shift < 0.12, "redraw shifted a pixel by {shift}");
+    assert_eq!(shift, 0.0, "a redraw holds the converged image");
 
-    // A content change reopens accumulation, keeping the history, for one more pass.
+    // A content change reopens accumulation: one frame to see that it stopped, then a fresh
+    // pass through the sequence.
     scene.directional_light.intensity *= 2.0;
     rig.render(&scene, &cam, config);
     assert!(
@@ -326,7 +118,7 @@ fn taa_converges_then_rests_through_redraws_until_the_content_changes() {
         "a light edit reopens accumulation"
     );
     let (_, frames) = rig.converge(&scene, &cam, config);
-    assert_eq!(frames, 8, "one more pass through the sequence");
+    assert_eq!(frames, 1 + 8, "one quiet frame, then one more pass");
     scene.directional_light.intensity /= 2.0;
 
     // Same inputs, same pixels: a second composer replays the identical sequence.

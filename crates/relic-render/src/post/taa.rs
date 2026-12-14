@@ -193,6 +193,33 @@ pub(crate) enum TaaPhase {
         /// Frames blended into the history since it was last emptied.
         age: u32,
     },
+    /// The scene's content changed in the last frame. The history is still reprojected and
+    /// clipped while the change goes on, so the image stays anti-aliased, but it will not be
+    /// kept: see [`Self::Restarting`].
+    Changed {
+        /// Frames blended into the history since it was last emptied.
+        age: u32,
+    },
+    /// The first frame without a change after [`Self::Changed`] has been drawn, and the next
+    /// frame starts the running average over at jitter sample `0`. The pass that follows is the
+    /// same as a fresh one, so nothing of the content before the change survives it.
+    Restarting {
+        /// Frames blended into the history since it was last emptied.
+        age: u32,
+    },
+}
+
+/// What changed in one frame, as far as [`TaaHistory`] is concerned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TaaChange {
+    /// Nothing moved or changed.
+    #[default]
+    None,
+    /// The camera or an object with motion vectors moved: the history reprojects it.
+    Motion,
+    /// Content changed that motion vectors do not carry (a material, light, texture or
+    /// environment edit, a mesh added or removed, unvectored motion): the history is stale.
+    Content,
 }
 
 /// What one accumulated frame does with the history, from [`TaaHistory::advance`].
@@ -200,6 +227,9 @@ pub(crate) enum TaaPhase {
 pub(crate) struct TaaBlend {
     /// `true` when the history is discarded and the frame is taken as is.
     pub(crate) reset: bool,
+    /// `true` when the history has converged and nothing changed: the converged image stands
+    /// as it is, and the frame is not blended in.
+    pub(crate) hold: bool,
     /// Blend weight of the current frame where nothing moves (`1.0` on a reset).
     pub(crate) weight: f32,
 }
@@ -209,9 +239,13 @@ pub(crate) struct TaaBlend {
 ///
 /// After a reset the weights form a running average, so one still pass through the sequence
 /// yields its exact mean; after that the weight stays at `1 / samples`. A redraw after
-/// convergence in which nothing changed blends one more sample at that weight and stays
-/// converged, so a host that redraws for other reasons (its UI, say) does not draw extra frames.
-/// Motion or a change of the scene's content reopens accumulation and keeps the history.
+/// convergence in which nothing changed holds the converged image as it is
+/// ([`TaaBlend::hold`]) and stays converged, so a host that redraws for other reasons (its UI,
+/// say) neither draws extra frames nor sees the image shift.
+/// Motion reopens accumulation and keeps the history, which reprojection follows. A content
+/// change ([`TaaChange::Content`]) keeps the history only while the change goes on; once it has
+/// stopped for a frame, accumulation starts over from jitter sample `0`, so the pass that follows
+/// converges to exactly the image a fresh one would.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TaaHistory {
     phase: TaaPhase,
@@ -243,26 +277,38 @@ impl TaaHistory {
         matches!(self.phase, TaaPhase::Converged { .. })
     }
 
-    /// Records one rendered frame of a `samples`-long sequence and returns how to blend it.
-    /// `changing` is `true` when the camera or an object moved or the scene's content changed
-    /// this frame.
-    pub(crate) fn advance(&mut self, samples: u32, changing: bool) -> TaaBlend {
+    /// Records one rendered frame of a `samples`-long sequence in which `change` happened and
+    /// returns how to blend it.
+    pub(crate) fn advance(&mut self, samples: u32, change: TaaChange) -> TaaBlend {
+        use TaaPhase::{Accumulating, Changed, Converged, Empty, Restarting};
         let samples = samples.max(1);
+        let quiet = change == TaaChange::None;
+        let hold = self.converged() && quiet;
         let (age, still) = match self.phase {
-            TaaPhase::Empty => (0, 0),
-            TaaPhase::Accumulating { age, still } => (age, still),
-            TaaPhase::Converged { age } => (age, samples),
+            Restarting { .. } if quiet => (0, 0),
+            Empty => (0, 0),
+            Accumulating { age, still } => (age, still),
+            Converged { age } => (age, samples),
+            Changed { age } | Restarting { age } => (age, 0),
         };
         let age = age.saturating_add(1);
-        let still = if changing { 0 } else { still.saturating_add(1) };
-        self.phase = if still >= samples {
-            TaaPhase::Converged { age }
-        } else {
-            TaaPhase::Accumulating { age, still }
+        let still = if quiet { still.saturating_add(1) } else { 0 };
+        let pending = matches!(self.phase, Changed { .. } | Restarting { .. });
+        self.phase = match change {
+            TaaChange::Content => Changed { age },
+            TaaChange::Motion if pending => Changed { age },
+            TaaChange::None if matches!(self.phase, Changed { .. }) => Restarting { age },
+            _ if still >= samples => Converged { age },
+            _ => Accumulating { age, still },
         };
-        self.sequence = (self.sequence + 1) % samples;
+        self.sequence = if matches!(self.phase, Restarting { .. }) {
+            0
+        } else {
+            (self.sequence + 1) % samples
+        };
         TaaBlend {
             reset: age == 1,
+            hold,
             weight: (1.0 / age as f32).max(1.0 / samples as f32),
         }
     }
@@ -398,12 +444,12 @@ mod tests {
     fn still_frames_average_one_full_sequence_then_converge() {
         let mut history = TaaHistory::default();
         assert_eq!(history.jitter_index(), 0);
-        let first = history.advance(8, false);
+        let first = history.advance(8, TaaChange::None);
         assert!(first.reset);
         assert_eq!(first.weight, 1.0);
         for n in 2..=8 {
             assert!(!history.converged());
-            let blend = history.advance(8, false);
+            let blend = history.advance(8, TaaChange::None);
             assert!(!blend.reset);
             assert!((blend.weight - 1.0 / n as f32).abs() < 1e-6, "running mean");
         }
@@ -416,36 +462,35 @@ mod tests {
     fn motion_holds_accumulation_open_a_still_redraw_stays_converged_and_a_change_reopens_it() {
         let mut history = TaaHistory::default();
         for _ in 0..20 {
-            history.advance(8, true);
+            history.advance(8, TaaChange::Motion);
         }
         assert!(!history.converged(), "moving content never converges");
         for _ in 0..7 {
-            history.advance(8, false);
+            history.advance(8, TaaChange::None);
         }
         assert!(!history.converged());
-        history.advance(8, false);
+        history.advance(8, TaaChange::None);
         assert!(history.converged());
-        // A redraw at rest blends one more sample at the low weight and stays converged.
-        let blend = history.advance(8, false);
-        assert!(!blend.reset);
-        assert_eq!(blend.weight, 1.0 / 8.0);
+        // A redraw at rest holds the converged image and stays converged.
+        let blend = history.advance(8, TaaChange::None);
+        assert!(blend.hold && !blend.reset);
         assert_eq!(history.phase(), TaaPhase::Converged { age: 29 });
-        // A change reopens accumulation, keeping the history, for one more still pass.
-        let blend = history.advance(8, true);
+        // Motion reopens accumulation, keeping the history, for one more still pass.
+        let blend = history.advance(8, TaaChange::Motion);
         assert!(!blend.reset);
         assert_eq!(
             history.phase(),
             TaaPhase::Accumulating { age: 30, still: 0 }
         );
         for _ in 0..7 {
-            history.advance(8, false);
+            history.advance(8, TaaChange::None);
         }
         assert!(!history.converged());
-        history.advance(8, false);
+        history.advance(8, TaaChange::None);
         assert!(history.converged());
         history.reset();
         assert_eq!(history.phase(), TaaPhase::Empty);
-        assert!(history.advance(8, false).reset);
+        assert!(history.advance(8, TaaChange::None).reset);
     }
 
     #[test]
@@ -459,5 +504,39 @@ mod tests {
             1.0 - 0.98
         );
         assert_eq!(TaaConfig::new().with_feedback(-1.0).motion_weight(), 1.0);
+    }
+
+    #[test]
+    fn a_content_change_keeps_the_history_while_it_lasts_then_restarts_the_average() {
+        let mut history = TaaHistory::default();
+        for _ in 0..8 {
+            history.advance(8, TaaChange::None);
+        }
+        assert!(history.converged());
+        // An edit, and the camera still moving after it: the history is reprojected and kept.
+        for change in [TaaChange::Content, TaaChange::Motion, TaaChange::Content] {
+            let blend = history.advance(8, change);
+            assert!(!blend.reset);
+            assert!(!history.converged());
+            assert!(matches!(history.phase(), TaaPhase::Changed { .. }));
+        }
+        // The first quiet frame is still blended, and points the jitter back at sample 0 ...
+        let blend = history.advance(8, TaaChange::None);
+        assert!(!blend.reset);
+        assert!(matches!(history.phase(), TaaPhase::Restarting { .. }));
+        assert_eq!(history.jitter_index(), 0);
+        // ... where the next quiet frame starts a fresh running average, as after a reset.
+        let mut fresh = TaaHistory::default();
+        for n in 1..=8 {
+            assert!(!history.converged());
+            let blend = history.advance(8, TaaChange::None);
+            assert_eq!(
+                blend,
+                fresh.advance(8, TaaChange::None),
+                "frame {n} as a fresh pass"
+            );
+            assert_eq!(history.jitter_index(), fresh.jitter_index());
+        }
+        assert!(history.converged(), "one fresh pass");
     }
 }

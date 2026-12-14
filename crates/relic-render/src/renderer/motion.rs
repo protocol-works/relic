@@ -1,17 +1,20 @@
 //! Previous-frame placements of opaque instanced meshes for the temporal anti-aliasing velocity
 //! prepass, and the prepass itself.
 //!
-//! While TAA is on, every opaque instanced mesh drawn in the main view records where its node was
-//! last frame. When any of them moved, the previous placements are uploaded beside each batch's
+//! While TAA is on, every opaque mesh drawn in the main view records where its node was last
+//! frame. When any of them moved, the previous placements are uploaded beside each batch's
 //! instance buffer and the instances that moved are redrawn into the composer's velocity target.
-//! A mesh whose material changed, a mesh added or removed, and an updated `InstancedMesh` or
-//! `BatchedMesh` are reported as content changes instead, which motion vectors do not carry.
-//! Nothing is recorded or allocated while TAA is off.
+//! Everything else that changes between frames (materials, textures, meshes added or removed,
+//! transparent meshes, `InstancedMesh` and `BatchedMesh` updates) is a content change, which
+//! motion vectors do not carry: the content signature (`taa_signature`) and `sync_instanced`
+//! report it. Nothing is recorded or allocated while TAA is off.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use relic_core::{Camera, NodeId};
+
+use super::taa_signature::ContentSignature;
 
 use super::Renderer;
 use super::geo_key::GeoKey;
@@ -39,8 +42,10 @@ pub(super) struct MotionHistory {
     batches: HashMap<GeoKey, BatchMotion>,
     /// Whether any mesh drawn this view moved since the last frame.
     moved: bool,
-    /// Whether anything changed this frame that motion vectors do not carry.
+    /// Whether an `InstancedMesh` or `BatchedMesh` was rewritten this frame.
     changed: bool,
+    /// What the main view drew, to compare with the last frame.
+    pub(super) signature: ContentSignature,
 }
 
 /// Runs of consecutive indices in `sorted` that fall inside `range`.
@@ -85,6 +90,7 @@ impl MotionHistory {
         }
         self.cur.clear();
         self.moved = false;
+        self.signature.begin_view();
         for batch in self.batches.values_mut() {
             batch.prev.clear();
             batch.moved.clear();
@@ -92,19 +98,24 @@ impl MotionHistory {
         }
     }
 
+    /// Whether TAA is on, so motion and content are being tracked.
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Notes a change that motion vectors do not carry, such as an updated `InstancedMesh`.
     pub(super) fn note_change(&mut self) {
         self.changed |= self.enabled;
     }
 
-    /// Whether this frame moved a mesh, and whether it changed content in another way.
-    fn frame_changes(&self) -> (bool, bool) {
+    /// Whether this frame, drawn from the unjittered `view_proj`, moved a mesh, and whether it
+    /// changed content in another way. Call it once per frame, after the main view.
+    fn frame_changes(&mut self, view_proj: glam::Mat4) -> (bool, bool) {
         if !self.enabled {
             return (false, false);
         }
-        // A mesh appeared or disappeared, unless this is the first frame.
-        let added_or_removed = !self.prev.is_empty() && self.cur.len() != self.prev.len();
-        (self.moved, self.changed || added_or_removed)
+        let content = self.signature.changed(view_proj);
+        (self.moved, self.changed || content)
     }
 
     /// Records that instance `index` of batch `key` draws `node` with `instance` this frame.
@@ -120,25 +131,19 @@ impl MotionHistory {
         }
         let cur = TaaPrevInstance::of(instance);
         let (prev, moved) = match self.prev.get(&node) {
+            // Only the placement counts: the content signature sees every other edit.
             Some(last) => {
-                // Last frame's instance moved to this frame's placement: it differs from last
-                // frame only if the mesh moved, and from this frame only if anything else (a
-                // material, emissive or fog edit) changed.
-                let [x, y, z, _] = instance.pos_emissive;
-                let [sx, sy, sz, _] = instance.scale_fog;
-                let placed_here = InstanceData {
-                    pos_emissive: [x, y, z, last.pos_emissive[3]],
-                    scale_fog: [sx, sy, sz, last.scale_fog[3]],
-                    rotation: instance.rotation,
-                    ..*last
+                let placement = |i: &InstanceData| {
+                    let [x, y, z, _] = i.pos_emissive;
+                    let [sx, sy, sz, _] = i.scale_fog;
+                    ([x, y, z, sx, sy, sz], i.rotation)
                 };
-                self.changed |= placed_here != *instance;
-                (TaaPrevInstance::of(last), placed_here != *last)
+                (
+                    TaaPrevInstance::of(last),
+                    placement(last) != placement(instance),
+                )
             }
-            None => {
-                self.changed |= !self.prev.is_empty();
-                (cur, false)
-            }
+            None => (cur, false),
         };
         self.moved |= moved;
         self.cur.insert(node, *instance);
@@ -196,7 +201,9 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         camera: &Camera,
     ) {
-        let (moved, changed) = self.motion.frame_changes();
+        self.fold_content_signature();
+        let unjittered = camera.with_jitter(glam::Vec2::ZERO).view_proj();
+        let (moved, changed) = self.motion.frame_changes(unjittered);
         if !composer.prepare_taa_velocity(device, queue, camera, moved, changed) {
             return;
         }
@@ -278,39 +285,21 @@ mod tests {
     }
 
     #[test]
-    fn only_moved_instances_are_redrawn_and_material_edits_are_changes_not_motion() {
+    fn only_moved_instances_are_redrawn_and_only_their_placement_is_motion() {
         let mut graph = relic_core::SceneGraph::new();
         let nodes: Vec<_> = (0..5)
             .map(|i| graph.add_root(format!("n{i}"), relic_core::Transform::default()))
             .collect();
         let key = GeoKey::Box;
+        let here = glam::Mat4::IDENTITY;
         let mut motion = MotionHistory::default();
         motion.begin_frame(true);
         motion.begin_view();
         for (i, &node) in nodes.iter().enumerate() {
             motion.record(key, i as u32, node, &instance_at(i as f32));
         }
-        assert_eq!(motion.frame_changes(), (false, false), "first sight");
+        assert_eq!(motion.frame_changes(here), (false, false), "first sight");
 
-        motion.begin_frame(true);
-        motion.begin_view();
-        for (i, &node) in nodes.iter().enumerate() {
-            let x = if i == 1 || i == 2 || i == 4 {
-                9.0
-            } else {
-                i as f32
-            };
-            motion.record(key, i as u32, node, &instance_at(x));
-        }
-        assert_eq!(motion.frame_changes(), (true, false));
-        assert_eq!(motion.batches[&key].moved, [1, 2, 4]);
-        let runs: Vec<_> = runs_within(&motion.batches[&key].moved, 0..5).collect();
-        assert_eq!(runs, [1..3, 4..5], "one draw per run of moved instances");
-        let runs: Vec<_> = runs_within(&motion.batches[&key].moved, 2..4).collect();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0], 2..3, "clipped to the draw's range");
-
-        // Same places, new colour: a change, no motion.
         motion.begin_frame(true);
         motion.begin_view();
         for (i, &node) in nodes.iter().enumerate() {
@@ -325,24 +314,33 @@ mod tests {
             }
             motion.record(key, i as u32, node, &instance);
         }
-        assert_eq!(motion.frame_changes(), (false, true));
-
-        // A mesh gone is a change too.
-        motion.begin_frame(true);
-        motion.begin_view();
-        motion.record(key, 0, nodes[0], &instance_at(0.0));
-        assert_eq!(motion.frame_changes(), (false, true));
+        assert_eq!(
+            motion.frame_changes(here),
+            (true, false),
+            "a recolour is left to the content signature"
+        );
+        assert_eq!(motion.batches[&key].moved, [1, 2, 4]);
+        let runs: Vec<_> = runs_within(&motion.batches[&key].moved, 0..5).collect();
+        assert_eq!(runs, [1..3, 4..5], "one draw per run of moved instances");
+        let runs: Vec<_> = runs_within(&motion.batches[&key].moved, 2..4).collect();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0], 2..3, "clipped to the draw's range");
     }
 
     #[test]
     fn an_updated_instanced_mesh_is_a_change_only_while_enabled() {
         let mut motion = MotionHistory::default();
+        let here = glam::Mat4::IDENTITY;
         motion.note_change();
-        assert_eq!(motion.frame_changes(), (false, false));
+        assert_eq!(motion.frame_changes(here), (false, false));
         motion.begin_frame(true);
         motion.note_change();
-        assert_eq!(motion.frame_changes(), (false, true));
+        assert_eq!(motion.frame_changes(here), (false, true));
         motion.begin_frame(true);
-        assert_eq!(motion.frame_changes(), (false, false), "cleared each frame");
+        assert_eq!(
+            motion.frame_changes(here),
+            (false, false),
+            "cleared each frame"
+        );
     }
 }

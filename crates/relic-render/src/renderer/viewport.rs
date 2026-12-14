@@ -119,6 +119,14 @@ impl EmbeddedViewport {
         }
     }
 
+    /// [`EffectComposer::note_taa_content_changed`]: the next frame differs from the last in a
+    /// way the renderer cannot see, such as what custom draws draw.
+    pub fn note_taa_content_changed(&mut self) {
+        if let Some(composer) = &mut self.composer {
+            composer.note_taa_content_changed();
+        }
+    }
+
     /// Enables, updates, or disables (`None`) HDR post-processing ([`EffectComposer`]: SSAO, Bloom,
     /// ACES/AgX/Reinhard Tone Mapping, Exposure, and FXAA) on this viewport.
     pub fn set_post_processing(&mut self, config: Option<PostProcessConfig>) {
@@ -683,6 +691,13 @@ impl ViewportPool {
             None => self
                 .slot_post_processing(slot)
                 .is_some_and(|config| config.taa.enabled),
+        }
+    }
+
+    /// [`EmbeddedViewport::note_taa_content_changed`] of `slot` (nothing for an unknown slot).
+    pub fn note_slot_taa_content_changed(&mut self, slot: u32) {
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.viewport.note_taa_content_changed();
         }
     }
 
