@@ -49,7 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Camera motion keeps the reprojected history, so after the camera stops a share of it stays in
   the image at rest, slightly softer than a fresh pass.
 - `Scene::primitives_revision` changes whenever line or point data may have changed, so
-  renderers can check a large cloud without reading it.
+  renderers can check a large cloud without reading it. Re-upserting identical lines or points
+  leaves it.
 - `Camera::jitter` (`Camera::with_jitter`) offsets the projection by a fraction of a pixel in
   NDC. `Camera` and `PostProcessConfig` (`taa`) have new public fields, which break struct
   literals of either.

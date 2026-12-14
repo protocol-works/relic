@@ -714,7 +714,6 @@ impl Scene {
         let transform = lines.transform;
         let even_len = lines.vertices.len() & !1;
         lines.vertices.truncate(even_len);
-        self.touch_primitives();
         let (id, is_new) = self.ensure_keyed_node(parent, key, transform);
         let entry_val = LineEntry {
             node: id,
@@ -729,11 +728,16 @@ impl Scene {
             if let Some(NodeAttachment::Lines(idx)) = self.node_attachment(id)
                 && let Some(slot) = self.lines.get_mut(idx)
             {
-                *slot = entry_val;
+                // Re-upserting the same data (a sync rerun) is not a change.
+                if *slot != entry_val {
+                    *slot = entry_val;
+                    self.touch_primitives();
+                }
                 return NodeMut { scene: self, id };
             }
             self.detach_node_attachment(id);
         }
+        self.touch_primitives();
         let idx = self.lines.len();
         self.lines.push(entry_val);
         self.set_node_attachment(id, Some(NodeAttachment::Lines(idx)));
@@ -763,7 +767,6 @@ impl Scene {
         points: Points,
     ) -> NodeMut<'_> {
         let transform = points.transform;
-        self.touch_primitives();
         let (id, is_new) = self.ensure_keyed_node(parent, key, transform);
         let entry_val = PointsEntry {
             node: id,
@@ -779,11 +782,16 @@ impl Scene {
             if let Some(NodeAttachment::Points(idx)) = self.node_attachment(id)
                 && let Some(slot) = self.points.get_mut(idx)
             {
-                *slot = entry_val;
+                // Re-upserting the same data (a sync rerun) is not a change.
+                if *slot != entry_val {
+                    *slot = entry_val;
+                    self.touch_primitives();
+                }
                 return NodeMut { scene: self, id };
             }
             self.detach_node_attachment(id);
         }
+        self.touch_primitives();
         let idx = self.points.len();
         self.points.push(entry_val);
         self.set_node_attachment(id, Some(NodeAttachment::Points(idx)));

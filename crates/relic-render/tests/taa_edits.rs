@@ -324,6 +324,41 @@ fn sprites_lines_points_and_ribbons_rest_and_their_edits_are_noticed() {
     });
 }
 
+/// Upserts keyed line segments and points, as a UI sync restating the scene each redraw does.
+fn upsert_primitives(scene: &mut Scene) {
+    let lines = [[Vec3::new(-1.5, -0.9, 0.3), Vec3::new(1.5, -0.7, 0.3)]];
+    scene.upsert_lines("rail", LineSegments::new(&lines, [0.2, 1.0, 0.4, 1.0]));
+    let cloud = (0..16)
+        .map(|i| Vec3::new(-1.4 + i as f32 * 0.18, 0.8, 0.2))
+        .collect();
+    scene.upsert_points(
+        "stars",
+        Points::new(cloud, PointsMaterial::new([1.0, 1.0, 1.0], 0.04)),
+    );
+}
+
+#[test]
+fn re_upserting_identical_lines_and_points_keeps_a_converged_view_at_rest() {
+    let Some(gpu) = gpu() else { return };
+    let mut studio = studio();
+    upsert_primitives(&mut studio.scene);
+    let mut rig = Rig::new(&gpu, W, H, 1);
+    let (converged, _) = rig.converge(&studio.scene, &studio.camera, studio.config);
+    upsert_primitives(&mut studio.scene);
+    let redrawn = rig.render(&studio.scene, &studio.camera, studio.config);
+    assert!(
+        !rig.composer.taa_settling(),
+        "restating unchanged primitives is not an edit"
+    );
+    let shift = converged.max_error(&redrawn);
+    assert!(shift == 0.0, "the converged image moved by {shift}");
+    assert_noticed_in("lines re-upserted elsewhere", studio, |s| {
+        let lines = [[Vec3::new(-1.5, 0.9, 0.3), Vec3::new(1.5, 0.7, 0.3)]];
+        s.scene
+            .upsert_lines("rail", LineSegments::new(&lines, [0.2, 1.0, 0.4, 1.0]));
+    });
+}
+
 #[test]
 fn an_explicit_note_covers_what_the_renderer_cannot_see() {
     let Some(gpu) = gpu() else { return };

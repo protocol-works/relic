@@ -698,8 +698,9 @@ impl Scene {
 
     /// A number that changes whenever the vertex data of [`Self::lines`] or [`Self::points`]
     /// may have changed: an entry added, removed or handed out by [`Self::lines_mut`] /
-    /// [`Self::points_mut`]. Renderers compare it instead of every vertex, so a large still cloud
-    /// costs nothing to check.
+    /// [`Self::points_mut`], or upserted with different data. Re-upserting identical data, as a
+    /// UI sync that restates the scene each redraw does, leaves it. Renderers compare it instead
+    /// of every vertex, so a large still cloud costs nothing to check.
     pub fn primitives_revision(&self) -> u64 {
         self.primitives_revision
     }
@@ -1916,5 +1917,25 @@ mod tests {
         assert!(moved(&scene), "lines upserted");
         scene.clear_lines();
         assert!(moved(&scene), "lines cleared");
+    }
+
+    #[test]
+    fn re_upserting_the_same_lines_or_points_is_not_a_primitive_edit() {
+        let mut scene = Scene::new();
+        let segment = [[Vec3::ZERO, Vec3::X]];
+        let wire = || LineSegments::new(&segment, [1.0; 4]);
+        let cloud = || Points::new(vec![Vec3::Y], PointsMaterial::default());
+        scene.upsert_lines("wire", wire());
+        scene.upsert_points("cloud", cloud());
+        let settled = scene.primitives_revision();
+        // A UI sync that restates the scene must not read as an edit.
+        scene.upsert_lines("wire", wire());
+        scene.upsert_points("cloud", cloud());
+        assert_eq!(scene.primitives_revision(), settled, "identical re-upserts");
+        scene.upsert_lines("wire", LineSegments::new(&[[Vec3::ZERO, Vec3::Y]], [1.0; 4]));
+        let after_lines = scene.primitives_revision();
+        assert_ne!(after_lines, settled, "different lines");
+        scene.upsert_points("cloud", Points::new(vec![Vec3::Z], PointsMaterial::default()));
+        assert_ne!(scene.primitives_revision(), after_lines, "different points");
     }
 }
