@@ -29,6 +29,8 @@
 //!    against one `Mesh` node per prop.
 //! 10. **Skinned and VAT meshes**: a frame filled by skinned spheres, and one filled by bicubic
 //!     VAT sheets, each under one shadowed sun. `--skinned-vat-only` runs just these.
+//! 11. **Surface detail**: a close-up of a stone floor and a brick wall filling the frame, with
+//!     plain materials and with detail maps and parallax occlusion.
 
 #![forbid(unsafe_code)]
 
@@ -75,6 +77,8 @@ const BVH_SAMPLE_PASSES: usize = 25;
 #[path = "bench_engine_scenes/deforming.rs"]
 mod deforming;
 use deforming::bench_deforming_meshes;
+#[path = "shared/surface_detail_scene.rs"]
+mod surface_detail_scene;
 
 #[derive(Clone, Copy, Debug)]
 struct Stats {
@@ -1173,6 +1177,30 @@ fn bench_scatter_pick(scene: &Scene, camera: &Camera) -> (Stats, usize) {
     (Stats::from_samples(&us_per_ray), black_box(hits))
 }
 
+/// Benchmark 11: the floor-and-wall close-up with plain materials, then with detail maps and
+/// parallax occlusion on both.
+fn bench_surface_detail(gpu: &GpuContext, target: &OffscreenTarget) -> Result<(), Box<dyn Error>> {
+    let aspect = RETINA_WIDTH as f32 / RETINA_HEIGHT as f32;
+    let camera = PerspectiveCamera::new(0.7, aspect, 0.05, 80.0)
+        .look_at(Vec3::new(-1.7, 0.8, 2.0), Vec3::new(-4.0, 0.45, -0.2))
+        .into_camera();
+    for (label, on) in [
+        ("11. Floor + wall close-up, plain materials       ", false),
+        ("11b. Same with detail maps + parallax occlusion  ", true),
+    ] {
+        let scene = surface_detail_scene::scene(surface_detail_scene::Layers {
+            detail: on,
+            parallax: on,
+        });
+        let ms = bench_scene_frame(gpu, target, &scene, &camera, true)?;
+        println!(
+            "{label}: median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+            ms.median, ms.mean, ms.p90
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "=== Relic Engine Benchmark Suite ({}x{}, 4x MSAA, HDR EffectComposer ON) ===",
@@ -1310,6 +1338,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             splat_report = Some(bench_1m_splat_pass(&gpu, &target)?);
             bench_deforming_meshes(&gpu, &target)?;
+            bench_surface_detail(&gpu, &target)?;
         }
         Err(err) => println!("GPU benchmarks skipped: {err}"),
     }
