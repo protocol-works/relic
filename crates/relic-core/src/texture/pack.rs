@@ -21,8 +21,10 @@ impl Texture2D {
         }
         let rgba: Vec<u8> = albedo
             .rgba
-            .chunks_exact(4)
-            .zip(normal.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(normal.rgba.as_chunks::<4>().0)
             .flat_map(|(a, n)| {
                 let [r, g, b] = [a[0], a[1], a[2]].map(f32::from);
                 let grey = (0.2126 * r + 0.7152 * g + 0.0722 * b).round() as u8;
@@ -46,8 +48,10 @@ impl Texture2D {
         }
         let rgba: Vec<u8> = self
             .rgba
-            .chunks_exact(4)
-            .zip(height.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(height.rgba.as_chunks::<4>().0)
             .flat_map(|(n, h)| [n[0], n[1], n[2], h[0]])
             .collect();
         let mut packed = self.clone();

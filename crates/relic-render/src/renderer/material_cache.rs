@@ -34,8 +34,9 @@ pub(super) struct MatTexKey {
     detail: Option<DetailKey>,
 }
 
-/// The surface detail of a `@group(1)` bind group: its packed detail texture and the bits of
-/// its [`SurfaceDetailUniform`], which the bind group's own uniform holds for its lifetime.
+/// The surface detail of a `@group(1)` bind group: its packed detail texture and the
+/// [`SurfaceDetailCache`] id of its [`SurfaceDetailUniform`], which the bind group's own uniform
+/// holds for its lifetime.
 ///
 /// Detail parameters are expected to stay put: a material whose parameters change gets a new
 /// bind group for each value, and the old ones are evicted with the other unused bind groups.
@@ -43,8 +44,52 @@ pub(super) struct MatTexKey {
 struct DetailKey {
     /// `content_id` of the detail texture, when one is bound.
     texture: Option<u64>,
-    /// [`SurfaceDetailUniform::bits`].
-    params: [u32; 16],
+    /// Id of the uniform's contents in [`SurfaceDetailCache`].
+    params: u32,
+}
+
+/// Surface-detail uniforms: each distinct [`SurfaceDetailUniform`] gets a small id, so the
+/// [`MatTexKey`] that every draw carries stays small, and each bind group with surface detail
+/// owns a buffer holding its uniform.
+#[derive(Debug, Default)]
+pub(super) struct SurfaceDetailCache {
+    /// Id of each uniform met, by its bits.
+    ids: HashMap<[u32; 16], u32>,
+    /// The next id to hand out.
+    next: u32,
+    /// The uniform buffer of each bind group with surface detail.
+    buffers: HashMap<MatTexKey, SurfaceDetailParams>,
+}
+
+impl SurfaceDetailCache {
+    /// The id of `uniform`, handed out on first sight.
+    fn id(&mut self, uniform: &SurfaceDetailUniform) -> u32 {
+        let next = &mut self.next;
+        *self.ids.entry(uniform.bits()).or_insert_with(|| {
+            *next = next.wrapping_add(1);
+            *next
+        })
+    }
+
+    /// The uniform with id `id`.
+    fn uniform(&self, id: u32) -> SurfaceDetailUniform {
+        let bits = self
+            .ids
+            .iter()
+            .find_map(|(bits, held)| (*held == id).then_some(*bits));
+        bits.map(bytemuck::cast).unwrap_or_default()
+    }
+
+    /// Drops the buffers of bind groups that are no longer in `live`, and the ids no live bind
+    /// group uses.
+    pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+        self.buffers.retain(|key, _| live.contains_key(key));
+        let used: std::collections::HashSet<u32> = live
+            .keys()
+            .filter_map(|key| key.detail.map(|d| d.params))
+            .collect();
+        self.ids.retain(|_, id| used.contains(id));
+    }
 }
 
 /// What a lightmap uniform holds: the bits of its intensity and its filter.
@@ -193,7 +238,7 @@ impl Renderer {
             let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax);
             tex.detail = Some(DetailKey {
                 texture,
-                params: uniform.bits(),
+                params: self.surface_details.id(&uniform),
             });
         }
         if lightmap.is_some() && tex.lightmap.is_none() {
@@ -225,8 +270,9 @@ impl Renderer {
             let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
             let lightmap = lightmap.or(off);
             let detail = tex.detail.map(|key| {
-                let uniform: SurfaceDetailUniform = bytemuck::cast(key.params);
+                let uniform = detail_params.uniform(key.params);
                 let params = detail_params
+                    .buffers
                     .entry(tex)
                     .or_insert_with(|| SurfaceDetailParams::new(device, &uniform));
                 let binding = SurfaceDetailBinding::new(params);
@@ -405,6 +451,32 @@ mod tests {
             ..uniform(1.0)
         };
         assert_eq!(cache.slot(MAPS, 1, bicubic), 2);
+    }
+
+    #[test]
+    fn surface_detail_ids_follow_the_uniform_and_the_live_bind_groups() {
+        let mut cache = SurfaceDetailCache::default();
+        let mut shallow = SurfaceDetailUniform::default();
+        shallow.parallax = [0.02, 8.0, 32.0, 0.0];
+        let mut deep = shallow;
+        deep.parallax[0] = 0.05;
+        let (a, b) = (cache.id(&shallow), cache.id(&deep));
+        assert_ne!(a, b, "different parameters, different bind groups");
+        assert_eq!(cache.id(&shallow), a, "the same parameters share one");
+        assert_eq!(cache.uniform(b), deep);
+
+        // Only the id a live bind group still uses is kept.
+        let live_key = MatTexKey {
+            detail: Some(DetailKey {
+                texture: None,
+                params: a,
+            }),
+            ..NO_TEXTURES
+        };
+        let live = HashMap::from([(live_key, ())]);
+        cache.evict(&live);
+        assert_eq!(cache.ids.len(), 1);
+        assert_eq!(cache.uniform(a), shallow);
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub struct SurfaceDetailUniform {
 }
 
 const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() == 64);
-const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() % 16 == 0);
+const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>().is_multiple_of(16));
 const _: () = assert!(std::mem::align_of::<SurfaceDetailUniform>() == 4);
 
 impl SurfaceDetailUniform {
