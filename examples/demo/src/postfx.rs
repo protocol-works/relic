@@ -22,6 +22,8 @@ pub(crate) struct LazyFx {
     pub(crate) film_grain: bool,
     /// `--vignette`
     pub(crate) vignette: bool,
+    /// `--upscale RENDER_SCALE`: TAA upscaling from this fraction of the output resolution.
+    pub(crate) upscale: Option<f32>,
 }
 
 impl LazyFx {
@@ -41,6 +43,33 @@ impl LazyFx {
         true
     }
 
+    /// Reads the value of a command-line `flag` that takes one (`--bokeh`, `--upscale`).
+    /// Returns `Ok(false)` when the flag names no effect.
+    pub(crate) fn set_value(&mut self, flag: &str, raw: &str) -> Result<bool, String> {
+        let value = raw
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("{flag} expects a number, got '{raw}'"))?;
+        match flag {
+            "--bokeh" => self.bokeh_focus = Some(value),
+            "--upscale" if (EffectComposer::MIN_RENDER_SCALE..=1.0).contains(&value) => {
+                self.upscale = Some(value);
+            }
+            "--upscale" => {
+                let min = EffectComposer::MIN_RENDER_SCALE;
+                return Err(format!("--upscale expects {min}..=1.0, got {raw}"));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The fraction of the output resolution the scene renders at: below `1.0` only with
+    /// `--upscale`, which reconstructs the full resolution with TAA.
+    pub(crate) fn render_scale(self) -> f32 {
+        self.upscale.unwrap_or(1.0)
+    }
+
     /// Enables the requested effects on top of a scene preset.
     pub(crate) fn apply(self, mut config: PostProcessConfig) -> PostProcessConfig {
         if self.contact_shadows {
@@ -54,6 +83,9 @@ impl LazyFx {
         }
         if self.taa {
             config = config.with_taa(TaaConfig::new());
+        }
+        if self.upscale.is_some() {
+            config = config.with_taa(TaaConfig::new().with_upscaling(true));
         }
         if let Some(focus) = self.bokeh_focus {
             config = config.with_bokeh(

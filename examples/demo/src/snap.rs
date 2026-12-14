@@ -28,13 +28,15 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
     world.apply_cli(args);
 
     let mut composer = world.active_postfx().map(|cfg| {
-        EffectComposer::with_config(
+        let mut composer = EffectComposer::with_config(
             &gpu.device,
             target.width(),
             target.height(),
             target.formats().samples,
             cfg,
-        )
+        );
+        composer.set_render_scale(args.fx.render_scale());
+        composer
     });
     #[cfg(feature = "compute")]
     let scene_formats = composer

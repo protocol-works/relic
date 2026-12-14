@@ -168,7 +168,7 @@ where
             "--postfx" => args.postfx = Some(true),
             "--no-postfx" => args.postfx = Some(false),
             switch if args.fx.set_switch(switch) => {}
-            "--bokeh" => args.fx.bokeh_focus = Some(next_val()?.parse::<f32>()?),
+            "--bokeh" | "--upscale" => _ = args.fx.set_value(&flag, &next_val()?)?,
             "--wireframe" => args.wireframe = true,
             "--no-shadows" => args.no_shadows = true,
             "--pulse" => args.pulse = true,
@@ -212,7 +212,7 @@ where
             "--perf" => args.perf = true,
             "-h" | "--help" => {
                 println!(
-                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--contact-shadows] [--ssr] [--bokeh FOCUS_DISTANCE] [--smaa] [--taa] [--film-grain] [--vignette] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
+                    "demo [--snap PATH] [--size WxH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--frames 0..3600] [--wind 0.0..2.5] [--fire-cannon] [--fire-at-cloth] [--postfx|--no-postfx] [--contact-shadows] [--ssr] [--bokeh FOCUS_DISTANCE] [--smaa] [--taa] [--upscale RENDER_SCALE] [--film-grain] [--vignette] [--lights 0..128] [--particles 0..250000] [--compute-particles 0..1048576] [--perf] [--wireframe] [--no-shadows] [--shatter] [--pulse] [--focus 0..5]\n{CONTROL_LEGEND}"
                 );
                 std::process::exit(0);
             }
@@ -240,6 +240,7 @@ struct DemoWorld {
     features: FeatureDeck,
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
+    render_scale: f32,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
 }
@@ -267,6 +268,7 @@ impl DemoWorld {
             features: FeatureDeck::with_system_font(),
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
+            render_scale: 1.0,
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
         };
@@ -323,6 +325,7 @@ impl DemoWorld {
             self.focus_swatch(idx, true);
         }
         self.postfx_config = args.fx.apply(self.postfx_config);
+        self.render_scale = args.fx.render_scale();
         if let Some(postfx) = args.postfx {
             self.postfx_enabled = postfx;
         }
@@ -970,6 +973,7 @@ impl WindowGpu {
                 label: Some("relic-demo-frame-encoder"),
             });
         self.viewport.set_post_processing(world.active_postfx());
+        self.viewport.set_render_scale(world.render_scale);
         if self.drawn_scene.replace(world.scene) != Some(world.scene) {
             self.viewport.reset_taa_history();
         }
@@ -1798,6 +1802,17 @@ mod tests {
         assert!(lazy_cfg.bokeh.enabled && lazy_cfg.taa.enabled);
         assert!(lazy_cfg.film_grain.enabled && lazy_cfg.vignette.enabled);
         assert_eq!(lazy_cfg.bokeh.focus_distance, 6.5);
+        assert!(!lazy_cfg.taa.upscale);
+        assert_eq!(lazy_world.render_scale, 1.0);
+
+        // `--upscale` implies TAA, upscaling from the given render scale.
+        let up = parse_args_from(["--scene", "fine-detail", "--upscale", "0.5"]).expect("upscale");
+        let mut up_world = DemoWorld::new(up.scene, false);
+        up_world.apply_cli(&up);
+        assert!(up_world.active_postfx().is_some_and(|c| c.taa.upscales()));
+        assert_eq!(up_world.render_scale, 0.5);
+        assert!(parse_args_from(["--upscale", "0.1"]).is_err());
+        assert!(parse_args_from(["--upscale", "half"]).is_err());
 
         let no_fx = parse_args_from(["--sculpture", "--no-postfx"]).expect("no-postfx CLI");
         assert_eq!(no_fx.postfx, Some(false));
