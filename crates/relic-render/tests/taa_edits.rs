@@ -1,6 +1,8 @@
 //! GPU tests that temporal anti-aliasing notices edits motion vectors do not carry: after one
 //! edit to a converged view, [`relic_render::EffectComposer::taa_settling`] turns `true`, and
-//! once it rests again the image matches a freshly converged render of the edited scene.
+//! once it rests again the image matches a freshly converged render of the edited scene. Every
+//! edit is checked at full resolution and again upscaled from half resolution
+//! ([`TaaConfig::upscale`]).
 //!
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
@@ -23,10 +25,13 @@ const NOISE_MEAN: f32 = 0.001;
 const NOISE_MAX: f32 = 0.02;
 
 /// A scene, the camera and post settings it is drawn with, and its named nodes and textures.
+#[derive(Clone)]
 struct Studio {
     scene: Scene,
     camera: Camera,
     config: PostProcessConfig,
+    /// Render scale the scene is upscaled from (`1.0`: no upscaling).
+    scale: f32,
     slab: NodeId,
     glass: NodeId,
     bars: NodeId,
@@ -99,6 +104,7 @@ fn studio() -> Studio {
         scene,
         camera: camera(),
         config: config(),
+        scale: 1.0,
         slab,
         glass,
         bars,
@@ -141,6 +147,22 @@ impl Edited {
     }
 }
 
+impl Studio {
+    /// The studio upscaled from `scale` of the output resolution.
+    fn upscaled(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self.config.taa = self.config.taa.with_upscaling(true);
+        self
+    }
+
+    /// A rig that draws the studio at its render scale.
+    fn rig<'a>(&self, gpu: &'a relic_render::GpuContext) -> Rig<'a> {
+        let mut rig = Rig::new(gpu, W, H, 1);
+        rig.composer.set_render_scale(self.scale);
+        rig
+    }
+}
+
 /// Converges `studio`, renders one frame after `edit`, converges again, and renders the edited
 /// studio fresh.
 fn converge_edit_and_rest(
@@ -148,14 +170,16 @@ fn converge_edit_and_rest(
     studio: &mut Studio,
     edit: impl FnOnce(&mut Studio),
 ) -> Edited {
-    let mut rig = Rig::new(gpu, W, H, 1);
+    let mut rig = studio.rig(gpu);
     rig.converge(&studio.scene, &studio.camera, studio.config);
     assert!(!rig.composer.taa_settling(), "converged before the edit");
     edit(studio);
     rig.render(&studio.scene, &studio.camera, studio.config);
     let settling = rig.composer.taa_settling();
     let (at_rest, _) = rig.converge(&studio.scene, &studio.camera, studio.config);
-    let (fresh, _) = Rig::new(gpu, W, H, 1).converge(&studio.scene, &studio.camera, studio.config);
+    let (fresh, _) = studio
+        .rig(gpu)
+        .converge(&studio.scene, &studio.camera, studio.config);
     Edited {
         settling,
         at_rest,
@@ -164,38 +188,43 @@ fn converge_edit_and_rest(
 }
 
 /// Asserts that `edit` is noticed and leaves no trace of the scene before it.
-fn assert_noticed(name: &str, edit: impl FnOnce(&mut Studio)) {
+fn assert_noticed(name: &str, edit: impl Fn(&mut Studio)) {
     assert_noticed_in(name, studio(), edit);
 }
 
-fn assert_noticed_in(name: &str, mut studio: Studio, edit: impl FnOnce(&mut Studio)) {
+/// [`assert_noticed`] in `studio`, at full resolution and upscaled from half of it.
+fn assert_noticed_in(name: &str, studio: Studio, edit: impl Fn(&mut Studio)) {
     let Some(gpu) = gpu() else { return };
-    let edited = converge_edit_and_rest(&gpu, &mut studio, edit);
-    let (mean, max) = edited.errors();
-    eprintln!(
-        "{name}: settling {}, mean {mean:.5}, max {max:.4}",
-        edited.settling
-    );
-    assert!(edited.settling, "{name}: the edit reopens accumulation");
-    assert!(mean < NOISE_MEAN, "{name}: mean error {mean} at rest");
-    assert!(max < NOISE_MAX, "{name}: largest error {max} at rest");
+    for mut studio in [studio.clone(), studio.upscaled(0.5)] {
+        let name = format!("{name} at scale {}", studio.scale);
+        let edited = converge_edit_and_rest(&gpu, &mut studio, &edit);
+        let (mean, max) = edited.errors();
+        eprintln!(
+            "{name}: settling {}, mean {mean:.5}, max {max:.4}",
+            edited.settling
+        );
+        assert!(edited.settling, "{name}: the edit reopens accumulation");
+        assert!(mean < NOISE_MEAN, "{name}: mean error {mean} at rest");
+        assert!(max < NOISE_MAX, "{name}: largest error {max} at rest");
+    }
 }
 
 #[test]
 fn an_unedited_scene_rests_at_the_freshly_converged_image() {
     let Some(gpu) = gpu() else { return };
-    let mut studio = studio();
-    let edited = converge_edit_and_rest(&gpu, &mut studio, |_| {});
-    let (mean, max) = edited.errors();
-    eprintln!("baseline: mean {mean:.5}, max {max:.4}");
-    assert!(
-        !edited.settling,
-        "a redraw with nothing changed stays at rest"
-    );
-    assert!(
-        mean < NOISE_MEAN && max < NOISE_MAX,
-        "baseline {mean} / {max}"
-    );
+    for mut studio in [studio(), studio().upscaled(0.5)] {
+        let edited = converge_edit_and_rest(&gpu, &mut studio, |_| {});
+        let (mean, max) = edited.errors();
+        eprintln!("baseline at {}: mean {mean:.5}, max {max:.4}", studio.scale);
+        assert!(
+            !edited.settling,
+            "a redraw with nothing changed stays at rest"
+        );
+        assert!(
+            mean < NOISE_MEAN && max < NOISE_MAX,
+            "baseline {mean} / {max}"
+        );
+    }
 }
 
 #[test]
