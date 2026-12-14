@@ -17,6 +17,7 @@ mod cloth_wgsl;
 mod colliders;
 mod particle_probe_light;
 mod particles;
+mod taa_mask;
 mod trimesh_stamp;
 
 use std::num::NonZeroU64;

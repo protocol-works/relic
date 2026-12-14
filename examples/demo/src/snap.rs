@@ -10,7 +10,7 @@ use relic_example_scenes::SceneKind;
 #[cfg(feature = "compute")]
 use super::Tier4ComputeGpu;
 use super::stats::snapshot_from_gpu_stats;
-use super::{Args, DemoWorld, write_png};
+use super::{Args, DemoWorld};
 
 pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn Error>> {
     // No `with_texture_compression`: snapshots keep decoded textures to match across machines.
@@ -128,7 +128,7 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
     let camera = world.rig.camera(target.aspect());
     // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
     // the capture is the settled image (one frame when TAA is off).
-    for _ in 0..MAX_TAA_SAMPLES {
+    for _ in 0..MAX_TAA_SETTLE_FRAMES {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -148,7 +148,7 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
         }
 
         if let Some(composer) = &mut composer {
-            renderer.encode_with_composer_and_custom_draws(
+            renderer.encode_with_composer_and_reactive_draws(
                 composer,
                 &gpu.device,
                 &gpu.queue,
@@ -161,6 +161,13 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
                     if world.scene == SceneKind::Tier4Arena {
                         compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
                     }
+                },
+                |_, _pass| {
+                    #[cfg(feature = "compute")]
+                    if world.scene == SceneKind::Tier4Arena {
+                        return compute_gpu.draw_taa_mask(&gpu.queue, _pass, &camera, &world.tier4);
+                    }
+                    false
                 },
             );
         } else {
@@ -200,5 +207,17 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
         world.render_stats.shadow_tiles,
         world.render_stats.particles,
     );
+    Ok(())
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(rgba)?;
     Ok(())
 }

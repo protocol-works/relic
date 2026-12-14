@@ -60,7 +60,7 @@ pub use shafts::{
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
-pub use taa::{MAX_TAA_SAMPLES, TaaConfig};
+pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
 pub(crate) use taa_velocity::TaaPrevInstance;
 
 use composite::CompositeUniforms;

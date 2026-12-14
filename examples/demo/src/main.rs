@@ -30,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -851,18 +851,6 @@ impl DemoWorld {
     }
 }
 
-fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-    let mut encoder = png::Encoder::new(file, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(rgba)?;
-    Ok(())
-}
-
 /// Windowed swapchain + zero-copy 4× MSAA [`EmbeddedViewport`].
 ///
 /// Field order ensures `surface` drops before `window`.
@@ -1021,10 +1009,10 @@ impl WindowGpu {
 
         #[cfg(feature = "compute")]
         let compute_ref = &self.compute;
-        let queue_ref = &self.queue;
-        let _ = queue_ref;
-
-        self.viewport.encode_frame_with_custom_draws(
+        let (queue_ref, arena) = (&self.queue, world.scene == SceneKind::Tier4Arena);
+        let _ = (queue_ref, arena);
+        // Particles and cloth carry no motion vectors: marking them keeps TAA from trailing them.
+        self.viewport.encode_frame_with_reactive_draws(
             &self.device,
             &self.queue,
             &mut encoder,
@@ -1034,9 +1022,16 @@ impl WindowGpu {
             self.surface_config.format,
             |_r, _pass| {
                 #[cfg(feature = "compute")]
-                if world.scene == SceneKind::Tier4Arena {
+                if arena {
                     compute_ref.draw_into(queue_ref, _r, _pass, &camera, &world.tier4);
                 }
+            },
+            |_, _pass| {
+                #[cfg(feature = "compute")]
+                if arena {
+                    return compute_ref.draw_taa_mask(queue_ref, _pass, &camera, &world.tier4);
+                }
+                false
             },
         );
         world.render_stats = snapshot_from_gpu_stats(self.viewport.stats());

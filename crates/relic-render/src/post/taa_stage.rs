@@ -33,6 +33,8 @@ struct TaaUniforms {
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
     /// suppression, share of the history in the presented image]`.
     clip: [f32; 4],
+    /// `[read the reactive mask, read last frame's reactive mask, unused, unused]`.
+    reactive: [f32; 4],
 }
 
 #[derive(Debug)]
@@ -97,11 +99,17 @@ struct TaaTargets {
     /// Depth of the velocity prepass, compared with scene depth to tell whose motion a pixel
     /// shows.
     motion_depth: Target,
+    /// Pixels custom draws marked this frame ([`super::TAA_REACTIVE_MASK_FORMAT`]): the
+    /// resolve takes the current frame there.
+    reactive: Target,
+    /// Last frame's reactive mask: where marked content was, its history is stale too.
+    reactive_prev: Target,
 }
 
 impl TaaTargets {
-    /// Bytes per pixel: two `Rgba16Float` colors, `Rg16Float` velocity and `Depth32Float`.
-    const BYTES_PER_PIXEL: u64 = 8 + 8 + 4 + 4;
+    /// Bytes per pixel: two `Rgba16Float` colors, `Rg16Float` velocity, `Depth32Float` and two
+    /// `R8Unorm` reactive masks.
+    const BYTES_PER_PIXEL: u64 = 8 + 8 + 4 + 4 + 1 + 1;
     /// Bytes per pixel of the `Rgba16Float` backdrop, once allocated.
     const BACKDROP_BYTES_PER_PIXEL: u64 = 8;
 
@@ -128,6 +136,20 @@ impl TaaTargets {
             backdrop: None,
             velocity: Target::new(device, "relic-taa-velocity", size, VELOCITY_FORMAT, none),
             motion_depth: Target::new(device, "relic-taa-motion-depth", size, DEPTH_FORMAT, none),
+            reactive: Target::new(
+                device,
+                "relic-taa-reactive",
+                size,
+                super::TAA_REACTIVE_MASK_FORMAT,
+                wgpu::TextureUsages::COPY_SRC,
+            ),
+            reactive_prev: Target::new(
+                device,
+                "relic-taa-reactive-prev",
+                size,
+                super::TAA_REACTIVE_MASK_FORMAT,
+                wgpu::TextureUsages::COPY_DST,
+            ),
         }
     }
 }
@@ -157,6 +179,10 @@ pub(super) struct TaaStage {
     external_change: bool,
     /// Whether the velocity prepass ran this frame.
     stamped: bool,
+    /// Whether custom draws marked pixels in the reactive mask this frame.
+    reactive: bool,
+    /// Whether they did in the last resolved frame, whose mask is then in `reactive_prev`.
+    reactive_last: bool,
     /// Scene-level changes since the last frame.
     watch: SceneWatch,
     scene: SceneChange,
@@ -179,6 +205,8 @@ impl TaaStage {
             upstream: None,
             external_change: false,
             stamped: false,
+            reactive: false,
+            reactive_last: false,
             watch: SceneWatch::default(),
             scene: SceneChange::default(),
         }
@@ -242,6 +270,8 @@ impl TaaStage {
                     sampler_bind(4, cx.sampler),
                     view_entry(5, &t.velocity.view),
                     view_entry(6, &t.motion_depth.view),
+                    view_entry(8, &t.reactive.view),
+                    view_entry(9, &t.reactive_prev.view),
                 ],
             }));
         }
@@ -299,7 +329,10 @@ impl TaaStage {
             .upstream
             .replace(upstream)
             .is_some_and(|u| u != upstream);
-        let content = std::mem::take(&mut self.content_changed)
+        let reactive = std::mem::take(&mut self.reactive);
+        let reactive_last = std::mem::replace(&mut self.reactive_last, reactive);
+        let content = reactive
+            | std::mem::take(&mut self.content_changed)
             | std::mem::take(&mut self.external_change)
             | self.scene.changed
             | restyled;
@@ -338,6 +371,12 @@ impl TaaStage {
                     clip_params(change != TaaChange::None, self.scene.unvectored);
                 [size, bounded, firefly, blend.present]
             },
+            reactive: [
+                if reactive { 1.0 } else { 0.0 },
+                if reactive_last { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         cx.queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
@@ -400,6 +439,8 @@ impl TaaStage {
         self.external_change = false;
         self.upstream = None;
         self.stamped = false;
+        self.reactive = false;
+        self.reactive_last = false;
         self.watch.reset();
         self.scene = SceneChange::default();
     }
@@ -430,6 +471,8 @@ impl TaaStage {
                 sampler_entry(4),
                 sampled_texture_entry(5),
                 depth_entry(6, false),
+                sampled_texture_entry(8),
+                sampled_texture_entry(9),
             ],
         });
         let pipeline = fullscreen_pipeline(
@@ -496,8 +539,9 @@ impl EffectComposer {
 
     /// Returns `true` while TAA is enabled and its history has not yet converged, so the host
     /// should draw another frame. A still scene converges after [`super::TaaConfig::samples`]
-    /// frames. A later frame in which nothing moved or changed keeps it converged; motion or a
-    /// change of the scene's content starts one more pass through the jitter sequence.
+    /// frames. A later frame in which nothing moved or changed keeps it converged; motion starts
+    /// one more pass through the jitter sequence, and a change of the scene's content one more
+    /// after the quiet frame that ends it (at most [`super::MAX_TAA_SETTLE_FRAMES`] in all).
     pub fn taa_settling(&self) -> bool {
         self.config.taa.enabled
             && !self
@@ -580,6 +624,64 @@ impl EffectComposer {
         stage.scene = stage.watch.observe(scene);
     }
 
+    /// Readies the reactive mask for this frame's `width × height` target and returns `true`
+    /// while TAA is enabled, so [`Self::begin_taa_reactive_mask`] can open it.
+    pub(crate) fn prepare_taa_reactive_mask(&mut self, device: &wgpu::Device) -> bool {
+        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+        let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
+            return false;
+        };
+        stage.ensure_targets(device, w, h);
+        true
+    }
+
+    /// Begins the reactive mask pass, cleared to zero: `1×`, no depth attachment, one
+    /// [`super::TAA_REACTIVE_MASK_FORMAT`] colour target. `None` while TAA is off.
+    pub(crate) fn begin_taa_reactive_mask<'e>(
+        &'e self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> Option<wgpu::RenderPass<'e>> {
+        let stage = self.lazy.taa.as_ref()?;
+        let t = stage.targets.as_ref()?;
+        if stage.reactive_last {
+            // Keep last frame's marks: the history there shows where marked content was.
+            encoder.copy_texture_to_texture(
+                t.reactive.texture.as_image_copy(),
+                t.reactive_prev.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: t.width,
+                    height: t.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-taa-reactive-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.reactive.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }))
+    }
+
+    /// Records whether custom draws marked moving content in the reactive mask this frame: the
+    /// resolve then takes the current frame where they did, and the frame counts as a content
+    /// change, so TAA keeps settling while they move.
+    pub(crate) fn note_taa_reactive(&mut self, marked: bool) {
+        if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
+            stage.reactive = marked;
+        }
+    }
+
     /// The velocity prepass pipeline, once TAA has been enabled.
     pub(crate) fn taa_velocity_pipeline(&self) -> Option<&TaaVelocityPipeline> {
         self.lazy.taa.as_ref().map(|s| &s.velocity)
@@ -624,7 +726,7 @@ mod tests {
 
     #[test]
     fn taa_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<TaaUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<TaaUniforms>(), 128);
         assert_eq!(std::mem::size_of::<TaaUniforms>() % 16, 0);
     }
 }
