@@ -58,10 +58,7 @@ mod stats;
 
 #[cfg(feature = "compute")]
 use compute_gpu::Tier4ComputeGpu;
-use postfx::{
-    LazyFx, default_postfx_for_scene, next_tone_mapping, scene_uses_postfx_by_default,
-    tone_mapping_label,
-};
+use postfx::{LazyFx, default_postfx_for_scene, scene_uses_postfx_by_default, tone_mapping_label};
 use scene_keys::shortcut_scene;
 use snap::run_headless_snap;
 use stats::snapshot_from_gpu_stats;
@@ -463,29 +460,6 @@ impl DemoWorld {
             }
             SceneKind::Feature(_) => {}
         }
-    }
-
-    fn toggle_postfx(&mut self) -> bool {
-        self.postfx_enabled = !self.postfx_enabled;
-        self.postfx_enabled
-    }
-
-    fn toggle_bloom(&mut self) -> bool {
-        self.postfx_enabled = true;
-        self.postfx_config.bloom.enabled = !self.postfx_config.bloom.enabled;
-        self.postfx_config.bloom.enabled
-    }
-
-    fn toggle_ssao(&mut self) -> bool {
-        self.postfx_enabled = true;
-        self.postfx_config.ssao.enabled = !self.postfx_config.ssao.enabled;
-        self.postfx_config.ssao.enabled
-    }
-
-    fn cycle_tone_mapping(&mut self) -> ToneMapping {
-        self.postfx_enabled = true;
-        self.postfx_config.tone_mapping = next_tone_mapping(self.postfx_config.tone_mapping);
-        self.postfx_config.tone_mapping
     }
 
     fn toggle_fxaa(&mut self) -> bool {

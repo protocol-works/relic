@@ -125,6 +125,29 @@ impl DemoWorld {
             _ => config,
         }
     }
+
+    pub(crate) fn toggle_postfx(&mut self) -> bool {
+        self.postfx_enabled = !self.postfx_enabled;
+        self.postfx_enabled
+    }
+
+    pub(crate) fn toggle_bloom(&mut self) -> bool {
+        self.postfx_enabled = true;
+        self.postfx_config.bloom.enabled = !self.postfx_config.bloom.enabled;
+        self.postfx_config.bloom.enabled
+    }
+
+    pub(crate) fn toggle_ssao(&mut self) -> bool {
+        self.postfx_enabled = true;
+        self.postfx_config.ssao.enabled = !self.postfx_config.ssao.enabled;
+        self.postfx_config.ssao.enabled
+    }
+
+    pub(crate) fn cycle_tone_mapping(&mut self) -> ToneMapping {
+        self.postfx_enabled = true;
+        self.postfx_config.tone_mapping = next_tone_mapping(self.postfx_config.tone_mapping);
+        self.postfx_config.tone_mapping
+    }
 }
 
 pub(crate) fn default_postfx_for_scene(scene: SceneKind) -> PostProcessConfig {
