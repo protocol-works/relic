@@ -86,9 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the resolve reconstructs the full output resolution from the jittered frames instead of the
   image being stretched up afterwards. ARCHITECTURE.md lists which stages run at which size.
   The jitter sequence grows with the pixel ratio (64 frames at 50%) so every output pixel is
-  covered, materials sample their textures with a mip bias of `log2(scale)` so they keep their
-  full-resolution sharpness, and settling, change detection and restarts work as at full
-  resolution. An upscaling `ViewportPool` slot keeps a full-size target and blits it 1:1.
+  covered, mesh materials (standard, skinned, VAT) sample their textures with a mip bias of
+  `log2(scale)` so they keep their full-resolution sharpness, the selection outline's thickness
+  and constant-size points stay in output pixels, and settling, change detection and restarts
+  work as at full resolution. An upscaling `ViewportPool` slot keeps a full-size target and
+  blits it 1:1.
 - Against a supersampled reference of thin wires, 50% upscaling is within 30% of native TAA's
   error, where TAA at 50% stretched bilinearly has about ten times it; in the Fine Detail scene
   the cables and fence keep native sharpness (`demo/taa-upscale-comparison.png`).
@@ -97,8 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   50% 13.9 ms; rendering at 50% and stretching takes 11.8 ms. The extra 2 ms over the stretch is
   the resolve, bloom and tone mapping at the full resolution.
 - Without TAA, or at a render scale of `1`, the flag changes nothing: frames, allocations and
-  frame times are as before (materials take the mip-biased texture reads only while a frame is
-  upscaled). `EffectComposer::output_size`, `taa_upscaling`, `texture_lod_bias` and
+  frame times are as before (mesh materials take the mip-biased texture reads only while a
+  frame is upscaled). `EffectComposer::output_size`, `taa_upscaling`, `texture_lod_bias` and
   `ensure_output_size`, `TaaConfig::sample_count_at` and `ViewportPool::slot_upscales` are new;
   `TaaConfig::upscale` is a new public field.
 - Limits: below 50% the 64-frame cap on the sequence gives each output pixel fewer samples than

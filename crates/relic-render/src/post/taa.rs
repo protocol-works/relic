@@ -26,7 +26,9 @@ pub struct TaaConfig {
     /// Whether the scene is jittered and accumulated each frame.
     pub enabled: bool,
     /// Length of the Halton(2, 3) jitter sequence, which is also the number of still frames it
-    /// takes to converge, clamped to `2..=`[`MAX_TAA_SAMPLES`] (default `16`).
+    /// takes to converge, clamped to `2..=`[`MAX_TAA_SAMPLES`] (default `16`). While
+    /// [`Self::upscale`] renders below the output size the sequence is longer, up to
+    /// [`MAX_TAA_SAMPLES`] ([`Self::sample_count_at`]).
     pub samples: u32,
     /// Share of the reprojected history kept per frame while the camera or objects move, in
     /// `0.0..=0.98` (default `0.9`). Higher is smoother but trails more behind fast motion.

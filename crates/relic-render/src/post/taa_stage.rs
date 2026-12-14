@@ -590,7 +590,8 @@ impl EffectComposer {
 
     /// Returns `true` while TAA is enabled and its history has not yet converged, so the host
     /// should draw another frame. A still scene converges after [`super::TaaConfig::samples`]
-    /// frames. A later frame in which nothing moved or changed keeps it converged; motion or a
+    /// frames, or the longer [`super::TaaConfig::sample_count_at`] while TAA upscales. A later
+    /// frame in which nothing moved or changed keeps it converged; motion or a
     /// change of the scene's content starts one more pass through the jitter sequence.
     pub fn taa_settling(&self) -> bool {
         self.config.taa.enabled

@@ -184,10 +184,11 @@ reprojected at the output resolution with the motion of the closest internal pix
 clipped to the internal neighbourhood while anything changes; at rest it is not clipped, since
 detail thinner than an internal pixel is absent from the neighbourhood in most frames. Where
 there is no history (a reset, or reprojection from off screen), the pixel starts from a
-Catmull-Rom upsample of the current frame, which the samples replace. Materials sample their
-textures with a mip bias of `log2(scale)` (a uniform, `0` unless the main view upscales; the
-detail and parallax variant scales its explicit gradients), so textures resolve as sharply as
-at the output resolution. Settling, the change detection above and restarts are unchanged; a
+Catmull-Rom upsample of the current frame, which the samples replace. Mesh materials (standard,
+skinned, VAT) sample their textures with a mip bias of `log2(scale)` (a uniform, `0` unless the
+main view upscales; the detail and parallax variant scales its explicit gradients), so textures
+resolve as sharply as at the output resolution; sprites, points, water and lightmaps are not
+biased. Settling, the change detection above and restarts are unchanged; a
 new render scale or output size resets the history.
 
 An upscaling `ViewportPool` slot renders into a target of its laid-out size and blits it 1:1.
