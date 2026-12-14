@@ -70,6 +70,11 @@ struct TaaUniforms {
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
     /// suppression, share of the history in the presented image]`.
     clip: vec4<f32>,
+    /// `[width, height, 1 / width, 1 / height]` of the output (`viewport` unless upscaling).
+    output: vec4<f32>,
+    /// Upscaling: `[jitter (input pixels, +Y down), kernel weight a frame adds on average,
+    /// history weight kept at rest]`.
+    upscale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: TaaUniforms;
@@ -214,5 +219,144 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
 fn fs_taa_present(in: FsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.position.xy);
     return mix(textureLoad(backdrop_tex, px, 0), textureLoad(history_tex, px, 0), u.clip.w);
+}
+"#;
+
+/// Temporal upscaling resolve, appended to [`TAA_RESOLVE_WGSL`]: the scene, its depth and the
+/// velocity are at the input size (`u.viewport`), the history and the output at the output size
+/// (`u.output`).
+///
+/// Each output pixel gathers the 3×3 input pixels around it. Every input pixel is one sample
+/// of the scene at a known position (its centre shifted back by this frame's jitter), weighted
+/// by a smooth bump of radius one output pixel around the output pixel's centre; the history
+/// keeps the running weighted mean in `.rgb` and the summed weight in `.a`. Over a pass of the
+/// jitter sequence every output pixel is covered, so the mean converges to the scene filtered by
+/// the bump at the output resolution. Where a frame lands no sample near an output pixel, the
+/// pixel keeps its (reprojected, clipped) history. The history weight is capped at a full
+/// pass's worth while still, and at `1 / motion weight - 1` frames' worth while moving, so a
+/// frame enters at the same rate as without upscaling. Without history (a reset, or a
+/// reprojection off screen) the pixel starts from a Catmull-Rom upsample of this frame with a
+/// small weight, which the samples then replace.
+///
+/// Reads with `textureLoad` and `textureSampleLevel` only, like the resolve.
+pub(super) const TAA_UPSCALE_WGSL: &str = r#"
+/// Bicubic Catmull-Rom fetch of `tex` (`size` = `[width, height, 1 / width, 1 / height]`)
+/// from five bilinear taps.
+fn catmull_rom(tex: texture_2d<f32>, uv: vec2<f32>, size: vec4<f32>) -> vec4<f32> {
+    let sample_pos = uv * size.xy;
+    let center = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = sample_pos - center;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let uv0 = (center - vec2<f32>(1.0)) * size.zw;
+    let uv3 = (center + vec2<f32>(2.0)) * size.zw;
+    let uv12 = (center + w2 / w12) * size.zw;
+    var sum = textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv0.y), 0.0) * (w12.x * w0.y);
+    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv0.x, uv12.y), 0.0) * (w0.x * w12.y);
+    sum += textureSampleLevel(tex, lin_sampler, uv12, 0.0) * (w12.x * w12.y);
+    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv3.x, uv12.y), 0.0) * (w3.x * w12.y);
+    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv3.y), 0.0) * (w12.x * w3.y);
+    let weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(sum / max(weight, 1e-4), vec4<f32>(0.0));
+}
+
+/// Weight of a sample `offset` output pixels from an output pixel's centre: `(1 - r²)²` within
+/// one output pixel, zero beyond.
+fn upscale_kernel(offset: vec2<f32>) -> f32 {
+    let t = max(1.0 - dot(offset, offset), 0.0);
+    return t * t;
+}
+
+@fragment
+fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
+    let uv = in.position.xy * u.output.zw;
+    // The output pixel's centre in input pixels where the scene is unjittered, and the input
+    // pixel that shows that point this frame.
+    let centre = uv * u.viewport.xy;
+    let jitter = u.upscale.xy;
+    let base = vec2<i32>(floor(centre + jitter));
+    let output_per_input = u.output.xy * u.viewport.zw;
+
+    // 3x3 input neighbourhood: colour moments and bounds in YCoCg, the closest depth, and the
+    // kernel-weighted samples.
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    var lo = vec3<f32>(1e20);
+    var hi = vec3<f32>(-1e20);
+    var closest_depth = 2.0;
+    var closest_px = base;
+    var sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let q = clamp_px(base + vec2<i32>(dx, dy));
+            let c = max(textureLoad(color_tex, q, 0).rgb, vec3<f32>(0.0));
+            let y = rgb_to_ycocg(c);
+            m1 += y;
+            m2 += y * y;
+            lo = min(lo, y);
+            hi = max(hi, y);
+            let d = load_depth(q);
+            let closer = d < closest_depth;
+            closest_depth = select(closest_depth, d, closer);
+            closest_px = select(closest_px, q, closer);
+            // Where this sample saw the scene, relative to the output pixel's centre.
+            let offset = (vec2<f32>(q) + vec2<f32>(0.5) - jitter - centre) * output_per_input;
+            let w = upscale_kernel(offset);
+            sum += c * w;
+            weight_sum += w;
+        }
+    }
+
+    // Camera motion from depth, unless an object's own motion was stamped at that depth.
+    let closest_uv = (vec2<f32>(closest_px) + vec2<f32>(0.5)) * u.viewport.zw;
+    let ndc = vec2<f32>(closest_uv.x * 2.0 - 1.0, 1.0 - closest_uv.y * 2.0);
+    let h = u.reproject * vec4<f32>(ndc, closest_depth, 1.0);
+    let history_ndc = h.xy / max(h.w, 1e-6);
+    let history_closest = vec2<f32>(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5);
+    var motion = select(vec2<f32>(4.0), closest_uv - history_closest, h.w > 1e-6);
+    let stamped_depth = textureLoad(motion_depth_tex, closest_px, 0);
+    let stamped = u.params.z > 0.5 && stamped_depth < 1.0
+        && abs(stamped_depth - closest_depth) <= 0.02 * max(1.0 - closest_depth, 1e-4) + 1e-6;
+    motion = select(motion, textureLoad(velocity_tex, closest_px, 0).xy, stamped);
+
+    let history_uv = uv - motion;
+    let history = catmull_rom(history_tex, history_uv, u.output);
+    let spatial = catmull_rom(color_tex, (centre + jitter) * u.viewport.zw, u.viewport).rgb;
+    let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
+    let fresh = off_screen || u.params.w > 0.5;
+
+    // Variance clipping against the input neighbourhood while anything moves or changes (the
+    // bounded clip, see `clip_params`). At rest the history is clipped not at all: nothing in
+    // it is stale, and detail thinner than an input pixel is missing from the neighbourhood in
+    // many of the frames, which even a wide box would erase.
+    let mean = m1 / 9.0;
+    let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
+    let bounded = u.clip.y > 0.5;
+    let box_lo = max(mean - u.clip.x * sigma, lo);
+    let box_hi = min(mean + u.clip.x * sigma, hi);
+    let history_ycocg = rgb_to_ycocg(history.rgb);
+    let clipped = select(history_ycocg, clip_to_box(box_lo, box_hi, history_ycocg), bounded);
+
+    // The weight the history keeps: capped at a pass's worth at rest and at the motion
+    // feedback's worth once the pixel moves a full output pixel.
+    let per_frame = u.upscale.z;
+    let motion_cap = per_frame * (1.0 / max(u.params.y, 1e-3) - 1.0);
+    let motion_px = length(motion * u.output.xy);
+    let cap = mix(u.upscale.w, min(motion_cap, u.upscale.w), clamp(motion_px, 0.0, 1.0));
+    let prior = select(min(history.a, cap), 0.1 * per_frame, fresh);
+    let prior_rgb = select(max(ycocg_to_rgb(clipped), vec3<f32>(0.0)), spatial, fresh);
+    let current = select(spatial, sum / max(weight_sum, 1e-6), weight_sum > 1e-6);
+
+    // While anything moves, the same luminance weighting against fireflies as `fs_taa`.
+    let share = weight_sum / max(prior + weight_sum, 1e-6);
+    let firefly = u.clip.z;
+    let w_cur = share / (1.0 + firefly * max(rgb_to_ycocg(current).x - 1.0, 0.0));
+    let w_prior = (1.0 - share) / (1.0 + firefly * max(rgb_to_ycocg(prior_rgb).x - 1.0, 0.0));
+    let rgb = (current * w_cur + prior_rgb * w_prior) / max(w_cur + w_prior, 1e-6);
+    return vec4<f32>(rgb, prior + weight_sum);
 }
 "#;

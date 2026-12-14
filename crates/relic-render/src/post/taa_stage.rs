@@ -5,6 +5,10 @@
 //! The resolve writes a stable output texture that bloom and the composite bind once, then copies
 //! it into the history texture the next frame reads. Copying instead of alternating two history
 //! textures keeps every downstream bind group unchanged from frame to frame.
+//!
+//! While TAA upscales, the velocity prepass and everything the resolve reads run at the scene's
+//! scaled size, and the output, history and fade backdrop are output-sized; the upscaling
+//! resolve (`fs_taa_upscale`) is compiled on first use.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2};
@@ -17,7 +21,7 @@ use super::stage::{
 use super::taa::{TaaChange, TaaHistory, is_camera_cut, reprojection_matrix, taa_jitter_ndc};
 use super::taa_velocity::{TaaVelocityPipeline, VELOCITY_FORMAT};
 use super::taa_watch::{SceneChange, SceneWatch, UpstreamConfig, clip_params};
-use super::taa_wgsl::TAA_RESOLVE_WGSL;
+use super::taa_wgsl::{TAA_RESOLVE_WGSL, TAA_UPSCALE_WGSL};
 use super::{EffectComposer, HDR_COLOR_FORMAT, PostProcessConfig};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::texture::sampled_texture_entry;
@@ -33,13 +37,26 @@ struct TaaUniforms {
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
     /// suppression, share of the history in the presented image]`.
     clip: [f32; 4],
+    /// `[width, height, 1 / width, 1 / height]` of the output, which is [`Self::viewport`]
+    /// unless upscaling.
+    output: [f32; 4],
+    /// Upscaling only: `[jitter x, jitter y (input pixels, +Y down), expected kernel weight per
+    /// frame, history weight kept at rest]` (see `fs_taa_upscale`).
+    upscale: [f32; 4],
 }
+
+/// Radius-one bump kernel of the upscaling resolve integrated over the plane (`π / 3` output
+/// pixels²): times the input's pixel density per output pixel, the kernel weight one jittered
+/// frame adds to an output pixel on average.
+const UPSCALE_KERNEL_AREA: f32 = std::f32::consts::PI / 3.0;
 
 #[derive(Debug)]
 struct ResolvePipeline {
     msaa: bool,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    /// The upscaling resolve, on the same layout, compiled the first time TAA upscales.
+    upscale: Option<wgpu::RenderPipeline>,
     /// Fades the captured image into the history during a fading restart.
     present_bgl: wgpu::BindGroupLayout,
     present: wgpu::RenderPipeline,
@@ -83,8 +100,12 @@ impl Target {
 
 #[derive(Debug)]
 struct TaaTargets {
+    /// Size of the output, history and backdrop.
     width: u32,
     height: u32,
+    /// Size of the scene the resolve reads, and of the velocity prepass: the output size
+    /// unless upscaling.
+    input: (u32, u32),
     /// Resolve output: the HDR chain's tail, read by bloom and the composite.
     out: Target,
     /// The running average: last frame's resolve output.
@@ -100,17 +121,21 @@ struct TaaTargets {
 }
 
 impl TaaTargets {
-    /// Bytes per pixel: two `Rgba16Float` colors, `Rg16Float` velocity and `Depth32Float`.
-    const BYTES_PER_PIXEL: u64 = 8 + 8 + 4 + 4;
+    /// Bytes per output pixel: two `Rgba16Float` colors.
+    const OUTPUT_BYTES_PER_PIXEL: u64 = 8 + 8;
+    /// Bytes per input pixel: `Rg16Float` velocity and `Depth32Float`.
+    const INPUT_BYTES_PER_PIXEL: u64 = 4 + 4;
     /// Bytes per pixel of the `Rgba16Float` backdrop, once allocated.
     const BACKDROP_BYTES_PER_PIXEL: u64 = 8;
 
-    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let size = (width.max(1), height.max(1));
+    fn new(device: &wgpu::Device, input: (u32, u32), output: (u32, u32)) -> Self {
+        let size = (output.0.max(1), output.1.max(1));
+        let input = (input.0.max(1), input.1.max(1));
         let none = wgpu::TextureUsages::empty();
         Self {
             width: size.0,
             height: size.1,
+            input,
             out: Target::new(
                 device,
                 "relic-taa-out",
@@ -126,9 +151,25 @@ impl TaaTargets {
                 wgpu::TextureUsages::COPY_DST,
             ),
             backdrop: None,
-            velocity: Target::new(device, "relic-taa-velocity", size, VELOCITY_FORMAT, none),
-            motion_depth: Target::new(device, "relic-taa-motion-depth", size, DEPTH_FORMAT, none),
+            velocity: Target::new(device, "relic-taa-velocity", input, VELOCITY_FORMAT, none),
+            motion_depth: Target::new(device, "relic-taa-motion-depth", input, DEPTH_FORMAT, none),
         }
+    }
+
+    /// Whether the resolve reconstructs a larger output than the scene it reads.
+    fn upscaled(&self) -> bool {
+        self.input != (self.width, self.height)
+    }
+
+    fn bytes(&self) -> u64 {
+        let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        let output = Self::OUTPUT_BYTES_PER_PIXEL
+            + self
+                .backdrop
+                .as_ref()
+                .map_or(0, |_| Self::BACKDROP_BYTES_PER_PIXEL);
+        pixels((self.width, self.height)) * output
+            + pixels(self.input) * Self::INPUT_BYTES_PER_PIXEL
     }
 }
 
@@ -197,13 +238,19 @@ impl TaaStage {
         }
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    /// Allocates the targets for resolving an `input`-sized scene into an `output`-sized image,
+    /// dropping the history when either size changed.
+    fn ensure_targets(&mut self, device: &wgpu::Device, input: (u32, u32), output: (u32, u32)) {
+        let (input, output) = (
+            (input.0.max(1), input.1.max(1)),
+            (output.0.max(1), output.1.max(1)),
+        );
         let fits = self
             .targets
             .as_ref()
-            .is_some_and(|t| t.width == width.max(1) && t.height == height.max(1));
+            .is_some_and(|t| t.input == input && (t.width, t.height) == output);
         if !fits {
-            self.targets = Some(TaaTargets::new(device, width, height));
+            self.targets = Some(TaaTargets::new(device, input, output));
             self.bind_group = None;
             self.present_bind_group = None;
             self.history.reset();
@@ -226,7 +273,13 @@ impl TaaStage {
             self.bind_group = None;
             self.present_bind_group = None;
         }
-        self.ensure_targets(cx.device, cx.width, cx.height);
+        self.ensure_targets(cx.device, (cx.width, cx.height), cx.taa_output);
+        if let (Some(pipe), Some(t)) = (&mut self.pipeline, &self.targets)
+            && t.upscaled()
+            && pipe.upscale.is_none()
+        {
+            pipe.upscale = Some(Self::build_upscale_pipeline(cx.device, pipe));
+        }
         let (Some(pipe), Some(t)) = (&self.pipeline, &self.targets) else {
             return color.clone();
         };
@@ -279,15 +332,16 @@ impl TaaStage {
 
     /// Advances the history, resolves this frame into the output, and copies the output into
     /// the history for the next frame. `cx.camera` is the jittered camera the scene was drawn
-    /// with.
+    /// with; `area` is the scene's pixel count relative to the output's (`1` unless upscaling).
     pub(super) fn encode(
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         post: &PostProcessConfig,
+        area: f32,
     ) {
         let cfg = &post.taa;
-        let samples = cfg.sample_count();
+        let samples = cfg.sample_count_at(area);
         let camera = cx.camera.with_jitter(Vec2::ZERO);
         self.check_continuity(&camera, samples);
         let view_proj = camera.view_proj();
@@ -323,6 +377,10 @@ impl TaaStage {
         else {
             return;
         };
+        let output = {
+            let (w, h) = (t.width as f32, t.height as f32);
+            [w, h, 1.0 / w, 1.0 / h]
+        };
         let uniforms = TaaUniforms {
             reproject: reprojection_matrix(cx.camera.view_proj(), prev_view_proj, cx.camera.jitter)
                 .to_cols_array_2d(),
@@ -338,6 +396,8 @@ impl TaaStage {
                     clip_params(change != TaaChange::None, self.scene.unvectored);
                 [size, bounded, firefly, blend.present]
             },
+            output,
+            upscale: upscale_params(cx, area, samples),
         };
         cx.queue
             .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
@@ -363,11 +423,15 @@ impl TaaStage {
                 size,
             );
         }
+        let resolve = match &pipe.upscale {
+            Some(upscale) if t.upscaled() => upscale,
+            _ => &pipe.pipeline,
+        };
         fullscreen_pass(
             encoder,
             "relic-taa-resolve-pass",
             &t.out.view,
-            &pipe.pipeline,
+            resolve,
             bind_group,
         );
         encoder.copy_texture_to_texture(
@@ -409,13 +473,7 @@ impl TaaStage {
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        self.targets.as_ref().map_or(0, |t| {
-            let per_pixel = TaaTargets::BYTES_PER_PIXEL
-                + t.backdrop
-                    .as_ref()
-                    .map_or(0, |_| TaaTargets::BACKDROP_BYTES_PER_PIXEL);
-            u64::from(t.width) * u64::from(t.height) * per_pixel
-        })
+        self.targets.as_ref().map_or(0, TaaTargets::bytes)
     }
 
     fn build_pipeline(device: &wgpu::Device, msaa: bool) -> ResolvePipeline {
@@ -460,10 +518,46 @@ impl TaaStage {
             msaa,
             bgl,
             pipeline,
+            upscale: None,
             present_bgl,
             present,
         }
     }
+
+    /// The upscaling resolve on `pipe`'s bind-group layout, so it binds the same group.
+    fn build_upscale_pipeline(
+        device: &wgpu::Device,
+        pipe: &ResolvePipeline,
+    ) -> wgpu::RenderPipeline {
+        let body = format!("{TAA_RESOLVE_WGSL}\n{TAA_UPSCALE_WGSL}");
+        let shader = fullscreen_shader(device, "relic-taa-upscale-shader", Some(pipe.msaa), &body);
+        fullscreen_pipeline(
+            device,
+            "relic-taa-upscale-pipeline",
+            &pipe.bgl,
+            &shader,
+            "fs_taa_upscale",
+            HDR_COLOR_FORMAT,
+        )
+    }
+}
+
+/// The resolve's `upscale` uniform for this frame: the jitter in input pixels, the kernel
+/// weight a frame adds to an output pixel on average, and the history weight kept at rest, a
+/// full sequence's worth, so the history is the mean of one pass and a later pass blends in at
+/// `1 / samples` per frame as without upscaling. Zero unless upscaling.
+fn upscale_params(cx: &StageCx<'_>, area: f32, samples: u32) -> [f32; 4] {
+    if area >= 1.0 {
+        return [0.0; 4];
+    }
+    let jitter = cx.camera.jitter;
+    let per_frame = UPSCALE_KERNEL_AREA * area;
+    [
+        0.5 * jitter.x * cx.width as f32,
+        -0.5 * jitter.y * cx.height as f32,
+        per_frame,
+        per_frame * samples as f32,
+    ]
 }
 
 /// Whether two view-projection matrices are equal up to float noise.
@@ -485,11 +579,11 @@ impl EffectComposer {
         }
         let device = self.device.clone();
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+        let samples = cfg.sample_count_at(self.taa_input_area());
         let stage = self
             .lazy
             .taa
             .get_or_insert_with(|| Box::new(TaaStage::new(&device)));
-        let samples = cfg.sample_count();
         stage.check_continuity(&camera.with_jitter(Vec2::ZERO), samples);
         camera.with_jitter(taa_jitter_ndc(stage.history.jitter_index(), samples, w, h))
     }
@@ -551,7 +645,8 @@ impl EffectComposer {
         objects_moved: bool,
         content_changed: bool,
     ) -> bool {
-        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+        let input = (self.hdr_target.width(), self.hdr_target.height());
+        let output = self.taa_output_size();
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return false;
         };
@@ -560,7 +655,7 @@ impl EffectComposer {
         if !objects_moved {
             return false;
         }
-        stage.ensure_targets(device, w, h);
+        stage.ensure_targets(device, input, output);
         let unjittered = camera.with_jitter(Vec2::ZERO).view_proj();
         let prev = stage.prev_camera.map_or(unjittered, |c| c.view_proj());
         stage
@@ -624,7 +719,7 @@ mod tests {
 
     #[test]
     fn taa_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<TaaUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<TaaUniforms>(), 144);
         assert_eq!(std::mem::size_of::<TaaUniforms>() % 16, 0);
     }
 }

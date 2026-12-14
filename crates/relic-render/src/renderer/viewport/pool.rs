@@ -7,7 +7,7 @@ use relic_core::{Camera, Scene};
 
 use super::EmbeddedViewport;
 use crate::context::TargetFormats;
-use crate::post::PostProcessConfig;
+use crate::post::{PostProcessConfig, scaled_extent};
 use crate::renderer::{RenderStats, Renderer};
 #[cfg(doc)]
 use crate::{blit::BlitPass, post::EffectComposer};
@@ -77,9 +77,12 @@ impl ViewportPool {
     /// Renders every slot at `scale` times its laid-out pixel size on each axis, clamped to
     /// [`Self::MIN_RENDER_SCALE`]`..=1.0` (a non-finite `scale` means `1.0`).
     ///
-    /// [`Self::blit_slot`] still fills the slot's whole rectangle, filtering the smaller image
-    /// up, so a host trades sharpness for fill rate on a high-density display or a weak GPU.
-    /// Slot targets are reallocated at the new size on the next encode.
+    /// [`Self::blit_slot`] still fills the slot's whole rectangle, so a host trades sharpness
+    /// for fill rate on a high-density display or a weak GPU. A slot whose post-processing has
+    /// TAA upscaling on ([`crate::TaaConfig::upscale`]) renders its scene at the scaled size
+    /// and reconstructs its laid-out size temporally, so its target is full size and the blit
+    /// copies it unscaled; any other slot renders its target at the scaled size and the blit
+    /// filters it up. Slot targets are reallocated at the new size on the next encode.
     pub fn set_render_scale(&mut self, scale: f32) {
         self.render_scale = if scale.is_finite() {
             scale.clamp(Self::MIN_RENDER_SCALE, 1.0)
@@ -91,8 +94,19 @@ impl ViewportPool {
     /// The pixel size a slot laid out at `pixel_size` renders at under [`Self::render_scale`]:
     /// the size of the targets that custom draws in the slot's scene pass write to.
     pub fn render_size(&self, pixel_size: (u32, u32)) -> (u32, u32) {
-        let scaled = |v: u32| ((v.max(1) as f32 * self.render_scale).round() as u32).max(1);
-        (scaled(pixel_size.0), scaled(pixel_size.1))
+        (
+            scaled_extent(pixel_size.0, self.render_scale),
+            scaled_extent(pixel_size.1, self.render_scale),
+        )
+    }
+
+    /// Whether `slot` reconstructs its laid-out size with TAA upscaling: its post-processing
+    /// has [`crate::TaaConfig::upscales`] and [`Self::render_scale`] is below `1`.
+    pub fn slot_upscales(&self, slot: u32) -> bool {
+        self.render_scale < 1.0
+            && self
+                .slot_post_processing(slot)
+                .is_some_and(|config| config.taa.upscales())
     }
 
     /// Switches every slot to `samples` MSAA samples (`4` and above mean 4×, anything lower
@@ -283,11 +297,17 @@ impl ViewportPool {
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) {
         let frame = self.frame;
-        let pixel_size = self.render_size(pixel_size);
+        let pixel_size = if self.slot_upscales(slot) {
+            pixel_size
+        } else {
+            self.render_size(pixel_size)
+        };
+        let render_scale = self.render_scale;
         let _ = self.viewport_mut(device, slot);
         if let Some(entry) = self.slots.get_mut(&slot) {
             entry.last_used_frame = frame;
             entry.rendered_in_current_frame = true;
+            entry.viewport.set_render_scale(render_scale);
             entry.viewport.encode_frame_with_custom_draws(
                 device,
                 queue,

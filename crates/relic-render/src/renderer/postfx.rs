@@ -56,7 +56,7 @@ impl Renderer {
         output_target: &OffscreenTarget,
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
-        composer.ensure_size(device, output_target.width(), output_target.height());
+        composer.ensure_output_size(device, output_target.width(), output_target.height());
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
         // the selection outline, an overlay on the finished image, keeps the original one.
         let jittered = composer.taa_jittered_camera(camera);

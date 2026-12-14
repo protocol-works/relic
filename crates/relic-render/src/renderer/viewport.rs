@@ -26,6 +26,8 @@ pub struct EmbeddedViewport {
     post_config: Option<PostProcessConfig>,
     composer: Option<EffectComposer>,
     surface: Option<(OffscreenTarget, BlitSource)>,
+    /// [`EffectComposer::set_render_scale`] of the composer.
+    render_scale: f32,
 }
 
 impl EmbeddedViewport {
@@ -65,6 +67,7 @@ impl EmbeddedViewport {
             post_config,
             composer: None,
             surface: None,
+            render_scale: 1.0,
         }
     }
 
@@ -140,6 +143,15 @@ impl EmbeddedViewport {
                 self.composer = None;
             }
         }
+    }
+
+    /// Renders the scene at `scale` times the target size while temporal anti-aliasing upscales
+    /// ([`crate::TaaConfig::upscale`]): the target stays at the size passed to
+    /// [`Self::encode_frame`] and TAA reconstructs it, so [`Self::blit`] copies it unscaled.
+    /// Without upscaling the scene renders at the target size. See
+    /// [`EffectComposer::set_render_scale`].
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = scale;
     }
 
     /// Active [`PostProcessConfig`] if HDR post-processing is enabled.
@@ -284,7 +296,6 @@ impl EmbeddedViewport {
             let composer = match &mut self.composer {
                 Some(comp) => {
                     comp.set_samples(device, samples);
-                    comp.ensure_size(device, w, h);
                     comp.set_config(cfg);
                     comp
                 }
@@ -292,6 +303,8 @@ impl EmbeddedViewport {
                     .composer
                     .insert(EffectComposer::with_config(device, w, h, samples, cfg)),
             };
+            composer.set_render_scale(self.render_scale);
+            composer.ensure_output_size(device, w, h);
             self.renderer.encode_with_composer_and_custom_draws(
                 composer,
                 device,
