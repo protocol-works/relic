@@ -1,6 +1,7 @@
-//! GPU tests for surface detail: a [`DetailMap`] changes a surface only where it applies and
-//! nothing at neutral values, and [`Parallax`] hides a recessed floor behind the wall of a
-//! height step by the expected distance.
+//! GPU tests for surface detail: a [`DetailMap`] changes a surface only where it applies,
+//! nothing at neutral values, lands where its UV scale and offset put it and tilts the normal
+//! the way it says; [`Parallax`] shifts a recessed floor by the expected distance, and its march
+//! and refinement hit where the CPU reference [`Parallax::trace`] does.
 //!
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
@@ -289,4 +290,212 @@ fn parallax_shifts_a_recessed_floor_by_scale_times_tangent() {
         &camera,
     );
     assert!(far == flat, "faded parallax changed the floor");
+}
+
+#[test]
+fn detail_lands_where_its_uv_scale_and_offset_put_it() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let mut scene = scene();
+    let camera = top_camera();
+    let base = StandardMaterial::new([0.8, 0.8, 0.8], 0.0, 0.6).with_rim(0.0);
+    let plain = floor(&gpu, &mut renderer, &mut scene, base, &camera);
+    // Two detail texels along `u`, repeating: a dark one, then a neutral one.
+    let n = DETAIL_NEUTRAL;
+    let grain = scene.add_texture(
+        Texture2D::from_rgba8(2, 1, vec![40, n, n, 255, n, n, n, 255])
+            .with_srgb(false)
+            .with_filter(TextureFilter::Nearest)
+            .with_wrap(TextureWrap::Repeat)
+            .with_generate_mipmaps(false),
+    );
+    // Screen `x` runs along `u`. Tiled twice, the dark texel covers `u` in `[0, 0.25)` and
+    // `[0.5, 0.75)`; shifted a quarter of a detail repeat, `[0, 0.125)`, `[0.375, 0.625)` and
+    // `[0.875, 1)`. Each point checked lies under the other texel in the other case, and under
+    // the neutral one at the base UV scale.
+    for (offset, dark, neutral) in [
+        (0.0, [0.125, 0.625], [0.375, 0.875]),
+        (0.25, [0.4, 0.9], [0.2, 0.7]),
+    ] {
+        let detail = DetailMap::new(grain)
+            .with_uv_scale(2.0, 1.0)
+            .with_uv_offset(offset, 0.0);
+        let frame = floor(
+            &gpu,
+            &mut renderer,
+            &mut scene,
+            base.with_detail_map(detail),
+            &camera,
+        );
+        let at = |rgba: &[u8], u: f32| brightness(rgba, (u * W as f32) as u32, H / 2);
+        for u in dark {
+            let (before, after) = (at(&plain, u), at(&frame, u));
+            assert!(
+                after * 10 < before * 8,
+                "offset {offset}: u = {u} is under the dark texel: {before} -> {after}"
+            );
+        }
+        for u in neutral {
+            let (before, after) = (at(&plain, u), at(&frame, u));
+            assert!(
+                before.abs_diff(after) <= 3,
+                "offset {offset}: u = {u} is under the neutral texel: {before} -> {after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_detail_normal_tilted_toward_u_faces_a_light_from_u() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let camera = top_camera();
+    // Neutral albedo, a detail normal tilted toward `+u` (screen and world `+X`).
+    let n = DETAIL_NEUTRAL;
+    let brightness_lit_from = |renderer: &mut Renderer, x: f32, detail: bool| {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_directional_light(DirectionalLight::new(Vec3::new(x, 0.35, 0.0), 1.0));
+        let tilted = DetailMap::new(detail_texture(&mut scene, [n, 218, n, 255]));
+        let base = StandardMaterial::new([0.8, 0.8, 0.8], 0.0, 0.9).with_rim(0.0);
+        let material = if detail {
+            base.with_detail_map(tilted)
+        } else {
+            base
+        };
+        let frame = floor(&gpu, renderer, &mut scene, material, &camera);
+        brightness(&frame, W / 2, H / 2)
+    };
+    for (x, side) in [(1.0, "+u"), (-1.0, "-u")] {
+        let flat = brightness_lit_from(&mut renderer, x, false);
+        let tilted = brightness_lit_from(&mut renderer, x, true);
+        if x > 0.0 {
+            assert!(tilted > flat + 20, "lit from {side}: {flat} -> {tilted}");
+        } else {
+            assert!(tilted + 20 < flat, "lit from {side}: {flat} -> {tilted}");
+        }
+    }
+}
+
+/// Texels of the height alpha the march test reads: two waves along `u`.
+const HEIGHT_TEXELS: usize = 64;
+
+fn wave_height(u: f32) -> u8 {
+    let h = 0.5 + 0.5 * (u * 4.0 * std::f32::consts::PI).cos();
+    (h * 255.0).round() as u8
+}
+
+/// The height texture read as the GPU reads it: linearly filtered between texel centres and
+/// clamped at the edges.
+fn sampled_height(alpha: &[u8], u: f32) -> f32 {
+    let x = u * alpha.len() as f32 - 0.5;
+    let last = alpha.len() - 1;
+    let i = (x.floor().max(0.0) as usize).min(last);
+    let j = (i + 1).min(last);
+    let t = (x - x.floor()).clamp(0.0, 1.0);
+    let t = if x < 0.0 { 0.0 } else { t };
+    (f32::from(alpha[i]) * (1.0 - t) + f32::from(alpha[j]) * t) / 255.0
+}
+
+#[test]
+fn parallax_marches_and_refines_like_the_cpu_reference() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let mut scene = scene();
+    let degrees = 60.0_f32;
+    let camera = tilted_camera(degrees);
+    // An albedo that rises with `u`, so each pixel's colour tells which `u` its ray hit.
+    let ramp: Vec<u8> = (0..=255u8).flat_map(|i| [i, i, i, 255]).collect();
+    let albedo = scene.add_texture(
+        Texture2D::from_rgba8(256, 1, ramp)
+            .with_srgb(false)
+            .with_wrap(TextureWrap::ClampToEdge)
+            .with_generate_mipmaps(false),
+    );
+    let alpha: Vec<u8> = (0..HEIGHT_TEXELS)
+        .map(|i| wave_height((i as f32 + 0.5) / HEIGHT_TEXELS as f32))
+        .collect();
+    let texels: Vec<u8> = alpha.iter().flat_map(|a| [128, 128, 255, *a]).collect();
+    let height = scene.add_texture(
+        Texture2D::from_rgba8(HEIGHT_TEXELS as u32, 1, texels)
+            .with_srgb(false)
+            .with_wrap(TextureWrap::ClampToEdge)
+            .with_generate_mipmaps(false),
+    );
+    let base = StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 1.0)
+        .with_rim(0.0)
+        .with_map(albedo)
+        .with_normal_map(height);
+    // Between 2 layers looking straight down and 8 at grazing angles: 5 at 60 degrees.
+    let parallax = Parallax::new(0.2).with_steps(2, 8);
+    assert_eq!(parallax.steps_for(degrees.to_radians().cos()), 5);
+
+    let flat = floor(&gpu, &mut renderer, &mut scene, base, &camera);
+    let marched = floor(
+        &gpu,
+        &mut renderer,
+        &mut scene,
+        base.with_parallax(parallax),
+        &camera,
+    );
+
+    // The floor spans `x` in `-1..1`, `u = (x + 1) / 2`; the screen row of `u`.
+    let row_of = |u: f32| {
+        let [_, y] = camera
+            .project_to_screen(Vec3::new(2.0 * u - 1.0, 0.0, 0.0), W as f32, H as f32)
+            .expect("on screen");
+        y
+    };
+    let column = W / 2;
+    // The unshifted floor maps `u` to a brightness.
+    let lit = |u: f32| {
+        let y = row_of(u) - 0.5;
+        let (y0, t) = (y.floor(), y - y.floor());
+        let (a, b) = (
+            brightness(&flat, column, y0 as u32) as f32,
+            brightness(&flat, column, y0 as u32 + 1) as f32,
+        );
+        a + (b - a) * t
+    };
+    assert!(
+        lit(0.9) > lit(0.1) + 300.0,
+        "the ramp reads: {} {}",
+        lit(0.1),
+        lit(0.9)
+    );
+
+    let (s, c) = degrees.to_radians().sin_cos();
+    let toward_eye = Vec3::new(s, 0.0, c);
+    let height_at = |p: relic_core::glam::Vec2| sampled_height(&alpha, p.x);
+    let mut errors = Vec::new();
+    for y in 0..H {
+        // The `u` whose row is `y`, by bisection.
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if row_of(mid) < y as f32 + 0.5 {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let u = 0.5 * (lo + hi);
+        let hit = parallax.trace(height_at, relic_core::glam::Vec2::new(u, 0.5), toward_eye);
+        if !(0.35..0.95).contains(&u) || !(0.05..0.95).contains(&hit.x) {
+            continue;
+        }
+        let expected = lit(hit.x);
+        let got = brightness(&marched, column, y) as f32;
+        // In units of `u`, through the slope of the ramp.
+        let slope = (lit(hit.x + 0.02) - lit(hit.x - 0.02)) / 0.04;
+        errors.push(((got - expected) / slope).abs());
+    }
+    assert!(errors.len() > 20, "enough rows compared: {}", errors.len());
+    errors.sort_by(f32::total_cmp);
+    let median = errors[errors.len() / 2];
+    let worst = errors[errors.len() - 1];
+    assert!(
+        median < 0.01 && worst < 0.03,
+        "the shader's hits stray from the reference by a median {median} and up to {worst} in u"
+    );
 }
