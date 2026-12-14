@@ -42,6 +42,10 @@ mod ssr;
 mod ssr_surface;
 mod ssr_wgsl;
 mod stage;
+mod taa;
+mod taa_stage;
+mod taa_velocity;
+mod taa_wgsl;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
@@ -55,6 +59,8 @@ pub use shafts::{
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
+pub use taa::{MAX_TAA_SAMPLES, TaaConfig};
+pub(crate) use taa_velocity::TaaPrevInstance;
 
 use composite::CompositeUniforms;
 use film::FILM_WGSL;
@@ -982,7 +988,7 @@ impl EffectComposer {
         {
             self.attachments.composite_bg_dirty = true;
         }
-        if !(config.fxaa || config.smaa.enabled) {
+        if !(config.fxaa_active() || config.smaa_active()) {
             self.attachments.fxaa = None;
         }
         if !(config.outline.enabled && config.outline.thickness_px > 0.0) {
@@ -1168,8 +1174,8 @@ impl EffectComposer {
 
         let run_ssao = self.config.ssao.enabled && self.config.ssao.intensity > 0.0;
         let run_bloom = self.config.bloom.enabled && self.config.bloom.intensity > 0.0;
-        let run_smaa = self.config.smaa.enabled;
-        let run_fxaa = self.config.fxaa && !run_smaa;
+        let run_smaa = self.config.smaa_active();
+        let run_fxaa = self.config.fxaa_active();
         // FXAA and SMAA both read a tone-mapped LDR intermediate carrying perceptual luma.
         let run_ldr = run_fxaa || run_smaa;
         let run_outline = self.config.outline.enabled

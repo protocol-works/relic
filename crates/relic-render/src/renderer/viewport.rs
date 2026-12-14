@@ -99,6 +99,12 @@ impl EmbeddedViewport {
         self.renderer.stats()
     }
 
+    /// Returns `true` while temporal anti-aliasing ([`crate::TaaConfig`]) has not yet converged
+    /// on this viewport, so the host should draw another frame before resting.
+    pub fn taa_settling(&self) -> bool {
+        self.post_config.is_some() && self.composer.as_ref().is_some_and(|c| c.taa_settling())
+    }
+
     /// Enables, updates, or disables (`None`) HDR post-processing ([`EffectComposer`]: SSAO, Bloom,
     /// ACES/AgX/Reinhard Tone Mapping, Exposure, and FXAA) on this viewport.
     pub fn set_post_processing(&mut self, config: Option<PostProcessConfig>) {
@@ -652,6 +658,14 @@ impl ViewportPool {
     #[inline]
     pub fn slot_stats(&self, slot: u32) -> Option<RenderStats> {
         self.slots.get(&slot).map(|entry| entry.viewport.stats())
+    }
+
+    /// [`EmbeddedViewport::taa_settling`] of `slot`: `true` while its temporal anti-aliasing
+    /// still wants frames (`false` for an unknown slot).
+    pub fn slot_taa_settling(&self, slot: u32) -> bool {
+        self.slots
+            .get(&slot)
+            .is_some_and(|entry| entry.viewport.taa_settling())
     }
 
     /// Sums [`RenderStats`] (`draw_calls`, `instances`, `triangles`, `particles`, etc.) across all

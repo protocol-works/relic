@@ -165,6 +165,7 @@ enum SortedDraw {
 /// Per-frame PBR mesh record before instance-buffer assignment.
 #[derive(Clone, Copy, Debug)]
 struct MeshItem {
+    node: NodeId,
     key: GeoKey,
     instance: InstanceData,
     pipeline: MeshPipelineKey,
@@ -359,6 +360,7 @@ pub struct Renderer {
     point_instances: Vec<PointInstance>,
     ribbon_verts: Vec<RibbonVertex>,
     offscreen: offscreen::OffscreenViews,
+    motion: motion::MotionHistory,
     stats: RenderStats,
 }
 
@@ -447,6 +449,7 @@ impl Renderer {
             point_instances: Vec::new(),
             ribbon_verts: Vec::with_capacity(1024),
             offscreen: offscreen::OffscreenViews::default(),
+            motion: motion::MotionHistory::default(),
             stats: RenderStats::default(),
         }
     }
@@ -747,6 +750,7 @@ impl Renderer {
             }
             let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
             let item = MeshItem {
+                node: entry.node,
                 key,
                 instance,
                 pipeline: mesh_pipeline_key(material),
@@ -867,6 +871,7 @@ impl Renderer {
             self.ensure_batch(device, key, geometry, frame);
             let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
             let item = MeshItem {
+                node: lod.node,
                 key,
                 instance,
                 pipeline: mesh_pipeline_key(material),
@@ -1170,6 +1175,8 @@ impl Renderer {
             };
             let start = batch.instances.len() as u32;
             batch.instances.push(item.instance);
+            self.motion
+                .record(item.key, start, item.node, &item.instance);
             if item.outlined {
                 Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, item.key, start);
             }
@@ -1794,6 +1801,7 @@ impl Renderer {
             batch.instances.clear();
         }
         self.batch_order.clear();
+        self.motion.begin_view();
         self.lightmaps.begin_view();
         self.opaque_draws.clear();
         self.opaque_skinned_count = 0;
@@ -2365,6 +2373,7 @@ mod geo_key;
 mod instanced;
 mod lighting;
 mod material_cache;
+mod motion;
 mod offscreen;
 mod pipeline_key;
 mod postfx;

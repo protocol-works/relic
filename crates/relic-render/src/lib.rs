@@ -105,8 +105,9 @@ pub use post::{
     BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer,
     FilmGrainConfig, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
     MAX_CONTACT_SHADOW_STEPS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_SMAA_SEARCH_STEPS,
-    MAX_SSR_STEPS, OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig,
-    SmaaConfig, SsaoConfig, SsrConfig, SsrSurfacePipeline, ToneMapping, VignetteConfig,
+    MAX_SSR_STEPS, MAX_TAA_SAMPLES, OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline,
+    PostProcessConfig, SmaaConfig, SsaoConfig, SsrConfig, SsrSurfacePipeline, TaaConfig,
+    ToneMapping, VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};

@@ -1,0 +1,432 @@
+//! Temporal anti-aliasing settings ([`TaaConfig`]) and the CPU half of the technique: the Halton
+//! sub-pixel jitter sequence, the matrix that reprojects a pixel into the previous frame, and the
+//! [`TaaHistory`] state machine that decides how much history to keep and when accumulation has
+//! converged.
+//!
+//! Every frame renders the scene with the projection shifted by a different sub-pixel offset and
+//! blends the result into a history buffer reprojected from the previous frame, so edges, thin
+//! geometry and specular highlights resolve to their supersampled average over the sequence.
+//! While nothing moves the history converges after one pass through the sequence, and the stage
+//! stops asking for frames.
+
+use glam::{Mat4, Vec2};
+use relic_core::Camera;
+
+/// Upper bound on [`TaaConfig::samples`].
+pub const MAX_TAA_SAMPLES: u32 = 64;
+
+/// Temporal anti-aliasing settings for [`super::EffectComposer`]. Off by default.
+///
+/// While enabled, the scene is rendered with a sub-pixel jitter that changes every frame and the
+/// frames are accumulated into a history buffer, replacing FXAA and SMAA. Accumulation needs
+/// [`Self::samples`] frames to converge: [`super::EffectComposer::taa_settling`] reports when it
+/// still wants frames, so a host that rests at idle stops drawing once the image has settled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaaConfig {
+    /// Whether the scene is jittered and accumulated each frame.
+    pub enabled: bool,
+    /// Length of the Halton(2, 3) jitter sequence, which is also the number of still frames it
+    /// takes to converge, clamped to `2..=`[`MAX_TAA_SAMPLES`] (default `16`).
+    pub samples: u32,
+    /// Share of the reprojected history kept per frame while the camera or objects move, in
+    /// `0.0..=0.98` (default `0.9`). Higher is smoother but trails more behind fast motion.
+    pub feedback: f32,
+}
+
+impl Default for TaaConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl TaaConfig {
+    /// Enabled TAA with a `16`-sample jitter sequence and `0.9` motion feedback.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            samples: 16,
+            feedback: 0.9,
+        }
+    }
+
+    /// Default settings with TAA disabled.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self::new().with_enabled(false)
+    }
+
+    /// Enables or disables TAA.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the jitter sequence length (frames to converge).
+    #[inline]
+    #[must_use]
+    pub const fn with_samples(mut self, samples: u32) -> Self {
+        self.samples = samples;
+        self
+    }
+
+    /// Sets the share of history kept per frame while things move.
+    #[inline]
+    #[must_use]
+    pub const fn with_feedback(mut self, feedback: f32) -> Self {
+        self.feedback = feedback;
+        self
+    }
+
+    /// The jitter sequence length actually used, clamped to `2..=`[`MAX_TAA_SAMPLES`].
+    #[inline]
+    #[must_use]
+    pub fn sample_count(&self) -> u32 {
+        self.samples.clamp(2, MAX_TAA_SAMPLES)
+    }
+
+    /// Blend weight of the current frame for a pixel in motion (`1 - feedback`).
+    pub(super) fn motion_weight(&self) -> f32 {
+        1.0 - self.feedback.clamp(0.0, 0.98)
+    }
+}
+
+/// Element `index` of the van der Corput / Halton low-discrepancy sequence in `base`, in
+/// `0.0..1.0`.
+#[must_use]
+pub(crate) fn halton(mut index: u32, base: u32) -> f32 {
+    let base = base.max(2);
+    let inv_base = 1.0 / base as f32;
+    let mut fraction = inv_base;
+    let mut result = 0.0;
+    while index > 0 {
+        result += (index % base) as f32 * fraction;
+        index /= base;
+        fraction *= inv_base;
+    }
+    result
+}
+
+/// Sub-pixel jitter of frame `index` in a sequence of `samples`, in pixels within
+/// `-0.5..0.5` on each axis (`+Y` down, like pixel rows): Halton(2, 3), starting at element `1`
+/// so that no sample sits exactly on the pixel corner.
+#[must_use]
+pub(crate) fn taa_jitter_pixels(index: u32, samples: u32) -> Vec2 {
+    let i = index % samples.max(1) + 1;
+    Vec2::new(halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+}
+
+/// [`taa_jitter_pixels`] converted to the normalized-device-coordinate offset that
+/// [`Camera::with_jitter`] takes for a `width × height` target (`+Y` up).
+#[must_use]
+pub(crate) fn taa_jitter_ndc(index: u32, samples: u32, width: u32, height: u32) -> Vec2 {
+    let px = taa_jitter_pixels(index, samples);
+    Vec2::new(
+        2.0 * px.x / width.max(1) as f32,
+        -2.0 * px.y / height.max(1) as f32,
+    )
+}
+
+/// Maps a pixel of the current frame, as `(ndc.x, ndc.y, depth, 1)` under the jittered
+/// `jittered_view_proj`, to the clip-space position where the same surface point was in the
+/// previous, unjittered `prev_view_proj`, shifted by this frame's `jitter` (NDC).
+///
+/// The shift accounts for the current pixel sampling the scene `jitter` away from its centre:
+/// the history holds the unjittered image, so a still camera maps every pixel onto itself
+/// whatever the jitter.
+#[must_use]
+pub(crate) fn reprojection_matrix(
+    jittered_view_proj: Mat4,
+    prev_view_proj: Mat4,
+    jitter: Vec2,
+) -> Mat4 {
+    Mat4::from_translation(jitter.extend(0.0)) * prev_view_proj * jittered_view_proj.inverse()
+}
+
+/// Whether `current` is so far from `previous` that reprojection is meaningless and the history
+/// must be dropped: a different projection kind or field of view, a turn of more than 30°, or a
+/// jump of more than half the distance to the look-at target, all within one frame.
+#[must_use]
+pub(crate) fn is_camera_cut(previous: &Camera, current: &Camera) -> bool {
+    use relic_core::Projection::{Orthographic, Perspective};
+    let lens_changed = match (previous.projection, current.projection) {
+        (Perspective { fov_y_rad: a, .. }, Perspective { fov_y_rad: b, .. }) => {
+            (a - b).abs() > 0.25 * a.abs().max(1e-4)
+        }
+        (Orthographic { half_height: a, .. }, Orthographic { half_height: b, .. }) => {
+            (a - b).abs() > 0.25 * a.abs().max(1e-4)
+        }
+        _ => true,
+    };
+    let turned = previous.forward().dot(current.forward()) < 30_f32.to_radians().cos();
+    let reach = (previous.target - previous.eye).length().max(1e-4);
+    let jumped = previous.eye.distance(current.eye) > 0.5 * reach;
+    lens_changed || turned || jumped || !current.eye.is_finite()
+}
+
+/// Accumulation phase of [`TaaHistory`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TaaPhase {
+    /// No usable history: the next frame replaces it outright.
+    #[default]
+    Empty,
+    /// Jittered frames are being accumulated. `age` frames are in the history since it was last
+    /// reset; `still` is the run of consecutive frames in which nothing moved.
+    Accumulating {
+        /// Frames blended into the history since it was last emptied.
+        age: u32,
+        /// Consecutive frames without camera or object motion.
+        still: u32,
+    },
+    /// A full jitter sequence has been accumulated with nothing moving: no more frames needed.
+    Converged {
+        /// Frames blended into the history since it was last emptied.
+        age: u32,
+    },
+}
+
+/// What one accumulated frame does with the history, from [`TaaHistory::advance`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TaaBlend {
+    /// `true` when the history is discarded and the frame is taken as is.
+    pub(crate) reset: bool,
+    /// Blend weight of the current frame where nothing moves (`1.0` on a reset).
+    pub(crate) weight: f32,
+}
+
+/// The temporal accumulation state machine: which jitter sample the next frame uses, how much of
+/// the history each frame keeps, and when accumulation has converged.
+///
+/// After a reset the weights form a running average, so one still pass through the sequence
+/// yields its exact mean; after that the weight stays at `1 / samples`. Any redraw after
+/// convergence starts another pass that keeps the history, so the image does not shimmer and a
+/// change no motion test can see (a material edit, say) still settles fully.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TaaHistory {
+    phase: TaaPhase,
+    /// Jitter sequence index of the next frame (`0` after a reset).
+    sequence: u32,
+}
+
+impl TaaHistory {
+    /// The current phase.
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> TaaPhase {
+        self.phase
+    }
+
+    /// Drops the history: the next frame starts a new accumulation at jitter sample `0`.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Jitter sequence index for the frame about to be rendered.
+    #[must_use]
+    pub(crate) fn jitter_index(&self) -> u32 {
+        self.sequence
+    }
+
+    /// Whether the history has converged and no further frames are needed.
+    #[must_use]
+    pub(crate) fn converged(&self) -> bool {
+        matches!(self.phase, TaaPhase::Converged { .. })
+    }
+
+    /// Records one rendered frame of a `samples`-long sequence in which the camera or an object
+    /// `moving`, and returns how to blend it.
+    pub(crate) fn advance(&mut self, samples: u32, moving: bool) -> TaaBlend {
+        let samples = samples.max(1);
+        let (age, still) = match self.phase {
+            TaaPhase::Empty => (0, 0),
+            TaaPhase::Accumulating { age, still } => (age, still),
+            TaaPhase::Converged { age } => (age, 0),
+        };
+        let age = age.saturating_add(1);
+        let still = if moving { 0 } else { still.saturating_add(1) };
+        self.phase = if still >= samples {
+            TaaPhase::Converged { age }
+        } else {
+            TaaPhase::Accumulating { age, still }
+        };
+        self.sequence = (self.sequence + 1) % samples;
+        TaaBlend {
+            reset: age == 1,
+            weight: (1.0 / age as f32).max(1.0 / samples as f32),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{Vec3, Vec4};
+
+    use super::*;
+
+    /// Reprojects the current-frame NDC position `ndc` at clip depth `depth` with
+    /// [`reprojection_matrix`], returning the history NDC position, or `None` when the point was
+    /// behind the previous camera.
+    fn reproject_ndc(reproject: Mat4, ndc: Vec2, depth: f32) -> Option<Vec2> {
+        let clip = reproject * ndc.extend(depth).extend(1.0);
+        (clip.w > 1e-6).then(|| clip.truncate().truncate() / clip.w)
+    }
+
+    #[test]
+    fn halton_matches_the_reference_sequence() {
+        let base2: Vec<f32> = (1..=8).map(|i| halton(i, 2)).collect();
+        assert_eq!(base2, [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625]);
+        let base3: Vec<f32> = (1..=4).map(|i| halton(i, 3)).collect();
+        for (got, want) in base3
+            .iter()
+            .zip([1.0 / 3.0, 2.0 / 3.0, 1.0 / 9.0, 4.0 / 9.0])
+        {
+            assert!((got - want).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn jitter_stays_inside_the_pixel_is_centred_and_repeats_with_the_sequence() {
+        for samples in [8, 16] {
+            let mut sum = Vec2::ZERO;
+            for i in 0..samples {
+                let j = taa_jitter_pixels(i, samples);
+                assert!(j.x.abs() < 0.5 && j.y.abs() < 0.5, "{j}");
+                assert_eq!(j, taa_jitter_pixels(i + samples, samples));
+                sum += j;
+            }
+            // A low-discrepancy sequence averages near the pixel centre.
+            assert!((sum / samples as f32).length() < 0.07, "{sum}");
+        }
+        // Pixel offsets flip Y and scale by 2 / size into NDC.
+        let px = taa_jitter_pixels(3, 16);
+        let ndc = taa_jitter_ndc(3, 16, 200, 100);
+        assert!((ndc - Vec2::new(px.x / 100.0, -px.y / 50.0)).length() < 1e-7);
+    }
+
+    fn camera() -> Camera {
+        Camera::perspective(
+            Vec3::new(1.0, 2.0, 7.0),
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::Y,
+            0.8,
+            1.6,
+            0.1,
+            60.0,
+        )
+    }
+
+    /// NDC position and depth of `p` under `camera`.
+    fn project(camera: &Camera, p: Vec3) -> (Vec2, f32) {
+        let v = camera.view_proj().project_point3(p);
+        (v.truncate(), v.z)
+    }
+
+    #[test]
+    fn a_still_camera_reprojects_every_pixel_onto_itself_whatever_the_jitter() {
+        let cam = camera();
+        for i in 0..16 {
+            let jitter = taa_jitter_ndc(i, 16, 320, 200);
+            let jittered = cam.with_jitter(jitter);
+            let m = reprojection_matrix(jittered.view_proj(), cam.view_proj(), jitter);
+            for p in [
+                Vec3::ZERO,
+                Vec3::new(-1.5, 0.3, -4.0),
+                Vec3::new(2.0, 1.0, 1.0),
+            ] {
+                let (ndc, depth) = project(&jittered, p);
+                let history = reproject_ndc(m, ndc, depth).unwrap_or(Vec2::INFINITY);
+                // Within a hundredth of a pixel of the 320 × 200 target (f32 matrix inverse).
+                let error_px = (history - ndc) * Vec2::new(160.0, 100.0);
+                assert!(error_px.length() < 0.01, "{history} != {ndc}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_moving_camera_reprojects_onto_where_the_unjittered_point_was_last_frame() {
+        let prev = camera();
+        let cur = camera().look_at(Vec3::new(1.4, 2.1, 6.5), Vec3::new(0.1, 0.5, 0.0));
+        let jitter = taa_jitter_ndc(5, 16, 320, 200);
+        let jittered = cur.with_jitter(jitter);
+        let m = reprojection_matrix(jittered.view_proj(), prev.view_proj(), jitter);
+        let p = Vec3::new(-0.7, 0.9, -1.2);
+        let (ndc, depth) = project(&jittered, p);
+        let history = reproject_ndc(m, ndc, depth).unwrap_or(Vec2::INFINITY);
+        // The pixel's unjittered centre shows the point `jitter` away from `p`; its history is
+        // where `p` was, shifted back by the same jitter.
+        let (prev_ndc, _) = project(&prev, p);
+        let error_px = (history - (prev_ndc + jitter)) * Vec2::new(160.0, 100.0);
+        assert!(error_px.length() < 0.01, "{error_px}");
+        // Points behind the previous camera have no history.
+        let behind = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::new(0.0, 0.0, 0.0, -1.0));
+        assert_eq!(reproject_ndc(behind, Vec2::ZERO, 0.5), None);
+    }
+
+    #[test]
+    fn camera_cuts_are_large_jumps_turns_or_lens_changes_but_not_smooth_motion() {
+        let cam = camera();
+        let nudged = cam.look_at(cam.eye + Vec3::new(0.05, 0.0, 0.0), cam.target);
+        assert!(!is_camera_cut(&cam, &cam));
+        assert!(!is_camera_cut(&cam, &nudged));
+        assert!(is_camera_cut(
+            &cam,
+            &cam.look_at(Vec3::new(-6.0, 2.0, -3.0), cam.target)
+        ));
+        assert!(is_camera_cut(
+            &cam,
+            &cam.look_at(cam.eye, cam.eye + Vec3::X)
+        ));
+        let mut zoomed = cam;
+        if let relic_core::Projection::Perspective { fov_y_rad, .. } = &mut zoomed.projection {
+            *fov_y_rad *= 0.5;
+        }
+        assert!(is_camera_cut(&cam, &zoomed));
+    }
+
+    #[test]
+    fn still_frames_average_one_full_sequence_then_converge() {
+        let mut history = TaaHistory::default();
+        assert_eq!(history.jitter_index(), 0);
+        let first = history.advance(8, false);
+        assert!(first.reset);
+        assert_eq!(first.weight, 1.0);
+        for n in 2..=8 {
+            assert!(!history.converged());
+            let blend = history.advance(8, false);
+            assert!(!blend.reset);
+            assert!((blend.weight - 1.0 / n as f32).abs() < 1e-6, "running mean");
+        }
+        assert!(history.converged());
+        // The sequence wrapped: the next pass starts at sample `0` again.
+        assert_eq!(history.jitter_index(), 0);
+    }
+
+    #[test]
+    fn motion_holds_accumulation_open_and_a_redraw_after_convergence_keeps_the_history() {
+        let mut history = TaaHistory::default();
+        for _ in 0..20 {
+            history.advance(8, true);
+        }
+        assert!(!history.converged(), "moving content never converges");
+        for _ in 0..7 {
+            history.advance(8, false);
+        }
+        assert!(!history.converged());
+        history.advance(8, false);
+        assert!(history.converged());
+        // A redraw at rest restarts the still run but keeps the history and its low weight.
+        let blend = history.advance(8, false);
+        assert!(!blend.reset);
+        assert_eq!(blend.weight, 1.0 / 8.0);
+        assert_eq!(
+            history.phase(),
+            TaaPhase::Accumulating { age: 29, still: 1 }
+        );
+        history.reset();
+        assert_eq!(history.phase(), TaaPhase::Empty);
+        assert!(history.advance(8, false).reset);
+    }
+}

@@ -1,0 +1,204 @@
+//! WGSL for [`super::taa`]: the velocity prepass and the history resolve.
+//!
+//! The resolve reads every texture with `textureLoad` or `textureSampleLevel`, so it needs no
+//! derivatives and stays valid under WebGPU's uniformity rules.
+
+/// Instanced velocity prepass: rasterized with the jittered matrix so its depth matches the
+/// scene's, and measures motion between the unjittered current and previous matrices.
+pub(super) const TAA_VELOCITY_WGSL: &str = r#"
+struct VelocityCamera {
+    jittered_view_proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: VelocityCamera;
+
+struct VertIn {
+    @location(0) pos: vec3<f32>,
+    @location(3) inst_pos: vec4<f32>,
+    @location(4) inst_scale: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+    @location(6) prev_pos: vec4<f32>,
+    @location(7) prev_scale: vec4<f32>,
+    @location(8) prev_rot: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) cur_clip: vec4<f32>,
+    @location(1) prev_clip: vec4<f32>,
+};
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+@vertex
+fn vs_velocity(v: VertIn) -> VertOut {
+    let world = v.inst_pos.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale.xyz);
+    let prev_world = v.prev_pos.xyz + quat_rotate(v.prev_rot, v.pos * v.prev_scale.xyz);
+    var out: VertOut;
+    out.position = cam.jittered_view_proj * vec4<f32>(world, 1.0);
+    out.cur_clip = cam.view_proj * vec4<f32>(world, 1.0);
+    out.prev_clip = cam.prev_view_proj * vec4<f32>(prev_world, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_velocity(in: VertOut) -> @location(0) vec4<f32> {
+    let cur = in.cur_clip.xy / max(in.cur_clip.w, 1e-6);
+    // A point behind the previous camera gets a huge motion, which sends its history lookup
+    // off screen so the resolve takes the current frame.
+    let prev = in.prev_clip.xy / max(in.prev_clip.w, 1e-6);
+    let motion_uv = (cur - prev) * vec2<f32>(0.5, -0.5);
+    return vec4<f32>(motion_uv, 0.0, 1.0);
+}
+"#;
+
+/// History resolve: reprojects the history by velocity, clips it to the current 3×3
+/// neighbourhood in YCoCg, and blends with luminance-weighted HDR weights. Expects the shared
+/// fullscreen vertex stage and the scene `load_depth` declaration at binding `1`.
+pub(super) const TAA_RESOLVE_WGSL: &str = r#"
+struct TaaUniforms {
+    reproject: mat4x4<f32>,
+    viewport: vec4<f32>,
+    /// `[still weight, motion weight, object motion, reset]`.
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: TaaUniforms;
+@group(0) @binding(2) var color_tex: texture_2d<f32>;
+@group(0) @binding(3) var history_tex: texture_2d<f32>;
+@group(0) @binding(4) var lin_sampler: sampler;
+@group(0) @binding(5) var velocity_tex: texture_2d<f32>;
+@group(0) @binding(6) var motion_depth_tex: texture_depth_2d;
+
+const CLIP_GAMMA: f32 = 1.25;
+
+fn clamp_px(px: vec2<i32>) -> vec2<i32> {
+    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
+    return clamp(px, vec2<i32>(0), max_px);
+}
+
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b,
+    );
+}
+
+fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+/// Bicubic Catmull-Rom history fetch from five bilinear taps, which keeps the history sharp
+/// under sub-pixel reprojection.
+fn sample_history(uv: vec2<f32>) -> vec4<f32> {
+    let sample_pos = uv * u.viewport.xy;
+    let center = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = sample_pos - center;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let uv0 = (center - vec2<f32>(1.0)) * u.viewport.zw;
+    let uv3 = (center + vec2<f32>(2.0)) * u.viewport.zw;
+    let uv12 = (center + w2 / w12) * u.viewport.zw;
+    var sum = textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv12.x, uv0.y), 0.0) * (w12.x * w0.y);
+    sum += textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv0.x, uv12.y), 0.0) * (w0.x * w12.y);
+    sum += textureSampleLevel(history_tex, lin_sampler, uv12, 0.0) * (w12.x * w12.y);
+    sum += textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv3.x, uv12.y), 0.0) * (w3.x * w12.y);
+    sum += textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv12.x, uv3.y), 0.0) * (w12.x * w3.y);
+    let weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(sum / max(weight, 1e-4), vec4<f32>(0.0));
+}
+
+/// Pulls `history` toward the box centre until it lies inside `[lo, hi]`. The extent has a
+/// floor: grey content has an all but empty chroma box, and half-float rounding of the history's
+/// chroma must not collapse its luma onto the centre.
+fn clip_to_box(lo: vec3<f32>, hi: vec3<f32>, history: vec3<f32>) -> vec3<f32> {
+    let center = 0.5 * (hi + lo);
+    let extent = max(0.5 * (hi - lo), vec3<f32>(1e-3 + 1e-2 * max(center.x, 0.0)));
+    let offset = history - center;
+    let units = abs(offset / extent);
+    return center + offset / max(max(units.x, max(units.y, units.z)), 1.0);
+}
+
+@fragment
+fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(in.position.xy);
+    let current = textureLoad(color_tex, px, 0);
+
+    // 3x3 neighbourhood: colour moments and bounds in YCoCg, alpha bounds, and the closest depth
+    // (its motion is used, so edges of moving objects carry their motion outward).
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    var lo = vec3<f32>(1e20);
+    var hi = vec3<f32>(-1e20);
+    var alpha_lo = 1e20;
+    var alpha_hi = -1e20;
+    var closest_depth = 2.0;
+    var closest_px = px;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let q = clamp_px(px + vec2<i32>(dx, dy));
+            let c = textureLoad(color_tex, q, 0);
+            let y = rgb_to_ycocg(max(c.rgb, vec3<f32>(0.0)));
+            m1 += y;
+            m2 += y * y;
+            lo = min(lo, y);
+            hi = max(hi, y);
+            alpha_lo = min(alpha_lo, c.a);
+            alpha_hi = max(alpha_hi, c.a);
+            let d = load_depth(q);
+            let closer = d < closest_depth;
+            closest_depth = select(closest_depth, d, closer);
+            closest_px = select(closest_px, q, closer);
+        }
+    }
+
+    // Camera motion from depth, unless an object's own motion was stamped at that depth.
+    let inv_size = u.viewport.zw;
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * inv_size;
+    let closest_uv = (vec2<f32>(closest_px) + vec2<f32>(0.5)) * inv_size;
+    let ndc = vec2<f32>(closest_uv.x * 2.0 - 1.0, 1.0 - closest_uv.y * 2.0);
+    let h = u.reproject * vec4<f32>(ndc, closest_depth, 1.0);
+    let history_ndc = h.xy / max(h.w, 1e-6);
+    let history_closest = vec2<f32>(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5);
+    var motion = select(vec2<f32>(4.0), closest_uv - history_closest, h.w > 1e-6);
+    let stamped_depth = textureLoad(motion_depth_tex, closest_px, 0);
+    let stamped = u.params.z > 0.5 && stamped_depth < 1.0
+        && abs(stamped_depth - closest_depth) <= 0.02 * max(1.0 - closest_depth, 1e-4) + 1e-6;
+    motion = select(motion, textureLoad(velocity_tex, closest_px, 0).xy, stamped);
+
+    let history_uv = uv - motion;
+    let history = sample_history(history_uv);
+    let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
+
+    // Variance clipping: the moment box, kept inside the neighbourhood's bounds.
+    let mean = m1 / 9.0;
+    let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
+    let box_lo = max(mean - CLIP_GAMMA * sigma, lo);
+    let box_hi = min(mean + CLIP_GAMMA * sigma, hi);
+    let clipped = clip_to_box(box_lo, box_hi, rgb_to_ycocg(history.rgb));
+    let history_rgb = max(ycocg_to_rgb(clipped), vec3<f32>(0.0));
+    let history_alpha = clamp(history.a, alpha_lo, alpha_hi);
+
+    // Fast motion takes more of the current frame; disocclusions and resets take all of it.
+    let motion_px = length(motion * u.viewport.xy);
+    var weight = max(u.params.x, u.params.y * clamp(motion_px, 0.0, 1.0));
+    weight = select(weight, 1.0, off_screen || u.params.w > 0.5);
+
+    // Luminance-weighted blend above display white: a lone HDR firefly cannot dominate the
+    // average, while the displayable range keeps an exact mean of its jittered samples.
+    let cur_rgb = max(current.rgb, vec3<f32>(0.0));
+    let w_cur = weight / (1.0 + max(rgb_to_ycocg(cur_rgb).x - 1.0, 0.0));
+    let w_hist = (1.0 - weight) / (1.0 + max(clipped.x - 1.0, 0.0));
+    let rgb = (cur_rgb * w_cur + history_rgb * w_hist) / max(w_cur + w_hist, 1e-6);
+    return vec4<f32>(rgb, mix(history_alpha, current.a, weight));
+}
+"#;
