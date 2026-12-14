@@ -123,25 +123,34 @@ the current 3×3 neighbourhood in YCoCg, and blends. TAA supersedes FXAA and SMA
 resolves underneath.
 
 A still view converges after one pass through the sequence and then reports itself settled
-(`EffectComposer::taa_settling`), so a host can rest. A later redraw in which nothing moved or
-changed keeps the converged image as it is and stays settled. Each frame is compared with the
-last in two ways. Motion is camera movement and the placement of opaque meshes, which the
-velocity prepass carries: it reopens accumulation and the history follows it. A content change is
-anything else that alters what the renderer draws: every draw list of the main view (pipeline,
-material and the content ids of its textures, plus the placement and colour of everything but
-opaque meshes), skinned and custom-shader items, offscreen shadow casters, lines, points, ribbons
-and sprites, and the scene's time, lights, fog, background, environment map and its settings,
-irradiance volume, morph weights and `InstancedMesh` / `BatchedMesh` updates. A content change
-reopens accumulation too, and once a frame passes without one the running average starts over,
-so at rest nothing of the content before the change survives. Draw lists are only compared
-between frames from the same camera, as culling and sorting follow the camera; an edit in a
-frame where the camera also moves counts as motion. What the renderer cannot see, such as what
-custom draws, splats or compute particles draw, needs `EffectComposer::note_taa_content_changed`.
-History is clipped as tightly as motion while anything changes, and while skinned or VAT meshes
-are present. With everything still, the clip widens and drops its firefly weighting, so detail
-thinner than a pixel and HDR highlights keep their accumulated coverage and energy. A camera cut,
-resize or toggle resets the history, and hosts reset it themselves on cuts the camera check
-cannot see, such as a scene switch.
+(`EffectComposer::taa_settling`), so a host can rest; a later redraw in which nothing changed
+keeps the converged image as it is. Every frame is compared with the last, independently of the
+camera, at a cost that grows with the number of scene entries, never with vertices, and nothing
+while TAA is off. Camera motion reopens accumulation and the history follows it. Any other change
+reopens it too and, once a frame passes without one, starts the running average over, so at rest
+nothing of what came before survives; meshes that move are kept sharp by the velocity prepass
+meanwhile, but their shadows, reflections and what they uncover are not reprojected. History is
+clipped as tightly as under motion while anything changes, and while skinned or VAT meshes are
+present; with everything still, the clip widens and drops its firefly weighting, so detail
+thinner than a pixel and HDR highlights keep their accumulated coverage and energy.
+
+| Input | How TAA sees it |
+| --- | --- |
+| Camera placement and projection (field of view, aspect, clip planes, orthographic size) | motion: reprojected, history kept |
+| A camera cut, resize, render scale, MSAA sample count, TAA toggle or sample count | history reset |
+| Scene time, every light and its shadow settings, fog, background, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
+| Meshes, skinned, VAT and LOD meshes: geometry, material, lightmap, custom shader, morph targets and weights, environment probe, shadow and culling flags | compared by value; shared buffers (custom geometry, skin data, geometry videos) by identity |
+| The placement and visibility of every entry's node and of every skeleton joint | compared |
+| Sprites, ribbons, reflectors, water surfaces, the outlined nodes | compared by value |
+| Line and point vertices | `Scene::primitives_revision`; their other settings by value |
+| `InstancedMesh` and `BatchedMesh` instances | each one's version; their other settings by value |
+| Textures added or replaced | content ids |
+| Render targets and cube cameras | settings, camera, the identity of a separate scene, refresh requests |
+| Post settings before the resolve: ambient occlusion, contact shadows, SSR, light shafts, depth of field, TAA's own | compared by value |
+| Post settings after the resolve: bloom, tone mapping, exposure, outline, FXAA, SMAA, film grain, vignette | cannot affect what TAA accumulates |
+| Custom draws, splats, compute particles, other GPU-side writes, a separate render-target scene changed in place, `Renderer::ibl_cache_mut` | `EffectComposer::note_taa_content_changed` |
+
+Hosts reset the history themselves on cuts the camera check cannot see, such as a scene switch.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

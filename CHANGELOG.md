@@ -19,12 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - It costs GPU only while it converges. A still view settles after one pass through the jitter
   sequence (`TaaConfig::samples`, 16 frames by default) and `EffectComposer::taa_settling()`
   turns `false`; `relic-rune` keeps drawing until then and then rests. A redraw in which nothing
-  changed, such as one for the UI alone, keeps the converged image and stays settled. Motion
-  starts one more pass, and so does any edit to what the renderer draws (meshes added, removed,
-  moved or re-materialed, textures replaced, lights, environment, fog, time); after an edit the
-  average starts over, so nothing of the old content remains. ARCHITECTURE.md lists what is
-  compared. `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool`
-  and `RelicFrame` counterparts) covers what the renderer cannot see, such as custom draws.
+  changed, such as one for the UI alone, keeps the converged image and stays settled. Camera
+  motion starts one more pass, and so does any edit to the scene (an entry added, removed,
+  moved, hidden or restyled, wherever it is drawn: main view, shadows, mirrors, water, render
+  targets) or to the post settings before the resolve (ambient occlusion, contact shadows, SSR,
+  light shafts, depth of field); after an edit the average starts over, so nothing of the old
+  content remains. ARCHITECTURE.md tables what is compared and how; the check costs nothing
+  while TAA is off and grows with the number of entries, not vertices, while it is on.
+  `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool` and
+  `RelicFrame` counterparts) covers what the renderer cannot see: custom draws, splats, compute
+  particles and other GPU-side writes.
+- `Scene::primitives_revision` changes whenever line or point data may have changed, so
+  renderers can check a large cloud without reading it.
   `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture and draws
   nothing once it has; `relic-rune`, `demo` and `rune-embed` converge before `--snap`.
   `EmbeddedViewport::reset_taa_history` and `ViewportPool::reset_slot_taa_history` drop the
