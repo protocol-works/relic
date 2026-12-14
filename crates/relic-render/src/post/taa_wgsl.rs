@@ -70,6 +70,8 @@ struct TaaUniforms {
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
     /// suppression, share of the history in the presented image]`.
     clip: vec4<f32>,
+    /// `[read the reactive mask, read last frame's reactive mask, unused, unused]`.
+    reactive: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: TaaUniforms;
@@ -79,6 +81,8 @@ struct TaaUniforms {
 @group(0) @binding(5) var velocity_tex: texture_2d<f32>;
 @group(0) @binding(6) var motion_depth_tex: texture_depth_2d;
 @group(0) @binding(7) var backdrop_tex: texture_2d<f32>;
+@group(0) @binding(8) var reactive_tex: texture_2d<f32>;
+@group(0) @binding(9) var reactive_prev_tex: texture_2d<f32>;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -197,6 +201,15 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let motion_px = length(motion * u.viewport.xy);
     var weight = max(u.params.x, u.params.y * clamp(motion_px, 0.0, 1.0));
     weight = select(weight, 1.0, off_screen || u.params.w > 0.5);
+    // Custom draws that marked this pixel (particles, cloth) have no motion vectors: take them
+    // as drawn this frame, and where they were last frame take what is there now, rather than
+    // blend in their old positions.
+    if u.reactive.x > 0.5 {
+        weight = max(weight, textureLoad(reactive_tex, px, 0).r);
+        if u.reactive.y > 0.5 {
+            weight = max(weight, textureLoad(reactive_prev_tex, px, 0).r);
+        }
+    }
 
     // While anything moves, a luminance-weighted blend above display white keeps a lone HDR
     // firefly from dominating; at rest the plain mean of the jittered samples is kept.

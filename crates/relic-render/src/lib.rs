@@ -106,8 +106,8 @@ pub use post::{
     FilmGrainConfig, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
     MAX_CONTACT_SHADOW_STEPS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_SMAA_SEARCH_STEPS,
     MAX_SSR_STEPS, MAX_TAA_SAMPLES, OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline,
-    PostProcessConfig, SmaaConfig, SsaoConfig, SsrConfig, SsrSurfacePipeline, TaaConfig,
-    ToneMapping, VignetteConfig,
+    PostProcessConfig, SmaaConfig, SsaoConfig, SsrConfig, SsrSurfacePipeline,
+    TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};

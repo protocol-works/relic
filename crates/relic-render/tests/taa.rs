@@ -380,6 +380,45 @@ fn the_fade_backdrop_is_allocated_by_the_first_restart_only_and_freed_with_taa()
 }
 
 #[test]
+fn reactive_draws_are_not_invoked_and_change_nothing_while_taa_is_off() {
+    let Some(gpu) = gpu() else { return };
+    let scene = wires();
+    let cam = camera();
+    let mut plain = Rig::new(&gpu, W, H, 1);
+    let reference = plain.render(&scene, &cam, bare());
+    let mut rig = Rig::new(&gpu, W, H, 1);
+    rig.composer.set_config(bare());
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let mut invoked = false;
+    rig.renderer.encode_with_composer_and_reactive_draws(
+        &mut rig.composer,
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        &scene,
+        &cam,
+        &rig.output,
+        |_, _| {},
+        |_, _| {
+            invoked = true;
+            true
+        },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let rgba = rig
+        .output
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("readback");
+    let frame = Frame::from_rgba(W, &rgba);
+    assert!(!invoked, "no mask pass while TAA is off");
+    assert!(!rig.composer.has_taa_attachments(), "no mask target");
+    assert_eq!(rig.composer.estimated_post_attachment_bytes(), 0);
+    assert_eq!(frame.max_error(&reference), 0.0, "pixel-identical");
+}
+
+#[test]
 fn a_viewport_slot_settles_before_a_single_frame_capture() {
     let Some(gpu) = gpu() else { return };
     let scene = wires();

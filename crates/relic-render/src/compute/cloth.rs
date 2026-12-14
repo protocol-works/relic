@@ -24,6 +24,7 @@ use super::colliders::{
     COLLIDER_COMMON_FUNCS_WGSL, COLLIDER_COMMON_STRUCTS_WGSL, GpuBvhNode, GpuBvhTri,
     GpuColliderBody, GpuColliderState, GpuPrimitiveBank,
 };
+use super::taa_mask::reactive_mask_pipeline;
 use super::{
     UNIFORM_RING_SLOTS, dynamic_uniform_entry, next_ring_offset, read_gpu_pod_slice,
     static_uniform_entry, storage_entry, uniform_ring_stride,
@@ -337,6 +338,10 @@ pub struct GpuSpringCloth {
     draw_slot_cursor: AtomicU32,
     draw_bg: wgpu::BindGroup,
     render_pipeline: wgpu::RenderPipeline,
+    /// Shader and layout of the render pipeline, for the TAA reactive mask pipeline.
+    mask_source: (wgpu::ShaderModule, wgpu::PipelineLayout),
+    /// Built on the first [`Self::draw_taa_mask`].
+    mask_pipeline: OnceLock<wgpu::RenderPipeline>,
     cols: u32,
     rows: u32,
     vertex_count: u32,
@@ -714,6 +719,8 @@ impl GpuSpringCloth {
             draw_slot_cursor: AtomicU32::new(0),
             draw_bg,
             render_pipeline,
+            mask_source: (render_shader, render_pl),
+            mask_pipeline: OnceLock::new(),
             cols,
             rows,
             vertex_count,
@@ -1161,6 +1168,45 @@ impl GpuSpringCloth {
         camera: &Camera,
         lighting: &Lighting,
     ) {
+        pass.set_pipeline(&self.render_pipeline);
+        self.draw_mesh(queue, pass, camera, lighting);
+    }
+
+    /// Marks the pixels the cloth covers, as [`Self::draw`] with the same `camera` places it, in
+    /// TAA's reactive mask pass (`reactive_draws` of
+    /// [`crate::Renderer::encode_with_composer_and_reactive_draws`]), so the TAA resolve takes
+    /// it as drawn this frame rather than blending in where it was. The mask is not depth
+    /// tested, so cloth hidden behind geometry marks it too. The mask pipeline is built on the
+    /// first call.
+    pub fn draw_taa_mask(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+    ) {
+        let pipeline = self.mask_pipeline.get_or_init(|| {
+            let (shader, layout) = &self.mask_source;
+            reactive_mask_pipeline(
+                &self.device,
+                "relic-compute-cloth-taa-mask-pipeline",
+                shader,
+                layout,
+                &[],
+                "fs_mask",
+            )
+        });
+        pass.set_pipeline(pipeline);
+        self.draw_mesh(queue, pass, camera, &Lighting::default());
+    }
+
+    /// Uploads the draw uniforms and draws the cloth mesh with the pipeline set on `pass`.
+    fn draw_mesh(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+        lighting: &Lighting,
+    ) {
         if !self.geom_tex_initialized.swap(true, Ordering::AcqRel) {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -1234,7 +1280,6 @@ impl GpuSpringCloth {
             bytemuck::bytes_of(&uniforms),
         );
 
-        pass.set_pipeline(&self.render_pipeline);
         pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
         pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..index_count, 0, 0..1);

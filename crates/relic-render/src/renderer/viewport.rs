@@ -275,6 +275,38 @@ impl EmbeddedViewport {
         destination_format: wgpu::TextureFormat,
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) {
+        self.encode_frame_with_reactive_draws(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            size,
+            destination_format,
+            custom_draws,
+            |_, _| false,
+        );
+    }
+
+    /// Like [`Self::encode_frame_with_custom_draws`], marking what custom draws move in TAA's
+    /// reactive mask while TAA is enabled
+    /// ([`Renderer::encode_with_composer_and_reactive_draws`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit wgpu device/queue/encoder/scene/camera/size/format + two draw closures"
+    )]
+    pub fn encode_frame_with_reactive_draws(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+        reactive_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>) -> bool,
+    ) {
         let (w, h) = (size.0.max(1), size.1.max(1));
         self.ensure_target(device, w, h);
         self.blit.prepare(device, destination_format);
@@ -294,7 +326,7 @@ impl EmbeddedViewport {
                     .composer
                     .insert(EffectComposer::with_config(device, w, h, samples, cfg)),
             };
-            self.renderer.encode_with_composer_and_custom_draws(
+            self.renderer.encode_with_composer_and_reactive_draws(
                 composer,
                 device,
                 queue,
@@ -303,6 +335,7 @@ impl EmbeddedViewport {
                 camera,
                 target,
                 custom_draws,
+                reactive_draws,
             );
         } else {
             self.renderer.encode_into_with_custom_draws_inner(
@@ -618,13 +651,47 @@ impl ViewportPool {
         destination_format: wgpu::TextureFormat,
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) {
+        self.encode_slot_with_reactive_draws(
+            slot,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            pixel_size,
+            destination_format,
+            custom_draws,
+            |_, _| false,
+        );
+    }
+
+    /// Like [`Self::encode_slot_with_custom_draws`], marking what custom draws move in TAA's
+    /// reactive mask while TAA is enabled
+    /// ([`Renderer::encode_with_composer_and_reactive_draws`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slot + explicit wgpu device/queue/encoder/scene/camera/size/format + two draw closures"
+    )]
+    pub fn encode_slot_with_reactive_draws(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+        reactive_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>) -> bool,
+    ) {
         let frame = self.frame;
         let pixel_size = self.render_size(pixel_size);
         let _ = self.viewport_mut(device, slot);
         if let Some(entry) = self.slots.get_mut(&slot) {
             entry.last_used_frame = frame;
             entry.rendered_in_current_frame = true;
-            entry.viewport.encode_frame_with_custom_draws(
+            entry.viewport.encode_frame_with_reactive_draws(
                 device,
                 queue,
                 encoder,
@@ -633,6 +700,7 @@ impl ViewportPool {
                 pixel_size,
                 destination_format,
                 custom_draws,
+                reactive_draws,
             );
         }
     }

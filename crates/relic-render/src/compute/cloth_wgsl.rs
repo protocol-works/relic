@@ -961,4 +961,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     return vec4<f32>(color, 1.0);
 }
+
+/// TAA reactive mask: every pixel the cloth covers.
+@fragment
+fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
 "#;

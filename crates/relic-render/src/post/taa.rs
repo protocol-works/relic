@@ -15,6 +15,13 @@ use relic_core::Camera;
 /// Upper bound on [`TaaConfig::samples`].
 pub const MAX_TAA_SAMPLES: u32 = 64;
 
+/// Format of the TAA reactive mask that custom draws mark the pixels they cover in, so the
+/// resolve takes the current frame there instead of blending in where they were: `R8Unorm`,
+/// drawn `1×` with no depth attachment, coverage in red (blend with
+/// `wgpu::BlendOperation::Max` to combine draws). See
+/// [`crate::Renderer::encode_with_composer_and_reactive_draws`].
+pub const TAA_REACTIVE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
 /// Temporal anti-aliasing settings for [`super::EffectComposer`]. Off by default.
 ///
 /// While enabled, the scene is rendered with a sub-pixel jitter that changes every frame and the

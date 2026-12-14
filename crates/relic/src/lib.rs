@@ -387,12 +387,12 @@ pub mod prelude {
         ShadowAtlas, ShadowPass, ShadowTile, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
         SkyboxParams, SkyboxPass, SmaaConfig, SplatFootprint, SplatMesh, SplatPass, SplatSort,
         SplatSortMode, SplatUniforms, SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig,
-        SsrConfig, SsrSurfacePipeline, TEXTURE_COMPRESSION_FEATURES, TRANSMISSION_GRAB_MIPS,
-        TaaConfig, TargetFormats, ToneMapping, TransmissionGrabChain, VatCarrierKey, VatMeshPass,
-        VatUniforms, ViewportPool, VignetteConfig, csm_directional_matrices,
-        directional_shadow_matrix, point_light_shadow_matrices, push_polyline_ribbon, push_ribbon,
-        push_transformed_segments, spot_shadow_matrix, supported_texture_compression,
-        supports_compressed_format,
+        SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES,
+        TRANSMISSION_GRAB_MIPS, TaaConfig, TargetFormats, ToneMapping, TransmissionGrabChain,
+        VatCarrierKey, VatMeshPass, VatUniforms, ViewportPool, VignetteConfig,
+        csm_directional_matrices, directional_shadow_matrix, point_light_shadow_matrices,
+        push_polyline_ribbon, push_ribbon, push_transformed_segments, spot_shadow_matrix,
+        supported_texture_compression, supports_compressed_format,
     };
     #[cfg(feature = "compute")]
     pub use relic_render::{
