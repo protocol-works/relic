@@ -316,6 +316,7 @@ pub struct Renderer {
     textures: TextureCache,
     material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
     lightmaps: material_cache::LightmapCache,
+    surface_details: HashMap<MatTexKey, crate::texture::SurfaceDetailParams>,
     sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
     points_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
     edge_cache: EdgeCache,
@@ -404,6 +405,7 @@ impl Renderer {
             textures: TextureCache::default(),
             material_bgs: HashMap::new(),
             lightmaps: material_cache::LightmapCache::default(),
+            surface_details: HashMap::new(),
             sprite_bgs: HashMap::new(),
             points_bgs: HashMap::new(),
             edge_cache: EdgeCache::default(),
@@ -2197,6 +2199,8 @@ impl Renderer {
         self.evict_vat_caches(frame);
         self.material_bgs.retain(|_, b| fresh(b.last_used));
         self.lightmaps.evict(&self.material_bgs);
+        self.surface_details
+            .retain(|key, _| self.material_bgs.contains_key(key));
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));
         self.points_bgs.retain(|_, b| fresh(b.last_used));
         self.edge_cache.retain_fresh(fresh);

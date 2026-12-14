@@ -11,7 +11,10 @@ use relic_core::{
 use super::{Cached, GeoKey, Renderer};
 use crate::mesh::InstanceData;
 use crate::skinned::SkinnedDrawUniforms;
-use crate::texture::{GpuTexture2D, LightmapBinding, LightmapParams};
+use crate::texture::{
+    GpuTexture2D, LightmapBinding, LightmapParams, SurfaceDetailBinding, SurfaceDetailParams,
+    SurfaceDetailUniform,
+};
 
 /// Resolved GPU textures of one `@group(1)` material bind group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -26,6 +29,22 @@ pub(super) struct MatTexKey {
     /// is gone. The bind group samples no lightmap texture, but tells the shader that the mesh
     /// is lightmapped, so it does not read the irradiance volume instead.
     lightmap_off: bool,
+    /// The material's surface detail, when it has any (see
+    /// [`StandardMaterial::has_surface_detail`]).
+    detail: Option<DetailKey>,
+}
+
+/// The surface detail of a `@group(1)` bind group: its packed detail texture and the bits of
+/// its [`SurfaceDetailUniform`], which the bind group's own uniform holds for its lifetime.
+///
+/// Detail parameters are expected to stay put: a material whose parameters change gets a new
+/// bind group for each value, and the old ones are evicted with the other unused bind groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct DetailKey {
+    /// `content_id` of the detail texture, when one is bound.
+    texture: Option<u64>,
+    /// [`SurfaceDetailUniform::bits`].
+    params: [u32; 16],
 }
 
 /// What a lightmap uniform holds: the bits of its intensity and its filter.
@@ -90,6 +109,7 @@ pub(super) const NO_TEXTURES: MatTexKey = MatTexKey {
     lightmap: None,
     lightmap_direction: None,
     lightmap_off: false,
+    detail: None,
 };
 
 impl Renderer {
@@ -162,6 +182,20 @@ impl Renderer {
             }
             *held = uniform;
         }
+        if material.has_surface_detail() {
+            let detail = material.detail_map.filter(|d| d.is_active());
+            let texture = detail.and_then(|d| {
+                self.textures
+                    .resolve(device, queue, scene, Some(d.texture), frame)
+            });
+            // Parallax reads the height from the normal map's alpha.
+            let parallax = material.parallax.filter(|_| tex.maps[1].is_some());
+            let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax);
+            tex.detail = Some(DetailKey {
+                texture,
+                params: uniform.bits(),
+            });
+        }
         if lightmap.is_some() && tex.lightmap.is_none() {
             tex.lightmap_off = true;
             let off = &mut self.lightmaps.off;
@@ -174,6 +208,7 @@ impl Renderer {
         let lightmap_params = &self.lightmaps.params;
         let lightmap_off = self.lightmaps.off.as_ref().filter(|_| tex.lightmap_off);
         let defaults = &self.mesh_shared.resources().defaults;
+        let detail_params = &mut self.surface_details;
         let entry = self.material_bgs.entry(tex).or_insert_with(|| {
             let sampler = tex
                 .maps
@@ -189,8 +224,20 @@ impl Renderer {
             });
             let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
             let lightmap = lightmap.or(off);
+            let detail = tex.detail.map(|key| {
+                let uniform: SurfaceDetailUniform = bytemuck::cast(key.params);
+                let params = detail_params
+                    .entry(tex)
+                    .or_insert_with(|| SurfaceDetailParams::new(device, &uniform));
+                let binding = SurfaceDetailBinding::new(params);
+                match textures.get(key.texture) {
+                    Some(texture) => binding.with_detail(texture),
+                    None => binding,
+                }
+            });
             Cached::new(
-                defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap),
+                defaults
+                    .create_surface_material_bind_group(device, sampler, maps, lightmap, detail),
                 frame,
             )
         });

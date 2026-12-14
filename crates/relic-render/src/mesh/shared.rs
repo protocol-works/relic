@@ -35,9 +35,15 @@ pub(crate) struct SharedMeshResources {
     dummy_clusters_view: wgpu::TextureView,
     no_lightmap_uvs: wgpu::Buffer,
     layout: wgpu::PipelineLayout,
-    shader: OnceLock<wgpu::ShaderModule>,
-    /// The lit shader whose cutouts write coverage (see [`wgsl::build_mesh_wgsl`]).
-    coverage_shader: OnceLock<wgpu::ShaderModule>,
+    /// The lit shader variants, indexed by [`shader_index`]: cutouts that discard or write
+    /// coverage, without and with surface detail (see [`wgsl::build_mesh_wgsl`]).
+    shaders: [OnceLock<wgpu::ShaderModule>; 4],
+}
+
+/// Position of the lit shader variant with `coverage` edges and `detail` in
+/// [`SharedMeshResources::shader`]'s cache.
+const fn shader_index(coverage: bool, detail: bool) -> usize {
+    (coverage as usize) | ((detail as usize) << 1)
 }
 
 impl SharedMeshResources {
@@ -111,8 +117,7 @@ impl SharedMeshResources {
             dummy_clusters_view,
             no_lightmap_uvs: lightmap_uv::create_empty_buffer(device),
             layout,
-            shader: OnceLock::new(),
-            coverage_shader: OnceLock::new(),
+            shaders: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 
@@ -196,15 +201,17 @@ impl SharedMeshResources {
     }
 
     /// The lit shader module: the one that discards below the alpha cutoff, or with
-    /// `coverage` the one that turns cutout edges into multisample coverage.
-    fn shader(&self, coverage: bool) -> &wgpu::ShaderModule {
-        let (slot, label) = if coverage {
-            (&self.coverage_shader, "relic-mesh-coverage-shader")
-        } else {
-            (&self.shader, "relic-mesh-shader")
+    /// `coverage` the one that turns cutout edges into multisample coverage; with `detail` the
+    /// one that also reads the material's detail map and parallax height.
+    fn shader(&self, coverage: bool, detail: bool) -> &wgpu::ShaderModule {
+        let label = match (coverage, detail) {
+            (false, false) => "relic-mesh-shader",
+            (true, false) => "relic-mesh-coverage-shader",
+            (false, true) => "relic-mesh-detail-shader",
+            (true, true) => "relic-mesh-coverage-detail-shader",
         };
-        slot.get_or_init(|| {
-            let mesh_wgsl = wgsl::build_mesh_wgsl(coverage);
+        self.shaders[shader_index(coverage, detail)].get_or_init(|| {
+            let mesh_wgsl = wgsl::build_mesh_wgsl_variant(coverage, detail);
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
@@ -241,8 +248,9 @@ const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
 pub(crate) struct SharedMeshPipelines {
     resources: Arc<SharedMeshResources>,
     formats: TargetFormats,
-    /// One per [`MeshPipelineKey::index`], then the same again with coverage edges.
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 2 * MeshPipelineKey::KEY_COUNT],
+    /// One per [`MeshPipelineKey::index`], repeated per lit shader variant in
+    /// [`shader_index`] order.
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 4 * MeshPipelineKey::KEY_COUNT],
 }
 
 impl SharedMeshPipelines {
@@ -268,14 +276,10 @@ impl SharedMeshPipelines {
 
     pub(crate) fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
-        let idx = key.index()
-            + if coverage {
-                MeshPipelineKey::KEY_COUNT
-            } else {
-                0
-            };
+        let detail = key.surface_detail;
+        let idx = key.index() + shader_index(coverage, detail) * MeshPipelineKey::KEY_COUNT;
         self.pipelines[idx].get_or_init(|| {
-            let shader = self.resources.shader(coverage);
+            let shader = self.resources.shader(coverage, detail);
             let (blend, multisample) = if coverage {
                 (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
             } else {

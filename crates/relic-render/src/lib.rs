@@ -128,8 +128,9 @@ pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, LightmapBinding,
-    LightmapParams, MaterialBindGroup, MipGenerator, TEXTURE_COMPRESSION_FEATURES,
-    supported_texture_compression, supports_compressed_format,
+    LightmapParams, MaterialBindGroup, MipGenerator, SurfaceDetailBinding, SurfaceDetailParams,
+    SurfaceDetailUniform, TEXTURE_COMPRESSION_FEATURES, supported_texture_compression,
+    supports_compressed_format,
 };
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
 pub use water::MAX_WATER_REFLECTIONS;
