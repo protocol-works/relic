@@ -133,6 +133,8 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
 | `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))`, read through `MeshData::with_lightmap_uvs` or a glTF `TEXCOORD_1` set |
 | Baking lightmaps in an external tool | `bake_scene_lightmaps(&mut scene, &BakeSettings::default())` |
+| `ParallaxShader` (the examples' parallax occlusion mode) | `material.with_parallax(Parallax::new(scale))`, the height in the normal map's alpha (`Texture2D::with_height_in_alpha`) |
+| Detail textures (Unity `_DetailAlbedoMap` / `_DetailNormalMap`) | `material.with_detail_map(DetailMap::new(texture).with_uv_scale(u, v))`, packed with `Texture2D::pack_detail_map` |
 | Directional lightmaps (normal maps under baked light) | `BakeSettings::default().with_directional(true)`, or `Lightmap::with_direction(texture)` |
 | `LightProbe`, as a grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))` |
 | `InstancedMesh` | `scene.add_instanced_mesh(InstancedMesh::new(geometry, material, count))`, then `set_matrix_at` / `set_color_at` |

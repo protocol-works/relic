@@ -15,11 +15,16 @@ use relic_core::{
 
 mod compressed;
 mod mipgen;
+mod surface_detail;
 
 pub use compressed::{
     TEXTURE_COMPRESSION_FEATURES, supported_texture_compression, supports_compressed_format,
 };
 pub use mipgen::MipGenerator;
+pub(crate) use surface_detail::{
+    SurfaceDetailBinding, SurfaceDetailParams, SurfaceDetailUniform,
+    create_surface_detail_bind_group, create_surface_detail_layout,
+};
 
 /// Texture coordinate wrapping mode along the `U` and `V` axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

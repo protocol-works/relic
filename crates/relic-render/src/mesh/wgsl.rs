@@ -6,6 +6,10 @@
 
 pub(crate) use super::lightmap_wgsl::LIGHTMAP_WGSL;
 pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
+use super::surface_detail_wgsl::{
+    BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, BASE_SAMPLES_WGSL, DETAIL_ALBEDO_WGSL, DETAIL_NORMAL_WGSL,
+    DETAIL_SAMPLES_WGSL, SURFACE_DETAIL_WGSL,
+};
 pub(crate) use super::translucency_wgsl::TRANSLUCENCY_WGSL;
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
@@ -526,20 +530,9 @@ fn perturb_normal(
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    // CRITICAL PORTABILITY: sample all 6 material textures and compute screen-space derivatives
-    // unconditionally in uniform control flow BEFORE any discard or per-instance branch.
-    let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-    let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-    let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-    let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-    let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
-    let lightmap_sample = sample_lightmap(in.lightmap_uv);
-    let dp1 = dpdx(in.world_pos);
-    let dp2 = dpdy(in.world_pos);
-    let duv1 = dpdx(in.uv);
-    let duv2 = dpdy(in.uv);
+/*MATERIAL_SAMPLES*/
 
-    let albedo = in.color_metallic.rgb * albedo_sample.rgb;
+/*ALBEDO*/
 /*CUTOUT*/
 
     let glow = in.emissive_fog_shadow_ao.x;
@@ -567,7 +560,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         let face_sign = select(-1.0, 1.0, front_facing);
         let geom_n = normalize(in.world_normal) * face_sign;
-        let n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
+/*NORMAL*/
         let v = normalize(u.camera_pos.xyz - in.world_pos);
         let ndotv = max(dot(n, v), 1e-4);
 
@@ -912,14 +905,33 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
 ///
 /// With `coverage` its alpha test feeds alpha-to-coverage instead of discarding at the cutoff.
 pub(crate) fn mesh_fragment_wgsl(coverage: bool) -> String {
+    mesh_fragment_wgsl_variant(coverage, false)
+}
+
+/// [`mesh_fragment_wgsl`], with `detail` the surface-detail variant that also reads the
+/// material's detail map and parallax height (see [`super::surface_detail_wgsl`]).
+pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String {
     let (cutout, helpers) = if coverage {
         (CUTOUT_COVERAGE_WGSL, COVERAGE_ALPHA_WGSL)
     } else {
         (CUTOUT_DISCARD_WGSL, "")
     };
+    let (samples, albedo, normal, detail_helpers) = if detail {
+        (
+            DETAIL_SAMPLES_WGSL,
+            DETAIL_ALBEDO_WGSL,
+            DETAIL_NORMAL_WGSL,
+            SURFACE_DETAIL_WGSL,
+        )
+    } else {
+        (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
+    };
     format!(
-        "{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}",
+        "{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
         MESH_FRAGMENT_HEAD_WGSL
+            .replace("/*MATERIAL_SAMPLES*/", samples)
+            .replace("/*ALBEDO*/", albedo)
+            .replace("/*NORMAL*/", normal)
             .replace("/*CUTOUT*/", cutout)
             .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL),
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL),
@@ -929,10 +941,17 @@ pub(crate) fn mesh_fragment_wgsl(coverage: bool) -> String {
 }
 
 /// The lit mesh shader module; see [`mesh_fragment_wgsl`] for `coverage`.
+#[cfg(test)]
 pub(crate) fn build_mesh_wgsl(coverage: bool) -> String {
+    build_mesh_wgsl_variant(coverage, false)
+}
+
+/// [`build_mesh_wgsl`], with `detail` the surface-detail variant (see
+/// [`mesh_fragment_wgsl_variant`]).
+pub(crate) fn build_mesh_wgsl_variant(coverage: bool, detail: bool) -> String {
     format!(
         "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
-        mesh_fragment_wgsl(coverage)
+        mesh_fragment_wgsl_variant(coverage, detail)
     )
 }
 
