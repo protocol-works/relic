@@ -20,6 +20,8 @@ pub(super) struct MatTexKey {
     maps: [Option<u64>; 5],
     /// `content_id` of the lightmap and the [`LightmapCache`] slot of its uniform.
     lightmap: Option<(u64, u32)>,
+    /// `content_id` of the lightmap's direction texture, when it has one and is bound.
+    lightmap_direction: Option<u64>,
     /// The mesh has a lightmap that contributes nothing: its intensity is zero or its texture
     /// is gone. The bind group samples no lightmap texture, but tells the shader that the mesh
     /// is lightmapped, so it does not read the irradiance volume instead.
@@ -86,6 +88,7 @@ impl MatTexKey {
 pub(super) const NO_TEXTURES: MatTexKey = MatTexKey {
     maps: [None; 5],
     lightmap: None,
+    lightmap_direction: None,
     lightmap_off: false,
 };
 
@@ -140,9 +143,15 @@ impl Renderer {
                 },
             };
             tex.lightmap = Some((map, self.lightmaps.slot(tex.maps, map, uniform)));
+            tex.lightmap_direction = lightmap
+                .direction
+                .and_then(|id| self.textures.resolve(device, queue, scene, Some(id), frame));
+            // Whether a direction is bound is part of the key, so it never changes for a uniform.
+            let directional = tex.lightmap_direction.is_some();
             let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
                 let params = LightmapParams::new(device, lightmap.intensity);
                 params.set_filter(queue, uniform.filter);
+                params.set_directional(queue, directional);
                 (params, uniform)
             });
             if held.intensity != uniform.intensity {
@@ -174,7 +183,9 @@ impl Renderer {
             let maps = tex.maps.map(|k| textures.get(k).map(GpuTexture2D::view));
             let lightmap = tex.lightmap.and_then(|(key, _)| {
                 let (params, _) = lightmap_params.get(&tex)?;
-                Some(LightmapBinding::new(textures.get(Some(key))?, params))
+                let binding = LightmapBinding::new(textures.get(Some(key))?, params);
+                let direction = textures.get(tex.lightmap_direction);
+                Some(direction.map_or(binding, |d| binding.with_direction(d)))
             });
             let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
             let lightmap = lightmap.or(off);

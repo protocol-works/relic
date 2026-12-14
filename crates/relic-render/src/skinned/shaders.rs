@@ -616,7 +616,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
 
         ambient_diff += baked_diffuse(
             lightmap_sample, kd_env * (1.0 - diffuse_loss) * albedo * ao * cc_atten,
-            in.world_pos, n,
+            in.world_pos, n, geom_n,
         );
 /*TRANSLUCENT_AMBIENT*/
 

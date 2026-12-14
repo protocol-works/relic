@@ -15,8 +15,8 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   catchers show only the shadow cast on them.
 - **Water:** `Water` surfaces with scrolling ripples that distort a planar or environment
   reflection and the view of the bed, depth-based body colour, a soft shoreline and sun glitter.
-- **Baked light:** a `Lightmap` per mesh, skinned mesh or VAT mesh, read through a second UV set,
-  and `Scene::irradiance_volume`, a grid of probes that lights everything without a lightmap
+- **Baked light:** a `Lightmap` per mesh, skinned mesh or VAT mesh, read through a second UV set
+  (with a direction texture, normal maps keep their relief under it), and `Scene::irradiance_volume`, a grid of probes that lights everything without a lightmap
   (`InstancedMesh`, `BatchedMesh` and `Lod` nodes take the volume, never a lightmap). Fog, sprites,
   points and compute particles can opt in to the volume's light.
 - **Foliage and thin surfaces:** alpha-tested materials discard below their cutoff, or with
