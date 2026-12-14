@@ -29,8 +29,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool` and
   `RelicFrame` counterparts) covers what the renderer cannot see: custom draws, splats, compute
   particles and other GPU-side writes.
-- `Scene::primitives_revision` changes whenever line or point data may have changed, so
-  renderers can check a large cloud without reading it.
   `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture and draws
   nothing once it has; `relic-rune`, `demo` and `rune-embed` converge before `--snap`.
   `EmbeddedViewport::reset_taa_history` and `ViewportPool::reset_slot_taa_history` drop the
@@ -39,13 +37,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - While off nothing is compiled, allocated or jittered, and frames are unchanged. On, each frame
   costs about 1.5 ms more than FXAA at 2560×1440 with 4× MSAA on an Apple M5 while it
   converges or anything moves, including a velocity prepass that redraws only the meshes that
-  moved (`bench_engine`, 16.49 against 14.97 ms/frame median with one object moving). A redraw
-  at rest skips the resolve and costs the same as FXAA (14.95 ms/frame).
+  moved (`bench_engine`, 15.63 against 14.21 ms/frame median with one object moving). A redraw
+  at rest skips the resolve and costs about what FXAA does (14.01 ms/frame); the per-frame change
+  check adds CPU time that grows with the number of scene entries (about 1.6 ms for 50,000 mesh
+  nodes) but not with vertices (a still million-point cloud costs the same with TAA as without).
 - Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom shaders
   are reprojected by camera motion only, and history is clipped tightly while they animate, so
   they may soften but leave no trails. Custom draws (`encode_with_composer_and_custom_draws`,
   splats, compute particles) use the camera the app passes, without jitter, so TAA does not
   anti-alias them. Highlights thinner than a pixel come out dimmer than in a supersampled image.
+  Camera motion keeps the reprojected history, so after the camera stops a share of it stays in
+  the image at rest, slightly softer than a fresh pass.
+- `Scene::primitives_revision` changes whenever line or point data may have changed, so
+  renderers can check a large cloud without reading it.
 - `Camera::jitter` (`Camera::with_jitter`) offsets the projection by a fraction of a pixel in
   NDC. `Camera` and `PostProcessConfig` (`taa`) have new public fields, which break struct
   literals of either.
