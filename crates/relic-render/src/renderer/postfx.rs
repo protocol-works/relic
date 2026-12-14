@@ -69,6 +69,7 @@ impl Renderer {
         let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
+        self.lit_frame.texture_lod_bias = composer.texture_lod_bias();
         self.encode_into_with_custom_draws_inner(
             device,
             queue,
@@ -80,6 +81,7 @@ impl Renderer {
             custom_draws,
         );
         self.hdr_output = prev_hdr;
+        self.lit_frame.texture_lod_bias = 0.0;
         self.feed_light_shafts(composer);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);

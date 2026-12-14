@@ -24,6 +24,9 @@ const SPOT_SHADOW_NEAR: f32 = 0.15;
 pub(super) struct LitFrameState {
     clusters: LightClusters,
     irradiance: IrradianceVolumeCache,
+    /// Mip bias of material textures in the main view: negative while TAA upscales a frame
+    /// rendered below the output size (`EffectComposer::texture_lod_bias`), `0` otherwise.
+    pub(super) texture_lod_bias: f32,
 }
 
 /// A shadow slot assignment collected while building lights.
@@ -282,10 +285,17 @@ impl Renderer {
             self.lit_frame
                 .irradiance
                 .update(device, queue, scene.irradiance_volume.as_ref());
+        // Offscreen views render at their own resolution, unbiased.
+        let main_view = self.offscreen.pass.is_none();
         let frame = LitFrameBindings {
             clusters,
             irradiance,
             fog_probe_light: scene.fog.is_some_and(|fog| fog.probe_light),
+            texture_lod_bias: if main_view {
+                self.lit_frame.texture_lod_bias
+            } else {
+                0.0
+            },
         };
         (lighting, shadow_frustums, frame)
     }

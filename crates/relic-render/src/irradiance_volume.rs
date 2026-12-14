@@ -150,6 +150,8 @@ pub(crate) struct LitFrameBindings {
     pub(crate) irradiance: Option<IrradianceVolumeBinding>,
     /// Whether the scene's fog takes the probe light ([`relic_core::Fog::probe_light`]).
     pub(crate) fog_probe_light: bool,
+    /// Mip bias material textures are sampled with (`0` unless TAA upscales).
+    pub(crate) texture_lod_bias: f32,
 }
 
 impl LitFrameBindings {
