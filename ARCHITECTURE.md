@@ -122,7 +122,8 @@ depth and the camera's motion, or by the stamped velocity where it matches the d
 the current 3×3 neighbourhood in YCoCg, and blends. TAA supersedes FXAA and SMAA; MSAA still
 resolves underneath.
 
-A still view converges after one pass through the sequence and then reports itself settled
+A still view converges after one pass through the sequence (after an edit, the frame that ends
+it and one more pass, at most `MAX_TAA_SETTLE_FRAMES` frames) and then reports itself settled
 (`EffectComposer::taa_settling`), so a host can rest; a later redraw in which nothing changed
 keeps the converged image as it is. Every frame is compared with the last, independently of the
 camera, at a cost that grows with the number of scene entries rather than vertices (ribbon
@@ -152,7 +153,23 @@ thinner than a pixel and HDR highlights keep their accumulated coverage and ener
 | Render targets and cube cameras | settings, camera, the identity of a separate scene, refresh requests |
 | Post settings before the resolve: ambient occlusion, contact shadows, SSR, light shafts, depth of field, TAA's own | compared by value |
 | Post settings after the resolve: bloom, tone mapping, exposure, outline, FXAA, SMAA, film grain, vignette | cannot affect what TAA accumulates |
+| Custom draws and compute particles or cloth marked in the reactive mask (`reactive_draws` reporting motion) | the current frame where they are and were; the frame counts as an edit |
 | Custom draws, splats, compute particles, other GPU-side writes, a separate render-target scene changed in place, `Renderer::ibl_cache_mut` | `EffectComposer::note_taa_content_changed` |
+
+Custom draws carry no motion vectors and are drawn with the unjittered camera the app passes, so
+TAA neither reprojects nor anti-aliases them. While TAA is on,
+`Renderer::encode_with_composer_and_reactive_draws` opens a reactive mask pass after the scene
+pass: a single-sample `TAA_REACTIVE_MASK_FORMAT` target with no depth, cleared each frame, into
+which the app redraws what moved (`GpuParticleSystem::draw_taa_mask`,
+`GpuSpringCloth::draw_taa_mask`, or its own pipeline writing coverage to red). Its closure reports
+whether it marked moving content; if so, the resolve weights the current frame by the mask of this
+frame and of the last, so the pixels the content covers now and the ones it just left show no old
+copy, and the frame counts as an edit, so TAA keeps settling while the content moves and rests
+once a frame reports none. The mask is not depth tested, so content behind geometry marks the
+pixels in front of it too, which only costs them accumulation while it moves. The mask pass and
+its closure are skipped while TAA is off, and the two masks are allocated and freed with TAA's
+other targets. An app that draws without marking or noting gets trails on moving custom draws
+until the next edit or camera motion.
 
 Hosts reset the history themselves on cuts the camera check cannot see, such as a scene switch.
 The image a restart fades from is kept in one more HDR texture, allocated on the first restart
@@ -168,10 +185,14 @@ With `TaaConfig::upscale` and a render scale below `1` (`EffectComposer::set_ren
 
 | Internal (scaled) size | Output size |
 | --- | --- |
-| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the selection outline's mask | The TAA resolve's output, history and restart backdrop; bloom; the composite (tone mapping, exposure, film grain, vignette); the selection outline's ring, a separate pass over the composite |
+| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, the reactive masks, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the selection outline's mask | The TAA resolve's output, history and restart backdrop; bloom; the composite (tone mapping, exposure, film grain, vignette); the selection outline's ring, a separate pass over the composite |
 
 Sizes given in pixels stay in output pixels: the outline ring measures its thickness in output
 pixels from the smaller mask, and constant-size points take the output's size as their viewport.
+The resolve reads the reactive masks at the internal pixel that shows each output pixel's
+centre. Custom draws given the unjittered camera land half an internal pixel off where the
+resolve places the scene, so while upscaling they draw with `EffectComposer::taa_jittered_camera`
+to stay sharp and in place.
 
 The resolve reconstructs each output pixel from the 3×3 internal pixels around it. Every
 internal pixel is one sample of the scene at a position the jitter makes known, weighted by a

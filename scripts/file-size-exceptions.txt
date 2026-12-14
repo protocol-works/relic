@@ -3,5 +3,5 @@
 crates/relic-core/src/assets.rs 5111
 crates/relic-physics/src/collide.rs 1980
 crates/relic-render/src/renderer.rs 2339
-examples/demo/src/main.rs 1561
+examples/demo/src/main.rs 1556
 examples/rune-embed/src/main.rs 3134

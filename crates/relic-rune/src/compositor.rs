@@ -344,9 +344,28 @@ impl<'a> RelicFrame<'a> {
         postfx: Option<PostProcessConfig>,
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) -> Option<RenderStats> {
+        self.present_scene_with_reactive_draws(slot, scene, camera, postfx, custom_draws, |_, _| {
+            false
+        })
+    }
+
+    /// Like [`Self::present_scene_with_custom_draws`], marking what custom draws move in TAA's
+    /// reactive mask while TAA is enabled
+    /// ([`relic::prelude::Renderer::encode_with_composer_and_reactive_draws`]): there the TAA
+    /// resolve takes the current frame, so moving particles or cloth leave no trails, and the
+    /// slot keeps animating while `reactive_draws` returns `true`.
+    pub fn present_scene_with_reactive_draws(
+        &mut self,
+        slot: u32,
+        scene: &Scene,
+        camera: &Camera,
+        postfx: Option<PostProcessConfig>,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+        reactive_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>) -> bool,
+    ) -> Option<RenderStats> {
         let px_size = self.slot_pixel_size(slot)?;
         self.pool.set_slot_post_processing(slot, postfx);
-        self.pool.encode_slot_with_custom_draws(
+        self.pool.encode_slot_with_reactive_draws(
             slot,
             self.device,
             self.queue,
@@ -356,6 +375,7 @@ impl<'a> RelicFrame<'a> {
             px_size,
             self.surface_format,
             custom_draws,
+            reactive_draws,
         );
         if self.layer_format != self.surface_format {
             self.pool

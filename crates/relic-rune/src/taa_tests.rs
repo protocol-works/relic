@@ -95,6 +95,8 @@ struct Hybrid {
     scene: Scene,
     camera: Camera,
     custom_draws_changed: bool,
+    /// Whether the custom draws report marked motion in TAA's reactive mask.
+    reactive_moving: bool,
 }
 
 fn hybrid_view(_: &Hybrid, _: &mut Cx<Hybrid>) -> El {
@@ -109,12 +111,21 @@ fn an_on_frame_slot_animates_while_taa_settles_then_rests() {
         scene,
         camera,
         custom_draws_changed: false,
+        reactive_moving: false,
     };
     let config = RelicConfig::new().on_frame(|st: &mut Hybrid, f| {
         if std::mem::take(&mut st.custom_draws_changed) {
             f.note_taa_content_changed(SLOT);
         }
-        f.present_scene_with_custom_draws(SLOT, &st.scene, &st.camera, Some(taa()), |_, _| {});
+        let moving = st.reactive_moving;
+        f.present_scene_with_reactive_draws(
+            SLOT,
+            &st.scene,
+            &st.camera,
+            Some(taa()),
+            |_, _| {},
+            |_, _| moving,
+        );
     });
     let mut comp = RelicCompositor::with_config(config);
     let mut rt = Runtime::new(state, hybrid_view, (128.0, 96.0), Env::new(true, 1.0));
@@ -163,6 +174,23 @@ fn an_on_frame_slot_animates_while_taa_settles_then_rests() {
     while render(&mut rt, &mut comp) {
         frames += 1;
         assert!(frames < 3 * SAMPLES, "settles again");
+    }
+    assert!(!render(&mut rt, &mut comp), "and rests");
+
+    // Reactive draws reporting motion (particles stepping) keep the slot animating, without
+    // a note; once they report none (paused), it settles and rests.
+    rt.state.reactive_moving = true;
+    for frame in 0..4 {
+        assert!(
+            render(&mut rt, &mut comp),
+            "frame {frame}: marked motion keeps animating"
+        );
+    }
+    rt.state.reactive_moving = false;
+    let mut frames = 1;
+    while render(&mut rt, &mut comp) {
+        frames += 1;
+        assert!(frames < 3 * SAMPLES, "settles once paused");
     }
     assert!(!render(&mut rt, &mut comp), "and rests");
 }

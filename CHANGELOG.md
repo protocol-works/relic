@@ -48,8 +48,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool` and
   `RelicFrame` counterparts) covers what the renderer cannot see: custom draws, splats, compute
   particles and other GPU-side writes.
+  Custom draws without motion vectors mark the pixels they cover in a reactive mask through
+  `Renderer::encode_with_composer_and_reactive_draws` (and `EmbeddedViewport`, `ViewportPool`
+  and `RelicFrame::present_scene_with_reactive_draws` counterparts), with
+  `GpuParticleSystem::draw_taa_mask` and `GpuSpringCloth::draw_taa_mask` or any pipeline that
+  writes `TAA_REACTIVE_MASK_FORMAT`: TAA takes the current frame where they are and were, so
+  they leave no trails, and keeps settling while they report motion. `demo` and `rune-embed`
+  mark the Physics arena's GPU particles and cloth.
   `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture and draws
-  nothing once it has; `relic-rune`, `demo` and `rune-embed` converge before `--snap`.
+  nothing once it has, within `MAX_TAA_SETTLE_FRAMES` frames even after an edit; `relic-rune`,
+  `demo` and `rune-embed` converge before `--snap`.
   `EmbeddedViewport::reset_taa_history` and `ViewportPool::reset_slot_taa_history` drop the
   history on a cut the camera check cannot see; `demo` and `rune-embed` call them when switching
   scenes.
@@ -64,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are reprojected by camera motion only, and history is clipped tightly while they animate, so
   they may soften but leave no trails. Custom draws (`encode_with_composer_and_custom_draws`,
   splats, compute particles) use the camera the app passes, without jitter, so TAA does not
-  anti-alias them. Highlights thinner than a pixel come out dimmer than in a supersampled image.
+  anti-alias them; unless they are marked in the reactive mask or noted as changed, TAA blends
+  in where they were, so moving ones trail. Highlights thinner than a pixel come out dimmer than in a supersampled image.
   Camera motion keeps the reprojected history, so after the camera stops a share of it stays in
   the image at rest, slightly softer than a fresh pass, with a few pixels along thin bright
   edges visibly off.
@@ -88,8 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The jitter sequence grows with the pixel ratio (64 frames at 50%) so every output pixel is
   covered, mesh materials (standard, skinned, VAT) sample their textures with a mip bias of
   `log2(scale)` so they keep their full-resolution sharpness, the selection outline's thickness
-  and constant-size points stay in output pixels, and settling, change detection and restarts
-  work as at full resolution. An upscaling `ViewportPool` slot keeps a full-size target and
+  and constant-size points stay in output pixels, and settling (within `MAX_TAA_SETTLE_FRAMES`),
+  change detection, the reactive mask and restarts work as at full resolution. Custom draws
+  should take `EffectComposer::taa_jittered_camera` while upscaling, or they land up to half an
+  internal pixel off. An upscaling `ViewportPool` slot keeps a full-size target and
   blits it 1:1.
 - Against a supersampled reference of thin wires, 50% upscaling is within 30% of native TAA's
   error, where TAA at 50% stretched bilinearly has about ten times it; in the Fine Detail scene

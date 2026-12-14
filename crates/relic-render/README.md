@@ -41,13 +41,15 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   drawing while `EffectComposer::taa_settling()` is `true` stop once it is `false`, a redraw with
   nothing changed keeps it `false`, and motion or an edit to the scene or to the post settings
   before the resolve starts one more pass (ARCHITECTURE.md tables what is compared). Call
-  `note_taa_content_changed` when what custom draws, splats or compute particles draw changes.
+  `note_taa_content_changed` when what custom draws, splats or compute particles draw changes,
+  or mark moving ones through `encode_with_composer_and_reactive_draws`
+  (`GpuParticleSystem::draw_taa_mask`, `GpuSpringCloth::draw_taa_mask`) so they leave no trails.
   `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture, and
   `reset_taa_history` drops the history on a cut the camera check cannot see, such as a scene
   switch. Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom
   shaders are reprojected by camera motion only, so their own motion relies on history clipping and
-  may soften; custom draws (`encode_with_composer_and_custom_draws`, splats, compute particles) use
-  the unjittered camera and get no anti-aliasing from TAA; and highlights thinner than a pixel come
+  may soften; custom draws (splats, compute particles) use the unjittered camera and get no
+  anti-aliasing from TAA, and trail while they move unless marked or noted; and highlights thinner than a pixel come
   out dimmer than in a supersampled image.
 - **Temporal upscaling:** `TaaConfig::new().with_upscaling(true)` with
   `EffectComposer::set_render_scale` (or `ViewportPool::set_render_scale`) renders the scene and

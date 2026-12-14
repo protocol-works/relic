@@ -285,6 +285,38 @@ impl EmbeddedViewport {
         destination_format: wgpu::TextureFormat,
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) {
+        self.encode_frame_with_reactive_draws(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            size,
+            destination_format,
+            custom_draws,
+            |_, _| false,
+        );
+    }
+
+    /// Like [`Self::encode_frame_with_custom_draws`], marking what custom draws move in TAA's
+    /// reactive mask while TAA is enabled
+    /// ([`Renderer::encode_with_composer_and_reactive_draws`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit wgpu device/queue/encoder/scene/camera/size/format + two draw closures"
+    )]
+    pub fn encode_frame_with_reactive_draws(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+        reactive_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>) -> bool,
+    ) {
         let (w, h) = (size.0.max(1), size.1.max(1));
         self.ensure_target(device, w, h);
         self.blit.prepare(device, destination_format);
@@ -314,7 +346,7 @@ impl EmbeddedViewport {
             };
             composer.set_render_scale(self.render_scale);
             composer.ensure_output_size(device, w, h);
-            self.renderer.encode_with_composer_and_custom_draws(
+            self.renderer.encode_with_composer_and_reactive_draws(
                 composer,
                 device,
                 queue,
@@ -323,6 +355,7 @@ impl EmbeddedViewport {
                 camera,
                 target,
                 custom_draws,
+                reactive_draws,
             );
         } else {
             self.renderer.encode_into_with_custom_draws_inner(

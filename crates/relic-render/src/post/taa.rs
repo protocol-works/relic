@@ -15,18 +15,33 @@ use relic_core::Camera;
 /// Upper bound on [`TaaConfig::samples`].
 pub const MAX_TAA_SAMPLES: u32 = 64;
 
+/// The most frames TAA can take to settle from any state: a fresh pass of up to
+/// [`MAX_TAA_SAMPLES`] frames, after the frame with an edit and the quiet frame that ends it.
+/// A loop that draws until [`crate::EffectComposer::taa_settling`] turns `false` before a
+/// capture needs no more.
+pub const MAX_TAA_SETTLE_FRAMES: u32 = MAX_TAA_SAMPLES + 2;
+
+/// Format of the TAA reactive mask that custom draws mark the pixels they cover in, so the
+/// resolve takes the current frame there instead of blending in where they were: `R8Unorm`,
+/// drawn `1×` with no depth attachment, coverage in red (blend with
+/// `wgpu::BlendOperation::Max` to combine draws). See
+/// [`crate::Renderer::encode_with_composer_and_reactive_draws`].
+pub const TAA_REACTIVE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
 /// Temporal anti-aliasing settings for [`super::EffectComposer`]. Off by default.
 ///
 /// While enabled, the scene is rendered with a sub-pixel jitter that changes every frame and the
 /// frames are accumulated into a history buffer, replacing FXAA and SMAA. Accumulation needs
-/// [`Self::samples`] frames to converge: [`super::EffectComposer::taa_settling`] reports when it
-/// still wants frames, so a host that rests at idle stops drawing once the image has settled.
+/// [`Self::samples`] frames to converge from a reset, and two more after an edit (see
+/// [`MAX_TAA_SETTLE_FRAMES`]): [`super::EffectComposer::taa_settling`] reports when it still
+/// wants frames, so a host that rests at idle stops drawing once the image has settled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaaConfig {
     /// Whether the scene is jittered and accumulated each frame.
     pub enabled: bool,
-    /// Length of the Halton(2, 3) jitter sequence, which is also the number of still frames it
-    /// takes to converge, clamped to `2..=`[`MAX_TAA_SAMPLES`] (default `16`). While
+    /// Length of the Halton(2, 3) jitter sequence, clamped to `2..=`[`MAX_TAA_SAMPLES`]
+    /// (default `16`): a view converges after that many still frames from a reset, and after an
+    /// edit once the frame that ends it and that many more have been drawn. While
     /// [`Self::upscale`] renders below the output size the sequence is longer, up to
     /// [`MAX_TAA_SAMPLES`] ([`Self::sample_count_at`]).
     pub samples: u32,

@@ -90,7 +90,7 @@ pub(crate) fn run_headless_snap(
     }
     // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
     // the capture is the settled image (one frame when TAA is off).
-    for _ in 0..MAX_TAA_SAMPLES {
+    for _ in 0..MAX_TAA_SETTLE_FRAMES {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -119,7 +119,7 @@ pub(crate) fn run_headless_snap(
         );
 
         if let Some(composer) = &mut composer {
-            renderer.encode_with_composer_and_custom_draws(
+            renderer.encode_with_composer_and_reactive_draws(
                 composer,
                 &gpu.device,
                 &gpu.queue,
@@ -132,6 +132,10 @@ pub(crate) fn run_headless_snap(
                         compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
                     }
                     splats.draw_into(r, pass);
+                },
+                |_, pass| {
+                    state.scene == SceneKind::Tier4Arena
+                        && compute.draw_taa_mask(&gpu.queue, pass, &camera, &state.tier4)
                 },
             );
         } else {

@@ -2,6 +2,7 @@
 //! ([`GpuParticleSystem`], [`GpuParticleParams`], [`GpuSimParticle`]).
 
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
 use bytemuck::{Pod, Zeroable};
@@ -18,6 +19,7 @@ use super::colliders::{
     GpuColliderBody, GpuColliderState, GpuPrimitiveBank,
 };
 use super::particle_probe_light::{PROBE_SHADER, ParticleProbeLight};
+use super::taa_mask::reactive_mask_pipeline;
 use super::{
     UNIFORM_RING_SLOTS, dynamic_uniform_entry, next_ring_offset, static_uniform_entry,
     storage_entry, uniform_ring_stride,
@@ -668,6 +670,15 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let rgb = in.color.rgb/*PROBE_SURFACE*/ * (1.0 + core);
     return vec4<f32>(rgb, alpha);
 }
+
+/// TAA reactive mask: the whole disc a particle may cover.
+@fragment
+fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
+    if dot(in.local_xy, in.local_xy) > 1.0 {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
 "#;
 
 /// Zero-copy GPU compute particle simulator and hardware-instanced billboard renderer capable of
@@ -705,6 +716,10 @@ pub struct GpuParticleSystem {
     /// Indexed by `[probe as usize][additive as usize]`, where `probe` is the shader variant
     /// that reads the probe volume.
     render_pipelines: [[wgpu::RenderPipeline; 2]; 2],
+    /// Shader and layout of the plain render variant, for the TAA reactive mask pipeline.
+    mask_source: (wgpu::ShaderModule, wgpu::PipelineLayout),
+    /// Built on the first [`Self::draw_taa_mask`].
+    mask_pipeline: OnceLock<wgpu::RenderPipeline>,
     probe_light: ParticleProbeLight,
     capacity: u32,
     active_count: u32,
@@ -943,18 +958,7 @@ impl GpuParticleSystem {
                 immediate_size: 0,
             })
         });
-        let vertex_buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<UnitQuadVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &UNIT_QUAD_ATTRS,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuSimParticle>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &PARTICLE_INSTANCE_ATTRS,
-            }),
-        ];
+        let vertex_buffers = particle_vertex_buffers();
         let make_render_pipeline = |probe: bool, additive: bool| {
             let render_shader = &render_shaders[usize::from(probe)];
             let blend = if additive {
@@ -990,6 +994,8 @@ impl GpuParticleSystem {
         };
         let render_pipelines = [false, true]
             .map(|probe| [false, true].map(|additive| make_render_pipeline(probe, additive)));
+        let [plain_shader, _] = render_shaders;
+        let [plain_pl, _] = render_pls;
 
         Some(Self {
             device: device.clone(),
@@ -1012,6 +1018,8 @@ impl GpuParticleSystem {
             draw_slot_cursor: AtomicU32::new(0),
             draw_bg,
             render_pipelines,
+            mask_source: (plain_shader, plain_pl),
+            mask_pipeline: OnceLock::new(),
             probe_light,
             capacity,
             active_count,
@@ -1315,6 +1323,61 @@ impl GpuParticleSystem {
         if self.active_count == 0 {
             return;
         }
+        let dyn_offset = self.write_draw_uniforms(queue, camera);
+        let probe = self.params.probe_light && self.probe_light.applies();
+        let pipeline =
+            &self.render_pipelines[usize::from(probe)][usize::from(self.params.additive)];
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
+        if probe {
+            self.probe_light.bind_for_draw(pass);
+        }
+        self.draw_quads(pass);
+    }
+
+    /// Marks the pixels the particles cover, as [`Self::draw`] with the same `camera` places
+    /// them, in TAA's reactive mask pass (`reactive_draws` of
+    /// [`crate::Renderer::encode_with_composer_and_reactive_draws`]), so the TAA resolve takes
+    /// them as drawn this frame rather than blending in where they were. Returns whether any
+    /// particle was drawn. The mask is not depth tested, so particles hidden behind geometry mark
+    /// it too. The mask pipeline is built on the first call.
+    pub fn draw_taa_mask(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+    ) -> bool {
+        if self.active_count == 0 {
+            return false;
+        }
+        let dyn_offset = self.write_draw_uniforms(queue, camera);
+        let pipeline = self.mask_pipeline.get_or_init(|| {
+            let (shader, layout) = &self.mask_source;
+            reactive_mask_pipeline(
+                &self.device,
+                "relic-compute-particle-taa-mask-pipeline",
+                shader,
+                layout,
+                &particle_vertex_buffers(),
+                "fs_mask",
+            )
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
+        self.draw_quads(pass);
+        true
+    }
+
+    /// Binds the quad and the particle buffer and draws every active particle.
+    fn draw_quads(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_vertex_buffer(0, self.quad_vb.slice(..));
+        pass.set_vertex_buffer(1, self.particle_buf.slice(..));
+        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..6, 0, 0..self.active_count);
+    }
+
+    /// Writes the billboard uniforms for `camera` into the next ring slot, returning its offset.
+    fn write_draw_uniforms(&self, queue: &wgpu::Queue, camera: &Camera) -> u32 {
         let view = camera.view_matrix();
         let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize_or(Vec3::X);
         let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize_or(Vec3::Y);
@@ -1332,20 +1395,24 @@ impl GpuParticleSystem {
             u64::from(dyn_offset),
             bytemuck::bytes_of(&uniforms),
         );
-
-        let probe = self.params.probe_light && self.probe_light.applies();
-        let pipeline =
-            &self.render_pipelines[usize::from(probe)][usize::from(self.params.additive)];
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
-        if probe {
-            self.probe_light.bind_for_draw(pass);
-        }
-        pass.set_vertex_buffer(0, self.quad_vb.slice(..));
-        pass.set_vertex_buffer(1, self.particle_buf.slice(..));
-        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..6, 0, 0..self.active_count);
+        dyn_offset
     }
+}
+
+/// The unit quad per vertex and one [`GpuSimParticle`] per instance.
+fn particle_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+    [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<UnitQuadVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &UNIT_QUAD_ATTRS,
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuSimParticle>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &PARTICLE_INSTANCE_ATTRS,
+        }),
+    ]
 }
 
 fn seed_initial_particles(

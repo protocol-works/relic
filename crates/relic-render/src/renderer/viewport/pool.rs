@@ -302,6 +302,40 @@ impl ViewportPool {
         destination_format: wgpu::TextureFormat,
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
     ) {
+        self.encode_slot_with_reactive_draws(
+            slot,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            pixel_size,
+            destination_format,
+            custom_draws,
+            |_, _| false,
+        );
+    }
+
+    /// Like [`Self::encode_slot_with_custom_draws`], marking what custom draws move in TAA's
+    /// reactive mask while TAA is enabled
+    /// ([`Renderer::encode_with_composer_and_reactive_draws`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slot + explicit wgpu device/queue/encoder/scene/camera/size/format + two draw closures"
+    )]
+    pub fn encode_slot_with_reactive_draws(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+        custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
+        reactive_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>) -> bool,
+    ) {
         let frame = self.frame;
         let pixel_size = if self.slot_upscales(slot) {
             pixel_size
@@ -314,7 +348,7 @@ impl ViewportPool {
             entry.last_used_frame = frame;
             entry.rendered_in_current_frame = true;
             entry.viewport.set_render_scale(render_scale);
-            entry.viewport.encode_frame_with_custom_draws(
+            entry.viewport.encode_frame_with_reactive_draws(
                 device,
                 queue,
                 encoder,
@@ -323,6 +357,7 @@ impl ViewportPool {
                 pixel_size,
                 destination_format,
                 custom_draws,
+                reactive_draws,
             );
         }
     }
@@ -400,7 +435,8 @@ impl ViewportPool {
 
     /// Brings `slot`'s temporal anti-aliasing to convergence before a single-frame capture:
     /// while [`Self::slot_taa_settling`] is `true`, encodes and submits frames, each in its own
-    /// command buffer, up to [`crate::MAX_TAA_SAMPLES`] of them. The caller then encodes the
+    /// command buffer, up to [`crate::MAX_TAA_SETTLE_FRAMES`] of them, enough to converge after
+    /// any edit, upscaled or not. The caller then encodes the
     /// captured frame as usual. Returns the number of frames drawn: `0` when the slot has TAA
     /// off or has already converged. Interactive hosts don't need this: they keep requesting
     /// frames while TAA settles.
@@ -415,7 +451,7 @@ impl ViewportPool {
         destination_format: wgpu::TextureFormat,
     ) -> u32 {
         let mut frames = 0;
-        while frames < crate::MAX_TAA_SAMPLES && self.slot_taa_settling(slot) {
+        while frames < crate::MAX_TAA_SETTLE_FRAMES && self.slot_taa_settling(slot) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("relic_taa_settle"),
             });

@@ -45,6 +45,12 @@ impl Renderer {
     /// Like [`Self::encode_with_composer`], invoking `custom_draws(renderer, &mut hdr_pass)` inside
     /// `composer.hdr_target()` before HDR post-processing (SSAO, Bloom, ToneMapping, FXAA, and
     /// selection outlines).
+    ///
+    /// Under TAA, custom draws carry no motion vectors, so content they move leaves trails
+    /// unless it is marked: see [`Self::encode_with_composer_and_reactive_draws`]. While TAA
+    /// upscales ([`crate::TaaConfig::upscale`]) they render at the internal size and should use
+    /// [`EffectComposer::taa_jittered_camera`], as the scene does, or they are reconstructed up
+    /// to half an internal pixel from where they were drawn.
     pub fn encode_with_composer_and_custom_draws(
         &mut self,
         composer: &mut EffectComposer,
@@ -55,6 +61,43 @@ impl Renderer {
         camera: &Camera,
         output_target: &OffscreenTarget,
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
+    ) {
+        self.encode_with_composer_and_reactive_draws(
+            composer,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            output_target,
+            custom_draws,
+            |_, _| false,
+        );
+    }
+
+    /// Like [`Self::encode_with_composer_and_custom_draws`], and while TAA is enabled also
+    /// invokes `reactive_draws(renderer, &mut mask_pass)` to mark the pixels custom draws cover
+    /// in TAA's reactive mask ([`crate::TAA_REACTIVE_MASK_FORMAT`]: `1×`, no depth attachment),
+    /// such as `GpuParticleSystem::draw_taa_mask` (`compute`). `reactive_draws` returns whether it
+    /// marked content that moved this frame; where it did, the TAA resolve takes the current
+    /// frame instead of blending in history, which has no motion vectors for it to follow, and
+    /// TAA keeps settling. Return `false` (or draw nothing) while that content is still, and TAA
+    /// rests. Not invoked while TAA is off, which leaves the frame unchanged.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "composer + explicit wgpu device/queue/encoder/scene/camera/target + two draw closures"
+    )]
+    pub fn encode_with_composer_and_reactive_draws(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        output_target: &OffscreenTarget,
+        custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
+        reactive_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
     ) {
         composer.ensure_output_size(device, output_target.width(), output_target.height());
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
@@ -87,6 +130,12 @@ impl Renderer {
         self.hdr_output = prev_hdr;
         self.lit_frame.texture_lod_bias = 0.0;
         self.lit_frame.upscaled_output = None;
+        if composer.prepare_taa_reactive_mask(device) {
+            let marked = composer
+                .begin_taa_reactive_mask(encoder)
+                .is_some_and(|mut pass| reactive_draws(self, &mut pass));
+            composer.note_taa_reactive(marked);
+        }
         self.feed_light_shafts(composer);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);

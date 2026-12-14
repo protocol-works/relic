@@ -16,7 +16,9 @@ use relic_core::{
     SphereGeometry, Sprite, StandardMaterial, Texture2D, TextureId, Water, WaterSurface,
     plane_mesh,
 };
-use relic_render::{BokehConfig, PostProcessConfig, TaaConfig};
+use relic_render::{
+    BokehConfig, GpuContext, MAX_TAA_SAMPLES, PostProcessConfig, TaaConfig, ViewportPool,
+};
 use taa_support::*;
 
 /// Mean and largest luma difference allowed between the image at rest and a fresh render. The
@@ -635,5 +637,85 @@ fn an_edit_made_while_the_camera_moves_is_cleaned_up_at_rest() {
     assert!(
         mean < NOISE_MEAN && max < NOISE_MAX,
         "the edit is gone at rest"
+    );
+}
+
+/// Draws `slot` of `pool` once, then settles it for a capture as a headless host does.
+fn draw_and_settle(pool: &mut ViewportPool, gpu: &GpuContext, s: &Studio) -> u32 {
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    pool.encode_slot(
+        1,
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        &s.scene,
+        &s.camera,
+        (W, H),
+        format,
+    );
+    gpu.queue.submit([encoder.finish()]);
+    1 + pool.settle_slot_taa(
+        1,
+        &gpu.device,
+        &gpu.queue,
+        &s.scene,
+        &s.camera,
+        (W, H),
+        format,
+    )
+}
+
+fn slot_frame(pool: &ViewportPool, gpu: &GpuContext) -> Frame {
+    let target = pool
+        .viewport(1)
+        .and_then(|v| v.target())
+        .expect("slot target");
+    let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+    Frame::from_rgba(W, &rgba)
+}
+
+#[test]
+fn a_capture_after_an_edit_converges_with_the_longest_sequence() {
+    capture_after_an_edit(TaaConfig::new().with_samples(MAX_TAA_SAMPLES), 1.0);
+}
+
+/// Upscaling from half the size lengthens the default sequence to the same longest one.
+#[test]
+fn an_upscaled_capture_after_an_edit_converges_with_the_longest_sequence() {
+    let taa = TaaConfig::new().with_upscaling(true);
+    assert_eq!(taa.sample_count_at(0.25), MAX_TAA_SAMPLES);
+    capture_after_an_edit(taa, 0.5);
+}
+
+/// Settles a pool slot, moves the slab, settles it again for a capture and compares it with a
+/// fresh capture.
+fn capture_after_an_edit(taa_config: TaaConfig, scale: f32) {
+    let Some(gpu) = gpu() else { return };
+    let mut s = studio();
+    s.config = taa().with_taa(taa_config);
+    let mut pool = ViewportPool::new();
+    pool.set_render_scale(scale);
+    pool.set_default_post_processing(Some(s.config));
+    draw_and_settle(&mut pool, &gpu, &s);
+    assert!(!pool.slot_taa_settling(1), "converged before the edit");
+    if let Some(transform) = s.scene.transform_mut(s.slab) {
+        transform.position.x += 0.2;
+    }
+    let frames = draw_and_settle(&mut pool, &gpu, &s);
+    eprintln!("frames after the edit: {frames}");
+    assert!(!pool.slot_taa_settling(1), "converged after the edit");
+    let shown = slot_frame(&pool, &gpu);
+    let mut fresh = ViewportPool::new();
+    fresh.set_render_scale(scale);
+    fresh.set_default_post_processing(Some(s.config));
+    draw_and_settle(&mut fresh, &gpu, &s);
+    let reference = slot_frame(&fresh, &gpu);
+    let (mean, max) = (shown.error(&reference), shown.max_error(&reference));
+    assert!(
+        mean < NOISE_MEAN && max < NOISE_MAX,
+        "mean {mean}, max {max}"
     );
 }
