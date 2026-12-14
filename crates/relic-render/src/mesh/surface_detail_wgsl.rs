@@ -70,9 +70,11 @@ struct SurfaceDetail {
     parallax_fade: vec4<f32>,
 };
 
-@group(1) @binding(10) var detail_tex: texture_2d<f32>;
-@group(1) @binding(11) var<uniform> surface_detail: SurfaceDetail;
-@group(1) @binding(12) var detail_sampler: sampler;
+// Bound only by this shader variant, so the `@group(1)` material layout of every other
+// pipeline keeps its texture count.
+@group(2) @binding(0) var detail_tex: texture_2d<f32>;
+@group(2) @binding(1) var<uniform> surface_detail: SurfaceDetail;
+@group(2) @binding(2) var detail_sampler: sampler;
 
 // `relic_core::DETAIL_NEUTRAL` as a texel value.
 const DETAIL_NEUTRAL: f32 = 128.0 / 255.0;
@@ -110,8 +112,8 @@ fn decode_detail_normal(texel: vec4<f32>, weight: f32) -> vec3<f32> {
 // `relic_core::blend_detail_normal`: reoriented normal mapping of unit tangent-space normals.
 fn blend_detail_normal(base: vec3<f32>, detail: vec3<f32>) -> vec3<f32> {
     let t = base + vec3<f32>(0.0, 0.0, 1.0);
-    let u = detail * vec3<f32>(-1.0, -1.0, 1.0);
-    return normalize(t * (dot(t, u) / t.z) - u);
+    let d = detail * vec3<f32>(-1.0, -1.0, 1.0);
+    return normalize(t * (dot(t, d) / t.z) - d);
 }
 
 // `perturb_normal` with the tangent-space `detail` normal blended over the mapped one.
@@ -216,8 +218,9 @@ fn parallax_march(
 
 // The base UV the view ray through `uv` meets the height field at. The view direction is
 // taken into UV space through the gradients of `u` and `v` across the surface, so stretched
-// or skewed UVs shift correctly; a depth of one is one UV repeat as long as the geometric mean
-// of the repeat's two sides.
+// or skewed UVs shift correctly. Depth is measured in UV repeats; for a non-square repeat, one
+// repeat is the geometric mean of its two side lengths. UVs that barely vary along one axis
+// have no such length, and are left unshifted.
 fn parallax_uv(
     uv: vec2<f32>,
     world_pos: vec3<f32>,
@@ -241,11 +244,15 @@ fn parallax_uv(
         if fade > 0.0 && cos_view > 0.0 && abs(det) > 1e-30 {
             let grad_u = (sigma_x * duv1.x + sigma_y * duv2.x) / det;
             let grad_v = (sigma_x * duv1.y + sigma_y * duv2.y) / det;
-            let repeat = inverseSqrt(max(length(grad_u) * length(grad_v), 1e-30));
-            let along = v - n * cos_view;
-            let toward_eye = vec2<f32>(dot(along, grad_u), dot(along, grad_v)) * repeat;
-            let shift = -toward_eye / max(cos_view, PARALLAX_MIN_COS) * (scale * fade);
-            result = parallax_march(uv, shift, parallax_steps(cos_view), duv1, duv2);
+            let len_u = length(grad_u);
+            let len_v = length(grad_v);
+            if min(len_u, len_v) > 1e-4 * max(len_u, len_v) {
+                let repeat = inverseSqrt(len_u * len_v);
+                let along = v - n * cos_view;
+                let toward_eye = vec2<f32>(dot(along, grad_u), dot(along, grad_v)) * repeat;
+                let shift = -toward_eye / max(cos_view, PARALLAX_MIN_COS) * (scale * fade);
+                result = parallax_march(uv, shift, parallax_steps(cos_view), duv1, duv2);
+            }
         }
     }
     return result;

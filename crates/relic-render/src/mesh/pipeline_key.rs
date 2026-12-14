@@ -128,9 +128,10 @@ impl MeshPipelineKey {
     }
 
     /// Shades with the surface-detail variant of the lit shader, which reads the material's
-    /// [`relic_core::DetailMap`] and [`relic_core::Parallax`] from its bind group
-    /// ([`crate::DefaultTextures::create_surface_material_bind_group`]). Without it the shader
-    /// takes no extra samples and ignores them.
+    /// [`relic_core::DetailMap`] and [`relic_core::Parallax`] from a `@group(2)` bind group the
+    /// renderer keeps per material. Without it the shader takes no extra samples and binds no
+    /// third group. An [`super::InstancedMeshPass`] drawn by hand with this key gets detail with
+    /// both layers off.
     ///
     /// [`super::InstancedMeshPass`] honours it; the skinned, vertex-animated and custom-shader
     /// passes ignore it.

@@ -22,9 +22,9 @@ pub use compressed::{
 };
 pub use mipgen::MipGenerator;
 pub(crate) use surface_detail::{
-    DETAIL_BINDING, DETAIL_SAMPLER_BINDING, SURFACE_DETAIL_PARAMS_BINDING,
+    SurfaceDetailBinding, SurfaceDetailParams, SurfaceDetailUniform,
+    create_surface_detail_bind_group, create_surface_detail_layout,
 };
-pub use surface_detail::{SurfaceDetailBinding, SurfaceDetailParams, SurfaceDetailUniform};
 
 /// Texture coordinate wrapping mode along the `U` and `V` axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -800,10 +800,6 @@ pub(crate) const fn sampled_texture_entry(binding: u32) -> wgpu::BindGroupLayout
 /// * `binding 8`: filtering [`wgpu::Sampler`] of the lightmap
 /// * `binding 9`: lightmap direction `texture_2d<f32>` (default [`Self::white_linear`], unused
 ///   unless the lightmap uniform's `w` is `1.0`)
-/// * `binding 10`: packed detail `texture_2d<f32>` ([`relic_core::DetailMap`]; default
-///   [`Self::white_linear`], read only by the surface-detail shader variant)
-/// * `binding 11`: [`SurfaceDetailUniform`] (default all zero)
-/// * `binding 12`: filtering [`wgpu::Sampler`] of the detail texture
 #[derive(Debug)]
 pub struct DefaultTextures {
     /// Shared `@group(1)` material bind-group layout.
@@ -818,8 +814,6 @@ pub struct DefaultTextures {
     pub default_bind_group: wgpu::BindGroup,
     /// Lightmap uniform of every bind group without a lightmap (presence flag `0.0`).
     no_lightmap: LightmapParams,
-    /// Surface-detail uniform of every bind group without surface detail (all zero).
-    no_surface_detail: SurfaceDetailParams,
     uploaded: AtomicBool,
 }
 
@@ -852,17 +846,6 @@ impl DefaultTextures {
                     count: None,
                 },
                 sampled_texture_entry(LIGHTMAP_DIRECTION_BINDING),
-                sampled_texture_entry(DETAIL_BINDING),
-                crate::context::uniform_entry(
-                    SURFACE_DETAIL_PARAMS_BINDING,
-                    wgpu::ShaderStages::FRAGMENT,
-                ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: DETAIL_SAMPLER_BINDING,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
             ],
         })
     }
@@ -884,7 +867,6 @@ impl DefaultTextures {
             GpuTextureDesc::linear(1, 1).with_label("relic-default-white-linear"),
         );
         let no_lightmap = LightmapParams::unbound(device);
-        let no_surface_detail = SurfaceDetailParams::new(device, &SurfaceDetailUniform::default());
         let default_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-default-material-bg"),
             layout: &layout,
@@ -929,18 +911,6 @@ impl DefaultTextures {
                     binding: LIGHTMAP_DIRECTION_BINDING,
                     resource: wgpu::BindingResource::TextureView(white_linear.view()),
                 },
-                wgpu::BindGroupEntry {
-                    binding: DETAIL_BINDING,
-                    resource: wgpu::BindingResource::TextureView(white_linear.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: SURFACE_DETAIL_PARAMS_BINDING,
-                    resource: no_surface_detail.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: DETAIL_SAMPLER_BINDING,
-                    resource: wgpu::BindingResource::Sampler(white_linear.sampler()),
-                },
             ],
         });
         Self {
@@ -950,7 +920,6 @@ impl DefaultTextures {
             white_linear,
             default_bind_group,
             no_lightmap,
-            no_surface_detail,
             uploaded: AtomicBool::new(false),
         }
     }
@@ -1030,24 +999,6 @@ impl DefaultTextures {
         maps: [Option<&wgpu::TextureView>; 5],
         lightmap: Option<LightmapBinding<'_>>,
     ) -> wgpu::BindGroup {
-        self.create_surface_material_bind_group(device, sampler_override, maps, lightmap, None)
-    }
-
-    /// [`Self::create_lightmapped_material_bind_group`] that also binds the material's surface
-    /// `detail` ([`relic_core::DetailMap`] and [`relic_core::Parallax`]). Only pipelines built
-    /// with [`crate::MeshPipelineKey::with_surface_detail`] read it.
-    pub fn create_surface_material_bind_group(
-        &self,
-        device: &wgpu::Device,
-        sampler_override: Option<&wgpu::Sampler>,
-        maps: [Option<&wgpu::TextureView>; 5],
-        lightmap: Option<LightmapBinding<'_>>,
-        detail: Option<SurfaceDetailBinding<'_>>,
-    ) -> wgpu::BindGroup {
-        let detail_params = detail.map_or(&self.no_surface_detail, |d| d.params);
-        let (detail_view, detail_sampler) = detail
-            .and_then(|d| d.detail)
-            .unwrap_or_else(|| (self.white_linear.view(), self.white_linear.sampler()));
         let [albedo, normal, roughness, emissive, ao] = maps;
         let lightmap_params = lightmap.map_or(&self.no_lightmap, |l| l.params);
         let lightmap_view = lightmap.map_or_else(|| self.white_linear.view(), |l| l.view);
@@ -1104,18 +1055,6 @@ impl DefaultTextures {
                 wgpu::BindGroupEntry {
                     binding: LIGHTMAP_DIRECTION_BINDING,
                     resource: wgpu::BindingResource::TextureView(direction_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: DETAIL_BINDING,
-                    resource: wgpu::BindingResource::TextureView(detail_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: SURFACE_DETAIL_PARAMS_BINDING,
-                    resource: detail_params.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: DETAIL_SAMPLER_BINDING,
-                    resource: wgpu::BindingResource::Sampler(detail_sampler),
                 },
             ],
         })

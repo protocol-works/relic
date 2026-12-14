@@ -34,6 +34,8 @@ pub const PARALLAX_MIN_COS: f32 = 0.08;
 /// The texture is sampled with its own sampler, so give it [`crate::TextureWrap::Repeat`] and
 /// mipmaps. Its mip chain averages toward neutral, so the detail fades out where its texels get
 /// smaller than a pixel rather than shimmering.
+///
+/// Static and instanced meshes draw it; skinned and vertex-animated meshes ignore it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetailMap {
     /// The packed detail texture.
@@ -154,7 +156,8 @@ pub fn blend_detail_normal(base: Vec3, detail: Vec3) -> Vec3 {
 /// The ray steps through more layers when it is closer to grazing ([`Self::steps_for`]) and the
 /// hit is refined between the two layers around it. The effect fades out with distance
 /// ([`Self::fade_at`]); beyond [`Self::fade_end`] nothing is marched. Silhouettes keep their
-/// shape, and the surface does not shadow itself.
+/// shape, and the surface does not shadow itself. Static and instanced meshes draw it; skinned
+/// and vertex-animated meshes ignore it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Parallax {
     /// Depth of height `0`, in repeats of the base maps (default `0.04`: a twenty-fifth of one
@@ -234,7 +237,8 @@ impl Parallax {
     }
 
     /// Share of the effect left at `distance` world units from the camera: `1.0` up to
-    /// [`Self::fade_start`], `0.0` from [`Self::fade_end`], smooth in between.
+    /// [`Self::fade_start`], `0.0` from [`Self::fade_end`], smooth in between. When `fade_end`
+    /// is not past `fade_start`, the effect is cut off at `fade_end`.
     #[inline]
     pub fn fade_at(&self, distance: f32) -> f32 {
         let span = self.fade_end - self.fade_start;

@@ -102,6 +102,9 @@ fn fades_out_between_its_distances() {
     // A zero-width fade is a hard cut.
     let cut = Parallax::new(0.05).with_fade(5.0, 5.0);
     assert_eq!((cut.fade_at(4.9), cut.fade_at(5.0)), (1.0, 0.0));
+    // So is one that ends before it starts, at its end.
+    let early = Parallax::new(0.05).with_fade(10.0, 5.0);
+    assert_eq!((early.fade_at(4.9), early.fade_at(7.0)), (1.0, 0.0));
 }
 
 #[test]

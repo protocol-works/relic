@@ -1,6 +1,7 @@
-//! The `@group(1)` bindings of a material's surface detail: its packed [`relic_core::DetailMap`]
-//! texture and sampler, and the uniform that holds the detail and [`relic_core::Parallax`]
-//! parameters.
+//! The `@group(2)` bind group of a material's surface detail: its packed
+//! [`relic_core::DetailMap`] texture and sampler, and the uniform that holds the detail and
+//! [`relic_core::Parallax`] parameters. Only the lit shader's surface-detail variant binds it, so
+//! every other pipeline keeps the `@group(1)` material layout and its texture count.
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::{DetailMap, Parallax};
@@ -8,27 +9,27 @@ use wgpu::util::DeviceExt;
 
 use super::GpuTexture2D;
 
-/// `@group(1)` binding of the packed detail texture.
-pub(crate) const DETAIL_BINDING: u32 = 10;
-/// `@group(1)` binding of the [`SurfaceDetailUniform`].
-pub(crate) const SURFACE_DETAIL_PARAMS_BINDING: u32 = 11;
-/// `@group(1)` binding of the detail texture's sampler.
-pub(crate) const DETAIL_SAMPLER_BINDING: u32 = 12;
+/// Binding of the packed detail texture.
+const DETAIL_BINDING: u32 = 0;
+/// Binding of the [`SurfaceDetailUniform`].
+const PARAMS_BINDING: u32 = 1;
+/// Binding of the detail texture's sampler.
+const SAMPLER_BINDING: u32 = 2;
 
 /// What the lit shader's surface-detail variant reads per material: see `SurfaceDetail` in
 /// `mesh/surface_detail_wgsl.rs`. All zero switches both layers off.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct SurfaceDetailUniform {
+pub(crate) struct SurfaceDetailUniform {
     /// Detail UV scale (`xy`) and offset (`zw`) applied to the base UVs.
-    pub detail_uv: [f32; 4],
+    pub(crate) detail_uv: [f32; 4],
     /// `x` albedo strength, `y` normal strength, `z` `1.0` when the roughness map's alpha masks
     /// the detail, `w` `1.0` when a detail texture is bound.
-    pub detail: [f32; 4],
+    pub(crate) detail: [f32; 4],
     /// `x` parallax scale in base repeats (`0.0` off), `y` minimum and `z` maximum layers.
-    pub parallax: [f32; 4],
+    pub(crate) parallax: [f32; 4],
     /// `x` distance where parallax starts to fade, `y` where it is gone.
-    pub parallax_fade: [f32; 4],
+    pub(crate) parallax_fade: [f32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() == 64);
@@ -38,7 +39,11 @@ const _: () = assert!(std::mem::align_of::<SurfaceDetailUniform>() == 4);
 impl SurfaceDetailUniform {
     /// The parameters of `detail` (bound when `detail_bound`) and `parallax`; an inactive or
     /// absent layer is zeroed, so the shader skips it.
-    pub fn new(detail: Option<DetailMap>, detail_bound: bool, parallax: Option<Parallax>) -> Self {
+    pub(crate) fn new(
+        detail: Option<DetailMap>,
+        detail_bound: bool,
+        parallax: Option<Parallax>,
+    ) -> Self {
         let mut uniform = Self::default();
         if let Some(d) = detail.filter(|d| d.is_active() && detail_bound) {
             let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -68,7 +73,8 @@ impl SurfaceDetailUniform {
             } else {
                 f32::MAX
             };
-            uniform.parallax_fade = [start, end.max(start), 0.0, 0.0];
+            // As in `Parallax::fade_at`, an end not past the start cuts the effect off there.
+            uniform.parallax_fade = [start, end, 0.0, 0.0];
         }
         uniform
     }
@@ -79,15 +85,15 @@ impl SurfaceDetailUniform {
     }
 }
 
-/// A [`SurfaceDetailUniform`] in a buffer, owned by the bind groups that bind it.
+/// A [`SurfaceDetailUniform`] in a buffer, owned by the bind group that binds it.
 #[derive(Debug)]
-pub struct SurfaceDetailParams {
-    pub(crate) buffer: wgpu::Buffer,
+pub(crate) struct SurfaceDetailParams {
+    buffer: wgpu::Buffer,
 }
 
 impl SurfaceDetailParams {
     /// Uploads `uniform`.
-    pub fn new(device: &wgpu::Device, uniform: &SurfaceDetailUniform) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, uniform: &SurfaceDetailUniform) -> Self {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-surface-detail-params"),
             contents: bytemuck::bytes_of(uniform),
@@ -96,38 +102,66 @@ impl SurfaceDetailParams {
         Self { buffer }
     }
 
-    /// Rewrites the uniform.
-    pub fn set(&self, queue: &wgpu::Queue, uniform: &SurfaceDetailUniform) {
+    /// Rewrites the uniform in place.
+    pub(crate) fn set(&self, queue: &wgpu::Queue, uniform: &SurfaceDetailUniform) {
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniform));
     }
 }
 
-/// A material's surface detail bound into a `@group(1)` bind group by
-/// [`super::DefaultTextures::create_surface_material_bind_group`].
+/// What a surface-detail bind group binds.
 #[derive(Clone, Copy, Debug)]
-pub struct SurfaceDetailBinding<'a> {
-    /// The packed detail texture and its sampler; `None` binds a placeholder the shader
-    /// ignores (parallax alone needs none).
-    pub detail: Option<(&'a wgpu::TextureView, &'a wgpu::Sampler)>,
+pub(crate) struct SurfaceDetailBinding<'a> {
+    /// The packed detail texture; `None` binds `placeholder`, which the shader ignores
+    /// (parallax alone needs no detail texture).
+    pub(crate) detail: Option<&'a GpuTexture2D>,
+    /// Bound when there is no detail texture.
+    pub(crate) placeholder: &'a GpuTexture2D,
     /// The detail and parallax parameters.
-    pub params: &'a SurfaceDetailParams,
+    pub(crate) params: &'a SurfaceDetailParams,
 }
 
-impl<'a> SurfaceDetailBinding<'a> {
-    /// Binds `params` with no detail texture.
-    pub fn new(params: &'a SurfaceDetailParams) -> Self {
-        Self {
-            detail: None,
-            params,
-        }
-    }
+/// The `@group(2)` layout of the surface-detail bind group.
+pub(crate) fn create_surface_detail_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("relic-surface-detail-bgl"),
+        entries: &[
+            super::sampled_texture_entry(DETAIL_BINDING),
+            crate::context::uniform_entry(PARAMS_BINDING, wgpu::ShaderStages::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: SAMPLER_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
 
-    /// Also binds the packed detail texture `texture` with its own sampler.
-    #[must_use]
-    pub fn with_detail(mut self, texture: &'a GpuTexture2D) -> Self {
-        self.detail = Some((texture.view(), texture.sampler()));
-        self
-    }
+/// A surface-detail bind group of `layout` (see [`create_surface_detail_layout`]).
+pub(crate) fn create_surface_detail_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    binding: SurfaceDetailBinding<'_>,
+) -> wgpu::BindGroup {
+    let texture = binding.detail.unwrap_or(binding.placeholder);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("relic-surface-detail-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: DETAIL_BINDING,
+                resource: wgpu::BindingResource::TextureView(texture.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: PARAMS_BINDING,
+                resource: binding.params.buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: SAMPLER_BINDING,
+                resource: wgpu::BindingResource::Sampler(texture.sampler()),
+            },
+        ],
+    })
 }
 
 #[cfg(test)]
@@ -166,5 +200,10 @@ mod tests {
         assert_eq!(u.detail, [0.5, 1.0, 1.0, 1.0]);
         assert_eq!(u.parallax, [0.05, 4.0, 64.0, 0.0]);
         assert_eq!(u.parallax_fade, [3.0, f32::MAX, 0.0, 0.0]);
+        // A fade that ends before it starts is kept, so the shader cuts off where the CPU
+        // reference does.
+        let early = Parallax::new(0.05).with_fade(10.0, 5.0);
+        let u = SurfaceDetailUniform::new(None, false, Some(early));
+        assert_eq!(u.parallax_fade, [10.0, 5.0, 0.0, 0.0]);
     }
 }

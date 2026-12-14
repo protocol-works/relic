@@ -13,7 +13,7 @@ use crate::mesh::InstanceData;
 use crate::skinned::SkinnedDrawUniforms;
 use crate::texture::{
     GpuTexture2D, LightmapBinding, LightmapParams, SurfaceDetailBinding, SurfaceDetailParams,
-    SurfaceDetailUniform,
+    SurfaceDetailUniform, create_surface_detail_bind_group,
 };
 
 /// Resolved GPU textures of one `@group(1)` material bind group.
@@ -29,66 +29,76 @@ pub(super) struct MatTexKey {
     /// is gone. The bind group samples no lightmap texture, but tells the shader that the mesh
     /// is lightmapped, so it does not read the irradiance volume instead.
     lightmap_off: bool,
-    /// The material's surface detail, when it has any (see
-    /// [`StandardMaterial::has_surface_detail`]).
+    /// The material's `@group(2)` surface detail, when it has any (see
+    /// [`StandardMaterial::has_surface_detail`]). The `@group(1)` bind group does not read it,
+    /// but it keeps the draws of different detail apart.
     detail: Option<DetailKey>,
 }
 
-/// The surface detail of a `@group(1)` bind group: its packed detail texture and the
-/// [`SurfaceDetailCache`] id of its [`SurfaceDetailUniform`], which the bind group's own uniform
-/// holds for its lifetime.
-///
-/// Detail parameters are expected to stay put: a material whose parameters change gets a new
-/// bind group for each value, and the old ones are evicted with the other unused bind groups.
+/// The `@group(2)` surface detail of a draw: its packed detail texture and its slot in
+/// [`SurfaceDetailCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct DetailKey {
+pub(super) struct DetailKey {
     /// `content_id` of the detail texture, when one is bound.
     texture: Option<u64>,
-    /// Id of the uniform's contents in [`SurfaceDetailCache`].
-    params: u32,
+    /// Which of the view's distinct parameter sets over this texture it holds.
+    slot: u32,
 }
 
-/// Surface-detail uniforms: each distinct [`SurfaceDetailUniform`] gets a small id, so the
-/// [`MatTexKey`] that every draw carries stays small, and each bind group with surface detail
-/// owns a buffer holding its uniform.
+/// The surface-detail bind group of a [`DetailKey`] and what its uniform holds.
+#[derive(Debug)]
+struct DetailGroup {
+    params: SurfaceDetailParams,
+    held: [u32; 16],
+    bind_group: wgpu::BindGroup,
+}
+
+/// Surface-detail bind groups.
+///
+/// Like [`LightmapCache`], a bind group is keyed by its texture and a slot, not by its
+/// parameters, so a material whose detail or parallax parameters change (a scrolling offset,
+/// a fade that follows the camera) keeps its bind group and has its uniform rewritten in place.
+/// Materials that share a detail texture but differ in parameters take successive slots, in the
+/// order a view meets them.
 #[derive(Debug, Default)]
 pub(super) struct SurfaceDetailCache {
-    /// Id of each uniform met, by its bits.
-    ids: HashMap<[u32; 16], u32>,
-    /// The next id to hand out.
-    next: u32,
-    /// The uniform buffer of each bind group with surface detail.
-    buffers: HashMap<MatTexKey, SurfaceDetailParams>,
+    /// Uniforms met in the view being prepared, per detail texture.
+    seen: HashMap<Option<u64>, Vec<[u32; 16]>>,
+    groups: HashMap<DetailKey, DetailGroup>,
 }
 
 impl SurfaceDetailCache {
-    /// The id of `uniform`, handed out on first sight.
-    fn id(&mut self, uniform: &SurfaceDetailUniform) -> u32 {
-        let next = &mut self.next;
-        *self.ids.entry(uniform.bits()).or_insert_with(|| {
-            *next = next.wrapping_add(1);
-            *next
-        })
+    /// Starts a view: slots are handed out afresh, and textures the last view did not use are
+    /// forgotten.
+    pub(super) fn begin_view(&mut self) {
+        self.seen.retain(|_, bits| {
+            let used = !bits.is_empty();
+            bits.clear();
+            used
+        });
     }
 
-    /// The uniform with id `id`.
-    fn uniform(&self, id: u32) -> SurfaceDetailUniform {
-        let bits = self
-            .ids
-            .iter()
-            .find_map(|(bits, held)| (*held == id).then_some(*bits));
-        bits.map(bytemuck::cast).unwrap_or_default()
+    /// The slot of `uniform` among the draws of this view that share the detail `texture`.
+    fn slot(&mut self, texture: Option<u64>, uniform: &SurfaceDetailUniform) -> u32 {
+        let bits = uniform.bits();
+        let seen = self.seen.entry(texture).or_default();
+        let slot = seen.iter().position(|held| *held == bits);
+        slot.unwrap_or_else(|| {
+            seen.push(bits);
+            seen.len() - 1
+        }) as u32
     }
 
-    /// Drops the buffers of bind groups that are no longer in `live`, and the ids no live bind
-    /// group uses.
+    /// The surface-detail bind group of the draws of `tex`, if they have one.
+    pub(super) fn bind_group(&self, tex: &MatTexKey) -> Option<&wgpu::BindGroup> {
+        Some(&self.groups.get(&tex.detail?)?.bind_group)
+    }
+
+    /// Drops the bind groups that no bind group in `live` uses any more.
     pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
-        self.buffers.retain(|key, _| live.contains_key(key));
-        let used: std::collections::HashSet<u32> = live
-            .keys()
-            .filter_map(|key| key.detail.map(|d| d.params))
-            .collect();
-        self.ids.retain(|_, id| used.contains(id));
+        let used: std::collections::HashSet<DetailKey> =
+            live.keys().filter_map(|key| key.detail).collect();
+        self.groups.retain(|key, _| used.contains(key));
     }
 }
 
@@ -236,10 +246,33 @@ impl Renderer {
             // Parallax reads the height from the normal map's alpha.
             let parallax = material.parallax.filter(|_| tex.maps[1].is_some());
             let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax);
-            tex.detail = Some(DetailKey {
+            let key = DetailKey {
                 texture,
-                params: self.surface_details.id(&uniform),
+                slot: self.surface_details.slot(texture, &uniform),
+            };
+            tex.detail = Some(key);
+            let resources = self.mesh_shared.resources();
+            let detail_texture = self.textures.get(texture);
+            let bits = uniform.bits();
+            let group = self.surface_details.groups.entry(key).or_insert_with(|| {
+                let params = SurfaceDetailParams::new(device, &uniform);
+                let binding = SurfaceDetailBinding {
+                    detail: detail_texture,
+                    placeholder: &resources.defaults.white_linear,
+                    params: &params,
+                };
+                let bind_group =
+                    create_surface_detail_bind_group(device, &resources.detail_bgl, binding);
+                DetailGroup {
+                    params,
+                    held: bits,
+                    bind_group,
+                }
             });
+            if group.held != bits {
+                group.params.set(queue, &uniform);
+                group.held = bits;
+            }
         }
         if lightmap.is_some() && tex.lightmap.is_none() {
             tex.lightmap_off = true;
@@ -253,7 +286,6 @@ impl Renderer {
         let lightmap_params = &self.lightmaps.params;
         let lightmap_off = self.lightmaps.off.as_ref().filter(|_| tex.lightmap_off);
         let defaults = &self.mesh_shared.resources().defaults;
-        let detail_params = &mut self.surface_details;
         let entry = self.material_bgs.entry(tex).or_insert_with(|| {
             let sampler = tex
                 .maps
@@ -269,21 +301,8 @@ impl Renderer {
             });
             let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
             let lightmap = lightmap.or(off);
-            let detail = tex.detail.map(|key| {
-                let uniform = detail_params.uniform(key.params);
-                let params = detail_params
-                    .buffers
-                    .entry(tex)
-                    .or_insert_with(|| SurfaceDetailParams::new(device, &uniform));
-                let binding = SurfaceDetailBinding::new(params);
-                match textures.get(key.texture) {
-                    Some(texture) => binding.with_detail(texture),
-                    None => binding,
-                }
-            });
             Cached::new(
-                defaults
-                    .create_surface_material_bind_group(device, sampler, maps, lightmap, detail),
+                defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap),
                 frame,
             )
         });
@@ -453,32 +472,60 @@ mod tests {
         assert_eq!(cache.slot(MAPS, 1, bicubic), 2);
     }
 
-    #[test]
-    fn surface_detail_ids_follow_the_uniform_and_the_live_bind_groups() {
-        let mut cache = SurfaceDetailCache::default();
-        let shallow = SurfaceDetailUniform {
-            parallax: [0.02, 8.0, 32.0, 0.0],
+    fn parallax(scale: f32) -> SurfaceDetailUniform {
+        SurfaceDetailUniform {
+            parallax: [scale, 8.0, 32.0, 0.0],
             ..SurfaceDetailUniform::default()
-        };
-        let mut deep = shallow;
-        deep.parallax[0] = 0.05;
-        let (a, b) = (cache.id(&shallow), cache.id(&deep));
-        assert_ne!(a, b, "different parameters, different bind groups");
-        assert_eq!(cache.id(&shallow), a, "the same parameters share one");
-        assert_eq!(cache.uniform(b), deep);
+        }
+    }
 
-        // Only the id a live bind group still uses is kept.
-        let live_key = MatTexKey {
-            detail: Some(DetailKey {
-                texture: None,
-                params: a,
-            }),
-            ..NO_TEXTURES
+    #[test]
+    fn surface_detail_takes_slots_like_lightmaps() {
+        let mut cache = SurfaceDetailCache::default();
+        cache.begin_view();
+        assert_eq!(cache.slot(None, &parallax(0.02)), 0);
+        assert_eq!(cache.slot(None, &parallax(0.05)), 1);
+        assert_eq!(cache.slot(None, &parallax(0.02)), 0);
+        // Another detail texture counts its own slots.
+        assert_eq!(cache.slot(Some(3), &parallax(0.05)), 0);
+        // A material whose parameters change every frame keeps its slot.
+        for frame in 1..100_u32 {
+            cache.begin_view();
+            assert_eq!(cache.slot(None, &parallax(frame as f32 * 1e-3)), 0);
+        }
+    }
+
+    #[test]
+    fn animated_surface_detail_keeps_one_bind_group_and_rewrites_its_uniform() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::new(&gpu.device, crate::TargetFormats::default());
+        let mut scene = Scene::new();
+        let grain = scene.add_texture(Texture2D::from_rgba8(1, 1, vec![128; 4]));
+        let material = |offset: f32| {
+            let detail = relic_core::DetailMap::new(grain).with_uv_offset(offset, 0.0);
+            StandardMaterial::default().with_detail_map(detail)
         };
-        let live = HashMap::from([(live_key, ())]);
-        cache.evict(&live);
-        assert_eq!(cache.ids.len(), 1);
-        assert_eq!(cache.uniform(a), shallow);
+        let plane = relic_core::PlaneGeometry::new(2.0, 2.0);
+        let node = scene.add_mesh(relic_core::Mesh::new(plane, material(0.0)));
+        for frame in 0..30 {
+            if let Some(mut node) = scene.node_mut_by_id(node) {
+                node.set_material(material(frame as f32 * 0.01));
+            }
+            draw(&gpu, &mut renderer, &scene);
+        }
+        let groups = &renderer.surface_details.groups;
+        assert_eq!(
+            groups.len(),
+            1,
+            "a scrolling detail map must not churn bind groups"
+        );
+        assert_eq!(renderer.material_bgs.len(), 1);
+        let held = groups.values().next().map(|g| g.held).unwrap_or_default();
+        let held: SurfaceDetailUniform = bytemuck::cast(held);
+        assert_eq!(
+            held.detail_uv[2], 0.29,
+            "the uniform follows the last offset"
+        );
     }
 
     #[test]

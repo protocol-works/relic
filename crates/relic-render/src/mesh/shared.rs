@@ -13,7 +13,10 @@ use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
 };
-use crate::texture::{DefaultTextures, sampled_texture_entry};
+use crate::texture::{
+    DefaultTextures, SurfaceDetailBinding, SurfaceDetailParams, SurfaceDetailUniform,
+    create_surface_detail_bind_group, create_surface_detail_layout, sampled_texture_entry,
+};
 
 use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
 use super::{
@@ -35,6 +38,13 @@ pub(crate) struct SharedMeshResources {
     dummy_clusters_view: wgpu::TextureView,
     no_lightmap_uvs: wgpu::Buffer,
     layout: wgpu::PipelineLayout,
+    /// `@group(2)` layout of a material's surface detail, read only by the surface-detail
+    /// shader variants.
+    pub(crate) detail_bgl: wgpu::BindGroupLayout,
+    /// [`Self::layout`] plus [`Self::detail_bgl`].
+    detail_layout: wgpu::PipelineLayout,
+    /// Surface-detail bind group with both layers off, for a surface-detail draw given none.
+    no_detail_bg: wgpu::BindGroup,
     /// The lit shader variants, indexed by [`shader_index`]: cutouts that discard or write
     /// coverage, without and with surface detail (see [`wgsl::build_mesh_wgsl`]).
     shaders: [OnceLock<wgpu::ShaderModule>; 4],
@@ -89,6 +99,22 @@ impl SharedMeshResources {
             bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout)],
             immediate_size: 0,
         });
+        let detail_bgl = create_surface_detail_layout(device);
+        let detail_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-mesh-detail-pl"),
+            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout), Some(&detail_bgl)],
+            immediate_size: 0,
+        });
+        let no_detail = SurfaceDetailParams::new(device, &SurfaceDetailUniform::default());
+        let no_detail_bg = create_surface_detail_bind_group(
+            device,
+            &detail_bgl,
+            SurfaceDetailBinding {
+                detail: None,
+                placeholder: &defaults.white_linear,
+                params: &no_detail,
+            },
+        );
         let (dummy_shadow_texture, dummy_shadow_view) =
             create_depth_texture(device, "relic-mesh-dummy-shadow", 1);
         let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
@@ -117,8 +143,16 @@ impl SharedMeshResources {
             dummy_clusters_view,
             no_lightmap_uvs: lightmap_uv::create_empty_buffer(device),
             layout,
+            detail_bgl,
+            detail_layout,
+            no_detail_bg,
             shaders: std::array::from_fn(|_| OnceLock::new()),
         }
+    }
+
+    /// The surface-detail bind group with both layers off.
+    pub(crate) fn no_detail_bind_group(&self) -> &wgpu::BindGroup {
+        &self.no_detail_bg
     }
 
     pub(crate) fn dummy_ibl(&self) -> &DummyIbl {
@@ -316,7 +350,11 @@ impl SharedMeshPipelines {
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("relic-mesh-pipeline"),
-                    layout: Some(&self.resources.layout),
+                    layout: Some(if detail {
+                        &self.resources.detail_layout
+                    } else {
+                        &self.resources.layout
+                    }),
                     vertex: wgpu::VertexState {
                         module: shader,
                         entry_point: Some("vs_main"),

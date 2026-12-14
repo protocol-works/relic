@@ -1797,6 +1797,7 @@ impl Renderer {
         }
         self.batch_order.clear();
         self.lightmaps.begin_view();
+        self.surface_details.begin_view();
         self.opaque_draws.clear();
         self.opaque_skinned_count = 0;
         self.opaque_shader_count = 0;
