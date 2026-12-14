@@ -16,7 +16,6 @@
 //! both `1×` and `4×` MSAA HDR scene targets (`Rgba16Float` + `Depth32Float`).
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
@@ -24,8 +23,6 @@ use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEFAULT_SAMPLES, DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
-use crate::mesh::{GpuVertex, InstanceData, InstancedMeshPass};
-use crate::skinned::{GpuSkinVertex, SKIN_VERTEX_ATTRS};
 use crate::target::OffscreenTarget;
 use crate::texture::sampled_texture_entry;
 
@@ -37,6 +34,7 @@ mod contact;
 mod film;
 mod introspect;
 mod outline;
+mod outline_mask;
 mod shaders;
 mod shafts;
 mod smaa;
@@ -49,6 +47,7 @@ pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
+pub use outline_mask::OutlineMaskPipeline;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
     MAX_LIGHT_SHAFT_STEPS,
@@ -61,9 +60,8 @@ use composite::CompositeUniforms;
 use film::FILM_WGSL;
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{
-    AO_RAW_FORMAT, BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL,
-    OUTLINE_MASK_INSTANCED_WGSL, OUTLINE_MASK_SKINNED_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL,
-    SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
+    AO_RAW_FORMAT, BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL, SSAO_BLUR_BODY_WGSL,
+    SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
 };
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
@@ -105,258 +103,6 @@ struct BloomPassUniforms {
 struct FxaaUniforms {
     /// `[1.0 / width, 1.0 / height, width, height]`.
     texel_size: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct OutlineCameraUniforms {
-    view_proj: [[f32; 4]; 4],
-}
-
-const OUTLINE_MASK_VERTEX_ATTRS: [wgpu::VertexAttribute; 1] =
-    wgpu::vertex_attr_array![0 => Float32x3];
-const OUTLINE_MASK_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
-    3 => Float32x4,
-    4 => Float32x4,
-    5 => Float32x4
-];
-
-/// Lightweight silhouette mask stamp pipeline rendering instanced `(GpuVertex, InstanceData)`
-/// meshes and skeletal [`GpuSkinVertex`] meshes into [`EffectComposer::begin_outline_mask`]
-/// (`OUTLINE_MASK_FORMAT` `.r = 1.0` + `Depth32Float`).
-#[derive(Debug)]
-pub struct OutlineMaskPipeline {
-    instanced_pipeline: wgpu::RenderPipeline,
-    skinned_pipeline: wgpu::RenderPipeline,
-    skin_bgl: wgpu::BindGroupLayout,
-    camera_buf: wgpu::Buffer,
-    camera_bg: wgpu::BindGroup,
-}
-
-impl OutlineMaskPipeline {
-    /// Compiles both the instanced static-mesh and 4-bone skeletal-mesh silhouette mask pipelines.
-    pub fn new(device: &wgpu::Device) -> Self {
-        let inst_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-outline-mask-instanced-shader"),
-            source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_INSTANCED_WGSL.into()),
-        });
-        let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-outline-mask-skinned-shader"),
-            source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_SKINNED_WGSL.into()),
-        });
-
-        let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-outline-mask-cam-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
-        });
-        let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-outline-mask-skin-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
-        });
-
-        let inst_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-outline-mask-inst-pl"),
-            bind_group_layouts: &[Some(&cam_bgl)],
-            immediate_size: 0,
-        });
-        let skin_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-outline-mask-skin-pl"),
-            bind_group_layouts: &[Some(&cam_bgl), Some(&skin_bgl)],
-            immediate_size: 0,
-        });
-
-        let depth_stencil = Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        });
-
-        let inst_buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &OUTLINE_MASK_VERTEX_ATTRS,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<InstanceData>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &OUTLINE_MASK_INSTANCE_ATTRS,
-            }),
-        ];
-        let instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-outline-mask-instanced-pipeline"),
-            layout: Some(&inst_pl),
-            vertex: wgpu::VertexState {
-                module: &inst_shader,
-                entry_point: Some("vs_mask"),
-                compilation_options: Default::default(),
-                buffers: &inst_buffers,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &inst_shader,
-                entry_point: Some("fs_mask"),
-                compilation_options: Default::default(),
-                targets: &color_target(OUTLINE_MASK_FORMAT, None),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let skin_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuSkinVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &SKIN_VERTEX_ATTRS,
-        })];
-        let skinned_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-outline-mask-skinned-pipeline"),
-            layout: Some(&skin_pl),
-            vertex: wgpu::VertexState {
-                module: &skin_shader,
-                entry_point: Some("vs_skin_mask"),
-                compilation_options: Default::default(),
-                buffers: &skin_buffers,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &skin_shader,
-                entry_point: Some("fs_skin_mask"),
-                compilation_options: Default::default(),
-                targets: &color_target(OUTLINE_MASK_FORMAT, None),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-outline-mask-cam-ub"),
-            contents: bytemuck::bytes_of(&OutlineCameraUniforms::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-outline-mask-cam-bg"),
-            layout: &cam_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buf.as_entire_binding(),
-            }],
-        });
-
-        Self {
-            instanced_pipeline,
-            skinned_pipeline,
-            skin_bgl,
-            camera_buf,
-            camera_bg,
-        }
-    }
-
-    /// Uploads `camera.view_proj()` prior to recording silhouette mask draws.
-    pub fn upload_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
-        let u = OutlineCameraUniforms {
-            view_proj: camera.view_proj().to_cols_array_2d(),
-        };
-        queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
-    }
-
-    /// `@group(1)` [`crate::SkinnedDrawUniforms`] bind-group layout for skinned mask draws.
-    #[inline]
-    pub fn skin_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.skin_bgl
-    }
-
-    /// Creates a `@group(1)` skinned-draw bind group over a [`crate::SkinnedDrawUniforms`] buffer.
-    pub fn create_skin_bind_group(
-        &self,
-        device: &wgpu::Device,
-        skin_uniform_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-outline-mask-skin-bg"),
-            layout: &self.skin_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: skin_uniform_buf.as_entire_binding(),
-            }],
-        })
-    }
-
-    /// Stamps `instance_range` of an [`InstancedMeshPass`] into an active outline mask pass
-    /// (call [`Self::upload_camera`] and [`EffectComposer::begin_outline_mask`] first).
-    pub fn draw_instanced(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        mesh_pass: &InstancedMeshPass,
-        instance_range: Range<u32>,
-    ) {
-        let start = instance_range.start.min(mesh_pass.count());
-        let end = instance_range.end.min(mesh_pass.count());
-        self.draw_instanced_buffers(
-            pass,
-            mesh_pass.vertex_buffer(),
-            mesh_pass.index_buffer(),
-            mesh_pass.index_count(),
-            mesh_pass.instance_buffer(),
-            start..end,
-        );
-    }
-
-    /// Stamps `instance_range` from raw `(GpuVertex, u16 index, InstanceData)` buffers into `pass`.
-    pub fn draw_instanced_buffers(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        vertex_buf: &wgpu::Buffer,
-        index_buf: &wgpu::Buffer,
-        index_count: u32,
-        instance_buf: &wgpu::Buffer,
-        instance_range: Range<u32>,
-    ) {
-        if instance_range.start >= instance_range.end || index_count == 0 {
-            return;
-        }
-        pass.set_pipeline(&self.instanced_pipeline);
-        pass.set_bind_group(0, &self.camera_bg, &[]);
-        pass.set_vertex_buffer(0, vertex_buf.slice(..));
-        pass.set_vertex_buffer(1, instance_buf.slice(..));
-        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..index_count, 0, instance_range);
-    }
-
-    /// Stamps a [`GpuSkinVertex`] mesh using `skin_bind_group` into an active outline mask pass.
-    pub fn draw_skinned_buffers(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        skin_bind_group: &wgpu::BindGroup,
-        vertex_buf: &wgpu::Buffer,
-        index_buf: &wgpu::Buffer,
-        index_count: u32,
-    ) {
-        if index_count == 0 {
-            return;
-        }
-        pass.set_pipeline(&self.skinned_pipeline);
-        pass.set_bind_group(0, &self.camera_bg, &[]);
-        pass.set_bind_group(1, skin_bind_group, &[]);
-        pass.set_vertex_buffer(0, vertex_buf.slice(..));
-        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..index_count, 0, 0..1);
-    }
 }
 
 #[derive(Debug)]
@@ -1698,7 +1444,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        GpuContext, InstanceData, InstancedMeshPass, Lighting, SceneLighting, ShadowAtlas,
+        GpuContext, GpuSkinVertex, InstanceData, InstancedMeshPass, Lighting, SceneLighting,
+        ShadowAtlas,
     };
 
     #[test]
@@ -1709,9 +1456,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<BloomPassUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<FxaaUniforms>(), 16);
         assert_eq!(std::mem::size_of::<FxaaUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<OutlineCameraUniforms>(), 64);
-        assert_eq!(std::mem::size_of::<OutlineCameraUniforms>() % 16, 0);
-        assert!(std::mem::size_of::<OutlineCameraUniforms>() <= 16_384);
         assert_eq!(std::mem::size_of::<OutlineOverlayUniforms>(), 32);
         assert_eq!(std::mem::size_of::<OutlineOverlayUniforms>() % 16, 0);
         assert!(std::mem::size_of::<OutlineOverlayUniforms>() <= 16_384);
