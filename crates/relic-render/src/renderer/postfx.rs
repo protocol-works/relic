@@ -75,7 +75,7 @@ impl Renderer {
     /// Like [`Self::encode_with_composer_and_custom_draws`], and while TAA is enabled also
     /// invokes `reactive_draws(renderer, &mut mask_pass)` to mark the pixels custom draws cover
     /// in TAA's reactive mask ([`crate::TAA_REACTIVE_MASK_FORMAT`]: `1×`, no depth attachment),
-    /// such as [`crate::GpuParticleSystem::draw_taa_mask`]. `reactive_draws` returns whether it
+    /// such as `GpuParticleSystem::draw_taa_mask` (`compute`). `reactive_draws` returns whether it
     /// marked content that moved this frame; where it did, the TAA resolve takes the current
     /// frame instead of blending in history, which has no motion vectors for it to follow, and
     /// TAA keeps settling. Return `false` (or draw nothing) while that content is still, and TAA
