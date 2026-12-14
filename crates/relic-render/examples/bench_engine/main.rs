@@ -1199,7 +1199,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     pbr_bench_postfx(),
                     None,
                 ),
-                ("TAA instead of FXAA, still camera", taa, None),
+                ("TAA, still camera, at rest       ", taa, None),
                 ("TAA, one object moving           ", taa, mover),
                 ("Light shafts from sun + spot     ", shafts, None),
             ] {

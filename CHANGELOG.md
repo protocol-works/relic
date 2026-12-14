@@ -31,9 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   history on a cut the camera check cannot see; `demo` and `rune-embed` call them when switching
   scenes.
 - While off nothing is compiled, allocated or jittered, and frames are unchanged. On, each frame
-  costs about 1.4 ms more than FXAA at 2560×1440 with 4× MSAA on an Apple M5
-  (`bench_engine`, 15.35 against 13.91 ms/frame median), plus a velocity prepass that redraws
-  only the meshes that moved, in frames where any did (15.38 ms/frame with one object moving).
+  costs about 1.5 ms more than FXAA at 2560×1440 with 4× MSAA on an Apple M5 while it
+  converges or anything moves, including a velocity prepass that redraws only the meshes that
+  moved (`bench_engine`, 16.49 against 14.97 ms/frame median with one object moving). A redraw
+  at rest skips the resolve and costs the same as FXAA (14.95 ms/frame).
 - Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom shaders
   are reprojected by camera motion only, and history is clipped tightly while they animate, so
   they may soften but leave no trails. Custom draws (`encode_with_composer_and_custom_draws`,
