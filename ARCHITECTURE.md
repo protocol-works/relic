@@ -124,13 +124,24 @@ resolves underneath.
 
 A still view converges after one pass through the sequence and then reports itself settled
 (`EffectComposer::taa_settling`), so a host can rest. A later redraw in which nothing moved or
-changed blends one more sample and stays settled. Motion, or a change the velocity prepass does
-not carry (scene time, lights, materials, morph weights, `InstancedMesh` and `BatchedMesh`
-updates), reopens accumulation without dropping the history and clips it as tightly as motion;
-skinned and VAT meshes keep the tight clip while present. With everything still, the clip widens
-and drops its firefly weighting, so detail thinner than a pixel and HDR highlights keep their
-accumulated coverage and energy. A camera cut, resize or toggle resets the history, and hosts
-reset it themselves on cuts the camera check cannot see, such as a scene switch.
+changed keeps the converged image as it is and stays settled. Each frame is compared with the
+last in two ways. Motion is camera movement and the placement of opaque meshes, which the
+velocity prepass carries: it reopens accumulation and the history follows it. A content change is
+anything else that alters what the renderer draws: every draw list of the main view (pipeline,
+material and the content ids of its textures, plus the placement and colour of everything but
+opaque meshes), skinned and custom-shader items, offscreen shadow casters, lines, points, ribbons
+and sprites, and the scene's time, lights, fog, background, environment map and its settings,
+irradiance volume, morph weights and `InstancedMesh` / `BatchedMesh` updates. A content change
+reopens accumulation too, and once a frame passes without one the running average starts over,
+so at rest nothing of the content before the change survives. Draw lists are only compared
+between frames from the same camera, as culling and sorting follow the camera; an edit in a
+frame where the camera also moves counts as motion. What the renderer cannot see, such as what
+custom draws, splats or compute particles draw, needs `EffectComposer::note_taa_content_changed`.
+History is clipped as tightly as motion while anything changes, and while skinned or VAT meshes
+are present. With everything still, the clip widens and drops its firefly weighting, so detail
+thinner than a pixel and HDR highlights keep their accumulated coverage and energy. A camera cut,
+resize or toggle resets the history, and hosts reset it themselves on cuts the camera check
+cannot see, such as a scene switch.
 
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.

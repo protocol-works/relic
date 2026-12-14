@@ -19,8 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - It costs GPU only while it converges. A still view settles after one pass through the jitter
   sequence (`TaaConfig::samples`, 16 frames by default) and `EffectComposer::taa_settling()`
   turns `false`; `relic-rune` keeps drawing until then and then rests. A redraw in which nothing
-  changed, such as one for the UI alone, stays settled; motion, a new scene time, or an edit of a
-  light, material, morph weight or `InstancedMesh` / `BatchedMesh` starts one more pass.
+  changed, such as one for the UI alone, keeps the converged image and stays settled. Motion
+  starts one more pass, and so does any edit to what the renderer draws (meshes added, removed,
+  moved or re-materialed, textures replaced, lights, environment, fog, time); after an edit the
+  average starts over, so nothing of the old content remains. ARCHITECTURE.md lists what is
+  compared. `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool`
+  and `RelicFrame` counterparts) covers what the renderer cannot see, such as custom draws.
   `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture and draws
   nothing once it has; `relic-rune`, `demo` and `rune-embed` converge before `--snap`.
   `EmbeddedViewport::reset_taa_history` and `ViewportPool::reset_slot_taa_history` drop the
