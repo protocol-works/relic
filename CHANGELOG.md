@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   targets) or to the post settings before the resolve (ambient occlusion, contact shadows, SSR,
   light shafts, depth of field); after an edit the average starts over, so nothing of the old
   content remains. ARCHITECTURE.md tables what is compared and how; the check costs nothing
-  while TAA is off and grows with the number of entries, not vertices, while it is on.
+  while TAA is off and grows with the number of entries, not vertices, while it is on (ribbon
+  polylines, rebuilt every frame, are compared point by point).
   `EffectComposer::note_taa_content_changed` (and `EmbeddedViewport`, `ViewportPool` and
   `RelicFrame` counterparts) covers what the renderer cannot see: custom draws, splats, compute
   particles and other GPU-side writes.
@@ -47,7 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   splats, compute particles) use the camera the app passes, without jitter, so TAA does not
   anti-alias them. Highlights thinner than a pixel come out dimmer than in a supersampled image.
   Camera motion keeps the reprojected history, so after the camera stops a share of it stays in
-  the image at rest, slightly softer than a fresh pass.
+  the image at rest, slightly softer than a fresh pass, with a few pixels along thin bright
+  edges visibly off.
 - `Scene::primitives_revision` changes whenever line or point data may have changed, so
   renderers can check a large cloud without reading it. Re-upserting identical lines or points
   leaves it.

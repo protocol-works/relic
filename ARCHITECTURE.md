@@ -125,8 +125,9 @@ resolves underneath.
 A still view converges after one pass through the sequence and then reports itself settled
 (`EffectComposer::taa_settling`), so a host can rest; a later redraw in which nothing changed
 keeps the converged image as it is. Every frame is compared with the last, independently of the
-camera, at a cost that grows with the number of scene entries, never with vertices, and nothing
-while TAA is off. Camera motion reopens accumulation and the history follows it. Any other change
+camera, at a cost that grows with the number of scene entries rather than vertices (ribbon
+polylines, short and rebuilt every frame, are compared point by point), and nothing while TAA
+is off. Camera motion reopens accumulation and the history follows it. Any other change
 reopens it too and, once a frame passes without one, starts the running average over, so at rest
 nothing of what came before survives; meshes that move are kept sharp by the velocity prepass
 meanwhile, but their shadows, reflections and what they uncover are not reprojected. History is
@@ -141,7 +142,7 @@ thinner than a pixel and HDR highlights keep their accumulated coverage and ener
 | Scene time, every light and its shadow settings, fog, background, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
 | Meshes, skinned, VAT and LOD meshes: geometry, material, lightmap, custom shader, morph targets and weights, environment probe, shadow and culling flags | compared by value; shared buffers (custom geometry, skin data, geometry videos) by identity |
 | The placement and visibility of every entry's node and of every skeleton joint | compared |
-| Sprites, ribbons, reflectors, water surfaces, the outlined nodes | compared by value |
+| Sprites, ribbons (polylines point by point), reflectors, water surfaces, the outlined nodes | compared by value |
 | Line and point vertices | `Scene::primitives_revision`; their other settings by value |
 | `InstancedMesh` and `BatchedMesh` instances | each one's version; their other settings by value |
 | Textures added or replaced | content ids |
