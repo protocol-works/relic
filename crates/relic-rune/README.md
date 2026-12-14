@@ -113,7 +113,9 @@ fn main() {
   (`.post_processing(Some(config.with_taa(TaaConfig::new())))`), a slot also draws until the
   jitter sequence has accumulated, then rests; a redraw for the UI alone does not restart it,
   while a scene edit does. An `on_frame` hook whose custom draws change calls
-  `RelicFrame::note_taa_content_changed(slot)`.
+  `RelicFrame::note_taa_content_changed(slot)`. With `TaaConfig::with_upscaling(true)`, a pool
+  render scale below `1` (`ViewportPool::set_render_scale`) renders the scene smaller and TAA
+  reconstructs the slot's full size instead of stretching it.
 - **`anchor_pin(scene_anchor(viewport, node, offset), [dx, dy], |proj| ...)`** pins a 2D element to
   a 3D point, with `proj.occluded` telling you when the point is hidden. Use `scene_window_anchor`
   for viewports offset inside split panes.

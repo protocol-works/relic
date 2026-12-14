@@ -49,6 +49,13 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   may soften; custom draws (`encode_with_composer_and_custom_draws`, splats, compute particles) use
   the unjittered camera and get no anti-aliasing from TAA; and highlights thinner than a pixel come
   out dimmer than in a supersampled image.
+- **Temporal upscaling:** `TaaConfig::new().with_upscaling(true)` with
+  `EffectComposer::set_render_scale` (or `ViewportPool::set_render_scale`) renders the scene and
+  the stages before the TAA resolve at the lower resolution and reconstructs the full one from
+  the jittered frames, with a longer jitter sequence and textures sampled at the full
+  resolution's sharpness. At 50% it comes close to native TAA, where stretching a half-resolution
+  frame blurs thin detail. ARCHITECTURE.md lists which stages run at which resolution. Without
+  TAA the flag does nothing.
 - **`SplatPass`:** depth-sorted anisotropic Gaussian splats that depth-test against the scene.
 - **`GpuContext`:** device setup, headless or windowed. Optional features such as compressed
   textures are opt-in through `GpuContextOptions` and masked by what the adapter offers.
