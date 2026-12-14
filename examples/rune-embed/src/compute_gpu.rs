@@ -13,6 +13,8 @@ pub(crate) struct Tier4ComputeGpu {
     particles: Option<GpuParticleSystem>,
     cloth: Option<GpuSpringCloth>,
     sim_clock: f32,
+    /// Whether the last [`Self::prepare_and_step`] moved the particles or the cloth.
+    moved: bool,
 }
 
 impl Tier4ComputeGpu {
@@ -32,6 +34,7 @@ impl Tier4ComputeGpu {
         arena: &Tier4Arena,
         dt: f32,
     ) {
+        self.moved = self.formats != Some(formats) || dt > 0.0;
         if self.formats != Some(formats) {
             self.formats = Some(formats);
             let particle_params = GpuParticleParams::new()
@@ -163,5 +166,31 @@ impl Tier4ComputeGpu {
         }
 
         renderer.add_external_stats(ext_draws, ext_tris, ext_particles);
+    }
+
+    /// Marks the cloth and particles in TAA's reactive mask, so TAA takes them as drawn this
+    /// frame instead of blending in where they were. Returns whether they moved this frame:
+    /// while they do, TAA keeps settling; paused, it rests.
+    pub(crate) fn draw_taa_mask(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &Camera,
+        arena: &Tier4Arena,
+    ) -> bool {
+        if !self.moved {
+            return false;
+        }
+        let mut marked = false;
+        if arena.compute_cloth_enabled()
+            && let Some(cloth) = &self.cloth
+        {
+            cloth.draw_taa_mask(queue, pass, camera);
+            marked = true;
+        }
+        if let Some(ps) = &self.particles {
+            marked |= ps.draw_taa_mask(queue, pass, camera);
+        }
+        marked
     }
 }

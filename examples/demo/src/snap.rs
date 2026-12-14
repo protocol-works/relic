@@ -148,7 +148,7 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
         }
 
         if let Some(composer) = &mut composer {
-            renderer.encode_with_composer_and_custom_draws(
+            renderer.encode_with_composer_and_reactive_draws(
                 composer,
                 &gpu.device,
                 &gpu.queue,
@@ -161,6 +161,13 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
                     if world.scene == SceneKind::Tier4Arena {
                         compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
                     }
+                },
+                |_, _pass| {
+                    #[cfg(feature = "compute")]
+                    if world.scene == SceneKind::Tier4Arena {
+                        return compute_gpu.draw_taa_mask(&gpu.queue, _pass, &camera, &world.tier4);
+                    }
+                    false
                 },
             );
         } else {
