@@ -323,6 +323,7 @@ mod tests {
         let wire = scene.add_lines(LineSegments::new(&segment, [1.0; 4]));
         let cloud = scene.add_points(Points::new(vec![Vec3::Y], PointsMaterial::default()));
         let tex = scene.add_texture(Texture2D::checkerboard(8, 2, 0xffffff, 0x000000));
+        let probe = scene.add_cube_camera(relic_core::CubeCamera::new(Vec3::Y));
         let mut watch = ContentWatch::default();
         assert!(!watch.observe(&scene), "first frame");
         assert!(!watch.observe(&scene), "nothing changed");
@@ -390,6 +391,22 @@ mod tests {
             ),
             ("outline", Box::new(move |s| s.set_outlined_nodes([cube]))),
             (
+                "environment probe",
+                Box::new(move |s| {
+                    if let Some(m) = s.mesh_mut(cube) {
+                        m.env_probe = Some(probe);
+                    }
+                }),
+            ),
+            (
+                "custom shader",
+                Box::new(move |s| {
+                    if let Some(m) = s.mesh_mut(cube) {
+                        m.shader = Some(relic_core::ShaderMaterial::new("// custom"));
+                    }
+                }),
+            ),
+            (
                 "removed",
                 Box::new(move |s| {
                     s.remove_node(cube);
@@ -412,7 +429,7 @@ mod tests {
         ));
         let ring = |t: f32| {
             let points = (0..32).map(|k| Vec3::new(k as f32, t, 0.0)).collect();
-            RibbonCurve::polyline(points, true, 0.05, [1.0; 3], 1.0)
+            RibbonCurve::polyline(points, true, 0.05 + 0.01 * t, [1.0; 3], 1.0)
         };
         let mut watch = ContentWatch::default();
         let mut buffers = None;
@@ -434,5 +451,9 @@ mod tests {
                 "frame {frame} reallocated"
             );
         }
+        assert!(
+            !watch.observe(&scene),
+            "the kept copies equal the last animated frame"
+        );
     }
 }

@@ -70,9 +70,9 @@ pub(super) const MOVING_CLIP: [f32; 4] = [1.25, 1.0, 1.0, 0.0];
 pub(super) const STILL_CLIP: [f32; 4] = [4.0, 0.0, 0.0, 0.0];
 
 /// The resolve's `clip` uniform: `[box size in standard deviations, clip to the neighbourhood's
-/// bounds, firefly suppression, unused]`; the stage fills in the last. `changing` is camera or object motion or a content
-/// change this frame; `unvectored` is geometry in the scene that may animate without motion
-/// vectors.
+/// bounds, firefly suppression, fade share]`; the stage sets the fade share. `changing` is
+/// camera or object motion or a content change this frame; `unvectored` is geometry in the
+/// scene that may animate without motion vectors.
 #[must_use]
 pub(super) fn clip_params(changing: bool, unvectored: bool) -> [f32; 4] {
     if changing || unvectored {
