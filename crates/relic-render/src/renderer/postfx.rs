@@ -70,6 +70,10 @@ impl Renderer {
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
         self.lit_frame.texture_lod_bias = composer.texture_lod_bias();
+        self.lit_frame.upscaled_output = composer.taa_upscaling().then(|| {
+            let (w, h) = composer.output_size();
+            [w as f32, h as f32]
+        });
         self.encode_into_with_custom_draws_inner(
             device,
             queue,
@@ -82,6 +86,7 @@ impl Renderer {
         );
         self.hdr_output = prev_hdr;
         self.lit_frame.texture_lod_bias = 0.0;
+        self.lit_frame.upscaled_output = None;
         self.feed_light_shafts(composer);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);

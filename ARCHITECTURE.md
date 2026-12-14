@@ -168,7 +168,10 @@ With `TaaConfig::upscale` and a render scale below `1` (`EffectComposer::set_ren
 
 | Internal (scaled) size | Output size |
 | --- | --- |
-| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the outline mask | The TAA resolve's output, history and restart backdrop; bloom; tone mapping, exposure, film grain, vignette and the outline in the composite |
+| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the selection outline's mask | The TAA resolve's output, history and restart backdrop; bloom; the composite (tone mapping, exposure, film grain, vignette); the selection outline's ring, a separate pass over the composite |
+
+Sizes given in pixels stay in output pixels: the outline ring measures its thickness in output
+pixels from the smaller mask, and constant-size points take the output's size as their viewport.
 
 The resolve reconstructs each output pixel from the 3×3 internal pixels around it. Every
 internal pixel is one sample of the scene at a position the jitter makes known, weighted by a

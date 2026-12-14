@@ -27,6 +27,9 @@ pub(super) struct LitFrameState {
     /// Mip bias of material textures in the main view: negative while TAA upscales a frame
     /// rendered below the output size (`EffectComposer::texture_lod_bias`), `0` otherwise.
     pub(super) texture_lod_bias: f32,
+    /// Size of the output while TAA upscales the main view, which constant-size points measure
+    /// their pixels in rather than the smaller target the scene renders into.
+    pub(super) upscaled_output: Option<[f32; 2]>,
 }
 
 /// A shadow slot assignment collected while building lights.
