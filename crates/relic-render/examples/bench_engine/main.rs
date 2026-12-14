@@ -11,7 +11,9 @@
 //!    PBR & physical materials under `128` dynamic lights (`3`-cascade CSM directional + `6`-face
 //!    omnidirectional point shadow + `126` local-range point/spot lights) + HDR PostFX.
 //!    Its 3-light variant is repeated with a ground mirror, a render target and a per-frame
-//!    reflection probe, to price each kind of offscreen view.
+//!    reflection probe, to price each kind of offscreen view. Then a still cloud of a million
+//!    points and half a million line segments, and the `50,000`-mesh scatter, with FXAA and with
+//!    TAA at rest, to price TAA's per-frame change check.
 //! 3. **250,000 `PointsPass` Particle Cloud + PostFX (`2560×1440` 4× MSAA)**: `250,000` instanced
 //!    anti-aliased 3D soft-disc particles rendered into `4×` MSAA HDR + PostFX.
 //! 4. **WebGPU Compute (`1,048,576` `GpuParticleSystem` + `48×32` PBD `GpuSpringCloth`)**: both
@@ -32,6 +34,7 @@
 
 #![forbid(unsafe_code)]
 
+mod clouds;
 mod scatter;
 
 use std::error::Error;
@@ -1222,6 +1225,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     ms.median, ms.mean, ms.p90
                 );
             }
+            clouds::bench_taa_at_rest(&gpu, &target)?;
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",
