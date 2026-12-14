@@ -1190,18 +1190,33 @@ fn main() -> Result<(), Box<dyn Error>> {
             for spot in shaft_scene.spot_lights_mut() {
                 spot.cast_shadow = true;
             }
-            let taa = pbr_bench_postfx().with_taa(TaaConfig::new());
-            for (label, fx) in [
-                ("Spot shadow on (shafts baseline) ", pbr_bench_postfx()),
-                ("TAA instead of FXAA, still camera", taa),
+            let shafts = pbr_bench_postfx().with_light_shafts(LightShaftConfig::new());
+            let mover = shaft_scene.meshes()[1].node;
+            let (taa, mover) = (pbr_bench_postfx().with_taa(TaaConfig::new()), Some(mover));
+            for (label, fx, moved) in [
                 (
-                    "Light shafts from sun + spot     ",
-                    pbr_bench_postfx().with_light_shafts(LightShaftConfig::new()),
+                    "Spot shadow on (shafts baseline) ",
+                    pbr_bench_postfx(),
+                    None,
                 ),
+                ("TAA instead of FXAA, still camera", taa, None),
+                ("TAA, one object moving           ", taa, mover),
+                ("Light shafts from sun + spot     ", shafts, None),
             ] {
-                let (mut scene, camera) = (&shaft_scene, &shaft_camera);
-                let ms =
-                    bench_animated_frame(&gpu, &target, &mut scene, camera, true, fx, |_, _| {})?;
+                let mut scene = &mut shaft_scene;
+                let ms = bench_animated_frame(
+                    &gpu,
+                    &target,
+                    &mut scene,
+                    &shaft_camera,
+                    true,
+                    fx,
+                    |s, f| {
+                        if let Some(t) = moved.and_then(|node| s.transform_mut(node)) {
+                            t.position.y = 0.5 + 0.2 * (f as f32 * 0.1).sin();
+                        }
+                    },
+                )?;
                 println!(
                     "      · {label}            : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                     ms.median, ms.mean, ms.p90
