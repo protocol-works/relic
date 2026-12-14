@@ -81,6 +81,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | [`lightmap`](../crates/relic-render/examples/lightmap.rs) | One room under a live light, then lit only by baked lightmaps, then with an irradiance volume for the meshes that have none, then with probe-lit fog, dust and smoke |
 | [`lightmap_bake`](../crates/relic-render/examples/lightmap_bake.rs) | One room under its runtime lights, then lit only by a lightmap atlas and an irradiance volume from the CPU baker |
 | [`directional_lightmap`](../crates/relic-render/examples/directional_lightmap.rs) | A normal-mapped brick wall lit only by a bake, without and then with the bake's light directions; `--bench FRAMES` times both |
+| [`surface_detail`](../crates/relic-render/examples/surface_detail.rs) | A stone-tiled floor beside a brick wall: from a distance without and with a grain detail map, then close up at a grazing angle without and with parallax occlusion |
 | [`ltc_fit`](../crates/relic-render/examples/ltc_fit.rs) | Not a render: regenerates the lookup table `relic-render` embeds for `RectAreaLight` shading |
 
 ## Headless verification

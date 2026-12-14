@@ -140,6 +140,9 @@ Each instance carries its transform and material parameters. The fragment shader
   direction, so normal maps keep their relief. Fog, sprites, points and particles that opt in take
   the volume's light averaged over all directions.
 - **Maps:** sRGB albedo and emissive; linear roughness, ambient occlusion and tangent-space normals.
+  A material with a detail map or parallax draws with a shader variant that first marches the
+  height in the normal map's alpha, then reads every map at the shifted UV and lays the packed
+  detail albedo and normal over the base.
 - **Cutouts:** fragments below a material's alpha cutoff are discarded. A material that opts in
   writes the alpha, sharpened to one pixel around the cutoff, as multisample coverage instead,
   so the resolve anti-aliases the edge.
