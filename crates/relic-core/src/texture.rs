@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use crate::color::{linear_channel_to_srgb, srgb_channel_to_linear};
 
 mod compressed;
+mod pack;
 
 pub use compressed::{CompressedFamily, CompressedFormat, CompressedTexture};
 

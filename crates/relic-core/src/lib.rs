@@ -158,9 +158,10 @@ pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel};
 pub use material::{
-    AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, Material,
-    MeshPhysicalMaterial, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight,
-    StandardMaterial,
+    AmbientLight, BlendMode, DETAIL_NEUTRAL, DetailMap, DirectionalLight, Fog, HemisphereLight,
+    MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax,
+    PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial, blend_detail_normal,
+    decode_detail_normal, detail_albedo_factor,
 };
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
