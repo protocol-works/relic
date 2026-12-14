@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Detail Maps and Parallax Occlusion
+
+- `DetailMap` (`StandardMaterial::with_detail_map`) tiles a finer texture over a material at its
+  own UV scale and offset: a grey albedo multiplied in around mid-grey and a normal blended over
+  the base normal, optionally masked by the roughness map's alpha. It breaks up visible tiling
+  at a distance and adds grain up close.
+- `Parallax` (`StandardMaterial::with_parallax`) recesses a surface by the height in its normal
+  map's alpha, marching more layers at grazing angles, refining the hit and fading out with
+  distance. Silhouettes keep their shape and there is no self-shadowing.
+- `Texture2D::pack_detail_map` and `Texture2D::with_height_in_alpha` build the textures they read.
+- Materials without either draw exactly as before. Only those with one take a shader variant
+  (`MeshPipelineKey::with_surface_detail`) that binds an extra `@group(2)`; the material layout
+  every other pipeline uses is unchanged. Skinned and vertex-animated meshes ignore both.
+- **Breaking:** `StandardMaterial::detail_map`, `StandardMaterial::parallax` and
+  `MeshPipelineKey::surface_detail` are new public fields, so struct literals of those types
+  must add them.
+
 ### Added — Temporal Anti-Aliasing
 
 - `TaaConfig` (`PostProcessConfig::with_taa`), off by default: the scene is drawn with a

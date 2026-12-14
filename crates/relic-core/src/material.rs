@@ -11,7 +11,13 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::texture::TextureId;
 
 mod physical_ext;
+mod surface_detail;
 mod thin_ext;
+
+pub use surface_detail::{
+    DETAIL_NEUTRAL, DetailMap, MAX_PARALLAX_STEPS, PARALLAX_MIN_COS, Parallax, blend_detail_normal,
+    decode_detail_normal, detail_albedo_factor,
+};
 
 /// Surface blending mode for materials, sprites, lines, and point clouds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -113,6 +119,11 @@ pub struct StandardMaterial {
     pub translucency: f32,
     /// **Linear** RGB tint of the light that crosses the surface (default `[1.0, 1.0, 1.0]`).
     pub translucency_color: [f32; 3],
+    /// A finer texture tiled over the base maps (see [`DetailMap`]; default `None`).
+    pub detail_map: Option<DetailMap>,
+    /// Parallax occlusion mapping from the height in the normal map's alpha (see
+    /// [`Parallax`]; default `None`).
+    pub parallax: Option<Parallax>,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -177,6 +188,8 @@ impl StandardMaterial {
             shadow_catcher: false,
             translucency: 0.0,
             translucency_color: [1.0, 1.0, 1.0],
+            detail_map: None,
+            parallax: None,
         }
     }
 

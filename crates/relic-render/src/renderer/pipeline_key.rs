@@ -6,7 +6,8 @@ use crate::line::LineBlend;
 use crate::mesh::{GpuBlendMode, MeshPipelineKey};
 
 /// The lit pipeline of `material`: its blend, depth writing and culling, with coverage edges
-/// when it is a cutout that asked for them.
+/// when it is a cutout that asked for them, and the surface-detail shader when it has a detail
+/// map or parallax.
 pub(super) fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey {
     let blend = match material.blend_mode {
         BlendMode::Additive => GpuBlendMode::Additive,
@@ -16,6 +17,7 @@ pub(super) fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey 
     };
     MeshPipelineKey::new(blend, material.depth_write, material.double_sided)
         .with_alpha_to_coverage(material.uses_alpha_to_coverage())
+        .with_surface_detail(material.has_surface_detail())
 }
 
 pub(super) fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {

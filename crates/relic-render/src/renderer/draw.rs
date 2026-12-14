@@ -103,9 +103,11 @@ impl Renderer {
             return;
         };
         let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
+        let detail_bg = self.surface_details.bind_group(&draw.tex);
+        let range = draw.range.clone();
         batch
             .pass
-            .draw_styled(pass, draw.pipeline, material_bg, draw.range.clone());
+            .draw_detailed(pass, draw.pipeline, material_bg, detail_bg, range);
     }
 
     fn draw_lines(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[LineDraw]) {

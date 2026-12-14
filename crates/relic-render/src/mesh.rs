@@ -785,6 +785,7 @@ pub(crate) mod physical_wgsl;
 mod pipeline_key;
 mod retained;
 mod shared;
+mod surface_detail_wgsl;
 pub(crate) mod translucency_wgsl;
 pub(crate) mod wgsl;
 
@@ -1322,6 +1323,19 @@ impl InstancedMeshPass {
         material_bg: Option<&wgpu::BindGroup>,
         instance_range: Range<u32>,
     ) {
+        self.draw_detailed(pass, key, material_bg, None, instance_range);
+    }
+
+    /// [`Self::draw_styled`] that also binds the `@group(2)` surface detail `detail_bg` when
+    /// `key` reads it (`None` binds detail with both layers off).
+    pub(crate) fn draw_detailed(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        key: MeshPipelineKey,
+        material_bg: Option<&wgpu::BindGroup>,
+        detail_bg: Option<&wgpu::BindGroup>,
+        instance_range: Range<u32>,
+    ) {
         let start = instance_range.start.min(self.count);
         let end = instance_range.end.min(self.count);
         if start >= end || self.index_count == 0 {
@@ -1339,6 +1353,14 @@ impl InstancedMeshPass {
         pass.set_pipeline(self.shared.pipeline(key));
         pass.set_bind_group(0, scene_bg, &[]);
         pass.set_bind_group(1, mat_bg, &[]);
+        if key.surface_detail {
+            let resources = self.shared.resources();
+            pass.set_bind_group(
+                2,
+                detail_bg.unwrap_or(resources.no_detail_bind_group()),
+                &[],
+            );
+        }
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
         let lightmap_uvs = self.lightmap_uv_buf.as_ref();

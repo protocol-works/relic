@@ -8,10 +8,11 @@ mod taa_support;
 
 use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvironmentConfig, EnvironmentMap,
-    Geometry, InstancedMesh, Lightmap, LightmapFilter, LineSegments, Mesh, NodeId,
-    PerspectiveCamera, Points, PointsMaterial, Reflector, RibbonCurve, Scene, SphereGeometry,
-    Sprite, StandardMaterial, Texture2D, TextureId, Water, WaterSurface, plane_mesh,
+    AmbientLight, BoxGeometry, Camera, DetailMap, DirectionalLight, EnvironmentConfig,
+    EnvironmentMap, Geometry, InstancedMesh, Lightmap, LightmapFilter, LineSegments, Mesh, NodeId,
+    Parallax, PerspectiveCamera, Points, PointsMaterial, Reflector, RibbonCurve, Scene,
+    SphereGeometry, Sprite, StandardMaterial, Texture2D, TextureId, Water, WaterSurface,
+    plane_mesh,
 };
 use relic_render::{BokehConfig, PostProcessConfig, TaaConfig};
 use taa_support::*;
@@ -387,6 +388,35 @@ fn a_material_roughness_edit_is_noticed() {
         if let Some(material) = s.scene.material_mut(s.slab) {
             material.roughness = 0.05;
             material.metallic = 1.0;
+        }
+    });
+}
+
+#[test]
+fn a_detail_map_edit_is_noticed() {
+    assert_noticed("detail map added", |s| {
+        if let Some(material) = s.scene.material_mut(s.slab) {
+            material.detail_map = Some(DetailMap::new(s.grid).with_uv_scale(6.0, 6.0));
+        }
+    });
+}
+
+#[test]
+fn a_parallax_scale_edit_is_noticed() {
+    let mut studio = studio();
+    let flat = Texture2D::checkerboard(64, 8, 0x8080ff, 0x8080ff);
+    let height = Texture2D::checkerboard(64, 8, 0xffffff, 0x000000);
+    let Some(bumpy) = flat.with_height_in_alpha(&height) else {
+        panic!("same size");
+    };
+    let normal = studio.scene.add_texture(bumpy);
+    if let Some(material) = studio.scene.material_mut(studio.slab) {
+        material.normal_map = Some(normal);
+        material.parallax = Some(Parallax::new(0.02));
+    }
+    assert_noticed_in("parallax scale", studio, |s| {
+        if let Some(material) = s.scene.material_mut(s.slab) {
+            material.parallax = Some(Parallax::new(0.08));
         }
     });
 }

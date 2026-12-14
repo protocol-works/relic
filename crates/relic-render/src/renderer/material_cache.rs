@@ -11,7 +11,10 @@ use relic_core::{
 use super::{Cached, GeoKey, Renderer};
 use crate::mesh::InstanceData;
 use crate::skinned::SkinnedDrawUniforms;
-use crate::texture::{GpuTexture2D, LightmapBinding, LightmapParams};
+use crate::texture::{
+    GpuTexture2D, LightmapBinding, LightmapParams, SurfaceDetailBinding, SurfaceDetailParams,
+    SurfaceDetailUniform, create_surface_detail_bind_group,
+};
 
 /// Resolved GPU textures of one `@group(1)` material bind group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -26,6 +29,77 @@ pub(super) struct MatTexKey {
     /// is gone. The bind group samples no lightmap texture, but tells the shader that the mesh
     /// is lightmapped, so it does not read the irradiance volume instead.
     lightmap_off: bool,
+    /// The material's `@group(2)` surface detail, when it has any (see
+    /// [`StandardMaterial::has_surface_detail`]). The `@group(1)` bind group does not read it,
+    /// but it keeps the draws of different detail apart.
+    detail: Option<DetailKey>,
+}
+
+/// The `@group(2)` surface detail of a draw: its packed detail texture and its slot in
+/// [`SurfaceDetailCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct DetailKey {
+    /// `content_id` of the detail texture, when one is bound.
+    texture: Option<u64>,
+    /// Which of the view's distinct parameter sets over this texture it holds.
+    slot: u32,
+}
+
+/// The surface-detail bind group of a [`DetailKey`] and what its uniform holds.
+#[derive(Debug)]
+struct DetailGroup {
+    params: SurfaceDetailParams,
+    held: [u32; 16],
+    bind_group: wgpu::BindGroup,
+}
+
+/// Surface-detail bind groups.
+///
+/// Like [`LightmapCache`], a bind group is keyed by its texture and a slot, not by its
+/// parameters, so a material whose detail or parallax parameters change (a scrolling offset,
+/// a fade that follows the camera) keeps its bind group and has its uniform rewritten in place.
+/// Materials that share a detail texture but differ in parameters take successive slots, in the
+/// order a view meets them.
+#[derive(Debug, Default)]
+pub(super) struct SurfaceDetailCache {
+    /// Uniforms met in the view being prepared, per detail texture.
+    seen: HashMap<Option<u64>, Vec<[u32; 16]>>,
+    groups: HashMap<DetailKey, DetailGroup>,
+}
+
+impl SurfaceDetailCache {
+    /// Starts a view: slots are handed out afresh, and textures the last view did not use are
+    /// forgotten.
+    pub(super) fn begin_view(&mut self) {
+        self.seen.retain(|_, bits| {
+            let used = !bits.is_empty();
+            bits.clear();
+            used
+        });
+    }
+
+    /// The slot of `uniform` among the draws of this view that share the detail `texture`.
+    fn slot(&mut self, texture: Option<u64>, uniform: &SurfaceDetailUniform) -> u32 {
+        let bits = uniform.bits();
+        let seen = self.seen.entry(texture).or_default();
+        let slot = seen.iter().position(|held| *held == bits);
+        slot.unwrap_or_else(|| {
+            seen.push(bits);
+            seen.len() - 1
+        }) as u32
+    }
+
+    /// The surface-detail bind group of the draws of `tex`, if they have one.
+    pub(super) fn bind_group(&self, tex: &MatTexKey) -> Option<&wgpu::BindGroup> {
+        Some(&self.groups.get(&tex.detail?)?.bind_group)
+    }
+
+    /// Drops the bind groups that no bind group in `live` uses any more.
+    pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+        let used: std::collections::HashSet<DetailKey> =
+            live.keys().filter_map(|key| key.detail).collect();
+        self.groups.retain(|key, _| used.contains(key));
+    }
 }
 
 /// What a lightmap uniform holds: the bits of its intensity and its filter.
@@ -90,6 +164,7 @@ pub(super) const NO_TEXTURES: MatTexKey = MatTexKey {
     lightmap: None,
     lightmap_direction: None,
     lightmap_off: false,
+    detail: None,
 };
 
 impl Renderer {
@@ -125,6 +200,45 @@ impl Renderer {
         let mut tex = NO_TEXTURES;
         for (slot, id) in tex.maps.iter_mut().zip(ids) {
             *slot = self.textures.resolve(device, queue, scene, id, frame);
+        }
+        // Surface detail is part of the key, so it is settled before the lightmap uniform is
+        // stored under that key.
+        if material.has_surface_detail() {
+            let detail = material.detail_map.filter(|d| d.is_active());
+            let texture = detail.and_then(|d| {
+                self.textures
+                    .resolve(device, queue, scene, Some(d.texture), frame)
+            });
+            // Parallax reads the height from the normal map's alpha.
+            let parallax = material.parallax.filter(|_| tex.maps[1].is_some());
+            let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax);
+            let key = DetailKey {
+                texture,
+                slot: self.surface_details.slot(texture, &uniform),
+            };
+            tex.detail = Some(key);
+            let resources = self.mesh_shared.resources();
+            let detail_texture = self.textures.get(texture);
+            let bits = uniform.bits();
+            let group = self.surface_details.groups.entry(key).or_insert_with(|| {
+                let params = SurfaceDetailParams::new(device, &uniform);
+                let binding = SurfaceDetailBinding {
+                    detail: detail_texture,
+                    placeholder: &resources.defaults.white_linear,
+                    params: &params,
+                };
+                let bind_group =
+                    create_surface_detail_bind_group(device, &resources.detail_bgl, binding);
+                DetailGroup {
+                    params,
+                    held: bits,
+                    bind_group,
+                }
+            });
+            if group.held != bits {
+                group.params.set(queue, &uniform);
+                group.held = bits;
+            }
         }
         if let Some(lightmap) = lightmap.filter(|l| l.intensity > 0.0)
             && let id = Some(lightmap.texture)
@@ -358,6 +472,94 @@ mod tests {
             ..uniform(1.0)
         };
         assert_eq!(cache.slot(MAPS, 1, bicubic), 2);
+    }
+
+    fn parallax(scale: f32) -> SurfaceDetailUniform {
+        SurfaceDetailUniform {
+            parallax: [scale, 8.0, 32.0, 0.0],
+            ..SurfaceDetailUniform::default()
+        }
+    }
+
+    #[test]
+    fn surface_detail_takes_slots_like_lightmaps() {
+        let mut cache = SurfaceDetailCache::default();
+        cache.begin_view();
+        assert_eq!(cache.slot(None, &parallax(0.02)), 0);
+        assert_eq!(cache.slot(None, &parallax(0.05)), 1);
+        assert_eq!(cache.slot(None, &parallax(0.02)), 0);
+        // Another detail texture counts its own slots.
+        assert_eq!(cache.slot(Some(3), &parallax(0.05)), 0);
+        // A material whose parameters change every frame keeps its slot.
+        for frame in 1..100_u32 {
+            cache.begin_view();
+            assert_eq!(cache.slot(None, &parallax(frame as f32 * 1e-3)), 0);
+        }
+    }
+
+    #[test]
+    fn animated_surface_detail_keeps_one_bind_group_and_rewrites_its_uniform() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::new(&gpu.device, crate::TargetFormats::default());
+        let mut scene = Scene::new();
+        let grain = scene.add_texture(Texture2D::from_rgba8(1, 1, vec![128; 4]));
+        let material = |offset: f32| {
+            let detail = relic_core::DetailMap::new(grain).with_uv_offset(offset, 0.0);
+            StandardMaterial::default().with_detail_map(detail)
+        };
+        let plane = relic_core::PlaneGeometry::new(2.0, 2.0);
+        let node = scene.add_mesh(relic_core::Mesh::new(plane, material(0.0)));
+        for frame in 0..30 {
+            if let Some(mut node) = scene.node_mut_by_id(node) {
+                node.set_material(material(frame as f32 * 0.01));
+            }
+            draw(&gpu, &mut renderer, &scene);
+        }
+        let groups = &renderer.surface_details.groups;
+        assert_eq!(
+            groups.len(),
+            1,
+            "a scrolling detail map must not churn bind groups"
+        );
+        assert_eq!(renderer.material_bgs.len(), 1);
+        let held = groups.values().next().map(|g| g.held).unwrap_or_default();
+        let held: SurfaceDetailUniform = bytemuck::cast(held);
+        assert_eq!(
+            held.detail_uv[2], 0.29,
+            "the uniform follows the last offset"
+        );
+    }
+
+    #[test]
+    fn a_lightmapped_mesh_with_surface_detail_keeps_its_lightmap() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::new(&gpu.device, crate::TargetFormats::default());
+        let mut scene = Scene::new();
+        let map = Lightmap::new(scene.add_texture(Texture2D::from_rgba8(1, 1, vec![255; 4])));
+        let grain = scene.add_texture(Texture2D::from_rgba8(1, 1, vec![128; 4]));
+        let material =
+            StandardMaterial::default().with_detail_map(relic_core::DetailMap::new(grain));
+        let plane = relic_core::PlaneGeometry::new(2.0, 2.0);
+        let node = scene.add_mesh(relic_core::Mesh::new(plane, material));
+        if let Some(mut node) = scene.node_mut_by_id(node) {
+            node.set_lightmap(Some(map));
+        }
+        for _ in 0..3 {
+            draw(&gpu, &mut renderer, &scene);
+            let lit: Vec<_> = renderer
+                .material_bgs
+                .keys()
+                .filter(|key| key.is_lightmapped())
+                .collect();
+            assert_eq!(lit.len(), 1, "the mesh is drawn lightmapped");
+            assert!(lit[0].detail.is_some(), "and with its detail");
+            // Its bind group found its lightmap uniform, which survives eviction rather than
+            // being built again every frame.
+            assert!(
+                renderer.lightmaps.params.contains_key(lit[0]),
+                "the lightmap uniform is stored under the drawn key"
+            );
+        }
     }
 
     #[test]

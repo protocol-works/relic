@@ -19,6 +19,10 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   (with a direction texture, normal maps keep their relief under it), and `Scene::irradiance_volume`, a grid of probes that lights everything without a lightmap
   (`InstancedMesh`, `BatchedMesh` and `Lod` nodes take the volume, never a lightmap). Fog, sprites,
   points and compute particles can opt in to the volume's light.
+- **Surface detail:** `StandardMaterial::with_detail_map` tiles a finer grain over the base maps
+  at its own scale, and `with_parallax` recesses the height in the normal map's alpha by
+  parallax occlusion mapping, fading out with distance. Materials without either keep the plain
+  lit shader.
 - **Foliage and thin surfaces:** alpha-tested materials discard below their cutoff, or with
   `StandardMaterial::with_alpha_to_coverage` write multisample coverage for anti-aliased edges.
   `with_translucency` lets light through leaves, paper and cloth lit from behind.

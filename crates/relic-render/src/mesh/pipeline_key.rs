@@ -62,6 +62,9 @@ pub struct MeshPipelineKey {
     /// When `true`, alpha-cutout edges become multisample coverage instead of a hard discard
     /// (see [`Self::with_alpha_to_coverage`]).
     pub alpha_to_coverage: bool,
+    /// When `true`, the lit shader reads the material's detail map and parallax height (see
+    /// [`Self::with_surface_detail`]).
+    pub surface_detail: bool,
 }
 
 impl Default for MeshPipelineKey {
@@ -77,6 +80,7 @@ impl MeshPipelineKey {
         depth_write: true,
         double_sided: false,
         alpha_to_coverage: false,
+        surface_detail: false,
     };
 
     /// Standard translucent alpha-blended (`depth_write: false`, backface-culled) pipeline key.
@@ -85,6 +89,7 @@ impl MeshPipelineKey {
         depth_write: false,
         double_sided: false,
         alpha_to_coverage: false,
+        surface_detail: false,
     };
 
     /// Standard additive glow (`depth_write: false`, backface-culled) pipeline key.
@@ -93,6 +98,7 @@ impl MeshPipelineKey {
         depth_write: false,
         double_sided: false,
         alpha_to_coverage: false,
+        surface_detail: false,
     };
 
     /// Constructs a pipeline key from explicit `(blend, depth_write, double_sided)` flags.
@@ -103,6 +109,7 @@ impl MeshPipelineKey {
             depth_write,
             double_sided,
             alpha_to_coverage: false,
+            surface_detail: false,
         }
     }
 
@@ -117,6 +124,21 @@ impl MeshPipelineKey {
     #[must_use]
     pub const fn with_alpha_to_coverage(mut self, alpha_to_coverage: bool) -> Self {
         self.alpha_to_coverage = alpha_to_coverage;
+        self
+    }
+
+    /// Shades with the surface-detail variant of the lit shader, which reads the material's
+    /// [`relic_core::DetailMap`] and [`relic_core::Parallax`] from a `@group(2)` bind group the
+    /// renderer keeps per material. Without it the shader takes no extra samples and binds no
+    /// third group. An [`super::InstancedMeshPass`] drawn by hand with this key gets detail with
+    /// both layers off.
+    ///
+    /// [`super::InstancedMeshPass`] honours it; the skinned, vertex-animated and custom-shader
+    /// passes ignore it.
+    #[inline]
+    #[must_use]
+    pub const fn with_surface_detail(mut self, surface_detail: bool) -> Self {
+        self.surface_detail = surface_detail;
         self
     }
 
@@ -148,6 +170,7 @@ impl MeshPipelineKey {
             depth_write: dw_i == 0,
             double_sided: ds_i == 1,
             alpha_to_coverage: false,
+            surface_detail: false,
         }
     }
 }

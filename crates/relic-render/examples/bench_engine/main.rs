@@ -31,6 +31,8 @@
 //!    against one `Mesh` node per prop.
 //! 10. **Skinned and VAT meshes**: a frame filled by skinned spheres, and one filled by bicubic
 //!     VAT sheets, each under one shadowed sun. `--skinned-vat-only` runs just these.
+//! 11. **Surface detail**: a close-up of a stone floor and a brick wall filling the frame, with
+//!     plain materials and with detail maps and parallax occlusion.
 
 #![forbid(unsafe_code)]
 
@@ -51,9 +53,8 @@ use relic_core::{
     AmbientLight, BatchedMesh, BoxGeometry, Camera, CapsuleGeometry, ConeGeometry, CubeCamera,
     CylinderGeometry, DirectionalLight, EnvironmentConfig, EnvironmentMap, GaussianSplat,
     GaussianSplatCloud, InstancedMesh, Mesh, MeshData, NodeId, PerspectiveCamera, PhysicalMaterial,
-    PlaneGeometry, PointLight, Ray, Reflector, RefreshPolicy, RenderTarget, Scene, Skeleton,
-    SkinnedMesh, SphereGeometry, SpotLight, StandardMaterial, TorusGeometry, Transform, VatMesh,
-    VatSource, Vertex, pack_vat_position_texture, sphere_mesh,
+    PlaneGeometry, PointLight, Ray, Reflector, RefreshPolicy, RenderTarget, Scene, SphereGeometry,
+    SpotLight, StandardMaterial, TorusGeometry, Transform, Vertex,
 };
 use relic_physics::{
     ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
@@ -81,6 +82,12 @@ const PHYSICS_TRIALS: usize = 7;
 const BVH_RAY_COUNT: usize = 10_000;
 const BVH_WARMUP_PASSES: usize = 3;
 const BVH_SAMPLE_PASSES: usize = 25;
+
+#[path = "../bench_engine_scenes/deforming.rs"]
+mod deforming;
+use deforming::bench_deforming_meshes;
+#[path = "../shared/surface_detail_scene.rs"]
+mod surface_detail_scene;
 
 #[derive(Clone, Copy, Debug)]
 struct Stats {
@@ -1038,91 +1045,21 @@ fn bench_cpu_sah_bvh_raycast() -> (Stats, usize, usize) {
     (Stats::from_samples(&ns_per_ray), tri_count, hit_count)
 }
 
-/// Which deforming-mesh pass fills the frame of benchmark 10.
-#[derive(Clone, Copy)]
-enum Deforming {
-    Skinned,
-    Vat,
-}
-
-/// A `6 × 4` wall of skinned spheres or VAT sheets that fills the view, under an ambient light
-/// and one shadowed sun.
-fn deforming_scene(kind: Deforming) -> (Scene, Camera) {
-    let mut scene = Scene::new()
-        .with_background(0x0b1020)
-        .with_ambient_light(AmbientLight::new(0xb8c8ff, 0.2))
-        .with_directional_light(
-            DirectionalLight::new(Vec3::new(-0.4, 0.6, 0.7), 2.0).with_cast_shadow(true),
-        );
-    let material = StandardMaterial::from_hex(0xd8c8a8).with_roughness(0.5);
-    let (cols, rows) = (32_u32, 32_u32);
-    let bounds = relic_core::Aabb::new(Vec3::new(-1.0, -1.0, -0.2), Vec3::new(1.0, 1.0, 0.2));
-    let wave: Vec<Vec3> = (0..rows * cols)
-        .map(|i| {
-            let (u, v) = ((i % cols) as f32 / 31.0, (i / cols) as f32 / 31.0);
-            // Rows run top to bottom so the sheet faces the camera.
-            Vec3::new(
-                u * 2.0 - 1.0,
-                1.0 - v * 2.0,
-                0.2 * (u * TAU).sin() * (v * TAU).cos(),
-            )
-        })
-        .collect();
-    let sheet = scene.add_texture(pack_vat_position_texture(cols, rows, bounds, &wave));
-    for i in 0..24 {
-        let at = Vec3::new((i % 6) as f32 * 2.0 - 5.0, (i / 6) as f32 * 2.0 - 3.0, 0.0);
-        match kind {
-            Deforming::Skinned => {
-                // No joints: the palette is identity, so the mesh is placed by its vertices.
-                let mut mesh = sphere_mesh(1.0, 48, 64);
-                for vertex in &mut mesh.vertices {
-                    vertex.pos = (Vec3::from(vertex.pos) + at).to_array();
-                }
-                let count = mesh.vertices.len();
-                scene.add_skinned_mesh(
-                    SkinnedMesh::new(
-                        mesh,
-                        vec![[0; 4]; count],
-                        vec![[1.0, 0.0, 0.0, 0.0]; count],
-                        Skeleton::new(Vec::new(), Vec::new()),
-                        material,
-                    )
-                    .with_frustum_culled(false),
-                );
-            }
-            Deforming::Vat => {
-                let source = VatSource::from_texture(sheet, cols, rows, bounds);
-                scene.add_vat_mesh(
-                    VatMesh::new(source, material)
-                        .with_subdivision(4)
-                        .with_position(at),
-                );
-            }
-        }
-    }
+/// Benchmark 11: the floor-and-wall close-up with plain materials, then with detail maps and
+/// parallax occlusion on both.
+fn bench_surface_detail(gpu: &GpuContext, target: &OffscreenTarget) -> Result<(), Box<dyn Error>> {
     let aspect = RETINA_WIDTH as f32 / RETINA_HEIGHT as f32;
-    let camera = PerspectiveCamera::new(0.82, aspect, 0.2, 60.0)
-        .look_at(Vec3::new(0.0, 0.0, 9.0), Vec3::ZERO)
+    let camera = PerspectiveCamera::new(0.7, aspect, 0.05, 80.0)
+        .look_at(Vec3::new(-1.7, 0.8, 2.0), Vec3::new(-4.0, 0.45, -0.2))
         .into_camera();
-    (scene, camera)
-}
-
-/// Benchmark 10: the skinned frame and the VAT frame.
-fn bench_deforming_meshes(
-    gpu: &GpuContext,
-    target: &OffscreenTarget,
-) -> Result<(), Box<dyn Error>> {
-    for (label, kind) in [
-        (
-            "10. 24 skinned spheres, 1 shadowed sun + PostFX   ",
-            Deforming::Skinned,
-        ),
-        (
-            "10b. 24 bicubic VAT sheets, 1 shadowed sun + Post ",
-            Deforming::Vat,
-        ),
+    for (label, on) in [
+        ("11. Floor + wall close-up, plain materials       ", false),
+        ("11b. Same with detail maps + parallax occlusion  ", true),
     ] {
-        let (scene, camera) = deforming_scene(kind);
+        let scene = surface_detail_scene::scene(surface_detail_scene::Layers {
+            detail: on,
+            parallax: on,
+        });
         let ms = bench_scene_frame(gpu, target, &scene, &camera, true)?;
         println!(
             "{label}: median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
@@ -1287,6 +1224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             splat_report = Some(bench_1m_splat_pass(&gpu, &target)?);
             bench_deforming_meshes(&gpu, &target)?;
+            bench_surface_detail(&gpu, &target)?;
         }
         Err(err) => println!("GPU benchmarks skipped: {err}"),
     }
