@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Temporal Anti-Aliasing
+
+- `TaaConfig` (`PostProcessConfig::with_taa`), off by default: the scene is drawn with a
+  Halton(2, 3) sub-pixel jitter and the `EffectComposer` accumulates the frames, which resolves
+  wires thinner than a pixel, alpha-cut fences and small highlights that FXAA and SMAA leave
+  crawling. Camera motion is reprojected for every pixel and the motion of opaque meshes through
+  a velocity prepass; history is clipped to each pixel's neighbourhood so motion leaves no
+  trails. TAA supersedes FXAA and SMAA while on; MSAA still runs. ARCHITECTURE.md describes where
+  it sits in the frame.
+- It costs GPU only while it converges. A still view settles after one pass through the jitter
+  sequence (`TaaConfig::samples`, 16 frames by default) and `EffectComposer::taa_settling()`
+  turns `false`; `relic-rune` keeps drawing until then and then rests. A later redraw blends
+  in without restarting. `ViewportPool::settle_slot_taa` converges a viewport before a
+  single-frame capture, and `relic-rune`, `demo` and `rune-embed` use it for `--snap`.
+- While off nothing is compiled, allocated or jittered, and frames are unchanged. On, each frame
+  costs about 1.4 ms more than FXAA at 2560×1440 with 4× MSAA on an Apple M5
+  (`bench_engine`, 15.35 against 13.91 ms/frame median), plus a velocity prepass in frames
+  where meshes move.
+- Limits: skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom shaders
+  are reprojected by camera motion only; highlights thinner than a pixel come out dimmer than in
+  a supersampled image; light or material changes without motion take a pass of the sequence to
+  fade in.
+- `Camera::jitter` (`Camera::with_jitter`) offsets the projection by a fraction of a pixel in
+  NDC. `Camera` and `PostProcessConfig` (`taa`) have new public fields, which break struct
+  literals of either.
+- Examples: the `fine-detail` feature scene compares no anti-aliasing, FXAA, SMAA and TAA, and
+  feature scenes can ask their host for an anti-aliasing mode (`FeatureScene::anti_aliasing`).
+  `demo` takes `--taa`. Scene shortcuts continue on `⌘K`.
+
 ### Added — Directional Lightmaps
 
 - Normal maps keep their relief under baked light. `BakeSettings::with_directional(true)` also

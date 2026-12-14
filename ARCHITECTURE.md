@@ -109,6 +109,23 @@ The frame then records four phases:
    bloom, in that order; SMAA replaces FXAA; film grain and a vignette are part of the tone-mapping
    pass. Light shafts read the shadow atlas, so they need a light that casts a shadow.
 
+#### Temporal anti-aliasing
+
+With `TaaConfig` enabled, every phase above draws with a sub-pixel jitter on the projection
+(`Camera::jitter`, a Halton(2, 3) sequence); culling, shadow fitting and the selection outline use
+the unjittered camera. After the opaque pass, a velocity prepass redraws the opaque instanced
+meshes that moved since the last frame with their current and previous placements. The resolve is
+the last stage of the HDR chain: it runs after the stages that rewrite HDR color, so screen-space
+effects are accumulated over the jitter like the scene, and before bloom and tone mapping, so it
+averages linear radiance and bloom spreads the anti-aliased result. It reprojects the history by
+depth and the camera's motion, or by the stamped velocity where it matches the depth, clips it to
+the current 3×3 neighbourhood in YCoCg, and blends. TAA supersedes FXAA and SMAA; MSAA still
+resolves underneath.
+
+A still view converges after one pass through the sequence and then reports itself settled
+(`EffectComposer::taa_settling`), so a host can rest; a later redraw blends one more pass into the
+history rather than starting again. A camera cut, resize or toggle resets the history.
+
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.
 
@@ -153,7 +170,8 @@ Each instance carries its transform and material parameters. The fragment shader
 `encode_frame` renders the scene and `blit` draws it into a pass the host already has open, with no
 pixel readback. `ViewportPool` manages one per slot for multi-viewport hosts. `relic-rune` drives
 that pool from Rune's compositor, and its `Compositor::animating()` returns `false` once springs,
-inertia, `cx.time()` readers and simulations settle, so an idle app draws nothing.
+inertia, `cx.time()` readers, simulations and temporal anti-aliasing settle, so an idle app draws
+nothing.
 
 ## Physics and compute
 

@@ -29,6 +29,17 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   FXAA and selection outlines. Contact shadows, screen-space reflections, light shafts, depth of
   field, SMAA, film grain and a vignette are opt-in through `PostProcessConfig` and allocate
   nothing until enabled.
+- **Temporal anti-aliasing:** `PostProcessConfig::with_taa(TaaConfig::new())`, off by default.
+  It resolves thin wires, alpha-cut fences and small highlights that FXAA and SMAA leave crawling,
+  at the cost of a resolve pass, a velocity target and two HDR textures for its output and
+  history, plus a velocity prepass in frames where instanced meshes move. It converges over one
+  pass through its jitter sequence (16 frames by default) and then rests: hosts that keep drawing
+  while `EffectComposer::taa_settling()` is `true` stop once it is `false`, and
+  `ViewportPool::settle_slot_taa` converges a viewport before a single-frame capture. Limits:
+  skinned, morphed, VAT, `InstancedMesh` and `BatchedMesh` geometry and custom shaders are
+  reprojected by camera motion only, so their own motion relies on history clipping and may
+  soften; highlights thinner than a pixel come out dimmer than in a supersampled image; and
+  light or material changes without motion take a pass of the sequence to fade in.
 - **`SplatPass`:** depth-sorted anisotropic Gaussian splats that depth-test against the scene.
 - **`GpuContext`:** device setup, headless or windowed. Optional features such as compressed
   textures are opt-in through `GpuContextOptions` and masked by what the adapter offers.

@@ -56,7 +56,7 @@ use relic_physics::{
 use relic_render::{
     BloomConfig, EffectComposer, GpuContext, LightShaftConfig, OffscreenTarget, OutlineConfig,
     PointInstance, PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort, SplatSortMode,
-    SsaoConfig, TargetFormats,
+    SsaoConfig, TaaConfig, TargetFormats,
 };
 #[cfg(feature = "compute")]
 use relic_render::{
@@ -1325,8 +1325,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             for spot in shaft_scene.spot_lights_mut() {
                 spot.cast_shadow = true;
             }
+            let taa = pbr_bench_postfx().with_taa(TaaConfig::new());
             for (label, fx) in [
                 ("Spot shadow on (shafts baseline) ", pbr_bench_postfx()),
+                ("TAA instead of FXAA, still camera", taa),
                 (
                     "Light shafts from sun + spot     ",
                     pbr_bench_postfx().with_light_shafts(LightShaftConfig::new()),

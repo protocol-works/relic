@@ -45,6 +45,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `light-shafts` | Low sun through a colonnade, with the haze showing a beam in each gap between columns | Shafts on / off, haze, sun height, sun shadow, sun sweep |
 | `baked-light` | One room under its runtime lights, or lit only by a lightmap and irradiance volume baked from them on demand | Runtime or baked lighting, baked bounces, fog and dust, probe-lit haze, moving sphere |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
+| `fine-detail` | Cables thinner than a pixel, an alpha-cut chain-link fence, grass blades and polished beads | Anti-aliasing (off, FXAA, SMAA, TAA), turntable |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.
@@ -106,7 +107,9 @@ cargo run -p relic-example-demo -- --scene studio --snap target/demo-postfx.png 
 ```
 
 `demo` turns on the opt-in post-processing stages with `--contact-shadows`, `--ssr`, `--smaa`,
-`--film-grain`, `--vignette` and `--bokeh FOCUS_DISTANCE` (the focus distance in world units).
+`--taa`, `--film-grain`, `--vignette` and `--bokeh FOCUS_DISTANCE` (the focus distance in world
+units). With TAA on, `--snap` renders the whole jitter sequence before it reads back, so the
+capture is the converged image.
 
 On `rune-embed`, `--ui-snap` captures the whole window (HUD and 3D) and `--snap` only the 3D
 viewport. On `minimal_view` and any plain `App::with_relic()` binary, `--snap` is Rune's own
