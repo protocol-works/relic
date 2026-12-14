@@ -889,4 +889,63 @@ mod tests {
             after_anchor.screen[1] - 10.0
         );
     }
+
+    #[test]
+    fn a_ui_only_redraw_after_taa_converged_does_not_keep_the_app_animating() {
+        let gpu = match GpuContext::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                return;
+            }
+        };
+        let mut scene = Scene::new();
+        scene.add_mesh(Mesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::gold(),
+        ));
+        let camera = PerspectiveCamera::new(0.8, 1.5, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 1.0, 4.0), Vec3::ZERO)
+            .into_camera();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pool = ViewportPool::new();
+        let samples = 8;
+        pool.set_slot_post_processing(
+            7,
+            Some(PostProcessConfig::new().with_taa(TaaConfig::new().with_samples(samples))),
+        );
+        let redraw = |pool: &mut ViewportPool| {
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            pool.begin_frame();
+            pool.encode_slot(
+                7,
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &scene,
+                &camera,
+                (96, 64),
+                format,
+            );
+            gpu.queue.submit(Some(encoder.finish()));
+            crate::compositor::taa_wants_frames(pool, 7, false)
+        };
+        assert!(crate::compositor::taa_wants_frames(&pool, 7, false));
+        for frame in 1..samples {
+            assert!(redraw(&mut pool), "frame {frame}: still accumulating");
+        }
+        assert!(!redraw(&mut pool), "converged after one pass");
+        for _ in 0..3 {
+            assert!(
+                !redraw(&mut pool),
+                "a redraw for the UI alone lets the app rest"
+            );
+        }
+        assert!(
+            !crate::compositor::taa_wants_frames(&pool, 7, true),
+            "headless captures never ask for frames"
+        );
+    }
 }

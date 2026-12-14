@@ -111,7 +111,7 @@ fn main() {
 - **`cx.time()`** returns the slot's elapsed seconds and marks it animating. A scene that never
   calls it stops drawing once the camera settles. With temporal anti-aliasing on
   (`.post_processing(Some(config.with_taa(TaaConfig::new())))`), a slot also draws until the
-  jitter sequence has accumulated, then rests.
+  jitter sequence has accumulated, then rests; a redraw for the UI alone does not restart it.
 - **`anchor_pin(scene_anchor(viewport, node, offset), [dx, dy], |proj| ...)`** pins a 2D element to
   a 3D point, with `proj.occluded` telling you when the point is hidden. Use `scene_window_anchor`
   for viewports offset inside split panes.

@@ -353,8 +353,16 @@ impl<'a> RelicFrame<'a> {
             self.pool
                 .prepare_slot_blit(slot, self.device, self.layer_format);
         }
+        self.animating |= taa_wants_frames(self.pool, slot, rune::is_headless());
         self.pool.slot_stats(slot)
     }
+}
+
+/// Whether `slot`'s temporal anti-aliasing asks for another interactive frame: until its jitter
+/// sequence has been accumulated after the last change, then never, so a redraw for the UI alone
+/// lets the app rest again. Headless captures converge before they encode instead.
+pub(crate) fn taa_wants_frames(pool: &ViewportPool, slot: u32, headless: bool) -> bool {
+    !headless && pool.slot_taa_settling(slot)
 }
 
 struct RetainedSlotState<S: 'static> {
@@ -856,9 +864,7 @@ impl<S: 'static> RelicCompositor<S> {
                     self.pool
                         .prepare_slot_blit(info.mark, gpu.device, gpu.layer_format);
                 }
-                // Temporal anti-aliasing asks for frames until its jitter sequence has been
-                // accumulated, then lets the app rest again.
-                any_animating |= !headless && self.pool.slot_taa_settling(info.mark);
+                any_animating |= taa_wants_frames(&self.pool, info.mark, headless);
                 recorded_stats = self.pool.slot_stats(info.mark);
             }
 
