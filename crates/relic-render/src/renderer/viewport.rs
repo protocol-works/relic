@@ -668,6 +668,48 @@ impl ViewportPool {
             .is_some_and(|entry| entry.viewport.taa_settling())
     }
 
+    /// Brings `slot`'s temporal anti-aliasing to convergence before a single-frame capture:
+    /// encodes and submits up to one full jitter sequence of frames, each in its own command
+    /// buffer, until [`Self::slot_taa_settling`] turns `false`. The caller then encodes the
+    /// captured frame as usual. Does nothing, and returns `0`, unless the slot has TAA enabled.
+    /// Interactive hosts don't need this: they keep requesting frames while TAA settles.
+    pub fn settle_slot_taa(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+    ) -> u32 {
+        let enabled = self
+            .slot_post_processing(slot)
+            .is_some_and(|config| config.taa.enabled);
+        let mut frames = 0;
+        while enabled && frames < crate::MAX_TAA_SAMPLES {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic_taa_settle"),
+            });
+            self.encode_slot(
+                slot,
+                device,
+                queue,
+                &mut encoder,
+                scene,
+                camera,
+                pixel_size,
+                destination_format,
+            );
+            queue.submit(Some(encoder.finish()));
+            frames += 1;
+            if !self.slot_taa_settling(slot) {
+                break;
+            }
+        }
+        frames
+    }
+
     /// Sums [`RenderStats`] (`draw_calls`, `instances`, `triangles`, `particles`, etc.) across all
     /// active slots encoded during the current frame. Slots that were not encoded this frame
     /// are left out, including the textures they still hold.

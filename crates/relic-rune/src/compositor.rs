@@ -628,6 +628,7 @@ impl<S: 'static> RelicCompositor<S> {
     ) -> ReconcileOutcome {
         let mut needs_ui_sync = false;
         let mut any_animating = false;
+        let headless = rune::is_headless();
         let mut any_ui_tracks_3d = false;
         let current_epoch = self.epoch;
 
@@ -829,6 +830,18 @@ impl<S: 'static> RelicCompositor<S> {
                     None => self.pool.clear_slot_post_processing_override(info.mark),
                 }
                 let camera = slot_state.host.camera();
+                // A headless capture is one frame: converge temporal anti-aliasing first.
+                if headless {
+                    self.pool.settle_slot_taa(
+                        info.mark,
+                        gpu.device,
+                        gpu.queue,
+                        slot_state.host.scene(),
+                        &camera,
+                        info.pixel_size,
+                        gpu.surface_format,
+                    );
+                }
                 self.pool.encode_slot(
                     info.mark,
                     gpu.device,
@@ -843,6 +856,9 @@ impl<S: 'static> RelicCompositor<S> {
                     self.pool
                         .prepare_slot_blit(info.mark, gpu.device, gpu.layer_format);
                 }
+                // Temporal anti-aliasing asks for frames until its jitter sequence has been
+                // accumulated, then lets the app rest again.
+                any_animating |= !headless && self.pool.slot_taa_settling(info.mark);
                 recorded_stats = self.pool.slot_stats(info.mark);
             }
 

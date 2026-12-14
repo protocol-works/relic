@@ -8,7 +8,7 @@ use relic_core::glam::{Quat, Vec3};
 use relic_core::{BoxGeometry, Camera, Mesh, NodeId, PerspectiveCamera, Scene, StandardMaterial};
 use relic_render::{
     EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, RenderStats, Renderer,
-    SmaaConfig, TaaConfig, TargetFormats, ToneMapping,
+    SmaaConfig, TaaConfig, TargetFormats, ToneMapping, ViewportPool,
 };
 
 const W: u32 = 192;
@@ -415,5 +415,28 @@ fn a_moving_object_keeps_accumulation_open_leaves_no_trail_and_then_rests() {
     assert!(
         !rig.composer.taa_settling(),
         "rests once the object stopped"
+    );
+}
+
+#[test]
+fn a_viewport_slot_settles_before_a_single_frame_capture() {
+    let Some(gpu) = gpu() else { return };
+    let scene = wires();
+    let cam = camera();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut pool = ViewportPool::new();
+
+    // Without TAA there is nothing to settle.
+    pool.set_default_post_processing(Some(bare()));
+    let frames = pool.settle_slot_taa(1, &gpu.device, &gpu.queue, &scene, &cam, (W, H), format);
+    assert_eq!(frames, 0);
+    assert!(!pool.slot_taa_settling(1));
+
+    pool.set_slot_post_processing(1, Some(taa().with_taa(TaaConfig::new().with_samples(8))));
+    let frames = pool.settle_slot_taa(1, &gpu.device, &gpu.queue, &scene, &cam, (W, H), format);
+    assert_eq!(frames, 8, "one pass through the sequence");
+    assert!(
+        !pool.slot_taa_settling(1),
+        "converged, so the host may rest"
     );
 }
