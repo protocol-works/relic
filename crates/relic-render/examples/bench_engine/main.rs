@@ -38,6 +38,7 @@
 
 mod clouds;
 mod scatter;
+mod upscale;
 
 use std::error::Error;
 use std::f32::consts::TAU;
@@ -1163,6 +1164,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
             clouds::bench_taa_at_rest(&gpu, &target)?;
+            upscale::bench_temporal_upscaling(&gpu)?;
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",
