@@ -274,6 +274,14 @@ impl<'a> RelicFrame<'a> {
         self.animating |= animating;
     }
 
+    /// Tells `slot`'s temporal anti-aliasing that its next frame differs from the last in a way
+    /// the renderer cannot see, such as what the custom draws of
+    /// [`Self::present_scene_with_custom_draws`] draw
+    /// ([`relic::prelude::EffectComposer::note_taa_content_changed`]).
+    pub fn note_taa_content_changed(&mut self, slot: u32) {
+        self.pool.note_slot_taa_content_changed(slot);
+    }
+
     /// Laid-out `[x, y, width, height]` rectangle in logical points for `rune::effect(slot)`, if
     /// mounted and non-empty in the current frame.
     pub fn slot_rect(&self, slot: u32) -> Option<[f32; 4]> {

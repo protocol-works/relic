@@ -1,0 +1,168 @@
+//! Temporal anti-aliasing through the bridge: a slot asks for frames while TAA settles, through
+//! [`ViewportPool`] directly and through the real [`Compositor::render`] path of a
+//! [`RelicConfig::on_frame`] hook, and lets the app rest once it has converged.
+
+use rune::compose::{Compositor, Frame};
+use rune::render::{OFFSCREEN_FORMAT, Offscreen, Renderer as UiRenderer};
+
+use crate::compositor::taa_wants_frames;
+use crate::prelude::*;
+
+const SLOT: u32 = 7;
+const SAMPLES: u32 = 8;
+
+fn gpu() -> Option<GpuContext> {
+    match GpuContext::headless() {
+        Ok(gpu) => Some(gpu),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+fn taa() -> PostProcessConfig {
+    PostProcessConfig::new().with_taa(TaaConfig::new().with_samples(SAMPLES))
+}
+
+fn cube() -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    scene.add_mesh(Mesh::new(
+        BoxGeometry::new(1.0, 1.0, 1.0),
+        StandardMaterial::gold(),
+    ));
+    let camera = PerspectiveCamera::new(0.8, 1.5, 0.1, 50.0)
+        .look_at(Vec3::new(0.0, 1.0, 4.0), Vec3::ZERO)
+        .into_camera();
+    (scene, camera)
+}
+
+#[test]
+fn a_ui_only_redraw_after_taa_converged_does_not_keep_the_app_animating() {
+    let gpu = match GpuContext::headless() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let (scene, camera) = cube();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut pool = ViewportPool::new();
+    let samples = 8;
+    pool.set_slot_post_processing(
+        7,
+        Some(PostProcessConfig::new().with_taa(TaaConfig::new().with_samples(samples))),
+    );
+    let redraw = |pool: &mut ViewportPool| {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        pool.begin_frame();
+        pool.encode_slot(
+            7,
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &camera,
+            (96, 64),
+            format,
+        );
+        gpu.queue.submit(Some(encoder.finish()));
+        taa_wants_frames(pool, 7, false)
+    };
+    assert!(taa_wants_frames(&pool, 7, false));
+    for frame in 1..samples {
+        assert!(redraw(&mut pool), "frame {frame}: still accumulating");
+    }
+    assert!(!redraw(&mut pool), "converged after one pass");
+    for _ in 0..3 {
+        assert!(
+            !redraw(&mut pool),
+            "a redraw for the UI alone lets the app rest"
+        );
+    }
+    assert!(
+        !taa_wants_frames(&pool, 7, true),
+        "headless captures never ask for frames"
+    );
+}
+
+/// App state of the on_frame test: the scene custom-drawn into [`SLOT`], and whether the next
+/// frame's custom draws change.
+struct Hybrid {
+    scene: Scene,
+    camera: Camera,
+    custom_draws_changed: bool,
+}
+
+fn hybrid_view(_: &Hybrid, _: &mut Cx<Hybrid>) -> El {
+    rune::effect(SLOT).size(96.0, 64.0)
+}
+
+#[test]
+fn an_on_frame_slot_animates_while_taa_settles_then_rests() {
+    let Some(gpu) = gpu() else { return };
+    let (scene, camera) = cube();
+    let state = Hybrid {
+        scene,
+        camera,
+        custom_draws_changed: false,
+    };
+    let config = RelicConfig::new().on_frame(|st: &mut Hybrid, f| {
+        if std::mem::take(&mut st.custom_draws_changed) {
+            f.note_taa_content_changed(SLOT);
+        }
+        f.present_scene_with_custom_draws(SLOT, &st.scene, &st.camera, Some(taa()), |_, _| {});
+    });
+    let mut comp = RelicCompositor::with_config(config);
+    let mut rt = Runtime::new(state, hybrid_view, (128.0, 96.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut ui = UiRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 128, 96);
+    let mut render = |rt: &mut Runtime<Hybrid>, comp: &mut RelicCompositor<Hybrid>| {
+        rt.frame(1.0 / 60.0);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format: OFFSCREEN_FORMAT,
+            size: (128, 96),
+            dt: 1.0 / 60.0,
+            update_ms: 0.0,
+            rt,
+            ui: &mut ui,
+        });
+        gpu.queue.submit(Some(encoder.finish()));
+        comp.animating()
+    };
+    for frame in 1..SAMPLES {
+        assert!(
+            render(&mut rt, &mut comp),
+            "frame {frame}: TAA still settling"
+        );
+    }
+    assert!(!render(&mut rt, &mut comp), "converged after one pass");
+    for _ in 0..3 {
+        assert!(
+            !render(&mut rt, &mut comp),
+            "a redraw at rest stays at rest"
+        );
+    }
+    rt.state.custom_draws_changed = true;
+    assert!(
+        render(&mut rt, &mut comp),
+        "noted custom draws reopen accumulation"
+    );
+    let mut frames = 1;
+    while render(&mut rt, &mut comp) {
+        frames += 1;
+        assert!(frames < 3 * SAMPLES, "settles again");
+    }
+    assert!(!render(&mut rt, &mut comp), "and rests");
+}
