@@ -9,7 +9,7 @@
 use glam::Mat4;
 
 use crate::geometry::Geometry;
-use crate::instanced::{InstanceBvh, InstancedMesh};
+use crate::instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 use crate::material::StandardMaterial;
 use crate::raycast::Aabb;
 use crate::scene::Transform;
@@ -227,6 +227,35 @@ impl BatchedMesh {
             }
             self.parts.truncate(kept);
         }
+    }
+
+    /// The settings a renderer compares between frames, one per registered geometry: its
+    /// instances' geometry and version with this mesh's material and flags.
+    ///
+    /// Every field is classified here, so adding one fails to compile until it is.
+    #[doc(hidden)]
+    pub fn draw_settings(&self) -> impl Iterator<Item = InstanceDraw<'_>> {
+        let Self {
+            name: _,
+            material,
+            pickable,
+            cast_shadow,
+            receive_shadow,
+            frustum_culled,
+            parts,
+            // Where each instance lives; moving one edits its parts' matrices.
+            slots: _,
+        } = self;
+        let flags = [*pickable, *cast_shadow, *receive_shadow, *frustum_culled];
+        parts.iter().map(move |Part { instances, ids: _ }| {
+            let part = instances.draw_settings();
+            InstanceDraw {
+                geometry: part.geometry,
+                material: *material,
+                flags,
+                version: part.version,
+            }
+        })
     }
 
     /// Number of registered geometries.

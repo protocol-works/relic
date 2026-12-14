@@ -10,16 +10,20 @@
 //! shared buffers (custom geometry, morph targets, skin data, geometry videos) count by identity,
 //! as the renderer uploads them by identity; line and point vertices count by
 //! [`Scene::primitives_revision`], and instance data by each `InstancedMesh` / `BatchedMesh`
-//! version. The comparison is independent of the camera, so it costs `O(entries)`, never
-//! `O(vertices)`, and nothing at all while TAA is off. A still scene copies nothing.
+//! version. Every comparison is classified field by field in `relic-core` (`draws_like`,
+//! `draw_settings`). It is independent of the camera and costs `O(entries)`, not
+//! `O(vertices)`, with one exception: ribbon polylines are compared point by point, as they are
+//! short and rebuilt every frame (`clear_ribbons` then `add_ribbon`), so a revision would read
+//! each identical rebuild as an edit. It costs nothing while TAA is off; a still scene copies
+//! nothing, and an entry that animates is copied into the buffers already kept.
 
 use std::sync::Arc;
 
 use glam::Mat4;
 use relic_core::{
-    BlendMode, Camera, CubeCamera, CubeCameraId, Geometry, LodEntry, MeshEntry, NodeId,
-    PointsMaterial, RefreshPolicy, RenderTargetId, Scene, SkinnedMeshEntry, StandardMaterial,
-    VatMeshEntry, VatSource,
+    Camera, CubeCamera, CubeCameraId, Geometry, InstanceDraw, LineEntry, LodEntry, MeshEntry,
+    NodeId, PointsEntry, ReflectorEntry, RefreshPolicy, RenderTargetId, RibbonCurve, Scene,
+    SkinnedMeshEntry, SpriteEntry, StandardMaterial, VatMeshEntry, WaterEntry,
 };
 
 /// A geometry as the renderer tells it apart: shared custom data by identity, shapes by value.
@@ -36,187 +40,33 @@ fn identity(geometry: &Geometry) -> GeometryIdentity {
     }
 }
 
-fn same_geometry(a: &Geometry, b: &Geometry) -> bool {
-    match (a, b) {
-        (Geometry::Custom(a), Geometry::Custom(b)) => Arc::ptr_eq(a, b),
-        (Geometry::Custom(_), _) | (_, Geometry::Custom(_)) => false,
-        _ => a == b,
-    }
-}
-
-fn same_mesh(a: &MeshEntry, b: &MeshEntry) -> bool {
-    // Only crate-private caches derived from these fields are left out.
-    let MeshEntry {
-        node,
-        geometry,
-        material,
-        shader,
-        morph_targets,
-        morph_weights,
-        morph_generation,
-        pickable,
-        cast_shadow,
-        receive_shadow,
-        frustum_culled,
-        env_probe,
-        lightmap,
-        ..
-    } = a;
-    *node == b.node
-        && same_geometry(geometry, &b.geometry)
-        && *material == b.material
-        && *shader == b.shader
-        && Arc::ptr_eq(morph_targets, &b.morph_targets)
-        && *morph_weights == b.morph_weights
-        && *morph_generation == b.morph_generation
-        && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
-            == [
-                b.pickable,
-                b.cast_shadow,
-                b.receive_shadow,
-                b.frustum_culled,
-            ]
-        && *env_probe == b.env_probe
-        && *lightmap == b.lightmap
-}
-
-fn same_skinned(a: &SkinnedMeshEntry, b: &SkinnedMeshEntry) -> bool {
-    let SkinnedMeshEntry {
-        node,
-        base_mesh,
-        joints,
-        weights,
-        morph_targets,
-        morph_weights,
-        morph_generation,
-        skeleton,
-        material,
-        cast_shadow,
-        receive_shadow,
-        pickable,
-        frustum_culled,
-        lightmap,
-        ..
-    } = a;
-    *node == b.node
-        && Arc::ptr_eq(base_mesh, &b.base_mesh)
-        && Arc::ptr_eq(joints, &b.joints)
-        && Arc::ptr_eq(weights, &b.weights)
-        && Arc::ptr_eq(morph_targets, &b.morph_targets)
-        && *morph_weights == b.morph_weights
-        && *morph_generation == b.morph_generation
-        && *skeleton == b.skeleton
-        && *material == b.material
-        && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
-            == [
-                b.pickable,
-                b.cast_shadow,
-                b.receive_shadow,
-                b.frustum_culled,
-            ]
-        && *lightmap == b.lightmap
-}
-
-fn same_vat_source(a: &VatSource, b: &VatSource) -> bool {
-    match (a, b) {
-        (
-            VatSource::Video {
-                video,
-                time,
-                frequency_cutoff,
-            },
-            VatSource::Video {
-                video: other,
-                time: other_time,
-                frequency_cutoff: other_cutoff,
-            },
-        ) => {
-            Arc::ptr_eq(video, other)
-                && time.to_bits() == other_time.to_bits()
-                && frequency_cutoff.to_bits() == other_cutoff.to_bits()
-        }
-        (VatSource::Texture { .. }, VatSource::Texture { .. }) => a == b,
-        _ => false,
-    }
-}
-
-fn same_vat(a: &VatMeshEntry, b: &VatMeshEntry) -> bool {
-    let VatMeshEntry {
-        node,
-        source,
-        subdivision,
-        material,
-        double_sided,
-        pickable,
-        cast_shadow,
-        receive_shadow,
-        frustum_culled,
-        outlined,
-        lightmap,
-        lightmap_uvs,
-        ..
-    } = a;
-    *node == b.node
-        && same_vat_source(source, &b.source)
-        && *subdivision == b.subdivision
-        && *material == b.material
-        && [
-            *double_sided,
-            *pickable,
-            *cast_shadow,
-            *receive_shadow,
-            *frustum_culled,
-            *outlined,
-        ] == [
-            b.double_sided,
-            b.pickable,
-            b.cast_shadow,
-            b.receive_shadow,
-            b.frustum_culled,
-            b.outlined,
-        ]
-        && *lightmap == b.lightmap
-        && Arc::ptr_eq(lightmap_uvs, &b.lightmap_uvs)
-}
-
-fn same_lod(a: &LodEntry, b: &LodEntry) -> bool {
-    let LodEntry {
-        node,
-        levels,
-        material,
-        hysteresis,
-        cast_shadow,
-        receive_shadow,
-        pickable,
-        frustum_culled,
-        ..
-    } = a;
-    *node == b.node
-        && levels.len() == b.levels.len()
-        && levels.iter().zip(&b.levels).all(|(a, b)| {
-            a.min_distance.to_bits() == b.min_distance.to_bits()
-                && same_geometry(&a.geometry, &b.geometry)
-        })
-        && *material == b.material
-        && hysteresis.to_bits() == b.hysteresis.to_bits()
-        && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
-            == [
-                b.pickable,
-                b.cast_shadow,
-                b.receive_shadow,
-                b.frustum_culled,
-            ]
-}
-
 /// Settings of an `InstancedMesh` or one geometry of a `BatchedMesh`; its instance data counts
 /// by `version`.
 #[derive(Clone, Debug, PartialEq)]
 struct InstancesKey {
     node: NodeId,
     version: u64,
-    geometry: Option<GeometryIdentity>,
+    geometry: GeometryIdentity,
     material: StandardMaterial,
     flags: [bool; 4],
+}
+
+impl InstancesKey {
+    fn new(node: NodeId, draw: InstanceDraw<'_>) -> Self {
+        let InstanceDraw {
+            geometry,
+            material,
+            flags,
+            version,
+        } = draw;
+        Self {
+            node,
+            version,
+            geometry: identity(geometry),
+            material,
+            flags,
+        }
+    }
 }
 
 /// Settings of a render target; what it shows of the main scene is compared with the scene.
@@ -231,16 +81,76 @@ struct TargetKey {
     revision: u32,
 }
 
-/// Keeps `kept` equal to `current`, cloning only the entries that differ; returns whether any
+/// How [`sync_entries`] compares an entry with its kept copy and updates the copy.
+trait Kept: Clone {
+    fn same(&self, other: &Self) -> bool;
+    /// Makes `self` equal to `other`; entries that animate every frame reuse their buffers.
+    fn copy(&mut self, other: &Self) {
+        *self = other.clone();
+    }
+}
+
+macro_rules! kept_by_value {
+    ($($entry:ty),*) => {$(
+        impl Kept for $entry {
+            fn same(&self, other: &Self) -> bool {
+                self == other
+            }
+        }
+    )*};
+}
+
+kept_by_value!(SpriteEntry, ReflectorEntry, WaterEntry);
+
+impl Kept for RibbonCurve {
+    fn same(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn copy(&mut self, other: &Self) {
+        self.copy_from(other);
+    }
+}
+
+impl Kept for MeshEntry {
+    fn same(&self, other: &Self) -> bool {
+        self.draws_like(other)
+    }
+    fn copy(&mut self, other: &Self) {
+        self.copy_from(other);
+    }
+}
+
+impl Kept for SkinnedMeshEntry {
+    fn same(&self, other: &Self) -> bool {
+        self.draws_like(other)
+    }
+    fn copy(&mut self, other: &Self) {
+        self.copy_from(other);
+    }
+}
+
+impl Kept for VatMeshEntry {
+    fn same(&self, other: &Self) -> bool {
+        self.draws_like(other)
+    }
+}
+
+impl Kept for LodEntry {
+    fn same(&self, other: &Self) -> bool {
+        self.draws_like(other)
+    }
+}
+
+/// Keeps `kept` equal to `current`, copying only the entries that differ; returns whether any
 /// did.
-fn sync_entries<T: Clone>(kept: &mut Vec<T>, current: &[T], same: fn(&T, &T) -> bool) -> bool {
+fn sync_entries<T: Kept>(kept: &mut Vec<T>, current: &[T]) -> bool {
     let mut changed = kept.len() != current.len();
     kept.truncate(current.len());
     for (i, entry) in current.iter().enumerate() {
         match kept.get_mut(i) {
-            Some(old) if same(old, entry) => {}
+            Some(old) if old.same(entry) => {}
             Some(old) => {
-                *old = entry.clone();
+                old.copy(entry);
                 changed = true;
             }
             None => kept.push(entry.clone()),
@@ -282,12 +192,12 @@ pub(super) struct ContentWatch {
     skinned: Vec<SkinnedMeshEntry>,
     vats: Vec<VatMeshEntry>,
     lods: Vec<LodEntry>,
-    sprites: Vec<relic_core::SpriteEntry>,
-    reflectors: Vec<relic_core::ReflectorEntry>,
-    waters: Vec<relic_core::WaterEntry>,
-    ribbons: Vec<relic_core::RibbonCurve>,
-    lines: Vec<(NodeId, BlendMode, bool)>,
-    points: Vec<(NodeId, PointsMaterial)>,
+    sprites: Vec<SpriteEntry>,
+    reflectors: Vec<ReflectorEntry>,
+    waters: Vec<WaterEntry>,
+    ribbons: Vec<RibbonCurve>,
+    lines: Vec<LineEntry>,
+    points: Vec<PointsEntry>,
     instances: Vec<InstancesKey>,
     targets: Vec<TargetKey>,
     cube_cameras: Vec<(CubeCameraId, CubeCamera)>,
@@ -303,56 +213,30 @@ impl ContentWatch {
     pub(super) fn observe(&mut self, scene: &Scene) -> bool {
         self.observed += 1;
         let mut changed = false;
-        changed |= sync_entries(&mut self.meshes, scene.meshes(), same_mesh);
-        changed |= sync_entries(&mut self.skinned, scene.skinned_meshes(), same_skinned);
-        changed |= sync_entries(&mut self.vats, scene.vat_meshes(), same_vat);
-        changed |= sync_entries(&mut self.lods, scene.lods(), same_lod);
-        changed |= sync_entries(&mut self.sprites, scene.sprites(), PartialEq::eq);
-        changed |= sync_entries(&mut self.reflectors, scene.reflectors(), PartialEq::eq);
-        changed |= sync_entries(&mut self.waters, scene.waters(), PartialEq::eq);
-        changed |= sync_entries(&mut self.ribbons, scene.ribbons(), PartialEq::eq);
+        changed |= sync_entries(&mut self.meshes, scene.meshes());
+        changed |= sync_entries(&mut self.skinned, scene.skinned_meshes());
+        changed |= sync_entries(&mut self.vats, scene.vat_meshes());
+        changed |= sync_entries(&mut self.lods, scene.lods());
+        changed |= sync_entries(&mut self.sprites, scene.sprites());
+        changed |= sync_entries(&mut self.reflectors, scene.reflectors());
+        changed |= sync_entries(&mut self.waters, scene.waters());
+        changed |= sync_entries(&mut self.ribbons, scene.ribbons());
         changed |= sync_keys(
             &mut self.lines,
-            scene
-                .lines()
-                .iter()
-                .map(|l| (l.node, l.blend_mode, l.depth_write)),
+            scene.lines().iter().map(LineEntry::draw_settings),
         );
         changed |= sync_keys(
             &mut self.points,
-            scene.points().iter().map(|p| (p.node, p.material)),
+            scene.points().iter().map(PointsEntry::draw_settings),
         );
-        let instanced = scene.instanced_meshes().iter().map(|e| {
-            let m = &e.mesh;
-            InstancesKey {
-                node: e.node,
-                version: m.version(),
-                geometry: Some(identity(m.geometry())),
-                material: m.material,
-                flags: [
-                    m.pickable,
-                    m.cast_shadow,
-                    m.receive_shadow,
-                    m.frustum_culled,
-                ],
-            }
-        });
+        let instanced = scene
+            .instanced_meshes()
+            .iter()
+            .map(|e| InstancesKey::new(e.node, e.mesh.draw_settings()));
         let batched = scene.batched_meshes().iter().flat_map(|e| {
-            let m = &e.mesh;
-            (0..m.geometry_count() as u32)
-                .filter_map(|id| m.part(id))
-                .map(move |part| InstancesKey {
-                    node: e.node,
-                    version: part.version(),
-                    geometry: Some(identity(part.geometry())),
-                    material: m.material,
-                    flags: [
-                        m.pickable,
-                        m.cast_shadow,
-                        m.receive_shadow,
-                        m.frustum_culled,
-                    ],
-                })
+            e.mesh
+                .draw_settings()
+                .map(move |part| InstancesKey::new(e.node, part))
         });
         changed |= sync_keys(&mut self.instances, instanced.chain(batched));
         changed |= sync_keys(
@@ -421,7 +305,8 @@ fn placements(scene: &Scene) -> impl Iterator<Item = (NodeId, Mat4, bool)> + '_ 
 mod tests {
     use glam::Vec3;
     use relic_core::{
-        BoxGeometry, InstancedMesh, LineSegments, Mesh, Points, Sprite, StandardMaterial, Texture2D,
+        BoxGeometry, InstancedMesh, LineSegments, Mesh, Points, PointsMaterial, Sprite,
+        StandardMaterial, Texture2D,
     };
 
     use super::*;
@@ -519,16 +404,35 @@ mod tests {
     }
 
     #[test]
-    fn shared_buffers_count_by_identity_and_shapes_by_value() {
-        let data = Arc::new(relic_core::sphere_mesh(1.0, 6, 8));
-        let shared = Geometry::from_shared(Arc::clone(&data));
-        assert!(same_geometry(&shared, &Geometry::from_shared(data)));
-        assert!(!same_geometry(
-            &shared,
-            &Geometry::custom(relic_core::sphere_mesh(1.0, 6, 8))
+    fn entries_that_animate_every_frame_are_kept_without_allocating() {
+        let mut scene = Scene::new();
+        let mesh = scene.add_mesh(Mesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::default(),
         ));
-        let small = BoxGeometry::new(1.0, 1.0, 1.0);
-        assert!(same_geometry(&small, &small.clone()));
-        assert!(!same_geometry(&small, &BoxGeometry::new(2.0, 1.0, 1.0)));
+        let ring = |t: f32| {
+            let points = (0..32).map(|k| Vec3::new(k as f32, t, 0.0)).collect();
+            RibbonCurve::polyline(points, true, 0.05, [1.0; 3], 1.0)
+        };
+        let mut watch = ContentWatch::default();
+        let mut buffers = None;
+        for frame in 0..4 {
+            let t = frame as f32;
+            if let Some(entry) = scene.mesh_mut(mesh) {
+                entry.morph_weights = vec![t, t];
+            }
+            scene.clear_ribbons();
+            scene.add_ribbon(ring(t));
+            assert_eq!(watch.observe(&scene), frame > 0, "frame {frame}");
+            let RibbonCurve::Polyline { points, .. } = &watch.ribbons[0] else {
+                panic!("a polyline is kept");
+            };
+            let now = (watch.meshes[0].morph_weights.as_ptr(), points.as_ptr());
+            assert_eq!(
+                *buffers.get_or_insert(now),
+                now,
+                "frame {frame} reallocated"
+            );
+        }
     }
 }

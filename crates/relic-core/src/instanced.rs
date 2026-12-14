@@ -774,5 +774,8 @@ impl InstanceBvh {
     }
 }
 
+mod draw;
+pub use draw::InstanceDraw;
+
 #[cfg(test)]
 mod tests;

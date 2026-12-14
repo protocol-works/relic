@@ -7,8 +7,8 @@
 //! renderer's content watch.
 
 use relic_core::{
-    AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, RectAreaLight, Scene,
-    SpotLight,
+    AmbientLight, DirectionalLight, EnvironmentConfig, Fog, HemisphereLight, PointLight,
+    RectAreaLight, Scene, SpotLight,
 };
 
 use super::{
@@ -101,8 +101,8 @@ pub(super) struct SceneWatch {
     background: [u32; 3],
     environment_intensity: u32,
     box_bevel: u32,
-    /// Map content id and the bits of the scalar fields of [`Scene::environment`].
-    environment: Option<(u64, [u32; 4], bool)>,
+    /// [`Scene::environment`], compared by `EnvironmentConfig::draws_like`.
+    environment: Option<EnvironmentConfig>,
     /// Content id and intensity of [`Scene::irradiance_volume`].
     irradiance: Option<(u64, u32)>,
     ambient: Option<AmbientLight>,
@@ -150,19 +150,6 @@ impl SceneWatch {
             .map(|entry| entry.morph_generation)
             .chain(scene.skinned_meshes().iter().map(|e| e.morph_generation))
             .fold(0_u64, fold);
-        let environment = scene.environment.as_ref().map(|env| {
-            let scalars = [
-                env.intensity,
-                env.rotation_yaw,
-                env.background_blur,
-                env.background_intensity,
-            ];
-            (
-                env.map.content_id(),
-                scalars.map(f32::to_bits),
-                env.render_skybox,
-            )
-        });
         let irradiance = scene
             .irradiance_volume
             .as_ref()
@@ -176,7 +163,14 @@ impl SceneWatch {
             scene.environment_intensity.to_bits(),
         );
         changed |= update(&mut self.box_bevel, scene.box_bevel.to_bits());
-        changed |= update(&mut self.environment, environment);
+        changed |= match (&mut self.environment, &scene.environment) {
+            (Some(kept), Some(env)) if kept.draws_like(env) => false,
+            (None, None) => false,
+            (kept, env) => {
+                kept.clone_from(env);
+                true
+            }
+        };
         changed |= update(&mut self.irradiance, irradiance);
         changed |= update(&mut self.ambient, Some(scene.ambient_light));
         changed |= update(&mut self.hemisphere, scene.hemisphere_light);

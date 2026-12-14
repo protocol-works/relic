@@ -1932,10 +1932,16 @@ mod tests {
         scene.upsert_lines("wire", wire());
         scene.upsert_points("cloud", cloud());
         assert_eq!(scene.primitives_revision(), settled, "identical re-upserts");
-        scene.upsert_lines("wire", LineSegments::new(&[[Vec3::ZERO, Vec3::Y]], [1.0; 4]));
+        scene.upsert_lines(
+            "wire",
+            LineSegments::new(&[[Vec3::ZERO, Vec3::Y]], [1.0; 4]),
+        );
         let after_lines = scene.primitives_revision();
         assert_ne!(after_lines, settled, "different lines");
-        scene.upsert_points("cloud", Points::new(vec![Vec3::Z], PointsMaterial::default()));
+        scene.upsert_points(
+            "cloud",
+            Points::new(vec![Vec3::Z], PointsMaterial::default()),
+        );
         assert_ne!(scene.primitives_revision(), after_lines, "different points");
     }
 }
