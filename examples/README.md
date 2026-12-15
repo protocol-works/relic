@@ -46,6 +46,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `baked-light` | One room under its runtime lights, or lit only by a lightmap and irradiance volume baked from them on demand | Runtime or baked lighting, baked bounces, fog and dust, probe-lit haze, moving sphere |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
 | `fine-detail` | Cables thinner than a pixel, an alpha-cut chain-link fence, grass blades and polished beads | Anti-aliasing (off, FXAA, SMAA, TAA), turntable |
+| `surface-detail` | A stone floor beside a brick wall from tiling textures, with a grain detail map and parallax occlusion | Detail map on / off and strength, parallax on / off and depth |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.
@@ -105,12 +106,15 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fi
 
 cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png
 cargo run -p relic-example-demo -- --scene studio --snap target/demo-postfx.png --contact-shadows --ssr --smaa --bokeh 9
+cargo run -p relic-example-demo --release -- --scene fine-detail --upscale 0.5 --snap target/fine-detail-upscaled.png
 ```
 
 `demo` turns on the opt-in post-processing stages with `--contact-shadows`, `--ssr`, `--smaa`,
 `--taa`, `--film-grain`, `--vignette` and `--bokeh FOCUS_DISTANCE` (the focus distance in world
-units). With TAA on, `--snap` renders the whole jitter sequence before it reads back, so the
-capture is the converged image.
+units). `--upscale RENDER_SCALE` (`0.25` to `1`) turns on TAA and renders at that fraction of the
+window or snapshot size, reconstructing the full size with temporal upscaling. With TAA on,
+`--snap` renders the whole jitter sequence before it reads back, so the capture is the converged
+image.
 
 On `rune-embed`, `--ui-snap` captures the whole window (HUD and 3D) and `--snap` only the 3D
 viewport. On `minimal_view` and any plain `App::with_relic()` binary, `--snap` is Rune's own

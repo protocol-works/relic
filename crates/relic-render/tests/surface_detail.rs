@@ -203,6 +203,54 @@ fn an_srgb_flagged_detail_texture_reads_its_bytes_as_data() {
     );
 }
 
+/// A few millimetres of floor seen from just above it: a pixel spans very little UV and very
+/// little surface, which once fell under a fixed threshold and dropped the normal map.
+fn close_up_camera() -> Camera {
+    OrthographicCamera::new(0.004, 0.004, 0.01, 1.0).look_at_with_up(
+        Vec3::new(-0.5, 0.05, 0.0),
+        Vec3::new(-0.5, 0.0, 0.0),
+        Vec3::NEG_Z,
+    )
+}
+
+#[test]
+fn normal_and_detail_maps_keep_their_relief_up_close() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let mut scene = scene();
+    let camera = close_up_camera();
+    let mapped = textured(&mut scene);
+    let mut flat = mapped;
+    flat.normal_map = None;
+    let centre = |frame: &[u8]| brightness(frame, W / 2, H / 2);
+
+    let flat_frame = floor(&gpu, &mut renderer, &mut scene, flat, &camera);
+    let mapped_frame = floor(&gpu, &mut renderer, &mut scene, mapped, &camera);
+    assert!(centre(&flat_frame) > 30, "the floor is lit up close");
+    assert!(
+        centre(&mapped_frame).abs_diff(centre(&flat_frame)) > 12,
+        "the normal map tilts the shading up close: {} vs flat {}",
+        centre(&mapped_frame),
+        centre(&flat_frame),
+    );
+
+    // The detail normal goes through the same tangent frame.
+    let tilted = DetailMap::new(detail_texture(&mut scene, [DETAIL_NEUTRAL, 230, 128, 255]));
+    let detailed = floor(
+        &gpu,
+        &mut renderer,
+        &mut scene,
+        flat.with_detail_map(tilted),
+        &camera,
+    );
+    assert!(
+        centre(&detailed).abs_diff(centre(&flat_frame)) > 12,
+        "the detail normal tilts the shading up close: {} vs flat {}",
+        centre(&detailed),
+        centre(&flat_frame),
+    );
+}
+
 #[test]
 fn detail_changes_the_floor_only_where_its_mask_lets_it() {
     let Some(gpu) = gpu() else { return };

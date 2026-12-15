@@ -130,6 +130,64 @@ impl QualitySettings {
     }
 }
 
+/// Temporal anti-aliasing as the quality pane sets it. Upscaling is a way of running TAA, so
+/// it cannot be on while TAA is off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TemporalAa {
+    /// Whatever the scene asks for.
+    #[default]
+    Off,
+    /// TAA at the render scale, stretched to the viewport like any other frame.
+    Native,
+    /// TAA reconstructing the viewport's full size from the render scale.
+    Upscaled,
+}
+
+impl TemporalAa {
+    pub(crate) const fn taa(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub(crate) const fn upscaling(self) -> bool {
+        matches!(self, Self::Upscaled)
+    }
+
+    /// The pane's TAA switch: on at native resolution, or off, taking upscaling with it.
+    #[must_use]
+    pub(crate) const fn toggle_taa(self) -> Self {
+        match self {
+            Self::Off => Self::Native,
+            Self::Native | Self::Upscaled => Self::Off,
+        }
+    }
+
+    /// The pane's upscaling switch: on turns TAA on too, off leaves TAA on at native resolution.
+    #[must_use]
+    pub(crate) const fn toggle_upscaling(self) -> Self {
+        match self {
+            Self::Off | Self::Native => Self::Upscaled,
+            Self::Upscaled => Self::Native,
+        }
+    }
+
+    /// `cfg` anti-aliased as this asks: the scene's own TAA settings if it has TAA on, the
+    /// defaults otherwise. FXAA and SMAA go off, since TAA already smooths the edges and either
+    /// would only soften its image. `Off` leaves `cfg` alone.
+    fn apply(self, cfg: PostProcessConfig) -> PostProcessConfig {
+        if !self.taa() {
+            return cfg;
+        }
+        let taa = if cfg.taa.enabled {
+            cfg.taa
+        } else {
+            TaaConfig::new()
+        };
+        cfg.with_fxaa(false)
+            .with_smaa(SmaaConfig::new().with_enabled(false))
+            .with_taa(taa.with_upscaling(self.upscaling()))
+    }
+}
+
 /// Finishing effects the quality pane adds on top of whatever a scene asks for: an effect
 /// draws when the scene or the pane has it on. They are a look rather than a cost, so presets
 /// and automatic tuning leave them alone.
@@ -373,6 +431,9 @@ pub(crate) struct Quality {
     tuner: AutoTune,
     /// Film grain and vignette, switched from the quality pane.
     pub(crate) look: FilmLook,
+    /// TAA and temporal upscaling, switched from the quality pane. Presets and automatic
+    /// tuning only move the render scale, so both stay as set across them.
+    pub(crate) temporal: TemporalAa,
 }
 
 impl Default for Quality {
@@ -391,6 +452,7 @@ impl Quality {
             profile: None,
             tuner: AutoTune { seen: 0, slow: 0 },
             look: FilmLook::off(),
+            temporal: TemporalAa::Off,
         }
     }
 
@@ -410,11 +472,12 @@ impl Quality {
         &self.settings
     }
 
-    /// `scene`'s post-processing as it is drawn: the effects the settings switch off removed
-    /// and the film look added. `None` while post-processing is off, which drops the look too.
+    /// `scene`'s post-processing as it is drawn: the effects the settings switch off removed,
+    /// TAA (and upscaling) and the film look added. `None` while post-processing is off, which
+    /// drops both too.
     pub(crate) fn postfx(&self, scene: Option<PostProcessConfig>) -> Option<PostProcessConfig> {
         let cfg = self.settings.mask_postfx(scene)?;
-        Some(self.look.apply(cfg))
+        Some(self.look.apply(self.temporal.apply(cfg)))
     }
 
     pub(crate) const fn profile(&self) -> Option<&DeviceProfile> {
@@ -586,6 +649,62 @@ mod tests {
         );
         assert!(high.msaa && !low.msaa);
         assert_eq!(QualityPreset::Low.lower(), None);
+    }
+
+    #[test]
+    fn upscaling_needs_taa_so_the_switches_move_together() {
+        use TemporalAa::{Native, Off, Upscaled};
+        assert_eq!(Off.toggle_taa(), Native);
+        assert_eq!(Native.toggle_taa(), Off);
+        assert_eq!(
+            Upscaled.toggle_taa(),
+            Off,
+            "TAA off takes upscaling with it"
+        );
+        assert_eq!(
+            Off.toggle_upscaling(),
+            Upscaled,
+            "upscaling on turns TAA on"
+        );
+        assert_eq!(Native.toggle_upscaling(), Upscaled);
+        assert_eq!(
+            Upscaled.toggle_upscaling(),
+            Native,
+            "TAA stays on at native size"
+        );
+    }
+
+    #[test]
+    fn pane_taa_keeps_a_scenes_own_settings_and_drops_edge_filters() {
+        let tuned = TaaConfig::new().with_samples(8).with_feedback(0.8);
+        let scene = PostProcessConfig::new()
+            .with_smaa(SmaaConfig::new())
+            .with_taa(tuned);
+        let drawn = |temporal, scene| {
+            let mut quality = Quality::fixed(QualityPreset::Low);
+            quality.temporal = temporal;
+            quality.postfx(Some(scene)).expect("post-processing is on")
+        };
+
+        let upscaled = drawn(TemporalAa::Upscaled, scene);
+        assert_eq!(upscaled.taa, tuned.with_upscaling(true));
+        assert!(!upscaled.fxaa && !upscaled.smaa.enabled);
+        let native = drawn(TemporalAa::Native, scene);
+        assert_eq!(native.taa, tuned, "the scene's TAA, without upscaling");
+        assert!(!native.fxaa && !native.smaa.enabled);
+        let off = drawn(TemporalAa::Off, scene);
+        assert_eq!(
+            (off.taa, off.smaa, off.fxaa),
+            (scene.taa, scene.smaa, scene.fxaa),
+            "off leaves the scene's anti-aliasing alone"
+        );
+
+        let plain = drawn(TemporalAa::Native, PostProcessConfig::new());
+        assert_eq!(
+            plain.taa,
+            TaaConfig::new(),
+            "default TAA where the scene has none"
+        );
     }
 
     #[test]

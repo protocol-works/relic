@@ -49,15 +49,21 @@ impl Renderer {
             sprites.set_probe_light(device, queue, volume, tint_fog);
         }
 
+        // Constant-size points measure pixels of the image shown, which while TAA upscales the
+        // main view is the output, not the smaller target the scene renders into.
+        let point_viewport = match self.lit_frame.upscaled_output {
+            Some(output) if self.offscreen.pass.is_none() => output,
+            _ => self.viewport,
+        };
         if !self.point_instances.is_empty() {
             let points = self
                 .points
                 .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
             points.ensure_capacity(device, self.point_instances.len());
-            points.upload(queue, camera, self.viewport, fog, &self.point_instances);
+            points.upload(queue, camera, point_viewport, fog, &self.point_instances);
             points.set_probe_light(device, queue, volume, tint_fog);
         } else if let Some(points) = &mut self.points {
-            points.upload(queue, camera, self.viewport, fog, &[]);
+            points.upload(queue, camera, point_viewport, fog, &[]);
             points.set_probe_light(device, queue, volume, tint_fog);
         }
     }

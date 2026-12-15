@@ -9,11 +9,29 @@
 /// flow before any `discard` or per-instance branch.
 pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sample all 6 material textures and compute screen-space derivatives
     // unconditionally in uniform control flow BEFORE any discard or per-instance branch.
-    let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-    let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-    let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-    let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-    let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+    // `u.irr_fog.y` is the mip bias of material textures: negative while TAA upscales a frame
+    // rendered below the output size, so they keep the sharpness of the output resolution. The
+    // branch is on a uniform, so both arms stay in uniform control flow; without a bias the
+    // plain `textureSample` runs, which is measurably cheaper than a zero bias on some GPUs.
+    var albedo_sample: vec4<f32>;
+    var normal_sample: vec4<f32>;
+    var roughness_sample: vec4<f32>;
+    var emissive_sample: vec4<f32>;
+    var ao_sample: vec4<f32>;
+    let lod_bias = u.irr_fog.y;
+    if (lod_bias == 0.0) {
+        albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
+        normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
+        roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
+        emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
+        ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+    } else {
+        albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias);
+        normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias);
+        roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias);
+        emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias);
+        ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias);
+    }
     let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
@@ -39,12 +57,16 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let duv2 = dpdy(in.uv);
     let surface_n = normalize(in.world_normal) * select(-1.0, 1.0, front_facing);
     let surface_uv = parallax_uv(in.uv, in.world_pos, surface_n, dp1, dp2, duv1, duv2);
-    let albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, duv1, duv2);
-    let normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, duv1, duv2);
-    let roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, duv1, duv2);
-    let emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, duv1, duv2);
-    let ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, duv1, duv2);
-    let detail_sample = sample_detail(surface_uv, duv1, duv2);
+    // The mip bias (`u.irr_fog.y`) scales the gradients of every map read.
+    let lod_scale = exp2(u.irr_fog.y);
+    let gx = duv1 * lod_scale;
+    let gy = duv2 * lod_scale;
+    let albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy);
+    let normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy);
+    let roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy);
+    let emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy);
+    let ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy);
+    let detail_sample = sample_detail(surface_uv, gx, gy);
     let detail_mask = select(1.0, roughness_sample.a, surface_detail.detail.z > 0.5);"#;
 
 /// The albedo with the detail albedo multiplied in.
@@ -127,8 +149,11 @@ fn perturb_normal_detailed(
     normal_scale: f32,
     detail: vec3<f32>,
 ) -> vec3<f32> {
+    // The thresholds are relative to the derivatives' own size: up close a pixel spans
+    // little UV and little surface, which is not a degenerate mapping.
+    let duv_len2 = dot(duv1, duv1) + dot(duv2, duv2);
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
-    if abs(det) <= 1e-10 {
+    if abs(det) <= 1e-6 * duv_len2 {
         return geom_n;
     }
     let sign_det = select(-1.0, 1.0, det >= 0.0);
@@ -138,7 +163,8 @@ fn perturb_normal_detailed(
     let b_ortho = pv - geom_n * dot(geom_n, pv);
     let t_len2 = dot(t_ortho, t_ortho);
     let b_len2 = dot(b_ortho, b_ortho);
-    if t_len2 <= 1e-10 || b_len2 <= 1e-10 {
+    let frame_len2 = (dot(dp1, dp1) + dot(dp2, dp2)) * duv_len2;
+    if t_len2 <= 1e-8 * frame_len2 || b_len2 <= 1e-8 * frame_len2 {
         return geom_n;
     }
     let t = t_ortho * inverseSqrt(t_len2);
@@ -172,9 +198,11 @@ fn parallax_steps(cos_view: f32) -> u32 {
     return clamp(u32(steps), 1u, MAX_PARALLAX_STEPS);
 }
 
-// Depth below the surface of the height in the normal map's alpha at `uv`.
+// Depth below the surface of the height in the normal map's alpha at `uv`, read at the same
+// mip bias (`u.irr_fog.y`) as the other maps.
 fn parallax_depth(uv: vec2<f32>, duv1: vec2<f32>, duv2: vec2<f32>) -> f32 {
-    return 1.0 - textureSampleGrad(normal_tex, mat_sampler, uv, duv1, duv2).a;
+    let lod_scale = exp2(u.irr_fog.y);
+    return 1.0 - textureSampleGrad(normal_tex, mat_sampler, uv, duv1 * lod_scale, duv2 * lod_scale).a;
 }
 
 // `relic_core::Parallax::trace`: the ray shifts the UV by `shift` from the surface to the
@@ -294,7 +322,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("the detail shader has no `{function}`"));
             let body = &source[start..];
             let body = &body[..body.find("\n}").unwrap_or(body.len())];
-            for implicit in ["textureSample(", "dpdx(", "dpdy(", "fwidth("] {
+            for implicit in [
+                "textureSample(",
+                "textureSampleBias(",
+                "dpdx(",
+                "dpdy(",
+                "fwidth(",
+            ] {
                 assert!(
                     !body.contains(implicit),
                     "`{function}` uses `{implicit}`:\n{body}"
@@ -322,10 +356,12 @@ mod tests {
                 "emissive_tex",
                 "ao_tex",
             ] {
-                assert!(
-                    !detail.contains(&format!("textureSample({map}")),
-                    "the detail shader still reads `{map}` at the unshifted UV"
-                );
+                for implicit in ["textureSample(", "textureSampleBias("] {
+                    assert!(
+                        !detail.contains(&format!("{implicit}{map}")),
+                        "the detail shader still reads `{map}` at the unshifted UV"
+                    );
+                }
             }
         }
     }

@@ -38,6 +38,7 @@
 
 mod clouds;
 mod scatter;
+mod upscale;
 
 use std::error::Error;
 use std::f32::consts::TAU;
@@ -86,7 +87,7 @@ const BVH_SAMPLE_PASSES: usize = 25;
 #[path = "../bench_engine_scenes/deforming.rs"]
 mod deforming;
 use deforming::bench_deforming_meshes;
-#[path = "../shared/surface_detail_scene.rs"]
+#[path = "../../../../examples/scenes/src/feature/surface_detail/surfaces.rs"]
 mod surface_detail_scene;
 
 #[derive(Clone, Copy, Debug)]
@@ -1056,10 +1057,9 @@ fn bench_surface_detail(gpu: &GpuContext, target: &OffscreenTarget) -> Result<()
         ("11. Floor + wall close-up, plain materials       ", false),
         ("11b. Same with detail maps + parallax occlusion  ", true),
     ] {
-        let scene = surface_detail_scene::scene(surface_detail_scene::Layers {
-            detail: on,
-            parallax: on,
-        });
+        use surface_detail_scene::{Layers, SurfaceDetailScene};
+        let layers = if on { Layers::FULL } else { Layers::NONE };
+        let scene = SurfaceDetailScene::new(layers).scene;
         let ms = bench_scene_frame(gpu, target, &scene, &camera, true)?;
         println!(
             "{label}: median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
@@ -1163,6 +1163,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
             clouds::bench_taa_at_rest(&gpu, &target)?;
+            upscale::bench_temporal_upscaling(&gpu)?;
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",

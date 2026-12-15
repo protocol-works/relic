@@ -13,9 +13,11 @@ pub(super) struct StageCx<'a> {
     pub(super) device: &'a wgpu::Device,
     pub(super) queue: &'a wgpu::Queue,
     pub(super) camera: &'a Camera,
-    /// Full-resolution HDR scene size in pixels.
+    /// HDR scene size in pixels: the size every stage before the TAA resolve works at.
     pub(super) width: u32,
     pub(super) height: u32,
+    /// Size the TAA resolve writes: the HDR size, or the output size while TAA upscales.
+    pub(super) taa_output: (u32, u32),
     /// Whether [`Self::depth`] is a `4×` multisampled depth view.
     pub(super) msaa: bool,
     /// Scene `Depth32Float` view (`1×` or multisampled).
