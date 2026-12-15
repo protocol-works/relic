@@ -23,7 +23,12 @@ pub const PARALLAX_MIN_COS: f32 = 0.08;
 /// A finer texture tiled over a material's base maps, at its own scale, to hide how the base
 /// textures repeat at a distance and to add grain up close.
 ///
-/// Its texture packs both layers in one linear RGBA8 image (see [`crate::Texture2D::pack_detail_map`]):
+/// Its texture packs both layers in one RGBA8 image (see [`crate::Texture2D::pack_detail_map`]).
+/// The texels are data, not colour: the renderer reads the stored bytes whatever the texture's
+/// sRGB flag, so [`crate::Texture2D::from_rgba8`] (sRGB by default) and
+/// [`crate::Texture2D::from_linear_rgba8`] build the same detail map. Author the bytes directly
+/// rather than through a colour transform, with every channel's "no change" at
+/// [`DETAIL_NEUTRAL`] (`128`, which an sRGB decode would otherwise have read as about `0.22`):
 ///
 /// - **R:** detail albedo, a grey multiplied into the base albedo. [`DETAIL_NEUTRAL`] (mid-grey)
 ///   changes nothing; `255` doubles the albedo and `0` blackens it.

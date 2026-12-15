@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   map's alpha, marching more layers at grazing angles, refining the hit and fading out with
   distance. Silhouettes keep their shape and there is no self-shadowing.
 - `Texture2D::pack_detail_map` and `Texture2D::with_height_in_alpha` build the textures they read.
+- A detail texture is read as data whatever its sRGB flag, so a neutral one built with
+  `Texture2D::from_rgba8` (sRGB by default) leaves the material as it was instead of darkening
+  its albedo to about a third and tilting its normal. The renderer keeps a linear copy of such a
+  texture, uploaded once.
 - Materials without either draw exactly as before. Only those with one take a shader variant
   (`MeshPipelineKey::with_surface_detail`) that binds an extra `@group(2)`; the material layout
   every other pipeline uses is unchanged. Skinned and vertex-animated meshes ignore both.

@@ -2146,7 +2146,7 @@ impl Renderer {
                 sp.remove_mesh(mesh_id);
             }
         });
-        self.textures.map.retain(|_, t| fresh(t.last_used));
+        self.textures.evict(fresh);
         self.offscreen.evict(fresh, &mut self.textures);
         self.evict_vat_caches(frame);
         self.material_bgs.retain(|_, b| fresh(b.last_used));
