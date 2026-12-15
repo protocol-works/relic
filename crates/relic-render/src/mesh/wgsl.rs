@@ -2,10 +2,12 @@
 //! screen-space refractive transmission with volume absorption, split-sum IBL) + 16-tile 9-tap
 //! PCF CSM/point/spot shadow WGSL shader modules for [`super::InstancedMeshPass`] and
 //! [`crate::VatMeshPass`]. Area lights, anisotropy, and iridescence come from
-//! [`super::physical_wgsl`], and lightmaps from [`super::lightmap_wgsl`].
+//! [`super::physical_wgsl`], lightmaps from [`super::lightmap_wgsl`], and shadow-atlas reads
+//! from [`super::shadow_wgsl`].
 
 pub(crate) use super::lightmap_wgsl::LIGHTMAP_WGSL;
 pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
+pub(crate) use super::shadow_wgsl::SHADOW_SAMPLING_WGSL;
 use super::surface_detail_wgsl::{
     BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, BASE_SAMPLES_WGSL, DETAIL_ALBEDO_WGSL, DETAIL_NORMAL_WGSL,
     DETAIL_SAMPLES_WGSL, SURFACE_DETAIL_WGSL,
@@ -374,124 +376,7 @@ fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
-// Index the uniform array directly. A 16-way `switch` returning the 80-byte slot by value is
-// accepted everywhere but makes browser WebGPU (Tint -> MSL) shade shadowed fragments ~6x slower.
-fn get_shadow_slot(idx: u32) -> ShadowSlot {
-    return u.shadows[min(idx, 15u)];
-}
-
-fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f32 {
-    let shadow_count = u32(u.counts.y);
-    if slot_idx >= shadow_count {
-        return 1.0;
-    }
-    let slot = get_shadow_slot(slot_idx);
-    let tile_size = slot.atlas_rect_bias.z;
-    if tile_size <= 0.0 {
-        return 1.0;
-    }
-    let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
-    if clip.w <= 1e-6 {
-        return 1.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0
-        || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-    let tile_min = slot.atlas_rect_bias.xy;
-    let base_uv = tile_min + local_uv * tile_size;
-    let inv_atlas = 1.0 / max(u.counts.z, 1.0);
-    let half_texel = 0.5 * inv_atlas;
-    let uv_min = tile_min + vec2<f32>(half_texel);
-    let uv_max = tile_min + vec2<f32>(tile_size - half_texel);
-    let slope_bias = slot.atlas_rect_bias.w * (1.0 + 1.5 * (1.0 - ndotl));
-    let ref_depth = clamp(ndc.z - slope_bias, 0.0, 1.0);
-
-    var sum = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let tap_offset = vec2<f32>(f32(dx), f32(dy)) * inv_atlas;
-            let sample_uv = clamp(base_uv + tap_offset, uv_min, uv_max);
-            sum += textureSampleCompareLevel(shadow_atlas, shadow_sampler, sample_uv, ref_depth);
-        }
-    }
-    return sum * (1.0 / 9.0);
-}
-
-fn sample_shadow_pcf(
-    slot_idx: u32,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    light_dir: vec3<f32>,
-    normal_offset: f32,
-) -> f32 {
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
-    return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
-}
-
-fn sample_csm_shadow_pcf(
-    base_slot: u32,
-    cascade_count: u32,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    light_dir: vec3<f32>,
-    normal_offset: f32,
-) -> f32 {
-    let shadow_count = u32(u.counts.y);
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    for (var c: u32 = 0u; c < cascade_count; c = c + 1u) {
-        let slot_idx = base_slot + c;
-        if slot_idx >= shadow_count {
-            break;
-        }
-        let slot = get_shadow_slot(slot_idx);
-        if slot.atlas_rect_bias.z <= 0.0 {
-            continue;
-        }
-        let offset_scale = 1.0 + 0.5 * f32(c);
-        let offset_pos = world_pos + geom_n * (normal_offset * offset_scale * (1.0 - 0.5 * ndotl));
-        let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
-        if clip.w > 1e-6 {
-            let ndc = clip.xyz / clip.w;
-            let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if local_uv.x >= 0.02 && local_uv.x <= 0.98
-                && local_uv.y >= 0.02 && local_uv.y <= 0.98
-                && ndc.z >= 0.02 && ndc.z <= 0.98 {
-                return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
-            }
-        }
-    }
-    return 1.0;
-}
-
-fn select_point_cube_face(rel: vec3<f32>) -> u32 {
-    let a = abs(rel);
-    if a.x >= a.y && a.x >= a.z {
-        return select(1u, 0u, rel.x >= 0.0);
-    }
-    if a.y >= a.z {
-        return select(3u, 2u, rel.y >= 0.0);
-    }
-    return select(5u, 4u, rel.z >= 0.0);
-}
-
-fn sample_point_shadow_pcf(
-    base_slot: u32,
-    light_pos: vec3<f32>,
-    world_pos: vec3<f32>,
-    geom_n: vec3<f32>,
-    light_dir: vec3<f32>,
-    normal_offset: f32,
-) -> f32 {
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
-    let face = select_point_cube_face(offset_pos - light_pos);
-    return sample_shadow_slot_at(base_slot + face, offset_pos, ndotl);
-}
-
+/*SHADOW_SAMPLING*/
 fn perturb_normal(
     geom_n: vec3<f32>,
     dp1: vec3<f32>,
@@ -937,7 +822,8 @@ pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String
             .replace("/*ALBEDO*/", albedo)
             .replace("/*NORMAL*/", normal)
             .replace("/*CUTOUT*/", cutout)
-            .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL),
+            .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
+            .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
         light_loops_wgsl(MESH_LIGHT_BODY_WGSL),
         MESH_FRAGMENT_TAIL_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         lit_irradiance_volume_wgsl()
