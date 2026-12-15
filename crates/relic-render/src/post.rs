@@ -1007,19 +1007,12 @@ impl EffectComposer {
         self.release_disabled_lazy_stages();
     }
 
-    /// Resizes the HDR target, and the output with it, and invalidates cached optional
-    /// post-processing attachments in place when `(width, height)` (clamped to `>= 1`) changes.
-    /// Returns `true` if reallocated. [`Self::ensure_output_size`] sizes the HDR target for the
-    /// render scale instead.
+    /// Resizes for an output of `(width, height)` (clamped to `>= 1`) and invalidates cached
+    /// optional post-processing attachments in place when a size changes; returns `true` if it
+    /// reallocated. The same as [`Self::ensure_output_size`]: while TAA upscales, the HDR target
+    /// is the output scaled by [`Self::render_scale`].
     pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
-        self.targets_released = false;
-        let output = (width.max(1), height.max(1));
-        let output_changed = std::mem::replace(&mut self.output_size, output) != output;
-        if !self.hdr_target.ensure_size(device, width, height) && !output_changed {
-            return false;
-        }
-        self.invalidate_attachments(device);
-        true
+        self.ensure_output_size(device, width, height)
     }
 
     /// Releases screen-sized HDR, SSAO, Bloom, FXAA, outline, and opt-in stage textures down to a

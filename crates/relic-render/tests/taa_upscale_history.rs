@@ -6,7 +6,9 @@
 
 use relic_core::glam::Vec3;
 use relic_core::{BoxGeometry, Camera, Mesh, NodeId, PerspectiveCamera, Scene, StandardMaterial};
-use relic_render::{GpuContext, OffscreenTarget, PostProcessConfig, TaaConfig, TargetFormats};
+use relic_render::{
+    BloomConfig, GpuContext, OffscreenTarget, PostProcessConfig, TaaConfig, TargetFormats,
+};
 
 mod taa_support;
 
@@ -79,6 +81,58 @@ fn a_new_render_scale_or_output_size_restarts_the_history() {
 }
 
 /// Grey everywhere, with a few bright bars: a dark pixel anywhere is a hole.
+/// A host that calls the older `ensure_size` with the output size before every frame keeps the
+/// scaled scene target, so TAA converges instead of restarting each frame.
+#[test]
+fn ensure_size_every_frame_keeps_the_scaled_target_and_converges() {
+    let Some(gpu) = gpu() else { return };
+    let scene = wires();
+    let cam = camera();
+    let mut rig = scaled_rig(&gpu, W, H, 0.5);
+    let mut frames = 0;
+    loop {
+        rig.composer.ensure_size(&gpu.device, W, H);
+        rig.render(&scene, &cam, upscaled());
+        frames += 1;
+        assert_eq!(
+            rig.composer.width(),
+            W / 2,
+            "the scene renders at half size"
+        );
+        if !rig.composer.taa_settling() {
+            break;
+        }
+        assert!(frames < 70, "never converged");
+    }
+    assert_eq!(frames, 64, "one pass of the jitter sequence");
+}
+
+/// A new output size that rounds to the same internal size still resizes what runs at the
+/// output size, such as bloom: the result equals a fresh render at the new size.
+#[test]
+fn a_new_output_size_with_the_same_internal_size_resizes_the_output_stages() {
+    let Some(gpu) = gpu() else { return };
+    let scene = wires();
+    let cam = camera();
+    let bloom = BloomConfig {
+        threshold: 0.05,
+        ..BloomConfig::default()
+    }
+    .with_enabled(true);
+    let post = upscaled().with_bloom(bloom);
+    // 0.5 × 191 and 0.5 × 192 both round to 96.
+    let mut rig = scaled_rig(&gpu, W - 1, H, 0.5);
+    rig.converge(&scene, &cam, post);
+    assert_eq!(rig.composer.width(), W / 2);
+    rig.output = target(&gpu, W, H);
+    let (resized, _) = rig.converge(&scene, &cam, post);
+    assert_eq!(rig.composer.width(), W / 2, "the same internal size");
+    let (fresh, _) = scaled_rig(&gpu, W, H, 0.5).converge(&scene, &cam, post);
+    let error = resized.max_error(&fresh);
+    eprintln!("same internal size, new output: largest difference to a fresh render {error:.4}");
+    assert!(error < 0.02, "{error}");
+}
+
 fn grey_room() -> Scene {
     let mut scene = Scene::new().with_background(0x9a9a9a);
     for i in 0..5 {
