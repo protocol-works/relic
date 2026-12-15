@@ -470,11 +470,29 @@ fn perturb_normal(
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // CRITICAL PORTABILITY: sample all 6 material textures and compute derivatives unconditionally
     // in uniform control flow at the top of `fs_main`.
-    let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-    let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-    let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-    let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-    let ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+    // `u.irr_fog.y` is the mip bias of material textures: negative while TAA upscales a frame
+    // rendered below the output size, so they keep the sharpness of the output resolution. The
+    // branch is on a uniform, so both arms stay in uniform control flow; without a bias the
+    // plain `textureSample` runs, which is measurably cheaper than a zero bias on some GPUs.
+    var albedo_sample: vec4<f32>;
+    var normal_sample: vec4<f32>;
+    var roughness_sample: vec4<f32>;
+    var emissive_sample: vec4<f32>;
+    var ao_sample: vec4<f32>;
+    let lod_bias = u.irr_fog.y;
+    if (lod_bias == 0.0) {
+        albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
+        normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
+        roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
+        emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
+        ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+    } else {
+        albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias);
+        normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias);
+        roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias);
+        emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias);
+        ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias);
+    }
     let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);

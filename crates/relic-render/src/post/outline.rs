@@ -46,7 +46,11 @@ fn mask_at(px: vec2<i32>) -> bool {
 @fragment
 fn fs_outline_span(in: FsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.uv * u.params.xy);
-    let search_r = i32(clamp(u.params.z, 0.5, 8.0) + 0.6);
+    // The overlay's reach in mask pixels (`u.params.w` mask pixels per output pixel), plus one
+    // for its sub-pixel offset while upscaling.
+    let scale = clamp(u.params.w, 0.01, 1.0);
+    let reach = (clamp(u.params.z, 0.5, 8.0) + 0.6) * scale + 0.5 - 0.5 * scale;
+    let search_r = i32(reach + select(0.0, 1.0, scale < 1.0));
     var span = 0;
     if mask_at(px) {
         span = SPAN_BIAS;
@@ -71,7 +75,7 @@ fn fs_outline_span(in: FsOut) -> @location(0) vec4<f32> {
 pub(super) struct OutlineOverlayUniforms {
     /// `[r, g, b, occluded_opacity]`.
     pub(super) color_occluded: [f32; 4],
-    /// `[width, height, thickness_px, 0.0]`.
+    /// `[mask width, mask height, thickness_px, mask pixels per output pixel]`.
     pub(super) params: [f32; 4],
 }
 
@@ -303,6 +307,16 @@ impl EffectComposer {
         });
     }
 
+    /// Mask pixels per output pixel: below `1` while TAA upscales, since the mask is drawn at
+    /// the scene's size and the ring over the larger output.
+    fn outline_mask_per_output_pixel(&self) -> f32 {
+        if !self.taa_upscaling() {
+            return 1.0;
+        }
+        let (output_w, _) = self.output_size();
+        (self.hdr_target.width() as f32 / output_w.max(1) as f32).min(1.0)
+    }
+
     /// Draws the outline ring over `dst_view` from the stamped mask.
     pub(super) fn encode_outline_overlay(
         &mut self,
@@ -323,7 +337,7 @@ impl EffectComposer {
                 self.hdr_target.width().max(1) as f32,
                 self.hdr_target.height().max(1) as f32,
                 self.config.outline.thickness_px.clamp(0.5, 8.0),
-                0.0,
+                self.outline_mask_per_output_pixel(),
             ],
         };
         queue.write_buffer(&self.outline_uniform_buf, 0, bytemuck::bytes_of(&outline_u));

@@ -94,6 +94,9 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
                 splats.borrow_mut().skip();
             }
 
+            // Particles and cloth take the scene's jittered camera, so they land where the scene
+            // does while TAA (and upscaling) is on.
+            let draw_camera = frame.taa_jittered_camera(RELIC_SLOT, &camera, postfx);
             let queue_ref = frame.queue();
             let compute_ref = compute.borrow();
             let splats_ref = splats.borrow();
@@ -108,12 +111,12 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
                 postfx,
                 |renderer, pass| {
                     if is_tier4 {
-                        compute_ref.draw_into(queue_ref, renderer, pass, &camera, tier4_ref);
+                        compute_ref.draw_into(queue_ref, renderer, pass, &draw_camera, tier4_ref);
                     }
                     splats_ref.draw_into(renderer, pass);
                 },
                 |_, pass| {
-                    is_tier4 && compute_ref.draw_taa_mask(queue_ref, pass, &camera, tier4_ref)
+                    is_tier4 && compute_ref.draw_taa_mask(queue_ref, pass, &draw_camera, tier4_ref)
                 },
             ) {
                 state.render_stats = snapshot_from_gpu_stats(stats);

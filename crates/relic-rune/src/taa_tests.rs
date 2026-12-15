@@ -194,3 +194,72 @@ fn an_on_frame_slot_animates_while_taa_settles_then_rests() {
     }
     assert!(!render(&mut rt, &mut comp), "and rests");
 }
+
+/// App state of the jitter test: the scene drawn into [`SLOT`], and the cameras `on_frame` got
+/// back from [`RelicFrame::taa_jittered_camera`].
+struct Jittered {
+    scene: Scene,
+    camera: Camera,
+    with_taa: Vec<Camera>,
+}
+
+fn jittered_view(_: &Jittered, _: &mut Cx<Jittered>) -> El {
+    rune::effect(SLOT).size(96.0, 64.0)
+}
+
+#[test]
+fn on_frame_custom_draws_get_the_scenes_jittered_camera() {
+    let Some(gpu) = gpu() else { return };
+    let (scene, camera) = cube();
+    let state = Jittered {
+        scene,
+        camera,
+        with_taa: Vec::new(),
+    };
+    let config = RelicConfig::new().on_frame(|st: &mut Jittered, f| {
+        let jittered = f.taa_jittered_camera(SLOT, &st.camera, Some(taa()));
+        st.with_taa.push(jittered);
+        f.present_scene_with_reactive_draws(
+            SLOT,
+            &st.scene,
+            &st.camera,
+            Some(taa()),
+            |_, _| {},
+            |_, _| false,
+        );
+    });
+    let mut comp = RelicCompositor::with_config(config);
+    let mut rt = Runtime::new(state, jittered_view, (128.0, 96.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut ui = UiRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 128, 96);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format: OFFSCREEN_FORMAT,
+            size: (128, 96),
+            dt: 1.0 / 60.0,
+            update_ms: 0.0,
+            rt: &mut rt,
+            ui: &mut ui,
+        });
+        gpu.queue.submit(Some(encoder.finish()));
+    }
+    let st = &rt.state;
+    assert_eq!(st.with_taa.len(), 3, "on_frame ran every frame");
+    assert!(
+        st.with_taa.iter().all(|c| c.jitter != Vec2::ZERO),
+        "TAA jitters the camera"
+    );
+    assert_ne!(
+        st.with_taa[1].jitter, st.with_taa[2].jitter,
+        "a new sub-pixel offset every frame"
+    );
+}

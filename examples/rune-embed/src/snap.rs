@@ -118,6 +118,14 @@ pub(crate) fn run_headless_snap(
             viewport,
         );
 
+        // Particles and cloth take the scene's jittered camera, so they land where it does.
+        let draw_camera = match &mut composer {
+            Some(composer) => {
+                composer.ensure_output_size(&gpu.device, target.width(), target.height());
+                composer.taa_jittered_camera(&camera)
+            }
+            None => camera,
+        };
         if let Some(composer) = &mut composer {
             renderer.encode_with_composer_and_reactive_draws(
                 composer,
@@ -129,13 +137,13 @@ pub(crate) fn run_headless_snap(
                 &target,
                 |r, pass| {
                     if state.scene == SceneKind::Tier4Arena {
-                        compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
+                        compute.draw_into(&gpu.queue, r, pass, &draw_camera, &state.tier4);
                     }
                     splats.draw_into(r, pass);
                 },
                 |_, pass| {
                     state.scene == SceneKind::Tier4Arena
-                        && compute.draw_taa_mask(&gpu.queue, pass, &camera, &state.tier4)
+                        && compute.draw_taa_mask(&gpu.queue, pass, &draw_camera, &state.tier4)
                 },
             );
         } else {
@@ -148,7 +156,7 @@ pub(crate) fn run_headless_snap(
                 &target,
                 |r, pass| {
                     if state.scene == SceneKind::Tier4Arena {
-                        compute.draw_into(&gpu.queue, r, pass, &camera, &state.tier4);
+                        compute.draw_into(&gpu.queue, r, pass, &draw_camera, &state.tier4);
                     }
                     splats.draw_into(r, pass);
                 },

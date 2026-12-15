@@ -92,6 +92,43 @@ impl Frame {
         Self { width, rgb }
     }
 
+    /// Magnifies by `factor` on each axis with a clamp-to-edge bilinear filter, as a GPU
+    /// sampler stretching the image over a larger rectangle does.
+    pub(crate) fn bilinear_up(&self, factor: u32) -> Self {
+        let (w, h) = (self.width, self.rgb.len() as u32 / self.width);
+        let width = w * factor;
+        let height = h * factor;
+        let at = |x: i64, y: i64| {
+            let x = x.clamp(0, i64::from(w) - 1) as u32;
+            let y = y.clamp(0, i64::from(h) - 1) as u32;
+            self.rgb[(y * w + x) as usize]
+        };
+        let mut rgb = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / factor as f32 - 0.5;
+                let v = (y as f32 + 0.5) / factor as f32 - 0.5;
+                let (x0, y0) = (u.floor(), v.floor());
+                let (fx, fy) = (u - x0, v - y0);
+                let (x0, y0) = (x0 as i64, y0 as i64);
+                let mut p = [0.0; 3];
+                for (dx, dy, wgt) in [
+                    (0, 0, (1.0 - fx) * (1.0 - fy)),
+                    (1, 0, fx * (1.0 - fy)),
+                    (0, 1, (1.0 - fx) * fy),
+                    (1, 1, fx * fy),
+                ] {
+                    let c = at(x0 + dx, y0 + dy);
+                    for k in 0..3 {
+                        p[k] += c[k] * wgt;
+                    }
+                }
+                rgb.push(p);
+            }
+        }
+        Self { width, rgb }
+    }
+
     /// Mean absolute luma difference to `other`.
     pub(crate) fn error(&self, other: &Frame) -> f32 {
         let n = self.rgb.len() as u32;
