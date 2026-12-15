@@ -175,6 +175,12 @@ impl DemoWorld {
         self.postfx_config.ssao.enabled
     }
 
+    pub(crate) fn toggle_fxaa(&mut self) -> bool {
+        self.postfx_enabled = true;
+        self.postfx_config.fxaa = !self.postfx_config.fxaa;
+        self.postfx_config.fxaa
+    }
+
     pub(crate) fn cycle_tone_mapping(&mut self) -> ToneMapping {
         self.postfx_enabled = true;
         self.postfx_config.tone_mapping = next_tone_mapping(self.postfx_config.tone_mapping);

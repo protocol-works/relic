@@ -465,12 +465,6 @@ impl DemoWorld {
         }
     }
 
-    fn toggle_fxaa(&mut self) -> bool {
-        self.postfx_enabled = true;
-        self.postfx_config.fxaa = !self.postfx_config.fxaa;
-        self.postfx_config.fxaa
-    }
-
     fn step_exposure(&mut self, up: bool, fine: bool) -> f32 {
         self.postfx_enabled = true;
         let delta = if fine { 0.05 } else { 0.15 };
