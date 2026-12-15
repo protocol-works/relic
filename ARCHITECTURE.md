@@ -189,7 +189,15 @@ With `TaaConfig::upscale` and a render scale below `1` (`EffectComposer::set_ren
 
 | Internal (scaled) size | Output size |
 | --- | --- |
-| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, the reactive masks, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the selection outline's mask | The TAA resolve's output, history and restart backdrop; bloom; the composite (tone mapping, exposure, film grain, vignette); the selection outline's ring, a separate pass over the composite |
+| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, the reactive masks, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the selection outline's mask, bloom's pyramid (from half of it) | The TAA resolve's output, history and restart backdrop; the composite (tone mapping, exposure, film grain, vignette); the selection outline's ring, a separate pass over the composite |
+
+Bloom stays after the resolve, so it spreads the stable, anti-aliased image and a frame held at
+rest keeps its glow; before it, it would flicker with the jitter, and redraws at rest would
+change it. Its pyramid, though, keeps only the levels no larger than half the internal size,
+as when the scene renders at that size without upscaling. Its first level is filtered straight
+from the output, each texel the mean of the full pyramid's first-level texels it covers, and the
+composite weighs it as heavily as the levels left out and itself together, so bloom keeps its
+brightness and reach and only its tightest glow softens.
 
 Sizes given in pixels stay in output pixels: the outline ring measures its thickness in output
 pixels from the smaller mask, and constant-size points take the output's size as their viewport.

@@ -2,8 +2,9 @@
 //!
 //! While TAA upscales ([`super::TaaConfig::upscale`]) and the render scale is below `1`, the
 //! scene, its depth and every stage before the TAA resolve run at the scaled size of
-//! [`EffectComposer::hdr_target`]; the resolve writes the output size, and bloom, tone mapping
-//! and the composite run there. Otherwise everything runs at the output size and the render
+//! [`EffectComposer::hdr_target`]; the resolve writes the output size, and tone mapping and the
+//! composite run there. Bloom reads the resolve's output, but its pyramid starts at half the
+//! scaled size (`post/bloom.rs`). Otherwise everything runs at the output size and the render
 //! scale is ignored.
 
 use super::EffectComposer;
@@ -139,7 +140,18 @@ impl EffectComposer {
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
+    use relic_core::{
+        BoxGeometry, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry, Scene,
+        StandardMaterial,
+    };
+
     use super::scaled_extent;
+    use crate::post::{
+        BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer, LightShaftConfig,
+        PostProcessConfig, SsrConfig, TaaConfig,
+    };
+    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
     #[test]
     fn scaled_extents_round_and_never_vanish() {
@@ -147,5 +159,85 @@ mod tests {
         assert_eq!(scaled_extent(361, 0.5), 181);
         assert_eq!(scaled_extent(1, 0.25), 1);
         assert_eq!(scaled_extent(0, 1.0), 1);
+    }
+
+    /// Bytes of every post target but the TAA resolve's, after one frame of `scene` with
+    /// every stage on, into a `width × height` output rendered at `scale` of it.
+    fn post_bytes_beside_taa(
+        gpu: &GpuContext,
+        (width, height): (u32, u32),
+        scale: f32,
+        upscale: bool,
+    ) -> (u64, EffectComposer) {
+        let mut scene = Scene::new().with_directional_light(
+            DirectionalLight::new(Vec3::new(-1.0, 1.0, 0.5), 3.0).with_cast_shadow(true),
+        );
+        scene.add_mesh(Mesh::new(
+            PlaneGeometry::new(8.0, 8.0),
+            StandardMaterial::dielectric_hex(0x808080, 0.2),
+        ));
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(1.0, 1.0, 1.0),
+                StandardMaterial::emissive_hex(0xffffff, 4.0),
+            )
+            .with_xyz(0.0, 0.5, 0.0),
+        );
+        let camera = PerspectiveCamera::new(0.8, width as f32 / height as f32, 0.1, 30.0)
+            .look_at(Vec3::new(3.0, 2.0, 4.0), Vec3::ZERO)
+            .into_camera();
+        let post = PostProcessConfig::new()
+            .with_bloom(BloomConfig::default())
+            .with_contact_shadows(ContactShadowConfig::new())
+            .with_ssr(SsrConfig::new())
+            .with_light_shafts(LightShaftConfig::new())
+            .with_bokeh(BokehConfig::new())
+            .with_taa(TaaConfig::new().with_upscaling(upscale));
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let output = OffscreenTarget::new(&gpu.device, width, height, formats);
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        let mut composer = EffectComposer::with_config(&gpu.device, width, height, 4, post);
+        composer.set_render_scale(scale);
+        renderer.render_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &camera,
+            &output,
+        );
+        let taa = composer.lazy.taa.as_ref().map_or(0, |t| t.bytes());
+        (composer.estimated_post_attachment_bytes() - taa, composer)
+    }
+
+    #[test]
+    fn every_post_target_but_the_resolve_is_internal_sized_while_upscaling() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (output, internal) = ((384, 256), (192, 128));
+        let (upscaled, composer) = post_bytes_beside_taa(&gpu, output, 0.5, true);
+        assert!(composer.taa_upscaling());
+        assert_eq!((composer.width(), composer.height()), internal);
+        assert!(composer.has_ssao_attachments() && composer.has_bloom_attachments());
+        assert!(composer.has_light_shaft_attachments() && composer.has_bokeh_attachments());
+        assert!(composer.has_ssr_attachments() && composer.has_contact_shadow_attachments());
+        // The bloom pyramid starts at half the scene's size, not half the output's.
+        let bloom = composer
+            .attachments
+            .bloom
+            .as_ref()
+            .map(|b| &b.bloom_mips[0]);
+        assert_eq!(bloom.map(|m| (m.width, m.height)), Some((96, 64)));
+
+        // No more than the same stages rendering natively at the internal size hold.
+        let (native, _) = post_bytes_beside_taa(&gpu, internal, 1.0, false);
+        assert!(
+            upscaled <= native,
+            "upscaled {upscaled} bytes vs native at the internal size {native}"
+        );
     }
 }
