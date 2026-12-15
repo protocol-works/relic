@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MeshPipelineKey::surface_detail` are new public fields, so struct literals of those types
   must add them.
 
+### Fixed — Normal Maps Up Close
+
+- Normal maps, and detail normals, no longer switch off on surfaces close to the camera. The
+  check for a degenerate UV mapping used fixed thresholds that the tiny per-pixel steps up close
+  fell under, which left a flat band across the near part of a floor or wall.
+
 ### Added — Temporal Anti-Aliasing
 
 - `TaaConfig` (`PostProcessConfig::with_taa`), off by default: the scene is drawn with a
