@@ -122,7 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 50% stretch's). Highlights thinner than an input pixel keep their energy at rest, like a
   supersampled image and unlike native TAA, which dims them, so bloom around them is stronger
   than with native TAA.
-- `demo` takes `--upscale RENDER_SCALE`.
+- `demo` takes `--upscale RENDER_SCALE`, and the `rune-embed` quality pane has TAA and
+  upscaling switches that stay as set across presets and automatic tuning.
 
 ### Added — Directional Lightmaps
 

@@ -852,6 +852,49 @@ mod tests {
     }
 
     #[test]
+    fn the_taa_switches_replace_fxaa_and_outlive_presets() {
+        let mut rt = runtime((1408.0, 768.0));
+        click(&mut rt, "btn-settings");
+        click(&mut rt, "quality-low");
+        // (TAA, upscaling, FXAA) as drawn.
+        let aa = |rt: &Runtime<AppState>| {
+            let cfg = rt.state.active_postfx().expect("post-processing is on");
+            (cfg.taa.enabled, cfg.taa.upscales(), cfg.fxaa)
+        };
+        assert_eq!(
+            aa(&rt),
+            (false, false, true),
+            "Low stretches its half-size render"
+        );
+
+        click(&mut rt, "quality-taa");
+        assert_eq!(aa(&rt), (true, false, false), "TAA replaces FXAA");
+        click(&mut rt, "quality-upscaling");
+        assert_eq!(
+            aa(&rt),
+            (true, true, false),
+            "TAA reconstructs the full size"
+        );
+        // They are how the render scale is shown, not settings of a preset: the preset stays,
+        // and choosing another keeps them on at that preset's scale.
+        assert_eq!(rt.state.quality.label(), "Low");
+        click(&mut rt, "quality-balanced");
+        assert_eq!(aa(&rt), (true, true, false));
+        click(&mut rt, "quality-auto");
+        assert_eq!(aa(&rt), (true, true, false));
+
+        click(&mut rt, "quality-upscaling");
+        assert_eq!(aa(&rt), (true, false, false), "TAA stays on at native size");
+        click(&mut rt, "quality-upscaling");
+        click(&mut rt, "quality-taa");
+        assert_eq!(
+            aa(&rt),
+            (false, false, true),
+            "TAA off takes upscaling along"
+        );
+    }
+
+    #[test]
     fn a_tall_window_widens_the_lens_and_keeps_the_scene_out_of_its_fog() {
         let fov = |c: &Camera| match c.projection {
             Projection::Perspective { fov_y_rad, .. } => fov_y_rad,

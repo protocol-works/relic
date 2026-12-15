@@ -5,7 +5,9 @@
 use relic_example_scenes::format_particle_count;
 use relic_rune::prelude::*;
 
-use super::quality::{PARTICLE_CAPS, QualityMode, QualityPreset, QualitySettings, RENDER_SCALES};
+use super::quality::{
+    PARTICLE_CAPS, QualityMode, QualityPreset, QualitySettings, RENDER_SCALES, TemporalAa,
+};
 use super::{
     AppState, font_style, glass_shadow, occlude_3d, postfx_toggle_row, seg_pill, ui_color,
 };
@@ -34,9 +36,39 @@ fn setting_toggle(
     })
 }
 
+/// TAA and temporal upscaling framed as one group, upscaling indented under TAA since it is
+/// a way of running TAA (`"quality-temporal"`).
+fn temporal_group(postfx: bool, temporal: TemporalAa) -> El {
+    col()
+        .key("quality-temporal")
+        .w_full()
+        .gap(4.0)
+        .px(5.0)
+        .py(5.0)
+        .radius(10.0)
+        .fill(ui_color(0xffffff, 0.02))
+        .border(1.0, ui_color(0xffffff, 0.10))
+        .child(section_label("Temporal anti-aliasing"))
+        .child(postfx_toggle_row(
+            "quality-taa",
+            "TAA",
+            "Smooths edges and shimmer over frames",
+            postfx && temporal.taa(),
+            |s: &mut AppState| s.quality.temporal = s.quality.temporal.toggle_taa(),
+        ))
+        .child(row().w_full().pl(12.0).child(postfx_toggle_row(
+            "quality-upscaling",
+            "Upscaling",
+            "Rebuilds full size from the scale",
+            postfx && temporal.upscaling(),
+            |s: &mut AppState| s.quality.temporal = s.quality.temporal.toggle_upscaling(),
+        )))
+}
+
 /// The quality pane (`"settings-card"`).
 pub(crate) fn build_settings_card(s: &AppState) -> El {
     let q = *s.quality.settings();
+    let temporal = s.quality.temporal;
     let auto = s.quality.mode() == QualityMode::Auto;
     let device = s.quality.profile().map_or_else(
         || "Detecting the device…".to_string(),
@@ -123,6 +155,7 @@ pub(crate) fn build_settings_card(s: &AppState) -> El {
             .child(el().w_full().h(1.0).fill(ui_color(0xffffff, 0.10)))
             .child(section_label("Render scale"))
             .child(scales)
+            .child(temporal_group(q.postfx, temporal))
             .child(setting_toggle(
                 "quality-msaa",
                 "4× MSAA",
@@ -155,7 +188,7 @@ pub(crate) fn build_settings_card(s: &AppState) -> El {
                 "quality-fxaa",
                 "FXAA",
                 "Cheap edge smoothing after tone mapping",
-                q.postfx && q.fxaa,
+                q.postfx && q.fxaa && !temporal.taa(),
                 |q| &mut q.fxaa,
             ))
             .child(postfx_toggle_row(
