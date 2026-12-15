@@ -71,7 +71,7 @@ mod snap;
 mod snap_scenes;
 
 pub use hud::view;
-use hud::{HudLayout, HudPanel};
+use hud::{HudLayout, HudPanel, gpu_pass_rows, perf_stat_row};
 use quality::{DeviceProfile, Quality, QualityPreset, QualitySettings};
 use relic_config::build_relic_config;
 use snap::run_headless_snap;
@@ -270,6 +270,7 @@ pub struct AppState {
     feature_ui: feature_panel::PanelState,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
+    gpu_timings: Option<GpuTimings>,
     quality: Quality,
     panel: HudPanel,
 }
@@ -304,6 +305,7 @@ impl Default for AppState {
             feature_ui: feature_panel::PanelState::default(),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
+            gpu_timings: None,
             quality: Quality::default(),
             panel: HudPanel::default(),
         };
@@ -2442,24 +2444,6 @@ fn build_tier4_arena_card(s: &AppState) -> El {
     )
 }
 
-fn perf_stat_row(key: &str, label: &str, value: String) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .child(
-            text(label)
-                .font(font_style(10.0, 480.0))
-                .color(ui_color(0x98a1b2, 0.94))
-                .grow(1.0),
-        )
-        .child(
-            text(value)
-                .key(key)
-                .font(font_style(10.5, 620.0))
-                .color(ui_color(0xf5f7fa, 1.0)),
-        )
-}
-
 /// Toggleable obsidian-glass performance overlay (`"perf-overlay-card"`) below `"perf-status-pill"`.
 fn build_perf_overlay_card(s: &AppState) -> El {
     const SPARK_H: f32 = 20.0;
@@ -2602,7 +2586,8 @@ fn build_perf_overlay_card(s: &AppState) -> El {
                         "perf-caches",
                         "Cached Batches / Textures",
                         format!("{} / {}", rs.cached_batches, rs.cached_textures),
-                    )),
+                    ))
+                    .children(gpu_pass_rows(s)),
             ),
     )
 }

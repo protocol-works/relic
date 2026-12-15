@@ -13,7 +13,9 @@
 //!    Its 3-light variant is repeated with a ground mirror, a render target and a per-frame
 //!    reflection probe, to price each kind of offscreen view. Then a still cloud of a million
 //!    points and half a million line segments, and the `50,000`-mesh scatter, with FXAA and with
-//!    TAA at rest, to price TAA's per-frame change check.
+//!    TAA at rest, to price TAA's per-frame change check. Last, native TAA against temporal
+//!    upscaling; `--upscale-only` runs just those rows, and `--gpu-timings` adds each pass's
+//!    median GPU time under them.
 //! 3. **250,000 `PointsPass` Particle Cloud + PostFX (`2560×1440` 4× MSAA)**: `250,000` instanced
 //!    anti-aliased 3D soft-disc particles rendered into `4×` MSAA HDR + PostFX.
 //! 4. **WebGPU Compute (`1,048,576` `GpuParticleSystem` + `48×32` PBD `GpuSpringCloth`)**: both
@@ -61,9 +63,9 @@ use relic_physics::{
     ContactRefresh, DistanceJoint, HingeJoint, PhysicsShape, PhysicsWorld, RigidBody,
 };
 use relic_render::{
-    BloomConfig, EffectComposer, GpuContext, LightShaftConfig, OffscreenTarget, OutlineConfig,
-    PointInstance, PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort, SplatSortMode,
-    SsaoConfig, TaaConfig, TargetFormats,
+    BloomConfig, EffectComposer, GpuContext, GpuContextOptions, LightShaftConfig, OffscreenTarget,
+    OutlineConfig, PointInstance, PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort,
+    SplatSortMode, SsaoConfig, TaaConfig, TargetFormats,
 };
 #[cfg(feature = "compute")]
 use relic_render::{
@@ -1085,10 +1087,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         return bench_deforming_meshes(&gpu, &target);
     }
 
+    // `--gpu-timings` adds the median GPU time of each pass to the temporal upscaling rows.
+    let gpu_timings = std::env::args().any(|arg| arg == "--gpu-timings");
+    // `--upscale-only` runs just the temporal upscaling rows of benchmark 2.
+    let upscale_only = std::env::args().any(|arg| arg == "--upscale-only");
+    let options = GpuContextOptions::new().with_gpu_timings(gpu_timings);
     #[cfg(feature = "compute")]
-    let gpu_res = GpuContext::headless_compute();
-    #[cfg(not(feature = "compute"))]
-    let gpu_res = GpuContext::headless();
+    let options = options.with_compute(true);
+    let gpu_res = GpuContext::headless_with(options);
 
     let mut splat_report = None;
     match gpu_res {
@@ -1099,6 +1105,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "Adapter: {} ({:?}, {:?})",
                 info.name, info.backend, info.device_type
             );
+            if upscale_only {
+                return upscale::bench_temporal_upscaling(&gpu, gpu_timings);
+            }
             let target = OffscreenTarget::new(
                 &gpu.device,
                 RETINA_WIDTH,
@@ -1163,7 +1172,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
             clouds::bench_taa_at_rest(&gpu, &target)?;
-            upscale::bench_temporal_upscaling(&gpu)?;
+            upscale::bench_temporal_upscaling(&gpu, gpu_timings)?;
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",

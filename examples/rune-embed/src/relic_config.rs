@@ -22,6 +22,8 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
     let drawn_scene = Cell::new(None);
 
     RelicConfig::<AppState>::new()
+        // Optional: timestamp queries time each pass for the performance overlay (`F3`).
+        .features(GPU_TIMING_FEATURES)
         .on_release_gpu(move || {
             compute_release.borrow_mut().reset();
             splats_release.borrow_mut().reset();
@@ -94,6 +96,12 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
                 splats.borrow_mut().skip();
             }
 
+            // Per-pass GPU timings cost nothing until the performance overlay asks for them.
+            let (device, queue) = (frame.device(), frame.queue());
+            let slot = frame.pool_mut().viewport_mut(device, RELIC_SLOT);
+            slot.renderer_mut()
+                .set_gpu_timings(queue, state.show_perf_overlay);
+
             // Particles and cloth take the scene's jittered camera, so they land where the scene
             // does while TAA (and upscaling) is on.
             let draw_camera = frame.taa_jittered_camera(RELIC_SLOT, &camera, postfx);
@@ -121,5 +129,7 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             ) {
                 state.render_stats = snapshot_from_gpu_stats(stats);
             }
+            let slot = frame.pool_mut().viewport(RELIC_SLOT);
+            state.gpu_timings = slot.and_then(|v| v.renderer().gpu_timings()).cloned();
         })
 }
