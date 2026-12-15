@@ -102,35 +102,16 @@ fn setup(gpu: &GpuContext, composer: &EffectComposer) -> Option<(Scene, GpuParti
     Some((scene, particles))
 }
 
-/// Share of `shown`'s pixels that differ from the backdrop more than `0.03` where `fresh` shows
-/// no particle within `3` pixels: what trails behind the particles rather than their own
-/// (jitter-dependent) edges.
-fn trail_share(shown: &Frame, fresh: &Frame) -> f32 {
-    let backdrop = fresh.luma(0, 0);
-    let off = |f: &Frame, x: u32, y: u32| (f.luma(x, y) - backdrop).abs() > 0.03;
-    let mut trail = 0;
-    for y in 0..H {
-        for x in 0..W {
-            let near = (y.saturating_sub(3)..(y + 4).min(H))
-                .any(|v| (x.saturating_sub(3)..(x + 4).min(W)).any(|u| off(fresh, u, v)));
-            if off(shown, x, y) && !near {
-                trail += 1;
-            }
-        }
-    }
-    trail as f32 / (W * H) as f32
-}
-
 /// Mean and largest difference of each moving frame to a render of the same particles by a
 /// composer with no history, after `frames` steps, at render `scale` (upscaled below `1`).
-fn trail_errors(mark: bool, scale: f32) -> Option<(f32, f32, f32, f32)> {
+fn trail_errors(mark: bool, scale: f32) -> Option<(f32, f32)> {
     let gpu = gpu()?;
     let mut rig = ParticleRig::new(&gpu, scale);
     let (scene, mut particles) = setup(&gpu, &rig.composer)?;
     let cam = camera();
     let config = taa().with_taa(TaaConfig::new().with_samples(8).with_upscaling(scale < 1.0));
     rig.render(&scene, &cam, config, &particles, mark);
-    let (mut mean, mut max, mut trail, mut coarse) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut mean, mut max) = (0.0_f32, 0.0_f32);
     for frame in 1..=12 {
         let mut encoder = gpu
             .device
@@ -151,18 +132,16 @@ fn trail_errors(mark: bool, scale: f32) -> Option<(f32, f32, f32, f32)> {
         let fresh = ParticleRig::new(&gpu, scale).render(&scene, &cam, config, &particles, mark);
         mean = mean.max(shown.error(&fresh));
         max = max.max(shown.max_error(&fresh));
-        trail = trail.max(trail_share(&shown, &fresh));
-        coarse = coarse.max(shown.downsample(4).max_error(&fresh.downsample(4)));
     }
-    Some((mean, max, trail, coarse))
+    Some((mean, max))
 }
 
 #[test]
 fn marked_particles_leave_no_trail_under_taa() {
-    let Some((mean, max, _, _)) = trail_errors(true, 1.0) else {
+    let Some((mean, max)) = trail_errors(true, 1.0) else {
         return;
     };
-    let Some((unmarked_mean, unmarked_max, _, _)) = trail_errors(false, 1.0) else {
+    let Some((unmarked_mean, unmarked_max)) = trail_errors(false, 1.0) else {
         return;
     };
     eprintln!(
@@ -175,30 +154,99 @@ fn marked_particles_leave_no_trail_under_taa() {
     assert!(mean < 0.001 && max < 0.02, "marked: mean {mean}, max {max}");
 }
 
-/// The mask is drawn at the internal size while TAA upscales, and the resolve reads it at the
-/// internal pixel each output pixel is reconstructed from. The particles' edges depend on the
-/// frame's jitter, so this measures what lies away from them and a coarse comparison.
+/// Large, fast particles in the lower right quadrant, away from the output coordinates' share
+/// of an internal-size texture.
+fn setup_upscaled(
+    gpu: &GpuContext,
+    composer: &EffectComposer,
+) -> Option<(Scene, GpuParticleSystem)> {
+    let scene = Scene::new().with_background(0x303030);
+    let params = GpuParticleParams {
+        emitter_origin: Vec3::new(0.7, -0.45, 0.0),
+        emitter_radius: 0.35,
+        attractor_strength: 0.0,
+        curl_strength: 0.0,
+        drag: 0.0,
+        gravity: Vec3::new(40.0, 0.0, 0.0),
+        point_size: 0.22,
+        additive: false,
+        ..GpuParticleParams::new()
+    };
+    let particles = GpuParticleSystem::try_new(&gpu.device, composer.hdr_formats(), 24, params)?;
+    Some((scene, particles))
+}
+
+/// Largest difference, over moving frames, of an upscaled view to a reference at the same
+/// jitter index: on the pixels the particles cover, and on those they covered the frame before
+/// and have left. The reference is a fresh view that drew the current particles, marked, as
+/// many frames as the moving view has drawn, so its marked pixels show this frame only.
+fn upscaled_errors(mark: bool) -> Option<(f32, f32)> {
+    let gpu = gpu()?;
+    let mut rig = ParticleRig::new(&gpu, 0.5);
+    let (scene, mut particles) = setup_upscaled(&gpu, &rig.composer)?;
+    let cam = camera();
+    let config = taa().with_taa(TaaConfig::new().with_samples(8).with_upscaling(true));
+    let mut previous = rig.render(&scene, &cam, config, &particles, mark);
+    let backdrop = previous.luma(0, 0);
+    let covered = |f: &Frame, x: u32, y: u32| (f.luma(x, y) - backdrop).abs() > 0.02;
+    let (mut on, mut left) = (0.0_f32, 0.0_f32);
+    for frame in 1..=10_u32 {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        particles.step(
+            &gpu.queue,
+            &mut encoder,
+            1.0 / 60.0,
+            frame as f32 / 60.0,
+            None,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let shown = rig.render(&scene, &cam, config, &particles, mark);
+        let mut fresh = ParticleRig::new(&gpu, 0.5);
+        let mut reference = fresh.render(&scene, &cam, config, &particles, true);
+        for _ in 0..frame {
+            reference = fresh.render(&scene, &cam, config, &particles, true);
+        }
+        for y in 0..H {
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                let error = (0..3)
+                    .map(|c| (shown.rgb[i][c] - reference.rgb[i][c]).abs())
+                    .fold(0.0, f32::max);
+                if covered(&reference, x, y) {
+                    on = on.max(error);
+                } else if covered(&previous, x, y) {
+                    left = left.max(error);
+                }
+            }
+        }
+        previous = reference;
+    }
+    Some((on, left))
+}
+
+/// The mask is drawn at the internal size while TAA upscales, and the resolve reads this
+/// frame's and the last frame's at the internal pixel each output pixel is reconstructed from.
 #[test]
 fn marked_particles_leave_no_trail_while_taa_upscales() {
-    let Some((_, _, trail, coarse)) = trail_errors(true, 0.5) else {
+    let Some((on, left)) = upscaled_errors(true) else {
         return;
     };
-    let Some((_, _, unmarked, unmarked_coarse)) = trail_errors(false, 0.5) else {
+    let Some((unmarked_on, unmarked_left)) = upscaled_errors(false) else {
         return;
     };
     eprintln!(
-        "upscaled trail share: marked {trail:.4}, unmarked {unmarked:.4}; coarse max: marked {coarse:.4} unmarked {unmarked_coarse:.4}"
+        "upscaled: marked on {on:.4} left {left:.4}; unmarked on {unmarked_on:.4} left {unmarked_left:.4}"
     );
-    assert!(unmarked > 0.001, "without the mask they trail: {unmarked}");
     assert!(
-        trail < 0.1 * unmarked,
-        "marked: {trail} vs unmarked {unmarked}"
+        unmarked_on > 0.1 && unmarked_left > 0.1,
+        "without the mask they trail: {unmarked_on}, {unmarked_left}"
     );
-    // At and around the particles, where the mask itself matters: compared 4x coarser, so the
-    // particles' jitter-dependent edges cancel out but blending in where they were does not.
+    assert!(on < 0.05, "the particles show this frame only: {on}");
     assert!(
-        coarse < 0.5 * unmarked_coarse,
-        "marked particles smear: {coarse} vs unmarked {unmarked_coarse}"
+        left < 0.055,
+        "where they were shows what is there now: {left}"
     );
 }
 

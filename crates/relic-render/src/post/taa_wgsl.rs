@@ -376,7 +376,10 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let current = select(spatial, sum / max(weight_sum, 1e-6), weight_sum > 1e-6);
 
     // While anything moves, the same luminance weighting against fireflies as `fs_taa`.
-    let share = weight_sum / max(prior + weight_sum, 1e-6);
+    // With neither a sample near this pixel nor any history to keep (a marked pixel), it shows
+    // the current frame's upsample.
+    let total = prior + weight_sum;
+    let share = select(1.0, weight_sum / total, total > 1e-6);
     let firefly = u.clip.z;
     let w_cur = share / (1.0 + firefly * max(rgb_to_ycocg(current).x - 1.0, 0.0));
     let w_prior = (1.0 - share) / (1.0 + firefly * max(rgb_to_ycocg(prior_rgb).x - 1.0, 0.0));
