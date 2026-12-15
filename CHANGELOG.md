@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check for a degenerate UV mapping used fixed thresholds that the tiny per-pixel steps up close
   fell under, which left a flat band across the near part of a floor or wall.
 
-### Fixed — TAA Far From the Origin
+### Fixed — TAA Far From the Origin and Upscaled Edges in Motion
 
 - A still view far from the world origin no longer comes out softer under TAA. The matrix that
   reprojects the history was inverted in single precision, where the camera's distance from the
@@ -46,6 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   supersampled reference of thin wires 190 m out at 800×450, native TAA's error drops from
   0.00090 to 0.00050 and 50% upscaling's from 0.0045 (twice that of no anti-aliasing) to
   0.00060, the same as at the origin.
+- With temporal upscaling, a high-contrast edge in motion no longer steps on the internal pixel
+  grid. Output pixels that a frame's jittered samples missed kept their history while their
+  neighbours jumped to the new frame; where a pixel moves or its history is clipped away, the
+  current frame's Catmull-Rom upsample now makes up the weight its samples lack. A panning edge
+  upscaled from 50% steps 0.087 px from row to row on average instead of 0.136 (no
+  anti-aliasing 0.105, native TAA 0.056). Still views converge to exactly the same image as
+  before; thin wires panning at three pixels a frame are slightly softer (error 0.0129 against
+  0.0121, native TAA 0.0097).
 
 ### Added — Temporal Anti-Aliasing
 

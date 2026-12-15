@@ -75,7 +75,8 @@ struct TaaUniforms {
     /// Upscaling: `[jitter (input pixels, +Y down), kernel weight a frame adds on average,
     /// history weight kept at rest]`.
     upscale: vec4<f32>,
-    /// `[read the reactive mask, read last frame's reactive mask, unused, unused]`.
+    /// `[read the reactive mask, read last frame's reactive mask, something moved or changed
+    /// this frame, unused]`.
     flags: vec4<f32>,
 };
 
@@ -249,7 +250,10 @@ fn fs_taa_present(in: FsOut) -> @location(0) vec4<f32> {
 /// pass's worth while still, and at `1 / motion weight - 1` frames' worth while moving, so a
 /// frame enters at the same rate as without upscaling. Without history (a reset, or a
 /// reprojection off screen) the pixel starts from a Catmull-Rom upsample of this frame with a
-/// small weight, which the samples then replace.
+/// small weight, which the samples then replace. While anything moves or changes, a pixel that
+/// moves or whose history the clip discarded makes this frame's weight up to the average with
+/// that upsample, so pixels that a frame's samples miss still follow the frame and a moving edge
+/// does not step on the input grid; at rest the samples alone accumulate.
 ///
 /// Reads with `textureLoad` and `textureSampleLevel` only, like the resolve.
 pub(super) const TAA_UPSCALE_WGSL: &str = r#"
@@ -342,25 +346,44 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     // Custom draws that marked the input pixel showing this output pixel (particles, cloth)
     // have no motion vectors: as in `fs_taa`, take them as drawn this frame, and where they
     // were last frame take what is there now. The masks are at the input size.
+    var marked = 0.0;
     if u.flags.x > 0.5 {
-        var marked = textureLoad(reactive_tex, base_px, 0).r;
+        marked = textureLoad(reactive_tex, base_px, 0).r;
         if u.flags.y > 0.5 {
             marked = max(marked, textureLoad(reactive_prev_tex, base_px, 0).r);
         }
-        prior *= 1.0 - clamp(marked, 0.0, 1.0);
+        marked = clamp(marked, 0.0, 1.0);
+        prior *= 1.0 - marked;
     }
     let prior_rgb = select(max(ycocg_to_rgb(clipped), vec3<f32>(0.0)), spatial, fresh);
-    let current = select(spatial, sum / max(weight_sum, 1e-6), weight_sum > 1e-6);
+
+    // While anything moves or changes, how unsettled the pixel is: its own motion in output
+    // pixels, or the share of its history the clip or the reactive mask discarded (a clip that
+    // moved the history's luma by half the box or more, or no history at all, counts as all
+    // of it).
+    let clip_shift = abs(clipped.x - history_ycocg.x) / max(box_hi.x - box_lo.x, 1e-4);
+    let rejected = select(max(clamp(2.0 * clip_shift, 0.0, 1.0), marked), 1.0, fresh);
+    let unsettled = select(0.0, max(clamp(motion_px, 0.0, 1.0), rejected), u.flags.z > 0.5);
+    // This frame's samples weigh little where none lands near the pixel's centre, and their
+    // mean then stands for the nearest input pixel. At rest that averages out over the pass;
+    // in motion the history keeps only a few frames' worth, so pixels that happened to get a
+    // sample jump to it while their neighbours keep the history, and an edge steps on the
+    // input grid. Where the pixel is unsettled, the Catmull-Rom upsample of this frame makes
+    // the frame's weight up to what a frame adds on average, so every pixel takes about the
+    // same share of the frame and the samples' gaps are filled smoothly.
+    let fill = unsettled * max(per_frame - weight_sum, 0.0);
+    let weight_in = weight_sum + fill;
+    let current = select(spatial, (sum + spatial * fill) / max(weight_in, 1e-6), weight_in > 1e-6);
 
     // While anything moves, the same luminance weighting against fireflies as `fs_taa`.
     // With neither a sample near this pixel nor any history to keep (a marked pixel), it shows
     // the current frame's upsample.
-    let total = prior + weight_sum;
-    let share = select(1.0, weight_sum / total, total > 1e-6);
+    let total = prior + weight_in;
+    let share = select(1.0, weight_in / total, total > 1e-6);
     let firefly = u.clip.z;
     let w_cur = share / (1.0 + firefly * max(rgb_to_ycocg(current).x - 1.0, 0.0));
     let w_prior = (1.0 - share) / (1.0 + firefly * max(rgb_to_ycocg(prior_rgb).x - 1.0, 0.0));
     let rgb = (current * w_cur + prior_rgb * w_prior) / max(w_cur + w_prior, 1e-6);
-    return vec4<f32>(rgb, prior + weight_sum);
+    return vec4<f32>(rgb, prior + weight_in);
 }
 "#;

@@ -47,7 +47,8 @@ struct TaaUniforms {
     /// Upscaling only: `[jitter x, jitter y (input pixels, +Y down), expected kernel weight per
     /// frame, history weight kept at rest]` (see `fs_taa_upscale`).
     upscale: [f32; 4],
-    /// `[read the reactive mask, read last frame's reactive mask, unused, unused]`.
+    /// `[read the reactive mask, read last frame's reactive mask, something moved or changed
+    /// this frame, unused]`.
     flags: [f32; 4],
 }
 
@@ -439,7 +440,7 @@ impl TaaStage {
             flags: [
                 if reactive { 1.0 } else { 0.0 },
                 if reactive_last { 1.0 } else { 0.0 },
-                0.0,
+                if change == TaaChange::None { 0.0 } else { 1.0 },
                 0.0,
             ],
         };

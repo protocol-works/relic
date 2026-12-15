@@ -209,7 +209,11 @@ reprojected at the output resolution with the motion of the closest internal pix
 clipped to the internal neighbourhood while anything changes; at rest it is not clipped, since
 detail thinner than an internal pixel is absent from the neighbourhood in most frames. Where
 there is no history (a reset, or reprojection from off screen), the pixel starts from a
-Catmull-Rom upsample of the current frame, which the samples replace. Mesh materials (standard,
+Catmull-Rom upsample of the current frame, which the samples replace. While anything moves or
+changes, a pixel that moves or whose history the clip discarded also takes that upsample for
+the part of a frame's average weight its own samples lack: a frame's samples miss some output
+pixels, and those would otherwise keep their history while their neighbours jump to the new
+frame, stepping moving edges on the internal grid. Mesh materials (standard,
 skinned, VAT) sample their textures with a mip bias of `log2(scale)` (a uniform, `0` unless the
 main view upscales; the detail and parallax variant scales its explicit gradients), so textures
 resolve as sharply as at the output resolution; sprites, points, water and lightmaps are not
