@@ -119,8 +119,10 @@ the last stage of the HDR chain: it runs after the stages that rewrite HDR color
 effects are accumulated over the jitter like the scene, and before bloom and tone mapping, so it
 averages linear radiance and bloom spreads the anti-aliased result. It reprojects the history by
 depth and the camera's motion, or by the stamped velocity where it matches the depth, clips it to
-the current 3×3 neighbourhood in YCoCg, and blends. TAA supersedes FXAA and SMAA; MSAA still
-resolves underneath.
+the current 3×3 neighbourhood in YCoCg, and blends. The matrix that reprojects by depth is formed
+in double precision, where the camera's distance from the origin cancels, so a view hundreds of
+metres out lands on its history as precisely as one at the origin. TAA supersedes FXAA and SMAA;
+MSAA still resolves underneath.
 
 A still view converges after one pass through the sequence (after an edit, the frame that ends
 it and one more pass, at most `MAX_TAA_SETTLE_FRAMES` frames) and then reports itself settled

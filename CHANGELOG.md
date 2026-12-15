@@ -37,6 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check for a degenerate UV mapping used fixed thresholds that the tiny per-pixel steps up close
   fell under, which left a flat band across the near part of a floor or wall.
 
+### Fixed — TAA Far From the Origin
+
+- A still view far from the world origin no longer comes out softer under TAA. The matrix that
+  reprojects the history was inverted in single precision, where the camera's distance from the
+  origin rounded it most of a pixel off at 200 m (0.25 px on average for a 1600-pixel-wide view);
+  it is now formed in double precision and lands within a thousandth of a pixel. Against a
+  supersampled reference of thin wires 190 m out at 800×450, native TAA's error drops from
+  0.00090 to 0.00050 and 50% upscaling's from 0.0045 (twice that of no anti-aliasing) to
+  0.00060, the same as at the origin.
+
 ### Added — Temporal Anti-Aliasing
 
 - `TaaConfig` (`PostProcessConfig::with_taa`), off by default: the scene is drawn with a
