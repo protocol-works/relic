@@ -433,6 +433,30 @@ impl ViewportPool {
         }
     }
 
+    /// Returns `camera` with the sub-pixel jitter `slot`'s scene is drawn with this frame while
+    /// its post-processing has TAA on, or `camera` unchanged otherwise
+    /// ([`EmbeddedViewport::taa_jittered_camera`]). Call it before
+    /// [`Self::encode_slot_with_reactive_draws`] (or another `encode_slot*`) with the same
+    /// `camera` and `pixel_size`, and give the result to custom draws, so they land where the
+    /// scene does while TAA upscales the slot.
+    pub fn slot_taa_jittered_camera(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        camera: &Camera,
+        pixel_size: (u32, u32),
+    ) -> Camera {
+        let pixel_size = if self.slot_upscales(slot) {
+            pixel_size
+        } else {
+            self.render_size(pixel_size)
+        };
+        let render_scale = self.render_scale;
+        let viewport = self.viewport_mut(device, slot);
+        viewport.set_render_scale(render_scale);
+        viewport.taa_jittered_camera(device, camera, pixel_size)
+    }
+
     /// Brings `slot`'s temporal anti-aliasing to convergence before a single-frame capture:
     /// while [`Self::slot_taa_settling`] is `true`, encodes and submits frames, each in its own
     /// command buffer, up to [`crate::MAX_TAA_SETTLE_FRAMES`] of them, enough to converge after

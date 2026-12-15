@@ -324,28 +324,14 @@ impl EmbeddedViewport {
             return;
         };
         if let Some(cfg) = self.post_config {
-            let samples = self.formats.samples;
-            let composer = match &mut self.composer {
-                Some(comp) => {
-                    comp.set_samples(device, samples);
-                    comp.set_config(cfg);
-                    comp
-                }
-                None => {
-                    // Created at the size the scene will render at, so an upscaling composer
-                    // does not first allocate full-size targets it drops at once.
-                    let (cw, ch) = if cfg.taa.upscales() {
-                        let scale = self.render_scale;
-                        (scaled_extent(w, scale), scaled_extent(h, scale))
-                    } else {
-                        (w, h)
-                    };
-                    self.composer
-                        .insert(EffectComposer::with_config(device, cw, ch, samples, cfg))
-                }
-            };
-            composer.set_render_scale(self.render_scale);
-            composer.ensure_output_size(device, w, h);
+            let composer = prepared_composer(
+                &mut self.composer,
+                device,
+                cfg,
+                self.formats.samples,
+                self.render_scale,
+                (w, h),
+            );
             self.renderer.encode_with_composer_and_reactive_draws(
                 composer,
                 device,
@@ -369,6 +355,34 @@ impl EmbeddedViewport {
                 custom_draws,
             );
         }
+    }
+
+    /// Returns `camera` with the sub-pixel jitter the scene is drawn with this frame while its
+    /// post-processing has TAA on ([`EffectComposer::taa_jittered_camera`]), or `camera`
+    /// unchanged otherwise. Call it before [`Self::encode_frame_with_reactive_draws`] (or
+    /// another `encode_frame*`) with the same `camera` and `size`, and give the result to custom
+    /// draws so they land where the scene does, which matters while TAA upscales
+    /// ([`crate::TaaConfig::upscale`]). It sizes the composer for `size` first, so it is right on
+    /// a frame that resizes.
+    pub fn taa_jittered_camera(
+        &mut self,
+        device: &wgpu::Device,
+        camera: &Camera,
+        size: (u32, u32),
+    ) -> Camera {
+        let Some(cfg) = self.post_config.filter(|cfg| cfg.taa.enabled) else {
+            return *camera;
+        };
+        let size = (size.0.max(1), size.1.max(1));
+        prepared_composer(
+            &mut self.composer,
+            device,
+            cfg,
+            self.formats.samples,
+            self.render_scale,
+            size,
+        )
+        .taa_jittered_camera(camera)
     }
 
     /// Composites the most recently encoded 3D frame into `rect = [x, y, w, h]` (physical pixels,
@@ -399,6 +413,42 @@ impl EmbeddedViewport {
             encode_srgb,
         )
     }
+}
+
+/// `composer`, created if missing, set up for a frame with `cfg` whose output is `size`: the
+/// same setup [`EmbeddedViewport`]'s encode and jitter query run, so both see the same sizes.
+fn prepared_composer<'c>(
+    composer: &'c mut Option<EffectComposer>,
+    device: &wgpu::Device,
+    cfg: PostProcessConfig,
+    samples: u32,
+    render_scale: f32,
+    size: (u32, u32),
+) -> &'c mut EffectComposer {
+    let (w, h) = size;
+    let composer = match composer {
+        Some(comp) => {
+            comp.set_samples(device, samples);
+            comp.set_config(cfg);
+            comp
+        }
+        None => {
+            // Created at the size the scene will render at, so an upscaling composer does not
+            // first allocate full-size targets it drops at once.
+            let (cw, ch) = if cfg.taa.upscales() {
+                (
+                    scaled_extent(w, render_scale),
+                    scaled_extent(h, render_scale),
+                )
+            } else {
+                (w, h)
+            };
+            composer.insert(EffectComposer::with_config(device, cw, ch, samples, cfg))
+        }
+    };
+    composer.set_render_scale(render_scale);
+    composer.ensure_output_size(device, w, h);
+    composer
 }
 
 mod pool;

@@ -117,7 +117,8 @@ fn main() {
   through `RelicFrame::present_scene_with_reactive_draws` so TAA leaves no trails behind them.
   With `TaaConfig::with_upscaling(true)`, a pool render scale below `1`
   (`ViewportPool::set_render_scale`) renders the scene smaller and TAA reconstructs the slot's
-  full size instead of stretching it.
+  full size instead of stretching it. Custom draws then take
+  `RelicFrame::taa_jittered_camera(slot, &camera, postfx)` so they land where the scene does.
 - **`anchor_pin(scene_anchor(viewport, node, offset), [dx, dy], |proj| ...)`** pins a 2D element to
   a 3D point, with `proj.occluded` telling you when the point is hidden. Use `scene_window_anchor`
   for viewports offset inside split panes.

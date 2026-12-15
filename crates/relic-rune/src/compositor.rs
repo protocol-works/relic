@@ -384,6 +384,26 @@ impl<'a> RelicFrame<'a> {
         self.animating |= taa_wants_frames(self.pool, slot, rune::is_headless());
         self.pool.slot_stats(slot)
     }
+
+    /// Returns `camera` with the sub-pixel jitter `slot`'s scene is drawn with this frame while
+    /// `postfx` has TAA on, or `camera` unchanged otherwise
+    /// ([`ViewportPool::slot_taa_jittered_camera`]). Call it before
+    /// [`Self::present_scene_with_reactive_draws`] with the same `camera` and `postfx`, and draw
+    /// custom content (particles, cloth) with the result so it lands where the scene does,
+    /// which matters while TAA upscales the slot.
+    pub fn taa_jittered_camera(
+        &mut self,
+        slot: u32,
+        camera: &Camera,
+        postfx: Option<PostProcessConfig>,
+    ) -> Camera {
+        let Some(px_size) = self.slot_pixel_size(slot) else {
+            return *camera;
+        };
+        self.pool.set_slot_post_processing(slot, postfx);
+        self.pool
+            .slot_taa_jittered_camera(slot, self.device, camera, px_size)
+    }
 }
 
 /// Whether `slot`'s temporal anti-aliasing asks for another interactive frame: until its jitter

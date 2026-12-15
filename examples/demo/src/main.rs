@@ -981,9 +981,12 @@ impl WindowGpu {
 
         #[cfg(feature = "compute")]
         let compute_ref = &self.compute;
+        // Particles and cloth (no motion vectors) are marked for TAA and drawn with its jitter.
+        let jit_cam = self
+            .viewport
+            .taa_jittered_camera(&self.device, &camera, (px_w, px_h));
         let (queue_ref, arena) = (&self.queue, world.scene == SceneKind::Tier4Arena);
-        let _ = (queue_ref, arena);
-        // Particles and cloth carry no motion vectors: marking them keeps TAA from trailing them.
+        let _ = (queue_ref, arena, jit_cam);
         self.viewport.encode_frame_with_reactive_draws(
             &self.device,
             &self.queue,
@@ -995,13 +998,13 @@ impl WindowGpu {
             |_r, _pass| {
                 #[cfg(feature = "compute")]
                 if arena {
-                    compute_ref.draw_into(queue_ref, _r, _pass, &camera, &world.tier4);
+                    compute_ref.draw_into(queue_ref, _r, _pass, &jit_cam, &world.tier4);
                 }
             },
             |_, _pass| {
                 #[cfg(feature = "compute")]
                 if arena {
-                    return compute_ref.draw_taa_mask(queue_ref, _pass, &camera, &world.tier4);
+                    return compute_ref.draw_taa_mask(queue_ref, _pass, &jit_cam, &world.tier4);
                 }
                 false
             },

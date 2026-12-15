@@ -47,10 +47,14 @@ impl Renderer {
     /// selection outlines).
     ///
     /// Under TAA, custom draws carry no motion vectors, so content they move leaves trails
-    /// unless it is marked: see [`Self::encode_with_composer_and_reactive_draws`]. While TAA
-    /// upscales ([`crate::TaaConfig::upscale`]) they render at the internal size and should use
-    /// [`EffectComposer::taa_jittered_camera`], as the scene does, or they are reconstructed up
-    /// to half an internal pixel from where they were drawn.
+    /// unless it is marked: see [`Self::encode_with_composer_and_reactive_draws`]. To land where
+    /// the scene does they draw with its jittered camera: call
+    /// [`EffectComposer::ensure_output_size`] with `output_target`'s size, then
+    /// [`EffectComposer::taa_jittered_camera`], before this (or use
+    /// [`crate::EmbeddedViewport::taa_jittered_camera`] /
+    /// [`crate::ViewportPool::slot_taa_jittered_camera`]). That matters while TAA upscales
+    /// ([`crate::TaaConfig::upscale`]): with the plain camera they are reconstructed up to half
+    /// an internal pixel from where they were drawn.
     pub fn encode_with_composer_and_custom_draws(
         &mut self,
         composer: &mut EffectComposer,

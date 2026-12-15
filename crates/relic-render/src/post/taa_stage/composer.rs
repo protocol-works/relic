@@ -11,11 +11,16 @@ use super::TaaStage;
 
 impl EffectComposer {
     /// Returns `camera` with this frame's sub-pixel jitter while TAA ([`crate::TaaConfig`]) is
-    /// enabled, or `camera` unchanged otherwise. Call it once per frame before rendering the
-    /// scene into [`Self::hdr_target`], and render and post-process with the returned camera.
+    /// enabled, or `camera` unchanged otherwise. Call it after [`Self::ensure_output_size`] for
+    /// this frame (the jitter depends on the scene's size and the sample count, both of which a
+    /// resize can change) and before rendering the scene into [`Self::hdr_target`], and render
+    /// and post-process with the returned camera. Calling it again in the same frame returns
+    /// the same camera.
     ///
-    /// [`crate::Renderer::encode_with_composer`] does this for you. Overlays that must not
-    /// wobble, such as gizmos drawn on the final image, use the original camera.
+    /// [`crate::Renderer::encode_with_composer`] does this for you; custom draws that should
+    /// land where the scene does take the same camera (sized and asked for before the encode).
+    /// Overlays that must not wobble, such as gizmos drawn on the final image, use the original
+    /// camera.
     pub fn taa_jittered_camera(&mut self, camera: &Camera) -> Camera {
         let cfg = self.config.taa;
         if !cfg.enabled {

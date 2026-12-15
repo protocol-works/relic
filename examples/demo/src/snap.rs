@@ -149,6 +149,15 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
             );
         }
 
+        // Particles and cloth take the scene's jittered camera, so they land where it does.
+        #[cfg(feature = "compute")]
+        let draw_camera = match &mut composer {
+            Some(composer) => {
+                composer.ensure_output_size(&gpu.device, target.width(), target.height());
+                composer.taa_jittered_camera(&camera)
+            }
+            None => camera,
+        };
         if let Some(composer) = &mut composer {
             renderer.encode_with_composer_and_reactive_draws(
                 composer,
@@ -161,13 +170,18 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
                 |_r, _pass| {
                     #[cfg(feature = "compute")]
                     if world.scene == SceneKind::Tier4Arena {
-                        compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
+                        compute_gpu.draw_into(&gpu.queue, _r, _pass, &draw_camera, &world.tier4);
                     }
                 },
                 |_, _pass| {
                     #[cfg(feature = "compute")]
                     if world.scene == SceneKind::Tier4Arena {
-                        return compute_gpu.draw_taa_mask(&gpu.queue, _pass, &camera, &world.tier4);
+                        return compute_gpu.draw_taa_mask(
+                            &gpu.queue,
+                            _pass,
+                            &draw_camera,
+                            &world.tier4,
+                        );
                     }
                     false
                 },
@@ -183,7 +197,7 @@ pub(crate) fn run_headless_snap(args: &Args, out: &Path) -> Result<(), Box<dyn E
                 |_r, _pass| {
                     #[cfg(feature = "compute")]
                     if world.scene == SceneKind::Tier4Arena {
-                        compute_gpu.draw_into(&gpu.queue, _r, _pass, &camera, &world.tier4);
+                        compute_gpu.draw_into(&gpu.queue, _r, _pass, &draw_camera, &world.tier4);
                     }
                 },
             );

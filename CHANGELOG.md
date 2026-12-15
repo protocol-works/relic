@@ -99,8 +99,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `log2(scale)` so they keep their full-resolution sharpness, the selection outline's thickness
   and constant-size points stay in output pixels, and settling (within `MAX_TAA_SETTLE_FRAMES`),
   change detection, the reactive mask and restarts work as at full resolution. Custom draws
-  should take `EffectComposer::taa_jittered_camera` while upscaling, or they land up to half an
-  internal pixel off. An upscaling `ViewportPool` slot keeps a full-size target and
+  take the scene's jittered camera from `EmbeddedViewport::taa_jittered_camera`,
+  `ViewportPool::slot_taa_jittered_camera` or `RelicFrame::taa_jittered_camera` (new) so they
+  land where the scene does; with the plain camera they land up to half an internal pixel off.
+  `demo` and `rune-embed` draw their GPU particles and cloth with it. `EffectComposer::ensure_size`
+  now honours the render scale like `ensure_output_size`. An upscaling `ViewportPool` slot keeps a full-size target and
   blits it 1:1.
 - Against a supersampled reference of thin wires, 50% upscaling is within 30% of native TAA's
   error, where TAA at 50% stretched bilinearly has about ten times it; in the Fine Detail scene

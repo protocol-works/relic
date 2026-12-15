@@ -190,9 +190,11 @@ With `TaaConfig::upscale` and a render scale below `1` (`EffectComposer::set_ren
 Sizes given in pixels stay in output pixels: the outline ring measures its thickness in output
 pixels from the smaller mask, and constant-size points take the output's size as their viewport.
 The resolve reads the reactive masks at the internal pixel that shows each output pixel's
-centre. Custom draws given the unjittered camera land half an internal pixel off where the
-resolve places the scene, so while upscaling they draw with `EffectComposer::taa_jittered_camera`
-to stay sharp and in place.
+centre. Custom draws given the unjittered camera land up to half an internal pixel off where
+the resolve places the scene, so they draw with the scene's jittered camera
+(`EffectComposer::taa_jittered_camera` after `ensure_output_size`, or the
+`EmbeddedViewport`, `ViewportPool` slot and `RelicFrame` accessors, which size the composer for
+the frame first); `demo` and `rune-embed` draw their GPU particles and cloth that way.
 
 The resolve reconstructs each output pixel from the 3×3 internal pixels around it. Every
 internal pixel is one sample of the scene at a position the jitter makes known, weighted by a
