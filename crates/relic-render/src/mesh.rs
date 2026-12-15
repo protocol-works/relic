@@ -683,7 +683,8 @@ pub(crate) struct MeshUniforms {
     irr_inv_size: [f32; 4],
     /// [`crate::irradiance_volume::IrradianceVolumeBinding::counts`].
     irr_counts: [f32; 4],
-    /// `x` is `1.0` when the fog colour is multiplied by the probe light.
+    /// `x` is `1.0` when the fog colour is multiplied by the probe light, `y` the mip bias of
+    /// material textures ([`LitFrameBindings::texture_lod_bias`]).
     irr_fog: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
@@ -774,6 +775,7 @@ impl MeshUniforms {
             self.irr_counts = volume.counts;
             self.irr_fog[0] = f32::from(u8::from(frame.fog_probe_light));
         }
+        self.irr_fog[1] = frame.texture_lod_bias;
         self
     }
 }

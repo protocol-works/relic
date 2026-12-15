@@ -87,6 +87,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature scenes can ask their host for an anti-aliasing mode (`FeatureScene::anti_aliasing`).
   `demo` takes `--taa`. Scene shortcuts continue on `⌘K`.
 
+### Added — Temporal Upscaling
+
+- `TaaConfig::with_upscaling(true)`, off by default, together with a render scale below `1`
+  (`EffectComposer::set_render_scale`, or `ViewportPool::set_render_scale` for its slots):
+  the scene, its depth and the stages before the TAA resolve render at the lower resolution, and
+  the resolve reconstructs the full output resolution from the jittered frames instead of the
+  image being stretched up afterwards. ARCHITECTURE.md lists which stages run at which size.
+  The jitter sequence grows with the pixel ratio (64 frames at 50%) so every output pixel is
+  covered, mesh materials (standard, skinned, VAT) sample their textures with a mip bias of
+  `log2(scale)` so they keep their full-resolution sharpness, the selection outline's thickness
+  and constant-size points stay in output pixels, and settling (within `MAX_TAA_SETTLE_FRAMES`),
+  change detection, the reactive mask and restarts work as at full resolution. Custom draws
+  take the scene's jittered camera from `EmbeddedViewport::taa_jittered_camera`,
+  `ViewportPool::slot_taa_jittered_camera` or `RelicFrame::taa_jittered_camera` (new) so they
+  land where the scene does; with the plain camera they land up to half an internal pixel off.
+  `demo` and `rune-embed` draw their GPU particles and cloth with it. `EffectComposer::ensure_size`
+  now honours the render scale like `ensure_output_size`. An upscaling `ViewportPool` slot keeps a full-size target and
+  blits it 1:1.
+- Against a supersampled reference of thin wires, 50% upscaling is within 30% of native TAA's
+  error, where TAA at 50% stretched bilinearly has about ten times it; in the Fine Detail scene
+  the cables and fence keep native sharpness (`demo/taa-upscale-comparison.png`).
+- On the 128-light PBR frame at 2560×1440 with 4× MSAA and one object moving (`bench_engine`,
+  Apple M5, median of three runs), native TAA takes 27.6 ms, upscaling from 67% 17.8 ms and from
+  50% 13.9 ms; rendering at 50% and stretching takes 11.8 ms. The extra 2 ms over the stretch is
+  the resolve, bloom and tone mapping at the full resolution.
+- Without TAA, or at a render scale of `1`, the flag changes nothing: frames, allocations and
+  frame times are as before (mesh materials take the mip-biased texture reads only while a
+  frame is upscaled). `EffectComposer::output_size`, `taa_upscaling`, `texture_lod_bias` and
+  `ensure_output_size`, `TaaConfig::sample_count_at` and `ViewportPool::slot_upscales` are new;
+  `TaaConfig::upscale` is a new public field.
+- Limits: below 50% the 64-frame cap on the sequence gives each output pixel fewer samples than
+  native TAA, so at 25% the converged image has about twice native TAA's error (still a fifth of
+  a 50% stretch's). Highlights thinner than an input pixel keep their energy at rest, like a
+  supersampled image and unlike native TAA, which dims them, so bloom around them is stronger
+  than with native TAA.
+- `demo` takes `--upscale RENDER_SCALE`.
+
 ### Added — Directional Lightmaps
 
 - Normal maps keep their relief under baked light. `BakeSettings::with_directional(true)` also

@@ -105,12 +105,15 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fi
 
 cargo run -p relic-example-demo --features compute --release -- --scene studio --snap target/demo-studio.png
 cargo run -p relic-example-demo -- --scene studio --snap target/demo-postfx.png --contact-shadows --ssr --smaa --bokeh 9
+cargo run -p relic-example-demo --release -- --scene fine-detail --upscale 0.5 --snap target/fine-detail-upscaled.png
 ```
 
 `demo` turns on the opt-in post-processing stages with `--contact-shadows`, `--ssr`, `--smaa`,
 `--taa`, `--film-grain`, `--vignette` and `--bokeh FOCUS_DISTANCE` (the focus distance in world
-units). With TAA on, `--snap` renders the whole jitter sequence before it reads back, so the
-capture is the converged image.
+units). `--upscale RENDER_SCALE` (`0.25` to `1`) turns on TAA and renders at that fraction of the
+window or snapshot size, reconstructing the full size with temporal upscaling. With TAA on,
+`--snap` renders the whole jitter sequence before it reads back, so the capture is the converged
+image.
 
 On `rune-embed`, `--ui-snap` captures the whole window (HUD and 3D) and `--snap` only the 3D
 viewport. On `minimal_view` and any plain `App::with_relic()` binary, `--snap` is Rune's own

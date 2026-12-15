@@ -115,10 +115,20 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let thickness = clamp(u.params.z, 0.5, 8.0);
-    let max_edge = thickness + 0.6;
+    // Distances are in mask pixels; `u.params.w` is mask pixels per output pixel, below `1`
+    // while TAA upscales a smaller scene. The ring's size is in output pixels, so it scales by
+    // that, and the distance is measured from this output pixel's centre within its mask pixel
+    // (`sub`) rather than from the mask pixel's centre, so the ring does not step in mask-pixel
+    // blocks. A mask pixel's edge lies half a mask pixel from its centre, which is `inset` more
+    // than the half output pixel the ring's size assumes. At `1` all three are exact no-ops.
+    let scale = clamp(u.params.w, 0.01, 1.0);
+    let upscaled = scale < 1.0;
+    let sub = select(vec2<f32>(0.0), in.uv * u.params.xy - (vec2<f32>(px) + vec2<f32>(0.5)), upscaled);
+    let inset = 0.5 - 0.5 * scale;
+    let thickness = clamp(u.params.z, 0.5, 8.0) * scale + inset;
+    let max_edge = (clamp(u.params.z, 0.5, 8.0) + 0.6) * scale + inset;
     let max_dist2 = max_edge * max_edge;
-    let search_r = i32(max_edge);
+    let search_r = i32(max_edge + select(0.0, 1.0, upscaled));
     var min_dist2 = max_dist2;
     var nearest_px = px;
 
@@ -126,8 +136,9 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     // reach is enough. Rows are visited top to bottom and only a strictly nearer pixel replaces
     // the current one.
     for (var dy: i32 = -search_r; dy <= search_r; dy = dy + 1) {
-        let dy2 = dy * dy;
-        if f32(dy2) >= min_dist2 {
+        let ry = f32(dy) - sub.y;
+        let ry2 = ry * ry;
+        if ry2 >= min_dist2 {
             continue;
         }
         let span = load_span(clamp_px(px + vec2<i32>(0, dy)));
@@ -135,7 +146,8 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
             continue;
         }
         let dx = span - SPAN_BIAS;
-        let d2 = f32(dx * dx + dy2);
+        let rx = f32(dx) - sub.x;
+        let d2 = rx * rx + ry2;
         if d2 < min_dist2 {
             min_dist2 = d2;
             nearest_px = clamp_px(px + vec2<i32>(dx, dy));
@@ -147,7 +159,7 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let min_dist = sqrt(min_dist2);
-    let ring_aa = 1.0 - smoothstep(max(thickness - 0.5, 0.0), max_edge, min_dist);
+    let ring_aa = 1.0 - smoothstep(max(thickness - 0.5 * scale, 0.0), max_edge, min_dist);
     if ring_aa <= 1e-3 {
         discard;
     }

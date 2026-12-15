@@ -47,6 +47,7 @@ mod taa_stage;
 mod taa_velocity;
 mod taa_watch;
 mod taa_wgsl;
+mod upscale;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
@@ -62,6 +63,7 @@ pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
 pub(crate) use taa_velocity::TaaPrevInstance;
+pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use composite::CompositeUniforms;
 use film::FILM_WGSL;
@@ -324,6 +326,11 @@ pub struct EffectComposer {
     device: wgpu::Device,
     config: PostProcessConfig,
     hdr_target: OffscreenTarget,
+    /// Size of the image the composer writes: [`Self::hdr_target`]'s, or larger while TAA
+    /// upscales (`post/upscale.rs`).
+    output_size: (u32, u32),
+    /// Fraction of the output size the scene renders at while TAA upscales.
+    render_scale: f32,
     targets_released: bool,
     linear_sampler: wgpu::Sampler,
     ssao_1x: OnceLock<SsaoPipelines>,
@@ -596,6 +603,8 @@ impl EffectComposer {
         Self {
             device: device.clone(),
             config,
+            output_size: (hdr_target.width(), hdr_target.height()),
+            render_scale: 1.0,
             hdr_target,
             targets_released: false,
             linear_sampler,
@@ -739,7 +748,7 @@ impl EffectComposer {
         if self.attachments.bloom.is_some() {
             return;
         }
-        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+        let (w, h) = self.scene_color_size();
         let mut bloom_mips = Vec::with_capacity(MAX_BLOOM_MIPS);
         let mut mw = (w / 2).max(1);
         let mut mh = (h / 2).max(1);
@@ -998,15 +1007,12 @@ impl EffectComposer {
         self.release_disabled_lazy_stages();
     }
 
-    /// Resizes the HDR target and invalidates cached optional post-processing attachments in
-    /// place when `(width, height)` (clamped to `>= 1`) changes. Returns `true` if reallocated.
+    /// Resizes for an output of `(width, height)` (clamped to `>= 1`) and invalidates cached
+    /// optional post-processing attachments in place when a size changes; returns `true` if it
+    /// reallocated. The same as [`Self::ensure_output_size`]: while TAA upscales, the HDR target
+    /// is the output scaled by [`Self::render_scale`].
     pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
-        self.targets_released = false;
-        if !self.hdr_target.ensure_size(device, width, height) {
-            return false;
-        }
-        self.invalidate_attachments(device);
-        true
+        self.ensure_output_size(device, width, height)
     }
 
     /// Releases screen-sized HDR, SSAO, Bloom, FXAA, outline, and opt-in stage textures down to a
@@ -1016,6 +1022,7 @@ impl EffectComposer {
     pub fn release_targets(&mut self) {
         let device = self.device.clone();
         self.hdr_target.ensure_size(&device, 1, 1);
+        self.output_size = (1, 1);
         self.invalidate_attachments(&device);
         self.targets_released = true;
     }
@@ -1284,7 +1291,8 @@ impl EffectComposer {
 
             for level in 0..mip_count {
                 let (src_w, src_h) = if level == 0 {
-                    (hdr_w, hdr_h)
+                    let (w, h) = self.scene_color_size();
+                    (w as f32, h as f32)
                 } else {
                     let prev = &bloom_att.bloom_mips[level - 1];
                     (prev.width as f32, prev.height as f32)

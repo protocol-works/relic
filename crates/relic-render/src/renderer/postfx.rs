@@ -47,7 +47,14 @@ impl Renderer {
     /// selection outlines).
     ///
     /// Under TAA, custom draws carry no motion vectors, so content they move leaves trails
-    /// unless it is marked: see [`Self::encode_with_composer_and_reactive_draws`].
+    /// unless it is marked: see [`Self::encode_with_composer_and_reactive_draws`]. To land where
+    /// the scene does they draw with its jittered camera: call
+    /// [`EffectComposer::ensure_output_size`] with `output_target`'s size, then
+    /// [`EffectComposer::taa_jittered_camera`], before this (or use
+    /// [`crate::EmbeddedViewport::taa_jittered_camera`] /
+    /// [`crate::ViewportPool::slot_taa_jittered_camera`]). That matters while TAA upscales
+    /// ([`crate::TaaConfig::upscale`]): with the plain camera they are reconstructed up to half
+    /// an internal pixel from where they were drawn.
     pub fn encode_with_composer_and_custom_draws(
         &mut self,
         composer: &mut EffectComposer,
@@ -96,7 +103,7 @@ impl Renderer {
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
         reactive_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
     ) {
-        composer.ensure_size(device, output_target.width(), output_target.height());
+        composer.ensure_output_size(device, output_target.width(), output_target.height());
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
         // the selection outline, an overlay on the finished image, keeps the original one.
         let jittered = composer.taa_jittered_camera(camera);
@@ -109,6 +116,11 @@ impl Renderer {
         let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
+        self.lit_frame.texture_lod_bias = composer.texture_lod_bias();
+        self.lit_frame.upscaled_output = composer.taa_upscaling().then(|| {
+            let (w, h) = composer.output_size();
+            [w as f32, h as f32]
+        });
         self.encode_into_with_custom_draws_inner(
             device,
             queue,
@@ -120,6 +132,8 @@ impl Renderer {
             custom_draws,
         );
         self.hdr_output = prev_hdr;
+        self.lit_frame.texture_lod_bias = 0.0;
+        self.lit_frame.upscaled_output = None;
         if composer.prepare_taa_reactive_mask(device) {
             let marked = composer
                 .begin_taa_reactive_mask(encoder)

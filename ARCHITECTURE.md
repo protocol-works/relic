@@ -178,6 +178,46 @@ The field-by-field comparisons live in `relic-core` as `#[doc(hidden)] pub` item
 (`draws_like`, `copy_from`, `draw_settings`, `InstanceDraw`); they are renderer-internal and
 not covered by semver.
 
+#### Temporal upscaling
+
+With `TaaConfig::upscale` and a render scale below `1` (`EffectComposer::set_render_scale`, or
+`ViewportPool::set_render_scale` for its slots), the frame above runs at two resolutions:
+
+| Internal (scaled) size | Output size |
+| --- | --- |
+| Every scene phase (opaque, sky, transmission, transparency, custom draws; shadow maps keep their own size), the velocity prepass, the reactive masks, SSAO (at half of it), contact shadows, SSR, light shafts, depth of field, the selection outline's mask | The TAA resolve's output, history and restart backdrop; bloom; the composite (tone mapping, exposure, film grain, vignette); the selection outline's ring, a separate pass over the composite |
+
+Sizes given in pixels stay in output pixels: the outline ring measures its thickness in output
+pixels from the smaller mask, and constant-size points take the output's size as their viewport.
+The resolve reads the reactive masks at the internal pixel that shows each output pixel's
+centre. Custom draws given the unjittered camera land up to half an internal pixel off where
+the resolve places the scene, so they draw with the scene's jittered camera
+(`EffectComposer::taa_jittered_camera` after `ensure_output_size`, or the
+`EmbeddedViewport`, `ViewportPool` slot and `RelicFrame` accessors, which size the composer for
+the frame first); `demo` and `rune-embed` draw their GPU particles and cloth that way.
+
+The resolve reconstructs each output pixel from the 3×3 internal pixels around it. Every
+internal pixel is one sample of the scene at a position the jitter makes known, weighted by a
+smooth bump one output pixel wide around the output pixel's centre; the history keeps the
+weighted running mean and the weight gathered, which is capped at a pass's worth at rest and
+at what the motion feedback allows while the pixel moves, so frames enter at the rate they do
+without upscaling. The jitter sequence is lengthened by the inverse of the pixel ratio (a 50%
+scale runs four times the samples) so that every output pixel is covered. History is
+reprojected at the output resolution with the motion of the closest internal pixel, and
+clipped to the internal neighbourhood while anything changes; at rest it is not clipped, since
+detail thinner than an internal pixel is absent from the neighbourhood in most frames. Where
+there is no history (a reset, or reprojection from off screen), the pixel starts from a
+Catmull-Rom upsample of the current frame, which the samples replace. Mesh materials (standard,
+skinned, VAT) sample their textures with a mip bias of `log2(scale)` (a uniform, `0` unless the
+main view upscales; the detail and parallax variant scales its explicit gradients), so textures
+resolve as sharply as at the output resolution; sprites, points, water and lightmaps are not
+biased. Settling, the change detection above and restarts are unchanged; a
+new render scale or output size resets the history.
+
+An upscaling `ViewportPool` slot renders into a target of its laid-out size and blits it 1:1.
+Without TAA, `upscale` does nothing: the composer renders at the output size, and a pool slot
+renders at its scaled size and the blit stretches it bilinearly, as without upscaling.
+
 Up to `MAX_LIGHTS` lights apply per frame. Directional and spot lights are taken first so a shadow
 caster is never the one dropped.
 

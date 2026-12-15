@@ -144,6 +144,7 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |
 | `EffectComposer` | `EffectComposer` + `PostProcessConfig::default()` |
 | `TAARenderPass` | `PostProcessConfig::default().with_taa(TaaConfig::new())` |
+| Rendering below the canvas resolution (`renderer.setPixelRatio`) | `composer.set_render_scale(0.5)` with `TaaConfig::new().with_upscaling(true)` to reconstruct the full resolution |
 
 The [`relic-rune` guide](../relic-rune/README.md#react-three-fiber--relic-rune) has the React Three
 Fiber version.

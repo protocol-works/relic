@@ -317,6 +317,7 @@ impl EffectComposer {
             camera,
             width: self.hdr_target.width(),
             height: self.hdr_target.height(),
+            taa_output: self.taa_output_size(),
             msaa: self.hdr_target.samples() > 1,
             depth: &depth,
             sampler: &sampler,
@@ -385,6 +386,7 @@ impl EffectComposer {
         camera: &Camera,
     ) {
         let mask = self.lazy.mask;
+        let taa_area = self.taa_input_area();
         // The sources belong to this frame only: dropping them here keeps a composer that is no
         // longer fed from holding the shadow atlas or marching another frame's lights.
         let shaft_sources = self.lazy.shaft_sources.take();
@@ -397,6 +399,7 @@ impl EffectComposer {
             camera,
             width: self.hdr_target.width(),
             height: self.hdr_target.height(),
+            taa_output: self.taa_output_size(),
             msaa: self.hdr_target.samples() > 1,
             depth,
             sampler: &self.linear_sampler,
@@ -431,7 +434,7 @@ impl EffectComposer {
         if mask & TAA_BIT != 0
             && let Some(stage) = &mut self.lazy.taa
         {
-            stage.encode(&cx, encoder, &self.config);
+            stage.encode(&cx, encoder, &self.config, taa_area);
         }
     }
 

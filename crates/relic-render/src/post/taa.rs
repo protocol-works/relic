@@ -41,11 +41,21 @@ pub struct TaaConfig {
     pub enabled: bool,
     /// Length of the Halton(2, 3) jitter sequence, clamped to `2..=`[`MAX_TAA_SAMPLES`]
     /// (default `16`): a view converges after that many still frames from a reset, and after an
-    /// edit once the frame that ends it and that many more have been drawn.
+    /// edit once the frame that ends it and that many more have been drawn. While
+    /// [`Self::upscale`] renders below the output size the sequence is longer, up to
+    /// [`MAX_TAA_SAMPLES`] ([`Self::sample_count_at`]).
     pub samples: u32,
     /// Share of the reprojected history kept per frame while the camera or objects move, in
     /// `0.0..=0.98` (default `0.9`). Higher is smoother but trails more behind fast motion.
     pub feedback: f32,
+    /// Temporal upscaling (default `false`): when the scene renders below the output size (a
+    /// render scale below `1`, see [`super::EffectComposer::set_render_scale`] and
+    /// `ViewportPool::set_render_scale`), the resolve reconstructs the full output resolution
+    /// from the jittered low-resolution frames instead of the image being filtered up
+    /// afterwards. Needs TAA [`Self::enabled`]; without TAA, or at a render scale of `1`, it
+    /// changes nothing. The jitter sequence is lengthened to cover the output pixels
+    /// ([`Self::sample_count_at`]).
+    pub upscale: bool,
 }
 
 impl Default for TaaConfig {
@@ -63,6 +73,7 @@ impl TaaConfig {
             enabled: true,
             samples: 16,
             feedback: 0.9,
+            upscale: false,
         }
     }
 
@@ -97,11 +108,40 @@ impl TaaConfig {
         self
     }
 
+    /// Turns temporal upscaling ([`Self::upscale`]) on or off.
+    #[inline]
+    #[must_use]
+    pub const fn with_upscaling(mut self, upscale: bool) -> Self {
+        self.upscale = upscale;
+        self
+    }
+
+    /// Whether TAA is enabled with temporal upscaling ([`Self::upscale`]).
+    #[inline]
+    #[must_use]
+    pub const fn upscales(&self) -> bool {
+        self.enabled && self.upscale
+    }
+
     /// The jitter sequence length actually used, clamped to `2..=`[`MAX_TAA_SAMPLES`].
     #[inline]
     #[must_use]
     pub fn sample_count(&self) -> u32 {
         self.samples.clamp(2, MAX_TAA_SAMPLES)
+    }
+
+    /// The jitter sequence length used when the scene renders at `area` times the output's
+    /// pixel count (the render scale squared). Upscaling spreads one low-resolution pixel over
+    /// `1 / area` output pixels, so the sequence is [`Self::samples`]` / area` long, giving every
+    /// output pixel as many samples as at full resolution, up to [`MAX_TAA_SAMPLES`]. Without
+    /// upscaling, or at full resolution, it is [`Self::sample_count`].
+    #[must_use]
+    pub fn sample_count_at(&self, area: f32) -> u32 {
+        if !self.upscale || !(area > 0.0 && area < 1.0) {
+            return self.sample_count();
+        }
+        let wanted = (self.sample_count() as f32 / area).ceil();
+        (wanted.min(MAX_TAA_SAMPLES as f32) as u32).clamp(2, MAX_TAA_SAMPLES)
     }
 
     /// Blend weight of the current frame for a pixel in motion (`1 - feedback`). A feedback that
