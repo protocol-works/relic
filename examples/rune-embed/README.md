@@ -33,7 +33,9 @@ The quality pane (`Q`) sets render scale, MSAA, the post-processing effects and 
 particle count while the scene runs. Its `Low`, `Balanced` and `High` presets fill those in, and
 also size scenes whose cost does not shrink with resolution, such as Instancing. `Auto` picks a
 preset from the device and steps down while frames stay slow. An effect draws when both the scene
-and the pane have it on.
+and the pane have it on. The **Temporal anti-aliasing** group turns on TAA in place of FXAA, and
+**Upscaling** under it has TAA rebuild the full resolution from the render scale instead of
+stretching it. Both stay as set when a preset or `Auto` changes the scale.
 
 ```bash
 just rune-embed --quality low                                 # auto (default) | low | balanced | high
