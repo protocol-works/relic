@@ -92,7 +92,9 @@ fn skinned_card(material: StandardMaterial, repeat: f32) -> SkinnedMesh {
 fn detail_mapped_and_skinned_textures_are_as_sharp_upscaled_as_natively() {
     let Some(gpu) = gpu() else { return };
 
-    // A neutral detail map changes no colour but draws through the detail shader variant.
+    // A uniform detail map draws through the detail shader variant. Built this way it darkens
+    // the albedo uniformly (to about a third) rather than leaving it unchanged, which the
+    // native-to-upscaled comparison does not depend on.
     let mut detailed = lit_stage();
     let map = checker(&mut detailed);
     let n = DETAIL_NEUTRAL;

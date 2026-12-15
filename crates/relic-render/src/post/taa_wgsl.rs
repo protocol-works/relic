@@ -106,10 +106,10 @@ fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
-/// Bicubic Catmull-Rom history fetch from five bilinear taps, which keeps the history sharp
-/// under sub-pixel reprojection.
-fn sample_history(uv: vec2<f32>) -> vec4<f32> {
-    let sample_pos = uv * u.viewport.xy;
+/// Bicubic Catmull-Rom fetch of `tex` (`size` = `[width, height, 1 / width, 1 / height]`)
+/// from five bilinear taps, which keeps the history sharp under sub-pixel reprojection.
+fn catmull_rom(tex: texture_2d<f32>, uv: vec2<f32>, size: vec4<f32>) -> vec4<f32> {
+    let sample_pos = uv * size.xy;
     let center = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
     let f = sample_pos - center;
     let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
@@ -117,14 +117,14 @@ fn sample_history(uv: vec2<f32>) -> vec4<f32> {
     let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
     let w3 = f * f * (-0.5 + 0.5 * f);
     let w12 = w1 + w2;
-    let uv0 = (center - vec2<f32>(1.0)) * u.viewport.zw;
-    let uv3 = (center + vec2<f32>(2.0)) * u.viewport.zw;
-    let uv12 = (center + w2 / w12) * u.viewport.zw;
-    var sum = textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv12.x, uv0.y), 0.0) * (w12.x * w0.y);
-    sum += textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv0.x, uv12.y), 0.0) * (w0.x * w12.y);
-    sum += textureSampleLevel(history_tex, lin_sampler, uv12, 0.0) * (w12.x * w12.y);
-    sum += textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv3.x, uv12.y), 0.0) * (w3.x * w12.y);
-    sum += textureSampleLevel(history_tex, lin_sampler, vec2<f32>(uv12.x, uv3.y), 0.0) * (w12.x * w3.y);
+    let uv0 = (center - vec2<f32>(1.0)) * size.zw;
+    let uv3 = (center + vec2<f32>(2.0)) * size.zw;
+    let uv12 = (center + w2 / w12) * size.zw;
+    var sum = textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv0.y), 0.0) * (w12.x * w0.y);
+    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv0.x, uv12.y), 0.0) * (w0.x * w12.y);
+    sum += textureSampleLevel(tex, lin_sampler, uv12, 0.0) * (w12.x * w12.y);
+    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv3.x, uv12.y), 0.0) * (w3.x * w12.y);
+    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv3.y), 0.0) * (w12.x * w3.y);
     let weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
     return max(sum / max(weight, 1e-4), vec4<f32>(0.0));
 }
@@ -188,7 +188,7 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     motion = select(motion, textureLoad(velocity_tex, closest_px, 0).xy, stamped);
 
     let history_uv = uv - motion;
-    let history = sample_history(history_uv);
+    let history = catmull_rom(history_tex, history_uv, u.viewport);
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
 
     // Variance clipping: the moment box, kept inside the neighbourhood's bounds while anything
@@ -253,29 +253,6 @@ fn fs_taa_present(in: FsOut) -> @location(0) vec4<f32> {
 ///
 /// Reads with `textureLoad` and `textureSampleLevel` only, like the resolve.
 pub(super) const TAA_UPSCALE_WGSL: &str = r#"
-/// Bicubic Catmull-Rom fetch of `tex` (`size` = `[width, height, 1 / width, 1 / height]`)
-/// from five bilinear taps.
-fn catmull_rom(tex: texture_2d<f32>, uv: vec2<f32>, size: vec4<f32>) -> vec4<f32> {
-    let sample_pos = uv * size.xy;
-    let center = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
-    let f = sample_pos - center;
-    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    let w3 = f * f * (-0.5 + 0.5 * f);
-    let w12 = w1 + w2;
-    let uv0 = (center - vec2<f32>(1.0)) * size.zw;
-    let uv3 = (center + vec2<f32>(2.0)) * size.zw;
-    let uv12 = (center + w2 / w12) * size.zw;
-    var sum = textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv0.y), 0.0) * (w12.x * w0.y);
-    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv0.x, uv12.y), 0.0) * (w0.x * w12.y);
-    sum += textureSampleLevel(tex, lin_sampler, uv12, 0.0) * (w12.x * w12.y);
-    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv3.x, uv12.y), 0.0) * (w3.x * w12.y);
-    sum += textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv3.y), 0.0) * (w12.x * w3.y);
-    let weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return max(sum / max(weight, 1e-4), vec4<f32>(0.0));
-}
-
 /// Weight of a sample `offset` output pixels from an output pixel's centre: `(1 - r²)²` within
 /// one output pixel, zero beyond.
 fn upscale_kernel(offset: vec2<f32>) -> f32 {
