@@ -9,7 +9,7 @@
 //! While nothing moves the history converges after one pass through the sequence, and the stage
 //! stops asking for frames.
 
-use glam::{Mat4, Vec2};
+use glam::{DMat4, Mat4, Vec2};
 use relic_core::Camera;
 
 /// Upper bound on [`TaaConfig::samples`].
@@ -199,13 +199,20 @@ pub(crate) fn taa_jitter_ndc(index: u32, samples: u32, width: u32, height: u32) 
 /// The shift accounts for the current pixel sampling the scene `jitter` away from its centre:
 /// the history holds the unjittered image, so a still camera maps every pixel onto itself
 /// whatever the jitter.
+///
+/// The product is formed in `f64`. Both matrices carry the eye's translation, which far from the
+/// origin is large next to the near plane, and inverting the jittered one in `f32` rounds the
+/// cancellation of that translation into an error that grows with the eye's distance from the
+/// origin (most of a pixel at 200 m). In `f64` it cancels, and the result is close to the
+/// identity for a still camera, so it rounds back to `f32` without that error.
 #[must_use]
 pub(crate) fn reprojection_matrix(
     jittered_view_proj: Mat4,
     prev_view_proj: Mat4,
     jitter: Vec2,
 ) -> Mat4 {
-    Mat4::from_translation(jitter.extend(0.0)) * prev_view_proj * jittered_view_proj.inverse()
+    let shift = DMat4::from_translation(jitter.as_dvec2().extend(0.0));
+    (shift * prev_view_proj.as_dmat4() * jittered_view_proj.as_dmat4().inverse()).as_mat4()
 }
 
 /// Whether `current` is so far from `previous` that reprojection is meaningless and the history
@@ -515,6 +522,96 @@ mod tests {
         // Points behind the previous camera have no history.
         let behind = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::new(0.0, 0.0, 0.0, -1.0));
         assert_eq!(reproject_ndc(behind, Vec2::ZERO, 0.5), None);
+    }
+
+    /// A 1600 × 900 camera at `eye` with a near plane of 5 cm and a far plane of 900 m.
+    fn far_camera(eye: Vec3) -> Camera {
+        Camera::perspective(
+            eye,
+            eye + Vec3::new(-3.0, -1.0, -10.0),
+            Vec3::Y,
+            1.082,
+            1600.0 / 900.0,
+            0.05,
+            900.0,
+        )
+    }
+
+    /// Points spread over `camera`'s view from half a metre to 600 m away.
+    fn points_in_view(camera: &Camera) -> Vec<Vec3> {
+        let forward = camera.forward();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        let mut points = Vec::new();
+        for distance in [0.5, 2.0, 9.0, 40.0, 150.0, 600.0] {
+            for y in -3..=3 {
+                for x in -4..=4 {
+                    let (sx, sy) = (x as f32 * 0.22, y as f32 * 0.14);
+                    points.push(camera.eye + distance * (forward + sx * right + sy * up));
+                }
+            }
+        }
+        points
+    }
+
+    /// Mean and largest distance, in pixels of a 1600 × 900 target, between where
+    /// [`reprojection_matrix`] sends points seen by `current`, under each of 16 jitter samples,
+    /// and where they were under `previous`, shifted by the jitter. Points are projected
+    /// exactly (in `f64`) through the `f32` matrices the GPU draws with and stored as `f32`
+    /// positions and depths, so what is measured is the reprojection's own error, not the
+    /// rasterizer's.
+    fn reprojection_error_px(previous: &Camera, current: &Camera) -> (f32, f32) {
+        let exact = |view_proj: Mat4, p: Vec3| {
+            let clip = view_proj.as_dmat4() * p.as_dvec3().extend(1.0);
+            (clip.truncate() / clip.w).as_vec3()
+        };
+        let px = Vec2::new(800.0, 450.0);
+        let (mut sum, mut worst, mut n) = (0.0_f32, 0.0_f32, 0);
+        for i in 0..16 {
+            let jitter = taa_jitter_ndc(i, 16, 1600, 900);
+            let jittered = current.with_jitter(jitter);
+            let m = reprojection_matrix(jittered.view_proj(), previous.view_proj(), jitter);
+            for p in points_in_view(current) {
+                let seen = exact(jittered.view_proj(), p);
+                let history = reproject_ndc(m, seen.truncate(), seen.z).unwrap_or(Vec2::INFINITY);
+                let expected = exact(previous.view_proj(), p).truncate() + jitter;
+                let error = ((history - expected) * px).length();
+                sum += error;
+                worst = worst.max(error);
+                n += 1;
+            }
+        }
+        (sum / n as f32, worst)
+    }
+
+    #[test]
+    fn a_still_camera_far_from_the_origin_reprojects_every_pixel_onto_itself() {
+        // The jittered matrix carries the eye's 200 m translation: inverted in `f32` its
+        // rounding left the history up to most of a pixel off, which softened a still view.
+        let cam = far_camera(Vec3::new(25.7, 7.5, 192.0));
+        let (mean, worst) = reprojection_error_px(&cam, &cam);
+        eprintln!("still at 200 m: mean {mean:.5} px, worst {worst:.5} px");
+        assert!(worst < 0.01, "mean {mean} px, worst {worst} px");
+        // And near the origin, as before.
+        let cam = far_camera(Vec3::new(3.2, 2.4, -8.1));
+        let (mean, worst) = reprojection_error_px(&cam, &cam);
+        assert!(
+            worst < 0.01,
+            "near the origin: mean {mean} px, worst {worst} px"
+        );
+    }
+
+    #[test]
+    fn a_moving_camera_far_from_the_origin_reprojects_onto_where_each_point_was() {
+        let eye = Vec3::new(25.7, 7.5, 192.0);
+        let previous = far_camera(eye);
+        let current = far_camera(eye + Vec3::new(0.06, -0.02, -0.11)).look_at(
+            eye + Vec3::new(0.06, -0.02, -0.11),
+            previous.target + Vec3::X * 0.04,
+        );
+        let (mean, worst) = reprojection_error_px(&previous, &current);
+        eprintln!("moving at 200 m: mean {mean:.5} px, worst {worst:.5} px");
+        assert!(worst < 0.01, "mean {mean} px, worst {worst} px");
     }
 
     #[test]
