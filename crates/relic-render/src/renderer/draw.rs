@@ -45,7 +45,8 @@ impl Renderer {
         let Some(shadow_pass) = &self.shadow_pass else {
             return;
         };
-        let mut pass = self.shadow_atlas.begin_pass(encoder);
+        let timestamps = self.pass_timestamps("shadow maps");
+        let mut pass = self.shadow_atlas.begin_timed_pass(encoder, timestamps);
         for slot in 0..count {
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
             if !self.shadow_draws[slot].is_empty() {

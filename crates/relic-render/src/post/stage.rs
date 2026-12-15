@@ -7,6 +7,7 @@ use wgpu::util::DeviceExt;
 
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
 use super::{create_2d_attachment, create_fullscreen_pipeline};
+use crate::timing::{PassTimer, pass_writes};
 
 /// Per-frame inputs shared by every lazy stage.
 pub(super) struct StageCx<'a> {
@@ -26,6 +27,8 @@ pub(super) struct StageCx<'a> {
     pub(super) sampler: &'a wgpu::Sampler,
     /// `true` when an upstream view changed identity and cached bind groups must be rebuilt.
     pub(super) rebuild: bool,
+    /// GPU timer of the frame being drawn, or `None` while timings are off.
+    pub(super) timer: Option<&'a PassTimer>,
 }
 
 impl StageCx<'_> {
@@ -33,6 +36,14 @@ impl StageCx<'_> {
     pub(super) fn viewport(&self) -> [f32; 4] {
         let (w, h) = (self.width.max(1) as f32, self.height.max(1) as f32);
         [w, h, 1.0 / w, 1.0 / h]
+    }
+
+    /// Timestamp writes for a pass of the stage named `name` (GPU timings).
+    pub(super) fn timestamps(
+        &self,
+        name: &'static str,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        pass_writes(self.timer, name)
     }
 }
 
@@ -178,13 +189,14 @@ pub(super) fn fullscreen_pipeline(
     create_fullscreen_pipeline(device, label, &layout, shader, fs_entry, format, None)
 }
 
-/// Records one fullscreen triangle into `view` (cleared to black first).
+/// Records one fullscreen triangle into `view` (cleared to black first), writing `timestamps`.
 pub(super) fn fullscreen_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
+    timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -198,7 +210,7 @@ pub(super) fn fullscreen_pass(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: timestamps,
         occlusion_query_set: None,
         multiview_mask: None,
     });

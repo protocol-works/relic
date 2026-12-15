@@ -502,6 +502,15 @@ impl ShadowAtlas {
     /// Record each active shadow caster into its tile inside this pass by calling
     /// [`Self::set_tile_viewport`] and [`crate::InstancedMeshPass::draw_shadow`].
     pub fn begin_pass<'e>(&'e self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        self.begin_timed_pass(encoder, None)
+    }
+
+    /// [`Self::begin_pass`] writing `timestamps` (GPU timings).
+    pub(crate) fn begin_timed_pass<'e>(
+        &'e self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-shadow-atlas-pass"),
             color_attachments: &[],
@@ -513,7 +522,7 @@ impl ShadowAtlas {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: timestamps,
             occlusion_query_set: None,
             multiview_mask: None,
         })

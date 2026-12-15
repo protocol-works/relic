@@ -21,6 +21,7 @@ use super::stage::{
 };
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::texture::sampled_texture_entry;
+use crate::timing::{PassTimer, pass_writes};
 
 /// Upper bound on [`SsrConfig::max_steps`].
 pub const MAX_SSR_STEPS: u32 = 128;
@@ -344,6 +345,7 @@ impl SsrStage {
     pub(super) fn begin_surface<'e>(
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
+        timer: Option<&PassTimer>,
     ) -> Option<wgpu::RenderPass<'e>> {
         let surface = self.surface.as_ref()?;
         let clear = |view, color| {
@@ -377,7 +379,7 @@ impl SsrStage {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: pass_writes(timer, "ssr surface"),
             occlusion_query_set: None,
             multiview_mask: None,
         }))
@@ -520,9 +522,18 @@ impl SsrStage {
             &targets.hiz.levels[0],
             &pipes.hiz_copy,
             &bgs.hiz_copy,
+            cx.timestamps("ssr"),
         );
         for (dst, bg) in targets.hiz.levels[1..].iter().zip(&bgs.hiz_down) {
-            depth_pass(encoder, "relic-ssr-hiz-down-pass", dst, &pipes.hiz_down, bg);
+            let ts = cx.timestamps("ssr");
+            depth_pass(
+                encoder,
+                "relic-ssr-hiz-down-pass",
+                dst,
+                &pipes.hiz_down,
+                bg,
+                ts,
+            );
         }
         for (dst, bg) in targets.pyramid.levels.iter().zip(&bgs.pyramid_down) {
             fullscreen_pass(
@@ -531,6 +542,7 @@ impl SsrStage {
                 dst,
                 &pipes.pyramid_down,
                 bg,
+                cx.timestamps("ssr"),
             );
         }
         fullscreen_pass(
@@ -539,6 +551,7 @@ impl SsrStage {
             &targets.out.view,
             &pipes.resolve,
             &bgs.resolve,
+            cx.timestamps("ssr"),
         );
     }
 
@@ -694,13 +707,14 @@ fn depth_pipeline(
     })
 }
 
-/// Records one fullscreen triangle into the depth-only attachment `view`.
+/// Records one fullscreen triangle into the depth-only attachment `view`, writing `timestamps`.
 fn depth_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
+    timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -713,7 +727,7 @@ fn depth_pass(
             }),
             stencil_ops: None,
         }),
-        timestamp_writes: None,
+        timestamp_writes: timestamps,
         occlusion_query_set: None,
         multiview_mask: None,
     });

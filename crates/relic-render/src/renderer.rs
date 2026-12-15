@@ -362,6 +362,7 @@ pub struct Renderer {
     ribbon_verts: Vec<RibbonVertex>,
     offscreen: offscreen::OffscreenViews,
     motion: motion::MotionHistory,
+    gpu_timer: Option<crate::timing::GpuTimer>,
     stats: RenderStats,
 }
 
@@ -452,6 +453,7 @@ impl Renderer {
             ribbon_verts: Vec::with_capacity(1024),
             offscreen: offscreen::OffscreenViews::default(),
             motion: motion::MotionHistory::default(),
+            gpu_timer: None,
             stats: RenderStats::default(),
         }
     }
@@ -2071,69 +2073,6 @@ impl Renderer {
         }
     }
 
-    fn push_line_draw(
-        opaque: &mut Vec<LineDraw>,
-        transparent: &mut Vec<LineDraw>,
-        range: Range<u32>,
-        blend: LineBlend,
-        depth_write: bool,
-    ) {
-        if range.is_empty() {
-            return;
-        }
-        let list = if blend == LineBlend::Opaque {
-            opaque
-        } else {
-            transparent
-        };
-        match list.last_mut() {
-            Some(last)
-                if last.range.end == range.start
-                    && last.blend == blend
-                    && last.depth_write == depth_write =>
-            {
-                last.range.end = range.end;
-            }
-            _ => list.push(LineDraw {
-                range,
-                blend,
-                depth_write,
-            }),
-        }
-    }
-
-    fn push_mesh_draw(list: &mut Vec<MeshDraw>, draw: MeshDraw) {
-        match list.last_mut() {
-            Some(last)
-                if last.key == draw.key
-                    && last.pipeline == draw.pipeline
-                    && last.tex == draw.tex
-                    && last.range.end == draw.range.start =>
-            {
-                last.range.end = draw.range.end;
-            }
-            _ => list.push(draw),
-        }
-    }
-
-    fn push_outline_mesh_draw(list: &mut Vec<(GeoKey, Range<u32>)>, key: GeoKey, inst_idx: u32) {
-        match list.last_mut() {
-            Some((last_key, last_range)) if *last_key == key && last_range.end == inst_idx => {
-                last_range.end = inst_idx + 1;
-            }
-            _ => list.push((key, inst_idx..inst_idx + 1)),
-        }
-    }
-
-    fn push_outline_skinned_draw(list: &mut Vec<Range<usize>>, idx: usize) {
-        match list.last_mut() {
-            Some(last) if last.end == idx => {
-                last.end = idx + 1;
-            }
-            _ => list.push(idx..idx + 1),
-        }
-    }
-
     fn evict_stale(&mut self) {
         let frame = self.frame;
         let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
@@ -2223,6 +2162,7 @@ impl Renderer {
         target: &OffscreenTarget,
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
+        self.begin_timed_frame(encoder, None);
         self.encode_into_with_custom_draws_inner(
             device,
             queue,
@@ -2233,6 +2173,7 @@ impl Renderer {
             |_| true,
             custom_draws,
         );
+        self.end_timed_frame();
     }
 
     pub(super) fn encode_into_with_custom_draws_inner(
@@ -2261,7 +2202,8 @@ impl Renderer {
         let keep_depth = store_depth(self);
         if self.scene_capture.any() {
             {
-                let mut pass = target.begin_with_msaa_and_depth_store(encoder, clear, true, true);
+                let ts = self.pass_timestamps("scene opaque");
+                let mut pass = target.begin_clear_pass(encoder, clear, true, true, ts);
                 self.draw_opaque_phase(&mut pass);
             }
             if let Some(grab) = &mut self.transmission_grab {
@@ -2270,13 +2212,14 @@ impl Renderer {
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             {
-                let mut pass = target.begin_load_with_depth_store(encoder, keep_depth);
+                let ts = self.pass_timestamps("scene transparent");
+                let mut pass = target.begin_load_pass(encoder, keep_depth, ts);
                 self.draw_transmissive_and_transparent_phase(&mut pass);
                 custom_draws(self, &mut pass);
             }
         } else {
-            let mut pass =
-                target.begin_with_msaa_and_depth_store(encoder, clear, false, keep_depth);
+            let ts = self.pass_timestamps("scene");
+            let mut pass = target.begin_clear_pass(encoder, clear, false, keep_depth, ts);
             self.draw(&mut pass);
             custom_draws(self, &mut pass);
         }
@@ -2315,8 +2258,10 @@ impl Renderer {
 }
 
 mod draw;
+mod draw_lists;
 mod edge_cache;
 mod geo_key;
+mod gpu_timings;
 mod instanced;
 mod lighting;
 mod material_cache;

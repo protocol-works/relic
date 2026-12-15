@@ -15,6 +15,7 @@ use super::stage::{
 };
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
+use crate::timing::{PassTimer, pass_writes};
 
 /// Upper bound on [`SmaaConfig::max_search_steps`].
 pub const MAX_SMAA_SEARCH_STEPS: u32 = 32;
@@ -229,6 +230,7 @@ impl SmaaStage {
         cfg: &SmaaConfig,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
+        timer: Option<&PassTimer>,
     ) {
         let (Some(targets), Some(blend_pipeline)) =
             (&self.targets, self.blend_pipelines.get(&dst_format))
@@ -250,6 +252,7 @@ impl SmaaStage {
             &targets.edges.view,
             &self.edges_pipeline,
             &targets.edges_bg,
+            pass_writes(timer, "smaa"),
         );
         fullscreen_pass(
             encoder,
@@ -257,6 +260,7 @@ impl SmaaStage {
             &targets.weights.view,
             &self.weights_pipeline,
             &targets.weights_bg,
+            pass_writes(timer, "smaa"),
         );
         fullscreen_pass(
             encoder,
@@ -264,6 +268,7 @@ impl SmaaStage {
             dst_view,
             blend_pipeline,
             &targets.blend_bg,
+            pass_writes(timer, "smaa"),
         );
     }
 

@@ -307,6 +307,7 @@ impl BokehStage {
             &targets.prefilter.view,
             &pipes.prefilter,
             &bgs.prefilter,
+            cx.timestamps("depth of field"),
         );
         fullscreen_pass(
             encoder,
@@ -314,6 +315,7 @@ impl BokehStage {
             &targets.gather.view,
             &pipes.gather,
             &bgs.gather,
+            cx.timestamps("depth of field"),
         );
         fullscreen_pass(
             encoder,
@@ -321,6 +323,7 @@ impl BokehStage {
             &targets.out.view,
             &pipes.combine,
             &bgs.combine,
+            cx.timestamps("depth of field"),
         );
     }
 

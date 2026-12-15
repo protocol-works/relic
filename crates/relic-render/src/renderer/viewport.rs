@@ -344,6 +344,7 @@ impl EmbeddedViewport {
                 reactive_draws,
             );
         } else {
+            self.renderer.begin_timed_frame(encoder, None);
             self.renderer.encode_into_with_custom_draws_inner(
                 device,
                 queue,
@@ -354,6 +355,7 @@ impl EmbeddedViewport {
                 |_| false,
                 custom_draws,
             );
+            self.renderer.end_timed_frame();
         }
     }
 

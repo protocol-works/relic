@@ -252,6 +252,7 @@ impl OcclusionStage {
             &out.view,
             &pipe.pipeline,
             bind_group,
+            cx.timestamps("contact shadows"),
         );
     }
 

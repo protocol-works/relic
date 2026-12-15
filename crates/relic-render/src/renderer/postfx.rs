@@ -103,6 +103,7 @@ impl Renderer {
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
         reactive_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
     ) {
+        self.begin_timed_frame(encoder, Some(composer));
         composer.ensure_output_size(device, output_target.width(), output_target.height());
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
         // the selection outline, an overlay on the finished image, keeps the original one.
@@ -152,6 +153,7 @@ impl Renderer {
         }
         composer.encode_post(device, queue, encoder, &jittered, output_target);
         composer.config_mut().outline.enabled = prev_outline;
+        self.end_timed_frame();
     }
 
     /// One-call HDR post-processed render: renders `scene` through `composer` (SSAO + HDR Bloom +

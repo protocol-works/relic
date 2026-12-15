@@ -69,6 +69,7 @@ impl std::error::Error for RenderError {}
 pub struct GpuContextOptions {
     compute: bool,
     texture_compression: bool,
+    gpu_timings: bool,
 }
 
 impl GpuContextOptions {
@@ -104,6 +105,36 @@ impl GpuContextOptions {
     pub fn with_texture_compression(mut self, texture_compression: bool) -> Self {
         self.texture_compression = texture_compression;
         self
+    }
+
+    /// Enables timestamp queries ([`crate::GPU_TIMING_FEATURES`]) when the adapter offers them,
+    /// so [`crate::Renderer::set_gpu_timings`] can measure each pass ([`crate::GpuTimings`]).
+    ///
+    /// Nothing is required of the adapter: one without timestamps (many browsers) yields a device
+    /// without the feature, and timings report as unavailable.
+    #[inline]
+    #[must_use]
+    pub fn with_gpu_timings(mut self, gpu_timings: bool) -> Self {
+        self.gpu_timings = gpu_timings;
+        self
+    }
+
+    /// Whether the adapter's timestamp queries are enabled ([`Self::with_gpu_timings`]).
+    #[inline]
+    pub fn gpu_timings(&self) -> bool {
+        self.gpu_timings
+    }
+
+    /// The optional features these options ask of `adapter`, masked to what it offers.
+    fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
+        let mut features = wgpu::Features::empty();
+        if self.texture_compression {
+            features |= crate::supported_texture_compression(adapter);
+        }
+        if self.gpu_timings {
+            features |= crate::supported_gpu_timing_features(adapter);
+        }
+        features
     }
 
     /// Whether baseline WebGPU limits are requested ([`Self::with_compute`]).
@@ -177,11 +208,7 @@ impl GpuContext {
             })
             .await
             .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
-        let required_features = if options.texture_compression {
-            crate::supported_texture_compression(&adapter)
-        } else {
-            wgpu::Features::empty()
-        };
+        let required_features = options.features(&adapter);
         let base_limits = if options.compute {
             wgpu::Limits::default()
         } else {
@@ -416,7 +443,10 @@ mod tests {
     fn each_option_is_set_and_cleared_on_its_own() {
         let none = GpuContextOptions::new();
         assert_eq!(none, GpuContextOptions::default());
-        assert!(!none.compute() && !none.texture_compression());
+        assert!(!none.compute() && !none.texture_compression() && !none.gpu_timings());
+        let timed = none.with_gpu_timings(true);
+        assert!(timed.gpu_timings() && !timed.compute() && !timed.texture_compression());
+        assert_eq!(timed.with_gpu_timings(false), none);
 
         let compute = none.with_compute(true);
         assert!(compute.compute() && !compute.texture_compression());

@@ -148,7 +148,8 @@ impl EffectComposer {
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<wgpu::RenderPass<'e>> {
-        self.lazy.ssr.as_ref()?.begin_surface(encoder)
+        let timer = self.pass_timer.as_ref();
+        self.lazy.ssr.as_ref()?.begin_surface(encoder, timer)
     }
 
     /// Returns `true` if the contact-shadow / occlusion-fold output target is allocated.
@@ -322,6 +323,7 @@ impl EffectComposer {
             depth: &depth,
             sampler: &sampler,
             rebuild,
+            timer: None,
         };
         let mut color = self.hdr_target.resolve_view().clone();
         if occlusion {
@@ -404,6 +406,7 @@ impl EffectComposer {
             depth,
             sampler: &self.linear_sampler,
             rebuild: false,
+            timer: self.pass_timer.as_ref(),
         };
         if mask & OCCLUSION_BIT != 0
             && let Some(stage) = &self.lazy.occlusion
@@ -480,7 +483,15 @@ impl EffectComposer {
         dst_format: wgpu::TextureFormat,
     ) {
         if let Some(stage) = &self.lazy.smaa {
-            stage.encode(queue, encoder, &self.config.smaa, dst_view, dst_format);
+            let timer = self.pass_timer.as_ref();
+            stage.encode(
+                queue,
+                encoder,
+                &self.config.smaa,
+                dst_view,
+                dst_format,
+                timer,
+            );
         }
     }
 }
