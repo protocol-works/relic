@@ -786,6 +786,7 @@ pub(crate) mod lightmap_wgsl;
 pub(crate) mod physical_wgsl;
 mod pipeline_key;
 mod retained;
+pub(crate) mod shadow_wgsl;
 mod shared;
 mod surface_detail_wgsl;
 pub(crate) mod translucency_wgsl;
