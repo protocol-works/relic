@@ -146,6 +146,63 @@ fn neutral_detail_and_unshifted_parallax_leave_the_floor_as_it_was() {
     }
 }
 
+/// Detail texels are data: a detail texture flagged sRGB, as [`Texture2D::from_rgba8`] builds
+/// it by default, reads its stored bytes rather than decoding them as colour, so its neutral
+/// texel leaves the floor as it was and any other texel acts as it would in a linear texture.
+#[test]
+fn an_srgb_flagged_detail_texture_reads_its_bytes_as_data() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let mut scene = scene();
+    let camera = tilted_camera(50.0);
+    let base = textured(&mut scene);
+    let plain = floor(&gpu, &mut renderer, &mut scene, base, &camera);
+
+    let n = DETAIL_NEUTRAL;
+    // Built with the defaults a user reaches for first: sRGB, filtered, mipmapped.
+    let neutral = scene.add_texture(Texture2D::from_rgba8(4, 4, [n, n, n, 255].repeat(16)));
+    assert!(scene.texture(neutral).is_some_and(Texture2D::srgb));
+    let frame = floor(
+        &gpu,
+        &mut renderer,
+        &mut scene,
+        base.with_detail_map(DetailMap::new(neutral)),
+        &camera,
+    );
+    assert!(
+        frame == plain,
+        "an sRGB-flagged neutral detail map changed the floor"
+    );
+    // The data copy is uploaded once, not again each frame.
+    let uploaded = renderer.cached_texture_count();
+    let material = base.with_detail_map(DetailMap::new(neutral));
+    floor(&gpu, &mut renderer, &mut scene, material, &camera);
+    assert_eq!(renderer.cached_texture_count(), uploaded);
+
+    let texel = [70, 190, 100, 255];
+    let as_data = DetailMap::new(detail_texture(&mut scene, texel));
+    let as_colour = DetailMap::new(texture(&mut scene, 1, 1, texel.to_vec(), true));
+    let data = floor(
+        &gpu,
+        &mut renderer,
+        &mut scene,
+        base.with_detail_map(as_data),
+        &camera,
+    );
+    assert!(data != plain, "the detail texel changes the floor");
+    let colour = floor(
+        &gpu,
+        &mut renderer,
+        &mut scene,
+        base.with_detail_map(as_colour),
+        &camera,
+    );
+    assert!(
+        colour == data,
+        "the sRGB flag changed how the detail texel reads"
+    );
+}
+
 #[test]
 fn detail_changes_the_floor_only_where_its_mask_lets_it() {
     let Some(gpu) = gpu() else { return };

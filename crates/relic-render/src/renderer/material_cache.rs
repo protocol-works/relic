@@ -205,9 +205,11 @@ impl Renderer {
         // stored under that key.
         if material.has_surface_detail() {
             let detail = material.detail_map.filter(|d| d.is_active());
+            // The packed texels are data: read the stored bytes even from an sRGB-flagged
+            // texture, so `DETAIL_NEUTRAL` stays neutral however the texture was built.
             let texture = detail.and_then(|d| {
                 self.textures
-                    .resolve(device, queue, scene, Some(d.texture), frame)
+                    .resolve_linear(device, queue, scene, Some(d.texture), frame)
             });
             // Parallax reads the height from the normal map's alpha.
             let parallax = material.parallax.filter(|_| tex.maps[1].is_some());

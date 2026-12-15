@@ -19,9 +19,15 @@ use crate::texture::{GpuTexture2D, MipGenerator};
 ///
 /// Offscreen render targets live beside the uploads under keys of their own: a [`TextureId`]
 /// bound with [`Self::bind_target`] resolves to its target instead of the scene texture.
+///
+/// A texture that holds data rather than colour can be read through [`Self::resolve_linear`],
+/// which uploads an sRGB-flagged one a second time as linear and remembers that copy in
+/// `linear_copies`.
 #[derive(Debug, Default)]
 pub(super) struct TextureCache {
     pub(super) map: HashMap<u64, Cached<GpuTexture2D>>,
+    /// `content_id` of an sRGB-flagged texture → key of its linear copy in `map`.
+    linear_copies: HashMap<u64, u64>,
     mips: MipGenerator,
     targets: HashMap<u64, GpuTexture2D>,
     bound_targets: HashMap<TextureId, u64>,
@@ -56,6 +62,45 @@ impl TextureCache {
         });
         entry.last_used = frame;
         Some(key)
+    }
+
+    /// [`Self::resolve`] for a texture whose bytes are data, not colour: an sRGB-flagged texture
+    /// is uploaded once more as linear (with its mip chain rebuilt for that flag) and that copy
+    /// is returned, so the shader reads the stored bytes whatever the flag says.
+    pub(super) fn resolve_linear(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: Option<TextureId>,
+        frame: u64,
+    ) -> Option<u64> {
+        let tex = scene.texture(id?)?;
+        if !tex.srgb() || id.is_some_and(|id| self.bound_targets.contains_key(&id)) {
+            return self.resolve(device, queue, scene, id, frame);
+        }
+        let key = tex.content_id();
+        if let Some(&copy) = self.linear_copies.get(&key)
+            && let Some(entry) = self.map.get_mut(&copy)
+        {
+            entry.last_used = frame;
+            return Some(copy);
+        }
+        let linear = tex.clone().with_srgb(false);
+        let copy = linear.content_id();
+        let gpu = self
+            .mips
+            .upload(device, queue, "relic-scene-texture-linear", &linear);
+        self.map.insert(copy, Cached::new(gpu, frame));
+        self.linear_copies.insert(key, copy);
+        Some(copy)
+    }
+
+    /// Drops uploads whose `last_used` frame is not `fresh`, and forgets linear copies so dropped.
+    pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
+        self.map.retain(|_, t| fresh(t.last_used));
+        let map = &self.map;
+        self.linear_copies.retain(|_, copy| map.contains_key(copy));
     }
 
     /// Uploads `texture` as a GPU texture the caller keeps, with its mip chain.
