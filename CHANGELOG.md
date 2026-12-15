@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `StandardMaterial::detail_map`, `StandardMaterial::parallax` and
   `MeshPipelineKey::surface_detail` are new public fields, so struct literals of those types
   must add them.
+- Examples: the `surface-detail` feature scene puts the stone floor and brick wall of the
+  `surface_detail` example in `rune-embed` and the web build, with the detail map and parallax
+  occlusion on switches and sliders. Scene shortcuts continue on `⌘L`.
 
 ### Fixed — Normal Maps Up Close
 

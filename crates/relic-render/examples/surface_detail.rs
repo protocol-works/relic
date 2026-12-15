@@ -25,9 +25,9 @@ use glam::Vec3;
 use relic_core::{Camera, PerspectiveCamera, Scene};
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
-#[path = "shared/surface_detail_scene.rs"]
+#[path = "../../../examples/scenes/src/feature/surface_detail/surfaces.rs"]
 mod surface_detail_scene;
-use surface_detail_scene::{Layers, scene};
+use surface_detail_scene::{Layers, SurfaceDetailScene};
 
 const PANE_WIDTH: u32 = 640;
 const PANE_HEIGHT: u32 = 400;
@@ -76,18 +76,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let plain = scene(Layers {
-        detail: false,
-        parallax: false,
-    });
-    let detailed = scene(Layers {
-        detail: true,
-        parallax: false,
-    });
-    let full = scene(Layers {
-        detail: true,
-        parallax: true,
-    });
+    let plain = SurfaceDetailScene::new(Layers::NONE).scene;
+    let detailed = SurfaceDetailScene::new(Layers::DETAIL).scene;
+    let full = SurfaceDetailScene::new(Layers::FULL).scene;
     let panes: [(&Scene, Camera); 4] = [
         (&plain, far_camera()),
         (&detailed, far_camera()),
