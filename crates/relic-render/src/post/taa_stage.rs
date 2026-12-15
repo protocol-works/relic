@@ -48,7 +48,7 @@ struct TaaUniforms {
     /// frame, history weight kept at rest]` (see `fs_taa_upscale`).
     upscale: [f32; 4],
     /// `[read the reactive mask, read last frame's reactive mask, unused, unused]`.
-    reactive: [f32; 4],
+    flags: [f32; 4],
 }
 
 /// Radius-one bump kernel of the upscaling resolve integrated over the plane (`π / 3` output
@@ -436,7 +436,7 @@ impl TaaStage {
             },
             output,
             upscale: upscale_params(cx, area, samples),
-            reactive: [
+            flags: [
                 if reactive { 1.0 } else { 0.0 },
                 if reactive_last { 1.0 } else { 0.0 },
                 0.0,

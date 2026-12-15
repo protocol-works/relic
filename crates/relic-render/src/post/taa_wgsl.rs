@@ -76,7 +76,7 @@ struct TaaUniforms {
     /// history weight kept at rest]`.
     upscale: vec4<f32>,
     /// `[read the reactive mask, read last frame's reactive mask, unused, unused]`.
-    reactive: vec4<f32>,
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: TaaUniforms;
@@ -209,9 +209,9 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     // Custom draws that marked this pixel (particles, cloth) have no motion vectors: take them
     // as drawn this frame, and where they were last frame take what is there now, rather than
     // blend in their old positions.
-    if u.reactive.x > 0.5 {
+    if u.flags.x > 0.5 {
         weight = max(weight, textureLoad(reactive_tex, px, 0).r);
-        if u.reactive.y > 0.5 {
+        if u.flags.y > 0.5 {
             weight = max(weight, textureLoad(reactive_prev_tex, px, 0).r);
         }
     }
@@ -342,9 +342,9 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     // Custom draws that marked the input pixel showing this output pixel (particles, cloth)
     // have no motion vectors: as in `fs_taa`, take them as drawn this frame, and where they
     // were last frame take what is there now. The masks are at the input size.
-    if u.reactive.x > 0.5 {
+    if u.flags.x > 0.5 {
         var marked = textureLoad(reactive_tex, base_px, 0).r;
-        if u.reactive.y > 0.5 {
+        if u.flags.y > 0.5 {
             marked = max(marked, textureLoad(reactive_prev_tex, base_px, 0).r);
         }
         prior *= 1.0 - clamp(marked, 0.0, 1.0);
