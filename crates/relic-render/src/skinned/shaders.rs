@@ -438,8 +438,11 @@ fn perturb_normal(
     if abs(normal_scale) <= 1e-4 {
         return geom_n;
     }
+    // The thresholds are relative to the derivatives' own size: up close a pixel spans
+    // little UV and little surface, which is not a degenerate mapping.
+    let duv_len2 = dot(duv1, duv1) + dot(duv2, duv2);
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
-    if abs(det) <= 1e-10 {
+    if abs(det) <= 1e-6 * duv_len2 {
         return geom_n;
     }
     let sign_det = select(-1.0, 1.0, det >= 0.0);
@@ -449,7 +452,8 @@ fn perturb_normal(
     let b_ortho = pv - geom_n * dot(geom_n, pv);
     let t_len2 = dot(t_ortho, t_ortho);
     let b_len2 = dot(b_ortho, b_ortho);
-    if t_len2 <= 1e-10 || b_len2 <= 1e-10 {
+    let frame_len2 = (dot(dp1, dp1) + dot(dp2, dp2)) * duv_len2;
+    if t_len2 <= 1e-8 * frame_len2 || b_len2 <= 1e-8 * frame_len2 {
         return geom_n;
     }
     let t = t_ortho * inverseSqrt(t_len2);

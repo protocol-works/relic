@@ -19,6 +19,7 @@ mod primitives;
 mod reflections;
 mod splats;
 mod stage;
+mod surface_detail;
 mod text;
 
 use std::path::Path;
@@ -40,6 +41,7 @@ pub use light_shafts::LightShaftHall;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
 pub use splats::GaussianSplats;
+pub use surface_detail::SurfaceDetail;
 pub use text::Typography;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -119,6 +121,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: FineDetail::INFO,
         build: || Box::new(FineDetail::new()),
+    },
+    FeatureEntry {
+        info: SurfaceDetail::INFO,
+        build: || Box::new(SurfaceDetail::new()),
     },
 ];
 
