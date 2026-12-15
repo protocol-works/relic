@@ -802,7 +802,8 @@ pub struct DirectionalLight {
     pub cast_shadow: bool,
     /// Depth comparison bias preventing shadow acne (default `0.0015`).
     pub shadow_bias: f32,
-    /// Orthographic shadow frustum half-extent in world units (`0.0` = auto-fit to scene bounds).
+    /// Orthographic shadow frustum half-extent in world units (`0.0` = auto-fit to scene bounds);
+    /// see [`Self::with_shadow_extent`].
     pub shadow_extent: f32,
     /// Number of Cascaded Shadow Map slices (`1..=4`, default `1` = single orthographic shadow map).
     pub csm_cascades: u8,
@@ -856,6 +857,11 @@ impl DirectionalLight {
     }
 
     /// Sets the orthographic shadow frustum half-extent (`0.0` = auto-fit scene bounds).
+    ///
+    /// The box is centred on the shadow casters' bounds, `extent` wide on each side across the
+    /// light and twice that along it. A receiver past its far side is still shadowed by the
+    /// casters inside the box above it; one beside the box is lit, so the box has to reach every
+    /// receiver whose shadows should show.
     #[inline]
     #[must_use]
     pub const fn with_shadow_extent(mut self, extent: f32) -> Self {

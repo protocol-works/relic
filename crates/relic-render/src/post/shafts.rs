@@ -603,8 +603,10 @@ fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return w.xyz / select(w.w, 1e-6, abs(w.w) < 1e-6);
 }
 
-// `x` = fraction of light reaching `p` through shadow slot `idx`, `y` = 1.0 when `p` lies inside
-// the slot's frustum by `margin`.
+// `x` = fraction of light reaching `p` through shadow slot `idx`; `y` = 1.0 when `p` lies inside
+// the slot's frustum by `margin`, 0.5 when it lies past the far side but inside it sideways, and
+// 0.0 otherwise. Past the far side compares at the far plane, so the casters the slot recorded
+// still shadow it; in front of the near side or beside the frustum is lit.
 fn slot_light(idx: u32, p: vec3<f32>, margin: f32) -> vec2<f32> {
     let slot = u.shadows[min(idx, 15u)];
     let tile_size = slot.atlas_rect_bias.z;
@@ -616,8 +618,7 @@ fn slot_light(idx: u32, p: vec3<f32>, margin: f32) -> vec2<f32> {
     let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let lo = margin;
     let hi = 1.0 - margin;
-    if local_uv.x < lo || local_uv.x > hi || local_uv.y < lo || local_uv.y > hi
-        || ndc.z < lo || ndc.z > hi {
+    if local_uv.x < lo || local_uv.x > hi || local_uv.y < lo || local_uv.y > hi || ndc.z < lo {
         return vec2<f32>(1.0, 0.0);
     }
     let tile_min = slot.atlas_rect_bias.xy;
@@ -628,18 +629,24 @@ fn slot_light(idx: u32, p: vec3<f32>, margin: f32) -> vec2<f32> {
         tile_min + vec2<f32>(tile_size) - half_texel,
     );
     let ref_depth = clamp(ndc.z - slot.atlas_rect_bias.w, 0.0, 1.0);
-    return vec2<f32>(textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth), 1.0);
+    let lit = textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth);
+    return vec2<f32>(lit, select(1.0, 0.5, ndc.z > hi));
 }
 
-// Light reaching `p` from a directional light: the first cascade that contains it decides.
+// Light reaching `p` from a directional light: the first cascade that contains it decides, then
+// the first one it lies past the far side of.
 fn directional_light(base_slot: u32, cascades: u32, p: vec3<f32>) -> f32 {
+    var past_far = vec2<f32>(1.0, 0.0);
     for (var c: u32 = 0u; c < cascades; c = c + 1u) {
         let lit = slot_light(base_slot + c, p, select(0.0, 0.02, cascades > 1u));
-        if lit.y > 0.5 {
+        if lit.y > 0.75 {
             return lit.x;
         }
+        if lit.y > 0.25 && past_far.y < 0.25 {
+            past_far = lit;
+        }
     }
-    return 1.0;
+    return past_far.x;
 }
 
 fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {

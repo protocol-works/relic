@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — Sunlight Past the Shadow Box
+
+- A surface past the far side of a light's shadow map is now shadowed by the casters the map
+  recorded above it instead of counting as lit. A directional `shadow_extent` box that held a
+  building's roof but not its floor let the sun through onto the floor of a closed room, and
+  light shafts glowed under the roof the same way. Surfaces in front of the box or beside it
+  stay lit, and scenes the box already covers render as before.
+
 ### Added — Detail Maps and Parallax Occlusion
 
 - `DetailMap` (`StandardMaterial::with_detail_map`) tiles a finer texture over a material at its

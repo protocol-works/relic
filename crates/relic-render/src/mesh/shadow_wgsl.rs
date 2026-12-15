@@ -4,6 +4,17 @@
 //!
 //! The chunk relies on the including module for `ShadowSlot`, the uniform block `u` (its
 //! `shadows` array and `counts`), `shadow_atlas`, and `shadow_sampler`.
+//!
+//! A shadow map only records the casters inside its light-space box, so a receiver the box does
+//! not cover is decided by which side of the box it lies on:
+//!
+//! - **Beyond the far side** (`ndc.z > 1`): behind everything the map saw along its light ray,
+//!   so it is compared at the far plane. Under a recorded caster it is shadowed; under an empty
+//!   column it is lit. Treating it as lit instead lets the sun through any roof the box holds
+//!   but the floor below falls out of.
+//! - **In front of the near side** (`ndc.z < 0`): ahead of every recorded caster, so it is lit.
+//! - **Beside the box** (outside the tile in `x` or `y`): the map holds nothing about its light
+//!   ray, so it is lit. The box has to reach the receivers for their shadows to show.
 
 pub(crate) const SHADOW_SAMPLING_WGSL: &str = r#"
 // Index the uniform array directly. A 16-way `switch` returning the 80-byte slot by value is
@@ -12,6 +23,9 @@ fn get_shadow_slot(idx: u32) -> ShadowSlot {
     return u.shadows[min(idx, 15u)];
 }
 
+// Fraction of light reaching `offset_pos` through shadow slot `slot_idx`. Beside the slot's box
+// or in front of its near plane is lit; beyond its far plane compares at the far plane, so a
+// recorded caster above still shadows it.
 fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f32 {
     let shadow_count = u32(u.counts.y);
     if slot_idx >= shadow_count {
@@ -29,7 +43,7 @@ fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f3
     let ndc = clip.xyz / clip.w;
     let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0
-        || ndc.z < 0.0 || ndc.z > 1.0 {
+        || ndc.z < 0.0 {
         return 1.0;
     }
     let tile_min = slot.atlas_rect_bias.xy;
@@ -74,6 +88,10 @@ fn sample_csm_shadow_pcf(
 ) -> f32 {
     let shadow_count = u32(u.counts.y);
     let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
+    // The first cascade that holds the receiver decides; failing that, the first one it lies
+    // past the far side of.
+    var past_far = cascade_count;
+    var past_far_pos = world_pos;
     for (var c: u32 = 0u; c < cascade_count; c = c + 1u) {
         let slot_idx = base_slot + c;
         if slot_idx >= shadow_count {
@@ -89,12 +107,19 @@ fn sample_csm_shadow_pcf(
         if clip.w > 1e-6 {
             let ndc = clip.xyz / clip.w;
             let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if local_uv.x >= 0.02 && local_uv.x <= 0.98
-                && local_uv.y >= 0.02 && local_uv.y <= 0.98
-                && ndc.z >= 0.02 && ndc.z <= 0.98 {
+            let beside = local_uv.x < 0.02 || local_uv.x > 0.98
+                || local_uv.y < 0.02 || local_uv.y > 0.98;
+            if !beside && ndc.z >= 0.02 && ndc.z <= 0.98 {
                 return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
             }
+            if !beside && ndc.z > 0.98 && past_far == cascade_count {
+                past_far = c;
+                past_far_pos = offset_pos;
+            }
         }
+    }
+    if past_far < cascade_count {
+        return sample_shadow_slot_at(base_slot + past_far, past_far_pos, ndotl);
     }
     return 1.0;
 }

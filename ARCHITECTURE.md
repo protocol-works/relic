@@ -92,7 +92,9 @@ The frame then records four phases:
 
 1. **Shadows.** Up to `MAX_SHADOW_MAPS` tiles in one depth atlas: cascaded directional shadows with
    blended cascades, spot cones, and six-face point-light shadows. Alpha-cutout casters sample
-   their albedo so perforated meshes cast exact shadows.
+   their albedo so perforated meshes cast exact shadows. A receiver past a map's far side is
+   compared at the far plane, so the casters the map recorded still shadow it; one in front of the
+   map or beside it is lit.
 2. **Opaque and sky.** Into the `OffscreenTarget` (4× MSAA by default; `Rgba16Float` when an
    `EffectComposer` follows, `Rgba8UnormSrgb` otherwise): PBR and cutout batches, skinned meshes,
    opaque custom-shader meshes and lines, then the skybox from the prefiltered environment cubemap.
