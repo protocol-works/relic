@@ -1,16 +1,20 @@
-//! A stone-tiled floor beside a brick wall, with optional detail maps and parallax occlusion,
-//! shared by the `surface_detail` example and `bench_engine`.
+//! A stone-tiled floor beside a brick wall, with optional detail maps and parallax occlusion:
+//! the `surface-detail` feature scene, also included by `relic-render`'s `surface_detail`
+//! example and `bench_engine`.
 //!
 //! The textures are procedural and tile: a `4 × 4` block of stone tiles and a block of bricks,
 //! each with its height in the normal map's alpha, and one packed grain detail map.
 
+// Each includer uses a different part of this module.
+#![allow(dead_code)]
+
 use std::f32::consts::FRAC_PI_2;
 
-use glam::{Quat, Vec3};
+use relic_core::glam::{Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
-    AmbientLight, DetailMap, DirectionalLight, Mesh, Parallax, PlaneGeometry, Scene,
-    StandardMaterial, Texture2D, Transform,
+    AmbientLight, DetailMap, DirectionalLight, Mesh, NodeId, Parallax, PlaneGeometry, Scene,
+    StandardMaterial, Texture2D, TextureId, Transform,
 };
 
 /// Side in texels of every generated texture.
@@ -21,13 +25,34 @@ const FLOOR: (f32, f32) = (8.0, 24.0);
 /// Wall length along Z and height; one brick texture repeat per unit.
 const WALL: (f32, f32) = (24.0, 3.0);
 
-/// Which surface layers [`scene`] puts on the floor and the wall.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Sky colour behind the floor and wall, as `0xRRGGBB` sRGB hex.
+pub(crate) const SKY_HEX: u32 = 0x9fb3c8;
+
+/// How much of each surface layer the floor and the wall get.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Layers {
-    /// Tile the grain detail map over both.
-    pub(crate) detail: bool,
-    /// Recess the mortar and grout with parallax occlusion.
-    pub(crate) parallax: bool,
+    /// Strength of the grain detail map, `0.0..=1.0` (`0.0` leaves it off).
+    pub(crate) detail: f32,
+    /// Parallax depth as a multiple of the authored one (`0.0` leaves it off).
+    pub(crate) parallax: f32,
+}
+
+impl Layers {
+    /// Plain materials.
+    pub(crate) const NONE: Self = Self {
+        detail: 0.0,
+        parallax: 0.0,
+    };
+    /// The grain detail map at full strength.
+    pub(crate) const DETAIL: Self = Self {
+        detail: 1.0,
+        parallax: 0.0,
+    };
+    /// The detail map and parallax occlusion at their authored strength.
+    pub(crate) const FULL: Self = Self {
+        detail: 1.0,
+        parallax: 1.0,
+    };
 }
 
 /// Smooth value noise at `(x, y)` on a lattice that wraps every `period` cells.
@@ -189,50 +214,92 @@ fn grain_detail() -> Texture2D {
     )
 }
 
-/// The floor and wall under a low sun, with `layers` on both.
-pub(crate) fn scene(layers: Layers) -> Scene {
-    let mut scene = Scene::new()
-        .with_background(0x9fb3c8)
-        .with_ambient_light(AmbientLight::new(0xc8d4e8, 0.35))
-        .with_directional_light(
-            DirectionalLight::new(Vec3::new(0.75, 0.42, -0.5), 2.2).with_cast_shadow(true),
-        );
+/// The floor and wall under a low sun, whose layers can change after it is built.
+#[derive(Clone, Debug)]
+pub(crate) struct SurfaceDetailScene {
+    /// The scene to render.
+    pub(crate) scene: Scene,
+    floor: NodeId,
+    wall: NodeId,
+    plain_floor: StandardMaterial,
+    plain_wall: StandardMaterial,
+    grain: TextureId,
+}
 
-    let (stone_albedo, stone_normal) = stone_tiles();
-    let (brick_albedo, brick_normal) = bricks();
-    let grain = scene.add_texture(grain_detail());
-    let mut floor = StandardMaterial::new([1.0; 3], 0.0, 0.85)
-        .with_albedo_map(scene.add_texture(stone_albedo))
-        .with_normal_map(scene.add_texture(stone_normal))
-        .with_uv_scale(FLOOR.0 / 2.0, FLOOR.1 / 2.0)
-        .with_rim(0.0);
-    let mut wall = StandardMaterial::new([1.0; 3], 0.0, 0.9)
-        .with_albedo_map(scene.add_texture(brick_albedo))
-        .with_normal_map(scene.add_texture(brick_normal))
-        .with_uv_scale(WALL.0, WALL.1)
-        .with_rim(0.0);
-    if layers.detail {
-        // A ratio that is not a whole number, so tile and grain line up only rarely.
-        floor = floor.with_detail_map(DetailMap::new(grain).with_uv_scale(2.37, 2.37));
-        wall = wall.with_detail_map(
-            DetailMap::new(grain)
-                .with_uv_scale(1.31, 1.31)
-                .with_albedo_strength(0.8),
+impl SurfaceDetailScene {
+    /// Builds the floor and wall with `layers` on both. Generates every texture, so build it
+    /// once and change layers with [`Self::set_layers`].
+    pub(crate) fn new(layers: Layers) -> Self {
+        let mut scene = Scene::new()
+            .with_background(SKY_HEX)
+            .with_ambient_light(AmbientLight::new(0xc8d4e8, 0.35))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(0.75, 0.42, -0.5), 2.2).with_cast_shadow(true),
+            );
+
+        let (stone_albedo, stone_normal) = stone_tiles();
+        let (brick_albedo, brick_normal) = bricks();
+        let grain = scene.add_texture(grain_detail());
+        let plain_floor = StandardMaterial::new([1.0; 3], 0.0, 0.85)
+            .with_albedo_map(scene.add_texture(stone_albedo))
+            .with_normal_map(scene.add_texture(stone_normal))
+            .with_uv_scale(FLOOR.0 / 2.0, FLOOR.1 / 2.0)
+            .with_rim(0.0);
+        let plain_wall = StandardMaterial::new([1.0; 3], 0.0, 0.9)
+            .with_albedo_map(scene.add_texture(brick_albedo))
+            .with_normal_map(scene.add_texture(brick_normal))
+            .with_uv_scale(WALL.0, WALL.1)
+            .with_rim(0.0);
+
+        let floor = scene.add_mesh(Mesh::new(PlaneGeometry::new(FLOOR.0, FLOOR.1), plain_floor));
+        // Stood up along Z, facing +X, its `u` running along the wall.
+        let rotation = Quat::from_rotation_y(FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_2);
+        let wall = scene.add_mesh(
+            Mesh::new(PlaneGeometry::new(WALL.0, WALL.1), plain_wall).with_transform(Transform {
+                rotation,
+                ..Transform::from_xyz(-FLOOR.0 * 0.5, WALL.1 * 0.5, 0.0)
+            }),
         );
-    }
-    if layers.parallax {
-        floor = floor.with_parallax(Parallax::new(0.02).with_fade(8.0, 16.0));
-        wall = wall.with_parallax(Parallax::new(0.05).with_fade(8.0, 16.0));
+        let mut built = Self {
+            scene,
+            floor,
+            wall,
+            plain_floor,
+            plain_wall,
+            grain,
+        };
+        built.set_layers(layers);
+        built
     }
 
-    scene.add_mesh(Mesh::new(PlaneGeometry::new(FLOOR.0, FLOOR.1), floor));
-    // Stood up along Z, facing +X, its `u` running along the wall.
-    let rotation = Quat::from_rotation_y(FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_2);
-    scene.add_mesh(
-        Mesh::new(PlaneGeometry::new(WALL.0, WALL.1), wall).with_transform(Transform {
-            rotation,
-            ..Transform::from_xyz(-FLOOR.0 * 0.5, WALL.1 * 0.5, 0.0)
-        }),
-    );
-    scene
+    /// Puts `layers` on the floor and the wall in place of the ones they had.
+    pub(crate) fn set_layers(&mut self, layers: Layers) {
+        let (mut floor, mut wall) = (self.plain_floor, self.plain_wall);
+        let detail = layers.detail.clamp(0.0, 1.0);
+        if detail > 0.0 {
+            // A ratio that is not a whole number, so tile and grain line up only rarely.
+            floor = floor.with_detail_map(
+                DetailMap::new(self.grain)
+                    .with_uv_scale(2.37, 2.37)
+                    .with_albedo_strength(detail)
+                    .with_normal_strength(detail),
+            );
+            wall = wall.with_detail_map(
+                DetailMap::new(self.grain)
+                    .with_uv_scale(1.31, 1.31)
+                    .with_albedo_strength(0.8 * detail)
+                    .with_normal_strength(detail),
+            );
+        }
+        let depth = layers.parallax.max(0.0);
+        if depth > 0.0 {
+            floor = floor.with_parallax(Parallax::new(0.02 * depth).with_fade(8.0, 16.0));
+            wall = wall.with_parallax(Parallax::new(0.05 * depth).with_fade(8.0, 16.0));
+        }
+        for (node, material) in [(self.floor, floor), (self.wall, wall)] {
+            if let Some(slot) = self.scene.material_mut(node) {
+                *slot = material;
+            }
+        }
+    }
 }

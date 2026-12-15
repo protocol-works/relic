@@ -39,7 +39,7 @@ pub enum SceneShortcut {
 impl SceneShortcut {
     /// Letters for the scenes after the ninth, in menu order. The list skips `H`, which hides
     /// the application on macOS.
-    pub const LETTERS: [char; 10] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'I', 'J', 'K'];
+    pub const LETTERS: [char; 11] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'I', 'J', 'K', 'L'];
 
     /// The shortcut of the scene at `position` in [`SceneKind::all`].
     pub fn at(position: usize) -> Option<Self> {
