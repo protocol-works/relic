@@ -263,3 +263,113 @@ fn on_frame_custom_draws_get_the_scenes_jittered_camera() {
         "a new sub-pixel offset every frame"
     );
 }
+
+#[test]
+fn taa_settling_and_prewarm_do_not_rebuild_rune_ui_tree() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let Some(gpu) = gpu() else { return };
+    let (scene, camera) = cube();
+    let mut upcoming = Scene::new();
+    upcoming.add_mesh(Mesh::new(
+        SphereGeometry::new(0.5, 16),
+        StandardMaterial::copper(),
+    ));
+    upcoming.add_mesh(Mesh::new(
+        CylinderGeometry::new(0.3, 0.3, 1.0, 16),
+        StandardMaterial::obsidian(),
+    ));
+
+    struct State {
+        scene: Scene,
+        upcoming: Scene,
+        camera: Camera,
+        rebuilds: Rc<Cell<usize>>,
+        request_ui: bool,
+    }
+
+    fn view(st: &State, _: &mut Cx<State>) -> El {
+        st.rebuilds.set(st.rebuilds.get() + 1);
+        rune::effect(SLOT).size(96.0, 64.0)
+    }
+
+    let rebuilds = Rc::new(Cell::new(0));
+    let state = State {
+        scene,
+        upcoming,
+        camera,
+        rebuilds: Rc::clone(&rebuilds),
+        request_ui: false,
+    };
+    let config = RelicConfig::new()
+        .on_frame(|st: &mut State, f| {
+            f.present_scene(SLOT, &st.scene, &st.camera, Some(taa()));
+            if std::mem::take(&mut st.request_ui) {
+                f.invalidate_ui();
+            }
+        })
+        .on_prewarm(|st: &mut State, f| {
+            let _ = f.warm_scene(
+                SLOT,
+                &st.upcoming,
+                WarmBudget::new()
+                    .with_max_textures(1)
+                    .with_max_meshes(1)
+                    .with_max_pipelines(1),
+            );
+        });
+
+    let mut comp = RelicCompositor::with_config(config);
+    let mut rt = Runtime::new(state, view, (128.0, 96.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rebuilds.get(), 1, "initial view build");
+
+    let mut ui = UiRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 128, 96);
+    let mut render = |rt: &mut Runtime<State>, comp: &mut RelicCompositor<State>| {
+        rt.frame(1.0 / 60.0);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format: OFFSCREEN_FORMAT,
+            size: (128, 96),
+            dt: 1.0 / 60.0,
+            update_ms: 0.0,
+            rt,
+            ui: &mut ui,
+        });
+        gpu.queue.submit(Some(encoder.finish()));
+        comp.animating()
+    };
+
+    let mut animating_frames = 0usize;
+    for _ in 0..(SAMPLES * 3) {
+        if render(&mut rt, &mut comp) {
+            animating_frames += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        animating_frames >= (SAMPLES as usize - 1),
+        "TAA + prewarm kept compositor animating ({animating_frames} frames)"
+    );
+    assert!(!comp.animating(), "settled to 0% idle GPU");
+    assert_eq!(
+        rebuilds.get(),
+        1,
+        "TAA settling and warm_scene must not rebuild the Rune UI tree"
+    );
+
+    // Opt-in `frame.invalidate_ui()` still triggers a UI rebuild on the next frame.
+    rt.state.request_ui = true;
+    let _ = render(&mut rt, &mut comp);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rebuilds.get(), 2, "explicit invalidate_ui rebuilt UI once");
+}

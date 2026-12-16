@@ -54,6 +54,7 @@ mod taa_watch;
 mod taa_wgsl;
 mod upscale;
 mod vbgi;
+mod warm;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{

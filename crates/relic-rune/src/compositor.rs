@@ -226,6 +226,7 @@ pub struct RelicFrame<'a> {
     pool: &'a mut ViewportPool,
     mounted_slots: &'a [MountedSlotInfo],
     animating: bool,
+    invalidate_ui: bool,
 }
 
 impl fmt::Debug for RelicFrame<'_> {
@@ -290,10 +291,20 @@ impl<'a> RelicFrame<'a> {
     }
 
     /// Marks the compositor as actively animating for this frame so Rune keeps its display link
-    /// running.
+    /// running without rebuilding the 2D UI widget tree.
     #[inline]
     pub fn set_animating(&mut self, animating: bool) {
         self.animating |= animating;
+    }
+
+    /// Marks the Rune 2D UI widget tree dirty so the view rebuilds on the next frame.
+    ///
+    /// 3D-only animation (camera motion, TAA settling, [`Self::warm_scene`], or
+    /// [`Self::set_animating`]) keeps the 3D compositor running without rebuilding the 2D widget
+    /// tree; call this only when `on_frame` mutates state displayed by 2D Rune widgets.
+    #[inline]
+    pub fn invalidate_ui(&mut self) {
+        self.invalidate_ui = true;
     }
 
     /// Tells `slot`'s temporal anti-aliasing that its next frame differs from the last in a way
@@ -693,7 +704,7 @@ impl<S: 'static> RelicCompositor<S> {
             rt.invalidate();
             rt.frame(0.0);
             self.consume_ui_sync_registrations(&mounted);
-        } else if self.active && (outcome.any_ui_tracks_3d || custom_anim) {
+        } else if self.active && outcome.any_ui_tracks_3d {
             rt.invalidate();
         }
         self.mounted_scratch = mounted;
@@ -1091,6 +1102,7 @@ impl<S: 'static> RelicCompositor<S> {
         );
 
         let mut frame_hook_animating = false;
+        let mut frame_hook_invalidate_ui = false;
         if let Some(on_frame) = &mut self.config.on_frame {
             let mut rframe = RelicFrame {
                 dt,
@@ -1103,9 +1115,11 @@ impl<S: 'static> RelicCompositor<S> {
                 pool: &mut self.pool,
                 mounted_slots: &mounted,
                 animating: false,
+                invalidate_ui: false,
             };
             on_frame(&mut f.rt.state, &mut rframe);
             frame_hook_animating |= rframe.animating;
+            frame_hook_invalidate_ui |= rframe.invalidate_ui;
         }
         if let Some(on_prewarm) = &mut self.config.on_prewarm {
             let mut rframe = RelicFrame {
@@ -1119,9 +1133,11 @@ impl<S: 'static> RelicCompositor<S> {
                 pool: &mut self.pool,
                 mounted_slots: &mounted,
                 animating: false,
+                invalidate_ui: false,
             };
             on_prewarm(&mut f.rt.state, &mut rframe);
             frame_hook_animating |= rframe.animating;
+            frame_hook_invalidate_ui |= rframe.invalidate_ui;
         }
 
         self.pool.evict_unused(IDLE_SLOT_EVICT_FRAMES);
@@ -1137,9 +1153,7 @@ impl<S: 'static> RelicCompositor<S> {
             f.rt.invalidate();
             f.rt.frame(0.0);
             self.consume_ui_sync_registrations(&mounted);
-        } else if self.active
-            && (outcome.any_ui_tracks_3d || frame_hook_animating || pred_animating)
-        {
+        } else if frame_hook_invalidate_ui || (self.active && outcome.any_ui_tracks_3d) {
             f.rt.invalidate();
         }
         self.mounted_scratch = mounted;

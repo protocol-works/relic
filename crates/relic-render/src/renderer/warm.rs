@@ -118,6 +118,7 @@ struct WarmTracker {
     pending_meshes: HashSet<GeoKey>,
     pending_skinned: HashSet<NodeId>,
     pending_pipelines: HashSet<usize>,
+    pending_extra_pipelines: usize,
 }
 
 impl WarmTracker {
@@ -131,6 +132,7 @@ impl WarmTracker {
             pending_meshes: HashSet::new(),
             pending_skinned: HashSet::new(),
             pending_pipelines: HashSet::new(),
+            pending_extra_pipelines: 0,
         }
     }
 
@@ -138,7 +140,8 @@ impl WarmTracker {
         let remaining = self.pending_textures.len()
             + self.pending_meshes.len()
             + self.pending_skinned.len()
-            + self.pending_pipelines.len();
+            + self.pending_pipelines.len()
+            + self.pending_extra_pipelines;
         WarmProgress {
             uploaded_textures: self.uploaded_textures,
             uploaded_meshes: self.uploaded_meshes,
@@ -346,6 +349,30 @@ impl Renderer {
             }
         }
 
+        // 7. Procedural atmosphere sky dome & IBL baker pipelines.
+        if scene.atmosphere.is_some() {
+            if !self.atmosphere.is_sky_warm(self.formats) {
+                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                    self.atmosphere.warm_sky(device, self.formats);
+                    tracker.compiled_pipelines += 1;
+                } else {
+                    tracker.pending_extra_pipelines += 1;
+                }
+            }
+            if !self.atmosphere.is_ibl_baker_warm() {
+                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                    let ibl_cache = self
+                        .ibl_cache
+                        .get_or_init(|| crate::ibl::IblCache::new(device));
+                    self.atmosphere.warm_ibl_baker(device, ibl_cache);
+                    tracker.compiled_pipelines += 1;
+                } else {
+                    tracker.pending_extra_pipelines += 1;
+                }
+            }
+        }
+
+        self.textures.submit_pending_mips(device, queue);
         tracker.finish()
     }
 

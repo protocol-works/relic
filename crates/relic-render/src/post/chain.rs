@@ -32,13 +32,13 @@ const FROXEL_BIT: u8 = 1 << 5;
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
 pub(super) struct LazyStages {
-    occlusion: Option<Box<OcclusionStage>>,
-    ssr: Option<Box<SsrStage>>,
-    shafts: Option<Box<ShaftStage>>,
+    pub(super) occlusion: Option<Box<OcclusionStage>>,
+    pub(super) ssr: Option<Box<SsrStage>>,
+    pub(super) shafts: Option<Box<ShaftStage>>,
     #[cfg(feature = "compute")]
-    froxel: Option<Box<FroxelStage>>,
-    bokeh: Option<Box<BokehStage>>,
-    smaa: Option<Box<SmaaStage>>,
+    pub(super) froxel: Option<Box<FroxelStage>>,
+    pub(super) bokeh: Option<Box<BokehStage>>,
+    pub(super) smaa: Option<Box<SmaaStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,

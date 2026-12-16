@@ -128,6 +128,16 @@ impl MeshData {
         self.bvh_cache.get().is_some()
     }
 
+    /// Pre-builds and caches the 12-bin SAH [`Bvh`] over this mesh's triangles.
+    ///
+    /// Safe to call from a background or loading thread (`&self` backed by `OnceLock`) so the
+    /// first interactive raycast never stalls on BVH construction. Calling this when the BVH is
+    /// already cached is a cheap no-op.
+    #[inline]
+    pub fn warm_bvh(&self) {
+        let _ = self.bvh();
+    }
+
     /// Discards any stale cached hierarchy and immediately rebuilds the [`Bvh`] from the current
     /// [`Self::vertices`] and [`Self::indices`].
     pub fn rebuild_bvh(&mut self) {
@@ -1253,5 +1263,19 @@ mod tests {
             .with_uv_scale(Vec2::new(4.0, 2.0));
         assert!((scaled.vertices[2].uv[0] - 4.0).abs() < 1e-6);
         assert!((scaled.vertices[2].uv[1] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn warm_bvh_prebuilds_and_caches_hierarchy_across_threads() {
+        let mesh = Arc::new(MeshData::unit_sphere(16, 24));
+        assert!(!mesh.has_cached_bvh());
+        let bg = Arc::clone(&mesh);
+        std::thread::spawn(move || bg.warm_bvh())
+            .join()
+            .expect("background warm_bvh thread should not panic");
+        assert!(mesh.has_cached_bvh());
+        // Calling warm_bvh again is an idempotent no-op.
+        mesh.warm_bvh();
+        assert!(mesh.has_cached_bvh());
     }
 }

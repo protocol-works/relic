@@ -185,6 +185,10 @@ impl OutlineOverlayPipelines {
         }
     }
 
+    pub(super) fn has_format(&self, format: wgpu::TextureFormat) -> bool {
+        self.pipelines.contains_key(&format)
+    }
+
     pub(super) fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.pipelines.contains_key(&format) {
             return;

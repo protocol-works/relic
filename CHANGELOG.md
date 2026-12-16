@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Non-Blocking Render & Main-Thread Fixes
+
+- Decoupled 3D-only animation (TAA settling, `warm_scene`, `set_animating`, `is_animating`,
+  `cx.time()`) from Rune 2D widget tree invalidation in `RelicCompositor` (adding opt-in
+  `RelicFrame::invalidate_ui()`), eliminating redundant 60–120 Hz HUD tree rebuilds while
+  preserving `0%` idle GPU once settled.
+- Added `EffectComposer::warm_pipelines(...)` (`post/warm.rs`) and wired `Renderer::warm_scene` /
+  `Viewport::warm_scene` to pre-compile active PostFX and procedural `Atmosphere` pipelines within
+  `WarmBudget::max_pipelines`.
+- Added `MipGenerator::encode_mips(...)` and batched `TextureCache` mip-chain generation into the
+  active frame's `CommandEncoder` (or one shared command buffer during `prepare` / `warm_scene`),
+  eliminating per-texture `queue.submit` flushes.
+- Exposed `MeshData::warm_bvh(&self)` so callers can pre-build the SAH QBVH on a loading thread
+  instead of stalling the first interactive raycast.
+
 ### Tooling — Landmines-Inspired Clippy Guardrails
 
 - Expanded `[workspace.lints.clippy]` (mirrored in `crates/relic-rune`, `examples/scenes`, and

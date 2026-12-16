@@ -462,6 +462,7 @@ impl Renderer {
     ) {
         self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, None);
+        self.textures.submit_pending_mips(device, queue);
     }
 
     /// [`Self::prepare`] for a frame drawn into a full target of `target_size` pixels, which
@@ -2000,6 +2001,7 @@ impl Renderer {
         let size = [target.width(), target.height()];
         self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, Some(size));
+        self.textures.flush_pending_mips(device, encoder);
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
             r: f64::from(scene.background[0]),

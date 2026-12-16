@@ -177,8 +177,9 @@ impl EmbeddedViewport {
         &mut self.renderer
     }
 
-    /// Incrementally pre-warms textures, geometry batches, and pipelines for `scene` on this
-    /// viewport's [`Renderer`] within `budget` (see [`Renderer::warm_scene`]).
+    /// Incrementally pre-warms textures, geometry batches, and pipelines (including active
+    /// [`EffectComposer`] post-processing and atmosphere pipelines) for `scene` on this viewport
+    /// within `budget` (see [`Renderer::warm_scene`] and [`EffectComposer::warm_pipelines`]).
     pub fn warm_scene(
         &mut self,
         device: &wgpu::Device,
@@ -186,7 +187,29 @@ impl EmbeddedViewport {
         scene: &Scene,
         budget: WarmBudget,
     ) -> WarmProgress {
-        self.renderer.warm_scene(device, queue, scene, budget)
+        let mut progress = self.renderer.warm_scene(device, queue, scene, budget);
+        if let Some(cfg) = self.post_config {
+            let remaining_budget = budget
+                .max_pipelines
+                .saturating_sub(progress.compiled_pipelines);
+            let composer = self.composer.get_or_insert_with(|| {
+                let mut c = EffectComposer::with_config(device, 1, 1, self.formats.samples, cfg);
+                c.release_targets();
+                c
+            });
+            let (compiled, remaining) = composer.warm_pipelines_with_remaining(
+                device,
+                self.formats.color,
+                self.formats.depth,
+                self.formats.samples,
+                &cfg,
+                remaining_budget,
+            );
+            progress.compiled_pipelines += compiled;
+            progress.remaining += remaining;
+            progress.complete = progress.remaining == 0;
+        }
+        progress
     }
 
     /// Active 2D texture residency budget of this viewport's [`Renderer`].
