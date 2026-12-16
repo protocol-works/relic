@@ -851,6 +851,14 @@ pub struct DirectionalLight {
     pub csm_cascades: u8,
     /// Maximum camera view distance covered by Cascaded Shadow Maps in world units (default `45.0`).
     pub csm_max_distance: f32,
+    /// Amortized update cadence in frames for distant CSM cascades (`2` and `3`, clamped to
+    /// `1..=16`, default `1` = update every frame).
+    ///
+    /// When set above `1`, cascades `0` and `1` still update every frame while cascades `2` and `3`
+    /// reuse their cached shadow-atlas tiles and light matrices for up to `csm_far_cadence - 1`
+    /// frames (staggered by cascade index) while the light direction and camera movement stay
+    /// gentle, keeping full determinism.
+    pub csm_far_cadence: u8,
 }
 
 impl Default for DirectionalLight {
@@ -872,6 +880,7 @@ impl DirectionalLight {
             shadow_extent: 0.0,
             csm_cascades: 1,
             csm_max_distance: 45.0,
+            csm_far_cadence: 1,
         }
     }
 
@@ -946,6 +955,21 @@ impl DirectionalLight {
     pub const fn with_csm(self, cascades: u8, max_distance: f32) -> Self {
         self.with_cascades(cascades)
             .with_csm_max_distance(max_distance)
+    }
+
+    /// Sets the amortized update cadence in frames (`1..=16`, default `1` = every frame) for
+    /// distant Cascaded Shadow Map slices (`2` and `3`).
+    #[inline]
+    #[must_use]
+    pub const fn with_csm_far_cadence(mut self, frames: u8) -> Self {
+        self.csm_far_cadence = if frames < 1 {
+            1
+        } else if frames > 16 {
+            16
+        } else {
+            frames
+        };
+        self
     }
 }
 

@@ -149,8 +149,26 @@ impl Renderer {
                         0.65,
                     );
                     lighting = lighting.with_csm_splits(splits);
-                    for vp in matrices {
-                        assignments[assignment_count] = ShadowAssignment {
+                    let atlas_gen = self.shadow_atlas.atlas_generation();
+                    let main_view = self.offscreen.pass.is_none();
+                    for (cascade_idx, fresh_vp) in matrices.into_iter().enumerate() {
+                        let slot = assignment_count;
+                        let vp = if main_view {
+                            self.shadow_cache.resolve_csm_cascade(
+                                slot,
+                                cascade_idx,
+                                self.frame,
+                                atlas_gen,
+                                light.direction,
+                                camera.eye,
+                                light.csm_max_distance,
+                                light.csm_far_cadence,
+                                fresh_vp,
+                            )
+                        } else {
+                            fresh_vp
+                        };
+                        assignments[slot] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
                             is_directional: true,
@@ -317,6 +335,7 @@ impl Renderer {
                 lighting.shadows[slot] =
                     self.shadow_atlas
                         .slot_descriptor(slot, count, a.view_proj, a.bias);
+                self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
                 shadow_pass.upload_slot(queue, slot, a.view_proj);
                 if let Some(skinned_pass) = &self.skinned_pass {
                     skinned_pass.upload_shadow_slot(queue, slot, a.view_proj);

@@ -583,6 +583,7 @@ impl Renderer {
     pub fn set_texture_budget(&mut self, budget: TextureBudget) {
         if self.textures.set_budget(budget) {
             self.material_bgs.clear();
+            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
             self.lightmaps.evict(&self.material_bgs);
             self.surface_details.evict(&self.material_bgs);
             self.sprite_bgs.clear();

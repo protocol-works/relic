@@ -1,0 +1,397 @@
+//! Deterministic per-tile shadow-atlas caching and opt-in amortized CSM cascade scheduling.
+//!
+//! Each active shadow-atlas tile receives a 64-bit signature derived from the atlas layout
+//! `(size, active_count, slot)`, the tile's `light_view_proj` matrix, and every shadow caster
+//! (instanced, retained, morphed, skinned, and VAT) assigned to that tile. When a tile's
+//! signature matches what is already stored in [`crate::ShadowAtlas`], [`Renderer::encode_shadows`]
+//! preserves that tile via `LoadOp::Load` and skips re-rendering it; when every active tile is
+//! clean, the shadow render pass is skipped completely.
+
+use std::hash::{Hash, Hasher};
+
+use glam::{Mat4, Vec3};
+
+use super::Renderer;
+use super::geo_key::GeoKey;
+use super::scratch::SkinnedItem;
+use crate::shadow::MAX_SHADOW_MAPS;
+
+/// Fast, deterministic 64-bit FNV-1a hasher used for shadow-tile and render-bundle signatures.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DeterministicHasher {
+    state: u64,
+}
+
+impl Default for DeterministicHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            state: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+}
+
+impl DeterministicHasher {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    #[inline]
+    pub(super) fn mix_u64(&mut self, v: u64) {
+        self.state ^= v;
+        self.state = self.state.wrapping_mul(Self::PRIME);
+    }
+
+    #[inline]
+    pub(super) fn write_f32_norm(&mut self, v: f32) {
+        // Normalize `-0.0` to `+0.0` so signed zero never causes spurious cache misses.
+        let bits = if v == 0.0 { 0 } else { v.to_bits() };
+        self.mix_u64(u64::from(bits));
+    }
+
+    #[inline]
+    pub(super) fn write_f32_slice(&mut self, vals: &[f32]) {
+        for &v in vals {
+            self.write_f32_norm(v);
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_mat4(&mut self, m: Mat4) {
+        let cols = m.to_cols_array();
+        self.write_f32_slice(&cols);
+    }
+
+    #[inline]
+    pub(super) fn write_bool(&mut self, b: bool) {
+        self.mix_u64(u64::from(b));
+    }
+}
+
+impl Hasher for DeterministicHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // SplitMix64 finalizer for strong avalanche across all 64 bits.
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut arr = [0u8; 8];
+            arr[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(arr));
+        }
+    }
+}
+
+/// Last rendered state of a distant CSM cascade tile for opt-in amortized cascade updates.
+#[derive(Clone, Copy, Debug)]
+struct CachedCascade {
+    light_dir: Vec3,
+    view_proj: Mat4,
+    last_updated_frame: u64,
+    camera_eye: Vec3,
+    max_distance: f32,
+}
+
+/// Per-tile shadow-atlas cache state owned by [`Renderer`].
+#[derive(Debug)]
+pub(super) struct ShadowAtlasCache {
+    enabled: bool,
+    atlas_generation: u64,
+    committed_count: usize,
+    committed_signatures: [Option<u64>; MAX_SHADOW_MAPS],
+    committed_cascades: [Option<CachedCascade>; MAX_SHADOW_MAPS],
+    pending_atlas_generation: u64,
+    pending_count: usize,
+    pending_signatures: [u64; MAX_SHADOW_MAPS],
+    pending_cascades: [Option<CachedCascade>; MAX_SHADOW_MAPS],
+    slot_view_projs: [Mat4; MAX_SHADOW_MAPS],
+    dirty_slots: [bool; MAX_SHADOW_MAPS],
+    dirty_count: usize,
+    cached_count: usize,
+}
+
+impl Default for ShadowAtlasCache {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            atlas_generation: 0,
+            committed_count: 0,
+            committed_signatures: [None; MAX_SHADOW_MAPS],
+            committed_cascades: [None; MAX_SHADOW_MAPS],
+            pending_atlas_generation: 0,
+            pending_count: 0,
+            pending_signatures: [0; MAX_SHADOW_MAPS],
+            pending_cascades: [None; MAX_SHADOW_MAPS],
+            slot_view_projs: [Mat4::IDENTITY; MAX_SHADOW_MAPS],
+            dirty_slots: [true; MAX_SHADOW_MAPS],
+            dirty_count: 0,
+            cached_count: 0,
+        }
+    }
+}
+
+impl ShadowAtlasCache {
+    #[inline]
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub(super) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.invalidate();
+        }
+    }
+
+    /// Drops all cached tile signatures and amortized cascade history so the next shadow pass
+    /// redraws every active tile.
+    pub(super) fn invalidate(&mut self) {
+        self.committed_signatures = [None; MAX_SHADOW_MAPS];
+        self.committed_cascades = [None; MAX_SHADOW_MAPS];
+        self.committed_count = 0;
+    }
+
+    pub(super) fn reset_pending(&mut self) {
+        self.pending_count = 0;
+        self.pending_cascades = [None; MAX_SHADOW_MAPS];
+        self.dirty_slots = [false; MAX_SHADOW_MAPS];
+        self.dirty_count = 0;
+        self.cached_count = 0;
+    }
+
+    #[inline]
+    pub(super) fn set_slot_view_proj(&mut self, slot: usize, view_proj: Mat4) {
+        if slot < MAX_SHADOW_MAPS {
+            self.slot_view_projs[slot] = view_proj;
+        }
+    }
+
+    /// Resolves a distant CSM cascade (`cascade_index >= 2`) against the amortized cascade
+    /// schedule. Returns the `view_proj` matrix to use for `slot` (either the cached matrix when
+    /// amortized or `fresh_vp` when due for refresh).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cascade amortization check takes slot, frame, atlas generation, light and camera parameters"
+    )]
+    pub(super) fn resolve_csm_cascade(
+        &mut self,
+        slot: usize,
+        cascade_index: usize,
+        frame: u64,
+        atlas_generation: u64,
+        light_dir: Vec3,
+        camera_eye: Vec3,
+        max_distance: f32,
+        cadence: u8,
+        fresh_vp: Mat4,
+    ) -> Mat4 {
+        let dir = light_dir.normalize_or(Vec3::Y);
+        let cadence = cadence.clamp(1, 16);
+        if self.enabled
+            && cascade_index >= 2
+            && cadence > 1
+            && slot < MAX_SHADOW_MAPS
+            && self.atlas_generation == atlas_generation
+            && self.committed_signatures[slot].is_some()
+            && let Some(cached) = self.committed_cascades[slot]
+        {
+            let same_light = (cached.light_dir - dir).length_squared() < 1e-8
+                && (cached.max_distance - max_distance).abs() < 1e-4;
+            let age = frame.saturating_sub(cached.last_updated_frame);
+            let within_cadence = age < u64::from(cadence);
+            // Stagger cascade 2 and cascade 3 across frames so both never refresh together.
+            let staggered_skip = frame
+                .wrapping_add(cascade_index as u64)
+                .is_multiple_of(u64::from(cadence));
+            let move_threshold = (max_distance * 0.05).max(0.5);
+            let gentle_camera = (camera_eye - cached.camera_eye).length() <= move_threshold;
+
+            if same_light && within_cadence && !staggered_skip && gentle_camera {
+                self.pending_cascades[slot] = Some(cached);
+                return cached.view_proj;
+            }
+        }
+
+        if slot < MAX_SHADOW_MAPS {
+            self.pending_cascades[slot] = Some(CachedCascade {
+                light_dir: dir,
+                view_proj: fresh_vp,
+                last_updated_frame: frame,
+                camera_eye,
+                max_distance,
+            });
+        }
+        fresh_vp
+    }
+
+    #[inline]
+    pub(super) fn is_dirty(&self, slot: usize) -> bool {
+        self.dirty_slots.get(slot).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    pub(super) fn dirty_count(&self) -> usize {
+        self.dirty_count
+    }
+
+    #[inline]
+    pub(super) fn cached_count(&self) -> usize {
+        self.cached_count
+    }
+
+    /// Commits the pending signatures for all dirty tiles after [`Renderer::encode_shadows`]
+    /// records them onto the command encoder.
+    pub(super) fn commit_rendered(&mut self) {
+        let count = self.pending_count.min(MAX_SHADOW_MAPS);
+        self.atlas_generation = self.pending_atlas_generation;
+        self.committed_count = count;
+        for slot in 0..count {
+            if self.dirty_slots[slot] {
+                self.committed_signatures[slot] = Some(self.pending_signatures[slot]);
+                self.committed_cascades[slot] = self.pending_cascades[slot];
+            }
+        }
+        for slot in count..MAX_SHADOW_MAPS {
+            self.committed_signatures[slot] = None;
+            self.committed_cascades[slot] = None;
+        }
+    }
+}
+
+impl Renderer {
+    /// Enables or disables deterministic per-tile static shadow-atlas caching (default `true`).
+    ///
+    /// When enabled, shadow-atlas tiles whose light matrix and caster geometry/transforms match the
+    /// previously rendered tile are preserved via `LoadOp::Load` and skipped; when all active tiles
+    /// match, the shadow render pass is skipped completely.
+    pub fn set_shadow_caching(&mut self, enabled: bool) {
+        self.shadow_cache.set_enabled(enabled);
+    }
+
+    /// Whether deterministic per-tile static shadow-atlas caching is enabled.
+    #[inline]
+    pub fn shadow_caching(&self) -> bool {
+        self.shadow_cache.enabled()
+    }
+
+    /// Forces every active shadow-atlas tile to re-render on the next frame.
+    pub fn invalidate_shadow_cache(&mut self) {
+        self.shadow_cache.invalidate();
+    }
+
+    /// Computes deterministic per-slot shadow signatures for the prepared frame and marks each
+    /// active tile clean or dirty against the atlas's committed state.
+    pub(super) fn evaluate_shadow_cache(&mut self, skinned_items: &[SkinnedItem]) {
+        let count = self.shadow_count.min(MAX_SHADOW_MAPS);
+        let atlas_gen = self.shadow_atlas.atlas_generation();
+        let atlas_size = self.shadow_atlas.size();
+        self.shadow_cache.pending_atlas_generation = atlas_gen;
+        self.shadow_cache.pending_count = count;
+        self.shadow_cache.dirty_count = 0;
+        self.shadow_cache.cached_count = 0;
+        if count == 0 {
+            return;
+        }
+
+        let layout_matches = self.shadow_cache.enabled
+            && self.shadow_cache.atlas_generation == atlas_gen
+            && self.shadow_cache.committed_count == count;
+
+        for slot in 0..count {
+            let mut h = DeterministicHasher::default();
+            h.mix_u64(u64::from(atlas_size));
+            h.mix_u64(count as u64);
+            h.mix_u64(slot as u64);
+            h.write_mat4(self.shadow_cache.slot_view_projs[slot]);
+
+            // 1. Static / LOD / morphed / retained-instanced mesh shadow draws.
+            h.mix_u64(self.shadow_draws[slot].len() as u64);
+            for draw in &self.shadow_draws[slot] {
+                draw.key.hash(&mut h);
+                h.mix_u64(u64::from(draw.range.start));
+                h.mix_u64(u64::from(draw.range.end));
+                draw.cutout.hash(&mut h);
+
+                if let GeoKey::Morphed(node) = draw.key {
+                    let morph_gen = self
+                        .morphed_meshes
+                        .get(&node)
+                        .map_or(0, |c| c.value.generation);
+                    h.mix_u64(morph_gen);
+                }
+
+                let Some(batch) = self.batches.get(&draw.key) else {
+                    continue;
+                };
+                h.mix_u64(u64::from(batch.pass.index_count()));
+                if batch.pass.is_retained() {
+                    self.instanced.hash_retained_shadow(draw.key, &mut h);
+                } else {
+                    let start = (draw.range.start as usize).min(batch.instances.len());
+                    let end = (draw.range.end as usize).min(batch.instances.len());
+                    let is_cutout = draw.cutout.is_some();
+                    for inst in &batch.instances[start..end] {
+                        h.write_f32_slice(&inst.pos_emissive[..3]);
+                        h.write_f32_slice(&inst.scale_fog[..3]);
+                        h.write_f32_slice(&inst.rotation);
+                        if is_cutout {
+                            h.write_f32_norm(inst.material_params[2]);
+                            h.write_f32_slice(&inst.uv_transform);
+                            h.write_f32_norm(inst.shadow_flags[2]);
+                        }
+                    }
+                }
+            }
+
+            // 2. Skinned mesh shadow draws.
+            h.mix_u64(self.skinned_shadow_draws[slot].len() as u64);
+            for range in &self.skinned_shadow_draws[slot] {
+                h.mix_u64(range.start as u64);
+                h.mix_u64(range.end as u64);
+                if let Some(items) = skinned_items.get(range.clone()) {
+                    for item in items {
+                        h.mix_u64(item.mesh_id);
+                        h.mix_u64(item.tri_count);
+                        h.write(bytemuck::bytes_of(&item.uniforms.joints));
+                    }
+                }
+            }
+
+            // 3. VAT mesh shadow draws.
+            h.mix_u64(self.vat_state.shadow_draws[slot].len() as u64);
+            for d in &self.vat_state.shadow_draws[slot] {
+                h.mix_u64(d.source_slot as u64);
+                h.mix_u64(u64::from(d.carrier.sub_cols));
+                h.mix_u64(u64::from(d.carrier.sub_rows));
+                h.write_bool(d.double_sided);
+                h.mix_u64(u64::from(d.range.start));
+                h.mix_u64(u64::from(d.range.end));
+                let start = (d.range.start as usize).min(self.vat_state.instances.len());
+                let end = (d.range.end as usize).min(self.vat_state.instances.len());
+                for inst in &self.vat_state.instances[start..end] {
+                    h.write(bytemuck::bytes_of(inst));
+                }
+            }
+
+            let sig = h.finish();
+            self.shadow_cache.pending_signatures[slot] = sig;
+            let is_clean =
+                layout_matches && self.shadow_cache.committed_signatures[slot] == Some(sig);
+            self.shadow_cache.dirty_slots[slot] = !is_clean;
+            if is_clean {
+                self.shadow_cache.cached_count += 1;
+            } else {
+                self.shadow_cache.dirty_count += 1;
+            }
+        }
+    }
+}

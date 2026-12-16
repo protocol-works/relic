@@ -32,6 +32,11 @@ pub struct RenderStats {
     pub clustered_lights: u32,
     /// Active PCF shadow-atlas tiles rendered (`0..=16`).
     pub shadow_tiles: u32,
+    /// Active shadow-atlas tiles served from the static shadow cache and skipped during
+    /// [`Renderer::encode_shadows`] (`0..=shadow_tiles`).
+    pub cached_shadow_tiles: u32,
+    /// Number of cached [`wgpu::RenderBundle`]s replayed for static opaque mesh batches this frame.
+    pub render_bundle_replays: u32,
     /// Visible GPU point-cloud particle instances submitted.
     pub particles: u32,
     /// Visible camera-facing 3D billboard sprites submitted.
@@ -301,6 +306,8 @@ impl Renderer {
         self.stats.triangles = triangles;
         self.stats.active_lights = lighting.lights.len().min(MAX_LIGHTS) as u32;
         self.stats.shadow_tiles = self.shadow_count as u32;
+        self.stats.cached_shadow_tiles = self.shadow_cache.cached_count() as u32;
+        self.stats.render_bundle_replays = u32::from(self.opaque_bundle.is_active());
         self.stats.particles = self.point_instances.len() as u32;
         self.stats.sprites = self.sprite_instances.len() as u32;
         self.stats.lines = (self.line_verts.len() / 2) as u32;

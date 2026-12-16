@@ -445,7 +445,7 @@ impl SharedMeshResources {
         ibl: Option<&IblEnvironment>,
         grab_view: Option<&wgpu::TextureView>,
         frame: &LitFrameBindings,
-    ) -> &'a wgpu::BindGroup {
+    ) -> (&'a wgpu::BindGroup, bool) {
         let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
             camera,
             scene_lighting,
@@ -559,7 +559,7 @@ impl SharedMeshResources {
             *cached_bg = Some((key, bg));
         }
         match cached_bg.as_ref() {
-            Some((_, bg)) => bg,
+            Some((_, bg)) => (bg, !cache_hit),
             None => unreachable!(),
         }
     }
@@ -571,6 +571,7 @@ impl SharedMeshResources {
 pub(crate) struct SharedLitScene {
     uniform_buf: Option<wgpu::Buffer>,
     cached_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
+    bg_generation: u64,
 }
 
 impl SharedLitScene {
@@ -598,7 +599,7 @@ impl SharedLitScene {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         });
-        let _ = resources.update_lit_scene_bg(
+        let (_, rebuilt) = resources.update_lit_scene_bg(
             device,
             queue,
             uniform_buf,
@@ -611,11 +612,20 @@ impl SharedLitScene {
             grab_view,
             frame,
         );
+        if rebuilt {
+            self.bg_generation = self.bg_generation.wrapping_add(1);
+        }
     }
 
     #[inline]
     pub(crate) fn bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.cached_bg.as_ref().map(|(_, bg)| bg)
+    }
+
+    /// Monotonic generation incremented whenever the cached `@group(0)` bind group is rebuilt.
+    #[inline]
+    pub(crate) fn bg_generation(&self) -> u64 {
+        self.bg_generation
     }
 }
 
@@ -628,4 +638,95 @@ pub(crate) struct ActiveMeshDrawState {
     pub(crate) bg1_ptr: usize,
     pub(crate) bg2_ptr: usize,
     pub(crate) batch_ptr: usize,
+}
+
+/// Minimal draw-command encoder abstraction shared between [`wgpu::RenderPass`] and
+/// [`wgpu::RenderBundleEncoder`] so direct draws and cached render bundles emit identical commands.
+pub(crate) trait MeshDrawEncoder<'a> {
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline);
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup);
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>);
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    );
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    );
+}
+
+impl<'a> MeshDrawEncoder<'a> for wgpu::RenderPass<'_> {
+    #[inline]
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        self.set_pipeline(pipeline);
+    }
+
+    #[inline]
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup) {
+        self.set_bind_group(index, bind_group, &[]);
+    }
+
+    #[inline]
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>) {
+        self.set_vertex_buffer(slot, buffer_slice);
+    }
+
+    #[inline]
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    ) {
+        self.set_index_buffer(buffer_slice, index_format);
+    }
+
+    #[inline]
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    ) {
+        self.draw_indexed(indices, base_vertex, instances);
+    }
+}
+
+impl<'a> MeshDrawEncoder<'a> for wgpu::RenderBundleEncoder<'a> {
+    #[inline]
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        self.set_pipeline(pipeline);
+    }
+
+    #[inline]
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup) {
+        self.set_bind_group(index, bind_group, &[]);
+    }
+
+    #[inline]
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>) {
+        self.set_vertex_buffer(slot, buffer_slice);
+    }
+
+    #[inline]
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    ) {
+        self.set_index_buffer(buffer_slice, index_format);
+    }
+
+    #[inline]
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    ) {
+        self.draw_indexed(indices, base_vertex, instances);
+    }
 }

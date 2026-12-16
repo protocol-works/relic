@@ -316,6 +316,7 @@ pub(crate) fn record_depth_clear_pass(
 pub struct ShadowAtlas {
     size: u32,
     atlas: Option<(wgpu::Texture, wgpu::TextureView)>,
+    atlas_generation: u64,
     _dummy_texture: wgpu::Texture,
     dummy_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -372,6 +373,7 @@ impl ShadowAtlas {
         Self {
             size: even_size,
             atlas,
+            atlas_generation: u64::from(allocate_atlas),
             _dummy_texture: dummy_texture,
             dummy_view,
             sampler,
@@ -387,13 +389,23 @@ impl ShadowAtlas {
                 "relic-shadow-atlas",
                 self.size,
             ));
+            self.atlas_generation = self.atlas_generation.wrapping_add(1);
         }
     }
 
     /// Releases the `size × size` depth atlas texture (e.g. `64 MiB` at `4096 × 4096`) while
     /// preserving the `1 × 1` dummy depth texture and PCF comparison sampler.
     pub fn release_atlas(&mut self) {
-        self.atlas = None;
+        if self.atlas.take().is_some() {
+            self.atlas_generation = self.atlas_generation.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic generation incremented whenever the underlying depth atlas texture is allocated
+    /// or released, so callers caching tile contents can invalidate cleanly.
+    #[inline]
+    pub fn atlas_generation(&self) -> u64 {
+        self.atlas_generation
     }
 
     /// Returns `true` if the full `size × size` depth atlas texture is currently allocated on GPU.
@@ -511,13 +523,25 @@ impl ShadowAtlas {
         encoder: &'e mut wgpu::CommandEncoder,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> wgpu::RenderPass<'e> {
+        self.begin_timed_pass_with_load(encoder, wgpu::LoadOp::Clear(1.0), timestamps)
+    }
+
+    /// Begins a depth-only shadow-atlas render pass with an explicit [`wgpu::LoadOp`] (`Clear(1.0)`
+    /// for a full atlas redraw or `Load` to preserve cached static tiles while clearing only dirty
+    /// tiles via [`ShadowPass::clear_tile`]).
+    pub(crate) fn begin_timed_pass_with_load<'e>(
+        &'e self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        load: wgpu::LoadOp<f32>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-shadow-atlas-pass"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: self.view(),
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -704,6 +728,15 @@ fn fs_cutout(in: CutoutVertOut) {
 }
 "#;
 
+const SHADOW_CLEAR_WGSL: &str = r#"
+@vertex
+fn vs_clear(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(vid & 2u) * 2.0;
+    return vec4<f32>(x, y, 1.0, 1.0);
+}
+"#;
+
 /// Depth-only and optional alpha-cutout caster pipelines sharing [`crate::InstancedMeshPass`]'s
 /// vertex and instance buffers, with [`MAX_SHADOW_MAPS`] pre-allocated per-slot uniform buffers so
 /// all shadow tiles record in a single render pass without overwriting uniforms.
@@ -711,6 +744,7 @@ fn fs_cutout(in: CutoutVertOut) {
 pub struct ShadowPass {
     pipeline: wgpu::RenderPipeline,
     cutout_pipelines: [wgpu::RenderPipeline; 2],
+    clear_pipeline: wgpu::RenderPipeline,
     slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
     slot_bind_groups: [wgpu::BindGroup; MAX_SHADOW_MAPS],
 }
@@ -866,9 +900,51 @@ impl ShadowPass {
             })
         });
 
+        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-shadow-clear-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_CLEAR_WGSL.into()),
+        });
+        let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-shadow-clear-pl"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let clear_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-shadow-clear-pipeline"),
+            layout: Some(&clear_layout),
+            vertex: wgpu::VertexState {
+                module: &clear_shader,
+                entry_point: Some("vs_clear"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             pipeline,
             cutout_pipelines,
+            clear_pipeline,
             slot_buffers,
             slot_bind_groups,
         }
@@ -916,6 +992,14 @@ impl ShadowPass {
     #[inline]
     pub fn bind_cutout_pipeline(&self, pass: &mut wgpu::RenderPass<'_>, double_sided: bool) {
         pass.set_pipeline(self.cutout_pipeline(double_sided));
+    }
+
+    /// Clears the active scissor-clipped shadow-atlas tile to depth `1.0` inside a `LoadOp::Load`
+    /// shadow pass so cached static tiles remain untouched.
+    #[inline]
+    pub fn clear_tile(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.clear_pipeline);
+        pass.draw(0..3, 0..1);
     }
 }
 

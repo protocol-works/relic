@@ -4,7 +4,7 @@
 use relic_core::{NodeId, Scene};
 
 use super::{ActiveBackdrop, LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
-use crate::mesh::ActiveMeshDrawState;
+use crate::mesh::{ActiveMeshDrawState, MeshDrawEncoder};
 
 /// Whether `node` or one of its ancestors is marked for the selection outline.
 pub(super) fn is_node_outlined(scene: &Scene, mut node: NodeId) -> bool {
@@ -46,10 +46,28 @@ impl Renderer {
         let Some(shadow_pass) = &self.shadow_pass else {
             return;
         };
+        let dirty_count = self.shadow_cache.dirty_count();
+        if dirty_count == 0 {
+            return;
+        }
+        let partial_update = dirty_count < count;
+        let load_op = if partial_update {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(1.0)
+        };
         let timestamps = self.pass_timestamps("shadow maps");
-        let mut pass = self.shadow_atlas.begin_timed_pass(encoder, timestamps);
+        let mut pass = self
+            .shadow_atlas
+            .begin_timed_pass_with_load(encoder, load_op, timestamps);
         for slot in 0..count {
+            if partial_update && !self.shadow_cache.is_dirty(slot) {
+                continue;
+            }
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
+            if partial_update {
+                shadow_pass.clear_tile(&mut pass);
+            }
             if !self.shadow_draws[slot].is_empty() {
                 let slot_bg = shadow_pass.slot_bind_group(slot);
                 let mut active_pipe = ActiveShadowPipe::None;
@@ -108,11 +126,13 @@ impl Renderer {
                 }
             }
         }
+        drop(pass);
+        self.shadow_cache.commit_rendered();
     }
 
-    fn draw_mesh_with_state(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
+    pub(super) fn draw_mesh_with_state<'a, E: MeshDrawEncoder<'a>>(
+        &'a self,
+        pass: &mut E,
         draw: &MeshDraw,
         state: &mut ActiveMeshDrawState,
     ) {
@@ -149,9 +169,13 @@ impl Renderer {
     }
 
     pub(super) fn draw_opaque_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let mut mesh_state = ActiveMeshDrawState::default();
-        for draw in &self.opaque_draws {
-            self.draw_mesh_with_state(pass, draw, &mut mesh_state);
+        if let Some(bundle) = self.opaque_bundle.active_bundle() {
+            pass.execute_bundles(std::iter::once(bundle));
+        } else {
+            let mut mesh_state = ActiveMeshDrawState::default();
+            for draw in &self.opaque_draws {
+                self.draw_mesh_with_state(pass, draw, &mut mesh_state);
+            }
         }
         for draw in &self.vat_state.opaque_draws {
             self.draw_vat(pass, draw);

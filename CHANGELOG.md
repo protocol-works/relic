@@ -22,6 +22,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exposed `MeshData::warm_bvh(&self)` so callers can pre-build the SAH QBVH on a loading thread
   instead of stalling the first interactive raycast.
 
+### Performance — Static Shadow Atlas Caching, Amortized CSM Cascades & `RenderBundle` Replay
+
+- Added deterministic per-tile static shadow-atlas caching in `Renderer` (`Renderer::set_shadow_caching`,
+  `Renderer::invalidate_shadow_cache`, enabled by default): unchanged shadow tiles are preserved via
+  `LoadOp::Load` while only dirty tiles are cleared via a portable scissor-clipped depth-clear pass
+  (`ShadowPass::clear_tile`); when every active tile is clean, the shadow render pass is skipped
+  completely (`RenderStats::cached_shadow_tiles`).
+- Added opt-in amortized CSM cascade scheduling (`DirectionalLight::with_csm_far_cadence`, default
+  `1` = every frame, `1..=16`) so distant cascades (`2` and `3`) deterministically reuse cached
+  shadow tiles across gentle camera motion and refresh immediately on camera cuts or light changes.
+- Added [`wgpu::RenderBundle`] static opaque batch caching (`Renderer::set_render_bundles`,
+  `Renderer::invalidate_render_bundles`, enabled by default, `RenderStats::render_bundle_replays`)
+  keyed on target formats, draw list, and GPU buffer/bind-group generations with 2-frame stability
+  hysteresis so unchanged static opaque draws replay in a single `RenderPass::execute_bundles` call.
+
 ### Tooling — Landmines-Inspired Clippy Guardrails
 
 - Expanded `[workspace.lints.clippy]` (mirrored in `crates/relic-rune`, `examples/scenes`, and
