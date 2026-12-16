@@ -965,6 +965,18 @@ impl SkinnedMeshPass {
         mesh_id: u64,
         vertices: &[GpuSkinVertex],
     ) -> bool {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.update_mesh_vertices_with(device, &mut uploader, mesh_id, vertices)
+    }
+
+    /// Like [`Self::update_mesh_vertices`], writing vertex updates through `uploader`.
+    pub(crate) fn update_mesh_vertices_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        mesh_id: u64,
+        vertices: &[GpuSkinVertex],
+    ) -> bool {
         let Some(entry) = self.meshes.get_mut(&mesh_id) else {
             return false;
         };
@@ -972,7 +984,7 @@ impl SkinnedMeshPass {
             return true;
         }
         if vertices.len() <= entry.vertex_capacity {
-            queue.write_buffer(&entry.vertex_buf, 0, bytemuck::cast_slice(vertices));
+            uploader.write_buffer(&entry.vertex_buf, 0, bytemuck::cast_slice(vertices));
         } else {
             entry.vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("relic-skinned-vb"),
@@ -1024,13 +1036,13 @@ impl SkinnedMeshPass {
     fn upload_draw_list(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         calls: &[SkinnedDrawCall<'_>],
     ) {
         self.prepared.clear();
         for (slot_idx, call) in calls.iter().enumerate() {
             self.ensure_pool_slot(device, slot_idx);
-            queue.write_buffer(
+            uploader.write_buffer(
                 &self.draw_pool[slot_idx].buffer,
                 0,
                 bytemuck::bytes_of(&call.uniforms),
@@ -1060,7 +1072,8 @@ impl SkinnedMeshPass {
         let uniforms = MeshUniforms::from_scene_lighting(camera, &scene_lighting);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         self.use_lit_scene_bg = false;
-        self.upload_draw_list(device, queue, calls);
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_draw_list(device, &mut uploader, calls);
     }
 
     /// Uploads camera, multi-light [`SceneLighting`] (`MAX_LIGHTS = 128`), bound shadow-atlas view
@@ -1114,9 +1127,40 @@ impl SkinnedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         calls: &[SkinnedDrawCall<'_>],
     ) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.prepare_lit_ibl_with(
+            device,
+            &mut uploader,
+            camera,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            calls,
+        );
+    }
+
+    /// Like [`Self::prepare_lit_ibl`], writing uniforms and joint palettes through `uploader`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "low-level skinned preparation binds camera, lighting, shadow atlas, IBL environment, and transmission grab explicitly"
+    )]
+    pub(crate) fn prepare_lit_ibl_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        calls: &[SkinnedDrawCall<'_>],
+    ) {
         let _ = self.shared.update_lit_scene_bg(
             device,
-            queue,
+            uploader,
             &self.uniform_buf,
             &mut self.cached_lit_scene_bg,
             camera,
@@ -1129,19 +1173,30 @@ impl SkinnedMeshPass {
         );
         self.use_lit_scene_bg = true;
 
-        self.upload_draw_list(device, queue, calls);
+        self.upload_draw_list(device, uploader, calls);
     }
 
     /// Uploads `light_view_proj` for shadow-atlas `slot` (`0..MAX_SHADOW_MAPS`) prior to calling
     /// [`Self::draw_shadow`]. Out-of-range slot indices are ignored safely.
     pub fn upload_shadow_slot(&self, queue: &wgpu::Queue, slot: usize, light_view_proj: Mat4) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_shadow_slot_with(&mut uploader, slot, light_view_proj);
+    }
+
+    /// Like [`Self::upload_shadow_slot`], writing through `uploader`.
+    pub(crate) fn upload_shadow_slot_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        light_view_proj: Mat4,
+    ) {
         let Some(buf) = self.shadow_slot_buffers.get(slot) else {
             return;
         };
         let u = SkinnedShadowLightUniforms {
             view_proj: light_view_proj.to_cols_array_2d(),
         };
-        queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+        uploader.write_buffer(buf, 0, bytemuck::bytes_of(&u));
     }
 
     /// Records all prepared skinned draws (`0..self.prepared_count()`) into `pass`.

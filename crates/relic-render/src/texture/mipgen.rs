@@ -48,6 +48,30 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return sum;
 }
+
+@fragment
+fn fs_normal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = textureDimensions(src);
+    let d = max(s / 2u, vec2<u32>(1u));
+    let i = vec2<u32>(position.xy);
+    let first = i * s / d;
+    var sum_n = vec3<f32>(0.0);
+    var sum_a = 0.0;
+    for (var ky = 0u; ky < 3u; ky += 1u) {
+        let wy = share(i.y, first.y + ky, s.y, d.y);
+        for (var kx = 0u; kx < 3u; kx += 1u) {
+            let wx = share(i.x, first.x + kx, s.x, d.x);
+            let w = wx * wy;
+            let texel = min(first + vec2<u32>(kx, ky), s - vec2<u32>(1u));
+            let c = textureLoad(src, texel, 0);
+            sum_n += w * (c.xyz * 2.0 - vec3<f32>(1.0));
+            sum_a += w * c.a;
+        }
+    }
+    let len_sq = dot(sum_n, sum_n);
+    let unit = select(vec3<f32>(0.0, 0.0, 1.0), sum_n * inverseSqrt(len_sq), len_sq > 1e-12);
+    return vec4<f32>(unit * 0.5 + vec3<f32>(0.5), sum_a);
+}
 "#;
 
 #[derive(Debug)]
@@ -70,6 +94,7 @@ pub struct MipGenerator {
     linear_pipeline: OnceLock<wgpu::RenderPipeline>,
     srgb_pipeline: OnceLock<wgpu::RenderPipeline>,
     rgba16f_pipeline: OnceLock<wgpu::RenderPipeline>,
+    normal_pipeline: OnceLock<wgpu::RenderPipeline>,
     #[cfg(feature = "compute")]
     spd: super::spd::SpdMipGenerator,
 }
@@ -83,6 +108,7 @@ impl MipGenerator {
             linear_pipeline: OnceLock::new(),
             srgb_pipeline: OnceLock::new(),
             rgba16f_pipeline: OnceLock::new(),
+            normal_pipeline: OnceLock::new(),
             #[cfg(feature = "compute")]
             spd: super::spd::SpdMipGenerator::new(),
         }
@@ -127,35 +153,153 @@ impl MipGenerator {
             f if f.is_srgb() => &self.srgb_pipeline,
             _ => &self.linear_pipeline,
         };
-        slot.get_or_init(|| {
-            let shared = self.shared(device);
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("relic-mipgen-pl"),
-                bind_group_layouts: &[Some(&shared.layout)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-mipgen-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shared.shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shared.shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(format, None),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+        slot.get_or_init(|| self.create_pipeline(device, format, "fs", "relic-mipgen-pipeline"))
+    }
+
+    fn normal_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.normal_pipeline.get_or_init(|| {
+            self.create_pipeline(
+                device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                "fs_normal",
+                "relic-mipgen-normal-pipeline",
+            )
         })
+    }
+
+    fn create_pipeline(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        entry_point: &str,
+        label: &str,
+    ) -> wgpu::RenderPipeline {
+        let shared = self.shared(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-mipgen-pl"),
+            bind_group_layouts: &[Some(&shared.layout)],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shared.shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shared.shader,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                targets: &color_target(format, None),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn encode_step(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        dst: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        normal_map: bool,
+    ) {
+        let pipeline = if normal_map {
+            self.normal_pipeline(device)
+        } else {
+            self.pipeline(device, format)
+        };
+        let shared = self.shared(device);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-mipgen-bg"),
+            layout: &shared.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(src),
+            }],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-mipgen-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Downsamples `staging` by `skip_levels` halvings into mip level `0` of `dst`, then fills
+    /// `dst`'s remaining mip levels (`1..dst.mip_level_count()`) on `encoder`.
+    ///
+    /// When `normal_map` is `true`, each halving unpacks tangent-space normals in linear space,
+    /// area-averages them, and re-normalizes (preserving alpha linearly).
+    pub(crate) fn encode_downsample_into(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        staging: &wgpu::Texture,
+        skip_levels: u32,
+        dst: &GpuTexture2D,
+        normal_map: bool,
+    ) {
+        if skip_levels == 0 {
+            return;
+        }
+        let format = dst.format();
+        let view_of = |tex: &wgpu::Texture, level: u32| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("relic-mipgen-level"),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        if skip_levels > 1 {
+            if normal_map {
+                for level in 1..skip_levels {
+                    let src = view_of(staging, level - 1);
+                    let target = view_of(staging, level);
+                    self.encode_step(device, encoder, &src, &target, format, true);
+                }
+            } else {
+                self.encode_from(device, encoder, staging, format, 1, skip_levels, true);
+            }
+        }
+        let src_last = view_of(staging, skip_levels - 1);
+        let dst_base = view_of(dst.texture(), 0);
+        self.encode_step(device, encoder, &src_last, &dst_base, format, normal_map);
+
+        let dst_mips = dst.mip_level_count();
+        if dst_mips > 1 {
+            if normal_map {
+                for level in 1..dst_mips {
+                    let src = view_of(dst.texture(), level - 1);
+                    let target = view_of(dst.texture(), level);
+                    self.encode_step(device, encoder, &src, &target, format, true);
+                }
+            } else {
+                self.encode_from(device, encoder, dst.texture(), format, 1, dst_mips, true);
+            }
+        }
     }
 
     /// Encodes mip-level generation for levels `1..mip_level_count` of `texture` into `encoder`
@@ -264,39 +408,9 @@ impl MipGenerator {
                 }
             }
 
-            let pipeline = self.pipeline(device, format);
-            let shared = self.shared(device);
             let src = level_view(level - 1);
             let dst = level_view(level);
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-mipgen-bg"),
-                layout: &shared.layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src),
-                }],
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-mipgen-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &dst,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.draw(0..3, 0..1);
-            }
+            self.encode_step(device, encoder, &src, &dst, format, false);
             level += 1;
         }
     }

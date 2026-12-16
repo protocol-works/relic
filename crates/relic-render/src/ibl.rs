@@ -25,8 +25,10 @@ use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
-use crate::target::OffscreenTarget;
 use crate::texture::sampled_texture_entry;
+
+mod transmission;
+pub use transmission::TransmissionGrabChain;
 
 /// Side length in texels of the shared 2D split-sum BRDF & sheen LUT (`128 × 128`).
 pub const IBL_BRDF_LUT_SIZE: u32 = 128;
@@ -392,6 +394,28 @@ impl DummyIbl {
         self.ensure_initialized_shared(queue);
     }
 
+    /// Records the one-time BRDF LUT bake and dummy cubemap/grab clears directly onto `encoder`
+    /// if not yet initialized, avoiding a separate [`wgpu::Queue::submit`].
+    pub fn encode_init(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        let had_cmd = match self.init_cmd.lock() {
+            Ok(mut guard) => guard.take().is_some(),
+            Err(poisoned) => poisoned.into_inner().take().is_some(),
+        };
+        if !had_cmd {
+            return;
+        }
+        encode_brdf_lut_bake(device, encoder, &self.brdf_lut_view);
+        for face in 0..CUBE_FACES {
+            let irr_face =
+                create_cube_face_mip_view(&self._irradiance_tex, "relic-dummy-irr-face", face, 0);
+            clear_black_pass(encoder, "relic-dummy-irr-clear", &irr_face);
+            let pref_face =
+                create_cube_face_mip_view(&self._prefiltered_tex, "relic-dummy-pref-face", face, 0);
+            clear_black_pass(encoder, "relic-dummy-pref-clear", &pref_face);
+        }
+        clear_black_pass(encoder, "relic-dummy-grab-clear", &self.grab_view);
+    }
+
     pub(crate) fn ensure_initialized_shared(&self, queue: &wgpu::Queue) {
         let cmd = match self.init_cmd.lock() {
             Ok(mut guard) => guard.take(),
@@ -626,6 +650,15 @@ impl IblCache {
         let _ = (&self.slot_bgl, &self.slot_buffers);
     }
 
+    /// Records the one-time BRDF 2D LUT generation pass directly onto `encoder` if not yet
+    /// initialized, avoiding a separate [`wgpu::Queue::submit`].
+    pub fn encode_init(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        if self.lut_init_cmd.take().is_some() {
+            encode_brdf_lut_bake(device, encoder, &self.brdf_lut_view);
+        }
+        let _ = (&self.slot_bgl, &self.slot_buffers);
+    }
+
     /// Shared `128 × 128` `Rgba16Float` split-sum BRDF 2D LUT view.
     #[inline]
     pub fn brdf_lut_view(&self) -> &wgpu::TextureView {
@@ -706,9 +739,55 @@ impl IblCache {
         rgb: &[[f32; 3]],
         frame: u64,
     ) -> &IblEnvironment {
-        self.ensure_initialized(queue);
+        self.get_or_bake_inner(device, queue, None, content_id, width, height, rgb, frame)
+    }
+
+    /// Like [`Self::get_or_bake_stamped`], recording the BRDF LUT init and cubemap convolution
+    /// passes directly onto `encoder` instead of creating a standalone submission.
+    pub fn get_or_encode_bake_stamped(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        content_id: u64,
+        width: u32,
+        height: u32,
+        rgb: &[[f32; 3]],
+        frame: u64,
+    ) -> &IblEnvironment {
+        self.get_or_bake_inner(
+            device,
+            queue,
+            Some(encoder),
+            content_id,
+            width,
+            height,
+            rgb,
+            frame,
+        )
+    }
+
+    fn get_or_bake_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
+        content_id: u64,
+        width: u32,
+        height: u32,
+        rgb: &[[f32; 3]],
+        frame: u64,
+    ) -> &IblEnvironment {
+        if let Some(enc) = encoder.as_deref_mut() {
+            self.encode_init(device, enc);
+        } else {
+            self.ensure_initialized(queue);
+        }
         if !self.environments.contains_key(&content_id) {
-            let baked = self.bake_initialized(device, queue, width, height, rgb);
+            let baked = match encoder {
+                Some(enc) => self.encode_bake_initialized(device, queue, enc, width, height, rgb),
+                None => self.bake_initialized(device, queue, width, height, rgb),
+            };
             self.environments.insert(
                 content_id,
                 CachedIblEnv {
@@ -759,10 +838,42 @@ impl IblCache {
         self.bake_initialized(device, queue, width, height, rgb)
     }
 
+    /// Like [`Self::bake_equirectangular`], recording the BRDF LUT init and cubemap convolution
+    /// passes directly onto `encoder` without submitting.
+    pub fn encode_bake_equirectangular(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        rgb: &[[f32; 3]],
+    ) -> IblEnvironment {
+        self.encode_init(device, encoder);
+        self.encode_bake_initialized(device, queue, encoder, width, height, rgb)
+    }
+
     fn bake_initialized(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgb: &[[f32; 3]],
+    ) -> IblEnvironment {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-ibl-bake-encoder"),
+        });
+        let env = self.encode_bake_initialized(device, queue, &mut encoder, width, height, rgb);
+        queue.submit([encoder.finish()]);
+        env
+    }
+
+    fn encode_bake_initialized(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         width: u32,
         height: u32,
         rgb: &[[f32; 3]],
@@ -822,11 +933,7 @@ impl IblCache {
         });
         let equirect_bg = self.equirect_bind_group(device, &equirect_view);
         let env = self.new_environment(device);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-ibl-bake-encoder"),
-        });
-        self.encode_convolution(&mut encoder, &equirect_bg, &env);
-        queue.submit([encoder.finish()]);
+        self.encode_convolution(encoder, &equirect_bg, &env);
         env
     }
 }
@@ -1055,377 +1162,13 @@ impl SkyboxPass {
     }
 }
 
-#[derive(Debug)]
-struct GrabAllocation {
-    width: u32,
-    height: u32,
-    mip_count: u32,
-    _texture: wgpu::Texture,
-    full_view: wgpu::TextureView,
-    mip_views: Vec<wgpu::TextureView>,
-    mip_sizes: Vec<(u32, u32)>,
-    down_bgs: Vec<wgpu::BindGroup>,
-}
-
-/// Auto-resizing 5-mip `Rgba16Float` opaque scene grab pyramid (`mip 0` full-res .. `mip 4`
-/// 1/16-res) for roughness-blurred screen-space refractive transmission.
-#[derive(Debug)]
-pub struct TransmissionGrabChain {
-    bgl: wgpu::BindGroupLayout,
-    copy_pipeline: wgpu::RenderPipeline,
-    downsample_pipeline: wgpu::RenderPipeline,
-    sampler: wgpu::Sampler,
-    ubos: [wgpu::Buffer; TRANSMISSION_GRAB_MIPS as usize],
-    alloc: GrabAllocation,
-    cached_copy_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
-    ubos_uploaded: bool,
-}
-
-impl TransmissionGrabChain {
-    /// Allocates a [`TransmissionGrabChain`] initially sized to `(width, height)` (auto-resized
-    /// on [`Self::ensure_size`] or [`Self::capture`]).
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-transmission-grab-shader"),
-            source: wgpu::ShaderSource::Wgsl(GRAB_CHAIN_WGSL.into()),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-transmission-grab-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_texture_entry(2),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-transmission-grab-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let copy_pipeline = create_fullscreen_ibl_pipeline(
-            device,
-            "relic-transmission-grab-copy-pipeline",
-            &pl,
-            &shader,
-            "fs_grab_copy",
-            IBL_FORMAT,
-        );
-        let downsample_pipeline = create_fullscreen_ibl_pipeline(
-            device,
-            "relic-transmission-grab-downsample-pipeline",
-            &pl,
-            &shader,
-            "fs_grab_downsample",
-            IBL_FORMAT,
-        );
-        let sampler = create_trilinear_clamp_sampler(device, "relic-transmission-grab-sampler");
-        let ubos = std::array::from_fn(|i| {
-            let label = format!("relic-transmission-grab-ub-{i}");
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(&label),
-                contents: bytemuck::bytes_of(&GrabDownsampleUniforms::zeroed()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
-        });
-        let alloc = Self::allocate(device, &bgl, &sampler, &ubos, width, height);
-
-        Self {
-            bgl,
-            copy_pipeline,
-            downsample_pipeline,
-            sampler,
-            ubos,
-            alloc,
-            cached_copy_bg: None,
-            ubos_uploaded: false,
-        }
-    }
-
-    fn allocate(
-        device: &wgpu::Device,
-        bgl: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        ubos: &[wgpu::Buffer; TRANSMISSION_GRAB_MIPS as usize],
-        width: u32,
-        height: u32,
-    ) -> GrabAllocation {
-        let w = width.max(1);
-        let h = height.max(1);
-        let max_valid_mips = w.max(h).ilog2() + 1;
-        let mip_count = TRANSMISSION_GRAB_MIPS.min(max_valid_mips).max(1);
-
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("relic-transmission-grab-tex"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: IBL_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let full_view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-transmission-grab-full-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_mip_level: 0,
-            mip_level_count: Some(mip_count),
-            ..Default::default()
-        });
-
-        let mut mip_views = Vec::with_capacity(mip_count as usize);
-        let mut mip_sizes = Vec::with_capacity(mip_count as usize);
-        let (mut mw, mut mh) = (w, h);
-        for level in 0..mip_count {
-            mip_sizes.push((mw, mh));
-            mip_views.push(texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("relic-transmission-grab-mip-view"),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            }));
-            mw = (mw / 2).max(1);
-            mh = (mh / 2).max(1);
-        }
-
-        let mut down_bgs = Vec::with_capacity(mip_count.saturating_sub(1) as usize);
-        for level in 1..(mip_count as usize) {
-            down_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-transmission-grab-down-bg"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ubos[level].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&mip_views[level - 1]),
-                    },
-                ],
-            }));
-        }
-
-        GrabAllocation {
-            width: w,
-            height: h,
-            mip_count,
-            _texture: texture,
-            full_view,
-            mip_views,
-            mip_sizes,
-            down_bgs,
-        }
-    }
-
-    /// Reallocates the 5-mip `Rgba16Float` grab pyramid if `(width, height)` changed.
-    /// Returns `true` if reallocated.
-    pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
-        let (w, h) = (width.max(1), height.max(1));
-        if self.alloc.width == w && self.alloc.height == h {
-            return false;
-        }
-        self.alloc = Self::allocate(device, &self.bgl, &self.sampler, &self.ubos, w, h);
-        self.cached_copy_bg = None;
-        self.ubos_uploaded = false;
-        true
-    }
-
-    /// Copies the `1×` resolved opaque scene color `src_view` (`width × height`) into `mip 0`
-    /// and downsamples/blurs `mip 1..mip_count` for roughness-blurred refractive glass sampling.
-    pub fn capture(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        src_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-    ) {
-        self.capture_levels(device, queue, encoder, src_view, (width, height), true);
-    }
-
-    /// [`Self::capture`], skipping the blurred mips unless `with_mips`: a reader of `mip 0`
-    /// alone, such as water, needs only the copy.
-    fn capture_levels(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        src_view: &wgpu::TextureView,
-        (width, height): (u32, u32),
-        with_mips: bool,
-    ) {
-        self.ensure_size(device, width, height);
-
-        let copy_hit = self
-            .cached_copy_bg
-            .as_ref()
-            .is_some_and(|(v, _)| v == src_view);
-        if !copy_hit {
-            let copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-transmission-grab-copy-bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.ubos[0].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(src_view),
-                    },
-                ],
-            });
-            self.cached_copy_bg = Some((src_view.clone(), copy_bg));
-        }
-
-        if let Some((_, copy_bg)) = &self.cached_copy_bg {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-transmission-grab-mip0-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.alloc.mip_views[0],
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.copy_pipeline);
-            pass.set_bind_group(0, copy_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        if !with_mips {
-            return;
-        }
-        if !self.ubos_uploaded {
-            for level in 1..(self.alloc.mip_count as usize) {
-                let (prev_w, prev_h) = self.alloc.mip_sizes[level - 1];
-                let u = GrabDownsampleUniforms {
-                    inv_src_size: [1.0 / (prev_w as f32), 1.0 / (prev_h as f32), 0.0, 0.0],
-                };
-                queue.write_buffer(&self.ubos[level], 0, bytemuck::bytes_of(&u));
-            }
-            self.ubos_uploaded = true;
-        }
-
-        for level in 1..(self.alloc.mip_count as usize) {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-transmission-grab-downsample-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.alloc.mip_views[level],
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.downsample_pipeline);
-            pass.set_bind_group(0, &self.alloc.down_bgs[level - 1], &[]);
-            pass.draw(0..3, 0..1);
-        }
-    }
-
-    /// Convenience wrapper capturing [`OffscreenTarget::resolve_view`] at the target's dimensions.
-    pub fn capture_target(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &OffscreenTarget,
-    ) {
-        self.capture_target_levels(device, queue, encoder, target, true);
-    }
-
-    /// [`Self::capture_target`], skipping the blurred mips unless `with_mips`; the mips keep
-    /// what they last held.
-    pub(crate) fn capture_target_levels(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &OffscreenTarget,
-        with_mips: bool,
-    ) {
-        let size = (target.width(), target.height());
-        self.capture_levels(
-            device,
-            queue,
-            encoder,
-            target.resolve_view(),
-            size,
-            with_mips,
-        );
-    }
-
-    /// Full multi-mip 2D [`wgpu::TextureView`] (`0..self.mip_count()`).
-    #[inline]
-    pub fn view(&self) -> &wgpu::TextureView {
-        &self.alloc.full_view
-    }
-
-    /// Trilinear `ClampToEdge` [`wgpu::Sampler`] for sampling across mips `0..self.mip_count()`.
-    #[inline]
-    pub fn sampler(&self) -> &wgpu::Sampler {
-        &self.sampler
-    }
-
-    /// Base-mip width in pixels.
-    #[inline]
-    pub fn width(&self) -> u32 {
-        self.alloc.width
-    }
-
-    /// Base-mip height in pixels.
-    #[inline]
-    pub fn height(&self) -> u32 {
-        self.alloc.height
-    }
-
-    /// Number of allocated mip levels (`1..=5`).
-    #[inline]
-    pub fn mip_count(&self) -> u32 {
-        self.alloc.mip_count
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use glam::Vec3;
     use relic_core::PerspectiveCamera;
 
     use super::*;
-    use crate::GpuContext;
+    use crate::{GpuContext, OffscreenTarget};
 
     #[test]
     fn ibl_gpu_uniform_structs_are_16_byte_aligned_and_f16_clamps_cleanly() {
@@ -1532,5 +1275,40 @@ mod tests {
         gpu.queue.submit([grab_enc.finish()]);
         assert_eq!((grab.width(), grab.height()), (w, h));
         assert_eq!(grab.mip_count(), 5);
+    }
+
+    #[test]
+    fn single_encoder_ibl_and_dummy_init_bakes_without_extra_submits() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut cache = IblCache::new(&gpu.device);
+        let dummy = DummyIbl::new(&gpu.device);
+        let rgb = vec![[1.0_f32, 0.5, 0.25]; 16 * 8];
+
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("single-encoder-ibl-test"),
+            });
+        dummy.encode_init(&gpu.device, &mut enc);
+        let env =
+            cache.get_or_encode_bake_stamped(&gpu.device, &gpu.queue, &mut enc, 42, 16, 8, &rgb, 1);
+        let mut sky = SkyboxPass::new(&gpu.device, TargetFormats::default());
+        let camera = PerspectiveCamera::new(1.0, 1.0, 0.1, 100.0).look_at(Vec3::Z, Vec3::ZERO);
+        sky.prepare(&gpu.device, &gpu.queue, &camera, env, SkyboxParams::new());
+        let target = OffscreenTarget::new(&gpu.device, 32, 32, TargetFormats::default());
+        {
+            let mut pass = target.begin(&mut enc, wgpu::Color::BLACK);
+            sky.draw(&mut pass);
+        }
+        gpu.queue.submit([enc.finish()]);
+
+        assert_eq!(cache.len(), 1);
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        assert!(
+            rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 100),
+            "single-encoder IBL bake + skybox draw should produce warm pixels"
+        );
     }
 }

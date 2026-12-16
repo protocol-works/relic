@@ -7,18 +7,18 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use glam::Vec3;
-use relic_core::{Scene, Texture2D, TextureId, mip_extent};
+use relic_core::{Scene, Texture2D, TextureFilter, TextureId, full_mip_level_count, mip_extent};
 
 use super::{Cached, Renderer};
-use crate::texture::{GpuTexture2D, MipGenerator};
+use crate::texture::{GpuTexture2D, GpuTextureDesc, MipGenerator};
 
 /// Residency budget capping the maximum uploaded dimension of 2D scene textures.
 ///
 /// Defaults to [`Self::unlimited`] (`max_texture_dim: None`), uploading textures at full
 /// resolution. Setting [`Self::with_max_texture_dim`] deterministically downsamples oversized 2D
-/// textures before GPU upload (averaging sRGB textures in linear light and re-normalizing
-/// tangent-space normal maps) to reduce VRAM and upload bandwidth on constrained devices or
-/// browsers.
+/// textures on the GPU (averaging sRGB textures in linear light and re-normalizing tangent-space
+/// normal maps, with CPU fallback when source dimensions exceed device limits or carry compressed
+/// blocks) to reduce VRAM and upload bandwidth on constrained devices or browsers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextureBudget {
     /// Maximum width or height (in texels) of uploaded 2D scene textures (`None` = full
@@ -76,14 +76,33 @@ impl TextureBudget {
 /// A texture that holds data rather than colour can be read through [`Self::resolve_linear`],
 /// which uploads an sRGB-flagged one a second time as linear and remembers that copy in
 /// `linear_copies`.
+#[derive(Debug)]
+enum PendingUpload {
+    /// Base level `0` is already uploaded; generate mip levels `1..`.
+    MipsOnly,
+    /// Full-resolution level `0` was uploaded to `staging`; downsample `skip_levels` halvings into
+    /// the capped persistent texture's level `0`, then generate its remaining mips.
+    Downsample {
+        staging: wgpu::Texture,
+        skip_levels: u32,
+        normal_map: bool,
+    },
+}
+
+#[derive(Debug)]
+struct PendingMipWork {
+    key: u64,
+    work: PendingUpload,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TextureCache {
     pub(super) map: HashMap<u64, Cached<GpuTexture2D>>,
     /// `content_id` of an sRGB-flagged texture → key of its linear copy in `map`.
     linear_copies: HashMap<u64, u64>,
     mips: MipGenerator,
-    /// Keys in `map` whose base level was uploaded and still need GPU mip generation encoded.
-    pending_mips: Vec<u64>,
+    /// Keys in `map` that still need GPU downsampling and/or mip-chain generation encoded.
+    pending_mips: Vec<PendingMipWork>,
     budget: TextureBudget,
     targets: HashMap<u64, GpuTexture2D>,
     bound_targets: HashMap<TextureId, u64>,
@@ -191,7 +210,7 @@ impl TextureCache {
             entry.last_used = frame;
             return Some(key);
         }
-        let (gpu, needs_gpu_mips) = upload_with_budget_deferred(
+        let (gpu, pending) = upload_with_budget_deferred(
             &self.mips,
             device,
             queue,
@@ -201,8 +220,8 @@ impl TextureCache {
             normal_map,
         );
         self.map.insert(key, Cached::new(gpu, frame));
-        if needs_gpu_mips {
-            self.pending_mips.push(key);
+        if let Some(work) = pending {
+            self.pending_mips.push(PendingMipWork { key, work });
         }
         Some(key)
     }
@@ -231,7 +250,7 @@ impl TextureCache {
         }
         let linear = tex.clone().with_srgb(false);
         let copy = linear.content_id();
-        let (gpu, needs_gpu_mips) = upload_with_budget_deferred(
+        let (gpu, pending) = upload_with_budget_deferred(
             &self.mips,
             device,
             queue,
@@ -241,15 +260,16 @@ impl TextureCache {
             false,
         );
         self.map.insert(copy, Cached::new(gpu, frame));
-        if needs_gpu_mips {
-            self.pending_mips.push(copy);
+        if let Some(work) = pending {
+            self.pending_mips.push(PendingMipWork { key: copy, work });
         }
         self.linear_copies.insert(key, copy);
         Some(copy)
     }
 
-    /// Encodes GPU mip-chain generation for every newly uploaded texture into `encoder`, sharing
-    /// the caller's command buffer instead of submitting one command buffer per texture.
+    /// Encodes GPU downsampling and mip-chain generation for every newly uploaded texture into
+    /// `encoder`, sharing the caller's command buffer instead of submitting one command buffer per
+    /// texture. Transient downsample staging textures are dropped immediately after encoding.
     pub(super) fn flush_pending_mips(
         &mut self,
         device: &wgpu::Device,
@@ -258,16 +278,34 @@ impl TextureCache {
         if self.pending_mips.is_empty() {
             return;
         }
-        for key in self.pending_mips.drain(..) {
-            if let Some(cached) = self.map.get(&key) {
+        for item in self.pending_mips.drain(..) {
+            if let Some(cached) = self.map.get(&item.key) {
                 let gpu = &cached.value;
-                self.mips.encode_mips(
-                    device,
-                    encoder,
-                    gpu.texture(),
-                    gpu.mip_level_count(),
-                    gpu.format().is_srgb(),
-                );
+                match item.work {
+                    PendingUpload::MipsOnly => {
+                        self.mips.encode_mips(
+                            device,
+                            encoder,
+                            gpu.texture(),
+                            gpu.mip_level_count(),
+                            gpu.format().is_srgb(),
+                        );
+                    }
+                    PendingUpload::Downsample {
+                        staging,
+                        skip_levels,
+                        normal_map,
+                    } => {
+                        self.mips.encode_downsample_into(
+                            device,
+                            encoder,
+                            &staging,
+                            skip_levels,
+                            gpu,
+                            normal_map,
+                        );
+                    }
+                }
             }
         }
     }
@@ -360,12 +398,98 @@ fn upload_with_budget(
     max_dim: Option<u32>,
     normal_map: bool,
 ) -> GpuTexture2D {
-    if let Some(cap) = max_dim
-        && let Some(capped) = cap_texture_to_max_dim(texture, cap, normal_map)
-    {
-        return mips.upload(device, queue, label, &capped);
+    let (gpu, pending) =
+        upload_with_budget_deferred(mips, device, queue, label, texture, max_dim, normal_map);
+    if let Some(work) = pending {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-texture-upload-encoder"),
+        });
+        match work {
+            PendingUpload::MipsOnly => {
+                mips.encode_mips(
+                    device,
+                    &mut encoder,
+                    gpu.texture(),
+                    gpu.mip_level_count(),
+                    gpu.format().is_srgb(),
+                );
+            }
+            PendingUpload::Downsample {
+                staging,
+                skip_levels,
+                normal_map,
+            } => {
+                mips.encode_downsample_into(
+                    device,
+                    &mut encoder,
+                    &staging,
+                    skip_levels,
+                    &gpu,
+                    normal_map,
+                );
+            }
+        }
+        queue.submit([encoder.finish()]);
     }
-    mips.upload(device, queue, label, texture)
+    gpu
+}
+
+fn compute_cap_skip(w: u32, h: u32, max_dim: u32) -> Option<(u32, u32, u32)> {
+    let cap = max_dim.max(1);
+    if w <= cap && h <= cap {
+        return None;
+    }
+    let mut skip_levels = 0_u32;
+    let (mut cw, mut ch) = (w, h);
+    while cw > cap || ch > cap {
+        skip_levels += 1;
+        (cw, ch) = mip_extent(w, h, skip_levels);
+        if cw == 1 && ch == 1 {
+            break;
+        }
+    }
+    Some((skip_levels, cw, ch))
+}
+
+fn write_staging_level0(
+    queue: &wgpu::Queue,
+    staging: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    let expected = (width as usize) * (height as usize) * 4;
+    let padded;
+    let bytes = if rgba.len() == expected {
+        rgba
+    } else {
+        padded = {
+            let mut buf = vec![255_u8; expected];
+            let copy_len = rgba.len().min(expected);
+            buf[..copy_len].copy_from_slice(&rgba[..copy_len]);
+            buf
+        };
+        &padded
+    };
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: staging,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 fn upload_with_budget_deferred(
@@ -376,13 +500,113 @@ fn upload_with_budget_deferred(
     texture: &Texture2D,
     max_dim: Option<u32>,
     normal_map: bool,
-) -> (GpuTexture2D, bool) {
-    if let Some(cap) = max_dim
-        && let Some(capped) = cap_texture_to_max_dim(texture, cap, normal_map)
+) -> (GpuTexture2D, Option<PendingUpload>) {
+    let Some(cap) = max_dim else {
+        let (gpu, needs_mips) = mips.upload_deferred(device, queue, label, texture);
+        return (gpu, needs_mips.then_some(PendingUpload::MipsOnly));
+    };
+    let (w, h) = (texture.width(), texture.height());
+    let Some((skip_levels, cw, ch)) = compute_cap_skip(w, h, cap) else {
+        let (gpu, needs_mips) = mips.upload_deferred(device, queue, label, texture);
+        return (gpu, needs_mips.then_some(PendingUpload::MipsOnly));
+    };
+
+    // Reuse precomputed CPU mip levels directly when available on non-normal textures.
+    let stored = texture.mip_level_count();
+    if !normal_map
+        && stored > skip_levels
+        && let Some(base) = texture.mip_level(skip_levels)
     {
-        return mips.upload_deferred(device, queue, label, &capped);
+        let remaining = stored - skip_levels;
+        let mip_level_count = if texture.filter() != TextureFilter::Linear {
+            1
+        } else {
+            remaining
+        };
+        let desc = GpuTextureDesc::new(cw, ch, texture.srgb())
+            .with_label(label)
+            .with_wrap(texture.wrap().into())
+            .with_filter(texture.filter().into())
+            .with_mip_level_count(mip_level_count)
+            .with_anisotropy(texture.anisotropy());
+        let gpu = GpuTexture2D::new(device, queue, desc, base);
+        for level in 1..gpu.mip_level_count() {
+            if let Some(bytes) = texture.mip_level(skip_levels + level) {
+                gpu.write_mip_level(queue, level, bytes);
+            }
+        }
+        return (gpu, None);
     }
-    mips.upload_deferred(device, queue, label, texture)
+
+    // Fall back to CPU downsampling when the full-resolution source cannot be uploaded to a
+    // transient GPU texture (exceeds device texture dimension limit) or carries compressed blocks.
+    let max_gpu_dim = device.limits().max_texture_dimension_2d;
+    if w > max_gpu_dim || h > max_gpu_dim || texture.compressed().is_some() {
+        if let Some(capped) = cap_texture_to_max_dim(texture, cap, normal_map) {
+            let (gpu, needs_mips) = mips.upload_deferred(device, queue, label, &capped);
+            return (gpu, needs_mips.then_some(PendingUpload::MipsOnly));
+        }
+        let (gpu, needs_mips) = mips.upload_deferred(device, queue, label, texture);
+        return (gpu, needs_mips.then_some(PendingUpload::MipsOnly));
+    }
+
+    // GPU-side downsampling: upload full-res level 0 to a transient staging texture with
+    // `skip_levels` levels, allocate the capped persistent `GpuTexture2D` at `(cw, ch)`, and
+    // record the downsample + mip-chain passes onto the shared frame encoder.
+    let srgb = texture.srgb() && !normal_map;
+    let format = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let mut staging_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    if skip_levels > 1 {
+        staging_usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if !srgb && !normal_map && mips.supports_spd(device) {
+            staging_usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
+    }
+    let staging = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("relic-texture-budget-staging"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: skip_levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: staging_usage,
+        view_formats: &[],
+    });
+    write_staging_level0(queue, &staging, w, h, texture.rgba());
+
+    let dst_mip_level_count =
+        if texture.filter() != TextureFilter::Linear || !texture.generate_mipmaps() {
+            1
+        } else {
+            full_mip_level_count(cw, ch)
+        };
+    let desc = GpuTextureDesc::new(cw, ch, srgb)
+        .with_label(label)
+        .with_wrap(texture.wrap().into())
+        .with_filter(texture.filter().into())
+        .with_mip_level_count(dst_mip_level_count)
+        .with_anisotropy(texture.anisotropy());
+    let gpu = GpuTexture2D::allocate_uninitialized_with_extra_usage(
+        device,
+        desc,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    (
+        gpu,
+        Some(PendingUpload::Downsample {
+            staging,
+            skip_levels,
+            normal_map,
+        }),
+    )
 }
 
 /// Deterministically downsamples `texture` by mip halvings until `max(width, height) <= max_dim`.
@@ -744,5 +968,214 @@ mod tests {
             (gpu_albedo_full.width(), gpu_albedo_full.height()),
             (64, 64)
         );
+    }
+
+    fn read_mip0_rgba(gpu: &GpuContext, texture: &GpuTexture2D) -> Vec<u8> {
+        use crate::context::color_target;
+        use crate::{OffscreenTarget, TargetFormats};
+
+        const COPY_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src, vec2<u32>(position.xy), 0);
+}
+"#;
+        let device = &gpu.device;
+        let (w, h) = (texture.width(), texture.height());
+        let formats = TargetFormats {
+            color: texture.format(),
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let target = OffscreenTarget::new(device, w, h, formats);
+        let view = texture.texture().create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("texcache-test-copy"),
+            source: wgpu::ShaderSource::Wgsl(COPY_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[crate::texture::sampled_texture_entry(0)],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("texcache-test-copy"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &color_target(formats.color, None),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("texcache-test-readback"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target.resolve_view(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([enc.finish()]);
+        target.read_rgba(device, &gpu.queue).expect("readback")
+    }
+
+    #[test]
+    fn gpu_texture_budget_downsample_matches_linear_srgb_and_normal_renormalization() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new();
+
+        // 16x16 sRGB 1px black/white checker -> capped to 8x8 -> linear 0.5 (~188 sRGB).
+        let checker = Texture2D::checkerboard(16, 16, 0xffffff, 0x000000);
+        let checker_id = scene.add_texture(checker);
+
+        // 16x16 alternating (+0.6, 0, +0.8) / (-0.6, 0, +0.8) normal map with alpha=200,
+        // capped to 4x4 (skip_levels = 2, testing multi-step staging + dst downsample).
+        let pos_x = [
+            ((0.6_f32 * 0.5 + 0.5) * 255.0).round() as u8,
+            128_u8,
+            ((0.8_f32 * 0.5 + 0.5) * 255.0).round() as u8,
+            200_u8,
+        ];
+        let neg_x = [
+            ((-0.6_f32 * 0.5 + 0.5) * 255.0).round() as u8,
+            128_u8,
+            ((0.8_f32 * 0.5 + 0.5) * 255.0).round() as u8,
+            200_u8,
+        ];
+        let mut normal_pixels = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16 {
+            for x in 0..16 {
+                normal_pixels.extend_from_slice(if (x + y) % 2 == 0 { &pos_x } else { &neg_x });
+            }
+        }
+        let normal = Texture2D::from_linear_rgba8(16, 16, normal_pixels);
+        let normal_id = scene.add_texture(normal);
+
+        // Nearest-filtered 1-mip texture (verifies RENDER_ATTACHMENT works even with mip_count=1).
+        let nearest = Texture2D::from_linear_rgba8(16, 8, [80_u8, 120, 160, 255].repeat(16 * 8))
+            .with_filter(TextureFilter::Nearest);
+        let nearest_id = scene.add_texture(nearest);
+
+        let mut cache = TextureCache::default();
+        cache.set_budget(TextureBudget::new().with_max_texture_dim(8));
+        let checker_key = cache
+            .resolve(&gpu.device, &gpu.queue, &scene, Some(checker_id), 1)
+            .expect("checker resolved");
+        let nearest_key = cache
+            .resolve(&gpu.device, &gpu.queue, &scene, Some(nearest_id), 1)
+            .expect("nearest resolved");
+
+        // Flush checker + nearest on one shared encoder.
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("texcache-gpu-downsample-test-1"),
+            });
+        cache.flush_pending_mips(&gpu.device, &mut enc);
+        gpu.queue.submit([enc.finish()]);
+
+        let checker_gpu = cache.get(Some(checker_key)).expect("checker gpu");
+        assert_eq!((checker_gpu.width(), checker_gpu.height()), (8, 8));
+        let checker_px = read_mip0_rgba(&gpu, checker_gpu);
+        for px in checker_px.as_chunks::<4>().0 {
+            assert!(
+                px[0].abs_diff(188) <= 3,
+                "GPU sRGB downsample should average in linear light (~188), got {px:?}"
+            );
+        }
+
+        let nearest_gpu = cache.get(Some(nearest_key)).expect("nearest gpu");
+        assert_eq!((nearest_gpu.width(), nearest_gpu.height()), (8, 4));
+        assert_eq!(nearest_gpu.mip_level_count(), 1);
+        let nearest_px = read_mip0_rgba(&gpu, nearest_gpu);
+        assert!(nearest_px[0].abs_diff(80) <= 1);
+        assert!(nearest_px[1].abs_diff(120) <= 1);
+        assert!(nearest_px[2].abs_diff(160) <= 1);
+
+        // Now test 2-step GPU normal-map re-normalization (16x16 -> 4x4).
+        cache.set_budget(TextureBudget::new().with_max_texture_dim(4));
+        let normal_key = cache
+            .resolve_normal(&gpu.device, &gpu.queue, &scene, Some(normal_id), 2)
+            .expect("normal resolved");
+        let mut enc2 = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("texcache-gpu-downsample-test-2"),
+            });
+        cache.flush_pending_mips(&gpu.device, &mut enc2);
+        gpu.queue.submit([enc2.finish()]);
+
+        let normal_gpu = cache.get(Some(normal_key)).expect("normal gpu");
+        assert_eq!((normal_gpu.width(), normal_gpu.height()), (4, 4));
+        assert!(!normal_gpu.format().is_srgb());
+        let normal_px = read_mip0_rgba(&gpu, normal_gpu);
+        for px in normal_px.as_chunks::<4>().0 {
+            assert!(
+                px[0].abs_diff(128) <= 2,
+                "nx should be ~0 (128), got {px:?}"
+            );
+            assert!(
+                px[1].abs_diff(128) <= 2,
+                "ny should be ~0 (128), got {px:?}"
+            );
+            assert!(
+                px[2].abs_diff(255) <= 2,
+                "nz should be re-normalized to +1 (255), got {px:?}"
+            );
+            assert!(
+                px[3].abs_diff(200) <= 2,
+                "alpha should average linearly (~200), got {px:?}"
+            );
+        }
     }
 }

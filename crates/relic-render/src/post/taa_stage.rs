@@ -373,6 +373,7 @@ impl TaaStage {
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         post: &PostProcessConfig,
         area: f32,
     ) {
@@ -444,8 +445,14 @@ impl TaaStage {
                 0.0,
             ],
         };
-        cx.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        crate::upload::write_buffer_maybe_belt(
+            cx.queue,
+            encoder,
+            belt,
+            &self.ubo,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
         let size = wgpu::Extent3d {
             width: t.width,
             height: t.height,

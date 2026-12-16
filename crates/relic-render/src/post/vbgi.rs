@@ -452,6 +452,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         camera: &Camera,
         hdr_w: f32,
         hdr_h: f32,
@@ -511,7 +512,14 @@ impl EffectComposer {
                 prev_inv_proj.w_axis.w,
             ],
         };
-        queue.write_buffer(&vbgi_att.ubo, 0, bytemuck::bytes_of(&vbgi_u));
+        crate::upload::write_buffer_maybe_belt(
+            queue,
+            encoder,
+            belt,
+            &vbgi_att.ubo,
+            0,
+            bytemuck::bytes_of(&vbgi_u),
+        );
 
         let vbgi_att = self
             .attachments

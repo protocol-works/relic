@@ -144,9 +144,9 @@ impl TaaVelocityPipeline {
 
     /// Uploads the frame's matrices: the jittered one the scene was drawn with, and the current
     /// and previous unjittered ones the motion is measured between.
-    pub(super) fn upload_camera(
+    pub(super) fn upload_camera_with(
         &self,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         jittered_view_proj: Mat4,
         view_proj: Mat4,
         prev_view_proj: Mat4,
@@ -156,7 +156,7 @@ impl TaaVelocityPipeline {
             view_proj: view_proj.to_cols_array_2d(),
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
         };
-        queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Stamps `instance_range` of `mesh_pass`, whose previous placements are in `prev` (one

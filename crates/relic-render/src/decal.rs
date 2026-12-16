@@ -151,7 +151,30 @@ impl DecalGpu {
         albedo_view: &wgpu::TextureView,
         albedo_sampler: &wgpu::Sampler,
     ) {
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_with(
+            device,
+            &mut uploader,
+            pass,
+            uniforms,
+            depth_view,
+            albedo_view,
+            albedo_sampler,
+        );
+    }
+
+    /// Like [`Self::upload`], writing uniforms through `uploader`.
+    pub(crate) fn upload_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        pass: &DecalPass,
+        uniforms: &DecalUniforms,
+        depth_view: &wgpu::TextureView,
+        albedo_view: &wgpu::TextureView,
+        albedo_sampler: &wgpu::Sampler,
+    ) {
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
         let same = self
             .bound
             .as_ref()

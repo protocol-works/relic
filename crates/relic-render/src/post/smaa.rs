@@ -227,6 +227,7 @@ impl SmaaStage {
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         cfg: &SmaaConfig,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
@@ -245,7 +246,14 @@ impl SmaaStage {
                 targets.edges.height as f32,
             ],
         };
-        queue.write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        crate::upload::write_buffer_maybe_belt(
+            queue,
+            encoder,
+            belt,
+            &self.ubo,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
         fullscreen_pass(
             encoder,
             "relic-smaa-edges-pass",

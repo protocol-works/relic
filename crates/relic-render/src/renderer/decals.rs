@@ -100,7 +100,7 @@ impl DecalState {
     pub(super) fn upload(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         scene: &Scene,
         camera: &Camera,
         textures: &TextureCache,
@@ -132,9 +132,9 @@ impl DecalState {
                 last_used: frame,
             });
             slot.last_used = frame;
-            slot.gpu.upload(
+            slot.gpu.upload_with(
                 device,
-                queue,
+                uploader,
                 pass,
                 &uniforms,
                 depth_view,

@@ -402,6 +402,7 @@ impl ShaftStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         cfg: &LightShaftConfig,
         sources: &LightShaftSources,
     ) {
@@ -439,8 +440,14 @@ impl ShaftStage {
             lights,
             shadows: sources.lights.slots,
         };
-        cx.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        crate::upload::write_buffer_maybe_belt(
+            cx.queue,
+            encoder,
+            belt,
+            &self.ubo,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
         fullscreen_pass(
             encoder,
             "relic-shafts-march-pass",

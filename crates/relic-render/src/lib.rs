@@ -76,6 +76,7 @@ pub mod sprite;
 pub mod target;
 pub mod texture;
 pub mod timing;
+mod upload;
 pub mod vat;
 mod water;
 
@@ -150,6 +151,7 @@ pub use texture::{
 pub use timing::{
     GPU_TIMING_FEATURES, GpuTimings, supported_gpu_timing_features, supports_gpu_timings,
 };
+pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
 pub use water::MAX_WATER_REFLECTIONS;
 

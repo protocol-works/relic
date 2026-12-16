@@ -176,10 +176,20 @@ impl OutlineMaskPipeline {
 
     /// Uploads `camera.view_proj()` prior to recording silhouette mask draws.
     pub fn upload_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_camera_with(&mut uploader, camera);
+    }
+
+    /// Like [`Self::upload_camera`], writing through `uploader`.
+    pub(crate) fn upload_camera_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+    ) {
         let u = OutlineCameraUniforms {
             view_proj: camera.view_proj().to_cols_array_2d(),
         };
-        queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
+        uploader.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
     }
 
     /// `@group(1)` [`crate::SkinnedDrawUniforms`] bind-group layout for skinned mask draws.

@@ -399,13 +399,13 @@ impl WaterSurfaceGpu {
     pub(crate) fn upload(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         pass: &WaterPass,
         uniforms: &WaterUniforms,
         views: WaterViews,
         ripple_sampler: &wgpu::Sampler,
     ) {
-        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
+        uploader.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
         let same = |binding: &Option<WaterBinding>| {
             binding.as_ref().is_some_and(|binding| {
                 binding.views == views && binding.ripple_sampler == *ripple_sampler
@@ -673,9 +673,10 @@ mod tests {
         let uniforms = WaterUniforms::zeroed();
         let mut surface = pass.create_surface(device);
         let mut bound = |views: &WaterViews| {
+            let mut uploader = crate::upload::BufferUploader::from_queue(&gpu.queue);
             surface.upload(
                 device,
-                &gpu.queue,
+                &mut uploader,
                 &pass,
                 &uniforms,
                 views.clone(),

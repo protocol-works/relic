@@ -156,7 +156,7 @@ impl MotionHistory {
 
     /// Uploads the recorded placements of batches with motion, dropping batches that drew
     /// nothing this frame.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    fn upload(&mut self, device: &wgpu::Device, uploader: &mut crate::upload::BufferUploader<'_>) {
         self.batches.retain(|_, b| b.used);
         for batch in self.batches.values_mut().filter(|b| !b.moved.is_empty()) {
             let bytes: &[u8] = bytemuck::cast_slice(&batch.prev);
@@ -173,7 +173,7 @@ impl MotionHistory {
                 }));
             }
             if let Some(buffer) = &batch.buffer {
-                queue.write_buffer(buffer, 0, bytes);
+                uploader.write_buffer(buffer, 0, bytes);
             }
         }
     }
@@ -198,10 +198,14 @@ impl Renderer {
         camera: &Camera,
     ) {
         let (moved, changed) = self.motion.frame_changes(scene);
-        if !composer.prepare_taa_velocity(device, queue, camera, moved, changed) {
-            return;
+        {
+            let mut uploader =
+                crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
+            if !composer.prepare_taa_velocity_with(device, &mut uploader, camera, moved, changed) {
+                return;
+            }
+            self.motion.upload(device, &mut uploader);
         }
-        self.motion.upload(device, queue);
         let Some(pipeline) = composer.taa_velocity_pipeline() else {
             return;
         };

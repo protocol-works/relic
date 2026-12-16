@@ -269,11 +269,12 @@ impl ReflectorPass {
     pub(crate) fn set_probe_light(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         volume: Option<&IrradianceVolumeBinding>,
         tint_fog: bool,
     ) {
-        self.probe_light.set(device, queue, volume, tint_fog);
+        self.probe_light
+            .set_with(device, uploader, volume, tint_fog);
     }
 
     /// Bilinear clamping sampler for a reflection without a mip pyramid.
@@ -326,7 +327,21 @@ impl ReflectorSurface {
         reflection: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) {
-        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_with(device, &mut uploader, pass, uniforms, reflection, sampler);
+    }
+
+    /// Like [`Self::upload`], writing uniforms through `uploader`.
+    pub(crate) fn upload_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        pass: &ReflectorPass,
+        uniforms: &ReflectorUniforms,
+        reflection: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        uploader.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
         if self
             .bound
             .as_ref()

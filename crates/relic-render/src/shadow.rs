@@ -954,13 +954,24 @@ impl ShadowPass {
     ///
     /// Out-of-range slot indices are ignored safely.
     pub fn upload_slot(&self, queue: &wgpu::Queue, slot: usize, light_view_proj: Mat4) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_slot_with(&mut uploader, slot, light_view_proj);
+    }
+
+    /// Like [`Self::upload_slot`], writing through `uploader`.
+    pub(crate) fn upload_slot_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        light_view_proj: Mat4,
+    ) {
         let Some(buf) = self.slot_buffers.get(slot) else {
             return;
         };
         let uniforms = ShadowSlotUniforms {
             view_proj: light_view_proj.to_cols_array_2d(),
         };
-        queue.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Returns the `@group(0)` uniform [`wgpu::BindGroup`] for `slot` (clamped to

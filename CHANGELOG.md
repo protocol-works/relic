@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — GPU `TextureBudget` Downsampling, Single-Encoder Bakes & `StagingBelt` Uploads
+
+- Replaced render-thread CPU texture downsampling for `TextureBudget::with_max_texture_dim` with
+  GPU downsampling (`MipGenerator::encode_downsample_into` + normal-map re-normalizing fragment pass
+  and `--features compute` SPD path) recorded onto the frame's shared `CommandEncoder` (keeping CPU
+  fallback for compressed or over-limit textures).
+- Wired IBL (`DummyIbl`, `IblCache`), procedural `AtmosphereState` IBL, LTC area-light LUT,
+  fallback shadow/mesh init, and spot `GoboAtlasCache` blits onto the frame's shared
+  `CommandEncoder` so frames triggering bakes still execute in a single `queue.submit`.
+- Added `wgpu::util::StagingBelt` ring-buffer dynamic uploads owned by `Renderer`
+  (`staging_belt_chunk_size`, `set_staging_belt_chunk_size`, `recall_staging_belt`) across scene
+  and `EffectComposer` post-FX passes (`upload.rs`), finishing and recalling on submit cleanly
+  across multi-viewport, offscreen, and headless paths.
+
 ### Performance — GPU-Driven Frustum & Hi-Z Indirect Instance Culling (`compute`)
 
 - Added `HiZPyramid` (`crates/relic-render/src/compute/hiz.rs`, re-exported in `relic_render` and

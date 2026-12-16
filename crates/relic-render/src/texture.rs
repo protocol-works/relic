@@ -227,6 +227,16 @@ impl GpuTexture2D {
     /// Allocates a 2D GPU texture without uploading initial pixels yet (internal helper for
     /// pass initialization where only `device` is available prior to the first `queue` upload).
     pub(crate) fn allocate_uninitialized(device: &wgpu::Device, desc: GpuTextureDesc<'_>) -> Self {
+        Self::allocate_uninitialized_with_extra_usage(device, desc, wgpu::TextureUsages::empty())
+    }
+
+    /// Allocates an uninitialized 2D GPU texture with additional [`wgpu::TextureUsages`] flags
+    /// (for example `RENDER_ATTACHMENT` when base level 0 is filled by a GPU downsample pass).
+    pub(crate) fn allocate_uninitialized_with_extra_usage(
+        device: &wgpu::Device,
+        desc: GpuTextureDesc<'_>,
+        extra_usage: wgpu::TextureUsages,
+    ) -> Self {
         let width = desc.width.max(1);
         let height = desc.height.max(1);
         let format = if desc.srgb {
@@ -238,7 +248,8 @@ impl GpuTexture2D {
             .mip_level_count
             .clamp(1, full_mip_level_count(width, height));
         // Mip levels are filled by rendering into them, so only mipmapped textures are attachments.
-        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let mut usage =
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra_usage;
         if mip_level_count > 1 {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
             #[cfg(feature = "compute")]

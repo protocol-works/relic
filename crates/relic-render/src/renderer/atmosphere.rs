@@ -340,6 +340,7 @@ impl AtmosphereState {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
         ibl_cache: &mut IblCache,
         config: &AtmosphereConfig,
         sun_dir: Vec3,
@@ -351,7 +352,11 @@ impl AtmosphereState {
             return &self.cached_ibls[idx].env;
         }
 
-        ibl_cache.ensure_initialized(queue);
+        if let Some(enc) = encoder.as_deref_mut() {
+            ibl_cache.encode_init(device, enc);
+        } else {
+            ibl_cache.ensure_initialized(queue);
+        }
         let baker = self
             .ibl_baker
             .get_or_insert_with(|| AtmosphereIblBaker::new(device, ibl_cache));
@@ -380,36 +385,39 @@ impl AtmosphereState {
             lru_idx
         };
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-atmosphere-ibl-bake-encoder"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-atmosphere-equirect-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &baker.equirect_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        let encode_passes = |enc: &mut wgpu::CommandEncoder| {
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("relic-atmosphere-equirect-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &baker.equirect_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&baker.pipeline);
+                pass.set_bind_group(0, &baker.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            ibl_cache.encode_convolution(enc, &baker.equirect_bg, &self.cached_ibls[slot_idx].env);
+        };
+        if let Some(enc) = encoder {
+            encode_passes(enc);
+        } else {
+            let mut standalone = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relic-atmosphere-ibl-bake-encoder"),
             });
-            pass.set_pipeline(&baker.pipeline);
-            pass.set_bind_group(0, &baker.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            encode_passes(&mut standalone);
+            queue.submit([standalone.finish()]);
         }
-        ibl_cache.encode_convolution(
-            &mut encoder,
-            &baker.equirect_bg,
-            &self.cached_ibls[slot_idx].env,
-        );
-        queue.submit([encoder.finish()]);
 
         self.bake_count += 1;
         &self.cached_ibls[slot_idx].env
@@ -435,6 +443,7 @@ pub(super) struct BackdropView {
 pub(super) fn prepare_backdrop_and_ibl<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    encoder: Option<&mut wgpu::CommandEncoder>,
     view: BackdropView,
     scene: &Scene,
     camera: &Camera,
@@ -452,15 +461,27 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         let Some(cache) = ibl_cache.get_mut() else {
             unreachable!();
         };
-        let env = cache.get_or_bake_stamped(
-            device,
-            queue,
-            cfg.map.content_id(),
-            cfg.map.width(),
-            cfg.map.height(),
-            cfg.map.pixels(),
-            frame,
-        );
+        let env = match encoder {
+            Some(enc) => cache.get_or_encode_bake_stamped(
+                device,
+                queue,
+                enc,
+                cfg.map.content_id(),
+                cfg.map.width(),
+                cfg.map.height(),
+                cfg.map.pixels(),
+                frame,
+            ),
+            None => cache.get_or_bake_stamped(
+                device,
+                queue,
+                cfg.map.content_id(),
+                cfg.map.width(),
+                cfg.map.height(),
+                cfg.map.pixels(),
+                frame,
+            ),
+        };
         let backdrop = if cfg.render_skybox {
             let pass = skybox.get_or_insert_with(|| SkyboxPass::new(device, formats));
             pass.ensure_formats(device, formats);
@@ -498,7 +519,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         };
         let sun_dir = scene.directional_light.direction;
         atmosphere.prepare_sky(device, queue, formats, camera, atmo, sun_dir, hdr_output);
-        let env = atmosphere.get_or_bake_ibl(device, queue, cache, atmo, sun_dir, frame);
+        let env = atmosphere.get_or_bake_ibl(device, queue, encoder, cache, atmo, sun_dir, frame);
         (Some(env), ActiveBackdrop::Atmosphere)
     } else {
         (None, ActiveBackdrop::None)
@@ -692,11 +713,84 @@ fn fs_equirect(in: EquirectOut) -> @location(0) vec4<f32> {
 
 #[cfg(test)]
 mod tests {
+    use relic_core::{
+        BoxGeometry, EnvironmentConfig, EnvironmentMap, Mesh, PerspectiveCamera, StandardMaterial,
+        Texture2D,
+    };
+
     use super::*;
+    use crate::{GpuContext, OffscreenTarget};
 
     #[test]
     fn atmosphere_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 128);
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn renderer_encode_into_bakes_atmosphere_ibl_and_capped_textures_in_single_encoder() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        scene.set_atmosphere(Some(AtmosphereConfig::default()));
+        let albedo_id = scene.add_texture(Texture2D::checkerboard(64, 8, 0xffffff, 0x333333));
+        let normal_id = scene.add_texture(Texture2D::normal_wave(64, 4.0, 0.7));
+        scene.add_mesh(Mesh::new(
+            BoxGeometry::cube(1.5),
+            StandardMaterial::default()
+                .with_albedo_map(albedo_id)
+                .with_normal_map(normal_id)
+                .with_roughness(0.35),
+        ));
+
+        let formats = TargetFormats::default();
+        let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
+        let camera = PerspectiveCamera::new(1.0, 1.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 1.0, 3.5), Vec3::ZERO);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.set_max_texture_dim(Some(16));
+
+        // Frame 1: fresh renderer with Atmosphere IBL bake + LTC/shadow/IBL init + GPU texture
+        // downsampling all encoded onto one caller-owned CommandEncoder.
+        let mut enc1 = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("single-encoder-atmosphere-frame"),
+            });
+        renderer.encode_into(&gpu.device, &gpu.queue, &mut enc1, &scene, &camera, &target);
+        gpu.queue.submit([enc1.finish()]);
+
+        assert_eq!(renderer.atmosphere_bake_count(), 1);
+        let rgba1 = target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback 1");
+        assert!(
+            rgba1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 20 || px[2] > 20),
+            "single-encoder atmosphere frame should render visible sky & lit mesh"
+        );
+
+        // Frame 2: switch to equirectangular EnvironmentMap and bake on a single encoder.
+        let env_map = EnvironmentMap::from_rgb_f32(16, 8, vec![[0.8, 0.6, 0.4]; 16 * 8]);
+        scene.set_environment(Some(EnvironmentConfig::new(env_map)));
+        let mut enc2 = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("single-encoder-envmap-frame"),
+            });
+        renderer.encode_into(&gpu.device, &gpu.queue, &mut enc2, &scene, &camera, &target);
+        gpu.queue.submit([enc2.finish()]);
+
+        let rgba2 = target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback 2");
+        assert!(
+            rgba2.as_chunks::<4>().0.iter().any(|px| px[0] > 20),
+            "single-encoder envmap frame should render visible skybox & lit mesh"
+        );
     }
 }

@@ -352,6 +352,35 @@ impl SharedMeshResources {
             queue.submit([cmd]);
         }
     }
+
+    /// Records all one-time fallback clears and LUT bakes (LTC + BRDF LUT, dummy shadow depth
+    /// clear, and dummy IBL when initialized or requested) directly onto `encoder`, avoiding
+    /// standalone mid-frame [`wgpu::Queue::submit`] calls.
+    pub(crate) fn encode_fallback_init(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        init_dummy_ibl: bool,
+    ) {
+        self.defaults.ensure_uploaded_shared(queue);
+        self.ltc_lut.encode_init(&self.device, queue, encoder);
+        if init_dummy_ibl {
+            self.dummy_ibl().encode_init(&self.device, encoder);
+        } else if let Some(dummy_ibl) = self.dummy_ibl.get() {
+            dummy_ibl.encode_init(&self.device, encoder);
+        }
+        let had_shadow = match self.dummy_shadow_init_cmd.lock() {
+            Ok(mut guard) => guard.take().is_some(),
+            Err(poisoned) => poisoned.into_inner().take().is_some(),
+        };
+        if had_shadow {
+            record_depth_clear_pass(
+                encoder,
+                &self.dummy_shadow_view,
+                "relic-mesh-dummy-shadow-clear",
+            );
+        }
+    }
 }
 
 /// Blend of a pipeline with coverage edges: the colour replaces what is there, as on any opaque
@@ -649,7 +678,7 @@ impl SharedMeshResources {
     pub(crate) fn update_lit_scene_bg<'a>(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         uniform_buf: &wgpu::Buffer,
         cached_bg: &'a mut Option<(SceneBindGroupKey, wgpu::BindGroup)>,
         camera: &Camera,
@@ -667,7 +696,7 @@ impl SharedMeshResources {
             grab_view.is_some(),
         )
         .with_frame_bindings(frame);
-        queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let (ibl_sampler, irr_view, pref_view) = match ibl {
             Some(env) => (env.sampler(), env.irradiance_view(), env.prefiltered_view()),
@@ -686,7 +715,7 @@ impl SharedMeshResources {
         let volume_view = frame.irradiance_view(self);
         let gobo_view = frame.gobo_view(self);
         let gobo_sampler = frame.gobo_sampler(self);
-        self.flush_fallback_init(queue);
+        self.flush_fallback_init(uploader.queue());
 
         let cache_hit = cached_bg.as_ref().is_some_and(|(key, _)| {
             key.matches(
@@ -796,7 +825,7 @@ impl SharedLitScene {
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         resources: &SharedMeshResources,
         camera: &Camera,
         scene_lighting: &SceneLighting,
@@ -815,7 +844,7 @@ impl SharedLitScene {
         });
         let (_, rebuilt) = resources.update_lit_scene_bg(
             device,
-            queue,
+            uploader,
             uniform_buf,
             &mut self.cached_bg,
             camera,

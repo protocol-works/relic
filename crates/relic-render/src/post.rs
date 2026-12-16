@@ -1007,10 +1007,34 @@ impl EffectComposer {
         camera: &Camera,
         output: &OffscreenTarget,
     ) {
-        self.encode_post_to_view(
+        self.encode_post_to_view_inner(
             device,
             queue,
             encoder,
+            None,
+            camera,
+            output.resolve_view(),
+            output.formats().color,
+            output.width(),
+            output.height(),
+        );
+    }
+
+    /// Like [`Self::encode_post`], batching per-frame post-FX uniform uploads through `belt`.
+    pub(crate) fn encode_post_with_belt(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: &mut wgpu::util::StagingBelt,
+        camera: &Camera,
+        output: &OffscreenTarget,
+    ) {
+        self.encode_post_to_view_inner(
+            device,
+            queue,
+            encoder,
+            Some(belt),
             camera,
             output.resolve_view(),
             output.formats().color,
@@ -1026,6 +1050,27 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        self.encode_post_to_view_inner(
+            device, queue, encoder, None, camera, dst_view, dst_format, width, height,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "post-FX pipeline forwards device, queue, encoder, optional staging belt, camera, and target view/format/dimensions"
+    )]
+    fn encode_post_to_view_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        mut belt: Option<&mut wgpu::util::StagingBelt>,
         camera: &Camera,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
@@ -1081,13 +1126,29 @@ impl EffectComposer {
 
         // Stage 1: Classic SSAO or Visibility-Bitmask SSGI (VBGI) + separable bilateral blur.
         if run_vbgi {
-            self.encode_vbgi(device, queue, encoder, camera, hdr_w, hdr_h);
+            self.encode_vbgi(
+                device,
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                camera,
+                hdr_w,
+                hdr_h,
+            );
         } else if run_classic_ssao {
-            self.encode_ssao(device, queue, encoder, camera, hdr_w, hdr_h);
+            self.encode_ssao(
+                device,
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                camera,
+                hdr_w,
+                hdr_h,
+            );
         }
 
         // Lazy HDR chain: contact shadows, screen-space reflections, depth of field.
-        self.encode_hdr_chain(device, queue, encoder, camera);
+        self.encode_hdr_chain(device, queue, encoder, belt.as_deref_mut(), camera);
 
         // Stage 2: Jimenez 13-tap dual-filter HDR bloom mip pyramid + 9-tap tent additive upsample.
         if run_bloom && let Some(bloom_att) = &self.attachments.bloom {
@@ -1118,7 +1179,14 @@ impl EffectComposer {
                 if level == 0 && wide_prefilter.is_some() {
                     down_u.params[2] = bloom::wide_prefilter_steps(skipped) as f32;
                 }
-                queue.write_buffer(&self.bloom_down_ubos[level], 0, bytemuck::bytes_of(&down_u));
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    belt.as_deref_mut(),
+                    &self.bloom_down_ubos[level],
+                    0,
+                    bytemuck::bytes_of(&down_u),
+                );
 
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("relic-bloom-downsample-pass"),
@@ -1165,7 +1233,14 @@ impl EffectComposer {
                         0.0,
                     ],
                 };
-                queue.write_buffer(&self.bloom_up_ubos[level], 0, bytemuck::bytes_of(&up_u));
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    belt.as_deref_mut(),
+                    &self.bloom_up_ubos[level],
+                    0,
+                    bytemuck::bytes_of(&up_u),
+                );
 
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("relic-bloom-upsample-pass"),
@@ -1209,7 +1284,14 @@ impl EffectComposer {
                 hdr_w,
                 hdr_h,
             );
-        queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
+        crate::upload::write_buffer_maybe_belt(
+            queue,
+            encoder,
+            belt.as_deref_mut(),
+            &self.composite_uniform_buf,
+            0,
+            bytemuck::bytes_of(&comp_u),
+        );
 
         let _ = self
             .active_composite_pipelines_mut(device)
@@ -1256,7 +1338,14 @@ impl EffectComposer {
             let fxaa_u = FxaaUniforms {
                 texel_size: [1.0 / hdr_w, 1.0 / hdr_h, hdr_w, hdr_h],
             };
-            queue.write_buffer(&self.fxaa_uniform_buf, 0, bytemuck::bytes_of(&fxaa_u));
+            crate::upload::write_buffer_maybe_belt(
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                &self.fxaa_uniform_buf,
+                0,
+                bytemuck::bytes_of(&fxaa_u),
+            );
 
             if let (Some(fxaa_pipeline), Some(fxaa_att)) =
                 (self.fxaa_pipelines.get(&dst_format), &self.attachments.fxaa)
@@ -1284,12 +1373,12 @@ impl EffectComposer {
         }
 
         if run_smaa {
-            self.encode_smaa(queue, encoder, dst_view, dst_format);
+            self.encode_smaa(queue, encoder, belt.as_deref_mut(), dst_view, dst_format);
         }
 
         // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.
         if run_outline {
-            self.encode_outline_overlay(device, queue, encoder, dst_view, dst_format);
+            self.encode_outline_overlay(device, queue, encoder, belt, dst_view, dst_format);
         }
     }
 }

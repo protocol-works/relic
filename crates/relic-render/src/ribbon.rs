@@ -262,9 +262,19 @@ impl RibbonPass {
 
     /// Uploads vertices (whole triangles beyond capacity are dropped). Returns the count.
     pub fn upload(&mut self, queue: &wgpu::Queue, verts: &[RibbonVertex]) -> u32 {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_with(&mut uploader, verts)
+    }
+
+    /// Like [`Self::upload`], writing vertices through `uploader`.
+    pub(crate) fn upload_with(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        verts: &[RibbonVertex],
+    ) -> u32 {
         let n = verts.len().min(self.capacity) / 3 * 3;
         if n > 0 {
-            queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&verts[..n]));
+            uploader.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&verts[..n]));
         }
         self.count = n as u32;
         self.count

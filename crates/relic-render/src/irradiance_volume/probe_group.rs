@@ -258,10 +258,23 @@ impl ProbeLightGroup {
     /// Points the group at this frame's `volume` (`None` leaves every draw as it is) and says
     /// whether the fog takes its light. It writes a uniform or rebuilds the bind groups only
     /// when something changed since the last call.
+    #[cfg(feature = "compute")]
     pub(crate) fn set(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        volume: Option<&IrradianceVolumeBinding>,
+        tint_fog: bool,
+    ) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.set_with(device, &mut uploader, volume, tint_fog);
+    }
+
+    /// Like [`Self::set`], writing probe uniforms through `uploader`.
+    pub(crate) fn set_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         volume: Option<&IrradianceVolumeBinding>,
         tint_fog: bool,
     ) {
@@ -286,7 +299,7 @@ impl ProbeLightGroup {
                 });
             let slot = usize::from(lit);
             if self.uploaded[slot] != uniforms {
-                queue.write_buffer(&self.buffers[slot], 0, bytemuck::bytes_of(&uniforms));
+                uploader.write_buffer(&self.buffers[slot], 0, bytemuck::bytes_of(&uniforms));
                 self.uploaded[slot] = uniforms;
             }
         }

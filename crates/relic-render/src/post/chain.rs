@@ -554,6 +554,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        mut belt: Option<&mut wgpu::util::StagingBelt>,
         camera: &Camera,
     ) {
         let mask = self.lazy.mask;
@@ -586,6 +587,7 @@ impl EffectComposer {
             stage.encode(
                 &cx,
                 encoder,
+                belt.as_deref_mut(),
                 &self.config.contact_shadows,
                 self.lazy.light_dir,
                 self.lazy.ao_folded,
@@ -599,33 +601,45 @@ impl EffectComposer {
                 &self.config.radiance_cascades,
             )
         {
-            stage.encode(&cx, encoder, cfg);
+            stage.encode(&cx, encoder, belt.as_deref_mut(), cfg);
         }
         if mask & SSR_BIT != 0
             && let Some(stage) = &self.lazy.ssr
         {
-            stage.encode(&cx, encoder, &self.config.ssr);
+            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.ssr);
         }
         if mask & SHAFT_BIT != 0
             && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
         {
-            stage.encode(&cx, encoder, &self.config.light_shafts, sources);
+            stage.encode(
+                &cx,
+                encoder,
+                belt.as_deref_mut(),
+                &self.config.light_shafts,
+                sources,
+            );
         }
         #[cfg(feature = "compute")]
         if mask & FROXEL_BIT != 0
             && let (Some(stage), Some(cfg)) = (&mut self.lazy.froxel, &self.config.froxel_fog)
         {
-            stage.encode(&cx, encoder, cfg, froxel_sources.as_ref());
+            stage.encode(
+                &cx,
+                encoder,
+                belt.as_deref_mut(),
+                cfg,
+                froxel_sources.as_ref(),
+            );
         }
         if mask & BOKEH_BIT != 0
             && let Some(stage) = &self.lazy.bokeh
         {
-            stage.encode(&cx, encoder, &self.config.bokeh);
+            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.bokeh);
         }
         if mask & TAA_BIT != 0
             && let Some(stage) = &mut self.lazy.taa
         {
-            stage.encode(&cx, encoder, &self.config, taa_area);
+            stage.encode(&cx, encoder, belt, &self.config, taa_area);
         }
     }
 
@@ -667,6 +681,7 @@ impl EffectComposer {
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
     ) {
@@ -675,6 +690,7 @@ impl EffectComposer {
             stage.encode(
                 queue,
                 encoder,
+                belt,
                 &self.config.smaa,
                 dst_view,
                 dst_format,

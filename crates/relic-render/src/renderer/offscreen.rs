@@ -181,11 +181,11 @@ impl OffscreenViews {
     pub(super) fn set_mirror_probe_light(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         lit: &LitFrameBindings,
     ) {
         if let Some(mirror_pass) = &mut self.mirror_pass {
-            mirror_pass.set_probe_light(device, queue, lit.irradiance.as_ref(), lit.tints_fog());
+            mirror_pass.set_probe_light(device, uploader, lit.irradiance.as_ref(), lit.tints_fog());
         }
     }
 
@@ -415,7 +415,9 @@ impl Renderer {
             |_, _| {},
         );
         after(self, &mut encoder);
+        self.staging_belt.finish();
         queue.submit([encoder.finish()]);
+        self.staging_belt.recall();
 
         self.textures.hide_target(None);
         self.offscreen.pass = None;
@@ -598,7 +600,7 @@ impl Renderer {
                 continue;
             }
             let index = (registry, id.index() as u32);
-            self.ibl_cache_mut().ensure_initialized(queue);
+            let _ = self.ibl_cache_mut();
             if self.offscreen.probe_baker.is_none() {
                 self.offscreen.probe_baker = Some(ProbeBaker::new(device));
             }

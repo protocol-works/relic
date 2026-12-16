@@ -154,7 +154,7 @@ impl WaterState {
     pub(super) fn upload(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         scene: &Scene,
         camera: &Camera,
         main_view: bool,
@@ -202,8 +202,14 @@ impl WaterState {
                 last_used: frame.frame,
             });
             slot.last_used = frame.frame;
-            slot.gpu
-                .upload(device, queue, pass, &uniforms, views, ripple_map.sampler());
+            slot.gpu.upload(
+                device,
+                uploader,
+                pass,
+                &uniforms,
+                views,
+                ripple_map.sampler(),
+            );
         }
     }
 

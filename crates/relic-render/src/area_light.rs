@@ -113,6 +113,37 @@ impl LtcLut {
         if let Some(cmd) = cmd {
             queue.submit([cmd]);
         }
+        self.upload_ltc_layer(queue);
+    }
+
+    /// Records the one-time BRDF LUT bake directly onto `encoder` and uploads the LTC table on
+    /// first use (avoiding a separate [`wgpu::Queue::submit`]); later calls are a single atomic
+    /// load.
+    pub(crate) fn encode_init(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.uploaded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = match self.brdf_init_cmd.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        let layer0_view = self.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-brdf-ltc-lut-layer0"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        encode_brdf_lut_bake(device, encoder, &layer0_view);
+        self.upload_ltc_layer(queue);
+    }
+
+    fn upload_ltc_layer(&self, queue: &wgpu::Queue) {
         let row_bytes = (IBL_BRDF_LUT_SIZE * 8) as usize;
         let ltc_rows = LTC_LUT_SIZE as usize;
         let total_rows = IBL_BRDF_LUT_SIZE as usize;

@@ -488,6 +488,7 @@ impl SsrStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         cfg: &SsrConfig,
     ) {
         let (Some(pipes), Some(targets), Some(bgs)) =
@@ -514,8 +515,14 @@ impl SsrStage {
             ],
             params3: [camera_near(cx.camera).max(1e-4), 0.0, 0.0, 0.0],
         };
-        cx.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        crate::upload::write_buffer_maybe_belt(
+            cx.queue,
+            encoder,
+            belt,
+            &self.ubo,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
 
         depth_pass(
             encoder,
