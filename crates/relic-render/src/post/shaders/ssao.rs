@@ -202,7 +202,8 @@ struct SsaoUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
-@group(0) @binding(2) var ao_raw_tex: texture_2d<f32>;
+@group(0) @binding(1) var ao_depth_tex: texture_2d<f32>;
+@group(0) @binding(2) var ao_src_tex: texture_2d<f32>;
 
 const SPATIAL_1D: array<f32, 3> = array<f32, 3>(1.0, 0.67032, 0.20190);
 
@@ -219,16 +220,15 @@ fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
     return vz / max(vw, 1e-6);
 }
 
-@fragment
-fn fs_ssao_blur(in: FsOut) -> @location(0) vec4<f32> {
-    let ao_dims = max(vec2<i32>(textureDimensions(ao_raw_tex)), vec2<i32>(1));
+fn blur_ssao_1d(in_pos: vec2<f32>, step_dir: vec2<i32>, read_src: bool) -> vec4<f32> {
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_depth_tex)), vec2<i32>(1));
     let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
     let max_ao_px = ao_dims - vec2<i32>(1);
-    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_px);
+    let ao_px = clamp(vec2<i32>(in_pos), vec2<i32>(0), max_ao_px);
 
     let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
     let c_depth_px = clamp_px(vec2<i32>(c_uv * u.viewport.xy));
-    let d_c = unpack_depth(textureLoad(ao_raw_tex, ao_px, 0));
+    let d_c = unpack_depth(textureLoad(ao_depth_tex, ao_px, 0));
     if d_c >= 0.99999 {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
@@ -238,28 +238,33 @@ fn fs_ssao_blur(in: FsOut) -> @location(0) vec4<f32> {
 
     var sum_ao = 0.0;
     var sum_w = 0.0;
-    for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
-        let wy = SPATIAL_1D[abs(dy)];
-        for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-            let tap_ao_px = clamp(ao_px + vec2<i32>(dx, dy), vec2<i32>(0), max_ao_px);
-            let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-            let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
-            let tap = textureLoad(ao_raw_tex, tap_ao_px, 0);
-            let tap_d = unpack_depth(tap);
-            if tap_d < 0.99999 {
-                let tap_ao = tap.r;
-                let tap_z = reconstruct_view_z(tap_depth_px, tap_d);
-                let w_spatial = SPATIAL_1D[abs(dx)] * wy;
-                let w_depth = exp(-abs(tap_z - z_c) * inv_depth_sigma);
-                let w = w_spatial * w_depth;
-                sum_ao += tap_ao * w;
-                sum_w += w;
-            }
+    for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
+        let tap_ao_px = clamp(ao_px + step_dir * delta, vec2<i32>(0), max_ao_px);
+        let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+        let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
+        let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
+        let tap_d = unpack_depth(tap_packed);
+        if tap_d < 0.99999 {
+            let tap_ao = select(tap_packed.r, textureLoad(ao_src_tex, tap_ao_px, 0).r, read_src);
+            let tap_z = reconstruct_view_z(tap_depth_px, tap_d);
+            let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+            sum_ao += tap_ao * w;
+            sum_w += w;
         }
     }
 
     let blurred = select(1.0, sum_ao / sum_w, sum_w > 1e-5);
     return vec4<f32>(blurred, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
+    return blur_ssao_1d(in.position.xy, vec2<i32>(1, 0), false);
+}
+
+@fragment
+fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
+    return blur_ssao_1d(in.position.xy, vec2<i32>(0, 1), true);
 }
 "#
 );
@@ -270,7 +275,8 @@ mod tests {
     use relic_core::PerspectiveCamera;
 
     use super::super::FULLSCREEN_VS_WGSL;
-    use super::{AO_RAW_FORMAT, SSAO_BLUR_BODY_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
+    use super::{AO_RAW_FORMAT, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
+    use crate::context::uniform_entry;
     use crate::post::{
         AO_COLOR_FORMAT, EffectComposer, PostProcessConfig, SsaoConfig, create_2d_attachment,
         create_fullscreen_pipeline,
@@ -436,15 +442,39 @@ fn fs_check(in: FsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    /// The blur as it was before the depth moved into the occlusion texel: every tap loads the
-    /// scene depth itself. Appended to the blur's own source, it shares its helpers and bindings.
+    /// Separable 2-pass reference blur where every tap loads the scene depth directly instead of
+    /// unpacking the 24-bit depth stored beside the occlusion texel.
     const REFERENCE_BLUR_WGSL: &str = r#"
-@fragment
-fn fs_reference_blur(in: FsOut) -> @location(0) vec4<f32> {
-    let ao_dims = max(vec2<i32>(textureDimensions(ao_raw_tex)), vec2<i32>(1));
+struct SsaoUniforms {
+    proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    viewport: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SsaoUniforms;
+@group(0) @binding(2) var ao_src_tex: texture_2d<f32>;
+
+const SPATIAL_1D: array<f32, 3> = array<f32, 3>(1.0, 0.67032, 0.20190);
+
+fn clamp_px(px: vec2<i32>) -> vec2<i32> {
+    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
+    return clamp(px, vec2<i32>(0), max_px);
+}
+
+fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
+    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
+    return vz / max(vw, 1e-6);
+}
+
+fn reference_blur_1d(in_pos: vec2<f32>, step_dir: vec2<i32>) -> vec4<f32> {
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_src_tex)), vec2<i32>(1));
     let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
     let max_ao_px = ao_dims - vec2<i32>(1);
-    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_px);
+    let ao_px = clamp(vec2<i32>(in_pos), vec2<i32>(0), max_ao_px);
 
     let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
     let c_depth_px = clamp_px(vec2<i32>(c_uv * u.viewport.xy));
@@ -458,25 +488,32 @@ fn fs_reference_blur(in: FsOut) -> @location(0) vec4<f32> {
 
     var sum_ao = 0.0;
     var sum_w = 0.0;
-    for (var dy: i32 = -2; dy <= 2; dy = dy + 1) {
-        let wy = SPATIAL_1D[abs(dy)];
-        for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
-            let tap_ao_px = clamp(ao_px + vec2<i32>(dx, dy), vec2<i32>(0), max_ao_px);
-            let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-            let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
-            let tap_d = load_depth(tap_depth_px);
-            if tap_d < 0.99999 {
-                let tap_ao = textureLoad(ao_raw_tex, tap_ao_px, 0).r;
-                let tap_z = reconstruct_view_z(tap_depth_px, tap_d);
-                let w = SPATIAL_1D[abs(dx)] * wy * exp(-abs(tap_z - z_c) * inv_depth_sigma);
-                sum_ao += tap_ao * w;
-                sum_w += w;
-            }
+    for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
+        let tap_ao_px = clamp(ao_px + step_dir * delta, vec2<i32>(0), max_ao_px);
+        let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+        let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
+        let tap_d = load_depth(tap_depth_px);
+        if tap_d < 0.99999 {
+            let tap_ao = textureLoad(ao_src_tex, tap_ao_px, 0).r;
+            let tap_z = reconstruct_view_z(tap_depth_px, tap_d);
+            let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+            sum_ao += tap_ao * w;
+            sum_w += w;
         }
     }
 
     let blurred = select(1.0, sum_ao / sum_w, sum_w > 1e-5);
     return vec4<f32>(blurred, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_reference_blur_h(in: FsOut) -> @location(0) vec4<f32> {
+    return reference_blur_1d(in.position.xy, vec2<i32>(1, 0));
+}
+
+@fragment
+fn fs_reference_blur_v(in: FsOut) -> @location(0) vec4<f32> {
+    return reference_blur_1d(in.position.xy, vec2<i32>(0, 1));
 }
 "#;
 
@@ -610,49 +647,102 @@ fn fs_compare(in: FsOut) -> @location(0) vec4<f32> {
             composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &cam, &out_target);
             gpu.queue.submit([enc.finish()]);
 
-            // Both SSAO targets, at four bytes and one byte per texel, and nothing else.
+            // Three half-res SSAO targets (4 + 1 + 1 = 6 bytes per texel), and nothing else.
             assert_eq!(
                 composer.estimated_post_attachment_bytes(),
-                u64::from(ao_w * ao_h) * 5,
+                u64::from(ao_w * ao_h) * 6,
                 "{samples}x MSAA"
             );
 
-            // Run the reference blur over the composer's own occlusion, depth and uniforms.
+            // Run the 2-pass reference blur over the composer's own occlusion, depth and uniforms.
             let depth_decl = if samples > 1 {
                 SSAO_DEPTH_MSAA_DECL
             } else {
                 SSAO_DEPTH_1X_DECL
             };
+            let ref_bgl = gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("test-ref-blur-bgl"),
+                    entries: &[
+                        uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: samples > 1,
+                            },
+                            count: None,
+                        },
+                        sampled_texture_entry(2),
+                    ],
+                });
+            let ref_pl = pipeline_layout(&ref_bgl);
             let reference_shader = gpu
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("test-reference-blur"),
                     source: wgpu::ShaderSource::Wgsl(
-                        format!(
-                            "{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SSAO_BLUR_BODY_WGSL}\n{REFERENCE_BLUR_WGSL}"
-                        )
-                        .into(),
+                        format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{REFERENCE_BLUR_WGSL}").into(),
                     ),
                 });
-            let reference = create_fullscreen_pipeline(
+            let reference_h = create_fullscreen_pipeline(
                 &gpu.device,
-                "test-reference-blur",
-                &pipeline_layout(&composer.active_ssao_pipelines(&gpu.device).blur_bgl),
+                "test-reference-blur-h",
+                &ref_pl,
                 &reference_shader,
-                "fs_reference_blur",
+                "fs_reference_blur_h",
                 AO_COLOR_FORMAT,
                 None,
             );
+            let reference_v = create_fullscreen_pipeline(
+                &gpu.device,
+                "test-reference-blur-v",
+                &ref_pl,
+                &reference_shader,
+                "fs_reference_blur_v",
+                AO_COLOR_FORMAT,
+                None,
+            );
+            let (_want_temp_tex, want_temp_view) =
+                create_2d_attachment(&gpu.device, "test-want-h", ao_w, ao_h, AO_COLOR_FORMAT);
             let (_want_tex, want_view) =
                 create_2d_attachment(&gpu.device, "test-want", ao_w, ao_h, AO_COLOR_FORMAT);
             let ssao = composer.attachments.ssao.as_ref().expect("SSAO targets");
             assert_eq!((ssao.width, ssao.height), (ao_w, ao_h));
+            let hdr_depth = composer.hdr_target.depth_view().expect("hdr depth");
             fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
                 wgpu::BindGroupEntry {
                     binding,
                     resource: wgpu::BindingResource::TextureView(view),
                 }
             }
+            let ref_h_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("test-ref-h-bg"),
+                layout: &ref_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: composer.ssao_uniform_buf.as_entire_binding(),
+                    },
+                    texture(1, hdr_depth),
+                    texture(2, &ssao.ao_raw_view),
+                ],
+            });
+            let ref_v_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("test-ref-v-bg"),
+                layout: &ref_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: composer.ssao_uniform_buf.as_entire_binding(),
+                    },
+                    texture(1, hdr_depth),
+                    texture(2, &want_temp_view),
+                ],
+            });
             let compare_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("test-compare-bg"),
                 layout: &compare_bgl,
@@ -665,7 +755,8 @@ fn fs_compare(in: FsOut) -> @location(0) vec4<f32> {
 
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             for (pipeline, dst, bind_group) in [
-                (&reference, &want_view, &ssao.ssao_blur_bg),
+                (&reference_h, &want_temp_view, &ref_h_bg),
+                (&reference_v, &want_view, &ref_v_bg),
                 (&compare, verdict.resolve_view(), &compare_bg),
             ] {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {

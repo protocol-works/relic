@@ -291,7 +291,10 @@ impl Renderer {
                 &mirrored,
                 &slot.target,
                 &mut slot.grab,
-                ViewPass::default(),
+                ViewPass {
+                    hide_probe: None,
+                    mirror: true,
+                },
                 None,
                 false,
                 |_| {},

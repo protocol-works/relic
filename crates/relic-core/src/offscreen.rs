@@ -164,6 +164,13 @@ pub struct Reflector {
     /// Distance the clip plane is pushed behind the mirror, hiding seams where geometry touches
     /// it.
     pub clip_bias: f32,
+    /// Amplitude of procedural animated surface ripples (`0.0` = flat mirror, default `0.0`).
+    pub ripple_strength: f32,
+    /// Spatial frequency of procedural surface ripples in cycles per local unit (default `4.0`).
+    pub ripple_scale: f32,
+    /// Animation speed multiplier applied to [`crate::Scene::time`] for surface ripples (default
+    /// `1.0`).
+    pub ripple_speed: f32,
 }
 
 impl Reflector {
@@ -178,6 +185,9 @@ impl Reflector {
             roughness: 0.0,
             resolution_scale: 1.0,
             clip_bias: 0.003,
+            ripple_strength: 0.0,
+            ripple_scale: 4.0,
+            ripple_speed: 1.0,
         }
     }
 
@@ -236,6 +246,35 @@ impl Reflector {
         self.clip_bias = clip_bias;
         self
     }
+
+    /// Enables subtle animated surface ripple distortion on the reflection (`strength = 0.0`
+    /// disables ripples; `scale` is wave frequency per local unit, `speed` scales `scene.time`).
+    #[must_use]
+    pub fn with_ripples(mut self, strength: f32, scale: f32, speed: f32) -> Self {
+        self.ripple_strength = if strength.is_finite() {
+            strength.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        self.ripple_scale = if scale.is_finite() {
+            scale.max(1e-3)
+        } else {
+            4.0
+        };
+        self.ripple_speed = if speed.is_finite() { speed } else { 0.0 };
+        self
+    }
+
+    /// Sets the animated ripple distortion amplitude (`0.0..=0.5`, `0.0` = flat mirror).
+    #[must_use]
+    pub fn with_ripple_strength(mut self, strength: f32) -> Self {
+        self.ripple_strength = if strength.is_finite() {
+            strength.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        self
+    }
 }
 
 /// A [`Reflector`] registered in a [`Scene`], attached to `node`.
@@ -255,6 +294,12 @@ pub struct ReflectorEntry {
     pub resolution_scale: f32,
     /// Distance the clip plane is pushed behind the mirror.
     pub clip_bias: f32,
+    /// Procedural ripple distortion amplitude (`0.0` = flat mirror).
+    pub ripple_strength: f32,
+    /// Procedural ripple spatial frequency per local unit.
+    pub ripple_scale: f32,
+    /// Procedural ripple animation speed multiplier on [`crate::Scene::time`].
+    pub ripple_speed: f32,
 }
 
 /// The camera that sees what a mirror on the plane through `point` with unit `normal` shows to

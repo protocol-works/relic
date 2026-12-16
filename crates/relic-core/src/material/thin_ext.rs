@@ -49,6 +49,15 @@ impl StandardMaterial {
         self.with_translucency_linear(amount, srgb_to_linear(hex_rgb(color_hex_srgb)))
     }
 
+    /// [`Self::with_translucency`] without changing [`Self::translucency_color`] (white by
+    /// default).
+    #[inline]
+    #[must_use]
+    pub const fn with_translucency_amount(mut self, amount: f32) -> Self {
+        self.translucency = amount.clamp(0.0, 1.0);
+        self
+    }
+
     /// [`Self::with_translucency`] from an already-linear RGB tint.
     #[inline]
     #[must_use]

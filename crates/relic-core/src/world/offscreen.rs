@@ -158,6 +158,9 @@ impl Scene {
             roughness: reflector.roughness,
             resolution_scale: reflector.resolution_scale,
             clip_bias: reflector.clip_bias,
+            ripple_strength: reflector.ripple_strength,
+            ripple_scale: reflector.ripple_scale,
+            ripple_speed: reflector.ripple_speed,
         });
         node
     }

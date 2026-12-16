@@ -51,6 +51,9 @@ pub struct InstancedMesh {
     pub receive_shadow: bool,
     /// Whether instances outside the view are skipped, a chunk at a time (default `true`).
     pub frustum_culled: bool,
+    /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw the instances
+    /// (default `true`).
+    pub reflect_in_mirrors: bool,
     geometry: Geometry,
     geometry_aabb: Aabb,
     matrices: Vec<Mat4>,
@@ -74,6 +77,7 @@ impl Clone for InstancedMesh {
             cast_shadow: self.cast_shadow,
             receive_shadow: self.receive_shadow,
             frustum_culled: self.frustum_culled,
+            reflect_in_mirrors: self.reflect_in_mirrors,
             geometry: self.geometry.clone(),
             geometry_aabb: self.geometry_aabb,
             matrices: self.matrices.clone(),
@@ -102,6 +106,7 @@ impl InstancedMesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            reflect_in_mirrors: true,
             geometry_aabb: geometry.local_aabb().unwrap_or(ZERO_AABB),
             geometry,
             matrices: vec![Mat4::IDENTITY; count],
@@ -170,6 +175,14 @@ impl InstancedMesh {
     #[must_use]
     pub fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
         self.frustum_culled = frustum_culled;
+        self
+    }
+
+    /// Sets whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw the
+    /// instances (default `true`).
+    #[must_use]
+    pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
+        self.reflect_in_mirrors = reflect_in_mirrors;
         self
     }
 

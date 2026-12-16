@@ -361,9 +361,12 @@ impl Renderer {
         caster_bounds: &mut Bounds,
     ) {
         let view_depth = |p: glam::Vec3| (p - eye).dot(forward);
+        let mirror_pass = self.offscreen.is_mirror_pass();
 
         for entry in scene.vat_meshes() {
-            if !scene.graph().world_visible(entry.node) {
+            if (mirror_pass && !entry.reflect_in_mirrors)
+                || !scene.graph().world_visible(entry.node)
+            {
                 continue;
             }
             let world = worlds
@@ -509,10 +512,10 @@ impl Renderer {
 
     pub(super) fn assign_opaque_vat_draws(
         &mut self,
-        mut opaque_vat: Vec<VatItem>,
+        opaque_vat: &mut [VatItem],
         assigned_casters: &mut Vec<AssignedVatCaster>,
     ) {
-        opaque_vat.sort_by_cached_key(|item| {
+        opaque_vat.sort_by_key(|item| {
             (
                 item.source_slot,
                 item.carrier.sub_cols,
@@ -523,7 +526,7 @@ impl Renderer {
                 item.tex,
             )
         });
-        for item in &opaque_vat {
+        for item in &*opaque_vat {
             let start = self.vat_state.instances.len() as u32;
             self.vat_state.instances.push(item.instance);
             if item.outlined {
@@ -559,15 +562,14 @@ impl Renderer {
 
     pub(super) fn assign_vat_shadow_draws(
         &mut self,
-        offscreen_vat_casters: Vec<VatItem>,
-        mut assigned_casters: Vec<AssignedVatCaster>,
+        offscreen_vat_casters: &mut [VatItem],
+        assigned_casters: &mut Vec<AssignedVatCaster>,
         shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
     ) {
         if self.shadow_count == 0 {
             return;
         }
-        let mut offscreen = offscreen_vat_casters;
-        offscreen.sort_by_cached_key(|c| {
+        offscreen_vat_casters.sort_by_key(|c| {
             (
                 c.source_slot,
                 c.carrier.sub_cols,
@@ -575,7 +577,7 @@ impl Renderer {
                 c.double_sided,
             )
         });
-        for off in &offscreen {
+        for off in &*offscreen_vat_casters {
             let any_slot = (0..self.shadow_count).any(|slot| {
                 !off.frustum_culled
                     || off
@@ -597,7 +599,7 @@ impl Renderer {
             });
         }
 
-        assigned_casters.sort_by_cached_key(|c| {
+        assigned_casters.sort_by_key(|c| {
             (
                 c.source_slot,
                 c.carrier.sub_cols,
@@ -608,7 +610,7 @@ impl Renderer {
         });
         for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
             let slot_list = &mut self.vat_state.shadow_draws[slot];
-            for caster in &assigned_casters {
+            for caster in &*assigned_casters {
                 let visible_in_slot = !caster.frustum_culled
                     || caster
                         .world_aabb

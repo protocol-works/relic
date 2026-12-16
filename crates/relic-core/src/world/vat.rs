@@ -158,6 +158,9 @@ pub struct VatMesh {
     pub receive_shadow: bool,
     /// Whether camera frustum culling may skip this surface when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this surface
+    /// (default `true`).
+    pub reflect_in_mirrors: bool,
     /// Whether this surface stamps into post-processing selection outlines (default `false`).
     pub outlined: bool,
     /// Baked light this surface receives (see [`Lightmap`]).
@@ -182,6 +185,7 @@ impl VatMesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            reflect_in_mirrors: true,
             outlined: false,
             lightmap: None,
             lightmap_uvs: Arc::from([]),
@@ -308,6 +312,14 @@ impl VatMesh {
         self
     }
 
+    /// Controls whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this
+    /// surface (default `true`).
+    #[must_use]
+    pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
+        self.reflect_in_mirrors = reflect_in_mirrors;
+        self
+    }
+
     /// Marks or unmarks this surface for post-processing selection outlines.
     #[must_use]
     pub fn with_outlined(mut self, outlined: bool) -> Self {
@@ -360,6 +372,8 @@ pub struct VatMeshEntry {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this surface.
     pub frustum_culled: bool,
+    /// Whether planar mirror passes draw this surface.
+    pub reflect_in_mirrors: bool,
     /// Whether this surface stamps into post-processing selection outlines.
     pub outlined: bool,
     /// Baked light this surface receives (see [`Lightmap`]).

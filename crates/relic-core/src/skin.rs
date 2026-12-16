@@ -333,6 +333,9 @@ pub struct SkinnedMesh {
     pub pickable: bool,
     /// Whether camera frustum culling may skip this skinned mesh when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this skinned
+    /// mesh (default `true`).
+    pub reflect_in_mirrors: bool,
     /// Baked light this skinned mesh receives (see [`Lightmap`]), read through
     /// [`MeshData::lightmap_uvs`] of [`Self::base_mesh`].
     pub lightmap: Option<Lightmap>,
@@ -372,6 +375,7 @@ impl SkinnedMesh {
             receive_shadow: true,
             pickable: true,
             frustum_culled: true,
+            reflect_in_mirrors: true,
             lightmap: None,
             base_local_aabb,
             joint_local_aabbs,
@@ -470,6 +474,14 @@ impl SkinnedMesh {
         self
     }
 
+    /// Controls whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this
+    /// skinned mesh (default `true`).
+    #[must_use]
+    pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
+        self.reflect_in_mirrors = reflect_in_mirrors;
+        self
+    }
+
     /// Lights this skinned mesh with the baked `lightmap`. The bake follows the surface as it
     /// deforms, so it suits light that stays valid in every pose.
     #[must_use]
@@ -508,6 +520,8 @@ pub struct SkinnedMeshEntry {
     pub pickable: bool,
     /// Whether camera frustum culling applies to this skinned mesh.
     pub frustum_culled: bool,
+    /// Whether planar mirror passes draw this skinned mesh.
+    pub reflect_in_mirrors: bool,
     /// Baked light this skinned mesh receives (see [`Lightmap`]).
     pub lightmap: Option<Lightmap>,
     pub(crate) base_local_aabb: Option<Aabb>,
@@ -534,6 +548,7 @@ impl SkinnedMeshEntry {
             receive_shadow: mesh.receive_shadow,
             pickable: mesh.pickable,
             frustum_culled: mesh.frustum_culled,
+            reflect_in_mirrors: mesh.reflect_in_mirrors,
             lightmap: mesh.lightmap,
             base_local_aabb: mesh.base_local_aabb,
             joint_local_aabbs: mesh.joint_local_aabbs,

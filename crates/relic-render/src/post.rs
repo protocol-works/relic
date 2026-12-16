@@ -40,6 +40,7 @@ mod pass_timer;
 mod shaders;
 mod shafts;
 mod smaa;
+mod ssao;
 mod ssr;
 mod ssr_surface;
 mod ssr_wgsl;
@@ -70,10 +71,8 @@ pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 use composite::CompositeUniforms;
 use film::FILM_WGSL;
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
-use shaders::{
-    AO_RAW_FORMAT, BLOOM_WGSL, COMPOSITE_WGSL, FULLSCREEN_VS_WGSL, FXAA_WGSL, SSAO_BLUR_BODY_WGSL,
-    SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
-};
+use shaders::{BLOOM_WGSL, COMPOSITE_WGSL, FXAA_WGSL};
+use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
 pub const MAX_BLOOM_MIPS: usize = 5;
@@ -87,17 +86,6 @@ const FXAA_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8
 
 fn sanitize_samples(samples: u32) -> u32 {
     if samples >= 4 { 4 } else { 1 }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct SsaoUniforms {
-    proj: [[f32; 4]; 4],
-    inv_proj: [[f32; 4]; 4],
-    /// `[width, height, 1.0 / width, 1.0 / height]`.
-    viewport: [f32; 4],
-    /// `[radius, bias, intensity, 0.0]`.
-    params: [f32; 4],
 }
 
 #[repr(C)]
@@ -117,113 +105,11 @@ struct FxaaUniforms {
 }
 
 #[derive(Debug)]
-struct SsaoPipelines {
-    ssao_bgl: wgpu::BindGroupLayout,
-    blur_bgl: wgpu::BindGroupLayout,
-    ssao_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::RenderPipeline,
-}
-
-impl SsaoPipelines {
-    fn new(device: &wgpu::Device, multisampled: bool) -> Self {
-        let depth_decl = if multisampled {
-            SSAO_DEPTH_MSAA_DECL
-        } else {
-            SSAO_DEPTH_1X_DECL
-        };
-        let ssao_src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SSAO_BODY_WGSL}");
-        let blur_src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SSAO_BLUR_BODY_WGSL}");
-
-        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ssao-shader"),
-            source: wgpu::ShaderSource::Wgsl(ssao_src.into()),
-        });
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ssao-blur-shader"),
-            source: wgpu::ShaderSource::Wgsl(blur_src.into()),
-        });
-
-        let depth_entry = wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Depth,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled,
-            },
-            count: None,
-        };
-
-        let ssao_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-ssao-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT), depth_entry],
-        });
-        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-ssao-blur-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                depth_entry,
-                sampled_texture_entry(2),
-            ],
-        });
-
-        let ssao_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-ssao-pl"),
-            bind_group_layouts: &[Some(&ssao_bgl)],
-            immediate_size: 0,
-        });
-        let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-ssao-blur-pl"),
-            bind_group_layouts: &[Some(&blur_bgl)],
-            immediate_size: 0,
-        });
-
-        let ssao_pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-ssao-pipeline",
-            &ssao_pl,
-            &ssao_shader,
-            "fs_ssao",
-            AO_RAW_FORMAT,
-            None,
-        );
-        let blur_pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-ssao-blur-pipeline",
-            &blur_pl,
-            &blur_shader,
-            "fs_ssao_blur",
-            AO_COLOR_FORMAT,
-            None,
-        );
-
-        Self {
-            ssao_bgl,
-            blur_bgl,
-            ssao_pipeline,
-            blur_pipeline,
-        }
-    }
-}
-
-#[derive(Debug)]
 struct BloomMip {
     width: u32,
     height: u32,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
-}
-
-#[derive(Debug)]
-struct SsaoAttachments {
-    width: u32,
-    height: u32,
-    _ao_raw_tex: wgpu::Texture,
-    ao_raw_view: wgpu::TextureView,
-    _ao_blur_tex: wgpu::Texture,
-    ao_blur_view: wgpu::TextureView,
-    ssao_bg: wgpu::BindGroup,
-    ssao_blur_bg: wgpu::BindGroup,
 }
 
 #[derive(Debug)]
@@ -681,77 +567,6 @@ impl EffectComposer {
                 },
             ],
         })
-    }
-
-    #[inline]
-    fn active_ssao_pipelines(&self, device: &wgpu::Device) -> &SsaoPipelines {
-        if self.hdr_target.samples() > 1 {
-            self.ssao_msaa
-                .get_or_init(|| SsaoPipelines::new(device, true))
-        } else {
-            self.ssao_1x
-                .get_or_init(|| SsaoPipelines::new(device, false))
-        }
-    }
-
-    fn ensure_ssao_attachments(&mut self, device: &wgpu::Device) {
-        if self.attachments.ssao.is_some() {
-            return;
-        }
-        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
-        let (ao_w, ao_h) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
-        let hdr_depth = self
-            .hdr_target
-            .depth_view()
-            .unwrap_or_else(|| unreachable!());
-        let (ao_raw_tex, ao_raw_view) =
-            create_2d_attachment(device, "relic-ssao-raw", ao_w, ao_h, AO_RAW_FORMAT);
-        let (ao_blur_tex, ao_blur_view) =
-            create_2d_attachment(device, "relic-ssao-blur", ao_w, ao_h, AO_COLOR_FORMAT);
-        let ssao_pipes = self.active_ssao_pipelines(device);
-        let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-ssao-bg"),
-            layout: &ssao_pipes.ssao_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.ssao_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_depth),
-                },
-            ],
-        });
-        let ssao_blur_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-ssao-blur-bg"),
-            layout: &ssao_pipes.blur_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.ssao_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ao_raw_view),
-                },
-            ],
-        });
-        self.attachments.ssao = Some(SsaoAttachments {
-            width: ao_w,
-            height: ao_h,
-            _ao_raw_tex: ao_raw_tex,
-            ao_raw_view,
-            _ao_blur_tex: ao_blur_tex,
-            ao_blur_view,
-            ssao_bg,
-            ssao_blur_bg,
-        });
-        self.attachments.composite_bg_dirty = true;
     }
 
     fn ensure_bloom_attachments(&mut self, device: &wgpu::Device) {
@@ -1223,68 +1038,9 @@ impl EffectComposer {
         }
         self.ensure_composite_bg(device);
 
-        // Stage 1: Depth-reconstructed SSAO + 5x5 depth-aware cross-bilateral blur.
-        if run_ssao && let Some(ssao_att) = &self.attachments.ssao {
-            let proj = camera.proj_matrix();
-            let inv_proj = proj.inverse();
-            let ssao_u = SsaoUniforms {
-                proj: proj.to_cols_array_2d(),
-                inv_proj: inv_proj.to_cols_array_2d(),
-                viewport: [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h],
-                params: [
-                    self.config.ssao.radius.max(0.01),
-                    self.config.ssao.bias.max(0.0),
-                    self.config.ssao.intensity.max(0.0),
-                    0.0,
-                ],
-            };
-            queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&ssao_u));
-
-            let ssao_pipes = self.active_ssao_pipelines(device);
-
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-ssao-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &ssao_att.ao_raw_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("ssao"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&ssao_pipes.ssao_pipeline);
-                pass.set_bind_group(0, &ssao_att.ssao_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-ssao-blur-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &ssao_att.ao_blur_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("ssao"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&ssao_pipes.blur_pipeline);
-                pass.set_bind_group(0, &ssao_att.ssao_blur_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
+        // Stage 1: Depth-reconstructed SSAO + separable 2-pass (5+5) cross-bilateral blur.
+        if run_ssao {
+            self.encode_ssao(device, queue, encoder, camera, hdr_w, hdr_h);
         }
 
         // Lazy HDR chain: contact shadows, screen-space reflections, depth of field.

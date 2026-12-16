@@ -73,15 +73,15 @@ struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
-    @location(2) color_metallic: vec4<f32>,
+    @location(2) @interpolate(flat) color_metallic: vec4<f32>,
     @location(3) uv: vec2<f32>,
-    @location(4) emissive_fog_shadow_ao: vec4<f32>,
-    @location(5) mat_params: vec4<f32>,
-    @location(6) physical_params: vec4<f32>,
-    @location(7) sheen_params: vec4<f32>,
-    @location(8) cutoff_thickness: vec2<f32>,
-    @location(9) volume_iridescence: vec4<f32>,
-    @location(10) aniso_film: vec4<f32>,
+    @location(4) @interpolate(flat) emissive_fog_shadow_ao: vec4<f32>,
+    @location(5) @interpolate(flat) mat_params: vec4<f32>,
+    @location(6) @interpolate(flat) physical_params: vec4<f32>,
+    @location(7) @interpolate(flat) sheen_params: vec4<f32>,
+    @location(8) @interpolate(flat) cutoff_thickness: vec2<f32>,
+    @location(9) @interpolate(flat) volume_iridescence: vec4<f32>,
+    @location(10) @interpolate(flat) aniso_film: vec4<f32>,
     @location(11) lightmap_uv: vec2<f32>,
 };
 
@@ -417,6 +417,11 @@ fn perturb_normal(
     return normalize(t * ts_n.x + b * ts_n.y + geom_n * ts_n.z);
 }
 
+fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> f32 {
+    let kernel_rough2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    return clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.04, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 /*MATERIAL_SAMPLES*/
@@ -431,7 +436,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
-        let roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
+        let raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
+        let roughness = specular_aa_roughness(raw_roughness, dn1, dn2);
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
         let receive_shadow = in.emissive_fog_shadow_ao.z >= 0.5;
@@ -439,7 +445,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
         let clearcoat = clamp(in.physical_params.x, 0.0, 1.0);
-        let cc_rough = clamp(in.physical_params.y, 0.04, 1.0);
+        let cc_rough = specular_aa_roughness(clamp(in.physical_params.y, 0.04, 1.0), dn1, dn2);
         let transmission = clamp(in.physical_params.z, 0.0, 1.0);
         let ior = clamp(in.physical_params.w, 1.0, 2.5);
         let thickness_slot = in.cutoff_thickness.y;
@@ -448,7 +454,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let sheen_rough = clamp(in.sheen_params.w, 0.04, 1.0);
 
         let face_sign = select(-1.0, 1.0, front_facing);
-        let geom_n = normalize(in.world_normal) * face_sign;
+        let geom_n = unit_world_n * face_sign;
 /*NORMAL*/
         let v = normalize(u.camera_pos.xyz - in.world_pos);
         let ndotv = max(dot(n, v), 1e-4);
@@ -524,6 +530,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                             lit_side_normal(geom_n, l, transl_on),
                             l,
                             spot_shadow.w,
+                            in.clip_pos.xy,
                         );
                     } else {
                         shadow = sample_shadow_pcf(
@@ -532,6 +539,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                             lit_side_normal(geom_n, l, transl_on),
                             l,
                             spot_shadow.w,
+                            in.clip_pos.xy,
                         );
                     }
                     shadow_mask *= shadow;
@@ -573,6 +581,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                         lit_side_normal(geom_n, l, transl_on),
                         l,
                         spot_shadow.w,
+                        in.clip_pos.xy,
                     );
                     shadow_mask *= shadow;
                     if shadow <= 0.0 {
@@ -620,6 +629,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                         lit_side_normal(geom_n, l, transl_on),
                         l,
                         spot_shadow.w,
+                        in.clip_pos.xy,
                     );
                     shadow_mask *= shadow;
                     if shadow <= 0.0 {

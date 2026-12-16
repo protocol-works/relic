@@ -123,6 +123,9 @@ pub struct BatchedMesh {
     pub receive_shadow: bool,
     /// Whether instances outside the view are skipped, a chunk at a time (default `true`).
     pub frustum_culled: bool,
+    /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw the instances
+    /// (default `true`).
+    pub reflect_in_mirrors: bool,
     parts: Vec<Part>,
     slots: Vec<Slot>,
 }
@@ -137,6 +140,7 @@ impl BatchedMesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            reflect_in_mirrors: true,
             parts: Vec::new(),
             slots: Vec::new(),
         }
@@ -184,6 +188,14 @@ impl BatchedMesh {
     #[must_use]
     pub fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
         self.frustum_culled = frustum_culled;
+        self
+    }
+
+    /// Sets whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw the
+    /// instances (default `true`).
+    #[must_use]
+    pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
+        self.reflect_in_mirrors = reflect_in_mirrors;
         self
     }
 
@@ -242,11 +254,18 @@ impl BatchedMesh {
             cast_shadow,
             receive_shadow,
             frustum_culled,
+            reflect_in_mirrors,
             parts,
             // Where each instance lives; moving one edits its parts' matrices.
             slots: _,
         } = self;
-        let flags = [*pickable, *cast_shadow, *receive_shadow, *frustum_culled];
+        let flags = [
+            *pickable,
+            *cast_shadow,
+            *receive_shadow,
+            *frustum_culled,
+            *reflect_in_mirrors,
+        ];
         parts.iter().map(move |Part { instances, ids: _ }| {
             let part = instances.draw_settings();
             InstanceDraw {

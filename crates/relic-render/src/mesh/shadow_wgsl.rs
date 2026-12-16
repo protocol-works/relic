@@ -1,6 +1,6 @@
 //! WGSL shared by the instanced, VAT, and skinned mesh shaders for reading the shadow atlas:
-//! 3×3 PCF on one slot, cascade selection for cascaded directional lights, and cube-face
-//! selection for point lights.
+//! 9-tap IGN-rotated Poisson-disk PCF on one slot, cross-faded cascade selection for cascaded
+//! directional lights, and cube-face selection for point lights.
 //!
 //! The chunk relies on the including module for `ShadowSlot`, the uniform block `u` (its
 //! `shadows` array and `counts`), `shadow_atlas`, and `shadow_sampler`.
@@ -17,6 +17,20 @@
 //!   ray, so it is lit. The box has to reach the receivers for their shadows to show.
 
 pub(crate) const SHADOW_SAMPLING_WGSL: &str = r#"
+const SHADOW_POISSON_8: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
+    vec2<f32>(-0.7071,  0.2929),
+    vec2<f32>( 0.2588,  0.9659),
+    vec2<f32>( 0.8660, -0.1500),
+    vec2<f32>(-0.2929, -0.8485),
+    vec2<f32>(-0.3827,  0.7239),
+    vec2<f32>( 0.5412,  0.3827),
+    vec2<f32>( 0.3536, -0.6830),
+    vec2<f32>(-0.8365, -0.3536),
+);
+
+const CSM_EDGE_MIN: f32 = 0.02;
+const CSM_BLEND_END: f32 = 0.14;
+
 // Index the uniform array directly. A 16-way `switch` returning the 80-byte slot by value is
 // accepted everywhere but makes browser WebGPU (Tint -> MSL) shade shadowed fragments ~6x slower.
 fn get_shadow_slot(idx: u32) -> ShadowSlot {
@@ -26,7 +40,12 @@ fn get_shadow_slot(idx: u32) -> ShadowSlot {
 // Fraction of light reaching `offset_pos` through shadow slot `slot_idx`. Beside the slot's box
 // or in front of its near plane is lit; beyond its far plane compares at the far plane, so a
 // recorded caster above still shadows it.
-fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f32 {
+fn sample_shadow_slot_at(
+    slot_idx: u32,
+    offset_pos: vec3<f32>,
+    ndotl: f32,
+    frag_xy: vec2<f32>,
+) -> f32 {
     let shadow_count = u32(u.counts.y);
     if slot_idx >= shadow_count {
         return 1.0;
@@ -55,13 +74,21 @@ fn sample_shadow_slot_at(slot_idx: u32, offset_pos: vec3<f32>, ndotl: f32) -> f3
     let slope_bias = slot.atlas_rect_bias.w * (1.0 + 1.5 * (1.0 - ndotl));
     let ref_depth = clamp(ndc.z - slope_bias, 0.0, 1.0);
 
-    var sum = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let tap_offset = vec2<f32>(f32(dx), f32(dy)) * inv_atlas;
-            let sample_uv = clamp(base_uv + tap_offset, uv_min, uv_max);
-            sum += textureSampleCompareLevel(shadow_atlas, shadow_sampler, sample_uv, ref_depth);
-        }
+    let px = floor(frag_xy);
+    let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
+    let angle = ign * TAU;
+    let ca = cos(angle);
+    let sa = sin(angle);
+    let pcf_radius = 1.35 * inv_atlas;
+
+    var sum = textureSampleCompareLevel(
+        shadow_atlas, shadow_sampler, clamp(base_uv, uv_min, uv_max), ref_depth,
+    );
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let p = SHADOW_POISSON_8[k];
+        let rot = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca) * pcf_radius;
+        let sample_uv = clamp(base_uv + rot, uv_min, uv_max);
+        sum += textureSampleCompareLevel(shadow_atlas, shadow_sampler, sample_uv, ref_depth);
     }
     return sum * (1.0 / 9.0);
 }
@@ -72,10 +99,11 @@ fn sample_shadow_pcf(
     geom_n: vec3<f32>,
     light_dir: vec3<f32>,
     normal_offset: f32,
+    frag_xy: vec2<f32>,
 ) -> f32 {
     let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
     let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
-    return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
+    return sample_shadow_slot_at(slot_idx, offset_pos, ndotl, frag_xy);
 }
 
 fn sample_csm_shadow_pcf(
@@ -85,11 +113,12 @@ fn sample_csm_shadow_pcf(
     geom_n: vec3<f32>,
     light_dir: vec3<f32>,
     normal_offset: f32,
+    frag_xy: vec2<f32>,
 ) -> f32 {
     let shadow_count = u32(u.counts.y);
     let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
-    // The first cascade that holds the receiver decides; failing that, the first one it lies
-    // past the far side of.
+    // The first cascade that holds the receiver decides (cross-fading into the next cascade near
+    // its border); failing that, the first one it lies past the far side of.
     var past_far = cascade_count;
     var past_far_pos = world_pos;
     for (var c: u32 = 0u; c < cascade_count; c = c + 1u) {
@@ -107,19 +136,51 @@ fn sample_csm_shadow_pcf(
         if clip.w > 1e-6 {
             let ndc = clip.xyz / clip.w;
             let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            let beside = local_uv.x < 0.02 || local_uv.x > 0.98
-                || local_uv.y < 0.02 || local_uv.y > 0.98;
-            if !beside && ndc.z >= 0.02 && ndc.z <= 0.98 {
-                return sample_shadow_slot_at(slot_idx, offset_pos, ndotl);
+            let beside = local_uv.x < CSM_EDGE_MIN || local_uv.x > 1.0 - CSM_EDGE_MIN
+                || local_uv.y < CSM_EDGE_MIN || local_uv.y > 1.0 - CSM_EDGE_MIN;
+            if !beside && ndc.z >= CSM_EDGE_MIN && ndc.z <= 1.0 - CSM_EDGE_MIN {
+                let s0 = sample_shadow_slot_at(slot_idx, offset_pos, ndotl, frag_xy);
+                let edge_margin = min(
+                    min(local_uv.x, 1.0 - local_uv.x),
+                    min(min(local_uv.y, 1.0 - local_uv.y), min(ndc.z, 1.0 - ndc.z)),
+                );
+                let next_idx = slot_idx + 1u;
+                if edge_margin < CSM_BLEND_END && c + 1u < cascade_count && next_idx < shadow_count {
+                    let next_slot = get_shadow_slot(next_idx);
+                    if next_slot.atlas_rect_bias.z > 0.0 {
+                        let next_scale = 1.0 + 0.5 * f32(c + 1u);
+                        let next_pos = world_pos
+                            + geom_n * (normal_offset * next_scale * (1.0 - 0.5 * ndotl));
+                        let next_clip = next_slot.light_view_proj * vec4<f32>(next_pos, 1.0);
+                        if next_clip.w > 1e-6 {
+                            let next_ndc = next_clip.xyz / next_clip.w;
+                            let next_uv = vec2<f32>(
+                                next_ndc.x * 0.5 + 0.5,
+                                0.5 - next_ndc.y * 0.5,
+                            );
+                            let next_ok = next_uv.x >= CSM_EDGE_MIN
+                                && next_uv.x <= 1.0 - CSM_EDGE_MIN
+                                && next_uv.y >= CSM_EDGE_MIN
+                                && next_uv.y <= 1.0 - CSM_EDGE_MIN
+                                && next_ndc.z >= 0.0;
+                            if next_ok {
+                                let blend = 1.0 - smoothstep(CSM_EDGE_MIN, CSM_BLEND_END, edge_margin);
+                                let s1 = sample_shadow_slot_at(next_idx, next_pos, ndotl, frag_xy);
+                                return mix(s0, s1, blend);
+                            }
+                        }
+                    }
+                }
+                return s0;
             }
-            if !beside && ndc.z > 0.98 && past_far == cascade_count {
+            if !beside && ndc.z > 1.0 - CSM_EDGE_MIN && past_far == cascade_count {
                 past_far = c;
                 past_far_pos = offset_pos;
             }
         }
     }
     if past_far < cascade_count {
-        return sample_shadow_slot_at(base_slot + past_far, past_far_pos, ndotl);
+        return sample_shadow_slot_at(base_slot + past_far, past_far_pos, ndotl, frag_xy);
     }
     return 1.0;
 }
@@ -142,10 +203,11 @@ fn sample_point_shadow_pcf(
     geom_n: vec3<f32>,
     light_dir: vec3<f32>,
     normal_offset: f32,
+    frag_xy: vec2<f32>,
 ) -> f32 {
     let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
     let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
     let face = select_point_cube_face(offset_pos - light_pos);
-    return sample_shadow_slot_at(base_slot + face, offset_pos, ndotl);
+    return sample_shadow_slot_at(base_slot + face, offset_pos, ndotl, frag_xy);
 }
 "#;

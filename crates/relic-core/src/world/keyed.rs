@@ -582,6 +582,7 @@ impl Scene {
             cast_shadow: vat.cast_shadow,
             receive_shadow: vat.receive_shadow,
             frustum_culled: vat.frustum_culled,
+            reflect_in_mirrors: vat.reflect_in_mirrors,
             outlined: vat.outlined,
             lightmap: vat.lightmap,
             lightmap_uvs: vat.lightmap_uvs,
@@ -1120,6 +1121,46 @@ impl NodeMut<'_> {
             Some(NodeAttachment::InstancedMesh(i)) => {
                 if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
                     e.mesh.frustum_culled = frustum_culled;
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Controls whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this
+    /// node (default `true`).
+    #[inline]
+    pub fn set_reflect_in_mirrors(&mut self, reflect_in_mirrors: bool) -> &mut Self {
+        match self.scene.node_attachment(self.id) {
+            Some(NodeAttachment::Mesh(i)) => {
+                if let Some(e) = self.scene.meshes.get_mut(i) {
+                    e.reflect_in_mirrors = reflect_in_mirrors;
+                }
+            }
+            Some(NodeAttachment::SkinnedMesh(i)) => {
+                if let Some(e) = self.scene.skinned_meshes.get_mut(i) {
+                    e.reflect_in_mirrors = reflect_in_mirrors;
+                }
+            }
+            Some(NodeAttachment::VatMesh(i)) => {
+                if let Some(e) = self.scene.vat_meshes.get_mut(i) {
+                    e.reflect_in_mirrors = reflect_in_mirrors;
+                }
+            }
+            Some(NodeAttachment::Lod(i)) => {
+                if let Some(e) = self.scene.lods.get_mut(i) {
+                    e.reflect_in_mirrors = reflect_in_mirrors;
+                }
+            }
+            Some(NodeAttachment::InstancedMesh(i)) => {
+                if let Some(e) = self.scene.instanced_meshes.get_mut(i) {
+                    e.mesh.reflect_in_mirrors = reflect_in_mirrors;
+                }
+            }
+            Some(NodeAttachment::BatchedMesh(i)) => {
+                if let Some(e) = self.scene.batched_meshes.get_mut(i) {
+                    e.mesh.reflect_in_mirrors = reflect_in_mirrors;
                 }
             }
             _ => {}

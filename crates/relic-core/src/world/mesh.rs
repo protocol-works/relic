@@ -39,6 +39,9 @@ pub struct Mesh {
     pub receive_shadow: bool,
     /// Whether camera frustum culling may skip this mesh when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this mesh
+    /// (default `true`).
+    pub reflect_in_mirrors: bool,
     /// Reflection probe that lights this mesh instead of the scene environment.
     pub env_probe: Option<CubeCameraId>,
     /// Baked light this mesh receives (see [`Lightmap`]).
@@ -60,6 +63,7 @@ impl Mesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            reflect_in_mirrors: true,
             env_probe: None,
             lightmap: None,
         }
@@ -170,6 +174,15 @@ impl Mesh {
         self.frustum_culled = frustum_culled;
         self
     }
+
+    /// Controls whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this
+    /// mesh (default `true`; set `false` on tiny clutter or dense props that add draw cost without
+    /// changing reflections).
+    #[must_use]
+    pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
+        self.reflect_in_mirrors = reflect_in_mirrors;
+        self
+    }
 }
 
 /// Stored mesh attachment for a node in [`crate::Scene`].
@@ -197,6 +210,8 @@ pub struct MeshEntry {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this mesh.
     pub frustum_culled: bool,
+    /// Whether planar mirror passes draw this mesh.
+    pub reflect_in_mirrors: bool,
     /// Reflection probe that lights this mesh instead of the scene environment.
     pub env_probe: Option<CubeCameraId>,
     /// Baked light this mesh receives (see [`Lightmap`]).
