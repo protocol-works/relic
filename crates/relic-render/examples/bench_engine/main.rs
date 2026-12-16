@@ -13,7 +13,8 @@
 //!    Its 3-light variant is repeated with a ground mirror, a render target and a per-frame
 //!    reflection probe, to price each kind of offscreen view. Then a still cloud of a million
 //!    points and half a million line segments, and the `50,000`-mesh scatter, with FXAA and with
-//!    TAA at rest, to price TAA's per-frame change check.
+//!    TAA at rest, to price TAA's per-frame change check, and TAA upscaling against native TAA
+//!    (`--upscale-only` runs just these).
 //! 3. **250,000 `PointsPass` Particle Cloud + PostFX (`2560×1440` 4× MSAA)**: `250,000` instanced
 //!    anti-aliased 3D soft-disc particles rendered into `4×` MSAA HDR + PostFX.
 //! 4. **WebGPU Compute (`1,048,576` `GpuParticleSystem` + `48×32` PBD `GpuSpringCloth`)**: both
@@ -1077,6 +1078,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // `--cpu-only` skips every GPU workload, for quick physics and raycast iterations.
     let cpu_only = std::env::args().any(|arg| arg == "--cpu-only");
+    // `--upscale-only` runs the temporal upscaling rows of benchmark 2 alone.
+    if std::env::args().any(|arg| arg == "--upscale-only") {
+        return upscale::bench_temporal_upscaling(&GpuContext::headless()?);
+    }
     // `--skinned-vat-only` runs benchmark 10 alone.
     if std::env::args().any(|arg| arg == "--skinned-vat-only") {
         let gpu = GpuContext::headless()?;

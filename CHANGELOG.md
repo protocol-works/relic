@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Bloom at the Internal Resolution While Upscaling
+
+- With temporal upscaling, bloom's pyramid now starts at half the internal (scaled) size instead
+  of half the output size, as it does when the scene renders at that size natively; SSAO,
+  contact shadows, SSR, light shafts and depth of field already ran there. Bloom still reads the
+  TAA resolve's output, so it stays stable and held at rest. The finest level it leaves out is
+  stood in for by the next one, so bloom keeps its brightness and reach and only its tightest
+  glow softens. Without upscaling every pixel is unchanged.
+- At 2560x1440 on an Apple M5 the saving is within run-to-run noise of `bench_engine`
+  (`--upscale-only`, new: 14.66 against 14.78 ms/frame median at 50%, 15.75 against
+  16.12 ms/frame with light shafts too); the pass skipped writes and re-reads a quarter-size
+  HDR image, which counts for more on bandwidth-bound mobile GPUs.
+
 ### Fixed — Sunlight Past the Shadow Box
 
 - A surface past the far side of a light's shadow map is now shadowed by the casters the map
