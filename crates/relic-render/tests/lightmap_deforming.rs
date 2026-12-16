@@ -43,6 +43,7 @@ fn scene_with_ambient(ambient: f32) -> Scene {
         .with_ambient_light(AmbientLight::new(0xffffff, ambient))
         .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0));
     scene.environment_intensity = 0.0;
+    scene.studio_fill_intensity = 0.0;
     scene
 }
 

@@ -2,14 +2,11 @@
 //! the base Cook-Torrance surface: rectangular area lights (Linearly Transformed Cosines),
 //! anisotropic GGX, and thin-film iridescence.
 //!
-//! The chunk declares `@group(0) @binding(9)` and relies on the including module for `PI`,
-//! `pow5`, `f_schlick`, `BrdfSurface`, `ibl_sampler`, and `ibl_brdf_lut`.
+//! The chunk reads layer `1` of `brdf_ltc_lut` (`@group(0) @binding(6)`) and relies on the
+//! including module for `PI`, `pow5`, `f_schlick`, `BrdfSurface`, `ibl_sampler`, `brdf_ltc_lut`,
+//! and `sample_brdf_lut`.
 
 pub(crate) const PHYSICAL_EXT_WGSL: &str = r#"
-// 128 x 64 LTC atlas: inverse-matrix terms in the left half, lobe albedo in the right half,
-// addressed by (roughness, sqrt(1 - cos(theta))).
-@group(0) @binding(9) var ltc_lut: texture_2d<f32>;
-
 // ---- Rectangular area lights -------------------------------------------------------------
 
 // One edge's share of a spherical polygon's vector form factor, `cross(v1, v2) * theta /
@@ -85,8 +82,9 @@ fn ltc_specular(
 ) -> vec2<f32> {
     let uv = vec2<f32>(roughness, sqrt(clamp(1.0 - ndotv, 0.0, 1.0))) * (63.0 / 64.0)
         + vec2<f32>(0.5 / 64.0);
-    let t = textureSampleLevel(ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5, uv.y), 0.0);
-    let albedo = textureSampleLevel(ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5 + 0.5, uv.y), 0.0).xy;
+    let ltc_y = uv.y * 0.5;
+    let t = textureSampleLevel(brdf_ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5, ltc_y), 1, 0.0);
+    let albedo = textureSampleLevel(brdf_ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5 + 0.5, ltc_y), 1, 0.0).xy;
     let m_inv = mat3x3<f32>(
         vec3<f32>(t.x, 0.0, t.y),
         vec3<f32>(0.0, 1.0, 0.0),
@@ -123,9 +121,7 @@ fn eval_rect_area_light(
         + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
 
     if surf.has_sheen {
-        let sheen_albedo = textureSampleLevel(
-            ibl_brdf_lut, ibl_sampler, vec2<f32>(surf.ndotv, sheen_rough), 0.0,
-        ).z;
+        let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
         lit += surf.sheen_scaled * (sheen_albedo * diffuse);
     }
     if surf.has_clearcoat {

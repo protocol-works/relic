@@ -414,6 +414,19 @@ fn each_lamp_bakes_as_bright_as_the_renderer_shades_it() {
     aside.add_spot_light(SpotLight::new(above, tilted, 0xffffff, 3.0, 1000.0, 0.5));
     assert_eq!(floor_centre(aside, 4), [0.0; 3]);
 
+    // A projected spotlight gobo modulates baked direct light by `rgb * a`.
+    let mut masked = dark_scene();
+    let red_cookie = masked.add_texture(Texture2D::solid_rgba8([255, 0, 0, 128], false));
+    masked.add_spot_light(
+        SpotLight::new(above, Vec3::NEG_Y, 0xffffff, 3.0, 1000.0, 0.5).with_gobo(red_cookie),
+    );
+    assert_close(
+        floor_centre(masked, 4),
+        [falloff * (128.0 / 255.0), 0.0, 0.0],
+        1e-3,
+        "spot gobo",
+    );
+
     // A short range fades the lamp before its cutoff, by the renderer's window (1 - (d/r)^4)^2.
     let mut short = dark_scene();
     short.add_point_light(PointLight::from_linear(above, [1.0; 3], 3.0, 2.5));

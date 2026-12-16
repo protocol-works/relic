@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Projected Spotlight Gobos, Decoupled Studio Fill & Material Wetness
+
+- `SpotLight::gobo` (`SpotLight::with_gobo`, `SpotLight::without_gobo`, `SpotLight::projection_matrix`,
+  `SpotLight::project_uv`) projects RGBA gobo / cookie textures (`rgb * a`, `None` by default) in
+  spotlight cone UV space across both real-time lit forward passes and CPU lightmap/probe baking,
+  binding single-gobo views directly with zero extra passes and packing multi-gobo views into a
+  cached 2D atlas.
+- `Scene::studio_fill_intensity` (`Scene::with_studio_fill_intensity`,
+  `Scene::set_studio_fill_intensity`, `SceneLighting::with_studio_fill_intensity`, default `1.0`)
+  decouples the built-in cool counter-fill and grazing Fresnel rim light from
+  `Scene::environment_intensity`, so `0.0` cleanly disables studio fill/rim for natural exteriors
+  while preserving full HDR IBL reflections.
+- `StandardMaterial::wetness` (`StandardMaterial::with_wetness`, `NodeMut::set_wetness`,
+  `InstanceData::with_wetness`, `SkinnedDrawUniforms::with_wetness`, default `0.0`) adds
+  height/AO/normal-cavity-modulated porous diffuse darkening, water-film roughness sharpening,
+  micro-normal puddle leveling, and boosted grazing Fresnel reflectance.
+
 ### Added — PostFX Fidelity: Material-Mapped Energy-Conserving SSR & Sky-Masked Light Shafts
 
 - `SsrSurfacePipeline` (`draw_instanced_material`) samples material albedo, normal, roughness, and

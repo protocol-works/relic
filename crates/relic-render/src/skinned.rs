@@ -25,9 +25,10 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
-use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, LitFrameBindings};
-use crate::light_clusters::LIGHT_CLUSTER_BINDING;
-use crate::mesh::{Lighting, MeshPipelineKey, MeshUniforms, SceneLighting, SharedMeshResources};
+use crate::irradiance_volume::LitFrameBindings;
+use crate::mesh::{
+    Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey, SceneLighting, SharedMeshResources,
+};
 use crate::shadow::MAX_SHADOW_MAPS;
 use crate::texture::DefaultTextures;
 
@@ -192,7 +193,7 @@ pub struct SkinnedDrawUniforms {
     /// Cloth / velvet sheen parameters `[sheen_r * sheen, sheen_g * sheen, sheen_b * sheen, sheen_roughness]`
     /// (default `[0.0, 0.0, 0.0, 0.5]`).
     pub sheen_params: [f32; 4],
-    /// `[ao_intensity, alpha_cutoff, thickness, 0.0]` (default `[1.0, 0.0, 0.5, 0.0]`).
+    /// `[ao_intensity, alpha_cutoff, thickness, wetness]` (default `[1.0, 0.0, 0.5, 0.0]`).
     pub extra_params: [f32; 4],
     /// `xyz` = Beer–Lambert absorption coefficient per world unit of the transmissive volume,
     /// `w` = thin-film `iridescence` strength (default all zero).
@@ -264,6 +265,7 @@ impl SkinnedDrawUniforms {
                 material.iridescence_thickness(),
             )
             .with_translucency(material.translucency_through())
+            .with_wetness(material.wetness)
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
@@ -279,6 +281,18 @@ impl SkinnedDrawUniforms {
         self.material_params[0] = material.roughness.clamp(0.04, 1.0);
         self.material_params[1] = material.rim.clamp(0.0, 2.0);
         self.emissive_fog_shadow[0] = material.emissive.max(0.0);
+        self.with_wetness(material.wetness)
+    }
+
+    /// Sets surface wetness / puddle saturation (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub fn with_wetness(mut self, wetness: f32) -> Self {
+        self.extra_params[3] = if wetness.is_finite() {
+            wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -589,41 +603,6 @@ struct PreparedSkinDraw {
     cast_shadow: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SkinnedSceneBindGroupKey {
-    shadow_view: wgpu::TextureView,
-    shadow_sampler: wgpu::Sampler,
-    ibl_sampler: wgpu::Sampler,
-    irr_view: wgpu::TextureView,
-    pref_view: wgpu::TextureView,
-    lut_view: wgpu::TextureView,
-    grab_view: wgpu::TextureView,
-    clusters_view: wgpu::TextureView,
-    volume_view: wgpu::TextureView,
-}
-
-impl SkinnedSceneBindGroupKey {
-    #[inline]
-    fn matches(
-        &self,
-        shadow_view: &wgpu::TextureView,
-        shadow_sampler: &wgpu::Sampler,
-        ibl_sampler: &wgpu::Sampler,
-        irr_view: &wgpu::TextureView,
-        pref_view: &wgpu::TextureView,
-        lut_view: &wgpu::TextureView,
-        grab_view: &wgpu::TextureView,
-    ) -> bool {
-        self.shadow_view == *shadow_view
-            && self.shadow_sampler == *shadow_sampler
-            && self.ibl_sampler == *ibl_sampler
-            && self.irr_view == *irr_view
-            && self.pref_view == *pref_view
-            && self.lut_view == *lut_view
-            && self.grab_view == *grab_view
-    }
-}
-
 /// Renders 4-bone linear-blend skeletal [`GpuSkinVertex`] meshes with full Cook-Torrance GGX PBR
 /// shading, 128 dynamic lights, 9-tap PCF shadow receiving, pooled per-character joint uniform
 /// buffers, dynamic vertex updates (for morph targets), and live animated PCF shadow casting into
@@ -642,7 +621,7 @@ pub struct SkinnedMeshPass {
     skin_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     default_scene_bg: OnceLock<wgpu::BindGroup>,
-    cached_lit_scene_bg: Option<(SkinnedSceneBindGroupKey, wgpu::BindGroup)>,
+    cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
     frame: LitFrameBindings,
     shadow_slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
@@ -1127,113 +1106,19 @@ impl SkinnedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         calls: &[SkinnedDrawCall<'_>],
     ) {
-        let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
+        let _ = self.shared.update_lit_scene_bg(
+            device,
+            queue,
+            &self.uniform_buf,
+            &mut self.cached_lit_scene_bg,
             camera,
             scene_lighting,
-            ibl.is_some(),
-            grab_view.is_some(),
-        )
-        .with_frame_bindings(&self.frame);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
-            Some(env) => (
-                env.sampler(),
-                env.irradiance_view(),
-                env.prefiltered_view(),
-                env.brdf_lut_view(),
-            ),
-            None => {
-                let dummy_ibl = self.shared.dummy_ibl();
-                (
-                    dummy_ibl.sampler(),
-                    dummy_ibl.irradiance_view(),
-                    dummy_ibl.prefiltered_view(),
-                    dummy_ibl.brdf_lut_view(),
-                )
-            }
-        };
-        let active_grab = grab_view.unwrap_or_else(|| self.shared.dummy_ibl().grab_view());
-        let clusters_view = self.frame.clusters_view(&self.shared);
-        let volume_view = self.frame.irradiance_view(&self.shared);
-        self.flush_fallback_init(queue);
-
-        let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
-            key.matches(
-                shadow_view,
-                shadow_sampler,
-                ibl_sampler,
-                irr_view,
-                pref_view,
-                lut_view,
-                active_grab,
-            ) && key.clusters_view == *clusters_view
-                && key.volume_view == *volume_view
-        });
-        if !cache_hit {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-skinned-lit-scene-bg"),
-                layout: &self.shared.scene_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(ibl_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(irr_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(pref_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(active_grab),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: LIGHT_CLUSTER_BINDING,
-                        resource: wgpu::BindingResource::TextureView(clusters_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: IRRADIANCE_VOLUME_BINDING,
-                        resource: wgpu::BindingResource::TextureView(volume_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: crate::area_light::LTC_LUT_BINDING,
-                        resource: wgpu::BindingResource::TextureView(self.shared.ltc_lut().view()),
-                    },
-                ],
-            });
-            let key = SkinnedSceneBindGroupKey {
-                shadow_view: shadow_view.clone(),
-                shadow_sampler: shadow_sampler.clone(),
-                ibl_sampler: ibl_sampler.clone(),
-                irr_view: irr_view.clone(),
-                pref_view: pref_view.clone(),
-                lut_view: lut_view.clone(),
-                grab_view: active_grab.clone(),
-                clusters_view: clusters_view.clone(),
-                volume_view: volume_view.clone(),
-            };
-            self.cached_lit_scene_bg = Some((key, bg));
-        }
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            &self.frame,
+        );
         self.use_lit_scene_bg = true;
 
         self.upload_draw_list(device, queue, calls);

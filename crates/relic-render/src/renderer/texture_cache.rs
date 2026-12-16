@@ -299,6 +299,11 @@ impl TextureCache {
     pub(super) fn hide_target(&mut self, key: Option<u64>) {
         self.hidden_target = key;
     }
+
+    /// Whether `id` currently resolves to an offscreen [`relic_core::RenderTarget`].
+    pub(super) fn is_bound_target(&self, id: TextureId) -> bool {
+        self.bound_targets.contains_key(&id)
+    }
 }
 
 fn upload_with_budget(

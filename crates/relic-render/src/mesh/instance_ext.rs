@@ -87,7 +87,8 @@ impl InstanceData {
             .with_alpha_cutoff(m.alpha_cutoff)
             .with_volume_absorption(m.attenuation_coefficient())
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
-            .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness());
+            .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
+            .with_wetness(m.wetness);
         let instance = if m.is_translucent() {
             instance.with_translucency(m.translucency_through())
         } else {

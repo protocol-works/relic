@@ -5,12 +5,16 @@ use relic_core::{Camera, DirectionalLight, Frustum, Scene};
 
 use crate::irradiance_volume::{IrradianceVolumeCache, LitFrameBindings};
 use crate::light_clusters::{LightClusters, cullable_count};
-use crate::mesh::{GpuLight, MAX_LIGHTS, SceneLighting};
+use crate::mesh::{GpuLight, MAX_LIGHTS, MAX_SPOT_GOBOS, SceneLighting};
 use crate::post::LightShaftLights;
 use crate::shadow::{
     MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
     point_light_shadow_matrices, spot_shadow_matrix,
 };
+
+#[path = "gobo.rs"]
+mod gobo;
+use gobo::{GoboAtlasCache, PendingSpotGobo};
 
 use super::Renderer;
 
@@ -24,6 +28,7 @@ const SPOT_SHADOW_NEAR: f32 = 0.15;
 pub(super) struct LitFrameState {
     clusters: LightClusters,
     irradiance: IrradianceVolumeCache,
+    gobo: GoboAtlasCache,
     /// Mip bias of material textures in the main view: negative while TAA upscales a frame
     /// rendered below the output size (`EffectComposer::texture_lod_bias`), `0` otherwise.
     pub(super) texture_lod_bias: f32,
@@ -75,11 +80,17 @@ impl Renderer {
             Some(f) => (f.color, f.near, f.far),
             None => (scene.background, 0.0, 0.0),
         };
+        let studio_fill = if scene.studio_fill_intensity.is_finite() {
+            scene.studio_fill_intensity.max(0.0)
+        } else {
+            1.0
+        };
         let mut lighting = SceneLighting {
             ambient_color: scene.ambient_light.color,
             ambient_intensity: scene.ambient_light.intensity,
             environment_intensity: scene.environment_intensity,
-            rim_intensity: 0.45 * scene.environment_intensity,
+            rim_intensity: 0.45,
+            studio_fill_intensity: studio_fill,
             bevel: 0.0,
             fog_color,
             fog_near,
@@ -155,6 +166,7 @@ impl Renderer {
             }
             lighting.lights.push(gpu_light);
         }
+        let mut pending_gobos: Vec<PendingSpotGobo> = Vec::new();
         for light in scene.spot_lights() {
             if light.intensity <= 0.0 {
                 continue;
@@ -162,6 +174,7 @@ impl Renderer {
             if lighting.lights.len() >= MAX_LIGHTS {
                 break;
             }
+            let light_index = lighting.lights.len();
             let mut gpu_light = GpuLight::spot(
                 light.position,
                 light.direction,
@@ -171,20 +184,45 @@ impl Renderer {
                 light.inner_angle,
                 light.outer_angle,
             );
+            let mut spot_vp = None;
             if fit.is_some() && light.cast_shadow && assignment_count < MAX_SHADOW_MAPS {
                 let slot = assignment_count;
+                let vp = spot_shadow_matrix(
+                    light.position,
+                    light.direction,
+                    light.outer_angle,
+                    SPOT_SHADOW_NEAR,
+                    light.range.max(1.0),
+                );
+                spot_vp = Some(vp);
                 assignments[assignment_count] = ShadowAssignment {
-                    view_proj: spot_shadow_matrix(
+                    view_proj: vp,
+                    bias: light.shadow_bias,
+                };
+                assignment_count += 1;
+                gpu_light = gpu_light.with_shadow_slot(slot);
+            }
+            if pending_gobos.len() < MAX_SPOT_GOBOS
+                && let Some(gobo_id) = light.gobo
+                && let Some(tex_key) =
+                    self.textures
+                        .resolve(device, queue, scene, Some(gobo_id), self.frame)
+            {
+                let view_proj = spot_vp.unwrap_or_else(|| {
+                    spot_shadow_matrix(
                         light.position,
                         light.direction,
                         light.outer_angle,
                         SPOT_SHADOW_NEAR,
                         light.range.max(1.0),
-                    ),
-                    bias: light.shadow_bias,
-                };
-                assignment_count += 1;
-                gpu_light = gpu_light.with_shadow_slot(slot);
+                    )
+                });
+                pending_gobos.push(PendingSpotGobo {
+                    light_index,
+                    texture_key: tex_key,
+                    is_dynamic_target: self.textures.is_bound_target(gobo_id),
+                    view_proj,
+                });
             }
             lighting.lights.push(gpu_light);
         }
@@ -298,11 +336,20 @@ impl Renderer {
             self.lit_frame
                 .irradiance
                 .update(device, queue, scene.irradiance_volume.as_ref());
+        let gobo = self.lit_frame.gobo.resolve(
+            device,
+            queue,
+            &self.textures,
+            &pending_gobos,
+            &mut lighting.gobos,
+            &mut lighting.light_gobo_slots,
+        );
         // Offscreen views render at their own resolution, unbiased.
         let main_view = self.offscreen.pass.is_none();
         let frame = LitFrameBindings {
             clusters,
             irradiance,
+            gobo,
             fog_probe_light: scene.fog.is_some_and(|fog| fog.probe_light),
             texture_lod_bias: if main_view {
                 self.lit_frame.texture_lod_bias

@@ -39,6 +39,7 @@ fn dark_scene() -> Scene {
         .with_ambient_light(AmbientLight::new(0xffffff, 0.0))
         .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0));
     scene.environment_intensity = 0.0;
+    scene.studio_fill_intensity = 0.0;
     scene
 }
 

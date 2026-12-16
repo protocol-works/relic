@@ -225,9 +225,11 @@ fn create_fullscreen_ibl_pipeline(
     })
 }
 
-fn create_brdf_lut_texture_and_cmd(
+pub(crate) fn encode_brdf_lut_bake(
     device: &wgpu::Device,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::CommandEncoder) {
+    encoder: &mut wgpu::CommandEncoder,
+    dst_view: &wgpu::TextureView,
+) {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-ibl-brdf-lut-shader"),
         source: wgpu::ShaderSource::Wgsl(IBL_BAKE_WGSL.into()),
@@ -245,7 +247,29 @@ fn create_brdf_lut_texture_and_cmd(
         "fs_brdf_lut",
         IBL_FORMAT,
     );
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("relic-ibl-brdf-lut-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pipeline);
+    pass.draw(0..3, 0..1);
+}
 
+fn create_brdf_lut_texture_and_cmd(
+    device: &wgpu::Device,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::CommandEncoder) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("relic-ibl-brdf-lut"),
         size: wgpu::Extent3d {
@@ -264,31 +288,10 @@ fn create_brdf_lut_texture_and_cmd(
         label: Some("relic-ibl-brdf-lut-view"),
         ..Default::default()
     });
-
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("relic-ibl-brdf-lut-init"),
     });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("relic-ibl-brdf-lut-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.draw(0..3, 0..1);
-    }
-
+    encode_brdf_lut_bake(device, &mut encoder, &view);
     (tex, view, encoder)
 }
 

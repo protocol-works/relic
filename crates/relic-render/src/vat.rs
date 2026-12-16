@@ -22,8 +22,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
-use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, LitFrameBindings};
-use crate::light_clusters::LIGHT_CLUSTER_BINDING;
+use crate::irradiance_volume::LitFrameBindings;
 use crate::mesh::lightmap_uv::LIGHTMAP_UV_STRIDE;
 use crate::mesh::{
     INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, Lighting, MeshPipelineKey, MeshUniforms,
@@ -724,113 +723,19 @@ impl VatMeshPass {
     ) -> u32 {
         self.ensure_instance_capacity(device, instances.len());
 
-        let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
+        let _ = self.shared.update_lit_scene_bg(
+            device,
+            queue,
+            &self.uniform_buf,
+            &mut self.cached_lit_scene_bg,
             camera,
             scene_lighting,
-            ibl.is_some(),
-            grab_view.is_some(),
-        )
-        .with_frame_bindings(&self.frame);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
-            Some(env) => (
-                env.sampler(),
-                env.irradiance_view(),
-                env.prefiltered_view(),
-                env.brdf_lut_view(),
-            ),
-            None => {
-                let dummy_ibl = self.shared.dummy_ibl();
-                (
-                    dummy_ibl.sampler(),
-                    dummy_ibl.irradiance_view(),
-                    dummy_ibl.prefiltered_view(),
-                    dummy_ibl.brdf_lut_view(),
-                )
-            }
-        };
-        let active_grab = grab_view.unwrap_or_else(|| self.shared.dummy_ibl().grab_view());
-        let clusters_view = self.frame.clusters_view(&self.shared);
-        let volume_view = self.frame.irradiance_view(&self.shared);
-        self.flush_fallback_init(queue);
-
-        let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
-            key.matches(
-                shadow_view,
-                shadow_sampler,
-                ibl_sampler,
-                irr_view,
-                pref_view,
-                lut_view,
-                active_grab,
-            ) && key.clusters_view == *clusters_view
-                && key.volume_view == *volume_view
-        });
-        if !cache_hit {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-vat-lit-scene-bg"),
-                layout: &self.shared.scene_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(ibl_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(irr_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(pref_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(active_grab),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: LIGHT_CLUSTER_BINDING,
-                        resource: wgpu::BindingResource::TextureView(clusters_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: IRRADIANCE_VOLUME_BINDING,
-                        resource: wgpu::BindingResource::TextureView(volume_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: crate::area_light::LTC_LUT_BINDING,
-                        resource: wgpu::BindingResource::TextureView(self.shared.ltc_lut().view()),
-                    },
-                ],
-            });
-            let key = SceneBindGroupKey {
-                shadow_view: shadow_view.clone(),
-                shadow_sampler: shadow_sampler.clone(),
-                ibl_sampler: ibl_sampler.clone(),
-                irr_view: irr_view.clone(),
-                pref_view: pref_view.clone(),
-                lut_view: lut_view.clone(),
-                grab_view: active_grab.clone(),
-                clusters_view: clusters_view.clone(),
-                volume_view: volume_view.clone(),
-            };
-            self.cached_lit_scene_bg = Some((key, bg));
-        }
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            &self.frame,
+        );
         self.use_lit_scene_bg = true;
 
         if !instances.is_empty() {

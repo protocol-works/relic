@@ -1730,6 +1730,7 @@ fn tier2_frustum_culling_preserves_offcamera_shadows_and_lod_switches_by_distanc
         let mut scene = Scene::new()
             .with_background(0x05060a)
             .with_environment_intensity(0.2)
+            .with_studio_fill_intensity(0.2)
             .with_ambient_light(AmbientLight::new(0xffffff, 0.10))
             .with_directional_light(
                 DirectionalLight::new(Vec3::new(0.0, 1.0, 0.2), 1.6)

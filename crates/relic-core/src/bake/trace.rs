@@ -214,7 +214,7 @@ pub(super) struct BakeWorld {
     occluders: Vec<Occluder>,
     directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
-    spots: Vec<SpotLight>,
+    spots: Vec<(SpotLight, Option<Texture2D>)>,
     rects: Vec<RectAreaLight>,
     /// Uniform radiance from every direction a ray escapes in.
     ambient: Vec3,
@@ -324,7 +324,10 @@ impl BakeWorld {
                 .spot_lights()
                 .iter()
                 .filter(|light| light.intensity > 0.0)
-                .copied()
+                .map(|&light| {
+                    let gobo = light.gobo.and_then(|id| scene.texture(id)).cloned();
+                    (light, gobo)
+                })
                 .collect(),
             rects: scene
                 .rect_area_lights()
@@ -435,7 +438,7 @@ impl BakeWorld {
                 light.add(Incoming::from(direction, shine));
             }
         }
-        for spot in &self.spots {
+        for (spot, gobo) in &self.spots {
             let Some((direction, distance, weight)) = punctual(spot.position, spot.range) else {
                 continue;
             };
@@ -447,8 +450,18 @@ impl BakeWorld {
             let cos_inner = spot.inner_angle.cos().max(cos_outer + 1e-4);
             let cone = smoothstep(cos_outer, cos_inner, cos_theta);
             if cone > 0.0 && !shadowed(direction, distance - self.ray_offset) {
-                let shine = Vec3::from(spot.color) * (spot.intensity * scale * weight * cone);
-                light.add(Incoming::from(direction, shine));
+                let mut filter = Vec3::ONE;
+                if let Some(tex) = gobo {
+                    filter = match spot.project_uv(origin) {
+                        Some([u, v]) => sample_gobo(tex, Vec2::new(u, v)),
+                        None => Vec3::ZERO,
+                    };
+                }
+                let shine =
+                    Vec3::from(spot.color) * filter * (spot.intensity * scale * weight * cone);
+                if shine.max_element() > 0.0 {
+                    light.add(Incoming::from(direction, shine));
+                }
             }
         }
         light
@@ -752,4 +765,25 @@ fn sample_albedo(map: &Texture2D, uv: Vec2) -> Vec3 {
         }
     };
     Vec3::new(channel(texel[0]), channel(texel[1]), channel(texel[2]))
+}
+
+/// Clamped `rgb * a` sample of a projected spotlight gobo texture at `uv` in `[0, 1]²`.
+fn sample_gobo(map: &Texture2D, uv: Vec2) -> Vec3 {
+    let (width, height) = (map.width().max(1), map.height().max(1));
+    let x = ((uv.x.clamp(0.0, 1.0) * width as f32) as u32).min(width - 1);
+    let y = ((uv.y.clamp(0.0, 1.0) * height as f32) as u32).min(height - 1);
+    let offset = ((y * width + x) * 4) as usize;
+    let Some(texel) = map.rgba().get(offset..offset + 4) else {
+        return Vec3::ONE;
+    };
+    let channel = |byte: u8| {
+        let value = f32::from(byte) / 255.0;
+        if map.srgb() {
+            srgb_channel_to_linear(value)
+        } else {
+            value
+        }
+    };
+    let alpha = f32::from(texel[3]) / 255.0;
+    Vec3::new(channel(texel[0]), channel(texel[1]), channel(texel[2])) * alpha
 }

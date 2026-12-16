@@ -9,7 +9,7 @@ use bytemuck::Zeroable;
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
-use crate::area_light::{LTC_LUT_BINDING, LtcLut};
+use crate::area_light::{LtcLut, brdf_ltc_lut_entry};
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::ibl::{DummyIbl, IblEnvironment, sampled_cube_entry};
 use crate::irradiance_volume::{
@@ -27,7 +27,8 @@ use crate::texture::{
 use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
 use super::{
     GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey, MeshUniforms,
-    SceneBindGroupKey, SceneLighting, VERTEX_ATTRS, wgsl,
+    SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING, SceneBindGroupKey, SceneLighting, VERTEX_ATTRS,
+    wgsl,
 };
 
 #[derive(Debug)]
@@ -37,6 +38,7 @@ pub(crate) struct SharedMeshResources {
     pub(crate) defaults: DefaultTextures,
     dummy_ibl: OnceLock<DummyIbl>,
     ltc_lut: LtcLut,
+    gobo_nearest_sampler: wgpu::Sampler,
     _dummy_shadow_texture: wgpu::Texture,
     dummy_shadow_view: wgpu::TextureView,
     dummy_shadow_sampler: wgpu::Sampler,
@@ -93,11 +95,17 @@ impl SharedMeshResources {
                 },
                 sampled_cube_entry(4),
                 sampled_cube_entry(5),
-                sampled_texture_entry(6),
+                brdf_ltc_lut_entry(),
                 sampled_texture_entry(7),
                 cluster_texture_entry(),
-                sampled_texture_entry(LTC_LUT_BINDING),
+                sampled_texture_entry(SPOT_GOBO_BINDING),
                 irradiance_volume_entry(),
+                wgpu::BindGroupLayoutEntry {
+                    binding: SPOT_GOBO_SAMPLER_BINDING,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let defaults = DefaultTextures::from_device(device);
@@ -135,6 +143,16 @@ impl SharedMeshResources {
         );
 
         let (dummy_clusters_texture, dummy_clusters_view) = create_cluster_texture(device, 1, 1);
+        let gobo_nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("relic-spot-gobo-nearest-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
 
         Self {
             device: device.clone(),
@@ -142,6 +160,7 @@ impl SharedMeshResources {
             defaults,
             dummy_ibl: OnceLock::new(),
             ltc_lut: LtcLut::new(device),
+            gobo_nearest_sampler,
             _dummy_shadow_texture: dummy_shadow_texture,
             dummy_shadow_view,
             dummy_shadow_sampler,
@@ -166,12 +185,6 @@ impl SharedMeshResources {
         self.dummy_ibl.get_or_init(|| DummyIbl::new(&self.device))
     }
 
-    /// The rectangular area light lookup table bound at [`LTC_LUT_BINDING`].
-    #[inline]
-    pub(crate) fn ltc_lut(&self) -> &LtcLut {
-        &self.ltc_lut
-    }
-
     /// Zeroed lightmap UV stream for batches whose mesh has none.
     #[inline]
     pub(crate) fn no_lightmap_uvs(&self) -> &wgpu::Buffer {
@@ -181,6 +194,15 @@ impl SharedMeshResources {
     /// Placeholder cluster-mask view for passes that visit every light.
     pub(crate) fn dummy_clusters_view(&self) -> &wgpu::TextureView {
         &self.dummy_clusters_view
+    }
+
+    /// `ClampToEdge` sampler for spotlight gobo projection (`Nearest` or trilinear `Linear`).
+    pub(crate) fn gobo_sampler(&self, nearest: bool) -> &wgpu::Sampler {
+        if nearest {
+            &self.gobo_nearest_sampler
+        } else {
+            self.dummy_ibl().sampler()
+        }
     }
 
     pub(crate) fn create_default_scene_bg(
@@ -219,7 +241,7 @@ impl SharedMeshResources {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.brdf_lut_view()),
+                    resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
@@ -230,12 +252,16 @@ impl SharedMeshResources {
                     resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: LTC_LUT_BINDING,
-                    resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
+                    binding: SPOT_GOBO_BINDING,
+                    resource: wgpu::BindingResource::TextureView(self.defaults.white_linear.view()),
                 },
                 wgpu::BindGroupEntry {
                     binding: IRRADIANCE_VOLUME_BINDING,
                     resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: SPOT_GOBO_SAMPLER_BINDING,
+                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
                 },
             ],
         })
@@ -429,26 +455,23 @@ impl SharedMeshResources {
         .with_frame_bindings(frame);
         queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
-            Some(env) => (
-                env.sampler(),
-                env.irradiance_view(),
-                env.prefiltered_view(),
-                env.brdf_lut_view(),
-            ),
+        let (ibl_sampler, irr_view, pref_view) = match ibl {
+            Some(env) => (env.sampler(), env.irradiance_view(), env.prefiltered_view()),
             None => {
                 let dummy_ibl = self.dummy_ibl();
                 (
                     dummy_ibl.sampler(),
                     dummy_ibl.irradiance_view(),
                     dummy_ibl.prefiltered_view(),
-                    dummy_ibl.brdf_lut_view(),
                 )
             }
         };
+        let lut_view = self.ltc_lut.view();
         let active_grab = grab_view.unwrap_or_else(|| self.dummy_ibl().grab_view());
         let clusters_view = frame.clusters_view(self);
         let volume_view = frame.irradiance_view(self);
+        let gobo_view = frame.gobo_view(self);
+        let gobo_sampler = frame.gobo_sampler(self);
         self.flush_fallback_init(queue);
 
         let cache_hit = cached_bg.as_ref().is_some_and(|(key, _)| {
@@ -462,6 +485,8 @@ impl SharedMeshResources {
                 active_grab,
             ) && key.clusters_view == *clusters_view
                 && key.volume_view == *volume_view
+                && key.gobo_view == *gobo_view
+                && key.gobo_sampler == *gobo_sampler
         });
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -505,12 +530,16 @@ impl SharedMeshResources {
                         resource: wgpu::BindingResource::TextureView(clusters_view),
                     },
                     wgpu::BindGroupEntry {
+                        binding: SPOT_GOBO_BINDING,
+                        resource: wgpu::BindingResource::TextureView(gobo_view),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: IRRADIANCE_VOLUME_BINDING,
                         resource: wgpu::BindingResource::TextureView(volume_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: LTC_LUT_BINDING,
-                        resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
+                        binding: SPOT_GOBO_SAMPLER_BINDING,
+                        resource: wgpu::BindingResource::Sampler(gobo_sampler),
                     },
                 ],
             });
@@ -524,6 +553,8 @@ impl SharedMeshResources {
                 grab_view: active_grab.clone(),
                 clusters_view: clusters_view.clone(),
                 volume_view: volume_view.clone(),
+                gobo_view: gobo_view.clone(),
+                gobo_sampler: gobo_sampler.clone(),
             };
             *cached_bg = Some((key, bg));
         }

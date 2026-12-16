@@ -42,6 +42,7 @@ fn dark_scene() -> Scene {
         .with_background(0x000000)
         .with_ambient_light(AmbientLight::new(0xffffff, 0.0));
     scene.environment_intensity = 0.0;
+    scene.studio_fill_intensity = 0.0;
     scene
 }
 
@@ -268,6 +269,7 @@ fn skinned_and_vertex_animated_cards_let_the_light_through_like_a_mesh() {
             .with_ambient_light(AmbientLight::new(0xffffff, 1.0))
             .with_directional_light(DirectionalLight::new(Vec3::Y, 0.0));
         scene.environment_intensity = 0.0;
+        scene.studio_fill_intensity = 0.0;
         add(&mut scene);
         Frame::render(&gpu, &scene).at(0.0, 0.0)
     };

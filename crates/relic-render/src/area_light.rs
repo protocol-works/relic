@@ -7,55 +7,91 @@
 //! that inverse matrix and the lobe's directional albedo per (roughness, view angle); it is
 //! produced by `examples/ltc_fit.rs` and needs no optional GPU feature to sample.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::Vec3;
 
+use crate::ibl::{IBL_BRDF_LUT_SIZE, encode_brdf_lut_bake};
 use crate::mesh::GpuLight;
 
 /// Cells along each axis of the LTC table (`u` = roughness, `v` = `sqrt(1 - cos θ)`).
 pub(crate) const LTC_LUT_SIZE: u32 = 64;
 
-/// `@group(0)` binding of the lookup table in the lit shaders.
-pub(crate) const LTC_LUT_BINDING: u32 = 9;
+/// `@group(0)` binding of the combined 2-layer `(BRDF LUT, LTC LUT)` `128 × 128 × 2` array
+/// texture in the lit shaders (keeping total sampled fragment textures within WebGPU's 16-texture
+/// downlevel limit even when surface detail and projected spot gobos are active simultaneously).
+pub(crate) const BRDF_LTC_LUT_BINDING: u32 = 6;
 
 /// `128 × 64` `Rgba16Float` atlas: inverse-matrix terms on the left, lobe albedo on the right.
 const LTC_LUT_BYTES: &[u8; (LTC_LUT_SIZE * LTC_LUT_SIZE * 2 * 8) as usize] =
     include_bytes!("area_light/ltc_lut.bin");
 
-/// The LTC table as a sampled GPU texture, uploaded once on first use.
+pub(crate) const fn brdf_ltc_lut_entry() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: BRDF_LTC_LUT_BINDING,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Combined 2-layer `128 × 128 × 2` `Rgba16Float` lookup array: layer `0` holds the split-sum GGX
+/// & Charlie sheen BRDF LUT, and layer `1` holds the `128 × 64` LTC area-light table (padded down
+/// to 128 rows by repeating row `63` so bilinear clamping at `v = 0.5` is exact).
 #[derive(Debug)]
 pub(crate) struct LtcLut {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    brdf_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
     uploaded: AtomicBool,
 }
 
 impl LtcLut {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("relic-ltc-lut"),
-            size: Self::extent(),
+            label: Some("relic-brdf-ltc-lut"),
+            size: wgpu::Extent3d {
+                width: IBL_BRDF_LUT_SIZE,
+                height: IBL_BRDF_LUT_SIZE,
+                depth_or_array_layers: 2,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let layer0_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-brdf-ltc-lut-layer0"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-brdf-ltc-lut-init"),
+        });
+        encode_brdf_lut_bake(device, &mut enc, &layer0_view);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-brdf-ltc-lut-array"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(2),
+            ..Default::default()
+        });
         Self {
             texture,
             view,
+            brdf_init_cmd: Mutex::new(Some(enc.finish())),
             uploaded: AtomicBool::new(false),
-        }
-    }
-
-    const fn extent() -> wgpu::Extent3d {
-        wgpu::Extent3d {
-            width: LTC_LUT_SIZE * 2,
-            height: LTC_LUT_SIZE,
-            depth_or_array_layers: 1,
         }
     }
 
@@ -64,20 +100,46 @@ impl LtcLut {
         &self.view
     }
 
-    /// Uploads the table the first time it is called; later calls are a single atomic load.
+    /// Submits the one-time BRDF LUT bake and uploads the LTC table on first use; later calls are
+    /// a single atomic load.
     pub(crate) fn ensure_uploaded(&self, queue: &wgpu::Queue) {
         if self.uploaded.swap(true, Ordering::AcqRel) {
             return;
         }
+        let cmd = match self.brdf_init_cmd.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(cmd) = cmd {
+            queue.submit([cmd]);
+        }
+        let row_bytes = (IBL_BRDF_LUT_SIZE * 8) as usize;
+        let ltc_rows = LTC_LUT_SIZE as usize;
+        let total_rows = IBL_BRDF_LUT_SIZE as usize;
+        let mut padded = Vec::with_capacity(total_rows * row_bytes);
+        padded.extend_from_slice(LTC_LUT_BYTES);
+        let last_row = &LTC_LUT_BYTES[(ltc_rows - 1) * row_bytes..ltc_rows * row_bytes];
+        for _ in ltc_rows..total_rows {
+            padded.extend_from_slice(last_row);
+        }
         queue.write_texture(
-            self.texture.as_image_copy(),
-            LTC_LUT_BYTES,
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: 1 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(LTC_LUT_SIZE * 2 * 8),
-                rows_per_image: Some(LTC_LUT_SIZE),
+                bytes_per_row: Some(IBL_BRDF_LUT_SIZE * 8),
+                rows_per_image: Some(IBL_BRDF_LUT_SIZE),
             },
-            Self::extent(),
+            wgpu::Extent3d {
+                width: IBL_BRDF_LUT_SIZE,
+                height: IBL_BRDF_LUT_SIZE,
+                depth_or_array_layers: 1,
+            },
         );
     }
 }

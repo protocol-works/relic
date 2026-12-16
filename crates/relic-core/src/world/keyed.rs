@@ -298,6 +298,17 @@ impl Scene {
         self
     }
 
+    /// Sets the built-in studio counter-fill and grazing Fresnel rim intensity (`1.0` = default,
+    /// `0.0` disables studio fill/rim independently of [`Self::environment_intensity`]) in place.
+    pub fn set_studio_fill_intensity(&mut self, intensity: f32) -> &mut Self {
+        self.studio_fill_intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
     /// Sets box-edge bevel highlight strength (`0.0` disables; default `0.14`) in place.
     pub fn set_box_bevel(&mut self, bevel: f32) -> &mut Self {
         self.box_bevel = if bevel.is_finite() {
@@ -1205,6 +1216,16 @@ impl NodeMut<'_> {
     pub fn set_material(&mut self, material: impl Into<StandardMaterial>) -> &mut Self {
         if let Some(dst) = self.scene.material_mut(self.id) {
             *dst = material.into();
+        }
+        self
+    }
+
+    /// Updates surface wetness / puddle saturation (`0.0..=1.0`) in place on an attached
+    /// [`StandardMaterial`].
+    #[inline]
+    pub fn set_wetness(&mut self, wetness: f32) -> &mut Self {
+        if let Some(dst) = self.scene.material_mut(self.id) {
+            *dst = dst.with_wetness(wetness);
         }
         self
     }
