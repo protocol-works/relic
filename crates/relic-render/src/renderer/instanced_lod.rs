@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use relic_core::{
     Aabb, Camera, Frustum, Geometry, InstancedMesh, NodeId, Scene, bounding_sphere_of_aabb,
     projected_screen_height, transform_aabb,
@@ -118,44 +118,31 @@ impl Renderer {
             .map(bounding_sphere_of_aabb);
         let uses_screen_height = lod_mesh.uses_screen_height_lod();
         let order = index.order();
+        let order_len = order.len() as u32;
         let matrices = lod_mesh.matrices();
         let colors = lod_mesh.colors();
+        let is_identity = world == Mat4::IDENTITY;
+        let do_cull = main_view && part.frustum_culled;
+        let eye_x = Vec4::splat(camera.eye.x);
+        let eye_y = Vec4::splat(camera.eye.y);
+        let eye_z = Vec4::splat(camera.eye.z);
 
-        let mut visible_total: u32 = 0;
-        for range in ranges.iter() {
-            for slot in range.start..range.end {
-                let Some(&inst_idx) = order.get(slot as usize) else {
-                    continue;
-                };
-                let i = inst_idx as usize;
-                let local = matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
-                let m = world * local;
+        let mut push_visible =
+            |i: usize, m: Mat4, world_center: Vec3, world_radius: f32, dist: f32| {
                 let (scale, rotation, position) = m.to_scale_rotation_translation();
                 if !scale.is_finite() || scale.length_squared() <= 0.0 {
-                    continue;
+                    return false;
                 }
                 let rotation = if rotation.is_finite() {
                     rotation
                 } else {
                     Quat::IDENTITY
                 };
-                let max_scale = scale.x.abs().max(scale.y.abs()).max(scale.z.abs());
-                let (world_center, world_radius) = match local_sphere {
-                    Some((lc, lr)) => (m.transform_point3(lc), lr * max_scale),
-                    None => (position, max_scale),
-                };
-                if main_view
-                    && part.frustum_culled
-                    && !frustum.intersects_sphere(world_center, world_radius)
-                {
-                    continue;
-                }
-
                 let tier = if uses_screen_height {
                     let sh = projected_screen_height(camera, world_center, world_radius);
                     lod_mesh.select_lod_tier_at_screen_height(sh)
                 } else {
-                    lod_mesh.select_lod_tier_at_distance(camera.eye.distance(world_center))
+                    lod_mesh.select_lod_tier_at_distance(dist)
                 };
                 let tier = tier.min(tier_count - 1);
                 let geom_scale = tier_scales[tier];
@@ -169,7 +156,116 @@ impl Renderer {
                 }
                 instance.set_volume_thickness(material.thickness * volume_scale(scale));
                 lod_buckets[tier].push(instance);
-                visible_total += 1;
+                true
+            };
+
+        let mut visible_total: u32 = 0;
+        for range in ranges.iter() {
+            let end = range.end.min(order_len);
+            let mut slot = range.start;
+
+            while slot + 4 <= end {
+                let mut indices = [0_usize; 4];
+                let mut mats = [Mat4::IDENTITY; 4];
+                let mut cx = [0.0_f32; 4];
+                let mut cy = [0.0_f32; 4];
+                let mut cz = [0.0_f32; 4];
+                let mut sx = [0.0_f32; 4];
+                let mut sy = [0.0_f32; 4];
+                let mut sz = [0.0_f32; 4];
+
+                for lane in 0..4 {
+                    let i = order[(slot as usize) + lane] as usize;
+                    indices[lane] = i;
+                    let local = matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                    let m = if is_identity { local } else { world * local };
+                    mats[lane] = m;
+                    let c = match local_sphere {
+                        Some((lc, _)) => m.transform_point3(lc),
+                        None => m.w_axis.truncate(),
+                    };
+                    cx[lane] = c.x;
+                    cy[lane] = c.y;
+                    cz[lane] = c.z;
+                    sx[lane] = m.x_axis.truncate().length_squared();
+                    sy[lane] = m.y_axis.truncate().length_squared();
+                    sz[lane] = m.z_axis.truncate().length_squared();
+                }
+
+                let max_scale = Vec4::from_array(sx)
+                    .max(Vec4::from_array(sy))
+                    .max(Vec4::from_array(sz))
+                    .sqrt();
+                let valid_mask =
+                    (max_scale.cmpgt(Vec4::ZERO) & max_scale.cmplt(Vec4::INFINITY)).bitmask() as u8;
+                let cx_v = Vec4::from_array(cx);
+                let cy_v = Vec4::from_array(cy);
+                let cz_v = Vec4::from_array(cz);
+                let r_v = match local_sphere {
+                    Some((_, lr)) => max_scale * Vec4::splat(lr),
+                    None => max_scale,
+                };
+
+                let mut mask = if do_cull {
+                    frustum.intersects_spheres_x4_mask(cx_v, cy_v, cz_v, r_v) & valid_mask
+                } else {
+                    valid_mask
+                };
+
+                if mask != 0 {
+                    let dx = cx_v - eye_x;
+                    let dy = cy_v - eye_y;
+                    let dz = cz_v - eye_z;
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    let dists = if !uses_screen_height {
+                        dist_sq.sqrt().to_array()
+                    } else {
+                        [0.0; 4]
+                    };
+                    let radii = r_v.to_array();
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let world_center = Vec3::new(cx[lane], cy[lane], cz[lane]);
+                        if push_visible(
+                            indices[lane],
+                            mats[lane],
+                            world_center,
+                            radii[lane],
+                            dists[lane],
+                        ) {
+                            visible_total += 1;
+                        }
+                    }
+                }
+                slot += 4;
+            }
+
+            while slot < end {
+                let i = order[slot as usize] as usize;
+                let local = matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                let m = if is_identity { local } else { world * local };
+                let sx = m.x_axis.truncate().length_squared();
+                let sy = m.y_axis.truncate().length_squared();
+                let sz = m.z_axis.truncate().length_squared();
+                let max_scale = sx.max(sy).max(sz).sqrt();
+                if max_scale.is_finite() && max_scale > 0.0 {
+                    let (world_center, world_radius) = match local_sphere {
+                        Some((lc, lr)) => (m.transform_point3(lc), lr * max_scale),
+                        None => (m.w_axis.truncate(), max_scale),
+                    };
+                    if !do_cull || frustum.intersects_sphere(world_center, world_radius) {
+                        let dist = if !uses_screen_height {
+                            camera.eye.distance(world_center)
+                        } else {
+                            0.0
+                        };
+                        if push_visible(i, m, world_center, world_radius, dist) {
+                            visible_total += 1;
+                        }
+                    }
+                }
+                slot += 1;
             }
         }
 

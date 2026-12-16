@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use relic_core::{
     Aabb, BatchPart, Camera, Frustum, Geometry, InstanceBvh, InstancedMesh, NodeId, Scene,
     StandardMaterial, bounding_sphere_of_aabb, transform_aabb,
@@ -271,8 +271,8 @@ impl Composer<'_> {
 const MIN_CULLED_GAP: u32 = 8;
 
 /// Refines BVH-visible slot `ranges` on the main camera view by testing each instance's
-/// world-space bounding sphere against `frustum`, trimming leading/trailing culled slots and
-/// splitting across runs of at least [`MIN_CULLED_GAP`] culled slots.
+/// world-space bounding sphere against `frustum` in 4-wide SoA batches, trimming leading/trailing
+/// culled slots and splitting across runs of at least [`MIN_CULLED_GAP`] culled slots.
 fn cull_instance_ranges_by_sphere(
     frustum: &Frustum,
     world: Mat4,
@@ -283,27 +283,107 @@ fn cull_instance_ranges_by_sphere(
 ) {
     out.clear();
     let (local_center, local_radius) = bounding_sphere_of_aabb(local_aabb);
+    let is_identity = world == Mat4::IDENTITY;
+    let center_is_zero = local_center == Vec3::ZERO;
     let order = mesh.index.order();
+    let matrices = mesh.matrices;
+    let order_len = order.len() as u32;
+    let radius_v = Vec4::splat(local_radius);
+
     for range in ranges {
+        let end = range.end.min(order_len);
         let mut open_start: Option<u32> = None;
         let mut last_visible = range.start;
-        for slot in range.start..range.end {
-            let Some(&inst_idx) = order.get(slot as usize) else {
-                continue;
-            };
-            let local = mesh
-                .matrices
+        let mut slot = range.start;
+
+        while slot + 4 <= end {
+            let mut cx = [0.0_f32; 4];
+            let mut cy = [0.0_f32; 4];
+            let mut cz = [0.0_f32; 4];
+            let mut sx = [0.0_f32; 4];
+            let mut sy = [0.0_f32; 4];
+            let mut sz = [0.0_f32; 4];
+
+            for lane in 0..4 {
+                let inst_idx = order[(slot as usize) + lane];
+                let local = matrices
+                    .get(inst_idx as usize)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let m = if is_identity { local } else { world * local };
+                let c = if center_is_zero {
+                    m.w_axis.truncate()
+                } else {
+                    m.transform_point3(local_center)
+                };
+                cx[lane] = c.x;
+                cy[lane] = c.y;
+                cz[lane] = c.z;
+                sx[lane] = m.x_axis.truncate().length_squared();
+                sy[lane] = m.y_axis.truncate().length_squared();
+                sz[lane] = m.z_axis.truncate().length_squared();
+            }
+
+            let max_scale = Vec4::from_array(sx)
+                .max(Vec4::from_array(sy))
+                .max(Vec4::from_array(sz))
+                .sqrt();
+            let positive_mask = max_scale.cmpgt(Vec4::ZERO).bitmask() as u8;
+            let mask = frustum.intersects_spheres_x4_mask(
+                Vec4::from_array(cx),
+                Vec4::from_array(cy),
+                Vec4::from_array(cz),
+                max_scale * radius_v,
+            ) & positive_mask;
+
+            if mask == 0xF {
+                if open_start.is_none() {
+                    open_start = Some(slot);
+                }
+                last_visible = slot + 3;
+            } else if mask == 0 {
+                if let Some(start) = open_start
+                    && (slot + 3) - last_visible >= MIN_CULLED_GAP
+                {
+                    out.push(start..last_visible + 1);
+                    open_start = None;
+                }
+            } else {
+                for lane in 0..4_u32 {
+                    let s = slot + lane;
+                    if ((mask >> lane) & 1) != 0 {
+                        if open_start.is_none() {
+                            open_start = Some(s);
+                        }
+                        last_visible = s;
+                    } else if let Some(start) = open_start
+                        && s - last_visible >= MIN_CULLED_GAP
+                    {
+                        out.push(start..last_visible + 1);
+                        open_start = None;
+                    }
+                }
+            }
+            slot += 4;
+        }
+
+        while slot < end {
+            let inst_idx = order[slot as usize];
+            let local = matrices
                 .get(inst_idx as usize)
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
-            let m = world * local;
+            let m = if is_identity { local } else { world * local };
             let sx = m.x_axis.truncate().length_squared();
             let sy = m.y_axis.truncate().length_squared();
             let sz = m.z_axis.truncate().length_squared();
             let max_scale = sx.max(sy).max(sz).sqrt();
-            let visible = max_scale > 0.0
-                && frustum
-                    .intersects_sphere(m.transform_point3(local_center), local_radius * max_scale);
+            let c = if center_is_zero {
+                m.w_axis.truncate()
+            } else {
+                m.transform_point3(local_center)
+            };
+            let visible = max_scale > 0.0 && frustum.intersects_sphere(c, local_radius * max_scale);
             if visible {
                 if open_start.is_none() {
                     open_start = Some(slot);
@@ -315,7 +395,9 @@ fn cull_instance_ranges_by_sphere(
                 out.push(start..last_visible + 1);
                 open_start = None;
             }
+            slot += 1;
         }
+
         if let Some(start) = open_start {
             out.push(start..last_visible + 1);
         }

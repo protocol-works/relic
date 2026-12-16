@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3A, Quat, Vec3, Vec3A};
 use relic_core::{Aabb, MeshData, Ray, Scene};
 
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
-use crate::broadphase::BroadphaseProxy;
+use crate::broadphase::{BroadphaseProxy, BroadphaseSoa};
 use crate::bvh::TriMeshBvh;
 use crate::collide::{ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into};
 use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
@@ -218,6 +218,7 @@ impl BodyArenaAccess for SlotArena<'_> {
 #[derive(Default)]
 struct PhysicsScratch {
     proxies: Vec<BroadphaseProxy>,
+    broadphase_soa: BroadphaseSoa,
     candidate_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     disabled_joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     tri_scratch: TriContactScratch,
@@ -728,13 +729,13 @@ impl PhysicsWorld {
             if let Some(slot) = &entry.slot {
                 let inv_mass = slot.body.solver_inv_mass();
                 let inv_inertia = if inv_mass > 0.0 {
-                    slot.body.solver_world_inv_inertia()
+                    Mat3A::from(slot.body.solver_world_inv_inertia())
                 } else {
-                    Mat3::ZERO
+                    Mat3A::ZERO
                 };
                 self.scratch.vel_bodies.push(SolverVelBody {
-                    lin_vel: slot.body.linear_velocity,
-                    ang_vel: slot.body.angular_velocity,
+                    lin_vel: Vec3A::from(slot.body.linear_velocity),
+                    ang_vel: Vec3A::from(slot.body.angular_velocity),
                     inv_mass,
                     inv_inertia,
                 });
@@ -765,16 +766,16 @@ impl PhysicsWorld {
                     && let Some(sa) = &mut ea.slot
                     && let Some(va) = self.scratch.vel_bodies.get(ia)
                 {
-                    sa.body.linear_velocity = va.lin_vel;
-                    sa.body.angular_velocity = va.ang_vel;
+                    sa.body.linear_velocity = Vec3::from(va.lin_vel);
+                    sa.body.angular_velocity = Vec3::from(va.ang_vel);
                 }
                 if let Some(eb) = self.slots.get_mut(ib)
                     && eb.generation == jb.generation()
                     && let Some(sb) = &mut eb.slot
                     && let Some(vb) = self.scratch.vel_bodies.get(ib)
                 {
-                    sb.body.linear_velocity = vb.lin_vel;
-                    sb.body.angular_velocity = vb.ang_vel;
+                    sb.body.linear_velocity = Vec3::from(vb.lin_vel);
+                    sb.body.angular_velocity = Vec3::from(vb.ang_vel);
                 }
                 let (Some(sa), Some(sb)) = (
                     self.slots
@@ -803,21 +804,21 @@ impl PhysicsWorld {
                     let ib = jb.index();
                     if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
                         if let Some(va) = self.scratch.vel_bodies.get(ia) {
-                            ba.linear_velocity = va.lin_vel;
-                            ba.angular_velocity = va.ang_vel;
+                            ba.linear_velocity = Vec3::from(va.lin_vel);
+                            ba.angular_velocity = Vec3::from(va.ang_vel);
                         }
                         if let Some(vb) = self.scratch.vel_bodies.get(ib) {
-                            bb.linear_velocity = vb.lin_vel;
-                            bb.angular_velocity = vb.ang_vel;
+                            bb.linear_velocity = Vec3::from(vb.lin_vel);
+                            bb.angular_velocity = Vec3::from(vb.ang_vel);
                         }
                         joint.solve_velocity(ba, bb, h);
                         if let Some(va) = self.scratch.vel_bodies.get_mut(ia) {
-                            va.lin_vel = ba.linear_velocity;
-                            va.ang_vel = ba.angular_velocity;
+                            va.lin_vel = Vec3A::from(ba.linear_velocity);
+                            va.ang_vel = Vec3A::from(ba.angular_velocity);
                         }
                         if let Some(vb) = self.scratch.vel_bodies.get_mut(ib) {
-                            vb.lin_vel = bb.linear_velocity;
-                            vb.ang_vel = bb.angular_velocity;
+                            vb.lin_vel = Vec3A::from(bb.linear_velocity);
+                            vb.ang_vel = Vec3A::from(bb.angular_velocity);
                         }
                     }
                 }
@@ -831,8 +832,8 @@ impl PhysicsWorld {
 
         for (entry, vb) in self.slots.iter_mut().zip(self.scratch.vel_bodies.iter()) {
             if let Some(slot) = &mut entry.slot {
-                slot.body.linear_velocity = vb.lin_vel;
-                slot.body.angular_velocity = vb.ang_vel;
+                slot.body.linear_velocity = Vec3::from(vb.lin_vel);
+                slot.body.angular_velocity = Vec3::from(vb.ang_vel);
             }
         }
 
