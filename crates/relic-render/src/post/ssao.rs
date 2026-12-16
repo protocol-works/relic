@@ -1,5 +1,5 @@
-//! Half-resolution depth-reconstructed SSAO stage and 2-pass separable (`5 + 5`-tap) bilateral
-//! blur for [`super::EffectComposer`].
+//! Depth-reconstructed SSAO stage (native or half-resolution) and 2-pass separable (`5 + 5`-tap)
+//! bilateral blur for [`super::EffectComposer`].
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
@@ -23,7 +23,7 @@ pub(super) struct SsaoUniforms {
     pub(super) inv_proj: [[f32; 4]; 4],
     /// `[width, height, 1.0 / width, 1.0 / height]`.
     pub(super) viewport: [f32; 4],
-    /// `[radius, bias, intensity, 0.0]`.
+    /// `[radius, bias, intensity, half_res_flag]`.
     pub(super) params: [f32; 4],
 }
 
@@ -132,6 +132,7 @@ impl SsaoPipelines {
 pub(super) struct SsaoAttachments {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) half_res: bool,
     pub(super) _ao_raw_tex: wgpu::Texture,
     pub(super) ao_raw_view: wgpu::TextureView,
     pub(super) _ao_temp_tex: wgpu::Texture,
@@ -156,11 +157,21 @@ impl EffectComposer {
     }
 
     pub(super) fn ensure_ssao_attachments(&mut self, device: &wgpu::Device) {
-        if self.attachments.ssao.is_some() {
+        let half_res = self.config.ssao.half_res;
+        if self
+            .attachments
+            .ssao
+            .as_ref()
+            .is_some_and(|s| s.half_res == half_res)
+        {
             return;
         }
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
-        let (ao_w, ao_h) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+        let (ao_w, ao_h) = if half_res {
+            (w.div_ceil(2).max(1), h.div_ceil(2).max(1))
+        } else {
+            (w.max(1), h.max(1))
+        };
         let hdr_depth = self
             .hdr_target
             .depth_view()
@@ -225,6 +236,7 @@ impl EffectComposer {
         self.attachments.ssao = Some(SsaoAttachments {
             width: ao_w,
             height: ao_h,
+            half_res,
             _ao_raw_tex: ao_raw_tex,
             ao_raw_view,
             _ao_temp_tex: ao_temp_tex,
@@ -260,7 +272,7 @@ impl EffectComposer {
                 self.config.ssao.radius.max(0.01),
                 self.config.ssao.bias.max(0.0),
                 self.config.ssao.intensity.max(0.0),
-                0.0,
+                if ssao_att.half_res { 1.0 } else { 0.0 },
             ],
         };
         queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&ssao_u));

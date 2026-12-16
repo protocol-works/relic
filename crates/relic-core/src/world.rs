@@ -47,8 +47,8 @@ pub use primitives::{
 pub use query::AnchorProjection;
 use query::{
     apply_morph_weights_update, is_mesh_entry_opaque, is_node_or_descendant,
-    pierces_local_aabb_closer, pierces_local_aabb_within, push_geometry_collider,
-    raycast_geometry_entry, raycast_morphed_mesh_entry,
+    pierces_local_aabb_within, push_geometry_collider, raycast_geometry_entry_within,
+    raycast_morphed_mesh_entry,
 };
 pub use vat::{VatMesh, VatMeshEntry, VatSource};
 
@@ -80,7 +80,7 @@ pub struct Scene {
     /// Bumped whenever line or point data may have changed: see [`Self::primitives_revision`].
     primitives_revision: u64,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
-    pub(crate) node_to_key: HashMap<NodeId, Key3d>,
+    pub(crate) node_to_key: Vec<Option<Key3d>>,
     pub(crate) node_attachments: Vec<Option<NodeAttachment>>,
     /// **Linear** RGB background clear color.
     pub background: [f32; 3],
@@ -139,7 +139,7 @@ impl Scene {
             removed_morph_epoch: 0,
             primitives_revision: 0,
             key_to_node: HashMap::new(),
-            node_to_key: HashMap::new(),
+            node_to_key: Vec::new(),
             node_attachments: Vec::new(),
             background: srgb_to_linear(hex_rgb(0x07080b)),
             ambient_light: AmbientLight::default(),
@@ -960,7 +960,16 @@ impl Scene {
     /// morphed meshes, and deformed [`SkinnedMesh`]es test their local/world [`crate::Aabb`] in
     /// `O(1)` first before running Möller–Trumbore triangle intersection.
     pub fn pick(&self, ray: &Ray) -> Option<RayHit<NodeId>> {
-        if ray.dir.length_squared() < 1e-12 {
+        self.pick_within(ray, f32::INFINITY)
+    }
+
+    /// Raycasts every visible, pickable object in the scene up to `max_distance` and returns the
+    /// nearest exact [`RayHit`].
+    ///
+    /// Meshes whose bounding-box entry distance exceeds `max_distance` (or the closest hit found
+    /// so far) are skipped without running triangle or BVH intersection.
+    pub fn pick_within(&self, ray: &Ray, max_distance: f32) -> Option<RayHit<NodeId>> {
+        if ray.dir.length_squared() < 1e-12 || max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
         let worlds = self.graph.world_matrices_slice();
@@ -975,19 +984,15 @@ impl Scene {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             let double_sided = entry.is_double_sided();
+            let limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
             let candidate = if entry.has_active_morphs() {
-                raycast_morphed_mesh_entry(
-                    entry,
-                    world,
-                    double_sided,
-                    ray,
-                    best.map_or(f32::INFINITY, |bh| bh.distance),
-                )
+                raycast_morphed_mesh_entry(entry, world, double_sided, ray, limit)
             } else {
-                raycast_geometry_entry(&entry.geometry, world, double_sided, ray, best.as_ref())
+                raycast_geometry_entry_within(&entry.geometry, world, double_sided, ray, limit)
             };
 
             if let Some((distance, normal, uv, face_index)) = candidate
+                && distance <= max_distance
                 && best.is_none_or(|bh| distance < bh.distance)
             {
                 best = Some(RayHit {
@@ -1014,13 +1019,15 @@ impl Scene {
             let Some((_, geometry)) = lod.select_level(ray.origin, world_pos) else {
                 continue;
             };
-            if let Some((distance, normal, uv, face_index)) = raycast_geometry_entry(
+            let limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
+            if let Some((distance, normal, uv, face_index)) = raycast_geometry_entry_within(
                 geometry,
                 world,
                 lod.material.double_sided,
                 ray,
-                best.as_ref(),
-            ) && best.is_none_or(|bh| distance < bh.distance)
+                limit,
+            ) && distance <= max_distance
+                && best.is_none_or(|bh| distance < bh.distance)
             {
                 best = Some(RayHit {
                     tag: lod.node,
@@ -1038,14 +1045,15 @@ impl Scene {
             if !skinned.pickable || !self.graph.world_visible(skinned.node) {
                 continue;
             }
-            let max_dist = best.map_or(f32::INFINITY, |bh| bh.distance);
+            let limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
             if let Some((distance, normal, uv, face_index)) = skinned.raycast_deformed_world(
                 worlds,
                 ray,
                 skinned.material.double_sided,
-                max_dist,
+                limit,
                 true,
-            ) && best.is_none_or(|bh| distance < bh.distance)
+            ) && distance <= max_distance
+                && best.is_none_or(|bh| distance < bh.distance)
             {
                 best = Some(RayHit {
                     tag: skinned.node,
@@ -1068,7 +1076,8 @@ impl Scene {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             let local_aabb = vat.local_bounds();
-            if !pierces_local_aabb_closer(ray, &local_aabb, world, best.as_ref()) {
+            let limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
+            if !pierces_local_aabb_within(ray, &local_aabb, world, limit) {
                 continue;
             }
             let Some(deformed) = vat.decoded_control_mesh(&self.textures) else {
@@ -1076,6 +1085,7 @@ impl Scene {
             };
             if let Some(hit) =
                 deformed.raycast_world_with_aabb(ray, &local_aabb, world, vat.is_double_sided())
+                && hit.distance <= max_distance
                 && best.is_none_or(|bh| hit.distance < bh.distance)
             {
                 best = Some(RayHit {
@@ -1108,6 +1118,7 @@ impl Scene {
                 radius,
             };
             if let Some((distance, normal, uv, face_index)) = shape.raycast_hit(ray)
+                && distance <= max_distance
                 && best.is_none_or(|bh| distance < bh.distance)
             {
                 best = Some(RayHit {
@@ -1122,8 +1133,8 @@ impl Scene {
             }
         }
 
-        self.pick_instanced(ray, &mut best);
-        self.pick_batched(ray, &mut best);
+        self.pick_instanced(ray, max_distance, &mut best);
+        self.pick_batched(ray, max_distance, &mut best);
         best
     }
 
@@ -1306,7 +1317,7 @@ impl Scene {
                 raycast_morphed_mesh_entry(entry, world, double_sided, &ray, cutoff)
                     .map(|(d, ..)| d)
             } else {
-                raycast_geometry_entry(&entry.geometry, world, double_sided, &ray, None)
+                raycast_geometry_entry_within(&entry.geometry, world, double_sided, &ray, cutoff)
                     .map(|(d, ..)| d)
             };
             if hit_dist.is_some_and(|d| d >= 0.0 && d < cutoff) {
@@ -1333,8 +1344,14 @@ impl Scene {
             let Some((_, geometry)) = lod.select_level(ray.origin, world_pos) else {
                 continue;
             };
-            if raycast_geometry_entry(geometry, world, lod.material.double_sided, &ray, None)
-                .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
+            if raycast_geometry_entry_within(
+                geometry,
+                world,
+                lod.material.double_sided,
+                &ray,
+                cutoff,
+            )
+            .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
             {
                 return true;
             }

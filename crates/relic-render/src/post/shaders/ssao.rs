@@ -104,8 +104,12 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let d_c = load_depth(px);
 
     // The depth the blur weighs this texel by: that of the scene pixel under the texel centre.
-    // This target is half the scene's size, rounded up.
-    let ao_dims = max((vec2<i32>(u.viewport.xy) + vec2<i32>(1)) / 2, vec2<i32>(1));
+    // When `half_res` is set (`u.params.w > 0.5`), this target is half the scene's size, rounded up.
+    let ao_dims = select(
+        max(vec2<i32>(u.viewport.xy), vec2<i32>(1)),
+        max((vec2<i32>(u.viewport.xy) + vec2<i32>(1)) / 2, vec2<i32>(1)),
+        u.params.w > 0.5,
+    );
     let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * (vec2<f32>(1.0) / vec2<f32>(ao_dims));
     let blur_px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
     var d_blur = d_c;
@@ -627,7 +631,12 @@ fn fs_compare(in: FsOut) -> @location(0) vec4<f32> {
                 PostProcessConfig::default()
                     .without_bloom()
                     .without_fxaa()
-                    .with_ssao(SsaoConfig::default().with_radius(0.65).with_intensity(1.8)),
+                    .with_ssao(
+                        SsaoConfig::default()
+                            .with_radius(0.65)
+                            .with_intensity(1.8)
+                            .with_half_res(true),
+                    ),
             );
             let mut boxes = InstancedMeshPass::boxes(&gpu.device, composer.hdr_formats(), 4);
             boxes.upload_lit(

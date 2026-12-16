@@ -24,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scratch buffers (zero per-frame allocations after warmup) while preserving shadow casting and
   offscreen views.
 
+### Performance — Shadow Frustum Culling, Half-Res Bilateral SSAO & Fast Raycast/Key Lookup
+
+- Directional and CSM shadow-slot frustum culling now uses `Frustum::without_near_plane()` (culling
+  against the 4 side planes + far plane so upstream casters behind the near plane still cast shadows
+  into the view), while spot- and point-light shadow slots cull against all 6 planes.
+- `SsaoConfig::half_res` (`SsaoConfig::with_half_res(bool)`, default `false`) opts into half-res
+  SSAO hemisphere sampling and separable `5+5` bilateral blur with a depth-aware `2×2` bilateral
+  upsample during the tone-mapping composite.
+- `Scene::pick_within(&ray, max_distance)` prunes meshes, LODs, skinned/VAT meshes, sprites,
+  instanced meshes, and batched meshes beyond `max_distance` and tightens `best_t` as hits are
+  found; `Scene::node_to_key` now uses dense `Vec<Option<Key3d>>` storage indexed by `NodeId`.
+
 ### Added — Projected Spotlight Gobos, Decoupled Studio Fill & Material Wetness
 
 - `SpotLight::gobo` (`SpotLight::with_gobo`, `SpotLight::without_gobo`, `SpotLight::projection_matrix`,

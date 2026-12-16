@@ -98,6 +98,18 @@ impl Frustum {
         Self::from_view_proj(camera.unclipped_view_proj())
     }
 
+    /// Returns a copy of this frustum with the near plane disabled, testing only the 4 side planes
+    /// (`LEFT`, `RIGHT`, `BOTTOM`, `TOP`) and the `FAR` plane.
+    ///
+    /// Used for directional and CSM shadow-map frusta so casters upstream of the cascade near plane
+    /// still cast shadows into the view.
+    #[inline]
+    #[must_use]
+    pub const fn without_near_plane(mut self) -> Self {
+        self.planes[Self::NEAR] = FrustumPlane::new(Vec3::ZERO, 1.0);
+        self
+    }
+
     /// Returns `true` when `p` lies inside or on the boundary of all 6 frustum planes.
     #[inline]
     pub fn contains_point(&self, p: Vec3) -> bool {
@@ -349,5 +361,31 @@ mod tests {
             Frustum::from_camera(&mirrored),
             Frustum::from_camera(&mirrored.with_clip_plane(None)),
         );
+    }
+
+    #[test]
+    fn without_near_plane_keeps_behind_near_and_culls_sides_and_far() {
+        let ortho_cam = crate::camera::Camera::orthographic(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            10.0,
+            1.0,
+            2.0,
+            20.0,
+        );
+        let full = Frustum::from_camera(&ortho_cam);
+        let open_near = full.without_near_plane();
+
+        // Upstream behind the orthographic near plane (eye at z=5 looking toward -Z, near=2 => z=3).
+        let behind_near = Aabb::from_center_half(Vec3::new(0.0, 0.0, 50.0), Vec3::splat(0.5));
+        assert!(!full.intersects_aabb(&behind_near));
+        assert!(open_near.intersects_aabb(&behind_near));
+
+        // Still culls outside the 4 side planes and beyond the far plane (z < -15).
+        let outside_side = Aabb::from_center_half(Vec3::new(100.0, 0.0, 0.0), Vec3::splat(0.5));
+        let beyond_far = Aabb::from_center_half(Vec3::new(0.0, 0.0, -30.0), Vec3::splat(0.5));
+        assert!(!open_near.intersects_aabb(&outside_side));
+        assert!(!open_near.intersects_aabb(&beyond_far));
     }
 }

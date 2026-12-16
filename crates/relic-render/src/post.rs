@@ -69,10 +69,9 @@ pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, 
 pub(crate) use taa_velocity::TaaPrevInstance;
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
-use composite::CompositeUniforms;
-use film::FILM_WGSL;
+use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
-use shaders::{BLOOM_WGSL, COMPOSITE_WGSL, FXAA_WGSL};
+use shaders::{BLOOM_WGSL, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
@@ -236,10 +235,8 @@ pub struct EffectComposer {
     bloom_wide_prefilter_pipeline: OnceLock<wgpu::RenderPipeline>,
     bloom_down_ubos: [wgpu::Buffer; MAX_BLOOM_MIPS],
     bloom_up_ubos: [wgpu::Buffer; MAX_BLOOM_MIPS],
-    composite_shader: wgpu::ShaderModule,
-    composite_bgl: wgpu::BindGroupLayout,
-    composite_pl: wgpu::PipelineLayout,
-    composite_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    composite_1x: Option<CompositePipelines>,
+    composite_msaa: Option<CompositePipelines>,
     composite_uniform_buf: wgpu::Buffer,
     fxaa_shader: wgpu::ShaderModule,
     fxaa_bgl: wgpu::BindGroupLayout,
@@ -378,35 +375,25 @@ impl EffectComposer {
             })
         });
 
-        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-composite-shader"),
-            source: wgpu::ShaderSource::Wgsl(format!("{FILM_WGSL}{COMPOSITE_WGSL}").into()),
-        });
-        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-composite-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_texture_entry(2),
-                sampled_texture_entry(3),
-                sampled_texture_entry(4),
-            ],
-        });
-        let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-composite-pl"),
-            bind_group_layouts: &[Some(&composite_bgl)],
-            immediate_size: 0,
-        });
         let composite_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-composite-ub"),
             contents: bytemuck::bytes_of(&CompositeUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let multisampled = hdr_target.samples() > 1;
+        let (composite_1x, composite_msaa) = if multisampled {
+            (None, Some(CompositePipelines::new(device, true)))
+        } else {
+            (Some(CompositePipelines::new(device, false)), None)
+        };
+        let initial_composite_bgl = if multisampled {
+            &composite_msaa
+                .as_ref()
+                .unwrap_or_else(|| unreachable!())
+                .bgl
+        } else {
+            &composite_1x.as_ref().unwrap_or_else(|| unreachable!()).bgl
+        };
 
         let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-fxaa-shader"),
@@ -436,19 +423,6 @@ impl EffectComposer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let mut composite_pipelines = HashMap::new();
-        composite_pipelines.insert(
-            FXAA_INTERMEDIATE_FORMAT,
-            create_fullscreen_pipeline(
-                device,
-                "relic-composite-pipeline",
-                &composite_pl,
-                &composite_shader,
-                "fs_composite",
-                FXAA_INTERMEDIATE_FORMAT,
-                None,
-            ),
-        );
         let mut fxaa_pipelines = HashMap::new();
         fxaa_pipelines.insert(
             FXAA_INTERMEDIATE_FORMAT,
@@ -473,14 +447,17 @@ impl EffectComposer {
             create_2d_attachment(device, "relic-post-dummy-ao", 1, 1, AO_COLOR_FORMAT);
         let (dummy_bloom_tex, dummy_bloom_view) =
             create_2d_attachment(device, "relic-post-dummy-bloom", 1, 1, HDR_COLOR_FORMAT);
+        let hdr_depth = hdr_target.depth_view().unwrap_or_else(|| unreachable!());
         let composite_bg = Self::build_composite_bg(
             device,
-            &composite_bgl,
+            initial_composite_bgl,
             &composite_uniform_buf,
             &linear_sampler,
             hdr_target.resolve_view(),
             &dummy_ao_view,
             &dummy_bloom_view,
+            &dummy_ao_view,
+            hdr_depth,
         );
         let attachments = PostAttachments {
             _dummy_ao_tex: dummy_ao_tex,
@@ -513,10 +490,8 @@ impl EffectComposer {
             bloom_wide_prefilter_pipeline: OnceLock::new(),
             bloom_down_ubos,
             bloom_up_ubos,
-            composite_shader,
-            composite_bgl,
-            composite_pl,
-            composite_pipelines,
+            composite_1x,
+            composite_msaa,
             composite_uniform_buf,
             fxaa_shader,
             fxaa_bgl,
@@ -533,6 +508,7 @@ impl EffectComposer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_composite_bg(
         device: &wgpu::Device,
         composite_bgl: &wgpu::BindGroupLayout,
@@ -541,6 +517,8 @@ impl EffectComposer {
         hdr_view: &wgpu::TextureView,
         ao_view: &wgpu::TextureView,
         bloom_view: &wgpu::TextureView,
+        ao_depth_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-composite-bg"),
@@ -565,6 +543,14 @@ impl EffectComposer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(bloom_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(ao_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
                 },
             ],
         })
@@ -684,29 +670,69 @@ impl EffectComposer {
         });
     }
 
+    fn active_composite_pipelines_mut(&mut self, device: &wgpu::Device) -> &mut CompositePipelines {
+        if self.hdr_target.samples() > 1 {
+            self.composite_msaa
+                .get_or_insert_with(|| CompositePipelines::new(device, true))
+        } else {
+            self.composite_1x
+                .get_or_insert_with(|| CompositePipelines::new(device, false))
+        }
+    }
+
     fn ensure_composite_bg(&mut self, device: &wgpu::Device) {
         if !self.attachments.composite_bg_dirty {
             return;
         }
+        let multisampled = self.hdr_target.samples() > 1;
+        if multisampled && self.composite_msaa.is_none() {
+            self.composite_msaa = Some(CompositePipelines::new(device, true));
+        } else if !multisampled && self.composite_1x.is_none() {
+            self.composite_1x = Some(CompositePipelines::new(device, false));
+        }
+        let composite_bgl = if multisampled {
+            &self
+                .composite_msaa
+                .as_ref()
+                .unwrap_or_else(|| unreachable!())
+                .bgl
+        } else {
+            &self
+                .composite_1x
+                .as_ref()
+                .unwrap_or_else(|| unreachable!())
+                .bgl
+        };
         let ao_view = self
             .attachments
             .ssao
             .as_ref()
             .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_blur_view);
+        let ao_depth_view = self
+            .attachments
+            .ssao
+            .as_ref()
+            .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_raw_view);
         let bloom_view = self
             .attachments
             .bloom
             .as_ref()
             .and_then(|b| b.bloom_mips.first())
             .map_or(&self.attachments.dummy_bloom_view, |m| &m.view);
+        let hdr_depth = self
+            .hdr_target
+            .depth_view()
+            .unwrap_or_else(|| unreachable!());
         self.attachments.composite_bg = Self::build_composite_bg(
             device,
-            &self.composite_bgl,
+            composite_bgl,
             &self.composite_uniform_buf,
             &self.linear_sampler,
             self.scene_color_view(),
             ao_view,
             bloom_view,
+            ao_depth_view,
+            hdr_depth,
         );
         self.attachments.composite_bg_dirty = false;
     }
@@ -933,22 +959,6 @@ impl EffectComposer {
         }))
     }
 
-    fn ensure_composite_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.composite_pipelines.contains_key(&format) {
-            return;
-        }
-        let pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-composite-pipeline",
-            &self.composite_pl,
-            &self.composite_shader,
-            "fs_composite",
-            format,
-            None,
-        );
-        self.composite_pipelines.insert(format, pipeline);
-    }
-
     fn ensure_fxaa_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.fxaa_pipelines.contains_key(&format) {
             return;
@@ -1153,21 +1163,35 @@ impl EffectComposer {
         } else {
             dst_format
         };
-        self.ensure_composite_pipeline(device, composite_dst_format);
-
         let bloom_gain = self.attachments.bloom.as_ref().map_or(1.0, |b| {
             bloom::skipped_level_weights(self.config.bloom.radius.clamp(0.05, 1.5), b.skipped).1
         });
-        let comp_u = CompositeUniforms::new(
-            &self.config,
-            run_ssao && !self.lazy.ao_folded,
-            run_bloom,
-            run_ldr,
-        )
-        .with_bloom_gain(bloom_gain);
+        let apply_ao = run_ssao && !self.lazy.ao_folded;
+        let bilateral_ao = apply_ao && self.config.ssao.half_res;
+        let comp_u = CompositeUniforms::new(&self.config, apply_ao, run_bloom, run_ldr)
+            .with_bloom_gain(bloom_gain)
+            .with_bilateral_ao(
+                bilateral_ao,
+                camera.proj_matrix().inverse(),
+                self.config.ssao.radius,
+                hdr_w,
+                hdr_h,
+            );
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
-        if let Some(comp_pipeline) = self.composite_pipelines.get(&composite_dst_format) {
+        let _ = self
+            .active_composite_pipelines_mut(device)
+            .pipeline_for(device, composite_dst_format);
+        let comp_pipeline = if self.hdr_target.samples() > 1 {
+            self.composite_msaa
+                .as_ref()
+                .and_then(|c| c.get(composite_dst_format))
+        } else {
+            self.composite_1x
+                .as_ref()
+                .and_then(|c| c.get(composite_dst_format))
+        };
+        if let Some(comp_pipeline) = comp_pipeline {
             let stage3_view = if run_ldr && let Some(fxaa_att) = &self.attachments.fxaa {
                 &fxaa_att.fxaa_ldr_view
             } else {

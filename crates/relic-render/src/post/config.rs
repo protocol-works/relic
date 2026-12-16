@@ -48,6 +48,10 @@ pub struct SsaoConfig {
     pub bias: f32,
     /// Ambient occlusion contrast multiplier (default `1.15`).
     pub intensity: f32,
+    /// Whether SSAO sampling and separable bilateral blur run at half resolution
+    /// (`width/2 × height/2`) with a bilateral depth-aware `2×2` upsample during composite
+    /// (default `false` = full resolution).
+    pub half_res: bool,
 }
 
 impl Default for SsaoConfig {
@@ -57,6 +61,7 @@ impl Default for SsaoConfig {
             radius: 0.55,
             bias: 0.025,
             intensity: 1.15,
+            half_res: false,
         }
     }
 }
@@ -71,6 +76,7 @@ impl SsaoConfig {
             radius: 0.55,
             bias: 0.025,
             intensity: 1.15,
+            half_res: false,
         }
     }
 
@@ -103,6 +109,15 @@ impl SsaoConfig {
     #[must_use]
     pub const fn with_intensity(mut self, intensity: f32) -> Self {
         self.intensity = intensity;
+        self
+    }
+
+    /// Runs SSAO hemisphere sampling and separable bilateral blur at half resolution
+    /// (`width/2 × height/2`) with a bilateral depth-aware `2×2` upsample during composite.
+    #[inline]
+    #[must_use]
+    pub const fn with_half_res(mut self, half_res: bool) -> Self {
+        self.half_res = half_res;
         self
     }
 }
@@ -348,6 +363,7 @@ impl PostProcessConfig {
                 radius: 0.55,
                 bias: 0.025,
                 intensity: 1.15,
+                half_res: false,
             },
             bloom: BloomConfig {
                 enabled: true,

@@ -26,10 +26,13 @@ pub(crate) fn bench_temporal_upscaling(
     gpu_timings: bool,
 ) -> Result<(), Box<dyn Error>> {
     let taa = pbr_bench_postfx().with_taa(TaaConfig::new());
+    let mut taa_half_ssao = taa;
+    taa_half_ssao.ssao = taa_half_ssao.ssao.with_half_res(true);
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
     for (label, post, scale) in [
         ("native 2560x1440 TAA            ", taa, 1.0),
+        ("native 2560x1440 TAA (half SSAO)", taa_half_ssao, 1.0),
         ("67% TAA upscaling (1715x965)    ", upscaled, 0.67),
         ("50% TAA upscaling (1280x720)    ", upscaled, 0.5),
         ("50% TAA + bilinear stretch      ", taa, 0.5),

@@ -160,6 +160,21 @@ impl Scene {
         }
     }
 
+    #[inline]
+    fn set_node_key(&mut self, id: NodeId, key: Option<Key3d>) -> Option<Key3d> {
+        let idx = id.index();
+        if idx >= self.node_to_key.len() {
+            key.as_ref()?;
+            self.node_to_key.resize(idx + 1, None);
+        }
+        std::mem::replace(&mut self.node_to_key[idx], key)
+    }
+
+    #[inline]
+    fn take_node_key(&mut self, id: NodeId) -> Option<Key3d> {
+        self.node_to_key.get_mut(id.index()).and_then(Option::take)
+    }
+
     pub(crate) fn remove_single_node_inner(&mut self, id: NodeId) -> bool {
         if !self.graph.is_live(id) {
             return false;
@@ -169,7 +184,7 @@ impl Scene {
         let _ = self.remove_outlined_node(id);
         self.offscreen.reflectors.retain(|r| r.node != id);
         self.offscreen.waters.retain(|w| w.node != id);
-        if let Some(key) = self.node_to_key.remove(&id)
+        if let Some(key) = self.take_node_key(id)
             && self.key_to_node.get(&key) == Some(&id)
         {
             self.key_to_node.remove(&key);
@@ -329,9 +344,9 @@ impl Scene {
         if let Some(prev_node) = self.key_to_node.insert(key.clone(), node)
             && prev_node != node
         {
-            self.node_to_key.remove(&prev_node);
+            let _ = self.take_node_key(prev_node);
         }
-        if let Some(prev_key) = self.node_to_key.insert(node, key.clone())
+        if let Some(prev_key) = self.set_node_key(node, Some(key.clone()))
             && prev_key != key
         {
             self.key_to_node.remove(&prev_key);
@@ -349,7 +364,10 @@ impl Scene {
     /// Looks up the [`Key3d`] bound to `node` in `O(1)`.
     #[inline]
     pub fn key_of(&self, node: NodeId) -> Option<&Key3d> {
-        self.node_to_key.get(&node)
+        if !self.graph.is_live(node) {
+            return None;
+        }
+        self.node_to_key.get(node.index()).and_then(Option::as_ref)
     }
 
     /// Number of keyed nodes currently indexed in this scene.
@@ -364,7 +382,7 @@ impl Scene {
         let mut chain = Vec::new();
         let mut cur = Some(node);
         while let Some(nid) = cur {
-            if let Some(k) = self.node_to_key.get(&nid) {
+            if let Some(k) = self.key_of(nid) {
                 chain.push(k.clone());
             }
             cur = self.graph.node(nid).and_then(|n| n.parent);
@@ -435,7 +453,7 @@ impl Scene {
             None => self.graph.add_root(label, initial_transform),
         };
         self.key_to_node.insert(key.clone(), created);
-        self.node_to_key.insert(created, key);
+        let _ = self.set_node_key(created, Some(key));
         (created, true)
     }
 

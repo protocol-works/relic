@@ -328,6 +328,22 @@ fn fs_bloom_upsample(in: FsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(super) const COMPOSITE_DEPTH_1X_DECL: &str = r#"
+@group(0) @binding(6) var depth_tex: texture_depth_2d;
+
+fn load_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, px, 0);
+}
+"#;
+
+pub(super) const COMPOSITE_DEPTH_MSAA_DECL: &str = r#"
+@group(0) @binding(6) var depth_tex: texture_depth_multisampled_2d;
+
+fn load_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, px, 0);
+}
+"#;
+
 pub(super) const COMPOSITE_WGSL: &str = r#"
 struct FsOut {
     @builtin(position) position: vec4<f32>,
@@ -350,6 +366,8 @@ struct CompositeUniforms {
     vignette: vec4<f32>,
     grain: vec4<f32>,
     seed: vec4<u32>,
+    depth_proj: vec4<f32>,
+    viewport: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
@@ -357,6 +375,52 @@ struct CompositeUniforms {
 @group(0) @binding(2) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(3) var ao_tex: texture_2d<f32>;
 @group(0) @binding(4) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(5) var ao_depth_tex: texture_2d<f32>;
+
+fn unpack_ao_depth(texel: vec4<f32>) -> f32 {
+    let channels = vec3<u32>(texel.gba * 255.0 + vec3<f32>(0.5));
+    return f32((channels.x << 16u) | (channels.y << 8u) | channels.z) / 16777216.0;
+}
+
+fn composite_view_z(depth: f32) -> f32 {
+    let vz = depth * u.depth_proj.x + u.depth_proj.y;
+    let vw = depth * u.depth_proj.z + u.depth_proj.w;
+    return vz / max(vw, 1e-6);
+}
+
+fn bilateral_upsample_ao(uv: vec2<f32>, fallback_ao: f32) -> f32 {
+    let full_dims = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+    let px = clamp(vec2<i32>(uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+    let d_full = load_depth(px);
+    if d_full >= 0.99999 {
+        return 1.0;
+    }
+    let z_full = composite_view_z(d_full);
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
+    let max_ao = ao_dims - vec2<i32>(1);
+    let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(f));
+    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+    let inv_sigma = u.mode.w;
+
+    var sum_ao = 0.0;
+    var sum_w = 0.0;
+    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
+        let wy = select(1.0 - frac.y, frac.y, oy == 1);
+        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
+            let wx = select(1.0 - frac.x, frac.x, ox == 1);
+            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+            let d_ao = unpack_ao_depth(textureLoad(ao_depth_tex, p, 0));
+            if d_ao < 0.99999 {
+                let z_ao = composite_view_z(d_ao);
+                let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma);
+                sum_ao += textureLoad(ao_tex, p, 0).r * w;
+                sum_w += w;
+            }
+        }
+    }
+    return select(fallback_ao, sum_ao / sum_w, sum_w > 1e-5);
+}
 
 // Stephen Hill's RRT + ODT fitted ACES Filmic curve (explicit row dot products preserve D65 white).
 fn tonemap_aces(c: vec3<f32>) -> vec3<f32> {
@@ -423,10 +487,11 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
 
     var hdr = max(hdr_sample.rgb, vec3<f32>(0.0));
     if u.params.z > 0.5 {
+        let ao_val = select(ao_sample, bilateral_upsample_ao(in.uv, ao_sample), u.mode.z > 0.5);
         // Shield self-luminous / blazing HDR emissive pixels from ambient occlusion darkening.
         let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
         let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
-        hdr = hdr * mix(ao_sample, 1.0, shield);
+        hdr = hdr * mix(ao_val, 1.0, shield);
     }
     if u.params.w > 0.5 {
         hdr = hdr + max(bloom_sample, vec3<f32>(0.0)) * max(u.params.y, 0.0);
