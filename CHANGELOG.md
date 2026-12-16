@@ -24,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero-LUT Mikkelsen 3-tap triangle/hex-grid stochastic UV sampling with rotated `textureSampleGrad`
   derivatives and tangent-space normal counter-rotation (zero cost when disabled).
 
+### Added — Visibility-Bitmask Screen-Space Indirect Lighting (VBGI)
+
+- `SsaoConfig::vbgi` (`SsaoConfig::with_vbgi`, `SsaoConfig::gi_intensity` /
+  `with_gi_intensity`, `SsaoConfig::gi_thickness` / `with_gi_thickness`,
+  `EffectComposer::has_vbgi_attachments`, `EffectComposer::has_vbgi_pipelines`, default `false`)
+  upgrades SSAO to Visibility-Bitmask Screen-Space Indirect Lighting (Therrien et al. 2023) using
+  32-bit `u32` cosine-weighted sector bitmasks across IGN-rotated slices for thin-geometry-accurate
+  ambient occlusion, 4-octant popcount bent-normal alignment, 1-bounce colored diffuse global
+  illumination, and separable `7+7` depth/normal-aware cross-bilateral denoising + upsampling across
+  both direct tone-map compositing and HDR occlusion folding (`ContactShadowConfig` / `TaaConfig`),
+  requiring only `wgpu::Features::empty()`.
+
 ### Added — Opt-in Temporally Filtered Froxel Volumetric Fog (`--features compute`)
 
 - `FroxelFogConfig` (`PostProcessConfig::froxel_fog: Option<FroxelFogConfig>`,

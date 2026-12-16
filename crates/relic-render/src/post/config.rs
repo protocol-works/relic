@@ -59,6 +59,17 @@ pub struct SsaoConfig {
     /// cubic multi-bounce polynomial so corners retain surface chroma instead of turning grey
     /// (default `true`).
     pub multi_bounce: bool,
+    /// Upgrades SSAO to Visibility-Bitmask Screen-Space Indirect Lighting (Therrien et al. 2023),
+    /// computing thin-geometry-accurate 32-bit sector ambient occlusion, bent normals, and
+    /// 1-bounce colored diffuse global illumination (default `false` = classic SSAO unchanged).
+    pub vbgi: bool,
+    /// Linear radiance multiplier for 1-bounce indirect diffuse bounce when [`Self::vbgi`] is
+    /// enabled (default `1.0`).
+    pub gi_intensity: f32,
+    /// Assumed world-space depth thickness of screen-space occluders when [`Self::vbgi`] is
+    /// enabled, preventing thin railings and foliage from over-darkening surfaces behind them
+    /// (default `0.35`).
+    pub gi_thickness: f32,
 }
 
 impl Default for SsaoConfig {
@@ -70,6 +81,9 @@ impl Default for SsaoConfig {
             intensity: 1.15,
             half_res: false,
             multi_bounce: true,
+            vbgi: false,
+            gi_intensity: 1.0,
+            gi_thickness: 0.35,
         }
     }
 }
@@ -86,6 +100,9 @@ impl SsaoConfig {
             intensity: 1.15,
             half_res: false,
             multi_bounce: true,
+            vbgi: false,
+            gi_intensity: 1.0,
+            gi_thickness: 0.35,
         }
     }
 
@@ -136,6 +153,55 @@ impl SsaoConfig {
     pub const fn with_multi_bounce(mut self, multi_bounce: bool) -> Self {
         self.multi_bounce = multi_bounce;
         self
+    }
+
+    /// Enables or disables Visibility-Bitmask Screen-Space Indirect Lighting (VBGI: 32-bit
+    /// sector bitmask AO + bent normals + 1-bounce colored diffuse GI).
+    #[inline]
+    #[must_use]
+    pub const fn with_vbgi(mut self, vbgi: bool) -> Self {
+        self.vbgi = vbgi;
+        self
+    }
+
+    /// Sets the 1-bounce indirect diffuse GI radiance multiplier used when [`Self::vbgi`] is
+    /// enabled (clamped to `>= 0.0` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_gi_intensity(mut self, gi_intensity: f32) -> Self {
+        self.gi_intensity = gi_intensity;
+        self
+    }
+
+    /// Sets the assumed world-space occluder depth thickness used by [`Self::vbgi`] so thin
+    /// geometry only occludes its true angular sector (clamped to `>= 0.005` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_gi_thickness(mut self, gi_thickness: f32) -> Self {
+        self.gi_thickness = gi_thickness;
+        self
+    }
+
+    /// Whether the classic depth-only SSAO stage should execute this frame.
+    #[inline]
+    pub(crate) const fn ssao_only_active(&self) -> bool {
+        self.enabled && !self.vbgi && self.intensity > 0.0
+    }
+
+    /// Whether the Visibility-Bitmask SSGI (VBGI) stage should execute this frame.
+    #[inline]
+    pub(crate) const fn vbgi_active(&self) -> bool {
+        self.enabled && self.vbgi && (self.intensity > 0.0 || self.gi_intensity > 0.0)
+    }
+
+    /// Whether either classic SSAO or VBGI executes this frame and reads scene depth.
+    #[inline]
+    pub(crate) const fn active(&self) -> bool {
+        if self.vbgi {
+            self.vbgi_active()
+        } else {
+            self.ssao_only_active()
+        }
     }
 }
 
@@ -386,6 +452,9 @@ impl PostProcessConfig {
                 intensity: 1.15,
                 half_res: false,
                 multi_bounce: true,
+                vbgi: false,
+                gi_intensity: 1.0,
+                gi_thickness: 0.35,
             },
             bloom: BloomConfig {
                 enabled: true,

@@ -264,7 +264,7 @@ impl EffectComposer {
     /// Frees the targets of every lazy stage the current config disables.
     pub(super) fn release_disabled_lazy_stages(&mut self) {
         let cfg = self.config;
-        let ssao = cfg.ssao.enabled && cfg.ssao.intensity > 0.0;
+        let ssao = cfg.ssao.active();
         let froxel_active = self.froxel_fog_active();
         let hdr_reader = cfg.ssr.active()
             || cfg.light_shafts.active()
@@ -408,16 +408,21 @@ impl EffectComposer {
         };
         let mut color = self.hdr_target.resolve_view().clone();
         if occlusion {
-            let ao = self
-                .attachments
-                .ssao
-                .as_ref()
-                .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_blur_view);
+            let (ao, ao_norm) = if let Some(v) = &self.attachments.vbgi {
+                (&v.gi_view, &v.norm_view)
+            } else if let Some(s) = &self.attachments.ssao {
+                (&s.ao_blur_view, &self.attachments.dummy_ao_view)
+            } else {
+                (
+                    &self.attachments.dummy_ao_view,
+                    &self.attachments.dummy_ao_view,
+                )
+            };
             color = self
                 .lazy
                 .occlusion
                 .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
-                .prepare(&cx, &color, ao);
+                .prepare(&cx, &color, ao, ao_norm);
         }
         if ssr
             && let Some(stage) = &mut self.lazy.ssr
@@ -510,7 +515,7 @@ impl EffectComposer {
                 &self.config.contact_shadows,
                 self.lazy.light_dir,
                 self.lazy.ao_folded,
-                self.config.ssao.multi_bounce,
+                &self.config.ssao,
             );
         }
         if mask & SSR_BIT != 0

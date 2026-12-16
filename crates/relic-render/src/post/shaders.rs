@@ -4,6 +4,7 @@
 #[cfg(feature = "compute")]
 mod froxel;
 mod ssao;
+mod vbgi;
 
 #[cfg(feature = "compute")]
 pub(super) use froxel::{
@@ -12,6 +13,10 @@ pub(super) use froxel::{
 pub(super) use ssao::{
     AO_RAW_FORMAT, MULTI_BOUNCE_AO_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
     SSAO_DEPTH_MSAA_DECL,
+};
+pub(super) use vbgi::{
+    VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORMALS_BODY_WGSL, VBGI_RECEIVER_WGSL, vbgi_blur_wgsl,
+    vbgi_raymarch_wgsl,
 };
 
 pub(super) const OUTLINE_MASK_INSTANCED_WGSL: &str = r#"
@@ -429,6 +434,76 @@ fn bilateral_upsample_ao(uv: vec2<f32>, fallback_ao: f32) -> f32 {
     return select(fallback_ao, sum_ao / sum_w, sum_w > 1e-5);
 }
 
+fn bilateral_upsample_vbgi(uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
+    let full_dims = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+    let px = clamp(vec2<i32>(uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+    let d_full = load_depth(px);
+    if d_full >= 0.99999 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let z_full = composite_view_z(d_full);
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    let max_ao = ao_dims - vec2<i32>(1);
+    let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(f));
+    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+    let inv_sigma = u.mode.w;
+
+    var best_dz = 1e9;
+    var n_ref = vec3<f32>(0.0, 0.0, 1.0);
+    var has_ref = false;
+    for (var ry: i32 = 0; ry <= 1; ry = ry + 1) {
+        for (var rx: i32 = 0; rx <= 1; rx = rx + 1) {
+            let rp = clamp(base + vec2<i32>(rx, ry), vec2<i32>(0), max_ao);
+            let rn_packed = textureLoad(ao_depth_tex, rp, 0);
+            if rn_packed.a > 0.5 {
+                let r_uv = (vec2<f32>(rp) + vec2<f32>(0.5)) * inv_ao_dims;
+                let r_px = clamp(vec2<i32>(r_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                let r_d = load_depth(r_px);
+                if r_d < 0.99999 {
+                    let dz = abs(composite_view_z(r_d) - z_full);
+                    if dz < best_dz {
+                        best_dz = dz;
+                        n_ref = normalize(rn_packed.rgb * 2.0 - vec3<f32>(1.0));
+                        has_ref = true;
+                    }
+                }
+            }
+        }
+    }
+
+    var sum_val = vec4<f32>(0.0);
+    var sum_w = 0.0;
+    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
+        let wy = select(1.0 - frac.y, frac.y, oy == 1);
+        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
+            let wx = select(1.0 - frac.x, frac.x, ox == 1);
+            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+            let n_packed = textureLoad(ao_depth_tex, p, 0);
+            if n_packed.a > 0.5 {
+                let p_uv = (vec2<f32>(p) + vec2<f32>(0.5)) * inv_ao_dims;
+                let p_px = clamp(vec2<i32>(p_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                let d_ao = load_depth(p_px);
+                if d_ao < 0.99999 {
+                    let z_ao = composite_view_z(d_ao);
+                    var w_norm = 1.0;
+                    if has_ref {
+                        let tap_n = normalize(n_packed.rgb * 2.0 - vec3<f32>(1.0));
+                        let nd = clamp(dot(tap_n, n_ref), 0.0, 1.0);
+                        let nd2 = nd * nd;
+                        w_norm = nd2 * nd2;
+                    }
+                    let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma) * w_norm;
+                    sum_val += textureLoad(ao_tex, p, 0) * w;
+                    sum_w += w;
+                }
+            }
+        }
+    }
+    return select(fallback, sum_val / sum_w, sum_w > 1e-5);
+}
+
 // Stephen Hill's RRT + ODT fitted ACES Filmic curve (explicit row dot products preserve D65 white).
 fn tonemap_aces(c: vec3<f32>) -> vec3<f32> {
     let ap1 = vec3<f32>(
@@ -511,21 +586,44 @@ fn tonemap_pbr_neutral(c: vec3<f32>) -> vec3<f32> {
 fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     // Unconditional texture sampling in uniform control flow.
     let hdr_sample = textureSample(hdr_tex, lin_sampler, in.uv);
-    let ao_sample = textureSample(ao_tex, lin_sampler, in.uv).r;
+    let ao_texel = textureSample(ao_tex, lin_sampler, in.uv);
     let bloom_sample = textureSample(bloom_tex, lin_sampler, in.uv).rgb;
 
     var hdr = max(hdr_sample.rgb, vec3<f32>(0.0));
     if u.params.z > 0.5 {
-        let ao_val = select(ao_sample, bilateral_upsample_ao(in.uv, ao_sample), u.mode.z > 0.5);
-        // Shield self-luminous / blazing HDR emissive pixels from ambient occlusion darkening.
-        let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
-        let ao_rgb = select(
-            vec3<f32>(ao_val),
-            multi_bounce_ao(ao_val, estimate_hdr_albedo(hdr)),
-            u.seed.y != 0u,
-        );
-        hdr = hdr * mix(ao_rgb, vec3<f32>(1.0), shield);
+        if u.seed.z != 0u {
+            let full_dims = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+            let px = clamp(vec2<i32>(in.uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+            if load_depth(px) < 0.99999 {
+                var vbgi_val = ao_texel;
+                if u.mode.z > 0.5 {
+                    vbgi_val = bilateral_upsample_vbgi(in.uv, ao_texel);
+                }
+                let ao_val = clamp(vbgi_val.a, 0.0, 1.0);
+                let gi_rgb = max(vbgi_val.rgb, vec3<f32>(0.0));
+                let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
+                let ao_rgb = select(
+                    vec3<f32>(ao_val),
+                    multi_bounce_ao(ao_val, estimate_hdr_albedo(hdr)),
+                    u.seed.y != 0u,
+                );
+                let bounce = vbgi_receiver_albedo(hdr) * gi_rgb * max(u.grain.z, 0.0);
+                hdr = hdr * mix(ao_rgb, vec3<f32>(1.0), shield) + bounce;
+            }
+        } else {
+            let ao_sample = ao_texel.r;
+            let ao_val = select(ao_sample, bilateral_upsample_ao(in.uv, ao_sample), u.mode.z > 0.5);
+            // Shield self-luminous / blazing HDR emissive pixels from ambient occlusion darkening.
+            let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
+            let ao_rgb = select(
+                vec3<f32>(ao_val),
+                multi_bounce_ao(ao_val, estimate_hdr_albedo(hdr)),
+                u.seed.y != 0u,
+            );
+            hdr = hdr * mix(ao_rgb, vec3<f32>(1.0), shield);
+        }
     }
     if u.params.w > 0.5 {
         hdr = hdr + max(bloom_sample, vec3<f32>(0.0)) * max(u.params.y, 0.0);

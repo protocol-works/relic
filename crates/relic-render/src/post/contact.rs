@@ -8,7 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use super::HDR_COLOR_FORMAT;
-use super::shaders::MULTI_BOUNCE_AO_WGSL;
+use super::config::SsaoConfig;
+use super::shaders::{MULTI_BOUNCE_AO_WGSL, VBGI_RECEIVER_WGSL};
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
     fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
@@ -126,8 +127,10 @@ pub(super) struct OcclusionUniforms {
     light_dir: [f32; 4],
     /// `[max_distance, thickness, intensity, ao_enabled]`.
     params: [f32; 4],
-    /// `[steps, multi_bounce_ao, 0.0, 0.0]`.
+    /// `[steps, multi_bounce_ao, vbgi_active, vbgi_gi_intensity]`.
     params2: [f32; 4],
+    /// `[vbgi_half_res, inv_depth_sigma, 0.0, 0.0]`.
+    params3: [f32; 4],
 }
 
 #[derive(Debug)]
@@ -162,6 +165,7 @@ impl OcclusionStage {
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
         ao: &wgpu::TextureView,
+        ao_norm: &wgpu::TextureView,
     ) -> wgpu::TextureView {
         if self.pipeline.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
             self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa));
@@ -191,6 +195,7 @@ impl OcclusionStage {
                     view_entry(2, color),
                     view_entry(3, ao),
                     sampler_bind(4, cx.sampler),
+                    view_entry(5, ao_norm),
                 ],
             }));
         }
@@ -198,7 +203,7 @@ impl OcclusionStage {
     }
 
     /// Records the occlusion pass. `light_dir_world` is the unit direction toward the key light;
-    /// `None` disables the contact raymarch while still folding ambient occlusion.
+    /// `None` disables the contact raymarch while still folding ambient occlusion / VBGI.
     pub(super) fn encode(
         &self,
         cx: &StageCx<'_>,
@@ -206,7 +211,7 @@ impl OcclusionStage {
         cfg: &ContactShadowConfig,
         light_dir_world: Option<Vec3>,
         ao_enabled: bool,
-        ao_multi_bounce: bool,
+        ssao: &SsaoConfig,
     ) {
         let (Some(pipe), Some(out), Some(bind_group)) =
             (&self.pipeline, &self.out, &self.bind_group)
@@ -223,6 +228,8 @@ impl OcclusionStage {
             })
             .filter(|d| cfg.active() && *d != Vec3::ZERO);
         let dir = light_view.unwrap_or(Vec3::Y);
+        let vbgi_on = ao_enabled && ssao.vbgi;
+        let inv_sigma = 1.0 / (ssao.radius.max(0.01) * 0.15).max(0.025);
         let uniforms = OcclusionUniforms {
             proj: proj.to_cols_array_2d(),
             inv_proj: proj.inverse().to_cols_array_2d(),
@@ -241,11 +248,21 @@ impl OcclusionStage {
             ],
             params2: [
                 cfg.steps.clamp(1, MAX_CONTACT_SHADOW_STEPS) as f32,
-                if ao_enabled && ao_multi_bounce {
+                if ao_enabled && ssao.multi_bounce {
                     1.0
                 } else {
                     0.0
                 },
+                if vbgi_on { 1.0 } else { 0.0 },
+                if vbgi_on {
+                    ssao.gi_intensity.max(0.0)
+                } else {
+                    0.0
+                },
+            ],
+            params3: [
+                if vbgi_on && ssao.half_res { 1.0 } else { 0.0 },
+                inv_sigma,
                 0.0,
                 0.0,
             ],
@@ -277,7 +294,7 @@ impl OcclusionStage {
     }
 
     fn build_pipeline(device: &wgpu::Device, msaa: bool) -> OcclusionPipeline {
-        let body = format!("{MULTI_BOUNCE_AO_WGSL}\n{OCCLUSION_BODY_WGSL}");
+        let body = format!("{MULTI_BOUNCE_AO_WGSL}\n{VBGI_RECEIVER_WGSL}\n{OCCLUSION_BODY_WGSL}");
         let shader = fullscreen_shader(device, "relic-occlusion-shader", Some(msaa), &body);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-occlusion-bgl"),
@@ -287,6 +304,7 @@ impl OcclusionStage {
                 sampled_texture_entry(2),
                 sampled_texture_entry(3),
                 sampler_entry(4),
+                sampled_texture_entry(5),
             ],
         });
         let pipeline = fullscreen_pipeline(
@@ -313,12 +331,14 @@ struct OcclusionUniforms {
     light_dir: vec4<f32>,
     params: vec4<f32>,
     params2: vec4<f32>,
+    params3: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: OcclusionUniforms;
 @group(0) @binding(2) var color_tex: texture_2d<f32>;
 @group(0) @binding(3) var ao_tex: texture_2d<f32>;
 @group(0) @binding(4) var lin_sampler: sampler;
+@group(0) @binding(5) var ao_norm_tex: texture_2d<f32>;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -409,32 +429,114 @@ fn contact_shadow(px: vec2<i32>, d_c: f32) -> f32 {
     return 0.0;
 }
 
+fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback: vec4<f32>) -> vec4<f32> {
+    let full_dims = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+    let z_full = view_pos(px, d_full).z;
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    let max_ao = ao_dims - vec2<i32>(1);
+    let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(f));
+    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+    let inv_sigma = u.params3.y;
+
+    var best_dz = 1e9;
+    var n_ref = vec3<f32>(0.0, 0.0, 1.0);
+    var has_ref = false;
+    for (var ry: i32 = 0; ry <= 1; ry = ry + 1) {
+        for (var rx: i32 = 0; rx <= 1; rx = rx + 1) {
+            let rp = clamp(base + vec2<i32>(rx, ry), vec2<i32>(0), max_ao);
+            let rn_packed = textureLoad(ao_norm_tex, rp, 0);
+            if rn_packed.a > 0.5 {
+                let r_uv = (vec2<f32>(rp) + vec2<f32>(0.5)) * inv_ao_dims;
+                let r_px = clamp(vec2<i32>(r_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                let r_d = load_depth(r_px);
+                if r_d < 0.99999 {
+                    let dz = abs(view_pos(r_px, r_d).z - z_full);
+                    if dz < best_dz {
+                        best_dz = dz;
+                        n_ref = normalize(rn_packed.rgb * 2.0 - vec3<f32>(1.0));
+                        has_ref = true;
+                    }
+                }
+            }
+        }
+    }
+
+    var sum_val = vec4<f32>(0.0);
+    var sum_w = 0.0;
+    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
+        let wy = select(1.0 - frac.y, frac.y, oy == 1);
+        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
+            let wx = select(1.0 - frac.x, frac.x, ox == 1);
+            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+            let n_packed = textureLoad(ao_norm_tex, p, 0);
+            if n_packed.a > 0.5 {
+                let p_uv = (vec2<f32>(p) + vec2<f32>(0.5)) * inv_ao_dims;
+                let p_px = clamp(vec2<i32>(p_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                let d_ao = load_depth(p_px);
+                if d_ao < 0.99999 {
+                    let z_ao = view_pos(p_px, d_ao).z;
+                    var w_norm = 1.0;
+                    if has_ref {
+                        let tap_n = normalize(n_packed.rgb * 2.0 - vec3<f32>(1.0));
+                        let nd = clamp(dot(tap_n, n_ref), 0.0, 1.0);
+                        let nd2 = nd * nd;
+                        w_norm = nd2 * nd2;
+                    }
+                    let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma) * w_norm;
+                    sum_val += textureLoad(ao_tex, p, 0) * w;
+                    sum_w += w;
+                }
+            }
+        }
+    }
+    return select(fallback, sum_val / sum_w, sum_w > 1e-5);
+}
+
 @fragment
 fn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {
     let px = clamp_px(vec2<i32>(in.position.xy));
     let color = textureLoad(color_tex, px, 0);
-    let ao = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0).r;
+    let ao_texel = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0);
     let rgb = max(color.rgb, vec3<f32>(0.0));
 
     var visibility = vec3<f32>(1.0);
+    var gi_bounce = vec3<f32>(0.0);
+    let d_c = load_depth(px);
     if u.params.w > 0.5 {
-        visibility = select(
-            vec3<f32>(ao),
-            multi_bounce_ao(ao, estimate_hdr_albedo(rgb)),
-            u.params2.y > 0.5,
-        );
-    }
-    if u.light_dir.w > 0.5 {
-        let d_c = load_depth(px);
-        if d_c < 0.99999 {
-            visibility = visibility * (1.0 - u.params.z * contact_shadow(px, d_c));
+        if u.params2.z > 0.5 {
+            if d_c < 0.99999 {
+                var vbgi_val = ao_texel;
+                if u.params3.x > 0.5 {
+                    vbgi_val = bilateral_upsample_vbgi_occ(in.uv, px, d_c, ao_texel);
+                }
+                let ao_val = clamp(vbgi_val.a, 0.0, 1.0);
+                let gi_rgb = max(vbgi_val.rgb, vec3<f32>(0.0));
+                visibility = select(
+                    vec3<f32>(ao_val),
+                    multi_bounce_ao(ao_val, estimate_hdr_albedo(rgb)),
+                    u.params2.y > 0.5,
+                );
+                gi_bounce = vbgi_receiver_albedo(rgb) * gi_rgb * max(u.params2.w, 0.0);
+            }
+        } else {
+            let ao = ao_texel.r;
+            visibility = select(
+                vec3<f32>(ao),
+                multi_bounce_ao(ao, estimate_hdr_albedo(rgb)),
+                u.params2.y > 0.5,
+            );
         }
+    }
+    if u.light_dir.w > 0.5 && d_c < 0.99999 {
+        visibility = visibility * (1.0 - u.params.z * contact_shadow(px, d_c));
     }
 
     // Shield self-luminous HDR emissive pixels from occlusion darkening.
     let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
-    return vec4<f32>(rgb * mix(visibility, vec3<f32>(1.0), shield), color.a);
+    return vec4<f32>(rgb * mix(visibility, vec3<f32>(1.0), shield) + gi_bounce, color.a);
 }
 "#;
 
@@ -444,7 +546,7 @@ mod tests {
 
     #[test]
     fn occlusion_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<OcclusionUniforms>(), 192);
+        assert_eq!(std::mem::size_of::<OcclusionUniforms>(), 208);
         assert_eq!(std::mem::size_of::<OcclusionUniforms>() % 16, 0);
     }
 
