@@ -307,13 +307,14 @@ fn studio_fill_intensity_decouples_from_environment_intensity_and_notifies_taa()
         "HDR IBL specular reflection must stay active when studio_fill_intensity = 0.0 ({refl_on} vs {refl_off})"
     );
 
-    // 3) Conversely, `environment_intensity = 0.0` with `studio_fill_intensity = 1.0` keeps studio
-    //    counter-fill active independently of environment reflections.
+    // 3) Backwards compatibility: `environment_intensity = 0.0` with default
+    //    `studio_fill_intensity = 1.0` produces zero cool studio counter-fill and zero rim.
     let fill_without_env = Frame::render(&gpu, &build(0.0, 1.0, false), &cam);
-    let fill_only_luma = luma(fill_without_env.patch(&cam, Vec3::new(0.0, 0.0, 1.0), 2));
+    let fill_only_center = luma(fill_without_env.patch(&cam, Vec3::new(0.0, 0.0, 1.0), 2));
+    let fill_only_rim = luma(fill_without_env.patch(&cam, Vec3::new(0.82, 0.0, 0.57), 1));
     assert!(
-        fill_only_luma > 40.0,
-        "studio_fill_intensity = 1.0 must light counter-facing surfaces even when environment_intensity = 0.0 ({fill_only_luma})"
+        fill_only_center < 2.0 && fill_only_rim < 2.0,
+        "environment_intensity = 0.0 must suppress studio counter-fill and rim even with default studio_fill_intensity = 1.0 (center={fill_only_center}, rim={fill_only_rim})"
     );
 
     // 4) TAA SceneWatch detects edits to `scene.studio_fill_intensity`.

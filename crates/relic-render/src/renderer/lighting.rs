@@ -89,7 +89,7 @@ impl Renderer {
             ambient_color: scene.ambient_light.color,
             ambient_intensity: scene.ambient_light.intensity,
             environment_intensity: scene.environment_intensity,
-            rim_intensity: 0.45,
+            rim_intensity: 0.45 * scene.environment_intensity,
             studio_fill_intensity: studio_fill,
             bevel: 0.0,
             fog_color,

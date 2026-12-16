@@ -704,11 +704,11 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
 /// Fragment stage after the light loop.
 const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         let studio_fill = max(u.irr_fog.z, 0.0);
-        if rim_global > 0.0 && studio_fill > 0.0 {
+        if rim_global > 0.0 && env_scale > 0.0 && studio_fill > 0.0 {
             let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
             let fill_ndotl = dot(n, fill_dir);
             if fill_ndotl > 0.0 {
-                let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * studio_fill);
+                let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
                 lo += eval_direct_brdf(surf, fill_dir, fill_ndotl, fill_rad);
             }
         }
