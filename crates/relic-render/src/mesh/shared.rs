@@ -871,6 +871,12 @@ pub(crate) trait MeshDrawEncoder<'a> {
         base_vertex: i32,
         instances: std::ops::Range<u32>,
     );
+    #[cfg(feature = "compute")]
+    fn draw_mesh_indexed_indirect(
+        &mut self,
+        indirect_buffer: &'a wgpu::Buffer,
+        indirect_offset: wgpu::BufferAddress,
+    );
 }
 
 impl<'a> MeshDrawEncoder<'a> for wgpu::RenderPass<'_> {
@@ -907,6 +913,16 @@ impl<'a> MeshDrawEncoder<'a> for wgpu::RenderPass<'_> {
     ) {
         self.draw_indexed(indices, base_vertex, instances);
     }
+
+    #[cfg(feature = "compute")]
+    #[inline]
+    fn draw_mesh_indexed_indirect(
+        &mut self,
+        indirect_buffer: &'a wgpu::Buffer,
+        indirect_offset: wgpu::BufferAddress,
+    ) {
+        self.draw_indexed_indirect(indirect_buffer, indirect_offset);
+    }
 }
 
 impl<'a> MeshDrawEncoder<'a> for wgpu::RenderBundleEncoder<'a> {
@@ -942,5 +958,15 @@ impl<'a> MeshDrawEncoder<'a> for wgpu::RenderBundleEncoder<'a> {
         instances: std::ops::Range<u32>,
     ) {
         self.draw_indexed(indices, base_vertex, instances);
+    }
+
+    #[cfg(feature = "compute")]
+    #[inline]
+    fn draw_mesh_indexed_indirect(
+        &mut self,
+        indirect_buffer: &'a wgpu::Buffer,
+        indirect_offset: wgpu::BufferAddress,
+    ) {
+        self.draw_indexed_indirect(indirect_buffer, indirect_offset);
     }
 }

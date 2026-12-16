@@ -404,9 +404,9 @@ pub mod prelude {
     };
     #[cfg(feature = "compute")]
     pub use relic_render::{
-        ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape,
-        GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth,
-        MAX_GPU_COLLIDER_PRIMITIVES, supports_compute,
+        ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
+        GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
+        HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
     };
 }
 

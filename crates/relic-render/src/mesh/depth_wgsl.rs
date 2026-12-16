@@ -100,4 +100,26 @@ impl InstancedMeshPass {
         }
         pass.draw_indexed(0..self.index_count, 0, start..end);
     }
+
+    /// Records a GPU-culled indirect depth draw from `compacted_instances` and `indirect_args` at
+    /// `indirect_offset`, invalidating `active_batch_ptr` so subsequent non-indirect draws rebind
+    /// their own instance buffer cleanly.
+    #[cfg(feature = "compute")]
+    pub(crate) fn draw_depth_prepass_indirect(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        compacted_instances: &wgpu::Buffer,
+        indirect_args: &wgpu::Buffer,
+        indirect_offset: wgpu::BufferAddress,
+        active_batch_ptr: &mut usize,
+    ) {
+        if self.index_count == 0 {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.set_vertex_buffer(1, compacted_instances.slice(..));
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        *active_batch_ptr = 0;
+        pass.draw_indexed_indirect(indirect_args, indirect_offset);
+    }
 }

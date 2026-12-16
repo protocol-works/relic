@@ -3,6 +3,8 @@
 
 use super::Renderer;
 use crate::post::EffectComposer;
+#[cfg(feature = "compute")]
+use crate::timing::compute_pass_writes;
 use crate::timing::{GpuTimer, GpuTimings, pass_writes};
 
 impl Renderer {
@@ -79,5 +81,20 @@ impl Renderer {
             name
         };
         pass_writes(self.gpu_timer.as_ref().map(GpuTimer::passes), name)
+    }
+
+    /// Timestamp writes for one of this renderer's compute passes named `name` (split-borrow form).
+    #[cfg(feature = "compute")]
+    pub(super) fn compute_pass_timestamps_with<'a>(
+        gpu_timer: Option<&'a GpuTimer>,
+        in_offscreen: bool,
+        name: &'static str,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
+        let name = if in_offscreen {
+            "offscreen views"
+        } else {
+            name
+        };
+        compute_pass_writes(gpu_timer.map(GpuTimer::passes), name)
     }
 }

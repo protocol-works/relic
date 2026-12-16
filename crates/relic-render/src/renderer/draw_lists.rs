@@ -41,7 +41,9 @@ impl Renderer {
     pub(super) fn push_mesh_draw(list: &mut Vec<MeshDraw>, draw: MeshDraw) {
         match list.last_mut() {
             Some(last)
-                if last.key == draw.key
+                if !last.gpu_indirect
+                    && !draw.gpu_indirect
+                    && last.key == draw.key
                     && last.pipeline == draw.pipeline
                     && last.tex == draw.tex
                     && last.solid == draw.solid

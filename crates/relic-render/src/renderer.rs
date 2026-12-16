@@ -83,8 +83,8 @@ const NO_SHADER_TEXTURES: ShaderTexKey = [None; 4];
 
 /// One cached instanced geometry batch.
 #[derive(Debug)]
-struct GeoBatch {
-    pass: InstancedMeshPass,
+pub(crate) struct GeoBatch {
+    pub(crate) pass: InstancedMeshPass,
     mesh: Arc<MeshData>,
     instances: Vec<InstanceData>,
     /// Bevel highlight applied to this batch (box batches only).
@@ -121,7 +121,7 @@ impl<T> Cached<T> {
     }
 }
 
-/// One instanced PBR draw (`range` into a batch's instance buffer).
+/// One instanced PBR draw (`range` into a batch's instance buffer, or indirect via GPU culling).
 #[derive(Clone, Debug, PartialEq)]
 struct MeshDraw {
     key: GeoKey,
@@ -130,6 +130,7 @@ struct MeshDraw {
     tex: MatTexKey,
     depth_bucket: u16,
     solid: bool,
+    gpu_indirect: bool,
 }
 
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
@@ -262,6 +263,7 @@ pub struct Renderer {
     ribbon_verts: Vec<RibbonVertex>,
     offscreen: offscreen::OffscreenViews,
     motion: motion::MotionHistory,
+    gpu_cull: gpu_cull::RendererGpuCull,
     gpu_timer: Option<crate::timing::GpuTimer>,
     stats: RenderStats,
 }
@@ -366,6 +368,7 @@ impl Renderer {
             ribbon_verts: Vec::with_capacity(1024),
             offscreen: offscreen::OffscreenViews::default(),
             motion: motion::MotionHistory::default(),
+            gpu_cull: gpu_cull::RendererGpuCull::new(device),
             gpu_timer: None,
             stats: RenderStats::default(),
         }
@@ -509,6 +512,7 @@ impl Renderer {
             .write(queue, &SceneUniforms::new(camera, bg, scene.time));
 
         self.reset_frame_state();
+        self.begin_gpu_cull_view(target_size);
 
         let worlds = scene.graph().world_matrices_slice();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
@@ -953,9 +957,11 @@ impl Renderer {
         }
 
         // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
+        let use_gpu_cull = self.use_gpu_cull_for_view(target_size);
         self.collect_instanced(
             (device, queue),
             (scene, camera),
+            use_gpu_cull,
             (&mut caster_bounds, &mut plane_bounds),
             (&mut scratch.sorted, &mut scratch.transmissive),
         );
@@ -1002,6 +1008,7 @@ impl Renderer {
                 tex: item.tex,
                 depth_bucket: item.depth_bucket,
                 solid: item.solid,
+                gpu_indirect: false,
             };
             Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
@@ -1048,10 +1055,12 @@ impl Renderer {
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
+                        gpu_indirect: false,
                     };
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Mesh(last))
-                            if last.key == draw.key
+                            if !last.gpu_indirect
+                                && last.key == draw.key
                                 && last.pipeline == draw.pipeline
                                 && last.tex == draw.tex
                                 && last.range.end == start =>
@@ -1139,10 +1148,12 @@ impl Renderer {
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
+                        gpu_indirect: false,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Mesh(last))
-                            if last.key == draw.key
+                            if !last.gpu_indirect
+                                && last.key == draw.key
                                 && last.pipeline == draw.pipeline
                                 && last.tex == draw.tex
                                 && last.range.end == start =>
@@ -1627,6 +1638,7 @@ impl Renderer {
         }
 
         self.evict_stale();
+        self.prepare_gpu_cull_for_bundle(device, camera, target_size);
         self.prepare_opaque_bundle(device);
 
         // 9. Finalize exact RenderStats across shadow + main passes.
@@ -1978,6 +1990,7 @@ impl Renderer {
         if let Some(vat_pass) = &mut self.vat_pass {
             vat_pass.evict_stale(frame, EVICT_AFTER_FRAMES, self.vat_state.sources.len());
         }
+        self.evict_stale_gpu_cull();
     }
 
     /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass (automatically
@@ -2048,6 +2061,7 @@ impl Renderer {
         self.render_offscreen_views(device, queue, Some(encoder), scene, camera);
         self.prepare_for(device, queue, scene, camera, Some(size));
         self.textures.flush_pending_mips(device, encoder);
+        self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
             r: f64::from(scene.background[0]),
@@ -2056,7 +2070,8 @@ impl Renderer {
             a: 1.0,
         };
         let keep_depth = store_depth(self);
-        let prepass_ran = self.encode_depth_prepass(encoder, target);
+        let prepass_ran =
+            self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
         if self.scene_capture.any() || self.decals.has_draws() {
             {
                 let ts = self.pass_timestamps("scene opaque");
@@ -2133,7 +2148,8 @@ mod decals;
 mod draw;
 mod draw_lists;
 mod edge_cache;
-mod geo_key;
+pub(crate) mod geo_key;
+mod gpu_cull;
 mod gpu_timings;
 mod instanced;
 mod instanced_lod;

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — GPU-Driven Frustum & Hi-Z Indirect Instance Culling (`compute`)
+
+- Added `HiZPyramid` (`crates/relic-render/src/compute/hiz.rs`, re-exported in `relic_render` and
+  `relic::prelude` under `--features compute`): SPD-style workgroup shared-memory hierarchical
+  max-Z compute depth pyramid (`R32Float`, `w/2 × h/2` down to `1 × 1`, up to 4 mip levels per
+  dispatch within `wgpu::Features::empty()` and `Limits::downlevel_defaults()`, conservative odd
+  border-texel folding, `1×` and `4×` MSAA `Depth32Float`, timed as `"hiz pyramid"` in `GpuTimings`).
+- Added GPU-driven persistent instance transform composition, 6-plane frustum + Mara-McGuire 2D
+  sphere silhouette `HiZPyramid` occlusion culling, atomic visibility-index compaction, and zero-readback
+  `RenderPass::draw_indexed_indirect` rendering (`Renderer::set_gpu_culling` / `Renderer::gpu_culling`,
+  default `true` when `compute` + `supports_compute` are available with seamless CPU SIMD frustum
+  fallback otherwise; **13.3×** faster static and **2.33×** faster parent-moving 50k `InstancedMesh`
+  occluded 3D+Shadow frames at `1920×1080` 4× MSAA on Apple M5, with two-phase zero-lag disocclusion).
+
 ### Performance — 20-Byte Compressed `GpuVertex`, Forsyth Vertex-Cache Optimizer & Single-Encoder Offscreen
 
 - Compressed `GpuVertex` from `32 B` (`pos: [f32; 3]`, `normal: [f32; 3]`, `uv: [f32; 2]`) to `20 B`

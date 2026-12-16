@@ -32,7 +32,9 @@ mod vertex;
 pub use vertex::{F16_MAX, decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16};
 pub(crate) use vertex::{GpuVertex, VERTEX_ATTRS};
 
+mod indirect;
 mod light;
+use indirect::instance_buffer_usages;
 pub use light::{GpuLight, GpuSpotGobo, MAX_SPOT_GOBOS};
 pub(crate) use light::{SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING};
 
@@ -866,7 +868,7 @@ impl InstancedMeshPass {
         let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-mesh-instances"),
             size: (capacity * std::mem::size_of::<InstanceData>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: instance_buffer_usages(device),
             mapped_at_creation: false,
         });
 
@@ -1026,7 +1028,7 @@ impl InstancedMeshPass {
         self.instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-mesh-instances"),
             size: (new_cap * std::mem::size_of::<InstanceData>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: instance_buffer_usages(device),
             mapped_at_creation: false,
         });
         self.capacity = new_cap;

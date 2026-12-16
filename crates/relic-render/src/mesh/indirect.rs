@@ -1,0 +1,114 @@
+//! Indirect (`draw_indexed_indirect`) drawing helpers on [`super::InstancedMeshPass`] for
+//! GPU-driven compute frustum and Hi-Z occlusion culling (`--features compute`).
+
+#[cfg(feature = "compute")]
+use super::{
+    ActiveMeshDrawState, InstancedMeshPass, MeshDrawEncoder, MeshPipelineKey, OpaqueColorMode,
+};
+
+pub(super) fn instance_buffer_usages(device: &wgpu::Device) -> wgpu::BufferUsages {
+    #[cfg(feature = "compute")]
+    if crate::supports_compute(device) {
+        return wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::STORAGE;
+    }
+    let _ = device;
+    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
+}
+
+#[cfg(feature = "compute")]
+impl InstancedMeshPass {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "indirect mesh draw binds pipeline mode, scene/material/detail bind groups, compacted buffer(s), and indirect args explicitly"
+    )]
+    pub(crate) fn draw_detailed_indirect_with_state<'a, E: MeshDrawEncoder<'a>>(
+        &'a self,
+        pass: &mut E,
+        key: MeshPipelineKey,
+        mode: OpaqueColorMode,
+        scene_bg_override: Option<&'a wgpu::BindGroup>,
+        material_bg: Option<&'a wgpu::BindGroup>,
+        detail_bg: Option<&'a wgpu::BindGroup>,
+        early_instances: &'a wgpu::Buffer,
+        late_instances: Option<&'a wgpu::Buffer>,
+        indirect_args: &'a wgpu::Buffer,
+        early_offset: wgpu::BufferAddress,
+        late_offset: wgpu::BufferAddress,
+        state: &mut ActiveMeshDrawState,
+    ) {
+        if self.count == 0 || self.index_count == 0 {
+            return;
+        }
+        let scene_bg = scene_bg_override.unwrap_or_else(|| {
+            if self.use_lit_scene_bg {
+                self.cached_lit_scene_bg
+                    .as_ref()
+                    .map_or_else(|| self.default_scene_bg(), |(_, bg)| bg)
+            } else {
+                self.default_scene_bg()
+            }
+        });
+        let resources = self.shared.resources();
+        let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
+
+        if state.pipeline != Some((key, mode)) {
+            if state
+                .pipeline
+                .is_none_or(|(prev, _)| prev.surface_detail != key.surface_detail)
+            {
+                state.bg0_ptr = 0;
+                state.bg1_ptr = 0;
+                state.bg2_ptr = 0;
+            }
+            pass.set_mesh_pipeline(self.shared.pipeline_for_mode(key, mode));
+            state.pipeline = Some((key, mode));
+        }
+        let bg0_ptr = std::ptr::from_ref(scene_bg) as usize;
+        if state.bg0_ptr != bg0_ptr {
+            pass.set_mesh_bind_group(0, scene_bg);
+            state.bg0_ptr = bg0_ptr;
+        }
+        let bg1_ptr = std::ptr::from_ref(mat_bg) as usize;
+        if state.bg1_ptr != bg1_ptr {
+            pass.set_mesh_bind_group(1, mat_bg);
+            state.bg1_ptr = bg1_ptr;
+        }
+        if key.surface_detail {
+            let det_bg = detail_bg.unwrap_or_else(|| resources.no_detail_bind_group());
+            let bg2_ptr = std::ptr::from_ref(det_bg) as usize;
+            if state.bg2_ptr != bg2_ptr {
+                pass.set_mesh_bind_group(2, det_bg);
+                state.bg2_ptr = bg2_ptr;
+            }
+        }
+        pass.set_mesh_vertex_buffer(0, self.vertex_buf.slice(..));
+        let lightmap_uvs = self
+            .lightmap_uv_buf
+            .as_ref()
+            .unwrap_or_else(|| resources.no_lightmap_uvs());
+        pass.set_mesh_vertex_buffer(2, lightmap_uvs.slice(..));
+        pass.set_mesh_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_mesh_vertex_buffer(1, early_instances.slice(..));
+        pass.draw_mesh_indexed_indirect(indirect_args, early_offset);
+        if let Some(late_buf) = late_instances {
+            // Phase-2 disoccluded survivors were not in the early depth pre-pass: shade and write
+            // their depth directly in tile SRAM with `OpaqueColorMode::Solid` (`Less`, depth-write
+            // on), avoiding an entire second full-screen MSAA depth pre-pass load/store.
+            let late_mode = match mode {
+                OpaqueColorMode::SolidAfterPrepass => OpaqueColorMode::Solid,
+                other => other,
+            };
+            if late_mode != mode {
+                pass.set_mesh_pipeline(self.shared.pipeline_for_mode(key, late_mode));
+                state.pipeline = Some((key, late_mode));
+            }
+            pass.set_mesh_vertex_buffer(1, late_buf.slice(..));
+            pass.draw_mesh_indexed_indirect(indirect_args, late_offset);
+        }
+        // Invalidate `batch_ptr` because slot 1 was bound to the compacted buffer rather than
+        // `self.instance_buf`.
+        state.batch_ptr = 0;
+    }
+}

@@ -125,13 +125,31 @@ impl Renderer {
             draw.pipeline.hash(&mut h);
             draw.tex.hash(&mut h);
             h.write_bool(draw.solid);
+            h.write_bool(draw.gpu_indirect);
             let Some(batch) = self.batches.get(&draw.key) else {
                 h.mix_u64(0);
                 continue;
             };
+            #[cfg(feature = "compute")]
+            if draw.gpu_indirect {
+                if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                    h.mix_u64(cull_batch.buffer_generation());
+                    h.write_bool(cull_batch.two_phase_this_frame);
+                } else {
+                    h.mix_u64(0);
+                }
+            }
             let count = batch.pass.count();
-            let start = draw.range.start.min(count);
-            let end = draw.range.end.min(count);
+            let start = if draw.gpu_indirect {
+                0
+            } else {
+                draw.range.start.min(count)
+            };
+            let end = if draw.gpu_indirect {
+                count
+            } else {
+                draw.range.end.min(count)
+            };
             h.mix_u64(u64::from(start));
             h.mix_u64(u64::from(end));
             h.mix_u64(u64::from(batch.pass.index_count()));

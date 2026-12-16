@@ -306,6 +306,7 @@ impl Renderer {
                 tex,
                 depth_bucket,
                 solid,
+                gpu_indirect: false,
             };
             if material.is_transmissive() {
                 transmissive.push(TransmissiveItem {

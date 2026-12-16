@@ -15,6 +15,10 @@
 mod cloth;
 mod cloth_wgsl;
 mod colliders;
+pub(crate) mod cull;
+mod cull_batch;
+mod cull_wgsl;
+pub mod hiz;
 mod particle_probe_light;
 mod particles;
 mod taa_mask;
@@ -28,10 +32,13 @@ use bytemuck::Pod;
 
 use crate::context::RenderError;
 #[cfg(test)]
-use crate::context::{TargetFormats, supports_compute};
+use crate::context::TargetFormats;
+use crate::context::supports_compute;
 
 pub use cloth::{ClothParams, ClothPins, GpuClothVertex, GpuSpringCloth};
 pub use colliders::{GpuColliderBody, GpuColliderShape, MAX_GPU_COLLIDER_PRIMITIVES};
+pub use cull_batch::GpuCullReadback;
+pub use hiz::{HIZ_FORMAT, HiZPyramid, MAX_HIZ_MIPS};
 pub use particles::{GpuParticleParams, GpuParticleSystem, GpuSimParticle};
 
 pub(super) const UNIFORM_RING_SLOTS: u32 = 512;
@@ -224,6 +231,7 @@ mod tests {
 
     use super::cloth::{ClothDrawUniforms, ClothPackUniforms, ClothSimUniforms, GpuClothSimNode};
     use super::colliders::{GpuBvhNode, GpuBvhTri, GpuPrimitiveBank, GpuPrimitiveSlot};
+    use super::cull::{CompactUniforms, CullUniforms, GpuLocalInstance, SyncUniforms};
     use super::particles::{ParticleDrawUniforms, ParticleSimUniforms};
     use super::*;
     use crate::OffscreenTarget;
@@ -264,6 +272,15 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuPrimitiveBank>(), 10_288);
         assert_eq!(std::mem::size_of::<GpuPrimitiveBank>() % 16, 0);
         assert!(std::mem::size_of::<GpuPrimitiveBank>() <= 16_384);
+
+        assert_eq!(std::mem::size_of::<GpuLocalInstance>(), 64);
+        assert_eq!(std::mem::size_of::<GpuLocalInstance>() % 16, 0);
+        assert_eq!(std::mem::size_of::<SyncUniforms>(), 304);
+        assert_eq!(std::mem::size_of::<SyncUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<CullUniforms>(), 240);
+        assert_eq!(std::mem::size_of::<CullUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<CompactUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<CompactUniforms>() % 16, 0);
 
         // Request an explicit WebGL2-style downlevel device with 0 storage buffers and verify
         // graceful None fallback with zero panics.
@@ -307,6 +324,8 @@ mod tests {
             )
             .is_none()
         );
+        assert!(HiZPyramid::try_new(&downlevel_device).is_none());
+        assert!(cull::GpuInstanceCuller::try_new(&downlevel_device).is_none());
 
         // Request an explicit `wgpu::Limits::downlevel_defaults()` device (4 storage buffers/stage,
         // 0 storage buffers in VERTEX/FRAGMENT when strictly limited, 16 KiB max uniform buffer

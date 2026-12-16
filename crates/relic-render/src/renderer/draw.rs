@@ -198,6 +198,11 @@ impl Renderer {
         mode: OpaqueColorMode,
         state: &mut ActiveMeshDrawState,
     ) {
+        #[cfg(feature = "compute")]
+        if draw.gpu_indirect {
+            self.draw_gpu_indirect_mesh_with_state(pass, draw, mode, state);
+            return;
+        }
         let Some(batch) = self.batches.get(&draw.key) else {
             return;
         };

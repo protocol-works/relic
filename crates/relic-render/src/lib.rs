@@ -82,8 +82,9 @@ mod water;
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
 pub use compute::{
-    ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuParticleParams,
-    GpuParticleSystem, GpuSimParticle, GpuSpringCloth, MAX_GPU_COLLIDER_PRIMITIVES,
+    ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
+    GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT, HiZPyramid,
+    MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS,
 };
 #[cfg(feature = "compute")]
 pub use context::supports_compute;
