@@ -47,6 +47,8 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
 | `fine-detail` | Cables thinner than a pixel, an alpha-cut chain-link fence, grass blades and polished beads | Anti-aliasing (off, FXAA, SMAA, TAA), turntable |
 | `surface-detail` | A stone floor beside a brick wall from tiling textures, with a grain detail map and parallax occlusion | Detail map on / off and strength, parallax on / off and depth |
+| `pbr-papers` | Rough gold and dielectric spheres, a metallic-flake torus, and a tiled stone floor | Multi-scattering GGX, tone mapping (`PBR Neutral` / `AgX` / `ACES`), stochastic glints, hex-tiling |
+| `vbgi-atmosphere` | A sunlit terracotta/cobalt pavilion and receding LOD monument avenue | Visibility-bitmask GI, GI bounce, atmosphere sky (`Golden Hour` / `Daylight`), sun height, froxel fog, LOD cross-fade |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.
@@ -162,23 +164,17 @@ line, which is how a control state is captured in a headless `--snap` / `--ui-sn
 that names no control, carries a value the control does not take, or cannot be carried out (a
 file that cannot be written, or one the scene reports through `file_failed()`) ends the run with
 a non-zero status before the snapshot is written; settings before it have already taken effect.
-[`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. The registry
-tests build every registered scene, check that each declared control is well formed, apply
-every control, send sliders and choices out-of-range and non-finite input, text fields over-long
-and control-character text, file controls unreadable paths, and every scene non-finite time
-steps; the `rune-embed` panel test operates every declared slider, toggle and choice through its
-widget and checks that each action has a button. A new scene is covered by both without new host
-tests.
+[`feature/primitives.rs`](scenes/src/feature/primitives.rs) is the reference scene. Registry tests
+and `rune-embed`'s panel tests cover every registered scene and control automatically (including
+hostile/out-of-range inputs and non-finite `dt`), so adding a scene needs no new host tests.
 
 Optional hooks, all with do-nothing defaults:
 
-- `configure(&HostSetup)` — called at startup (and again if that changes) with what the host
-  provides: whether it has a HUD (frame with `CameraPreset::beside_hud`), whether it draws splat
-  layers, and a lettering font if one was found.
-- `camera(aspect)` and `gesture(Gesture)` — a scene that owns its camera returns it and consumes
-  the viewport's orbit / pan / zoom gestures; otherwise the host's orbit camera is used.
-- `splats()` — a `SplatLayer` (cloud, transform, revision) for the host to draw with a
-  `SplatPass` inside the scene pass. The scene stays GPU-free.
+- `configure(&HostSetup)` — called at startup with what the host provides (HUD, splat pass, font).
+- `camera(aspect)` and `gesture(Gesture)` — own the camera and consume viewport gestures.
+- `splats()` — a `SplatLayer` drawn with `SplatPass` while keeping the scene GPU-free.
+- `light_shafts()`, `anti_aliasing()`, `tone_mapping()`, `vbgi()`, `froxel_fog()` — request
+  post-processing overrides from the host.
 
 `rune-embed` implements all of these. The `winit` `demo` renders feature scenes and binds their
 shortcuts, with lettering in a system font, but has no control panel, always uses its orbit

@@ -61,8 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | [`relic-rune`](crates/relic-rune) | Rune bridge: `App::with_relic()` and `.with_scene3d(...)` ([guide](crates/relic-rune/README.md)) | `relic`, `rune` |
 
 Default builds request `wgpu::Features::empty()` and use only uniform buffers, so the same code
-runs on Metal, Vulkan, DX12 and WebGPU. Compute shaders (GPU particles and cloth), image decoding
-and compressed textures are opt-in. Every crate is `#![forbid(unsafe_code)]`.
+runs on Metal, Vulkan, DX12 and WebGPU. Compute shaders (GPU particles, cloth and froxel fog),
+image decoding and compressed textures are opt-in. Every crate is `#![forbid(unsafe_code)]`.
 
 ## With Rune
 
@@ -131,9 +131,10 @@ relic = { git = "https://github.com/protocol-works/relic" }
 relic-rune = { git = "https://github.com/protocol-works/relic" }
 ```
 
-`relic` features: `compute` (GPU particles and cloth), `image` (PNG and JPEG textures), `ktx2` and
-`webp`. The GPU-free crates (`relic-core`, `relic-physics`, `relic-image`) can be used on their own.
-Relic pins `wgpu ~30.0` and `glam 0.34` and re-exports both (`relic::wgpu`, `relic::glam`).
+`relic` features: `compute` (GPU particles, cloth and froxel fog), `image` (PNG and JPEG textures),
+`ktx2` and `webp`. The GPU-free crates (`relic-core`, `relic-physics`, `relic-image`) can be used on
+their own. Relic pins `wgpu ~30.0` and `glam 0.34` and re-exports both (`relic::wgpu`,
+`relic::glam`).
 
 ## Use it with your agent
 
