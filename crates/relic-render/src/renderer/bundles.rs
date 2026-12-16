@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 
 use super::Renderer;
 use super::shadow_cache::DeterministicHasher;
-use crate::mesh::ActiveMeshDrawState;
+use crate::mesh::{ActiveMeshDrawState, OpaqueColorMode};
 
 /// Cached opaque-phase [`wgpu::RenderBundle`] owned by [`Renderer`].
 #[derive(Debug)]
@@ -18,7 +18,7 @@ pub(super) struct OpaqueBundleCache {
     enabled: bool,
     last_signature: Option<u64>,
     stable_frames: u32,
-    bundle: Option<(u64, wgpu::RenderBundle)>,
+    bundle: Option<(u64, bool, wgpu::RenderBundle)>,
     active_this_frame: bool,
 }
 
@@ -63,14 +63,17 @@ impl OpaqueBundleCache {
         self.active_this_frame = false;
     }
 
-    /// Returns the active [`wgpu::RenderBundle`] to replay in [`Renderer::draw_opaque_phase`], if
-    /// one is valid for the prepared frame.
+    /// Returns the active [`wgpu::RenderBundle`] to replay in
+    /// [`Renderer::draw_opaque_phase_with_prepass`], if one matches `prepass_ran`.
     #[inline]
-    pub(super) fn active_bundle(&self) -> Option<&wgpu::RenderBundle> {
+    pub(super) fn active_bundle_for(&self, prepass_ran: bool) -> Option<&wgpu::RenderBundle> {
         if !self.active_this_frame {
             return None;
         }
-        self.bundle.as_ref().map(|(_, b)| b)
+        self.bundle
+            .as_ref()
+            .filter(|(_, cached_prepass, _)| *cached_prepass == prepass_ran)
+            .map(|(_, _, b)| b)
     }
 
     /// Whether the prepared frame will replay its opaque mesh draws via a cached
@@ -105,12 +108,13 @@ impl Renderer {
         self.opaque_bundle.invalidate();
     }
 
-    fn compute_opaque_bundle_signature(&self) -> u64 {
+    fn compute_opaque_bundle_signature(&self, prepass_ran: bool) -> u64 {
         let mut h = DeterministicHasher::default();
         self.formats.color.hash(&mut h);
         self.formats.depth.hash(&mut h);
         h.mix_u64(u64::from(self.formats.samples));
         h.mix_u64(self.formats_generation);
+        h.write_bool(prepass_ran);
         h.mix_u64(self.shared_lit_scene.bg_generation());
         h.mix_u64(self.material_bg_generation);
         h.mix_u64(self.surface_details.generation());
@@ -120,6 +124,7 @@ impl Renderer {
             draw.key.hash(&mut h);
             draw.pipeline.hash(&mut h);
             draw.tex.hash(&mut h);
+            h.write_bool(draw.solid);
             let Some(batch) = self.batches.get(&draw.key) else {
                 h.mix_u64(0);
                 continue;
@@ -150,12 +155,15 @@ impl Renderer {
             return;
         }
 
-        let sig = self.compute_opaque_bundle_signature();
+        let prepass_ran = self.has_solid_depth_prepass();
+        let sig = self.compute_opaque_bundle_signature(prepass_ran);
         if self
             .opaque_bundle
             .bundle
             .as_ref()
-            .is_some_and(|(cached_sig, _)| *cached_sig == sig)
+            .is_some_and(|(cached_sig, cached_prepass, _)| {
+                *cached_sig == sig && *cached_prepass == prepass_ran
+            })
         {
             self.opaque_bundle.last_signature = Some(sig);
             self.opaque_bundle.stable_frames = self.opaque_bundle.stable_frames.saturating_add(1);
@@ -178,13 +186,30 @@ impl Renderer {
                     multiview: None,
                 });
             let mut mesh_state = ActiveMeshDrawState::default();
+            let solid_mode = if prepass_ran {
+                OpaqueColorMode::SolidAfterPrepass
+            } else {
+                OpaqueColorMode::Solid
+            };
             for draw in &self.opaque_draws {
-                self.draw_mesh_with_state(&mut encoder, draw, &mut mesh_state);
+                if draw.solid {
+                    self.draw_mesh_with_state(&mut encoder, draw, solid_mode, &mut mesh_state);
+                }
+            }
+            for draw in &self.opaque_draws {
+                if !draw.solid {
+                    self.draw_mesh_with_state(
+                        &mut encoder,
+                        draw,
+                        OpaqueColorMode::Standard,
+                        &mut mesh_state,
+                    );
+                }
             }
             let bundle = encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("relic-opaque-render-bundle"),
             });
-            self.opaque_bundle.bundle = Some((sig, bundle));
+            self.opaque_bundle.bundle = Some((sig, prepass_ran, bundle));
             self.opaque_bundle.stable_frames = self.opaque_bundle.stable_frames.saturating_add(1);
             self.opaque_bundle.active_this_frame = true;
         } else {

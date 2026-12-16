@@ -25,7 +25,7 @@ use super::shadow_cache::DeterministicHasher;
 use super::{
     Bounds, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw, SortedItem,
     SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale, draw::is_node_outlined,
-    mesh_pipeline_key, pipeline_key::quantized_front_to_back_depth,
+    is_solid_opaque, mesh_pipeline_key, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -558,6 +558,7 @@ impl Renderer {
             let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
             let depth = (center - camera.eye).dot(forward);
             let depth_bucket = quantized_front_to_back_depth(depth);
+            let solid = is_solid_opaque(material, pipeline, 0.0);
             for range in &ranges {
                 if outlined {
                     self.outline_mesh_draws.push((key, range.clone()));
@@ -568,6 +569,7 @@ impl Renderer {
                     pipeline,
                     tex,
                     depth_bucket,
+                    solid,
                 };
                 if material.is_transmissive() {
                     transmissive.push(TransmissiveItem {

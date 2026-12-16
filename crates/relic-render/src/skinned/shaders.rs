@@ -1,10 +1,13 @@
 //! WGSL shaders for [`super::SkinnedMeshPass`].
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
-use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
+use crate::light_clusters::{
+    LIGHT_CLUSTER_WGSL, light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
+};
 use crate::mesh::wgsl::{
-    LIGHTING_EXT_WGSL, LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, PHYSICAL_EXT_WGSL,
-    SHADOW_SAMPLING_WGSL, SURFACE_TRANSLUCENCY_WGSL, TRANSLUCENCY_WGSL, TRANSLUCENT_AMBIENT_WGSL,
+    LIGHTING_EXT_WGSL, LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, MESH_PLAIN_POINT_BODY_WGSL,
+    MESH_UNSHADOWED_POINT_BODY_WGSL, PHYSICAL_EXT_WGSL, SHADOW_SAMPLING_WGSL,
+    SURFACE_TRANSLUCENCY_WGSL, TRANSLUCENCY_WGSL, TRANSLUCENT_AMBIENT_WGSL,
 };
 
 /// The lit skinned shader up to the light loop, which [`build_skinned_wgsl`] splices in.
@@ -197,25 +200,21 @@ struct BrdfSurface {
     albedo_diff: vec3<f32>,
     f0: vec3<f32>,
     ndotv: f32,
-    alpha2: f32,
     k_direct: f32,
     gv: f32,
-    has_clearcoat: bool,
     clearcoat: f32,
     cc_alpha2: f32,
     cc_k_direct: f32,
     gv_cc: f32,
-    has_sheen: bool,
     sheen_scaled: vec3<f32>,
     sheen_inv_alpha: f32,
-    has_aniso: bool,
     aniso_strength: f32,
     aniso_t: vec3<f32>,
     aniso_b: vec3<f32>,
     aniso_at: f32,
     aniso_ab: f32,
     aniso_iso: f32,
-    ms_comp: vec3<f32>,
+    ms_k: f32,
 };
 
 fn build_brdf_surface(
@@ -236,11 +235,11 @@ fn build_brdf_surface(
     let r = roughness + 1.0;
     let k_direct = (r * r) * 0.125;
     let gv = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
-    let has_clearcoat = clearcoat > 1e-4;
+    let active_cc = select(0.0, clearcoat, clearcoat > 1e-4);
     var cc_alpha2 = 0.0;
     var cc_k_direct = 0.0;
     var gv_cc = 0.0;
-    if has_clearcoat {
+    if active_cc > 0.0 {
         let cc_alpha = max(cc_rough * cc_rough, 0.002);
         cc_alpha2 = cc_alpha * cc_alpha;
         let cc_r = cc_rough + 1.0;
@@ -258,22 +257,20 @@ fn build_brdf_surface(
     surf.albedo_diff = albedo * ((1.0 - metallic) * (1.0 - transmission) * (1.0 / PI));
     surf.f0 = f0;
     surf.ndotv = ndotv;
-    surf.alpha2 = alpha * alpha;
     surf.k_direct = k_direct;
     surf.gv = gv;
-    surf.has_clearcoat = has_clearcoat;
-    surf.clearcoat = clearcoat;
+    surf.clearcoat = active_cc;
     surf.cc_alpha2 = cc_alpha2;
     surf.cc_k_direct = cc_k_direct;
     surf.gv_cc = gv_cc;
-    surf.has_sheen = has_sheen;
-    surf.sheen_scaled = (1.0 - metallic) * sheen_rgb;
+    surf.sheen_scaled = select(vec3<f32>(0.0), (1.0 - metallic) * sheen_rgb, has_sheen);
     surf.sheen_inv_alpha = sheen_inv_alpha;
     // Isotropic until `brdf_with_anisotropy` stretches it; see `ggx_d`.
+    surf.aniso_strength = 0.0;
     surf.aniso_at = alpha;
     surf.aniso_ab = alpha;
     surf.aniso_iso = alpha * alpha;
-    surf.ms_comp = vec3<f32>(1.0);
+    surf.ms_k = 0.0;
     return surf;
 }
 
@@ -293,14 +290,14 @@ fn eval_direct_brdf(
     let f = f_schlick(vdoth, surf.f0);
 
     let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * g * inv_denom) * f * surf.ms_comp;
+    let spec = (d * g * inv_denom) * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
-    if surf.has_sheen {
+    if surf.sheen_inv_alpha > 0.0 {
         base += surf.sheen_scaled * (d_charlie_inv(ndoth, surf.sheen_inv_alpha) * v_neubelt(surf.ndotv, ndotl));
     }
 
-    if surf.has_clearcoat {
+    if surf.clearcoat > 0.0 {
         let d_cc = d_ggx_a2(ndoth, surf.cc_alpha2);
         let gl_cc = ndotl / max(ndotl * (1.0 - surf.cc_k_direct) + surf.cc_k_direct, 1e-5);
         let f_cc = f_schlick(vdoth, vec3<f32>(0.04));
@@ -491,12 +488,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         );
         let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
         let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
-        let ms_comp = select(
-            vec3<f32>(1.0),
-            vec3<f32>(1.0) + f0 * (1.0 / e_ss - 1.0),
-            u.irr_fog.w > 0.5,
-        );
-        surf.ms_comp = ms_comp;
+        let ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        surf.ms_k = ms_k;
+        let ms_comp = vec3<f32>(1.0) + f0 * ms_k;
         let aniso_strength = min(length(aniso_film.xy), 1.0);
         if aniso_strength > 1e-4 {
             let stretch = aniso_direction(n, dp1, dp2, duv1, duv2, aniso_film.xy / aniso_strength);
@@ -516,27 +510,29 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
 "#;
 
-/// The lit skinned shader after the light loop.
-const SKINNED_TAIL_WGSL: &str = r#"
+/// The lit skinned shader between the prefix light loop (`0..pt_start`) and the trailing
+/// unshadowed point-light loop (`pt_start..light_count`).
+const SKINNED_MID_WGSL: &str = r#"
+        var post_direct = vec3<f32>(0.0);
         let studio_fill = max(u.irr_fog.z, 0.0);
         if rim_global > 0.0 && env_scale > 0.0 && studio_fill > 0.0 {
             let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
             let fill_ndotl = dot(n, fill_dir);
             if fill_ndotl > 0.0 {
                 let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
-                lo += eval_direct_brdf(surf, fill_dir, fill_ndotl, fill_rad);
+                post_direct += eval_direct_brdf(surf, fill_dir, fill_ndotl, fill_rad);
             }
         }
 
         let f_env = f_schlick_roughness(ndotv, f0, roughness);
         let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
         var f_cc_env = 0.0;
-        if surf.has_clearcoat {
+        if surf.clearcoat > 0.0 {
             f_cc_env = f_schlick_roughness(ndotv, vec3<f32>(0.04), cc_rough).x;
         }
         let cc_atten = 1.0 - clearcoat * f_cc_env;
         var refl = reflect(-v, n);
-        if surf.has_aniso {
+        if surf.aniso_strength > 0.0 {
             refl = aniso_reflection(surf, roughness);
         }
 
@@ -554,12 +550,12 @@ const SKINNED_TAIL_WGSL: &str = r#"
                 * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = prefiltered * (f_env * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp * ao * cc_atten;
 
-            if surf.has_clearcoat {
+            if surf.clearcoat > 0.0 {
                 let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;
                 let cc_pref = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, cc_rough * 5.0).rgb * ibl_intensity;
                 env_spec += clearcoat * cc_pref * (0.04 * cc_brdf.x + cc_brdf.y) * ao;
             }
-            if surf.has_sheen {
+            if surf.sheen_inv_alpha > 0.0 {
                 let sheen_alb = sample_brdf_lut(vec2<f32>(ndotv, sheen_rough)).z;
                 ambient_diff += surf.sheen_scaled * sheen_alb * irradiance * ao * cc_atten;
             }
@@ -569,11 +565,11 @@ const SKINNED_TAIL_WGSL: &str = r#"
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
                 * f_env * ms_comp * env_scale * ao * cc_atten;
-            if surf.has_clearcoat {
+            if surf.clearcoat > 0.0 {
                 env_spec += studio_env(refl, primary_key_dir, primary_key_tint, cc_rough)
                     * (clearcoat * f_cc_env * env_scale * ao);
             }
-            if surf.has_sheen {
+            if surf.sheen_inv_alpha > 0.0 {
                 let sheen_alb = sample_brdf_lut(vec2<f32>(ndotv, sheen_rough)).z;
                 ambient_diff += surf.sheen_scaled * sheen_alb
                     * (hemi * u.ambient.rgb * max(u.ambient.w, 0.25) + vec3<f32>(0.25) * env_scale) * ao * cc_atten;
@@ -628,7 +624,13 @@ const SKINNED_TAIL_WGSL: &str = r#"
         }
 
         let emissive_term = in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
-        let hdr = ambient_diff + env_spec + transmitted + lo + fresnel_rim + bevel + emissive_term;
+        let non_point_hdr = ambient_diff + env_spec + transmitted + fresnel_rim + bevel + emissive_term + post_direct;
+
+"#;
+
+/// The lit skinned shader after the trailing unshadowed point-light loop.
+const SKINNED_TAIL_WGSL: &str = r#"
+        let hdr = non_point_hdr + lo;
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
@@ -652,12 +654,14 @@ const SKINNED_TAIL_WGSL: &str = r#"
 /// shares with the instanced mesh shader.
 pub(super) fn build_skinned_wgsl() -> String {
     format!(
-        "{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
+        "{}{}{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         SKINNED_HEAD_WGSL
             .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
             .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
-        light_loops_wgsl(MESH_LIGHT_BODY_WGSL),
-        SKINNED_TAIL_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
+        light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
+        SKINNED_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
+        light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),
+        SKINNED_TAIL_WGSL,
         lit_irradiance_volume_wgsl()
     )
 }

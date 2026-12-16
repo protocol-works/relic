@@ -359,6 +359,83 @@ impl OffscreenTarget {
         })
     }
 
+    /// Begins a fragment-free (`color_attachments: &[]`) depth pre-pass clearing depth to `1.0`
+    /// and storing it for the color pass ([`Self::begin_after_depth_prepass`]), or returns `None`
+    /// on a color-only target.
+    pub(crate) fn begin_depth_prepass<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> Option<wgpu::RenderPass<'e>> {
+        let (_, view) = self.depth.as_ref()?;
+        Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-depth-prepass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }))
+    }
+
+    /// Begins the main color pass after [`Self::begin_depth_prepass`], clearing color to `clear`
+    /// while loading the already-populated depth attachment (`LoadOp::Load`).
+    pub(crate) fn begin_after_depth_prepass<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        clear: wgpu::Color,
+        preserve_msaa: bool,
+        store_depth: bool,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
+        let (view, resolve_target) = match &self.msaa_view {
+            Some(msaa) => (msaa, Some(&self.resolve_view)),
+            None => (&self.resolve_view, None),
+        };
+        let color_store = if self.msaa_view.is_some() && !preserve_msaa {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
+        let depth_store = if store_depth {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-offscreen-after-prepass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: color_store,
+                },
+            })],
+            depth_stencil_attachment: self.depth.as_ref().map(|(_, view)| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: depth_store,
+                    }),
+                    stencil_ops: None,
+                }
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
     /// Begins a continuation render pass loading existing color (both `1×` and `4×` MSAA) and
     /// depth (`LoadOp::Load`), resolving MSAA into [`Self::resolve_view`] and discarding the
     /// transient multisampled color attachment on completion while preserving depth.

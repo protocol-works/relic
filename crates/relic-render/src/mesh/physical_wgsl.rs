@@ -120,11 +120,11 @@ fn eval_rect_area_light(
     var lit = kd * surf.albedo_diff * (PI * diffuse)
         + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
 
-    if surf.has_sheen {
+    if surf.sheen_inv_alpha > 0.0 {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
         lit += surf.sheen_scaled * (sheen_albedo * diffuse);
     }
-    if surf.has_clearcoat {
+    if surf.clearcoat > 0.0 {
         let coat = ltc_specular(frame, surf.ndotv, cc_rough, c0, c1, c2, c3);
         let f_coat = 0.04 + 0.96 * pow5(clamp(1.0 - surf.ndotv, 0.0, 1.0));
         lit = lit * (1.0 - surf.clearcoat * f_coat)
@@ -173,7 +173,6 @@ fn brdf_with_anisotropy(
 ) -> BrdfSurface {
     var surf = surf_in;
     let alpha = max(roughness * roughness, 0.002);
-    surf.has_aniso = true;
     surf.aniso_strength = strength;
     surf.aniso_t = t;
     surf.aniso_b = cross(surf.n, t);

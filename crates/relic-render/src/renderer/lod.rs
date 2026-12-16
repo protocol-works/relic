@@ -7,7 +7,7 @@ use relic_core::{Camera, Frustum, Geometry, LodEntry, LodSelection, Scene, trans
 use super::draw::is_node_outlined;
 use super::{
     Bounds, GeoKey, MeshItem, OffscreenCaster, PrepareScratch, Renderer, SortedItem, SortedKind,
-    TransmissiveItem, TransmissiveKind, base_scale, mesh_pipeline_key,
+    TransmissiveItem, TransmissiveKind, base_scale, is_solid_opaque, mesh_pipeline_key,
     quantized_front_to_back_depth,
 };
 use crate::mesh::InstanceData;
@@ -202,14 +202,16 @@ impl Renderer {
         .with_lod_fade(lod_fade);
         let batch_order = self.ensure_batch(device, key, geometry, frame);
         self.stats.instances += 1;
+        let pipeline = mesh_pipeline_key(material);
         let item = MeshItem {
             node: lod.node,
             key,
             batch_order,
             instance,
-            pipeline: mesh_pipeline_key(material),
+            pipeline,
             tex,
             depth_bucket: quantized_front_to_back_depth(depth),
+            solid: is_solid_opaque(material, pipeline, lod_fade),
             cutout,
             cast_shadow,
             frustum_culled: lod.frustum_culled,

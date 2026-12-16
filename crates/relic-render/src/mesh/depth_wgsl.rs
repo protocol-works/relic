@@ -1,0 +1,103 @@
+//! Vertex-only opaque depth pre-pass WGSL and tracked draw helper for [`super::InstancedMeshPass`].
+//!
+//! Purely opaque meshes (`AlphaMode::Opaque` without alpha cutout or dithered LOD cross-fade)
+//! establish exact nearest depth in a fragment-free pre-pass (`fragment: None`,
+//! `CompareFunction::Less`, `depth_write_enabled: true`). The following color pass shades those
+//! draws with `CompareFunction::Equal`, `depth_write_enabled: false`, and a `discard`-free
+//! fragment shader variant so overdrawn fragments never execute multi-light PBR shading and TBDR
+//! hardware hidden-surface removal / Early-Z remain unconditionally active.
+
+use std::ops::Range;
+
+use super::InstancedMeshPass;
+
+/// Color-pass depth and shader mode for [`InstancedMeshPass`] draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OpaqueColorMode {
+    /// General pipeline supporting alpha-cutout `discard`, alpha-to-coverage, dithered LOD
+    /// cross-fades, and translucent blends (`CompareFunction::LessEqual`).
+    #[default]
+    Standard,
+    /// Purely solid opaque draw (`alpha_cutoff == 0`, `lod_fade == 0`, zero `discard`) when no
+    /// depth pre-pass preceded the color pass (`CompareFunction::Less`, `depth_write: true`).
+    Solid,
+    /// Purely solid opaque draw shaded after the vertex-only depth pre-pass
+    /// (`CompareFunction::Equal`, `depth_write: false`, zero `discard`).
+    SolidAfterPrepass,
+}
+
+/// Vertex attributes read by [`DEPTH_PREPASS_WGSL`]: position only (`12` B of `32` B stride).
+pub(crate) const DEPTH_VERTEX_ATTRS: [wgpu::VertexAttribute; 1] =
+    wgpu::vertex_attr_array![0 => Float32x3];
+
+/// Instance attributes read by [`DEPTH_PREPASS_WGSL`]: translation, scale, and unit quaternion
+/// (`48` B of `192` B stride).
+pub(crate) const DEPTH_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    3 => Float32x4,
+    4 => Float32x4,
+    5 => Float32x4
+];
+
+/// Vertex-only WGSL for the camera opaque depth pre-pass.
+///
+/// Shares the exact transform expression and `@invariant @builtin(position)` contract with
+/// [`super::wgsl::MESH_VERTEX_WGSL`] so rasterized clip-space depth matches bit-for-bit under
+/// `CompareFunction::Equal`.
+pub(crate) const DEPTH_PREPASS_WGSL: &str = r#"
+struct DepthCamera {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: DepthCamera;
+
+struct DepthVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(3) inst_pos_emissive: vec4<f32>,
+    @location(4) inst_scale_fog: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+};
+
+struct DepthVertOut {
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+};
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+@vertex
+fn vs_depth(v: DepthVertIn) -> DepthVertOut {
+    let scaled = v.pos * v.inst_scale_fog.xyz;
+    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
+    var out: DepthVertOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    return out;
+}
+"#;
+
+impl InstancedMeshPass {
+    /// Records `instance_range` into an active camera depth pre-pass where `@group(0)` and the
+    /// depth-only pipeline are already bound, deduplicating vertex/index buffer binds across
+    /// consecutive ranges of the same geometry batch.
+    pub(crate) fn draw_depth_prepass_tracked(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance_range: Range<u32>,
+        active_batch_ptr: &mut usize,
+    ) {
+        let start = instance_range.start.min(self.count);
+        let end = instance_range.end.min(self.count);
+        if start >= end || self.index_count == 0 {
+            return;
+        }
+        let batch_ptr = std::ptr::from_ref(self) as usize;
+        if *active_batch_ptr != batch_ptr {
+            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            *active_batch_ptr = batch_ptr;
+        }
+        pass.draw_indexed(0..self.index_count, 0, start..end);
+    }
+}

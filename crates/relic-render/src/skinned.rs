@@ -769,11 +769,7 @@ impl SkinnedMeshPass {
         self.pipelines[key.index()].get_or_init(|| {
             let shader = self.pbr_shader();
             let buffers = lightmap::lit_vertex_buffers();
-            let compare = if key.depth_write {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
+            let compare = wgpu::CompareFunction::LessEqual;
             let cull_mode = if key.double_sided {
                 None
             } else {

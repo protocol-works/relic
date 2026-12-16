@@ -17,7 +17,9 @@ use super::surface_detail_wgsl::{
 pub(crate) use super::translucency_wgsl::TRANSLUCENCY_WGSL;
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
-use crate::light_clusters::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
+use crate::light_clusters::{
+    LIGHT_CLUSTER_WGSL, light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
+};
 
 pub(crate) const MESH_COMMON_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
@@ -83,7 +85,7 @@ fn sample_brdf_lut(uv: vec2<f32>) -> vec4<f32> {
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;
 
 struct VertOut {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) @interpolate(flat) color_metallic: vec4<f32>,
@@ -161,6 +163,32 @@ fn vs_main(v: VertIn) -> VertOut {
     return out;
 }
 "#;
+
+/// Alpha of a solid opaque surface with zero `discard` instructions so hardware Early-Z and
+/// TBDR hidden-surface removal stay active.
+const SOLID_ALPHA_WGSL: &str =
+    "    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);";
+
+/// Shadow-mode extraction for a solid surface without IGN-dithered LOD cross-fade `discard`.
+const SOLID_SHADOW_FADE_WGSL: &str = "    let shadow_mode = in.emissive_fog_shadow_ao.z;";
+
+/// Shadow-mode extraction with IGN-dithered LOD cross-fade `discard` when packed in `z`.
+const DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emissive_fog_shadow_ao.z;
+    var shadow_mode = raw_shadow_fade;
+    if abs(raw_shadow_fade) >= 3.5 {
+        let mag = abs(raw_shadow_fade) - 4.0;
+        shadow_mode = floor(mag);
+        let cov = mag - shadow_mode;
+        let px = floor(in.clip_pos.xy);
+        let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
+        if raw_shadow_fade > 0.0 {
+            if ign < (1.0 - cov) {
+                discard;
+            }
+        } else if ign >= cov {
+            discard;
+        }
+    }"#;
 
 /// The alpha test of the lit fragment stage: fragments below the cutoff are discarded whole,
 /// applying per-material screen-space derivative mip-coverage preservation and `fwidth` sharpening
@@ -306,18 +334,14 @@ struct BrdfSurface {
     albedo_diff: vec3<f32>,
     f0: vec3<f32>,
     ndotv: f32,
-    alpha2: f32,
     k_direct: f32,
     gv: f32,
-    has_clearcoat: bool,
     clearcoat: f32,
     cc_alpha2: f32,
     cc_k_direct: f32,
     gv_cc: f32,
-    has_sheen: bool,
     sheen_scaled: vec3<f32>,
     sheen_inv_alpha: f32,
-    has_aniso: bool,
     aniso_strength: f32,
     aniso_t: vec3<f32>,
     aniso_b: vec3<f32>,
@@ -345,11 +369,11 @@ fn build_brdf_surface(
     let r = roughness + 1.0;
     let k_direct = (r * r) * 0.125;
     let gv = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
-    let has_clearcoat = clearcoat > 1e-4;
+    let active_cc = select(0.0, clearcoat, clearcoat > 1e-4);
     var cc_alpha2 = 0.0;
     var cc_k_direct = 0.0;
     var gv_cc = 0.0;
-    if has_clearcoat {
+    if active_cc > 0.0 {
         let cc_alpha = max(cc_rough * cc_rough, 0.002);
         cc_alpha2 = cc_alpha * cc_alpha;
         let cc_r = cc_rough + 1.0;
@@ -367,18 +391,16 @@ fn build_brdf_surface(
     surf.albedo_diff = albedo * ((1.0 - metallic) * (1.0 - transmission) * (1.0 / PI));
     surf.f0 = f0;
     surf.ndotv = ndotv;
-    surf.alpha2 = alpha * alpha;
     surf.k_direct = k_direct;
     surf.gv = gv;
-    surf.has_clearcoat = has_clearcoat;
-    surf.clearcoat = clearcoat;
+    surf.clearcoat = active_cc;
     surf.cc_alpha2 = cc_alpha2;
     surf.cc_k_direct = cc_k_direct;
     surf.gv_cc = gv_cc;
-    surf.has_sheen = has_sheen;
-    surf.sheen_scaled = (1.0 - metallic) * sheen_rgb;
+    surf.sheen_scaled = select(vec3<f32>(0.0), (1.0 - metallic) * sheen_rgb, has_sheen);
     surf.sheen_inv_alpha = sheen_inv_alpha;
     // Isotropic until `brdf_with_anisotropy` stretches it; see `ggx_d`.
+    surf.aniso_strength = 0.0;
     surf.aniso_at = alpha;
     surf.aniso_ab = alpha;
     surf.aniso_iso = alpha * alpha;
@@ -405,11 +427,11 @@ fn eval_direct_brdf(
     let spec = (d * g * inv_denom) * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
-    if surf.has_sheen {
+    if surf.sheen_inv_alpha > 0.0 {
         base += surf.sheen_scaled * (d_charlie_inv(ndoth, surf.sheen_inv_alpha) * v_neubelt(surf.ndotv, ndotl));
     }
 
-    if surf.has_clearcoat {
+    if surf.clearcoat > 0.0 {
         let d_cc = d_ggx_a2(ndoth, surf.cc_alpha2);
         let gl_cc = ndotl / max(ndotl * (1.0 - surf.cc_k_direct) + surf.cc_k_direct, 1e-5);
         let f_cc = f_schlick(vdoth, vec3<f32>(0.04));
@@ -483,22 +505,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 /*ALBEDO*/
 /*CUTOUT*/
 
-    let raw_shadow_fade = in.emissive_fog_shadow_ao.z;
-    var shadow_mode = raw_shadow_fade;
-    if abs(raw_shadow_fade) >= 3.5 {
-        let mag = abs(raw_shadow_fade) - 4.0;
-        shadow_mode = floor(mag);
-        let cov = mag - shadow_mode;
-        let px = floor(in.clip_pos.xy);
-        let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
-        if raw_shadow_fade > 0.0 {
-            if ign < (1.0 - cov) {
-                discard;
-            }
-        } else if ign >= cov {
-            discard;
-        }
-    }
+/*SHADOW_FADE*/
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
@@ -528,25 +535,40 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 /*NORMAL*/
         let ior_ratio = (ior - 1.0) / (ior + 1.0);
         let base_dielec_f0 = clamp(ior_ratio * ior_ratio, 0.0, 0.25);
-        let wet = apply_material_wetness(
-            decode_instance_wetness(in.emissive_fog_shadow_ao.y),
-            albedo,
-            metallic,
-            base_raw_roughness,
-            mapped_n,
-            geom_n,
-            normal_sample.a,
-            ao,
-            base_dielec_f0,
-            base_clearcoat,
+        let wetness_amount = decode_instance_wetness(in.emissive_fog_shadow_ao.y);
+        var wet_n = mapped_n;
+        var wet_raw_rough = base_raw_roughness;
+        var clearcoat = base_clearcoat;
+        var wet_cc_rough = base_cc_rough;
+        var dielec_f0 = base_dielec_f0;
+        if wetness_amount > 1e-4 {
+            let wet = apply_material_wetness(
+                wetness_amount,
+                albedo,
+                metallic,
+                base_raw_roughness,
+                mapped_n,
+                geom_n,
+                normal_sample.a,
+                ao,
+                base_dielec_f0,
+                base_clearcoat,
+                base_cc_rough,
+            );
+            albedo = wet.albedo;
+            wet_n = wet.n;
+            wet_raw_rough = wet.raw_roughness;
+            clearcoat = wet.clearcoat;
+            wet_cc_rough = wet.cc_raw_roughness;
+            dielec_f0 = wet.dielec_f0;
+        }
+        let n = wet_n;
+        let roughness = specular_aa_roughness(wet_raw_rough, dn1, dn2);
+        let cc_rough = select(
             base_cc_rough,
+            specular_aa_roughness(wet_cc_rough, dn1, dn2),
+            clearcoat > 1e-4,
         );
-        albedo = wet.albedo;
-        let n = wet.n;
-        let roughness = specular_aa_roughness(wet.raw_roughness, dn1, dn2);
-        let clearcoat = wet.clearcoat;
-        let cc_rough = specular_aa_roughness(wet.cc_raw_roughness, dn1, dn2);
-        let dielec_f0 = wet.dielec_f0;
 
         let v = normalize(u.camera_pos.xyz - in.world_pos);
         let ndotv = max(dot(n, v), 1e-4);
@@ -579,6 +601,28 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let env_scale = max(u.env_params.x, 0.0);
         let rim_global = max(u.env_params.y, 0.0);
         let bevel_strength = u.env_params.z;
+        let studio_fill = max(u.irr_fog.z, 0.0);
+
+        let f_env = f_schlick_roughness(ndotv, f0, roughness);
+        let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+        var f_cc_env = 0.0;
+        if surf.clearcoat > 0.0 {
+            f_cc_env = f_schlick_roughness(ndotv, vec3<f32>(0.04), cc_rough).x;
+        }
+        let cc_atten = 1.0 - clearcoat * f_cc_env;
+
+        // Evaluate lightmap, emissive, and Fresnel rim before the 128-light loop so
+        // `lightmap_sample` (7 floats) and `emissive_sample` (3 floats) do not occupy live
+        // registers across dynamic light evaluation.
+        var pre_hdr = baked_diffuse(
+            lightmap_sample, kd_env * (1.0 - diffuse_loss) * albedo * ao * cc_atten,
+            in.world_pos, n, geom_n,
+        ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
+        let rim_factor = rim_strength * rim_global * studio_fill;
+        if rim_factor > 0.0 {
+            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+                * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
+        }
 
         var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
@@ -592,12 +636,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 /// Shading of light slot `i`: the body of the loops that [`light_loops_wgsl`] generates, shared
 /// with [`crate::SkinnedMeshPass`]. Both fragment stages declare what it reads, among them the
 /// translucency terms of [`SURFACE_TRANSLUCENCY_WGSL`].
-pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.lights[i].pos_kind;
+pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.lights[i];
+            let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
             if kind < 0.5 {
-                let dir_range = u.lights[i].dir_range;
-                let color_int = u.lights[i].color_intensity;
+                let dir_range = light.dir_range;
+                let color_int = light.color_intensity;
                 let l_color = color_int.rgb;
                 let l_intensity = color_int.w;
                 let l = normalize(dir_range.xyz);
@@ -610,7 +655,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                 if l_intensity <= 0.0 || (ndotl <= 0.0 && !transl_on) {
                     continue;
                 }
-                let spot_shadow = u.lights[i].spot_shadow;
+                let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
                     let base_slot = u32(spot_shadow.z + 0.5);
@@ -644,27 +689,24 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                 lo += eval_direct_light(surf, l, ndotl, rad, transl_diff, transl_on);
             } else if kind < 1.5 {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let range = u.lights[i].dir_range.w;
+                let range = light.dir_range.w;
                 let dist2 = dot(to_light, to_light);
                 if (range > 0.0 && dist2 >= range * range)
                     || (dot(n, to_light) <= 0.0 && !transl_on) {
                     continue;
                 }
-                let color_int = u.lights[i].color_intensity;
+                let color_int = light.color_intensity;
                 let l_intensity = color_int.w;
                 if l_intensity <= 0.0 {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let ndotl = dot(n, l);
-                if ndotl <= 0.0 && !transl_on {
                     continue;
                 }
                 let atten = distance_attenuation_sq(dist2, range);
                 if atten <= 0.0 {
                     continue;
                 }
-                let spot_shadow = u.lights[i].spot_shadow;
+                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let ndotl = dot(n, l);
+                let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
                     shadow = sample_point_shadow_pcf(
@@ -685,29 +727,26 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                 lo += eval_direct_light(surf, l, ndotl, rad, transl_diff, transl_on);
             } else if kind < 2.5 {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let dir_range = u.lights[i].dir_range;
+                let dir_range = light.dir_range;
                 let range = dir_range.w;
                 let dist2 = dot(to_light, to_light);
                 if (range > 0.0 && dist2 >= range * range)
                     || (dot(n, to_light) <= 0.0 && !transl_on) {
                     continue;
                 }
-                let color_int = u.lights[i].color_intensity;
-                let l_intensity = color_int.w;
-                if l_intensity <= 0.0 {
-                    continue;
-                }
+                let spot_shadow = light.spot_shadow;
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let spot_shadow = u.lights[i].spot_shadow;
                 let cos_outer = spot_shadow.y;
                 let cos_theta = dot(l, normalize(dir_range.xyz));
                 if cos_theta <= cos_outer {
                     continue;
                 }
-                let ndotl = dot(n, l);
-                if ndotl <= 0.0 && !transl_on {
+                let color_int = light.color_intensity;
+                let l_intensity = color_int.w;
+                if l_intensity <= 0.0 {
                     continue;
                 }
+                let ndotl = dot(n, l);
                 let atten = distance_attenuation_sq(dist2, range);
                 let cos_inner = spot_shadow.x;
                 let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
@@ -740,59 +779,114 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
                 let rad = color_int.rgb * (l_intensity * 2.35 * atten * cone * shadow) * gobo_tint;
                 lo += eval_direct_light(surf, l, ndotl, rad, transl_diff, transl_on);
             } else if kind < 3.5 {
-                let color_int = u.lights[i].color_intensity;
+                let color_int = light.color_intensity;
                 if color_int.w > 0.0 {
-                    let up = normalize(u.lights[i].dir_range.xyz);
+                    let up = normalize(light.dir_range.xyz);
                     let hemi_t = dot(n, up) * 0.5 + 0.5;
-                    hemi_extra += mix(u.lights[i].spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
+                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                     if transl_on {
-                        hemi_back += mix(u.lights[i].spot_shadow.rgb, color_int.rgb, 1.0 - hemi_t)
+                        hemi_back += mix(light.spot_shadow.rgb, color_int.rgb, 1.0 - hemi_t)
                             * color_int.w;
                     }
                 }
             } else {
-                let color_int = u.lights[i].color_intensity;
+                let color_int = light.color_intensity;
                 if color_int.w > 0.0 {
                     lo += eval_rect_area_light(
                         surf, roughness, cc_rough, sheen_rough,
                         pos_kind.xyz - in.world_pos,
-                        u.lights[i].dir_range.xyz,
-                        u.lights[i].spot_shadow.xyz,
+                        light.dir_range.xyz,
+                        light.spot_shadow.xyz,
                         color_int.rgb * color_int.w,
                     );
                 }
             }
 "#;
 
-/// Fragment stage after the light loop.
-const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
+/// Isotropic standard-PBR (`StandardMaterial`, no clearcoat/sheen/anisotropy/translucency)
+/// unshadowed point-light loop body reading only scalar/vec3 locals so extended `BrdfSurface`
+/// fields do not occupy live registers across the clustered point-light loop.
+pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                            let light = u.lights[i];
+                            let to_light = light.pos_kind.xyz - in.world_pos;
+                            let range = light.dir_range.w;
+                            let dist2 = dot(to_light, to_light);
+                            if (range > 0.0 && dist2 >= range * range) || dot(p_n, to_light) <= 0.0 {
+                                continue;
+                            }
+                            let color_int = light.color_intensity;
+                            let l_intensity = color_int.w;
+                            if l_intensity <= 0.0 {
+                                continue;
+                            }
+                            let atten = distance_attenuation_sq(dist2, range);
+                            if atten <= 0.0 {
+                                continue;
+                            }
+                            let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                            let ndotl = dot(p_n, l);
+                            if ndotl <= 0.0 {
+                                continue;
+                            }
+                            let h = normalize(p_v + l);
+                            let ndoth = max(dot(p_n, h), 0.0);
+                            let vdoth = max(dot(p_v, h), 0.0);
+                            let d = d_ggx_a2(ndoth, p_a2);
+                            let gl = ndotl / max(ndotl * (1.0 - p_k) + p_k, 1e-5);
+                            let f = f_schlick(vdoth, p_f0);
+                            let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * f * p_ms;
+                            let rad = color_int.rgb * (l_intensity * 2.35 * atten * ndotl);
+                            lo += ((vec3<f32>(1.0) - f) * p_diff + spec) * rad;
+"#;
+
+/// Specialized shading body for the trailing unshadowed point-light slice `pt_start..light_count`
+/// when clearcoat, sheen, anisotropy, or translucency is active.
+pub(crate) const MESH_UNSHADOWED_POINT_BODY_WGSL: &str = r#"                            let light = u.lights[i];
+            let to_light = light.pos_kind.xyz - in.world_pos;
+            let range = light.dir_range.w;
+            let dist2 = dot(to_light, to_light);
+            if (range > 0.0 && dist2 >= range * range)
+                || (dot(surf.n, to_light) <= 0.0 && !transl_on) {
+                continue;
+            }
+            let color_int = light.color_intensity;
+            let l_intensity = color_int.w;
+            if l_intensity <= 0.0 {
+                continue;
+            }
+            let atten = distance_attenuation_sq(dist2, range);
+            if atten <= 0.0 {
+                continue;
+            }
+            let l = to_light * inverseSqrt(max(dist2, 1e-8));
+            let ndotl = dot(surf.n, l);
+            let rad = color_int.rgb * (l_intensity * 2.35 * atten);
+            lo += eval_direct_light(surf, l, ndotl, rad, transl_diff, transl_on);
+"#;
+
+/// Fragment stage between the prefix light loop (`0..pt_start`) and the trailing unshadowed
+/// point-light loop (`pt_start..light_count`), finalizing all non-point terms so their registers
+/// die before the clustered point-light loop.
+const MESH_FRAGMENT_MID_WGSL: &str = r#"
+        var post_direct = vec3<f32>(0.0);
         let ao_glint_tail = unpack_ao_glint(in.emissive_fog_shadow_ao.w);
         if ao_glint_tail.y > 0.0 {
-            lo += eval_glint_direct(
+            post_direct += eval_glint_direct(
                 surf, in.world_pos, in.uv, dp1, dp2, duv1, duv2,
                 ao_glint_tail.y, ao_glint_tail.z, shadow_mask,
             );
         }
         let ms_comp = vec3<f32>(1.0) + f0 * ms_k;
-        let studio_fill = max(u.irr_fog.z, 0.0);
         if rim_global > 0.0 && env_scale > 0.0 && studio_fill > 0.0 {
             let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
             let fill_ndotl = dot(n, fill_dir);
             if fill_ndotl > 0.0 {
                 let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
-                lo += eval_direct_brdf(surf, fill_dir, fill_ndotl, fill_rad);
+                post_direct += eval_direct_brdf(surf, fill_dir, fill_ndotl, fill_rad);
             }
         }
 
-        let f_env = f_schlick_roughness(ndotv, f0, roughness);
-        let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
-        var f_cc_env = 0.0;
-        if surf.has_clearcoat {
-            f_cc_env = f_schlick_roughness(ndotv, vec3<f32>(0.04), cc_rough).x;
-        }
-        let cc_atten = 1.0 - clearcoat * f_cc_env;
         var refl = reflect(-v, n);
-        if surf.has_aniso {
+        if surf.aniso_strength > 0.0 {
             refl = aniso_reflection(surf, roughness);
         }
 
@@ -810,12 +904,12 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
                 * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = prefiltered * (f_env * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp * ao * cc_atten;
 
-            if surf.has_clearcoat {
+            if surf.clearcoat > 0.0 {
                 let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;
                 let cc_pref = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, cc_rough * 5.0).rgb * ibl_intensity;
                 env_spec += clearcoat * cc_pref * (0.04 * cc_brdf.x + cc_brdf.y) * ao;
             }
-            if surf.has_sheen {
+            if surf.sheen_inv_alpha > 0.0 {
                 let sheen_alb = sample_brdf_lut(vec2<f32>(ndotv, sheen_rough)).z;
                 ambient_diff += surf.sheen_scaled * sheen_alb * irradiance * ao * cc_atten;
             }
@@ -825,21 +919,18 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
                 * f_env * ms_comp * env_scale * ao * cc_atten;
-            if surf.has_clearcoat {
+            if surf.clearcoat > 0.0 {
                 env_spec += studio_env(refl, primary_key_dir, primary_key_tint, cc_rough)
                     * (clearcoat * f_cc_env * env_scale * ao);
             }
-            if surf.has_sheen {
+            if surf.sheen_inv_alpha > 0.0 {
                 let sheen_alb = sample_brdf_lut(vec2<f32>(ndotv, sheen_rough)).z;
                 ambient_diff += surf.sheen_scaled * sheen_alb
                     * (hemi * u.ambient.rgb * max(u.ambient.w, 0.25) + vec3<f32>(0.25) * env_scale) * ao * cc_atten;
             }
         }
 
-        ambient_diff += baked_diffuse(
-            lightmap_sample, kd_env * (1.0 - diffuse_loss) * albedo * ao * cc_atten,
-            in.world_pos, n, geom_n,
-        );
+        ambient_diff += pre_hdr;
 /*TRANSLUCENT_AMBIENT*/
 
         var transmitted = vec3<f32>(0.0);
@@ -868,13 +959,6 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
             }
         }
 
-        var fresnel_rim = vec3<f32>(0.0);
-        let rim_factor = rim_strength * rim_global * studio_fill;
-        if rim_factor > 0.0 {
-            fresnel_rim = pow(1.0 - ndotv, 3.5) * rim_factor
-                * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
-        }
-
         var bevel = vec3<f32>(0.0);
         if bevel_strength > 0.0001 {
             let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
@@ -882,9 +966,13 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
+        let non_point_hdr = ambient_diff + env_spec + transmitted + bevel + post_direct;
 
-        let emissive_term = in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
-        let hdr = ambient_diff + env_spec + transmitted + lo + fresnel_rim + bevel + emissive_term;
+"#;
+
+/// Fragment stage after the trailing unshadowed point-light loop.
+const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
+        let hdr = non_point_hdr + lo;
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
@@ -919,12 +1007,27 @@ pub(crate) fn mesh_fragment_wgsl(coverage: bool) -> String {
 /// [`mesh_fragment_wgsl`], with `detail` the surface-detail variant that also reads the
 /// material's detail map and parallax height (see [`super::surface_detail_wgsl`]).
 pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String {
-    let cutout = if coverage {
-        CUTOUT_COVERAGE_WGSL
+    mesh_fragment_wgsl_mode(false, coverage, detail)
+}
+
+/// [`mesh_fragment_wgsl_variant`], with `solid` omitting all alpha-cutout and LOD cross-fade
+/// `discard` statements for pure opaque Early-Z / TBDR HSR pipelines.
+pub(crate) fn mesh_fragment_wgsl_mode(solid: bool, coverage: bool, detail: bool) -> String {
+    let (cutout, shadow_fade, helpers) = if solid {
+        (SOLID_ALPHA_WGSL, SOLID_SHADOW_FADE_WGSL, "")
+    } else if coverage {
+        (
+            CUTOUT_COVERAGE_WGSL,
+            DITHER_SHADOW_FADE_WGSL,
+            CUTOUT_HELPERS_WGSL,
+        )
     } else {
-        CUTOUT_DISCARD_WGSL
+        (
+            CUTOUT_DISCARD_WGSL,
+            DITHER_SHADOW_FADE_WGSL,
+            CUTOUT_HELPERS_WGSL,
+        )
     };
-    let helpers = CUTOUT_HELPERS_WGSL;
     let (samples, albedo, normal, detail_helpers) = if detail {
         (
             DETAIL_SAMPLES_WGSL,
@@ -936,16 +1039,19 @@ pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String
         (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
     };
     format!(
-        "{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
+        "{}{}{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
         MESH_FRAGMENT_HEAD_WGSL
             .replace("/*MATERIAL_SAMPLES*/", samples)
             .replace("/*ALBEDO*/", albedo)
             .replace("/*NORMAL*/", normal)
             .replace("/*CUTOUT*/", cutout)
+            .replace("/*SHADOW_FADE*/", shadow_fade)
             .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
             .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
-        light_loops_wgsl(MESH_LIGHT_BODY_WGSL),
-        MESH_FRAGMENT_TAIL_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
+        light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
+        MESH_FRAGMENT_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
+        light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),
+        MESH_FRAGMENT_TAIL_WGSL,
         lit_irradiance_volume_wgsl()
     )
 }
@@ -953,15 +1059,20 @@ pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String
 /// The lit mesh shader module; see [`mesh_fragment_wgsl`] for `coverage`.
 #[cfg(test)]
 pub(crate) fn build_mesh_wgsl(coverage: bool) -> String {
-    build_mesh_wgsl_variant(coverage, false)
+    build_mesh_wgsl_mode(false, coverage, false)
 }
 
-/// [`build_mesh_wgsl`], with `detail` the surface-detail variant (see
-/// [`mesh_fragment_wgsl_variant`]).
+/// [`build_mesh_wgsl`], with `detail` the surface-detail variant.
+#[cfg(test)]
 pub(crate) fn build_mesh_wgsl_variant(coverage: bool, detail: bool) -> String {
+    build_mesh_wgsl_mode(false, coverage, detail)
+}
+
+/// [`build_mesh_wgsl`], with `solid` omitting `discard` and `detail` reading surface detail.
+pub(crate) fn build_mesh_wgsl_mode(solid: bool, coverage: bool, detail: bool) -> String {
     format!(
         "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
-        mesh_fragment_wgsl_variant(coverage, detail)
+        mesh_fragment_wgsl_mode(solid, coverage, detail)
     )
 }
 

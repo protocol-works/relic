@@ -55,7 +55,7 @@ use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
 use pipeline_key::{
-    line_blend, mesh_pipeline_key, pipeline_bucket, quantized_front_to_back_depth,
+    is_solid_opaque, line_blend, mesh_pipeline_key, pipeline_bucket, quantized_front_to_back_depth,
     shader_pipeline_key,
 };
 use scratch::{
@@ -129,6 +129,7 @@ struct MeshDraw {
     pipeline: MeshPipelineKey,
     tex: MatTexKey,
     depth_bucket: u16,
+    solid: bool,
 }
 
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
@@ -193,10 +194,12 @@ pub struct Renderer {
     viewport: [f32; 2],
     lit_frame: lighting::LitFrameState,
     light_culling: bool,
+    depth_prepass: bool,
     box_capacity: usize,
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
     camera_binding: CameraBinding,
+    depth_camera_bg: wgpu::BindGroup,
     mesh_shared: Arc<SharedMeshPipelines>,
     shared_lit_scene: SharedLitScene,
     batches: HashMap<GeoKey, GeoBatch>,
@@ -282,6 +285,9 @@ impl Renderer {
     ) -> Self {
         let camera_binding = CameraBinding::new(device);
         let mesh_shared = Arc::new(SharedMeshPipelines::new(device, formats));
+        let depth_camera_bg = mesh_shared
+            .resources()
+            .create_depth_bind_group(&camera_binding.buffer);
         Self {
             device: device.clone(),
             formats,
@@ -291,10 +297,12 @@ impl Renderer {
             viewport: FALLBACK_VIEWPORT,
             lit_frame: lighting::LitFrameState::default(),
             light_culling: true,
+            depth_prepass: true,
             box_capacity,
             sphere_capacity,
             ribbon_vertex_capacity,
             camera_binding,
+            depth_camera_bg,
             mesh_shared,
             shared_lit_scene: SharedLitScene::default(),
             batches: HashMap::new(),
@@ -657,14 +665,16 @@ impl Renderer {
             };
             let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
             let depth = view_depth(center);
+            let pipeline = mesh_pipeline_key(material);
             let item = MeshItem {
                 node: entry.node,
                 key,
                 batch_order,
                 instance,
-                pipeline: mesh_pipeline_key(material),
+                pipeline,
                 tex,
                 depth_bucket: quantized_front_to_back_depth(depth),
+                solid: is_solid_opaque(material, pipeline, 0.0),
                 cutout,
                 cast_shadow: entry.cast_shadow,
                 frustum_culled: entry.frustum_culled,
@@ -988,6 +998,7 @@ impl Renderer {
                 pipeline: item.pipeline,
                 tex: item.tex,
                 depth_bucket: item.depth_bucket,
+                solid: item.solid,
             };
             Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
@@ -1033,6 +1044,7 @@ impl Renderer {
                         pipeline: mesh.pipeline,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
+                        solid: false,
                     };
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Mesh(last))
@@ -1122,6 +1134,7 @@ impl Renderer {
                         pipeline: mesh.pipeline,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
+                        solid: false,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Mesh(last))
@@ -2027,11 +2040,16 @@ impl Renderer {
             a: 1.0,
         };
         let keep_depth = store_depth(self);
+        let prepass_ran = self.encode_depth_prepass(encoder, target);
         if self.scene_capture.any() {
             {
                 let ts = self.pass_timestamps("scene opaque");
-                let mut pass = target.begin_clear_pass(encoder, clear, true, true, ts);
-                self.draw_opaque_phase(&mut pass);
+                let mut pass = if prepass_ran {
+                    target.begin_after_depth_prepass(encoder, clear, true, true, ts)
+                } else {
+                    target.begin_clear_pass(encoder, clear, true, true, ts)
+                };
+                self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
             }
             if let Some(grab) = &mut self.transmission_grab {
                 let mips = self.scene_capture.needs_mips();
@@ -2046,8 +2064,13 @@ impl Renderer {
             }
         } else {
             let ts = self.pass_timestamps("scene");
-            let mut pass = target.begin_clear_pass(encoder, clear, false, keep_depth, ts);
-            self.draw(&mut pass);
+            let mut pass = if prepass_ran {
+                target.begin_after_depth_prepass(encoder, clear, false, keep_depth, ts)
+            } else {
+                target.begin_clear_pass(encoder, clear, false, keep_depth, ts)
+            };
+            self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
+            self.draw_transmissive_and_transparent_phase(&mut pass);
             custom_draws(self, &mut pass);
         }
     }

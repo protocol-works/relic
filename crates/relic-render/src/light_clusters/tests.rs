@@ -89,8 +89,29 @@ fn cluster_of_with_key_error(
             key.next_down()
         };
     }
-    let slice = (key * scale + bias).clamp(0.0, last) as usize;
+    let slice_pos = key * scale + bias;
+    let slice = slice_pos.clamp(0.0, last) as usize;
     Some((slice * TILES_Y + ty) * TILES_X + tx)
+}
+
+fn z_bin_of_with_key_error(camera: &Camera, slices: DepthSlices, p: Vec3, steps: i32) -> usize {
+    let depth = (p - camera.eye).dot(camera.forward());
+    let [scale, bias, last, log] = slices.uniform();
+    let mut key = if log > 0.5 {
+        depth.max(1.0e-6).log2()
+    } else {
+        depth
+    };
+    for _ in 0..steps.abs() {
+        key = if steps > 0 {
+            key.next_up()
+        } else {
+            key.next_down()
+        };
+    }
+    let slice_count = (last as usize) + 1;
+    let z_max = (slice_count * Z_BINS_PER_SLICE - 1) as f32;
+    ((key * scale + bias) * (Z_BINS_PER_SLICE as f32)).clamp(0.0, z_max) as usize
 }
 
 fn has(mask: &LightMask, light: usize) -> bool {
@@ -117,13 +138,25 @@ fn assert_conservative(
         if light.pos_kind[3] < 0.5 || light.pos_kind[3] > 2.5 || range <= 0.0 {
             continue;
         }
+        let is_spot = (1.5..2.5).contains(&light.pos_kind[3]);
+        let towards_light = Vec3::new(light.dir_range[0], light.dir_range[1], light.dir_range[2])
+            .normalize_or_zero();
+        let cos_outer = light.spot_shadow[1];
         for _ in 0..4000 {
-            let p = center + seq.in_unit_ball() * range;
+            let offset = seq.in_unit_ball() * range;
+            if is_spot
+                && offset.length_squared() > 1.0e-12
+                && (-offset.normalize()).dot(towards_light) <= cos_outer
+            {
+                continue;
+            }
+            let p = center + offset;
             if let Some(cluster) = cluster_of(camera, slices, p) {
                 visible += 1;
+                let z_bin = z_bin_of_with_key_error(camera, slices, p, 0);
                 assert!(
-                    has(&grid.masks()[cluster], i),
-                    "light {i} missing from cluster {cluster} for point {p}"
+                    has(&grid.masks()[cluster], i) && has(&grid.z_bins()[z_bin], i),
+                    "light {i} missing from cluster {cluster} or z_bin {z_bin} for point {p}"
                 );
             }
         }
@@ -318,8 +351,9 @@ fn thin_distant_depth_range_survives_shader_rounding_of_the_depth_key() {
             for steps in [-4, 4] {
                 if let Some(cluster) = cluster_of_with_key_error(&camera, slices, p, steps) {
                     visible += 1;
+                    let z_bin = z_bin_of_with_key_error(&camera, slices, p, steps);
                     assert!(
-                        has(&grid.masks()[cluster], 0),
+                        has(&grid.masks()[cluster], 0) && has(&grid.z_bins()[z_bin], 0),
                         "light missing {steps} key steps away from {p}"
                     );
                 }
@@ -327,4 +361,71 @@ fn thin_distant_depth_range_survives_shader_rounding_of_the_depth_key() {
         }
         assert!(visible > 4000, "only {visible} visible samples");
     }
+}
+
+#[test]
+fn spot_cone_bounding_sphere_culls_clusters_behind_apex_while_covering_cone() {
+    let camera = perspective();
+    let apex = Vec3::new(0.0, 2.5, 0.0);
+    let shine_dir = Vec3::new(0.0, -0.3, -1.0).normalize();
+    let spot = GpuLight::spot(apex, shine_dir, [1.0; 3], 3.0, 14.0, 0.20, 0.35);
+    let anchor = point(Vec3::new(0.0, 1.0, 10.0), 1.0);
+    let lights = [spot, anchor];
+    let (grid, slices, visible) = assert_conservative(&camera, &lights);
+    assert!(
+        visible > 300,
+        "expected visible cone samples, got {visible}"
+    );
+
+    // A point 5 m behind the spotlight apex (towards the camera, well inside an omnidirectional
+    // 14 m radius around `apex`, but outside the forward-shining cone) must NOT include light 0.
+    let behind_apex = apex - shine_dir * 5.5;
+    let cluster = cluster_of(&camera, slices, behind_apex).expect("on screen");
+    let z_bin = z_bin_of_with_key_error(&camera, slices, behind_apex, 0);
+    let active = (grid.masks()[cluster][0] & grid.z_bins()[z_bin][0]) & 1;
+    assert_eq!(
+        active, 0,
+        "spot cone bounding sphere should cull fragments behind the spotlight apex"
+    );
+}
+
+#[test]
+fn fine_z_bins_reject_disjoint_lights_sharing_the_same_coarse_slice() {
+    let camera = Camera::perspective(
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        0.75,
+        16.0 / 9.0,
+        0.5,
+        200.0,
+    );
+    // Stretch the depth span (`2..160`) so one coarse 3D slice spans ~3.5 units around depth ~25,
+    // then place two small non-overlapping point lights at positions 18.2 and 18.8 inside slice 18.
+    let near_anchor = point(Vec3::new(8.0, 0.0, 18.0), 0.5);
+    let far_anchor = point(Vec3::new(-8.0, 0.0, -135.0), 0.5);
+    let mut probe_grid = LightClusterGrid::default();
+    let probe_slices = probe_grid.bin(&camera, &[near_anchor, far_anchor]);
+    let target_slice = (SLICES as f32 * 0.65).floor();
+    let d_front = probe_slices.depth_at(target_slice + 0.2);
+    let d_back = probe_slices.depth_at(target_slice + 0.8);
+    let p_front = camera.eye + camera.forward() * d_front;
+    let p_back = camera.eye + camera.forward() * d_back;
+    let front_small = point(p_front, 0.15);
+    let back_small = point(p_back, 0.15);
+    let lights = [near_anchor, far_anchor, front_small, back_small];
+    let (grid, slices, _) = assert_conservative(&camera, &lights);
+
+    let c_front = cluster_of(&camera, slices, p_front).expect("front visible");
+    let c_back = cluster_of(&camera, slices, p_back).expect("back visible");
+    assert_eq!(c_front, c_back, "both points share one coarse 3D cluster");
+
+    let zb_front = z_bin_of_with_key_error(&camera, slices, p_front, 0);
+    let zb_back = z_bin_of_with_key_error(&camera, slices, p_back, 0);
+    assert_ne!(
+        zb_front, zb_back,
+        "fine 1D Z-bins must separate the two depths"
+    );
+    assert!(has(&grid.z_bins()[zb_front], 2) && !has(&grid.z_bins()[zb_front], 3));
+    assert!(has(&grid.z_bins()[zb_back], 3) && !has(&grid.z_bins()[zb_back], 2));
 }

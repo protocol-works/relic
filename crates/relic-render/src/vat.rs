@@ -369,11 +369,7 @@ impl VatMeshPass {
         self.pipelines[key.index()].get_or_init(|| {
             let pbr_shader = self.pbr_shader();
             let pbr_buffers = Self::pbr_buffers();
-            let compare = if key.depth_write {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
+            let compare = wgpu::CompareFunction::LessEqual;
             let cull_mode = if key.double_sided {
                 None
             } else {

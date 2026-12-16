@@ -200,7 +200,7 @@ fn eval_glint_direct(
         let ndoth = max(dot(surf.n, h), 0.0);
         let vdoth = max(dot(surf.v, h), 0.0);
         let d_glint = eval_stochastic_glint_ndf(
-            surf.alpha2, gt, gb, uv, glint_density, footprint, h, ndoth,
+            surf.aniso_ab * surf.aniso_ab, gt, gb, uv, glint_density, footprint, h, ndoth,
         );
         let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
         let g = surf.gv * gl;

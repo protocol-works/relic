@@ -558,6 +558,7 @@ impl Default for Lighting {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct MeshUniforms {
     view_proj: [[f32; 4]; 4],
+    /// `xyz` camera eye position, `w` start index of trailing unshadowed point lights.
     camera_pos: [f32; 4],
     /// `xyz` linear fog RGB, `w` `hdr_output` (`1.0` = raw linear HDR, `0.0` = LDR rolloff).
     fog_color: [f32; 4],
@@ -611,6 +612,15 @@ impl MeshUniforms {
         let light_count = scene.lights.len().min(MAX_LIGHTS);
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         lights[..light_count].copy_from_slice(&scene.lights[..light_count]);
+        let mut unshadowed_point_start = light_count;
+        while unshadowed_point_start > 0 {
+            let l = &lights[unshadowed_point_start - 1];
+            if (l.pos_kind[3] - 1.0).abs() < 0.25 && l.spot_shadow[2] < -0.25 {
+                unshadowed_point_start -= 1;
+            } else {
+                break;
+            }
+        }
         let shadow_count = scene.shadow_count.min(MAX_SHADOW_MAPS as u32);
         let hdr_flag = if scene.hdr_output { 1.0 } else { 0.0 };
         let active_ibl = if has_ibl {
@@ -634,7 +644,12 @@ impl MeshUniforms {
         let fwd = camera.forward();
         Self {
             view_proj: camera.view_proj().to_cols_array_2d(),
-            camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
+            camera_pos: [
+                camera.eye.x,
+                camera.eye.y,
+                camera.eye.z,
+                unshadowed_point_start as f32,
+            ],
             fog_color: [
                 scene.fog_color[0],
                 scene.fog_color[1],
@@ -702,6 +717,7 @@ impl MeshUniforms {
     }
 }
 
+pub(crate) mod depth_wgsl;
 pub(crate) mod glint_wgsl;
 pub(crate) mod instance_ext;
 pub(crate) mod lighting_ext_wgsl;
@@ -716,6 +732,7 @@ mod surface_detail_wgsl;
 pub(crate) mod translucency_wgsl;
 pub(crate) mod wgsl;
 
+pub(crate) use depth_wgsl::OpaqueColorMode;
 pub use pipeline_key::{GpuBlendMode, MeshPipelineKey};
 pub(crate) use shared::{
     ActiveMeshDrawState, MeshDrawEncoder, SharedLitScene, SharedMeshPipelines, SharedMeshResources,
@@ -1243,6 +1260,7 @@ impl InstancedMeshPass {
         self.draw_detailed_with_state(
             pass,
             key,
+            OpaqueColorMode::Standard,
             None,
             material_bg,
             detail_bg,
@@ -1255,6 +1273,7 @@ impl InstancedMeshPass {
         &'a self,
         pass: &mut E,
         key: MeshPipelineKey,
+        mode: OpaqueColorMode,
         scene_bg_override: Option<&'a wgpu::BindGroup>,
         material_bg: Option<&'a wgpu::BindGroup>,
         detail_bg: Option<&'a wgpu::BindGroup>,
@@ -1278,17 +1297,17 @@ impl InstancedMeshPass {
         let resources = self.shared.resources();
         let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
 
-        if state.pipeline != Some(key) {
+        if state.pipeline != Some((key, mode)) {
             if state
                 .pipeline
-                .is_none_or(|prev| prev.surface_detail != key.surface_detail)
+                .is_none_or(|(prev, _)| prev.surface_detail != key.surface_detail)
             {
                 state.bg0_ptr = 0;
                 state.bg1_ptr = 0;
                 state.bg2_ptr = 0;
             }
-            pass.set_mesh_pipeline(self.shared.pipeline(key));
-            state.pipeline = Some(key);
+            pass.set_mesh_pipeline(self.shared.pipeline_for_mode(key, mode));
+            state.pipeline = Some((key, mode));
         }
         let bg0_ptr = std::ptr::from_ref(scene_bg) as usize;
         if state.bg0_ptr != bg0_ptr {

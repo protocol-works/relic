@@ -11,9 +11,9 @@ use std::sync::Arc;
 use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId};
 
 use super::geo_key::{GeoKey, base_mesh};
-use super::pipeline_key::mesh_pipeline_key;
+use super::pipeline_key::{is_solid_opaque, mesh_pipeline_key};
 use super::{GeoBatch, Renderer};
-use crate::mesh::{InstancedMeshPass, MeshPipelineKey};
+use crate::mesh::{InstancedMeshPass, MeshPipelineKey, OpaqueColorMode, SharedMeshPipelines};
 
 /// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
 ///
@@ -200,7 +200,7 @@ impl Renderer {
             );
             let key = GeoKey::of(&entry.geometry);
             self.warm_geometry_batch(device, key, &entry.geometry, None, frame, &mut tracker);
-            self.warm_mesh_pipeline(mesh_pipeline_key(&entry.material), &mut tracker);
+            self.warm_material_pipeline(&entry.material, &mut tracker);
         }
 
         // 2. LODs (all level geometries + shared material).
@@ -221,7 +221,14 @@ impl Renderer {
                 let key = GeoKey::of(&level.geometry);
                 self.warm_geometry_batch(device, key, &level.geometry, None, frame, &mut tracker);
             }
-            self.warm_mesh_pipeline(mesh_pipeline_key(&lod.material), &mut tracker);
+            self.warm_material_pipeline(&lod.material, &mut tracker);
+            if lod.cross_fade > 0.0 {
+                self.warm_mesh_pipeline_mode(
+                    mesh_pipeline_key(&lod.material),
+                    OpaqueColorMode::Standard,
+                    &mut tracker,
+                );
+            }
         }
 
         // 3. Instanced meshes.
@@ -261,7 +268,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_mesh_pipeline(mesh_pipeline_key(&entry.mesh.material), &mut tracker);
+            self.warm_material_pipeline(&entry.mesh.material, &mut tracker);
         }
 
         // 4. Batched meshes.
@@ -294,7 +301,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_mesh_pipeline(mesh_pipeline_key(&batch.material), &mut tracker);
+            self.warm_material_pipeline(&batch.material, &mut tracker);
         }
 
         // 5. Skinned meshes.
@@ -534,13 +541,46 @@ impl Renderer {
         }
     }
 
-    fn warm_mesh_pipeline(&self, key: MeshPipelineKey, tracker: &mut WarmTracker) {
-        if self.mesh_shared.has_pipeline(key) {
+    fn warm_material_pipeline(&self, material: &StandardMaterial, tracker: &mut WarmTracker) {
+        let key = mesh_pipeline_key(material);
+        if is_solid_opaque(material, key, 0.0) {
+            if self.depth_prepass {
+                self.warm_depth_pipeline(key.double_sided, tracker);
+                self.warm_mesh_pipeline_mode(key, OpaqueColorMode::SolidAfterPrepass, tracker);
+            } else {
+                self.warm_mesh_pipeline_mode(key, OpaqueColorMode::Solid, tracker);
+            }
+        } else {
+            self.warm_mesh_pipeline_mode(key, OpaqueColorMode::Standard, tracker);
+        }
+    }
+
+    fn warm_depth_pipeline(&self, double_sided: bool, tracker: &mut WarmTracker) {
+        if self.mesh_shared.has_depth_pipeline(double_sided) {
             return;
         }
-        let slot = self.mesh_shared.pipeline_slot(key);
+        let slot = SharedMeshPipelines::depth_pipeline_slot(double_sided);
         if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-            let _ = self.mesh_shared.pipeline(key);
+            let _ = self.mesh_shared.depth_pipeline(double_sided);
+            tracker.compiled_pipelines += 1;
+            tracker.pending_pipelines.remove(&slot);
+        } else {
+            tracker.pending_pipelines.insert(slot);
+        }
+    }
+
+    fn warm_mesh_pipeline_mode(
+        &self,
+        key: MeshPipelineKey,
+        mode: OpaqueColorMode,
+        tracker: &mut WarmTracker,
+    ) {
+        if self.mesh_shared.has_pipeline_for_mode(key, mode) {
+            return;
+        }
+        let slot = self.mesh_shared.pipeline_slot_for_mode(key, mode);
+        if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+            let _ = self.mesh_shared.pipeline_for_mode(key, mode);
             tracker.compiled_pipelines += 1;
             tracker.pending_pipelines.remove(&slot);
         } else {

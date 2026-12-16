@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Opaque Depth Pre-Pass & Z-Binned Clustered Forward+ Light Culling
+
+- Added a fragment-free camera opaque depth pre-pass (`Renderer::set_depth_prepass` /
+  `Renderer::depth_prepass`, default `true`, timed as `"depth prepass"` in `GpuTimings`) that writes
+  purely opaque instanced/LOD depth with `CompareFunction::Less` (`@invariant` clip positions) and
+  shades opaque color with `CompareFunction::Equal`, `depth_write_enabled: false`, and a
+  `discard`-free WGSL variant (preserving hardware Early-Z and TBDR hidden-surface removal), while
+  `AlphaMode::Mask`, dithered `Lod` cross-fades, `SkinnedMesh`, `VatMesh`, and `ShaderMaterial`
+  draws execute cleanly in the color pass with `CompareFunction::LessEqual`.
+- Upgraded clustered Forward+ culling (`LightClusterGrid` / `LightClusters`, `wgpu::Features::empty()`
+  and `Limits::downlevel_defaults()` compatible) to a `48 × 27 × 64` 3D frustum-cell grid plus `512`
+  fine 1D view-depth Z-bins (`Rgba32Uint` texture), exact 3D view-space frustum-cell vs sphere
+  rejection, tight spot-cone minimum bounding spheres, view-depth sorting of unshadowed point
+  lights, unrolled single-clause 9-tap Poisson PCF shadow sampling, and a two-phase SIMD-uniform
+  prefix shadow loop + low-register isotropic point-light fast path (**2.3–2.6×** faster 128-light
+  `scene opaque` GPU pass at `2560×1440` 4× MSAA on Apple M5).
+
 ### Performance — Non-Blocking Render & Main-Thread Fixes
 
 - Decoupled 3D-only animation (TAA settling, `warm_scene`, `set_animating`, `is_animating`,

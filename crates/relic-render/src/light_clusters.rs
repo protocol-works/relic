@@ -16,17 +16,26 @@ use crate::mesh::{GpuLight, MAX_LIGHTS};
 
 mod wgsl;
 
-pub(crate) use wgsl::{LIGHT_CLUSTER_WGSL, light_loops_wgsl};
+pub(crate) use wgsl::{LIGHT_CLUSTER_WGSL, light_point_tail_loop_wgsl, light_prefix_loop_wgsl};
 
-/// Screen tiles per row of the cluster grid.
-pub(crate) const TILES_X: usize = 24;
-/// Screen tiles per column of the cluster grid.
-pub(crate) const TILES_Y: usize = 14;
-/// View-depth slices of the cluster grid.
-pub(crate) const SLICES: usize = 16;
+/// Screen tiles per row of the cluster grid (`16:9` aspect, within `2048` 2D texture limits).
+pub(crate) const TILES_X: usize = 48;
+/// Screen tiles per column of the cluster grid (`16:9` aspect, `27 * 64 + 11 = 1739 <= 2048`).
+pub(crate) const TILES_Y: usize = 27;
+/// View-depth slices of the 3D cluster grid (`64` logarithmic/linear 3D slabs).
+pub(crate) const SLICES: usize = 64;
+/// Fine 1D Z-bins per 3D depth slice (`256` total Z-bins intersected with the 3D tile-slice mask).
+pub(crate) const Z_BINS_PER_SLICE: usize = 8;
+/// Total 1D view-depth Z-bins stored after the 3D cluster rows in the `Rgba32Uint` mask texture.
+pub(crate) const Z_BINS: usize = SLICES * Z_BINS_PER_SLICE;
+
+const CLUSTER_COUNT: usize = TILES_X * TILES_Y * SLICES;
+const Z_BIN_ROWS: usize = Z_BINS.div_ceil(TILES_X);
+const TOTAL_TEXELS: usize = CLUSTER_COUNT + Z_BIN_ROWS * TILES_X;
 
 const MASK_WORDS: usize = 4;
 const _: () = assert!(MAX_LIGHTS == MASK_WORDS * 32);
+const _: () = assert!(TILES_X <= 2048 && (TILES_Y * SLICES + Z_BIN_ROWS) <= 2048);
 
 /// One bit per light slot of [`crate::SceneLighting::lights`].
 pub(crate) type LightMask = [u32; MASK_WORDS];
@@ -37,6 +46,8 @@ const RANGE_PAD: f32 = 1.0e-3;
 const TILE_PAD: f32 = 1.0e-2;
 /// Slack, in slices, added to both sides of a depth slice.
 const SLICE_PAD: f32 = 1.0e-2;
+/// Slack, in fine Z-bins, added to both sides of a light's 1D Z-bin span (`> 8 * SLICE_PAD`).
+const Z_BIN_PAD: f32 = (Z_BINS_PER_SLICE as f32) * SLICE_PAD + 0.02;
 /// Rounding steps by which the shader's depth key may differ from the one computed here.
 const KEY_ERROR_STEPS: f32 = 8.0;
 /// `@group(0)` binding of the cluster-mask texture in the lit forward shaders.
@@ -200,14 +211,34 @@ fn mask_of_first(count: usize) -> LightMask {
     mask
 }
 
-/// World position and padded cutoff range of a light the grid can cull, or `None` for lights
-/// that reach every fragment (directional, hemisphere, unbounded or non-finite).
+/// World center and padded bounding-sphere radius of a light the grid can cull (fitting the exact
+/// minimum bounding sphere of a spot light's cone when `outer_angle < 90°`), or `None` for lights
+/// that reach every fragment (directional, hemisphere, rect area, unbounded or non-finite).
 fn range_sphere(light: &GpuLight) -> Option<(Vec3, f32)> {
     let kind = light.pos_kind[3];
     let range = light.dir_range[3];
     let pos = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]);
-    let bounded = (0.5..2.5).contains(&kind) && range > 0.0 && range.is_finite() && pos.is_finite();
-    bounded.then_some((pos, range * (1.0 + RANGE_PAD) + RANGE_PAD))
+    if !(0.5..2.5).contains(&kind) || range <= 0.0 || !range.is_finite() || !pos.is_finite() {
+        return None;
+    }
+    let padded_range = range * (1.0 + RANGE_PAD) + RANGE_PAD;
+    if (1.5..2.5).contains(&kind) {
+        let raw_dir = Vec3::new(light.dir_range[0], light.dir_range[1], light.dir_range[2]);
+        let dir_len = raw_dir.length();
+        let cos_outer = (light.spot_shadow[1] - RANGE_PAD).clamp(-1.0, 1.0);
+        if dir_len > 1.0e-5 && dir_len.is_finite() && cos_outer > 1.0e-3 {
+            let shine_dir = -raw_dir / dir_len;
+            let (offset, radius) = if cos_outer > std::f32::consts::FRAC_1_SQRT_2 {
+                let r = padded_range / (2.0 * cos_outer);
+                (r, r)
+            } else {
+                let sin_outer = (1.0 - cos_outer * cos_outer).max(0.0).sqrt();
+                (padded_range * cos_outer, padded_range * sin_outer)
+            };
+            return Some((pos + shine_dir * offset, radius + RANGE_PAD));
+        }
+    }
+    Some((pos, padded_range))
 }
 
 /// Number of lights in `lights` that [`LightClusterGrid`] can cull.
@@ -216,34 +247,52 @@ pub(crate) fn cullable_count(lights: &[GpuLight]) -> usize {
     lights.iter().filter(|l| range_sphere(l).is_some()).count()
 }
 
-/// CPU cluster grid of per-cluster light masks, reused across frames.
+/// CPU cluster grid of 3D tile-slice light masks plus fine 1D Z-bin masks, reused across frames.
 #[derive(Debug)]
 pub(crate) struct LightClusterGrid {
-    masks: Vec<LightMask>,
+    texels: Vec<LightMask>,
     spheres: Vec<ViewSphere>,
+    tile_kx: [[f32; 2]; TILES_X],
+    tile_ky: [[f32; 2]; TILES_Y],
 }
 
 impl Default for LightClusterGrid {
     fn default() -> Self {
         Self {
-            masks: vec![[0; MASK_WORDS]; TILES_X * TILES_Y * SLICES],
+            texels: vec![[0; MASK_WORDS]; TOTAL_TEXELS],
             spheres: Vec::with_capacity(MAX_LIGHTS),
+            tile_kx: [[0.0; 2]; TILES_X],
+            tile_ky: [[0.0; 2]; TILES_Y],
         }
     }
 }
 
 impl LightClusterGrid {
-    /// Masks in texel order: `x` = tile column, `y` = `slice * TILES_Y + tile row`.
+    /// 3D tile-slice masks in texel order: `x` = tile column, `y` = `slice * TILES_Y + tile row`.
+    #[cfg(test)]
     pub(crate) fn masks(&self) -> &[LightMask] {
-        &self.masks
+        &self.texels[..CLUSTER_COUNT]
     }
 
-    /// Rebuilds every cluster mask for `lights` (slots beyond [`MAX_LIGHTS`] are ignored) seen
-    /// from `camera`, returning the depth slicing the shader must use to address the masks.
+    /// Fine 1D Z-bin masks (`0..Z_BINS`) intersected with [`Self::masks`] in the shader.
+    #[cfg(test)]
+    pub(crate) fn z_bins(&self) -> &[LightMask] {
+        &self.texels[CLUSTER_COUNT..CLUSTER_COUNT + Z_BINS]
+    }
+
+    /// Full GPU texture payload (`CLUSTER_COUNT` 3D cluster texels followed by `Z_BIN_ROWS` rows
+    /// holding the `Z_BINS` 1D depth masks).
+    pub(crate) fn texels(&self) -> &[LightMask] {
+        &self.texels
+    }
+
+    /// Rebuilds every cluster and Z-bin mask for `lights` (slots beyond [`MAX_LIGHTS`] are
+    /// ignored) seen from `camera`, returning the depth slicing the shader must use to address
+    /// the masks.
     pub(crate) fn bin(&mut self, camera: &Camera, lights: &[GpuLight]) -> DepthSlices {
         let lights = &lights[..lights.len().min(MAX_LIGHTS)];
         let Some(lens) = Lens::from_camera(camera) else {
-            self.masks.fill(mask_of_first(lights.len()));
+            self.texels.fill(mask_of_first(lights.len()));
             return DepthSlices::default();
         };
 
@@ -273,9 +322,23 @@ impl LightClusterGrid {
             }
         }
 
-        self.masks.fill(everywhere);
+        self.texels.fill(everywhere);
         if self.spheres.is_empty() {
             return DepthSlices::default();
+        }
+        let inv_tx = 1.0 / TILES_X as f32;
+        let inv_sx = 1.0 / lens.scale_x;
+        for (tx, slot) in self.tile_kx.iter_mut().enumerate() {
+            let u0 = (tx as f32 - TILE_PAD) * inv_tx;
+            let u1 = (tx as f32 + 1.0 + TILE_PAD) * inv_tx;
+            *slot = [(2.0 * u0 - 1.0) * inv_sx, (2.0 * u1 - 1.0) * inv_sx];
+        }
+        let inv_ty = 1.0 / TILES_Y as f32;
+        let inv_sy = 1.0 / lens.scale_y;
+        for (ty, slot) in self.tile_ky.iter_mut().enumerate() {
+            let v0 = (ty as f32 - TILE_PAD) * inv_ty;
+            let v1 = (ty as f32 + 1.0 + TILE_PAD) * inv_ty;
+            *slot = [(1.0 - 2.0 * v1) * inv_sy, (1.0 - 2.0 * v0) * inv_sy];
         }
         let slices = DepthSlices::fit(
             nearest.max(lens.near),
@@ -292,6 +355,26 @@ impl LightClusterGrid {
     fn bin_sphere(&mut self, lens: &Lens, slices: DepthSlices, s: ViewSphere) {
         let lo = (s.depth - s.radius).max(lens.near);
         let hi = (s.depth + s.radius).min(lens.far);
+        let (word, bit) = (s.light / 32, 1_u32 << (s.light % 32));
+
+        let (first_z, last_z) = if slices.scale > 0.0 {
+            let z_last = (Z_BINS - 1) as f32;
+            let z_scale = Z_BINS_PER_SLICE as f32;
+            (
+                (slices.position(lo) * z_scale - Z_BIN_PAD)
+                    .floor()
+                    .clamp(0.0, z_last) as usize,
+                (slices.position(hi) * z_scale + Z_BIN_PAD)
+                    .floor()
+                    .clamp(0.0, z_last) as usize,
+            )
+        } else {
+            (0, 0)
+        };
+        for z_bin in first_z..=last_z {
+            self.texels[CLUSTER_COUNT + z_bin][word] |= bit;
+        }
+
         let last = (SLICES - 1) as f32;
         let (first_slice, last_slice) = if slices.scale > 0.0 {
             (
@@ -301,7 +384,6 @@ impl LightClusterGrid {
         } else {
             (0, 0)
         };
-        let (word, bit) = (s.light / 32, 1_u32 << (s.light % 32));
 
         for slice in first_slice..=last_slice {
             // The first and last slices also receive every fragment in front of or beyond the
@@ -336,9 +418,30 @@ impl LightClusterGrid {
                 continue;
             };
             for ty in ty0..=ty1 {
+                let [ky0, ky1] = self.tile_ky[ty];
+                let (vy_min, vy_max) = if lens.perspective {
+                    ((ky0 * za).min(ky0 * zb), (ky1 * za).max(ky1 * zb))
+                } else {
+                    (ky0, ky1)
+                };
+                let dy = (vy_min - s.y).max(s.y - vy_max).max(0.0);
+                let dy2 = dy * dy;
+                if dy2 > cross2 {
+                    continue;
+                }
+                let rem_x2 = cross2 - dy2;
                 let row = (slice * TILES_Y + ty) * TILES_X;
-                for mask in &mut self.masks[row + tx0..=row + tx1] {
-                    mask[word] |= bit;
+                for tx in tx0..=tx1 {
+                    let [kx0, kx1] = self.tile_kx[tx];
+                    let (vx_min, vx_max) = if lens.perspective {
+                        ((kx0 * za).min(kx0 * zb), (kx1 * za).max(kx1 * zb))
+                    } else {
+                        (kx0, kx1)
+                    };
+                    let dx = (vx_min - s.x).max(s.x - vx_max).max(0.0);
+                    if dx * dx <= rem_x2 {
+                        self.texels[row + tx][word] |= bit;
+                    }
                 }
             }
         }
@@ -421,7 +524,7 @@ impl LightClusters {
         if cullable_count(lights) == 0 {
             return None;
         }
-        let (width, height) = (TILES_X as u32, (TILES_Y * SLICES) as u32);
+        let (width, height) = (TILES_X as u32, (TILES_Y * SLICES + Z_BIN_ROWS) as u32);
         let (texture, view) = self
             .gpu
             .get_or_insert_with(|| create_cluster_texture(device, width, height));
@@ -429,7 +532,7 @@ impl LightClusters {
             self.slices = self.grid.bin(camera, lights);
             queue.write_texture(
                 texture.as_image_copy(),
-                bytemuck::cast_slice(self.grid.masks()),
+                bytemuck::cast_slice(self.grid.texels()),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(width * std::mem::size_of::<LightMask>() as u32),

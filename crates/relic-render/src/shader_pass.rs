@@ -686,11 +686,7 @@ impl ShaderPass {
         let Some(shader) = modules_ref.get(wgsl).map(|m| &m.module) else {
             return cache_key;
         };
-        let compare = if key.depth_write {
-            wgpu::CompareFunction::Less
-        } else {
-            wgpu::CompareFunction::LessEqual
-        };
+        let compare = wgpu::CompareFunction::LessEqual;
         let cull_mode = if key.double_sided {
             None
         } else {
