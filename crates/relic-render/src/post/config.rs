@@ -361,6 +361,10 @@ pub struct PostProcessConfig {
     pub film_grain: FilmGrainConfig,
     /// Vignette applied after tone mapping (`enabled = false` by default).
     pub vignette: VignetteConfig,
+    /// Opt-in temporally filtered froxel volumetric fog (`None` by default = completely off,
+    /// zero cost; executes on compute-capable devices when compiled with `--features compute`,
+    /// and is a graceful no-op otherwise).
+    pub froxel_fog: Option<FroxelFogConfig>,
 }
 
 impl Default for PostProcessConfig {
@@ -402,6 +406,7 @@ impl PostProcessConfig {
             taa: TaaConfig::disabled(),
             film_grain: FilmGrainConfig::disabled(),
             vignette: VignetteConfig::disabled(),
+            froxel_fog: None,
         }
     }
 
@@ -561,5 +566,156 @@ impl PostProcessConfig {
     pub const fn with_vignette(mut self, vignette: VignetteConfig) -> Self {
         self.vignette = vignette;
         self
+    }
+
+    /// Enables opt-in temporally filtered froxel volumetric fog with `froxel_fog`.
+    #[inline]
+    #[must_use]
+    pub const fn with_froxel_fog(mut self, froxel_fog: FroxelFogConfig) -> Self {
+        self.froxel_fog = Some(froxel_fog);
+        self
+    }
+
+    /// Disables froxel volumetric fog (`froxel_fog = None`).
+    #[inline]
+    #[must_use]
+    pub const fn without_froxel_fog(mut self) -> Self {
+        self.froxel_fog = None;
+        self
+    }
+}
+
+/// Opt-in temporally filtered froxel volumetric fog settings for [`super::EffectComposer`].
+///
+/// Uses a frustum-aligned 3D froxel grid (`96 × 54 × 48` `Rgba16Float`) evaluated by compute
+/// shaders when compiled with `--features compute` on a compute-capable device, and falls back
+/// to a zero-cost no-op otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FroxelFogConfig {
+    /// Base volumetric extinction/scattering density per world unit at [`Self::base_height`]
+    /// (default `0.025`).
+    pub density: f32,
+    /// Exponential vertical falloff rate above [`Self::base_height`]
+    /// (`density * exp(-height_falloff * max(y - base_height, 0.0))`, default `0.15`;
+    /// `0.0` produces uniform height density).
+    pub height_falloff: f32,
+    /// World-space `Y` height at which the fog reaches full [`Self::density`] (default `0.0`).
+    pub base_height: f32,
+    /// Henyey-Greenstein phase anisotropy `g` in `-0.95..=0.95`: positive values bias forward
+    /// scattering toward the light, `0.0` scatters isotropically (default `0.5`).
+    pub anisotropy: f32,
+    /// Far distance of the froxel volume from the camera in world units (default `80.0`).
+    pub max_distance: f32,
+    /// Temporal reprojection blend weight in `0.0..=0.95` (`0.0` disables temporal history
+    /// blending; default `0.85`).
+    pub temporal_blend: f32,
+    /// **Linear** RGB scattering albedo / tint of the participating medium
+    /// (default `[0.85, 0.90, 0.96]`).
+    pub scattering_color: [f32; 3],
+    /// Multiplier on scene ambient irradiance scattered through the volume (default `0.25`).
+    pub ambient_intensity: f32,
+}
+
+impl Default for FroxelFogConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FroxelFogConfig {
+    /// Default froxel volumetric fog preset (gentle golden-hour / atmospheric haze).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            density: 0.025,
+            height_falloff: 0.15,
+            base_height: 0.0,
+            anisotropy: 0.5,
+            max_distance: 80.0,
+            temporal_blend: 0.85,
+            scattering_color: [0.85, 0.90, 0.96],
+            ambient_intensity: 0.25,
+        }
+    }
+
+    /// Sets the base volumetric density per world unit.
+    #[inline]
+    #[must_use]
+    pub const fn with_density(mut self, density: f32) -> Self {
+        self.density = density;
+        self
+    }
+
+    /// Sets the exponential vertical density falloff rate above [`Self::base_height`].
+    #[inline]
+    #[must_use]
+    pub const fn with_height_falloff(mut self, height_falloff: f32) -> Self {
+        self.height_falloff = height_falloff;
+        self
+    }
+
+    /// Sets the world-space `Y` base height of the fog layer.
+    #[inline]
+    #[must_use]
+    pub const fn with_base_height(mut self, base_height: f32) -> Self {
+        self.base_height = base_height;
+        self
+    }
+
+    /// Sets the Henyey-Greenstein phase anisotropy `g` (clamped to `-0.95..=0.95` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_anisotropy(mut self, anisotropy: f32) -> Self {
+        self.anisotropy = anisotropy;
+        self
+    }
+
+    /// Sets the maximum distance of the froxel volume in world units.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_distance(mut self, max_distance: f32) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Sets the temporal history blend factor (clamped to `0.0..=0.95` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_temporal_blend(mut self, temporal_blend: f32) -> Self {
+        self.temporal_blend = temporal_blend;
+        self
+    }
+
+    /// Sets the **linear** RGB scattering tint.
+    #[inline]
+    #[must_use]
+    pub const fn with_scattering_color(mut self, scattering_color: [f32; 3]) -> Self {
+        self.scattering_color = scattering_color;
+        self
+    }
+
+    /// Sets the scattering tint from an sRGB `0xRRGGBB` hex literal.
+    #[inline]
+    #[must_use]
+    pub fn with_scattering_color_hex(mut self, hex_srgb: u32) -> Self {
+        self.scattering_color =
+            relic_core::color::srgb_to_linear(relic_core::color::hex_rgb(hex_srgb));
+        self
+    }
+
+    /// Sets the ambient in-scattering intensity multiplier.
+    #[inline]
+    #[must_use]
+    pub const fn with_ambient_intensity(mut self, ambient_intensity: f32) -> Self {
+        self.ambient_intensity = ambient_intensity;
+        self
+    }
+
+    /// Whether this configuration would attenuate or scatter any light.
+    #[inline]
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.density > 0.0 && self.max_distance > 0.0
     }
 }

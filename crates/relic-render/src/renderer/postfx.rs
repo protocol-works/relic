@@ -5,7 +5,7 @@
 use relic_core::{Camera, Scene};
 
 use super::Renderer;
-use crate::post::{EffectComposer, LightShaftSources};
+use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources};
 use crate::target::OffscreenTarget;
 
 /// Direction toward the light that casts contact shadows: the scene's directional light, or
@@ -142,6 +142,7 @@ impl Renderer {
             composer.note_taa_reactive(marked);
         }
         self.feed_light_shafts(composer);
+        self.feed_froxel_fog(composer);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
@@ -193,6 +194,24 @@ impl Renderer {
                 self.shadow_atlas.view().clone(),
                 self.shadow_atlas.sampler().clone(),
                 self.shaft_lights,
+            )
+        }));
+    }
+
+    /// Hands `composer` this frame's shadow atlas (or dummy depth texture when unshadowed) and
+    /// scene lights for froxel volumetric fog, or nothing while the stage is disabled.
+    fn feed_froxel_fog(&self, composer: &mut EffectComposer) {
+        let wanted = composer.config().froxel_fog.is_some_and(|c| c.active());
+        composer.set_froxel_fog_sources(wanted.then(|| {
+            let atlas = if self.shadow_count > 0 && self.shadow_atlas.has_atlas() {
+                self.shadow_atlas.view().clone()
+            } else {
+                self.shadow_atlas.dummy_view().clone()
+            };
+            FroxelFogSources::new(
+                atlas,
+                self.shadow_atlas.sampler().clone(),
+                self.lit_frame.froxel_lights,
             )
         }));
     }

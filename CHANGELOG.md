@@ -24,6 +24,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero-LUT Mikkelsen 3-tap triangle/hex-grid stochastic UV sampling with rotated `textureSampleGrad`
   derivatives and tangent-space normal counter-rotation (zero cost when disabled).
 
+### Added — Opt-in Temporally Filtered Froxel Volumetric Fog (`--features compute`)
+
+- `FroxelFogConfig` (`PostProcessConfig::froxel_fog: Option<FroxelFogConfig>`,
+  `PostProcessConfig::with_froxel_fog`, `PostProcessConfig::without_froxel_fog`, default `None` =
+  zero-cost no-op; re-exported in `relic::prelude`) adds opt-in temporally filtered froxel
+  volumetric fog over a frustum-aligned `96 × 54 × 48` `Rgba16Float` 3D grid under
+  `--features compute` (with `Features::empty()` and graceful no-op fallback on non-compute
+  devices or default builds).
+- Three-pass compute + HDR composite pipeline (`FroxelFogLights`, `FroxelFogSources`,
+  `EffectComposer::set_froxel_fog_sources`, `EffectComposer::has_froxel_fog_attachments`):
+  Pass 1 evaluates exponential height-fog density, directional CSM shadows, point/spot light
+  scattering, Henyey-Greenstein phase anisotropy, and previous-frame temporal reprojection;
+  Pass 2 performs front-to-back analytical transmittance and in-scattering accumulation;
+  Pass 3 composites via a single trilinear 3D texture lookup respecting scene depth.
+
 ### Added — Screen-Space Coverage LOD, IGN Dithered Cross-Fade & Per-Instance InstancedMesh LOD
 
 - `Lod` and `LodEntry` support opt-in FOV- and resolution-independent screen-space coverage

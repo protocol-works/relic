@@ -1,8 +1,14 @@
 //! WGSL shaders for [`super::EffectComposer`] (outline mask & overlay, SSAO + bilateral blur,
 //! dual-filter HDR bloom, ACES/AgX/Reinhard tone-mapping composite, and FXAA 3.11).
 
+#[cfg(feature = "compute")]
+mod froxel;
 mod ssao;
 
+#[cfg(feature = "compute")]
+pub(super) use froxel::{
+    FROXEL_ACCUMULATE_WGSL, FROXEL_COMMON_WGSL, FROXEL_COMPOSITE_WGSL, FROXEL_INJECT_WGSL,
+};
 pub(super) use ssao::{
     AO_RAW_FORMAT, MULTI_BOUNCE_AO_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
     SSAO_DEPTH_MSAA_DECL,

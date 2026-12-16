@@ -33,6 +33,7 @@ mod composite;
 mod config;
 mod contact;
 mod film;
+mod froxel;
 mod introspect;
 mod outline;
 mod outline_mask;
@@ -54,9 +55,15 @@ mod taa_wgsl;
 mod upscale;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
-pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
+pub use config::{
+    BloomConfig, FroxelFogConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping,
+};
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
+pub use froxel::{
+    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
+    MAX_FROXEL_LIGHTS,
+};
 pub use outline_mask::OutlineMaskPipeline;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,

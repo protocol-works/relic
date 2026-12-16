@@ -104,11 +104,13 @@ pub use mesh::{
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
     BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer,
-    FilmGrainConfig, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
-    MAX_CONTACT_SHADOW_STEPS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_SMAA_SEARCH_STEPS,
-    MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, OUTLINE_MASK_FORMAT, OutlineConfig,
-    OutlineMaskPipeline, PostProcessConfig, SmaaConfig, SsaoConfig, SsrConfig, SsrSurfacePipeline,
-    TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, VignetteConfig,
+    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
+    FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
+    MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
+    MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
+    OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig, SmaaConfig,
+    SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
+    VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{

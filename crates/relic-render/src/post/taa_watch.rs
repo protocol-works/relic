@@ -12,8 +12,8 @@ use relic_core::{
 };
 
 use super::{
-    BokehConfig, ContactShadowConfig, LightShaftConfig, PostProcessConfig, SsaoConfig, SsrConfig,
-    TaaConfig,
+    BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
+    SsaoConfig, SsrConfig, TaaConfig,
 };
 
 /// The settings of the post stages whose output the resolve accumulates: ambient occlusion,
@@ -26,6 +26,7 @@ pub(super) struct UpstreamConfig {
     contact_shadows: ContactShadowConfig,
     ssr: SsrConfig,
     light_shafts: LightShaftConfig,
+    froxel_fog: Option<FroxelFogConfig>,
     bokeh: BokehConfig,
     taa: TaaConfig,
 }
@@ -48,12 +49,14 @@ impl UpstreamConfig {
             taa,
             film_grain: _,
             vignette: _,
+            froxel_fog,
         } = *config;
         Self {
             ssao,
             contact_shadows,
             ssr,
             light_shafts,
+            froxel_fog,
             bokeh,
             taa,
         }
