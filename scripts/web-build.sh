@@ -62,7 +62,13 @@ if [ ! -f "$rune_build" ]; then
 fi
 
 # Rune's script resolves the package from the current workspace, and `rune-embed` is its own.
-(cd examples/rune-embed && bash "$rune_build" "$package" --out "$out" --no-html "$@")
+# Enable WebAssembly 128-bit SIMD across `glam`, `relic-core`, `relic-physics`, and `relic-image`
+# (supported by every browser shipping WebGPU).
+(
+  cd examples/rune-embed
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128"
+  bash "$rune_build" "$package" --out "$out" --no-html "$@"
+)
 
 # The page is ours: it checks for WebGPU before fetching the wasm and explains a missing GPU.
 cp examples/rune-embed/web/index.html "$out/index.html"
