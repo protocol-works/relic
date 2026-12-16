@@ -1,0 +1,379 @@
+//! Per-instance distance and screen-space coverage LOD bucketing for [`relic_core::InstancedMesh`].
+//!
+//! When an [`InstancedMesh`] declares extra [`relic_core::LodLevel`] tiers, visible instances from
+//! its [`relic_core::InstanceBvh`] are bucketed per tier into persistent scratch buffers (zero
+//! per-frame heap allocations after warmup) and uploaded into per-tier [`GeoKey::InstancedLod`]
+//! batches. Shadow casting still reuses the retained [`GeoKey::Instanced`] batch so off-camera
+//! shadow casters are preserved with zero extra shadow uploads on static frames.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use glam::{Mat4, Quat, Vec3};
+use relic_core::{
+    Aabb, Camera, Frustum, Geometry, InstancedMesh, NodeId, Scene, bounding_sphere_of_aabb,
+    projected_screen_height, transform_aabb,
+};
+
+use super::draw::is_node_outlined;
+use super::instanced::{InstancedCaster, Part};
+use super::{
+    Bounds, GeoBatch, GeoKey, MeshDraw, Renderer, SortedItem, SortedKind, TransmissiveItem,
+    TransmissiveKind, base_mesh, base_scale, mesh_pipeline_key,
+    pipeline_key::quantized_front_to_back_depth,
+};
+use crate::mesh::instance_ext::volume_scale;
+use crate::mesh::{InstanceData, InstancedMeshPass};
+
+impl Renderer {
+    /// Buckets visible instances of a multi-LOD [`InstancedMesh`] into per-tier GPU batches by
+    /// camera distance or projected screen-space height, reusing persistent scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_instanced_lod(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        (scene, camera, frustum): (&Scene, &Camera, &Frustum),
+        part: &Part<'_>,
+        lod_mesh: &InstancedMesh,
+        world: Mat4,
+        main_view: bool,
+        ranges: &mut Vec<Range<u32>>,
+        casters: &mut Vec<InstancedCaster>,
+        (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
+        (sorted, transmissive): (&mut Vec<SortedItem>, &mut Vec<TransmissiveItem>),
+    ) {
+        let frame = self.frame;
+        let material = part.material;
+        let index = lod_mesh.spatial_index();
+        let count = lod_mesh.instance_count();
+        let opaque = !material.is_transparent() && !material.is_transmissive();
+
+        let world_aabb = if opaque && part.cast_shadow {
+            self.sync_instanced(device, queue, part, world, frame)
+        } else {
+            (0..index.chunk_count())
+                .filter_map(|chunk| index.chunk_aabb(chunk))
+                .map(|aabb| transform_aabb(aabb, world))
+                .reduce(|a, b| Aabb::new(a.min.min(b.min), a.max.max(b.max)))
+        };
+
+        let tex = self.resolve_material_textures(device, queue, scene, material, frame);
+        let pipeline = mesh_pipeline_key(material);
+
+        if opaque && part.cast_shadow {
+            match world_aabb {
+                Some(aabb) if matches!(lod_mesh.geometry(), Geometry::Plane(_)) => {
+                    plane_bounds.add_aabb(aabb);
+                }
+                Some(aabb) => caster_bounds.add_aabb(aabb),
+                None => {}
+            }
+            casters.push(InstancedCaster::new(
+                part.node,
+                part.key,
+                material
+                    .is_alpha_masked()
+                    .then_some((tex, material.double_sided)),
+            ));
+        }
+
+        ranges.clear();
+        if part.frustum_culled {
+            let batch_in_frustum = !main_view
+                || world_aabb.is_none_or(|aabb| {
+                    let (center, radius) = bounding_sphere_of_aabb(aabb);
+                    frustum.intersects_sphere(center, radius)
+                });
+            if batch_in_frustum {
+                index.visible_slots(frustum, world, ranges);
+            }
+        } else {
+            ranges.push(0..count as u32);
+        }
+
+        let tier_count = lod_mesh.lod_tier_count();
+        let mut lod_buckets = std::mem::take(&mut self.instanced.lod_buckets);
+        if lod_buckets.len() < tier_count {
+            lod_buckets.resize_with(tier_count, Vec::new);
+        }
+        for bucket in lod_buckets.iter_mut().take(tier_count) {
+            bucket.clear();
+        }
+        let mut tier_scales = std::mem::take(&mut self.instanced.lod_tier_scales);
+        tier_scales.clear();
+        for tier in 0..tier_count {
+            tier_scales.push(base_scale(lod_mesh.lod_geometry(tier)));
+        }
+
+        let template = InstanceData::for_material(
+            material,
+            part.receive_shadow,
+            Vec3::ZERO,
+            (Vec3::ONE, Vec3::ONE),
+            Quat::IDENTITY,
+        );
+        let local_sphere = lod_mesh
+            .geometry()
+            .local_aabb()
+            .map(bounding_sphere_of_aabb);
+        let uses_screen_height = lod_mesh.uses_screen_height_lod();
+        let order = index.order();
+        let matrices = lod_mesh.matrices();
+        let colors = lod_mesh.colors();
+
+        let mut visible_total: u32 = 0;
+        for range in ranges.iter() {
+            for slot in range.start..range.end {
+                let Some(&inst_idx) = order.get(slot as usize) else {
+                    continue;
+                };
+                let i = inst_idx as usize;
+                let local = matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                let m = world * local;
+                let (scale, rotation, position) = m.to_scale_rotation_translation();
+                if !scale.is_finite() || scale.length_squared() <= 0.0 {
+                    continue;
+                }
+                let rotation = if rotation.is_finite() {
+                    rotation
+                } else {
+                    Quat::IDENTITY
+                };
+                let max_scale = scale.x.abs().max(scale.y.abs()).max(scale.z.abs());
+                let (world_center, world_radius) = match local_sphere {
+                    Some((lc, lr)) => (m.transform_point3(lc), lr * max_scale),
+                    None => (position, max_scale),
+                };
+                if main_view
+                    && part.frustum_culled
+                    && !frustum.intersects_sphere(world_center, world_radius)
+                {
+                    continue;
+                }
+
+                let tier = if uses_screen_height {
+                    let sh = projected_screen_height(camera, world_center, world_radius);
+                    lod_mesh.select_lod_tier_at_screen_height(sh)
+                } else {
+                    lod_mesh.select_lod_tier_at_distance(camera.eye.distance(world_center))
+                };
+                let tier = tier.min(tier_count - 1);
+                let geom_scale = tier_scales[tier];
+                let tint = colors.and_then(|c| c.get(i)).copied().unwrap_or([1.0; 3]);
+                let mut instance = template;
+                instance.pos_emissive[..3].copy_from_slice(&position.to_array());
+                instance.scale_fog[..3].copy_from_slice(&(scale * geom_scale).to_array());
+                instance.rotation = rotation.to_array();
+                for (channel, out) in instance.color_metallic[..3].iter_mut().enumerate() {
+                    *out = material.color[channel] * tint[channel];
+                }
+                instance.set_volume_thickness(material.thickness * volume_scale(scale));
+                lod_buckets[tier].push(instance);
+                visible_total += 1;
+            }
+        }
+
+        self.stats.instances += visible_total;
+        self.stats.culled_meshes += count as u32 - visible_total;
+
+        let outlined = is_node_outlined(scene, part.node);
+        let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
+        let depth = (center - camera.eye).dot(camera.forward());
+        let depth_bucket = quantized_front_to_back_depth(depth);
+
+        for (tier, bucket) in lod_buckets.iter().enumerate().take(tier_count) {
+            if bucket.is_empty() {
+                continue;
+            }
+            let tier_geo = lod_mesh.lod_geometry(tier);
+            let batch_key = self.upload_instanced_lod_tier(
+                device,
+                queue,
+                part.node,
+                tier as u32,
+                tier_geo,
+                bucket,
+                frame,
+            );
+            let range = 0..bucket.len() as u32;
+            if outlined {
+                self.outline_mesh_draws.push((batch_key, range.clone()));
+            }
+            let draw = MeshDraw {
+                key: batch_key,
+                range,
+                pipeline,
+                tex,
+                depth_bucket,
+            };
+            if material.is_transmissive() {
+                transmissive.push(TransmissiveItem {
+                    depth,
+                    order: transmissive.len(),
+                    kind: TransmissiveKind::Batch(draw),
+                });
+            } else if material.is_transparent() {
+                sorted.push(SortedItem {
+                    depth,
+                    order: sorted.len(),
+                    kind: SortedKind::Batch(draw),
+                });
+            } else {
+                Self::push_mesh_draw(&mut self.opaque_draws, draw);
+            }
+        }
+
+        self.instanced.lod_buckets = lod_buckets;
+        self.instanced.lod_tier_scales = tier_scales;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_instanced_lod_tier(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        node: NodeId,
+        tier: u32,
+        geometry: &Geometry,
+        instances: &[InstanceData],
+        frame: u64,
+    ) -> GeoKey {
+        let batch_key = GeoKey::InstancedLod(node, tier);
+        let geo_key = GeoKey::of(geometry);
+        if self
+            .instanced
+            .lod_geo_keys
+            .get(&batch_key)
+            .is_some_and(|&prev| prev != geo_key)
+        {
+            self.batches.remove(&batch_key);
+        }
+        self.instanced.lod_geo_keys.insert(batch_key, geo_key);
+
+        let mesh_shared = &self.mesh_shared;
+        let batch = self.batches.entry(batch_key).or_insert_with(|| {
+            let base = base_mesh(geometry);
+            GeoBatch {
+                pass: InstancedMeshPass::with_shared(
+                    device,
+                    Arc::clone(mesh_shared),
+                    &base,
+                    instances.len().max(1),
+                ),
+                mesh: base,
+                instances: Vec::new(),
+                bevel: geo_key == GeoKey::Box,
+                order: usize::MAX,
+                uses_shared_scene_bg: false,
+                last_used: frame,
+            }
+        });
+        batch.last_used = frame;
+        if batch.order == usize::MAX {
+            batch.order = self.batch_order.len();
+            self.batch_order.push(batch_key);
+        }
+        batch.pass.retain_instances(device, instances.len());
+        batch.pass.write_instances(queue, 0, instances);
+        self.stats.uploaded_instances += instances.len() as u32;
+        batch_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{Mat4, Vec3};
+    use relic_core::{
+        BoxGeometry, DirectionalLight, InstancedMesh, PerspectiveCamera, Scene, SphereGeometry,
+        StandardMaterial,
+    };
+
+    use super::GeoKey;
+    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+
+    #[test]
+    fn instanced_mesh_multi_tier_lod_buckets_visible_instances_and_preserves_shadows() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new().with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.3, -1.0, -0.2), 1.8).with_cast_shadow(true),
+        );
+
+        // 60 instances: 15 near (z=-5), 20 mid (z=-18), 15 far (z=-45), 10 behind camera (z=+25).
+        let mut inst =
+            InstancedMesh::new(SphereGeometry::new(0.4, 24), StandardMaterial::gold(), 60)
+                .with_lod_level(12.0, SphereGeometry::new(0.4, 10))
+                .with_lod_level(35.0, BoxGeometry::cube(0.7))
+                .with_cast_shadow(true);
+        for i in 0..60 {
+            let x = ((i % 5) as f32 - 2.0) * 0.6;
+            let z = if i < 15 {
+                -5.0
+            } else if i < 35 {
+                -18.0
+            } else if i < 50 {
+                -45.0
+            } else {
+                25.0
+            };
+            inst.set_matrix_at(i, Mat4::from_translation(Vec3::new(x, 0.0, z)));
+        }
+        let node = scene.add_instanced_mesh(inst);
+
+        let camera = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 150.0)
+            .look_at(Vec3::new(0.0, 0.5, 2.0), Vec3::new(0.0, 0.5, -20.0))
+            .into_camera();
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+
+        // 50 visible instances bucketed into 3 LOD tiers, 10 behind-camera instances culled.
+        assert_eq!(renderer.stats().instances, 50);
+        assert_eq!(renderer.stats().culled_meshes, 10);
+
+        let mut tier_counts = [0_u32; 3];
+        for draw in &renderer.opaque_draws {
+            if let GeoKey::InstancedLod(n, tier) = draw.key
+                && n == node
+            {
+                tier_counts[tier as usize] += draw.range.len() as u32;
+            }
+        }
+        assert_eq!(tier_counts, [15, 20, 15]);
+
+        // Shadow casters must be preserved via the retained GeoKey::Instanced batch.
+        assert!(renderer.shadow_count > 0);
+        assert!(
+            !renderer.shadow_draws[0].is_empty(),
+            "multi-LOD InstancedMesh shadow draws must be preserved"
+        );
+
+        // Second frame reuses persistent scratch buffers and renders cleanly to an offscreen target.
+        let cap_before: Vec<usize> = renderer
+            .instanced
+            .lod_buckets
+            .iter()
+            .map(Vec::capacity)
+            .collect();
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+        let cap_after: Vec<usize> = renderer
+            .instanced
+            .lod_buckets
+            .iter()
+            .map(Vec::capacity)
+            .collect();
+        assert_eq!(cap_before, cap_after);
+
+        let target = OffscreenTarget::new(&gpu.device, 64, 64, TargetFormats::default());
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &camera,
+            &target,
+        );
+        gpu.queue.submit([encoder.finish()]);
+    }
+}

@@ -684,130 +684,13 @@ impl Renderer {
             }
         }
 
-        // 1b. Discrete distance LOD entries routed directly into hardware-instanced batches.
-        for lod in scene.lods() {
-            if (mirror_pass && !lod.reflect_in_mirrors) || !scene.graph().world_visible(lod.node) {
-                continue;
-            }
-            let world = world_of(lod.node);
-            let world_pos = world.w_axis.truncate();
-            let Some((_, geometry)) = lod.select_level(eye, world_pos) else {
-                continue;
-            };
-            let local_aabb = geometry.local_aabb().or_else(|| lod.local_aabb());
-            let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
-            let in_camera = !lod.frustum_culled
-                || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
-            let key = GeoKey::of(geometry);
-            let geom_scale = base_scale(geometry);
-
-            if !in_camera {
-                self.stats.culled_meshes += 1;
-                if !lod.material.wireframe
-                    && !lod.material.is_transparent()
-                    && !lod.material.is_transmissive()
-                    && lod.cast_shadow
-                {
-                    if let Some(wb) = world_aabb {
-                        if matches!(geometry, Geometry::Plane(_)) {
-                            plane_bounds.add_aabb(wb);
-                        } else {
-                            caster_bounds.add_aabb(wb);
-                        }
-                    }
-                    let (world_scale, world_rot, w_pos) = world.to_scale_rotation_translation();
-                    let instance = InstanceData::for_material(
-                        &lod.material,
-                        lod.receive_shadow,
-                        w_pos,
-                        (world_scale, geom_scale),
-                        world_rot,
-                    );
-                    let cutout = lod.material.is_alpha_masked().then(|| {
-                        let tex = self.resolve_material_textures(
-                            device,
-                            queue,
-                            scene,
-                            &lod.material,
-                            frame,
-                        );
-                        (tex, lod.material.double_sided)
-                    });
-                    let batch_order = self.ensure_batch(device, key, geometry, frame);
-                    scratch.offscreen_casters.push(OffscreenCaster {
-                        key,
-                        batch_order,
-                        instance,
-                        cutout,
-                        frustum_culled: lod.frustum_culled,
-                        world_aabb,
-                    });
-                }
-                continue;
-            }
-
-            self.stats.active_lods += 1;
-            let material = &lod.material;
-            if material.wireframe {
-                self.push_wireframe(geometry, material, key, world, frame);
-                continue;
-            }
-
-            self.stats.instances += 1;
-            let (world_scale, world_rot, w_pos) = world.to_scale_rotation_translation();
-            let instance = InstanceData::for_material(
-                material,
-                lod.receive_shadow,
-                w_pos,
-                (world_scale, geom_scale),
-                world_rot,
-            );
-            let tex = self.resolve_material_textures(device, queue, scene, material, frame);
-            let cutout = material
-                .is_alpha_masked()
-                .then_some((tex, material.double_sided));
-            let batch_order = self.ensure_batch(device, key, geometry, frame);
-            let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
-            let depth = view_depth(center);
-            let item = MeshItem {
-                node: lod.node,
-                key,
-                batch_order,
-                instance,
-                pipeline: mesh_pipeline_key(material),
-                tex,
-                depth_bucket: quantized_front_to_back_depth(depth),
-                cutout,
-                cast_shadow: lod.cast_shadow,
-                frustum_culled: lod.frustum_culled,
-                world_aabb,
-                outlined: is_node_outlined(lod.node),
-            };
-            if material.is_transmissive() {
-                scratch.transmissive.push(TransmissiveItem {
-                    depth,
-                    order: scratch.transmissive.len(),
-                    kind: TransmissiveKind::Mesh(Box::new(item)),
-                });
-            } else if material.is_transparent() {
-                scratch.sorted.push(SortedItem {
-                    depth,
-                    order: scratch.sorted.len(),
-                    kind: SortedKind::Mesh(item),
-                });
-            } else {
-                if lod.cast_shadow
-                    && let Some(wb) = world_aabb
-                {
-                    if matches!(geometry, Geometry::Plane(_)) {
-                        plane_bounds.add_aabb(wb);
-                    } else {
-                        caster_bounds.add_aabb(wb);
-                    }
-                }
-                scratch.opaque.push(item);
-            }
-        }
+        // 1b. Distance / screen-space coverage LOD entries (with optional IGN dithered cross-fade).
+        self.collect_lods(
+            (device, queue),
+            (scene, camera, &camera_frustum),
+            (&mut caster_bounds, &mut plane_bounds),
+            &mut scratch,
+        );
 
         // 1c. GPU-skinned meshes (with bind-space morph target caching and shadow casting).
         for entry in scene.skinned_meshes() {
@@ -2211,7 +2094,9 @@ mod edge_cache;
 mod geo_key;
 mod gpu_timings;
 mod instanced;
+mod instanced_lod;
 mod lighting;
+mod lod;
 mod material_cache;
 mod motion;
 mod offscreen;

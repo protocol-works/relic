@@ -441,6 +441,23 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 /*ALBEDO*/
 /*CUTOUT*/
 
+    let raw_shadow_fade = in.emissive_fog_shadow_ao.z;
+    var shadow_mode = raw_shadow_fade;
+    if abs(raw_shadow_fade) >= 3.5 {
+        let mag = abs(raw_shadow_fade) - 4.0;
+        shadow_mode = floor(mag);
+        let cov = mag - shadow_mode;
+        let px = floor(in.clip_pos.xy);
+        let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
+        if raw_shadow_fade > 0.0 {
+            if ign < (1.0 - cov) {
+                discard;
+            }
+        } else if ign >= cov {
+            discard;
+        }
+    }
+
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
     // Light left after every shadow that falls here; a shadow catcher draws its complement.
@@ -451,7 +468,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let base_raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
-        let receive_shadow = in.emissive_fog_shadow_ao.z >= 0.5;
+        let receive_shadow = shadow_mode >= 0.5;
         let ao_intensity = clamp(in.emissive_fog_shadow_ao.w, 0.0, 1.0);
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
@@ -831,7 +848,7 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         rgb = mix(shaded, fog_color_at(in.world_pos), fog);
     }
-    if in.emissive_fog_shadow_ao.z >= 1.5 {
+    if shadow_mode >= 1.5 {
         // Shadow catcher: its colour where light is blocked, fading out with the fog.
         return vec4<f32>(in.color_metallic.rgb, (1.0 - shadow_mask) * alpha * (1.0 - fog));
     }

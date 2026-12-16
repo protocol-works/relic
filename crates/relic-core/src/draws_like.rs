@@ -224,14 +224,25 @@ impl VatMeshEntry {
 }
 
 impl LodLevel {
-    /// Whether `self` and `other` switch at the same distance to the same geometry.
+    /// Whether `self` and `other` switch at the same threshold to the same geometry.
     #[doc(hidden)]
     pub fn draws_like(&self, other: &Self) -> bool {
         let Self {
             min_distance,
+            threshold,
             geometry,
         } = self;
-        same(*min_distance, other.min_distance) && geometry.draws_like(&other.geometry)
+        let same_threshold = match (*threshold, other.threshold) {
+            (crate::lod::LodThreshold::Distance(a), crate::lod::LodThreshold::Distance(b))
+            | (
+                crate::lod::LodThreshold::ScreenHeight(a),
+                crate::lod::LodThreshold::ScreenHeight(b),
+            ) => same(a, b),
+            _ => false,
+        };
+        same(*min_distance, other.min_distance)
+            && same_threshold
+            && geometry.draws_like(&other.geometry)
     }
 }
 
@@ -244,6 +255,7 @@ impl LodEntry {
             levels,
             material,
             hysteresis,
+            cross_fade,
             cast_shadow,
             receive_shadow,
             pickable,
@@ -258,6 +270,7 @@ impl LodEntry {
                 .all(|(a, b)| a.draws_like(b))
             && *material == other.material
             && same(*hysteresis, other.hysteresis)
+            && same(*cross_fade, other.cross_fade)
             && [
                 *pickable,
                 *cast_shadow,

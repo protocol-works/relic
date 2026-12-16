@@ -157,7 +157,7 @@ pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
 pub use lightmap::{Lightmap, LightmapFilter};
-pub use lod::{Lod, LodEntry, LodLevel};
+pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_screen_height};
 pub use material::{
     AmbientLight, BlendMode, DETAIL_NEUTRAL, DetailMap, DirectionalLight, Fog, HemisphereLight,
     MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax,

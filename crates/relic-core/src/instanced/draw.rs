@@ -37,6 +37,7 @@ impl InstancedMesh {
             // Derived from `geometry`.
             geometry_aabb: _,
             // Counted by `version`.
+            lod_levels: _,
             matrices: _,
             colors: _,
             version,

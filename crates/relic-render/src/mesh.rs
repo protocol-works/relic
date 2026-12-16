@@ -347,7 +347,9 @@ impl InstanceData {
     #[inline]
     #[must_use]
     pub fn with_receive_shadow(mut self, receive_shadow: bool) -> Self {
-        self.shadow_flags[0] = if receive_shadow { 1.0 } else { 0.0 };
+        let fade = instance_ext::decode_lod_fade(self.shadow_flags[0]);
+        let mode = if receive_shadow { 1.0 } else { 0.0 };
+        self.shadow_flags[0] = instance_ext::pack_shadow_mode_and_lod_fade(mode, fade);
         self
     }
 

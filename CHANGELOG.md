@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Screen-Space Coverage LOD, IGN Dithered Cross-Fade & Per-Instance InstancedMesh LOD
+
+- `Lod` and `LodEntry` support opt-in FOV- and resolution-independent screen-space coverage
+  selection (`LodThreshold::ScreenHeight`, `Lod::add_screen_height_level`,
+  `Lod::add_level_threshold`, `projected_screen_height`, `LodSelection`) alongside existing
+  `LodThreshold::Distance` tiers, plus optional `Lod::with_cross_fade(f32)` (`0.0..=1.0`, default
+  `0.0` = hard switch). Inside a transition band, `Renderer` draws both adjacent tiers with
+  complementary interleaved-gradient-noise (IGN) screen-space dither fade factors
+  (`InstanceData::with_lod_fade`) with zero extra passes, zero extra vertex attributes, and
+  `Features::empty()`.
+- `InstancedMesh` supports per-instance distance and screen-space coverage LOD tiers
+  (`InstancedMesh::with_lod_level`, `InstancedMesh::with_screen_height_lod`,
+  `InstancedMesh::lod_levels`, `InstancedMesh::clear_lod_levels`, default empty). When extra tiers
+  are present, `Renderer` buckets visible BVH instances into per-tier GPU batches using persistent
+  scratch buffers (zero per-frame allocations after warmup) while preserving shadow casting and
+  offscreen views.
+
 ### Added — Projected Spotlight Gobos, Decoupled Studio Fill & Material Wetness
 
 - `SpotLight::gobo` (`SpotLight::with_gobo`, `SpotLight::without_gobo`, `SpotLight::projection_matrix`,
