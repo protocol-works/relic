@@ -92,6 +92,7 @@ impl Renderer {
             environment_intensity: scene.environment_intensity,
             rim_intensity: 0.45 * scene.environment_intensity,
             studio_fill_intensity: studio_fill,
+            multi_scattering_ggx: scene.multi_scattering_ggx,
             bevel: 0.0,
             fog_color,
             fog_near,

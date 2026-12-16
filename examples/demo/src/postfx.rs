@@ -263,7 +263,8 @@ pub(crate) const fn scene_uses_postfx_by_default(_scene: SceneKind) -> bool {
 pub(crate) const fn next_tone_mapping(tm: ToneMapping) -> ToneMapping {
     match tm {
         ToneMapping::Aces => ToneMapping::AgX,
-        ToneMapping::AgX => ToneMapping::Reinhard,
+        ToneMapping::AgX => ToneMapping::PbrNeutral,
+        ToneMapping::PbrNeutral => ToneMapping::Reinhard,
         ToneMapping::Reinhard => ToneMapping::None,
         ToneMapping::None => ToneMapping::Aces,
     }
@@ -273,6 +274,7 @@ pub(crate) const fn tone_mapping_label(tm: ToneMapping) -> &'static str {
     match tm {
         ToneMapping::Aces => "ACES",
         ToneMapping::AgX => "AgX",
+        ToneMapping::PbrNeutral => "PBR Neutral",
         ToneMapping::Reinhard => "Reinhard",
         ToneMapping::None => "None",
     }

@@ -312,11 +312,13 @@ impl StandardMaterial {
     }
 
     /// Whether the renderer shades this material with its surface-detail shader: it has an
-    /// active [`DetailMap`] or an active [`Parallax`] with a normal map to read the height from.
+    /// active [`DetailMap`], an active [`Parallax`] with a normal map to read the height from, or
+    /// [`Self::hex_tiling`] enabled.
     #[inline]
     pub fn has_surface_detail(&self) -> bool {
         self.detail_map.is_some_and(|d| d.is_active())
             || (self.normal_map.is_some() && self.parallax.is_some_and(|p| p.is_active()))
+            || self.hex_tiling
     }
 }
 

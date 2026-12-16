@@ -24,6 +24,8 @@ pub enum ToneMapping {
     Aces,
     /// Troy Sobotka / Benjamin Wrensch AgX display transform with smooth highlight desaturation.
     AgX,
+    /// Khronos PBR Neutral display transform preserving saturated base colors with zero hue shift.
+    PbrNeutral,
 }
 
 impl ToneMapping {
@@ -33,6 +35,7 @@ impl ToneMapping {
             Self::Reinhard => 1.0,
             Self::Aces => 2.0,
             Self::AgX => 3.0,
+            Self::PbrNeutral => 4.0,
         }
     }
 }

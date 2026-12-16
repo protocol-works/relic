@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Multi-Scattering GGX, Khronos PBR Neutral Tone Mapping, Stochastic Glints & Hex-Tiling
+
+- `Scene::multi_scattering_ggx` (`Scene::with_multi_scattering_ggx`, `Scene::set_multi_scattering_ggx`,
+  `SceneLighting::with_multi_scattering_ggx`, default `true`) applies Turquin's multi-scattering GGX
+  energy-compensation factor (`1 + F0 * (1 / max(E_ss, 0.05) - 1)`) across instanced, VAT, and
+  skinned mesh shaders by reusing the existing `brdf_ltc_lut` with zero extra textures or passes.
+- `ToneMapping::PbrNeutral` adds the official Khronos PBR Neutral display transform to
+  `EffectComposer`, preserving saturated midtone colors with zero hue shift and smooth highlight
+  desaturation.
+- `StandardMaterial::glint_strength` and `StandardMaterial::glint_density`
+  (`StandardMaterial::with_glints`, `InstanceData::with_glints`, default `0.0` / `64.0`) add an
+  O(1) memory-free screen-footprint stochastic microfacet glint lobe packed into existing instance
+  attributes (still 16 vertex attributes, zero cost when disabled).
+- `StandardMaterial::hex_tiling` (`StandardMaterial::with_hex_tiling`, default `false`) enables
+  zero-LUT Mikkelsen 3-tap triangle/hex-grid stochastic UV sampling with rotated `textureSampleGrad`
+  derivatives and tangent-space normal counter-rotation (zero cost when disabled).
+
 ### Added — Screen-Space Coverage LOD, IGN Dithered Cross-Fade & Per-Instance InstancedMesh LOD
 
 - `Lod` and `LodEntry` support opt-in FOV- and resolution-independent screen-space coverage

@@ -479,6 +479,28 @@ fn tonemap_agx(c: vec3<f32>) -> vec3<f32> {
     return pow(outset, vec3<f32>(2.2));
 }
 
+// Official Khronos PBR Neutral tone-mapping operator (linear Rec. 709 -> linear Rec. 709 [0..1]).
+fn tonemap_pbr_neutral(c: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+
+    let x = min(c.r, min(c.g, c.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    var color = c - vec3<f32>(offset);
+
+    let peak = max(color.r, max(color.g, color.b));
+    if peak < start_compression {
+        return max(color, vec3<f32>(0.0));
+    }
+
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color *= new_peak / peak;
+
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(color, vec3<f32>(new_peak), g);
+}
+
 @fragment
 fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     // Unconditional texture sampling in uniform control flow.
@@ -506,7 +528,9 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let exposed = hdr * max(u.params.x, 0.0);
     let tm = u.mode.x;
     var ldr = clamp(exposed, vec3<f32>(0.0), vec3<f32>(1.0));
-    if tm > 2.5 {
+    if tm > 3.5 {
+        ldr = tonemap_pbr_neutral(exposed);
+    } else if tm > 2.5 {
         ldr = tonemap_agx(exposed);
     } else if tm > 1.5 {
         ldr = tonemap_aces(exposed);

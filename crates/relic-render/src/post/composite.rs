@@ -261,4 +261,12 @@ mod tests {
         assert_eq!(u.seed, [7, 0, 0, 0]);
         assert_eq!(u.vignette, [1.0, 0.0, 1e-4, 0.0]);
     }
+
+    #[test]
+    fn pbr_neutral_tone_mapping_uploads_code_4() {
+        let config =
+            PostProcessConfig::new().with_tone_mapping(crate::post::ToneMapping::PbrNeutral);
+        let u = CompositeUniforms::new(&config, false, false, false);
+        assert_eq!(u.mode[0], 4.0);
+    }
 }

@@ -55,6 +55,8 @@ pub struct SceneLighting {
     /// Decoupled studio counter-fill & Fresnel rim multiplier (`1.0` = default, `0.0` disables
     /// built-in studio fill/rim independently of [`Self::environment_intensity`]).
     pub studio_fill_intensity: f32,
+    /// Enables Turquin multi-scattering GGX energy compensation (default `true`).
+    pub multi_scattering_ggx: bool,
     /// Optional box-face UV edge bevel highlight (`0.0` for smooth meshes).
     pub bevel: f32,
     /// **Linear** RGB distance fog color.
@@ -105,6 +107,7 @@ impl SceneLighting {
             environment_intensity: lighting.specular,
             rim_intensity: lighting.rim_light,
             studio_fill_intensity: 1.0,
+            multi_scattering_ggx: true,
             bevel: lighting.bevel,
             fog_color: lighting.fog_color,
             fog_near: lighting.fog_near,
@@ -132,6 +135,14 @@ impl SceneLighting {
     #[must_use]
     pub const fn with_studio_fill_intensity(mut self, intensity: f32) -> Self {
         self.studio_fill_intensity = if intensity > 0.0 { intensity } else { 0.0 };
+        self
+    }
+
+    /// Enables or disables Turquin multi-scattering GGX energy compensation (default `true`).
+    #[inline]
+    #[must_use]
+    pub const fn with_multi_scattering_ggx(mut self, enabled: bool) -> Self {
+        self.multi_scattering_ggx = enabled;
         self
     }
 
@@ -409,11 +420,13 @@ impl InstanceData {
         self
     }
 
-    /// Sets the red-channel ambient occlusion map blend strength (`0.0..=1.0`, default `1.0`).
+    /// Sets the red-channel ambient occlusion map blend strength (`0.0..=1.0`, default `1.0`),
+    /// preserving any stochastic glint settings packed into the same slot.
     #[inline]
     #[must_use]
     pub fn with_ao_intensity(mut self, ao_intensity: f32) -> Self {
-        self.shadow_flags[1] = ao_intensity.clamp(0.0, 1.0);
+        let (_, strength, density) = instance_ext::unpack_ao_and_glints(self.shadow_flags[1]);
+        self.shadow_flags[1] = instance_ext::pack_ao_and_glints(ao_intensity, strength, density);
         self
     }
 
@@ -572,7 +585,8 @@ pub(crate) struct MeshUniforms {
     /// [`crate::irradiance_volume::IrradianceVolumeBinding::counts`].
     irr_counts: [f32; 4],
     /// `x` is `1.0` when the fog colour is multiplied by the probe light, `y` the mip bias of
-    /// material textures ([`LitFrameBindings::texture_lod_bias`]), `z` `studio_fill_intensity`.
+    /// material textures ([`LitFrameBindings::texture_lod_bias`]), `z` `studio_fill_intensity`,
+    /// `w` `1.0` when multi-scattering GGX energy compensation is enabled.
     irr_fog: [f32; 4],
     /// Per-light index into `gobos` (`-1` when the light has no projected gobo), packed 4 per
     /// `vec4<i32>`.
@@ -658,7 +672,12 @@ impl MeshUniforms {
             irr_origin: [0.0; 4],
             irr_inv_size: [0.0; 4],
             irr_counts: [0.0; 4],
-            irr_fog: [0.0, 0.0, studio_fill, 0.0],
+            irr_fog: [
+                0.0,
+                0.0,
+                studio_fill,
+                if scene.multi_scattering_ggx { 1.0 } else { 0.0 },
+            ],
             light_gobo_slots,
             lights,
             shadows: scene.shadows,
@@ -683,6 +702,7 @@ impl MeshUniforms {
     }
 }
 
+pub(crate) mod glint_wgsl;
 pub(crate) mod instance_ext;
 pub(crate) mod lighting_ext_wgsl;
 pub(crate) mod lightmap_uv;
