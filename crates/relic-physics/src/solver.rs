@@ -2,7 +2,7 @@
 //! warm-starting, Coulomb friction cone solver, split-impulse / Baumgarte position projection, and
 //! connected-island sleeping.
 
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Mat3A, Vec3, Vec3A};
 
 use crate::body::{BodyType, RigidBody, RigidBodyId};
 use crate::collide::{ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, any_perpendicular_unit};
@@ -110,24 +110,24 @@ impl WarmStartCache {
 /// Per-body flat velocity & precomputed world inverse-inertia state for the PGS velocity solver.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SolverVelBody {
-    pub(crate) lin_vel: Vec3,
-    pub(crate) ang_vel: Vec3,
+    pub(crate) lin_vel: Vec3A,
+    pub(crate) ang_vel: Vec3A,
     pub(crate) inv_mass: f32,
-    pub(crate) inv_inertia: Mat3,
+    pub(crate) inv_inertia: Mat3A,
 }
 
 /// One constraint direction of a contact point with its angular Jacobian terms precomputed, so a
-/// velocity iteration needs only dot products and scaled adds.
+/// velocity iteration needs only SIMD dot products and scaled adds.
 #[derive(Clone, Copy, Debug, Default)]
 struct ContactAxis {
     /// `r_a × u`: angular Jacobian of body A along the direction `u`.
-    torque_a: Vec3,
+    torque_a: Vec3A,
     /// `r_b × u`: angular Jacobian of body B along the direction `u`.
-    torque_b: Vec3,
+    torque_b: Vec3A,
     /// `inv_inertia_a * torque_a`: angular velocity change of body A per unit impulse.
-    ang_a: Vec3,
+    ang_a: Vec3A,
     /// `inv_inertia_b * torque_b`: angular velocity change of body B per unit impulse.
-    ang_b: Vec3,
+    ang_b: Vec3A,
     /// Inverse of the effective mass seen along `u`, or `0.0` when the pair cannot move along it.
     eff_mass: f32,
 }
@@ -136,12 +136,12 @@ impl ContactAxis {
     #[inline]
     fn new(
         inv_ma: f32,
-        inv_ia: Mat3,
-        r_a: Vec3,
+        inv_ia: Mat3A,
+        r_a: Vec3A,
         inv_mb: f32,
-        inv_ib: Mat3,
-        r_b: Vec3,
-        u: Vec3,
+        inv_ib: Mat3A,
+        r_b: Vec3A,
+        u: Vec3A,
     ) -> Self {
         let torque_a = r_a.cross(u);
         let torque_b = r_b.cross(u);
@@ -159,7 +159,7 @@ impl ContactAxis {
 
     /// Relative velocity of B against A along this axis's direction `u`.
     #[inline]
-    fn relative_velocity(&self, u: Vec3, lin_rel: Vec3, ang_a: Vec3, ang_b: Vec3) -> f32 {
+    fn relative_velocity(&self, u: Vec3A, lin_rel: Vec3A, ang_a: Vec3A, ang_b: Vec3A) -> f32 {
         u.dot(lin_rel) + self.torque_b.dot(ang_b) - self.torque_a.dot(ang_a)
     }
 }
@@ -184,9 +184,9 @@ pub(crate) struct PreparedManifold {
     idx_b: usize,
     inv_ma: f32,
     inv_mb: f32,
-    pub(crate) normal: Vec3,
-    pub(crate) tangent1: Vec3,
-    pub(crate) tangent2: Vec3,
+    pub(crate) normal: Vec3A,
+    pub(crate) tangent1: Vec3A,
+    pub(crate) tangent2: Vec3A,
     pub(crate) friction: f32,
     /// Offset of this manifold's first point in [`PreparedContacts`]'s point arrays.
     first_point: u32,
@@ -294,9 +294,12 @@ pub(crate) fn pre_step_contacts_into(
 
         let restitution = combine_restitution(ba.restitution, bb.restitution);
         let friction = combine_friction(ba.friction, bb.friction);
-        let normal = m.normal.normalize_or(Vec3::Y);
-        let tangent1 = any_perpendicular_unit(normal);
-        let tangent2 = normal.cross(tangent1).normalize_or(Vec3::Z);
+        let normal_v3 = m.normal.normalize_or(Vec3::Y);
+        let tangent1_v3 = any_perpendicular_unit(normal_v3);
+        let tangent2_v3 = normal_v3.cross(tangent1_v3).normalize_or(Vec3::Z);
+        let normal = Vec3A::from(normal_v3);
+        let tangent1 = Vec3A::from(tangent1_v3);
+        let tangent2 = Vec3A::from(tangent2_v3);
 
         let cached_list = warm_cache.get_with_cursor((m.body_a, m.body_b), &mut warm_cursor);
         let first_point = prepared.points.len();
@@ -313,8 +316,8 @@ pub(crate) fn pre_step_contacts_into(
                 0.5 * ((ba.position + ba.rotation * pt.local_a)
                     + (bb.position + bb.rotation * pt.local_b))
             };
-            let r_a = contact_world - ba.position;
-            let r_b = contact_world - bb.position;
+            let r_a = Vec3A::from(contact_world - ba.position);
+            let r_b = Vec3A::from(contact_world - bb.position);
 
             let axis_n = ContactAxis::new(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, normal);
             let axis_t1 = ContactAxis::new(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, tangent1);
@@ -334,15 +337,15 @@ pub(crate) fn pre_step_contacts_into(
 
             if let Some(cached_entries) = cached_list
                 && let Some(prev) = cached_entries.iter().find(|c| {
-                    c.normal.dot(normal) > 0.9
+                    c.normal.dot(normal_v3) > 0.9
                         && (c.local_a - pt.local_a).length_squared() < WARM_START_MATCH_DIST_SQ
                         && (c.local_b - pt.local_b).length_squared() < WARM_START_MATCH_DIST_SQ
                 })
             {
                 normal_impulse = (prev.normal_impulse * WARM_START_FACTOR).max(0.0);
                 let tw = prev.tangent_world_impulse * WARM_START_FACTOR;
-                tangent_impulse_1 = tw.dot(tangent1);
-                tangent_impulse_2 = tw.dot(tangent2);
+                tangent_impulse_1 = tw.dot(tangent1_v3);
+                tangent_impulse_2 = tw.dot(tangent2_v3);
                 let max_f = friction * normal_impulse;
                 let t_sq =
                     tangent_impulse_1 * tangent_impulse_1 + tangent_impulse_2 * tangent_impulse_2;
@@ -551,10 +554,12 @@ pub(crate) fn refresh_warm_cache(
                         next_entries.push(WarmContactEntry {
                             local_a: source.local_a,
                             local_b: source.local_b,
-                            normal: m.normal,
+                            normal: Vec3::from(m.normal),
                             normal_impulse: pt.normal_impulse,
-                            tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
-                                + m.tangent2 * pt.tangent_impulse_2,
+                            tangent_world_impulse: Vec3::from(
+                                m.tangent1 * pt.tangent_impulse_1
+                                    + m.tangent2 * pt.tangent_impulse_2,
+                            ),
                         });
                         count += 1;
                     }
@@ -616,10 +621,12 @@ pub(crate) fn refresh_warm_cache(
                                 warm_cache.next_entries.push(WarmContactEntry {
                                     local_a: source.local_a,
                                     local_b: source.local_b,
-                                    normal: m.normal,
+                                    normal: Vec3::from(m.normal),
                                     normal_impulse: pt.normal_impulse,
-                                    tangent_world_impulse: m.tangent1 * pt.tangent_impulse_1
-                                        + m.tangent2 * pt.tangent_impulse_2,
+                                    tangent_world_impulse: Vec3::from(
+                                        m.tangent1 * pt.tangent_impulse_1
+                                            + m.tangent2 * pt.tangent_impulse_2,
+                                    ),
                                 });
                                 count += 1;
                             }
@@ -704,7 +711,8 @@ pub(crate) fn solve_contacts_position_iteration(
             let wb = bb.position + bb.rotation * source.local_b;
 
             // Exact incremental penetration tracking from pre-integration contact points.
-            let delta_sep = ((wa - source.world_a) - (wb - source.world_b)).dot(m.normal);
+            let normal = Vec3::from(m.normal);
+            let delta_sep = ((wa - source.world_a) - (wb - source.world_b)).dot(normal);
             let current_pen = source.penetration + delta_sep;
             let excess = current_pen - POSITION_SLOP;
             if excess <= 0.0 {
@@ -715,13 +723,13 @@ pub(crate) fn solve_contacts_position_iteration(
             let inv_ib = bb.solver_world_inv_inertia();
             let ra = wa - ba.position;
             let rb = wb - bb.position;
-            let eff_mass = eff_mass_along(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb, m.normal);
+            let eff_mass = eff_mass_along(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb, normal);
             if eff_mass <= 0.0 {
                 continue;
             }
 
             let correction = (POSITION_BETA * excess).min(MAX_POSITION_CORRECTION);
-            let p = m.normal * (correction * eff_mass);
+            let p = normal * (correction * eff_mass);
 
             ba.position -= p * inv_ma;
             if inv_ma > 0.0 {

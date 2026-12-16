@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use relic_core::{
     Aabb, BatchPart, Camera, Frustum, Geometry, InstanceBvh, InstancedMesh, NodeId, Scene,
     StandardMaterial, bounding_sphere_of_aabb, transform_aabb,
@@ -271,8 +271,9 @@ impl Composer<'_> {
 const MIN_CULLED_GAP: u32 = 8;
 
 /// Refines BVH-visible slot `ranges` on the main camera view by testing each instance's
-/// world-space bounding sphere against `frustum`, trimming leading/trailing culled slots and
-/// splitting across runs of at least [`MIN_CULLED_GAP`] culled slots.
+/// world-space bounding sphere against `frustum` in L1-resident SoA tiles via
+/// [`Frustum::intersects_spheres_batch`], trimming leading/trailing culled slots and splitting
+/// across runs of at least [`MIN_CULLED_GAP`] culled slots.
 fn cull_instance_ranges_by_sphere(
     frustum: &Frustum,
     world: Mat4,
@@ -281,41 +282,132 @@ fn cull_instance_ranges_by_sphere(
     ranges: &[Range<u32>],
     out: &mut Vec<Range<u32>>,
 ) {
+    const TILE: usize = 64;
     out.clear();
     let (local_center, local_radius) = bounding_sphere_of_aabb(local_aabb);
+    let is_identity = world == Mat4::IDENTITY;
+    let center_is_zero = local_center == Vec3::ZERO;
     let order = mesh.index.order();
+    let matrices = mesh.matrices;
+    let order_len = order.len() as u32;
+    let radius_v = Vec4::splat(local_radius);
+
+    let mut cx_tile = [0.0_f32; TILE];
+    let mut cy_tile = [0.0_f32; TILE];
+    let mut cz_tile = [0.0_f32; TILE];
+    let mut r_tile = [0.0_f32; TILE];
+    let mut vis_tile = [false; TILE];
+
     for range in ranges {
+        let end = range.end.min(order_len);
         let mut open_start: Option<u32> = None;
         let mut last_visible = range.start;
-        for slot in range.start..range.end {
-            let Some(&inst_idx) = order.get(slot as usize) else {
-                continue;
-            };
-            let local = mesh
-                .matrices
-                .get(inst_idx as usize)
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let m = world * local;
-            let sx = m.x_axis.truncate().length_squared();
-            let sy = m.y_axis.truncate().length_squared();
-            let sz = m.z_axis.truncate().length_squared();
-            let max_scale = sx.max(sy).max(sz).sqrt();
-            let visible = max_scale > 0.0
-                && frustum
-                    .intersects_sphere(m.transform_point3(local_center), local_radius * max_scale);
-            if visible {
-                if open_start.is_none() {
-                    open_start = Some(slot);
+        let mut tile_start = range.start;
+
+        while tile_start < end {
+            let tile_len = ((end - tile_start) as usize).min(TILE);
+            let mut k = 0;
+
+            while k + 4 <= tile_len {
+                let mut sx = [0.0_f32; 4];
+                let mut sy = [0.0_f32; 4];
+                let mut sz = [0.0_f32; 4];
+                for lane in 0..4 {
+                    let slot = tile_start as usize + k + lane;
+                    let inst_idx = order[slot];
+                    let local = matrices
+                        .get(inst_idx as usize)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    let m = if is_identity { local } else { world * local };
+                    let c = if center_is_zero {
+                        m.w_axis.truncate()
+                    } else {
+                        m.transform_point3(local_center)
+                    };
+                    cx_tile[k + lane] = c.x;
+                    cy_tile[k + lane] = c.y;
+                    cz_tile[k + lane] = c.z;
+                    sx[lane] = m.x_axis.truncate().length_squared();
+                    sy[lane] = m.y_axis.truncate().length_squared();
+                    sz[lane] = m.z_axis.truncate().length_squared();
                 }
-                last_visible = slot;
-            } else if let Some(start) = open_start
-                && slot - last_visible >= MIN_CULLED_GAP
-            {
-                out.push(start..last_visible + 1);
-                open_start = None;
+                let max_scale = Vec4::from_array(sx)
+                    .max(Vec4::from_array(sy))
+                    .max(Vec4::from_array(sz))
+                    .sqrt();
+                let positive = max_scale.cmpgt(Vec4::ZERO);
+                let radii = (max_scale * radius_v).to_array();
+                let pos_mask = positive.bitmask();
+                for lane in 0..4 {
+                    if ((pos_mask >> lane) & 1) != 0 {
+                        r_tile[k + lane] = radii[lane];
+                    } else {
+                        // Zero/non-finite scale hides the instance; NaN center ensures culling.
+                        cx_tile[k + lane] = f32::NAN;
+                        r_tile[k + lane] = 0.0;
+                    }
+                }
+                k += 4;
             }
+
+            while k < tile_len {
+                let slot = tile_start as usize + k;
+                let inst_idx = order[slot];
+                let local = matrices
+                    .get(inst_idx as usize)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let m = if is_identity { local } else { world * local };
+                let sx = m.x_axis.truncate().length_squared();
+                let sy = m.y_axis.truncate().length_squared();
+                let sz = m.z_axis.truncate().length_squared();
+                let max_scale = sx.max(sy).max(sz).sqrt();
+                if max_scale > 0.0 {
+                    let c = if center_is_zero {
+                        m.w_axis.truncate()
+                    } else {
+                        m.transform_point3(local_center)
+                    };
+                    cx_tile[k] = c.x;
+                    cy_tile[k] = c.y;
+                    cz_tile[k] = c.z;
+                    r_tile[k] = local_radius * max_scale;
+                } else {
+                    cx_tile[k] = f32::NAN;
+                    cy_tile[k] = 0.0;
+                    cz_tile[k] = 0.0;
+                    r_tile[k] = 0.0;
+                }
+                k += 1;
+            }
+
+            frustum.intersects_spheres_batch(
+                &cx_tile[..tile_len],
+                &cy_tile[..tile_len],
+                &cz_tile[..tile_len],
+                &r_tile[..tile_len],
+                &mut vis_tile[..tile_len],
+            );
+
+            for (offset, &visible) in vis_tile[..tile_len].iter().enumerate() {
+                let slot = tile_start + offset as u32;
+                if visible {
+                    if open_start.is_none() {
+                        open_start = Some(slot);
+                    }
+                    last_visible = slot;
+                } else if let Some(start) = open_start
+                    && slot - last_visible >= MIN_CULLED_GAP
+                {
+                    out.push(start..last_visible + 1);
+                    open_start = None;
+                }
+            }
+
+            tile_start += tile_len as u32;
         }
+
         if let Some(start) = open_start {
             out.push(start..last_visible + 1);
         }

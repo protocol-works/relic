@@ -14,6 +14,7 @@ categories.workspace = true
 
 [dependencies]
 glam.workspace = true
+pulp.workspace = true
 relic-core.workspace = true
 
 [lints]
