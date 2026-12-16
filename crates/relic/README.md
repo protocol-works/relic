@@ -11,7 +11,7 @@ use relic::prelude::*;
 
 | Feature | Adds |
 | --- | --- |
-| `compute` | `GpuParticleSystem` and `GpuSpringCloth`, simulated in compute shaders |
+| `compute` | `GpuParticleSystem`, `GpuSpringCloth`, and `FroxelFogConfig` volumetric fog |
 | `image` | PNG and JPEG decoding into `Texture2D` ([`relic-image`](../relic-image), as `relic::image`) |
 | `ktx2` | KTX2 texture containers; implies `image` |
 | `webp` | WebP files, lossy and lossless; implies `image` |
@@ -120,31 +120,32 @@ offscreen targets and composers and blit into your frame's `wgpu::CommandEncoder
 | --- | --- |
 | `THREE.Scene` | `Scene::new()` or `SceneHost::new()` |
 | `OrbitControls` | `SpringCamera` or `cx.orbit(target, distance)` |
-| `scene.environment` | `scene.set_environment_preset(EnvPreset::StudioSoftbox)` |
+| `scene.environment` | `scene.set_environment_preset(EnvPreset::StudioSoftbox)` or `scene.with_atmosphere(AtmosphereConfig::golden_hour())` |
 | `THREE.Group` | `scene.upsert_group(key, transform)` |
 | `THREE.Mesh` | `scene.upsert_mesh(key, geometry, material)` |
-| `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` |
+| `MeshStandardMaterial` | `StandardMaterial::from_hex(0xRRGGBB)` (plus `with_wetness`, `with_glints`, `with_hex_tiling`, `with_cutout_mip_coverage`) |
 | `MeshPhysicalMaterial` | `PhysicalMaterial::refractive_glass(...)` / `clearcoat_paint(...)` |
+| `SpotLight` gobo | `SpotLight::new(...).with_gobo(texture)` |
 | `RectAreaLight` | `scene.add_rect_area_light(RectAreaLight::look_at(...))` |
 | `WebGLRenderTarget` | `scene.add_render_target(RenderTarget::new(w, h, camera))`, then `material.with_emissive_map(id.texture())` |
 | `Reflector` | `scene.add_reflector(Reflector::new(width, depth))` |
 | `Water` | `scene.add_water(Water::new(width, depth).with_surface(WaterSurface::lake()))` |
 | `ShadowMaterial` | `Mesh::shadow_catcher(geometry, ShadowMaterial::new())` |
 | `CubeCamera` | `scene.add_cube_camera(CubeCamera::new(position))`, then `mesh.with_env_probe(id)` |
-| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))`, read through `MeshData::with_lightmap_uvs` or a glTF `TEXCOORD_1` set |
-| Baking lightmaps in an external tool | `bake_scene_lightmaps(&mut scene, &BakeSettings::default())` |
-| `ParallaxShader` (the examples' parallax occlusion mode) | `material.with_parallax(Parallax::new(scale))`, the height in the normal map's alpha (`Texture2D::with_height_in_alpha`) |
-| Detail textures (Unity `_DetailAlbedoMap` / `_DetailNormalMap`) | `material.with_detail_map(DetailMap::new(texture).with_uv_scale(u, v))`, packed with `Texture2D::pack_detail_map`; its bytes are data with `128` (`DETAIL_NEUTRAL`) as "no change", whatever the sRGB flag |
-| Directional lightmaps (normal maps under baked light) | `BakeSettings::default().with_directional(true)`, or `Lightmap::with_direction(texture)` |
-| `LightProbe`, as a grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))` |
+| `material.lightMap` | `mesh.with_lightmap(Lightmap::new(texture))` |
+| Baking lightmaps | `bake_scene_lightmaps(&mut scene, &BakeSettings::default())` |
+| `ParallaxShader` | `material.with_parallax(Parallax::new(scale))` (height in normal-map alpha) |
+| Detail textures | `material.with_detail_map(DetailMap::new(texture).with_uv_scale(u, v))` |
+| Directional lightmaps | `BakeSettings::default().with_directional(true)` / `Lightmap::with_direction(texture)` |
+| `LightProbe` grid | `scene.with_irradiance_volume(IrradianceVolume::from_fn(min, max, counts, bake))` |
 | `InstancedMesh` | `scene.add_instanced_mesh(InstancedMesh::new(geometry, material, count))`, then `set_matrix_at` / `set_color_at` |
 | `BatchedMesh` | `scene.add_batched_mesh(BatchedMesh::from_geometries(geometries, material))`, then `add_instance(geometry_id, matrix)` |
-| `Raycaster` | `scene.pick(&ray)` / `host.on_click(...)` |
+| `Raycaster` | `scene.pick(&ray)` / `scene.pick_within(&ray, max_dist)` / `host.on_click(...)` |
 | `clock.getElapsedTime()` | `host.advance_time(dt)` + `cx.time()` |
 | 3D → 2D label | `cx.anchor(key, offset)` / `scene.project_key_anchor(...)` |
-| `EffectComposer` | `EffectComposer` + `PostProcessConfig::default()` |
+| `EffectComposer` | `EffectComposer` + `PostProcessConfig::default()` (`ToneMapping::PbrNeutral`, `SsaoConfig::with_half_res` / `with_vbgi`, `FroxelFogConfig`) |
 | `TAARenderPass` | `PostProcessConfig::default().with_taa(TaaConfig::new())` |
-| Rendering below the canvas resolution (`renderer.setPixelRatio`) | `composer.set_render_scale(0.5)` with `TaaConfig::new().with_upscaling(true)` to reconstruct the full resolution |
+| Temporal upscaling | `composer.set_render_scale(0.5)` with `TaaConfig::new().with_upscaling(true)` |
 
 The [`relic-rune` guide](../relic-rune/README.md#react-three-fiber--relic-rune) has the React Three
 Fiber version.
