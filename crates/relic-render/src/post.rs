@@ -36,6 +36,7 @@ mod film;
 mod introspect;
 mod outline;
 mod outline_mask;
+mod pass_timer;
 mod shaders;
 mod shafts;
 mod smaa;
@@ -364,6 +365,7 @@ pub struct EffectComposer {
     outline_uniform_buf: wgpu::Buffer,
     attachments: PostAttachments,
     lazy: chain::LazyStages,
+    pass_timer: Option<crate::timing::PassTimer>,
 }
 
 impl EffectComposer {
@@ -640,6 +642,7 @@ impl EffectComposer {
             outline_uniform_buf,
             attachments,
             lazy: chain::LazyStages::default(),
+            pass_timer: None,
         }
     }
 
@@ -1108,7 +1111,7 @@ impl EffectComposer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.timestamps("outline mask"),
             occlusion_query_set: None,
             multiview_mask: None,
         }))
@@ -1252,7 +1255,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.timestamps("ssao"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1274,7 +1277,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.timestamps("ssao"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1330,7 +1333,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.timestamps("bloom"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1377,7 +1380,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.timestamps("bloom"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1425,7 +1428,7 @@ impl EffectComposer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.timestamps("tone map"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1457,7 +1460,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.timestamps("fxaa"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });

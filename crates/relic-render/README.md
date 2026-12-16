@@ -7,7 +7,8 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **`Renderer`:** draws a `relic_core::Scene` with hardware-instanced batching, frustum culling,
   `Lod` selection, PBR lighting with clustered light culling, skinned meshes and screen-space
   refraction. `InstancedMesh` and `BatchedMesh` nodes keep their instances on the GPU and re-upload
-  only what changed. `RenderStats` reports each frame.
+  only what changed. `RenderStats` reports each frame, and with timings on
+  (`Renderer::set_gpu_timings`) `GpuTimings` reports each pass's GPU time.
 - **`EmbeddedViewport` and `ViewportPool`:** offscreen 3D viewports that blit into a host's own
   render pass with no pixel readback, for windows and UI compositors.
 - **Offscreen views:** `RenderTarget`s shown as material maps, planar `Reflector` mirrors and
@@ -58,6 +59,13 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
   full resolution's sharpness. At 50% it comes close to native TAA, where stretching a half-resolution
   frame blurs thin detail. ARCHITECTURE.md lists which stages run at which resolution. Without
   TAA the flag does nothing.
+- **GPU timings:** opt in with `GpuContextOptions::with_gpu_timings` (or
+  `supported_gpu_timing_features` on your own device) and `Renderer::set_gpu_timings(queue, true)`;
+  `Renderer::gpu_timings()` then lists the milliseconds of each pass by name (shadow maps,
+  scene, SSAO, TAA resolve, bloom, tone map, ...) a few frames after they ran, read back without
+  stalling. Each pass is charged only the time it ran past the passes before it, so passes that
+  overlap on tiled GPUs are not counted twice. Where the adapter has no timestamp queries (many
+  browsers) it reports nothing, and while off it records no queries and allocates nothing.
 - **`SplatPass`:** depth-sorted anisotropic Gaussian splats that depth-test against the scene.
 - **`GpuContext`:** device setup, headless or windowed. Optional features such as compressed
   textures are opt-in through `GpuContextOptions` and masked by what the adapter offers.

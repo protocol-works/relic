@@ -69,7 +69,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 
 | Example | Shows |
 | --- | --- |
-| [`bench_engine`](../crates/relic-render/examples/bench_engine/main.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` across the renderer, physics, raycasts and splats. Takes no `--out`; add `--features compute`. `-- --cpu-only` and `-- --skinned-vat-only` run a subset |
+| [`bench_engine`](../crates/relic-render/examples/bench_engine/main.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` across the renderer, physics, raycasts and splats. Takes no `--out`; add `--features compute`. `-- --cpu-only`, `-- --skinned-vat-only` and `-- --upscale-only` run a subset; `-- --gpu-timings` adds each pass's median GPU time under the temporal upscaling rows |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |
@@ -125,7 +125,8 @@ full-window snapshot.
 - **Camera:** left-drag orbits, right- or Shift-drag pans (`P` toggles pan mode in `rune-embed`),
   the wheel zooms, `0` flies home, `Space` toggles the turntable.
 - **Post-processing:** `B` bloom, `O` SSAO, `T` cycles tone mapping, `F` FXAA, `V` the whole
-  composer. `F3` toggles live `RenderStats`; `-` / `=` steps particle counts.
+  composer. `F3` toggles live `RenderStats` and, where the adapter has timestamp queries, each
+  pass's GPU time; `-` / `=` steps particle counts.
 - **Quality (`rune-embed`):** `Q` opens the quality pane: presets, render scale, MSAA and effects
   ([details](rune-embed/README.md#phones-and-render-quality)).
 - **Sculpture:** `X` shatters, `R` rebuilds.

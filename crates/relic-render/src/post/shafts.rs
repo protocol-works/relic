@@ -426,6 +426,7 @@ impl ShaftStage {
             &targets.march.view,
             &pipes.march,
             &groups.march,
+            cx.timestamps("light shafts"),
         );
         fullscreen_pass(
             encoder,
@@ -433,6 +434,7 @@ impl ShaftStage {
             &targets.blur.view,
             &pipes.blur_h,
             &groups.blur_h,
+            cx.timestamps("light shafts"),
         );
         fullscreen_pass(
             encoder,
@@ -440,6 +442,7 @@ impl ShaftStage {
             &targets.march.view,
             &pipes.blur_v,
             &groups.blur_v,
+            cx.timestamps("light shafts"),
         );
         fullscreen_pass(
             encoder,
@@ -447,6 +450,7 @@ impl ShaftStage {
             &targets.out.view,
             &pipes.composite,
             &groups.composite,
+            cx.timestamps("light shafts"),
         );
     }
 

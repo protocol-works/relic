@@ -625,6 +625,39 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(hud)
 }
 
+pub(crate) fn perf_stat_row(key: &str, label: &str, value: String) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .child(
+            text(label)
+                .font(font_style(10.0, 480.0))
+                .color(ui_color(0x98a1b2, 0.94))
+                .grow(1.0),
+        )
+        .child(
+            text(value)
+                .key(key)
+                .font(font_style(10.5, 620.0))
+                .color(ui_color(0xf5f7fa, 1.0)),
+        )
+}
+
+/// Rows of the performance overlay giving each pass's GPU time, while the device has timestamp
+/// queries (`GpuTimings`); none otherwise.
+pub(crate) fn gpu_pass_rows(s: &AppState) -> Vec<El> {
+    let Some(timings) = &s.gpu_timings else {
+        return Vec::new();
+    };
+    let total = format!("{:.2} ms", timings.total_ms());
+    let mut rows = vec![perf_stat_row("perf-gpu-total", "GPU passes", total)];
+    rows.extend(timings.passes().iter().map(|(name, ms)| {
+        let key = format!("perf-gpu-{}", name.replace(' ', "-"));
+        perf_stat_row(&key, &format!("  {name}"), format!("{ms:.2} ms"))
+    }));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

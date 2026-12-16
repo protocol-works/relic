@@ -73,6 +73,7 @@ pub mod splat;
 pub mod sprite;
 pub mod target;
 pub mod texture;
+pub mod timing;
 pub mod vat;
 mod water;
 
@@ -131,6 +132,9 @@ pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, LightmapBinding,
     LightmapParams, MaterialBindGroup, MipGenerator, TEXTURE_COMPRESSION_FEATURES,
     supported_texture_compression, supports_compressed_format,
+};
+pub use timing::{
+    GPU_TIMING_FEATURES, GpuTimings, supported_gpu_timing_features, supports_gpu_timings,
 };
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
 pub use water::MAX_WATER_REFLECTIONS;

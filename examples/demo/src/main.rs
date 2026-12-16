@@ -25,7 +25,8 @@
 //!   `[R]` reset, plus opt-in `--features compute` `1,048,576` zero-copy WebGPU compute curl-noise
 //!   particles `[G]`/`[-/=]` and `48×32` wind-blown PBD `GpuSpringCloth` banner `[C]`/`[[/]]`).
 //! * **Telemetry (`F3`, `--perf`)** — throttled ~4 Hz live window title (`FPS · ms · draws · tris ·
-//!   lights · particles`) and toggleable `F3` console performance readout with live `Renderer::stats()`.
+//!   lights · particles`) and toggleable `F3` console performance readout with live `Renderer::stats()`
+//!   and per-pass GPU timings where the adapter has timestamp queries.
 
 #![forbid(unsafe_code)]
 
@@ -61,7 +62,7 @@ use compute_gpu::Tier4ComputeGpu;
 use postfx::{LazyFx, default_postfx_for_scene, scene_uses_postfx_by_default, tone_mapping_label};
 use scene_keys::shortcut_scene;
 use snap::run_headless_snap;
-use stats::snapshot_from_gpu_stats;
+use stats::{format_gpu_timings, snapshot_from_gpu_stats};
 
 const WINDOW_TITLE: &str = "Relic — Interactive 3D Demo";
 const CONTROL_LEGEND: &str = "Relic Demo — Click: shatter/focus/raycast/select/cannon · Drag gizmo: transform (Studio) · [1..9] scene · [R] rebuild/wave/crossfade/env/reset · [W/E/S/M] gizmo mode · [L] world/local · [H] helpers · [I] HDR env · [G/C] compute particles/cloth (Physics) · [Space] turntable / cannon (Physics) · [B/O/T/F/V] PostFX · [[/]] lights/exposure/blur/wind · [-/=] particles · [F3] perf · [0] reset cam · [Esc] quit";
@@ -797,29 +798,6 @@ impl DemoWorld {
             }
         }
     }
-
-    fn format_perf_line(&self) -> String {
-        let snap = self.frame_stats.snapshot(self.render_stats);
-        let rs = snap.render;
-        format!(
-            "[perf] {:.0} FPS (avg {:.2} ms, max {:.2} ms) · draws={} instances={} culled={} lods={} tris={} · lights={} shadows={} · particles={} sprites={} lines={} · batches={} textures={}",
-            snap.smoothed_fps,
-            snap.avg_ms,
-            snap.max_ms,
-            rs.draw_calls,
-            rs.instances,
-            rs.culled_meshes,
-            rs.active_lods,
-            format_compact_u64(rs.triangles),
-            rs.active_lights,
-            rs.shadow_tiles,
-            format_particle_count(rs.particles as usize),
-            rs.sprites,
-            rs.lines,
-            rs.cached_batches,
-            rs.cached_textures,
-        )
-    }
 }
 
 /// Windowed swapchain + zero-copy 4× MSAA [`EmbeddedViewport`].
@@ -857,7 +835,8 @@ impl WindowGpu {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("relic-demo-device"),
             // Optional: only what this adapter offers, and textures decode to RGBA8 without it.
-            required_features: supported_texture_compression(&adapter),
+            required_features: supported_texture_compression(&adapter)
+                | supported_gpu_timing_features(&adapter),
             required_limits,
             ..Default::default()
         }))
@@ -1513,6 +1492,9 @@ impl ApplicationHandler for DemoApp {
                 let dragging = self.is_dragging();
                 self.world.step(dt, dragging);
                 if let Some(gpu) = &mut self.gpu {
+                    // Per-pass GPU timings cost nothing until F3 / `--perf` asks for them.
+                    let timed = gpu.viewport.renderer_mut();
+                    timed.set_gpu_timings(&gpu.queue, self.perf_log_enabled);
                     gpu.draw_frame(&mut self.world, dt);
                     self.title_accum += dt;
                     if self.title_accum >= TITLE_UPDATE_INTERVAL_SECS {
@@ -1524,6 +1506,8 @@ impl ApplicationHandler for DemoApp {
                         if self.perf_log_accum >= PERF_LOG_INTERVAL_SECS {
                             self.perf_log_accum = 0.0;
                             println!("{}", self.world.format_perf_line());
+                            let timings = gpu.viewport.renderer().gpu_timings();
+                            println!("{}", format_gpu_timings(timings));
                         }
                     }
                     if !self.occluded {

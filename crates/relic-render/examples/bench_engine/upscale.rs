@@ -6,16 +6,25 @@
 //! moves every frame, so TAA resolves every frame instead of holding a converged image. The last
 //! two rows add light shafts to the bloom and SSAO every row has, to price the post stages that
 //! run around the resolve.
+//!
+//! With `--gpu-timings` (and an adapter with timestamp queries) each row is followed by the
+//! median GPU time of every pass ([`GpuTimings`]); the slot blit is the host's pass and untimed.
 
-use relic_render::ViewportPool;
+use std::collections::BTreeMap;
+
+use relic_render::{GpuTimings, ViewportPool};
 
 use super::*;
 
 /// Surface format the slot is blitted into, as a swapchain would be.
 const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-/// Prints native TAA, TAA upscaling from 67% and 50%, and TAA at 50% stretched bilinearly.
-pub(crate) fn bench_temporal_upscaling(gpu: &GpuContext) -> Result<(), Box<dyn Error>> {
+/// Prints native TAA, TAA upscaling from 67% and 50%, and TAA at 50% stretched bilinearly, and
+/// with `gpu_timings` the median time of each pass.
+pub(crate) fn bench_temporal_upscaling(
+    gpu: &GpuContext,
+    gpu_timings: bool,
+) -> Result<(), Box<dyn Error>> {
     let taa = pbr_bench_postfx().with_taa(TaaConfig::new());
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
@@ -27,13 +36,55 @@ pub(crate) fn bench_temporal_upscaling(gpu: &GpuContext) -> Result<(), Box<dyn E
         ("+ shafts, native TAA            ", heavy(taa), 1.0),
         ("+ shafts, 50% TAA upscaling     ", heavy(upscaled), 0.5),
     ] {
-        let ms = bench_pool_frame(gpu, post, scale)?;
+        let (ms, passes) = bench_pool_frame(gpu, post, scale, gpu_timings)?;
         println!(
             "      · {label}  : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
             ms.median, ms.mean, ms.p90
         );
+        if gpu_timings {
+            print_pass_medians(&passes);
+        }
     }
     Ok(())
+}
+
+/// Per-pass GPU milliseconds of every sampled frame, by pass name in first-run order.
+#[derive(Default)]
+struct PassSamples {
+    order: Vec<&'static str>,
+    samples: BTreeMap<&'static str, Vec<f64>>,
+    totals: Vec<f64>,
+}
+
+impl PassSamples {
+    fn record(&mut self, timings: &GpuTimings) {
+        for &(name, ms) in timings.passes() {
+            if !self.samples.contains_key(name) {
+                self.order.push(name);
+            }
+            self.samples.entry(name).or_default().push(ms);
+        }
+        self.totals.push(timings.total_ms());
+    }
+}
+
+/// Prints the median of each pass, or why there are none.
+fn print_pass_medians(passes: &PassSamples) {
+    if passes.totals.is_empty() {
+        println!("          GPU per-pass timings unavailable (no timestamp queries)");
+        return;
+    }
+    for name in &passes.order {
+        let ms = Stats::from_samples(&passes.samples[name]);
+        println!("          {name:<24}: median {:7.3} ms", ms.median);
+    }
+    let total = Stats::from_samples(&passes.totals);
+    println!(
+        "          {:<24}: median {:7.3} ms ({} frames)",
+        "sum of passes",
+        total.median,
+        passes.totals.len()
+    );
 }
 
 /// The 128-light PBR frame with one object moving, through a pool slot at `scale`.
@@ -41,7 +92,8 @@ fn bench_pool_frame(
     gpu: &GpuContext,
     post: PostProcessConfig,
     scale: f32,
-) -> Result<Stats, Box<dyn Error>> {
+    gpu_timings: bool,
+) -> Result<(Stats, PassSamples), Box<dyn Error>> {
     let (mut scene, camera, _) = build_synthetic_128_light_pbr_scene(125);
     let mover = scene.meshes()[1].node;
     let size = (RETINA_WIDTH, RETINA_HEIGHT);
@@ -64,8 +116,14 @@ fn bench_pool_frame(
     pool.set_render_scale(scale);
     pool.set_default_post_processing(Some(post));
     pool.prepare_slot_blit(0, &gpu.device, SURFACE_FORMAT);
+    if gpu_timings {
+        let slot = pool.viewport_mut(&gpu.device, 0).renderer_mut();
+        slot.set_gpu_timings(&gpu.queue, true);
+    }
 
     let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
+    let mut passes = PassSamples::default();
+    let mut last_timed = 0;
     for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
         if let Some(t) = scene.transform_mut(mover) {
             t.position.y = 0.5 + 0.2 * (frame as f32 * 0.1).sin();
@@ -120,7 +178,12 @@ fn bench_pool_frame(
         gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         if frame >= GPU_WARMUP_FRAMES {
             samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            let timings = pool.viewport(0).and_then(|v| v.renderer().gpu_timings());
+            if let Some(t) = timings.filter(|t| t.frame() > last_timed) {
+                last_timed = t.frame();
+                passes.record(t);
+            }
         }
     }
-    Ok(Stats::from_samples(&samples_ms))
+    Ok((Stats::from_samples(&samples_ms), passes))
 }

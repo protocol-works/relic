@@ -172,7 +172,7 @@ impl EffectComposer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: self.timestamps("reactive mask"),
             occlusion_query_set: None,
             multiview_mask: None,
         }))
@@ -218,7 +218,7 @@ impl EffectComposer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.timestamps("motion vectors"),
             occlusion_query_set: None,
             multiview_mask: None,
         }))

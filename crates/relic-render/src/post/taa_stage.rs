@@ -478,6 +478,7 @@ impl TaaStage {
             &t.out.view,
             resolve,
             bind_group,
+            cx.timestamps("taa resolve"),
         );
         encoder.copy_texture_to_texture(
             t.out.texture.as_image_copy(),
@@ -493,6 +494,7 @@ impl TaaStage {
                 &t.out.view,
                 &pipe.present,
                 present_bind_group,
+                cx.timestamps("taa resolve"),
             );
         }
     }

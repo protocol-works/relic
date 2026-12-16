@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Per-Pass GPU Timings
+
+- `Renderer::set_gpu_timings` turns on timestamp queries around every pass the renderer and its
+  `EffectComposer` record, and `Renderer::gpu_timings` returns `GpuTimings`: the milliseconds of
+  each pass by name (shadow maps, scene, motion vectors, SSAO, light shafts, depth of field, TAA
+  resolve, bloom, tone map, SMAA, ...) and their sum, a few frames behind, read back through a
+  small ring of buffers without stalling. Passes that overlap on tiled GPUs are not counted
+  twice: each is charged only the time it ran past the passes before it.
+- It needs `wgpu::Features::TIMESTAMP_QUERY`, requested only on opt-in
+  (`GpuContextOptions::with_gpu_timings`, or `supported_gpu_timing_features` for your own device)
+  and only where the adapter offers it. Without it, as in most browsers, timings report as
+  unavailable. While off, nothing is created and frames are recorded as before.
+- `demo` prints the passes under its `F3` / `--perf` readout, `rune-embed` lists them in its `F3`
+  performance overlay, and `bench_engine --gpu-timings` prints each pass's median under the
+  temporal upscaling rows (`--upscale-only` runs just those).
+
 ### Changed — Bloom at the Internal Resolution While Upscaling
 
 - With temporal upscaling, bloom's pyramid now starts at half the internal (scaled) size instead
