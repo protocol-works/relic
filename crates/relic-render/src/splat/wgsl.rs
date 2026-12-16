@@ -11,7 +11,7 @@ struct SplatUniforms {
     proj: mat4x4<f32>,
     // x, y = viewport size in pixels.
     viewport: vec4<f32>,
-    // x = data texture width in texels, y = splat count.
+    // x = data texture width in texels, y = splat count, z = transparency mode (0=Sorted, 1=WeightedOit, 2=Hybrid).
     dims: vec4<u32>,
 };
 
@@ -27,6 +27,7 @@ struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) local: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) view_depth: f32,
 };
 
 fn fetch(index: u32, slot: u32) -> vec4<f32> {
@@ -42,6 +43,7 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     out.local = vec2<f32>(0.0);
     out.color = vec4<f32>(0.0);
+    out.view_depth = 1.0;
 
     let center_opacity = fetch(index, 0u);
     let cov_a = fetch(index, 1u);
@@ -101,6 +103,7 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     // In standard deviations; less than EXTENT_SIGMA at the corners of a cut quad.
     out.local = corner * EXTENT_SIGMA * kept;
     out.color = vec4<f32>(rgb, center_opacity.w);
+    out.view_depth = max(-view_pos.z, 1e-4);
     return out;
 }
 
@@ -112,6 +115,68 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     }
     // Premultiplied, for back-to-front "over" blending.
     return vec4<f32>(in.color.rgb * alpha, alpha);
+}
+
+struct OitOut {
+    @location(0) accum: vec4<f32>,
+    @location(1) reveal: f32,
+};
+
+@fragment
+fn fs_oit(in: VertOut) -> OitOut {
+    let alpha = in.color.a * exp(-0.5 * dot(in.local, in.local));
+    if alpha < 0.00392 {
+        discard;
+    }
+    let z = max(in.view_depth, 1e-4);
+    var weight: f32;
+    if u.dims.z == 2u {
+        // Hybrid OIT (Hahlbohm et al., Eurographics 2025 inspired):
+        // steeper depth + opacity weighting so near/opaque splats dominate background splats
+        // while staying C-infinity continuous, order-independent, and above fp16 normal floor.
+        let inv_z = 1.0 / max(z, 0.05);
+        let inv_z2 = inv_z * inv_z;
+        let depth_term = inv_z2 * inv_z2 * inv_z;
+        weight = clamp(alpha * (0.2 + 5000.0 * alpha * alpha * depth_term), 1e-1, 3e3);
+    } else {
+        // Weighted Blended OIT (McGuire & Bavoil 2013).
+        let z_5 = z * 0.2;
+        let z_200 = z * 0.005;
+        let z_200_2 = z_200 * z_200;
+        let z_200_6 = z_200_2 * z_200_2 * z_200_2;
+        weight = clamp(alpha * (10.0 / (1e-5 + z_5 * z_5 + z_200_6)), 1e-1, 3e3);
+    }
+    var out: OitOut;
+    out.accum = vec4<f32>(in.color.rgb * alpha * weight, alpha * weight);
+    out.reveal = alpha;
+    return out;
+}
+"#;
+
+/// Fullscreen resolve shader that composites the OIT accumulation and revealage buffers onto the
+/// destination color target using premultiplied alpha blending.
+pub(super) const SPLAT_OIT_RESOLVE_WGSL: &str = r#"
+@group(0) @binding(0) var accum_tex: texture_2d<f32>;
+@group(0) @binding(1) var reveal_tex: texture_2d<f32>;
+
+@vertex
+fn vs_resolve(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(accum_tex);
+    let px = min(vec2<u32>(pos.xy), dims - vec2<u32>(1u));
+    let accum = textureLoad(accum_tex, px, 0);
+    let reveal = clamp(textureLoad(reveal_tex, px, 0).r, 0.0, 1.0);
+    let coverage = 1.0 - reveal;
+    if coverage < 1e-4 || accum.a < 1e-6 {
+        discard;
+    }
+    let avg_color = accum.rgb / max(accum.a, 1e-6);
+    return vec4<f32>(avg_color * coverage, coverage);
 }
 "#;
 
@@ -129,7 +194,7 @@ struct SortUniforms {
     // x = nearest distance keyed, y = key coordinate of the farthest distance, z = keys per
     // unit of key coordinate, w = 1 when the coordinate is logarithmic.
     range: vec4<f32>,
-    // x = data texture width in texels, y = splat count.
+    // x = data texture width in texels, y = splat count, z = transparency mode (0=Sorted, 1=WeightedOit, 2=Hybrid).
     dims: vec4<u32>,
 };
 

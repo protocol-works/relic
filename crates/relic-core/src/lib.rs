@@ -199,7 +199,7 @@ pub use skin::{
 };
 pub use splat::{
     GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
-    load_splats_from_path, parse_ply_splats, parse_splat,
+    SplatTransparencyMode, load_splats_from_path, parse_ply_splats, parse_splat,
 };
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use text::{

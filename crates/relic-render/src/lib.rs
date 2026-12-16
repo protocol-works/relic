@@ -134,7 +134,10 @@ pub use shadow::{
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
 };
-pub use splat::{SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, SplatUniforms};
+pub use splat::{
+    SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,
+    SplatTransparencyMode, SplatUniforms,
+};
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 pub use texture::{

@@ -69,6 +69,9 @@ pub struct MipGenerator {
     shared: OnceLock<Shared>,
     linear_pipeline: OnceLock<wgpu::RenderPipeline>,
     srgb_pipeline: OnceLock<wgpu::RenderPipeline>,
+    rgba16f_pipeline: OnceLock<wgpu::RenderPipeline>,
+    #[cfg(feature = "compute")]
+    spd: super::spd::SpdMipGenerator,
 }
 
 impl MipGenerator {
@@ -79,6 +82,25 @@ impl MipGenerator {
             shared: OnceLock::new(),
             linear_pipeline: OnceLock::new(),
             srgb_pipeline: OnceLock::new(),
+            rgba16f_pipeline: OnceLock::new(),
+            #[cfg(feature = "compute")]
+            spd: super::spd::SpdMipGenerator::new(),
+        }
+    }
+
+    /// Returns `true` when the build has `--features compute` and `device` supports the
+    /// single-pass compute downsampler (SPD) fast path for `Rgba8Unorm` and `Rgba16Float`
+    /// textures.
+    #[inline]
+    pub fn supports_spd(&self, device: &wgpu::Device) -> bool {
+        #[cfg(feature = "compute")]
+        {
+            super::spd::supports_spd(device)
+        }
+        #[cfg(not(feature = "compute"))]
+        {
+            let _ = device;
+            false
         }
     }
 
@@ -100,10 +122,10 @@ impl MipGenerator {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> &wgpu::RenderPipeline {
-        let slot = if format.is_srgb() {
-            &self.srgb_pipeline
-        } else {
-            &self.linear_pipeline
+        let slot = match format {
+            wgpu::TextureFormat::Rgba16Float => &self.rgba16f_pipeline,
+            f if f.is_srgb() => &self.srgb_pipeline,
+            _ => &self.linear_pipeline,
         };
         slot.get_or_init(|| {
             let shared = self.shared(device);
@@ -140,7 +162,10 @@ impl MipGenerator {
     /// without submitting a command buffer, allowing multiple texture uploads to share a single
     /// [`wgpu::CommandEncoder`] and [`wgpu::Queue::submit`].
     ///
-    /// Nothing is recorded when `mip_level_count <= 1`.
+    /// Uses the compute Single-Pass Downsampler (SPD) fast path when built with `--features compute`
+    /// on a compute-capable device for linear `Rgba8Unorm` textures with
+    /// [`wgpu::TextureUsages::STORAGE_BINDING`], and falls back cleanly to fragment mipgen
+    /// otherwise. Nothing is recorded when `mip_level_count <= 1`.
     pub fn encode_mips(
         &self,
         device: &wgpu::Device,
@@ -154,7 +179,38 @@ impl MipGenerator {
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
-        self.encode_from(device, encoder, texture, format, 1, mip_level_count);
+        self.encode_from(device, encoder, texture, format, 1, mip_level_count, true);
+    }
+
+    /// Encodes mip-level generation for levels `1..mip_level_count` of `texture` with an explicit
+    /// [`wgpu::TextureFormat`] (`Rgba8Unorm`, `Rgba8UnormSrgb`, or `Rgba16Float`).
+    ///
+    /// Automatically dispatches the compute Single-Pass Downsampler (SPD) fast path for
+    /// `Rgba8Unorm` and `Rgba16Float` textures with [`wgpu::TextureUsages::STORAGE_BINDING`] when
+    /// `--features compute` and device compute limits are available, falling back to the fragment
+    /// box filter otherwise.
+    pub fn encode_mips_for_format(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        mip_level_count: u32,
+    ) {
+        self.encode_from(device, encoder, texture, format, 1, mip_level_count, true);
+    }
+
+    /// Encodes mip-level generation using only the portable fragment box-filter path (bypassing
+    /// compute SPD even when `--features compute` is enabled).
+    pub fn encode_mips_fragment(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        mip_level_count: u32,
+    ) {
+        self.encode_from(device, encoder, texture, format, 1, mip_level_count, false);
     }
 
     fn encode_from(
@@ -165,13 +221,22 @@ impl MipGenerator {
         format: wgpu::TextureFormat,
         first_level: u32,
         mip_level_count: u32,
+        allow_spd: bool,
     ) {
         let first_level = first_level.max(1);
         if first_level >= mip_level_count {
             return;
         }
-        let pipeline = self.pipeline(device, format);
-        let shared = self.shared(device);
+        #[cfg(feature = "compute")]
+        let can_use_spd = allow_spd
+            && super::spd::supports_spd(device)
+            && super::spd::supports_spd_format(format)
+            && texture
+                .usage()
+                .contains(wgpu::TextureUsages::STORAGE_BINDING);
+        #[cfg(not(feature = "compute"))]
+        let _ = allow_spd;
+
         let level_view = |level: u32| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("relic-mipgen-level"),
@@ -180,8 +245,28 @@ impl MipGenerator {
                 ..Default::default()
             })
         };
-        let mut src = level_view(first_level - 1);
-        for level in first_level..mip_level_count {
+
+        let mut level = first_level;
+        while level < mip_level_count {
+            #[cfg(feature = "compute")]
+            if can_use_spd {
+                let batch = super::spd::exact_spd_batch_len(
+                    texture.width(),
+                    texture.height(),
+                    level - 1,
+                    mip_level_count,
+                );
+                if batch > 0 {
+                    self.spd
+                        .encode_batch(device, encoder, texture, format, level - 1, batch);
+                    level += batch;
+                    continue;
+                }
+            }
+
+            let pipeline = self.pipeline(device, format);
+            let shared = self.shared(device);
+            let src = level_view(level - 1);
             let dst = level_view(level);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-mipgen-bg"),
@@ -212,7 +297,7 @@ impl MipGenerator {
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            src = dst;
+            level += 1;
         }
     }
 
@@ -244,6 +329,7 @@ impl MipGenerator {
             texture.format(),
             first_level,
             texture.mip_level_count(),
+            true,
         );
         queue.submit([encoder.finish()]);
     }
