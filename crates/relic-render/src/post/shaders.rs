@@ -3,12 +3,19 @@
 
 #[cfg(feature = "compute")]
 mod froxel;
+#[cfg(feature = "compute")]
+mod radiance_cascades;
 mod ssao;
 mod vbgi;
 
 #[cfg(feature = "compute")]
 pub(super) use froxel::{
     FROXEL_ACCUMULATE_WGSL, FROXEL_COMMON_WGSL, FROXEL_COMPOSITE_WGSL, FROXEL_INJECT_WGSL,
+};
+#[cfg(feature = "compute")]
+pub(super) use radiance_cascades::{
+    RC_PYRAMID_DOWN_WGSL, rc_cascade_trace_wgsl, rc_coarse_bounce_wgsl, rc_composite_body_wgsl,
+    rc_probe_sh_wgsl, rc_pyramid_mip0_wgsl, rc_sh_filter_wgsl,
 };
 pub(super) use ssao::{
     AO_RAW_FORMAT, MULTI_BOUNCE_AO_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,

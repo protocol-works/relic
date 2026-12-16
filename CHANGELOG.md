@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `InstancedMesh::refit_matrices`) so animating all instances without changing instance count updates
   bounds in `O(N)` without re-sorting or changing `InstanceBvh::id`.
 
-### Added — Kinematic `CharacterController` & Projected `Decal` Primitive
+### Added — Kinematic `CharacterController`, Projected `Decal` & 3DGS OIT + Compute SPD Mipgen
 
 - **`relic-physics`: First-class kinematic `CharacterController`** (`CharacterController`,
   `CharacterControllerConfig`, `CharacterMoveInput`, extended `CharacterMoveResult` with
@@ -43,6 +43,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   grazing-angle (`normal_fade`) falloffs, wetness sheen, `1×` and `4×` MSAA + HDR `EffectComposer`
   support (`Features::empty()`, `Limits::downlevel_defaults()`), TAA signature tracking, and lazy
   pipeline initialization (zero cost when `scene.decals().is_empty()`).
+- **3DGS OIT / Hybrid Transparency & Compute SPD Mipgen**: added opt-in `SplatTransparencyMode`
+  (`Sorted`, `WeightedOit`, `Hybrid`) and `SplatOitTargets` (skipping CPU/GPU radix sorting with
+  zero camera-angle popping, pure `Features::empty()`), plus AMD FidelityFX SPD-style compute
+  mipmap generation (`texture/spd.rs`, `--features compute`) for `Rgba8Unorm`/`Rgba16Float`.
+
+### Added — Opt-in Screen-Space Radiance Cascades Dynamic GI (`--features compute`)
+
+- Added `RadianceCascadesConfig` (`MIN_RADIANCE_CASCADES..=MAX_RADIANCE_CASCADES`, `3..=5` cascades,
+  `intensity`, `probe_spacing`, `ray_step_scale`, `max_distance`, `sky_intensity`) and
+  `PostProcessConfig::radiance_cascades` (`with_radiance_cascades`, `without_radiance_cascades`,
+  default `None` = zero cost and zero GPU allocations), re-exported in `relic_render` and
+  `relic::prelude`.
+- Added a baseline-WebGPU compute hierarchical screen-space Radiance Cascades GI pipeline
+  (`wgpu::Features::empty()`, graceful no-op fallback when `compute` is disabled or unsupported):
+  builds a half-resolution HDR radiance + view-normal/depth pyramid (`1×` and `4×` MSAA), injects
+  stateless coarse secondary bounce emission, dispatches coarse-to-fine direction-major cascades
+  over disjoint 3D ray intervals with bilateral energy-preserving merging, projects cascade 0 into
+  bilaterally filtered L1 Spherical Harmonics, and composites non-negative Geomerics L1
+  clamped-cosine diffuse irradiance into linear HDR color before tone mapping (timed as
+  `"radiance cascades"` in `GpuTimings`).
 
 ### Performance — Opaque Depth Pre-Pass & Z-Binned Clustered Forward+ Light Culling
 

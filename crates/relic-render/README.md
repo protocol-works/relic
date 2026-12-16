@@ -38,6 +38,7 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **`EffectComposer`:** HDR post-processing with SSAO (full or half resolution, multi-bounce
   coloring, or opt-in Visibility-Bitmask SSGI via `SsaoConfig::with_vbgi`), bloom, ACES / AgX /
   PBR Neutral / Reinhard tone mapping, FXAA and selection outlines. Contact shadows, screen-space
+  Radiance Cascades dynamic GI (`RadianceCascadesConfig`, behind `compute`), screen-space
   reflections, sky-masked light shafts, froxel volumetric fog (`FroxelFogConfig`, behind `compute`),
   depth of field, SMAA, film grain and vignette are opt-in through `PostProcessConfig` and allocate
   nothing until enabled.
@@ -52,8 +53,9 @@ and WebGPU, with `#![forbid(unsafe_code)]`.
 - **`GpuContext`:** device setup, headless or windowed. Optional features (compressed textures,
   timestamp queries via `with_gpu_timings`) are opt-in through `GpuContextOptions` and masked by
   what the adapter offers.
-- **`compute` feature:** `GpuParticleSystem`, `GpuSpringCloth`, and `FroxelFogConfig` volumetric
-  fog, simulated in compute shaders with runtime fallback where compute is unavailable.
+- **`compute` feature:** `GpuParticleSystem`, `GpuSpringCloth`, `FroxelFogConfig` volumetric fog,
+  and `RadianceCascadesConfig` screen-space dynamic GI, simulated in compute shaders with runtime
+  fallback where compute is unavailable.
 
 See [ARCHITECTURE.md](../../ARCHITECTURE.md#one-frame) for the pass order. Licensed under
 MIT OR Apache-2.0.

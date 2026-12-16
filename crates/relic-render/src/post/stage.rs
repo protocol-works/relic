@@ -7,6 +7,8 @@ use wgpu::util::DeviceExt;
 
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
 use super::{create_2d_attachment, create_fullscreen_pipeline};
+#[cfg(feature = "compute")]
+use crate::timing::compute_pass_writes;
 use crate::timing::{PassTimer, pass_writes};
 
 /// Per-frame inputs shared by every lazy stage.
@@ -38,12 +40,21 @@ impl StageCx<'_> {
         [w, h, 1.0 / w, 1.0 / h]
     }
 
-    /// Timestamp writes for a pass of the stage named `name` (GPU timings).
+    /// Timestamp writes for a render pass of the stage named `name` (GPU timings).
     pub(super) fn timestamps(
         &self,
         name: &'static str,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         pass_writes(self.timer, name)
+    }
+
+    /// Timestamp writes for a compute pass of the stage named `name` (GPU timings).
+    #[cfg(feature = "compute")]
+    pub(super) fn compute_timestamps(
+        &self,
+        name: &'static str,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        compute_pass_writes(self.timer, name)
     }
 }
 

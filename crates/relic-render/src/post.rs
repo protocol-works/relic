@@ -38,6 +38,7 @@ mod introspect;
 mod outline;
 mod outline_mask;
 mod pass_timer;
+mod radiance_cascades;
 mod shaders;
 mod shafts;
 mod shafts_wgsl;
@@ -58,7 +59,8 @@ mod warm;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{
-    BloomConfig, FroxelFogConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping,
+    BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
+    PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
 };
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
