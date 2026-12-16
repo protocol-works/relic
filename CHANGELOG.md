@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — PostFX Fidelity: Material-Mapped Energy-Conserving SSR & Sky-Masked Light Shafts
+
+- `SsrSurfacePipeline` (`draw_instanced_material`) samples material albedo, normal, roughness, and
+  emissive maps (with UV transforms, alpha cutout, and specular AA) instead of flat geometric
+  normals, and `SSR_RESOLVE_WGSL` uses per-channel energy-conserving Fresnel blending that shields
+  emissive surfaces and direct lighting from darkening.
+- `LightShaftConfig::with_sky_mask(bool)` (default `false`) suppresses volumetric light-shaft
+  scattering on unoccluded sky / far-plane pixels (`depth >= 0.99999`) during both the IGN-jittered
+  march and upsample composite.
+
 ### Added — Mirror Ripples, Reflection Culling, Specular AA & Cross-Faded CSM Shadows
 
 - `Reflector::with_ripples` and `Reflector::with_ripple_strength` add opt-in animated multi-wave UV

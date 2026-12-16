@@ -267,7 +267,13 @@ impl Renderer {
         };
         for draw in &self.opaque_draws {
             if let Some(batch) = self.batches.get(&draw.key) {
-                surface_pipe.draw_instanced(&mut pass, &batch.pass, draw.range.clone());
+                let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
+                surface_pipe.draw_instanced_material(
+                    &mut pass,
+                    &batch.pass,
+                    material_bg,
+                    draw.range.clone(),
+                );
             }
         }
     }
