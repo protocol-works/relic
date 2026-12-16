@@ -73,27 +73,15 @@ pub(super) fn wide_prefilter_steps(skipped: u32) -> u32 {
 /// the same thresholded, firefly-weighted texels, so bloom is as bright as it is natively.
 pub(super) const BLOOM_WIDE_PREFILTER_WGSL: &str = r#"
 fn prefilter_at(uv: vec2<f32>, dt: vec2<f32>) -> vec3<f32> {
-    let a = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt, 0.0).rgb;
-    let b = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt, 0.0).rgb;
-    let c = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt, 0.0).rgb;
-    let d = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt, 0.0).rgb;
-    let e = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-2.0, -2.0) * dt, 0.0).rgb;
-    let f = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 2.0, -2.0) * dt, 0.0).rgb;
-    let g = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-2.0,  2.0) * dt, 0.0).rgb;
-    let h = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 2.0,  2.0) * dt, 0.0).rgb;
-    let i = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -2.0) * dt, 0.0).rgb;
-    let j = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-2.0,  0.0) * dt, 0.0).rgb;
-    let k = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 2.0,  0.0) * dt, 0.0).rgb;
-    let l = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  2.0) * dt, 0.0).rgb;
-    let m = textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb;
-
     let th = u.texel_threshold.z;
     let kn = u.texel_threshold.w;
-    let g0 = soft_threshold((a + b + c + d) * 0.25, th, kn);
-    let g1 = soft_threshold((e + i + j + m) * 0.25, th, kn);
-    let g2 = soft_threshold((i + f + m + k) * 0.25, th, kn);
-    let g3 = soft_threshold((j + m + g + l) * 0.25, th, kn);
-    let g4 = soft_threshold((m + k + l + h) * 0.25, th, kn);
+
+    // Arm Dual-Kawase 5-tap prefilter with Karis firefly weighting.
+    let g0 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb, th, kn);
+    let g1 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt, 0.0).rgb, th, kn);
+    let g2 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt, 0.0).rgb, th, kn);
+    let g3 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt, 0.0).rgb, th, kn);
+    let g4 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt, 0.0).rgb, th, kn);
 
     let w0 = karis_weight(g0) * 0.5;
     let w1 = karis_weight(g1) * 0.125;

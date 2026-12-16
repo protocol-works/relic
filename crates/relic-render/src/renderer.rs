@@ -55,7 +55,7 @@ use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
 use pipeline_key::{
-    line_blend, mesh_pipeline_key, pipeline_bucket, quantized_front_to_back_depth,
+    is_solid_opaque, line_blend, mesh_pipeline_key, pipeline_bucket, quantized_front_to_back_depth,
     shader_pipeline_key,
 };
 use scratch::{
@@ -129,6 +129,7 @@ struct MeshDraw {
     pipeline: MeshPipelineKey,
     tex: MatTexKey,
     depth_bucket: u16,
+    solid: bool,
 }
 
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
@@ -187,15 +188,18 @@ enum SortedDraw {
 pub struct Renderer {
     device: wgpu::Device,
     formats: TargetFormats,
+    formats_generation: u64,
     hdr_output: bool,
     frame: u64,
     viewport: [f32; 2],
     lit_frame: lighting::LitFrameState,
     light_culling: bool,
+    depth_prepass: bool,
     box_capacity: usize,
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
     camera_binding: CameraBinding,
+    depth_camera_bg: wgpu::BindGroup,
     mesh_shared: Arc<SharedMeshPipelines>,
     shared_lit_scene: SharedLitScene,
     batches: HashMap<GeoKey, GeoBatch>,
@@ -207,6 +211,7 @@ pub struct Renderer {
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
     material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
+    material_bg_generation: u64,
     lightmaps: material_cache::LightmapCache,
     surface_details: material_cache::SurfaceDetailCache,
     sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
@@ -215,6 +220,7 @@ pub struct Renderer {
     shader_meshes: HashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
     next_shader_mesh_id: u64,
     shadow_atlas: ShadowAtlas,
+    shadow_cache: shadow_cache::ShadowAtlasCache,
     shadow_last_used_frame: u64,
     shadow_pass: Option<ShadowPass>,
     shadow_count: usize,
@@ -240,6 +246,7 @@ pub struct Renderer {
     points: Option<PointsPass>,
     ribbons: Option<RibbonPass>,
     opaque_draws: Vec<MeshDraw>,
+    opaque_bundle: bundles::OpaqueBundleCache,
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
@@ -278,18 +285,24 @@ impl Renderer {
     ) -> Self {
         let camera_binding = CameraBinding::new(device);
         let mesh_shared = Arc::new(SharedMeshPipelines::new(device, formats));
+        let depth_camera_bg = mesh_shared
+            .resources()
+            .create_depth_bind_group(&camera_binding.buffer);
         Self {
             device: device.clone(),
             formats,
+            formats_generation: 0,
             hdr_output: false,
             frame: 0,
             viewport: FALLBACK_VIEWPORT,
             lit_frame: lighting::LitFrameState::default(),
             light_culling: true,
+            depth_prepass: true,
             box_capacity,
             sphere_capacity,
             ribbon_vertex_capacity,
             camera_binding,
+            depth_camera_bg,
             mesh_shared,
             shared_lit_scene: SharedLitScene::default(),
             batches: HashMap::new(),
@@ -301,6 +314,7 @@ impl Renderer {
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
             material_bgs: HashMap::new(),
+            material_bg_generation: 0,
             lightmaps: material_cache::LightmapCache::default(),
             surface_details: material_cache::SurfaceDetailCache::default(),
             sprite_bgs: HashMap::new(),
@@ -309,6 +323,7 @@ impl Renderer {
             shader_meshes: HashMap::new(),
             next_shader_mesh_id: 1,
             shadow_atlas: ShadowAtlas::new_lazy(device),
+            shadow_cache: shadow_cache::ShadowAtlasCache::default(),
             shadow_last_used_frame: 0,
             shadow_pass: None,
             shadow_count: 0,
@@ -334,6 +349,7 @@ impl Renderer {
             points: None,
             ribbons: None,
             opaque_draws: Vec::new(),
+            opaque_bundle: bundles::OpaqueBundleCache::default(),
             opaque_shader_count: 0,
             transmissive_draws: Vec::new(),
             sorted_draws: Vec::new(),
@@ -414,6 +430,8 @@ impl Renderer {
             return;
         }
         self.formats = formats;
+        self.formats_generation = self.formats_generation.wrapping_add(1);
+        self.opaque_bundle.invalidate();
         self.offscreen.release(&mut self.textures);
         self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources(
             Arc::clone(self.mesh_shared.resources()),
@@ -462,6 +480,7 @@ impl Renderer {
     ) {
         self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, None);
+        self.textures.submit_pending_mips(device, queue);
     }
 
     /// [`Self::prepare`] for a frame drawn into a full target of `target_size` pixels, which
@@ -646,14 +665,16 @@ impl Renderer {
             };
             let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
             let depth = view_depth(center);
+            let pipeline = mesh_pipeline_key(material);
             let item = MeshItem {
                 node: entry.node,
                 key,
                 batch_order,
                 instance,
-                pipeline: mesh_pipeline_key(material),
+                pipeline,
                 tex,
                 depth_bucket: quantized_front_to_back_depth(depth),
+                solid: is_solid_opaque(material, pipeline, 0.0),
                 cutout,
                 cast_shadow: entry.cast_shadow,
                 frustum_culled: entry.frustum_culled,
@@ -977,6 +998,7 @@ impl Renderer {
                 pipeline: item.pipeline,
                 tex: item.tex,
                 depth_bucket: item.depth_bucket,
+                solid: item.solid,
             };
             Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
@@ -1022,6 +1044,7 @@ impl Renderer {
                         pipeline: mesh.pipeline,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
+                        solid: false,
                     };
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Mesh(last))
@@ -1111,6 +1134,7 @@ impl Renderer {
                         pipeline: mesh.pipeline,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
+                        solid: false,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Mesh(last))
@@ -1324,6 +1348,7 @@ impl Renderer {
             &mut scratch.assigned_vat_casters,
             &shadow_frustums,
         );
+        self.evaluate_shadow_cache(&scratch.skinned_items);
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
         self.bind_active_vat_source_slots(device, queue);
@@ -1588,6 +1613,7 @@ impl Renderer {
         }
 
         self.evict_stale();
+        self.prepare_opaque_bundle(device);
 
         // 9. Finalize exact RenderStats across shadow + main passes.
         self.finalize_stats(
@@ -1626,6 +1652,7 @@ impl Renderer {
         self.point_instances.clear();
         self.ribbon_verts.clear();
         self.shadow_count = 0;
+        self.shadow_cache.reset_pending();
         for s in &mut self.shadow_draws {
             s.clear();
         }
@@ -1895,7 +1922,11 @@ impl Renderer {
         self.textures.evict(fresh);
         self.offscreen.evict(fresh, &mut self.textures);
         self.evict_vat_caches(frame);
+        let before_mat_bgs = self.material_bgs.len();
         self.material_bgs.retain(|_, b| fresh(b.last_used));
+        if self.material_bgs.len() != before_mat_bgs {
+            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
+        }
         self.lightmaps.evict(&self.material_bgs);
         self.surface_details.evict(&self.material_bgs);
         self.sprite_bgs.retain(|_, b| fresh(b.last_used));
@@ -2000,6 +2031,7 @@ impl Renderer {
         let size = [target.width(), target.height()];
         self.render_offscreen_views(device, queue, scene, camera);
         self.prepare_for(device, queue, scene, camera, Some(size));
+        self.textures.flush_pending_mips(device, encoder);
         self.encode_shadows(encoder);
         let clear = wgpu::Color {
             r: f64::from(scene.background[0]),
@@ -2008,11 +2040,16 @@ impl Renderer {
             a: 1.0,
         };
         let keep_depth = store_depth(self);
+        let prepass_ran = self.encode_depth_prepass(encoder, target);
         if self.scene_capture.any() {
             {
                 let ts = self.pass_timestamps("scene opaque");
-                let mut pass = target.begin_clear_pass(encoder, clear, true, true, ts);
-                self.draw_opaque_phase(&mut pass);
+                let mut pass = if prepass_ran {
+                    target.begin_after_depth_prepass(encoder, clear, true, true, ts)
+                } else {
+                    target.begin_clear_pass(encoder, clear, true, true, ts)
+                };
+                self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
             }
             if let Some(grab) = &mut self.transmission_grab {
                 let mips = self.scene_capture.needs_mips();
@@ -2027,8 +2064,13 @@ impl Renderer {
             }
         } else {
             let ts = self.pass_timestamps("scene");
-            let mut pass = target.begin_clear_pass(encoder, clear, false, keep_depth, ts);
-            self.draw(&mut pass);
+            let mut pass = if prepass_ran {
+                target.begin_after_depth_prepass(encoder, clear, false, keep_depth, ts)
+            } else {
+                target.begin_clear_pass(encoder, clear, false, keep_depth, ts)
+            };
+            self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
+            self.draw_transmissive_and_transparent_phase(&mut pass);
             custom_draws(self, &mut pass);
         }
     }
@@ -2066,6 +2108,7 @@ impl Renderer {
 }
 
 mod atmosphere;
+mod bundles;
 mod draw;
 mod draw_lists;
 mod edge_cache;
@@ -2082,6 +2125,7 @@ mod pipeline_key;
 mod postfx;
 mod prims;
 mod scratch;
+mod shadow_cache;
 mod skin_cache;
 mod stats;
 mod taa_signature;

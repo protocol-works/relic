@@ -15,33 +15,45 @@ use relic_core::Camera;
 
 use super::shaders::{
     FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL, VBGI_GI_FORMAT, VBGI_NORM_FORMAT,
-    VBGI_NORMALS_BODY_WGSL, vbgi_blur_wgsl, vbgi_raymarch_wgsl,
+    VBGI_NORMALS_BODY_WGSL, vbgi_blur_wgsl, vbgi_raymarch_wgsl, vbgi_temporal_wgsl,
 };
 use super::stage::{
     buffer_entry, depth_entry, sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
+use super::taa::is_camera_cut;
 use super::{EffectComposer, create_2d_attachment, create_fullscreen_pipeline};
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
 
-/// Bytes per VBGI texel: `Rgba8Unorm` view-space normal + mask (`4` B), `Rgba16Float` raw /
-/// vertical-blurred GI + AO (`8` B), and `Rgba16Float` horizontal-blur intermediate (`8` B).
-pub(super) const VBGI_BYTES_PER_TEXEL: u64 = 20;
+/// Bytes per VBGI texel: `Rgba16Float` view-space normal + linear view-space depth (`8` B),
+/// `Rgba16Float` raw / vertical-blurred GI + AO (`8` B), and `Rgba16Float` horizontal-blur
+/// intermediate (`8` B).
+pub(super) const VBGI_BYTES_PER_TEXEL: u64 = 24;
+
+/// Additional bytes per VBGI texel when temporal accumulation is enabled: `Rgba16Float` history
+/// GI (`8` B) and `Rgba16Float` history normal + depth metadata (`8` B).
+pub(super) const VBGI_TEMPORAL_EXTRA_BYTES_PER_TEXEL: u64 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct VbgiUniforms {
     pub(super) proj: [[f32; 4]; 4],
     pub(super) inv_proj: [[f32; 4]; 4],
+    pub(super) prev_proj: [[f32; 4]; 4],
+    pub(super) cur_to_prev_view: [[f32; 4]; 4],
     /// `[hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h]`.
     pub(super) viewport: [f32; 4],
-    /// `[radius, bias, ao_intensity, half_res_flag]`.
+    /// `[radius, bias, ao_intensity, res_divisor]`.
     pub(super) params: [f32; 4],
     /// `[gi_intensity, gi_thickness, ao_w, ao_h]`.
     pub(super) params2: [f32; 4],
+    /// `[frame_index_f, reset_flag, blend_alpha, 0.0]`.
+    pub(super) temporal: [f32; 4],
+    /// `[prev_inv_proj[2].z, prev_inv_proj[3].z, prev_inv_proj[2].w, prev_inv_proj[3].w]`.
+    pub(super) prev_depth_proj: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<VbgiUniforms>() == 176);
+const _: () = assert!(std::mem::size_of::<VbgiUniforms>() == 336);
 const _: () = assert!(std::mem::size_of::<VbgiUniforms>().is_multiple_of(16));
 
 #[derive(Debug)]
@@ -49,10 +61,12 @@ pub(super) struct VbgiPipelines {
     pub(super) normals_bgl: wgpu::BindGroupLayout,
     pub(super) raymarch_bgl: wgpu::BindGroupLayout,
     pub(super) blur_bgl: wgpu::BindGroupLayout,
+    pub(super) temporal_bgl: wgpu::BindGroupLayout,
     pub(super) normals_pipeline: wgpu::RenderPipeline,
     pub(super) raymarch_pipeline: wgpu::RenderPipeline,
     pub(super) blur_h_pipeline: wgpu::RenderPipeline,
     pub(super) blur_v_pipeline: wgpu::RenderPipeline,
+    pub(super) temporal_pipeline: wgpu::RenderPipeline,
 }
 
 impl VbgiPipelines {
@@ -67,7 +81,11 @@ impl VbgiPipelines {
             "{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{}",
             vbgi_raymarch_wgsl()
         );
-        let blur_src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{}", vbgi_blur_wgsl());
+        let blur_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_blur_wgsl());
+        let temporal_src = format!(
+            "{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{}",
+            vbgi_temporal_wgsl()
+        );
 
         let normals_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-vbgi-normals-shader"),
@@ -80,6 +98,10 @@ impl VbgiPipelines {
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-vbgi-blur-shader"),
             source: wgpu::ShaderSource::Wgsl(blur_src.into()),
+        });
+        let temporal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-vbgi-temporal-shader"),
+            source: wgpu::ShaderSource::Wgsl(temporal_src.into()),
         });
 
         let normals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -103,9 +125,20 @@ impl VbgiPipelines {
             label: Some("relic-vbgi-blur-bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                sampled_texture_entry(1),
+                sampled_texture_entry(2),
+            ],
+        });
+        let temporal_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-vbgi-temporal-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
                 depth_entry(1, multisampled),
                 sampled_texture_entry(2),
                 sampled_texture_entry(3),
+                sampled_texture_entry(4),
+                sampled_texture_entry(5),
+                sampler_entry(6),
             ],
         });
 
@@ -122,6 +155,11 @@ impl VbgiPipelines {
         let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-vbgi-blur-pl"),
             bind_group_layouts: &[Some(&blur_bgl)],
+            immediate_size: 0,
+        });
+        let temporal_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-vbgi-temporal-pl"),
+            bind_group_layouts: &[Some(&temporal_bgl)],
             immediate_size: 0,
         });
 
@@ -161,28 +199,79 @@ impl VbgiPipelines {
             VBGI_GI_FORMAT,
             None,
         );
+        let temporal_pipeline = create_fullscreen_pipeline(
+            device,
+            "relic-vbgi-temporal-pipeline",
+            &temporal_pl,
+            &temporal_shader,
+            "fs_vbgi_temporal",
+            VBGI_GI_FORMAT,
+            None,
+        );
 
         Self {
             normals_bgl,
             raymarch_bgl,
             blur_bgl,
+            temporal_bgl,
             normals_pipeline,
             raymarch_pipeline,
             blur_h_pipeline,
             blur_v_pipeline,
+            temporal_pipeline,
         }
     }
+}
+
+fn create_vbgi_attachment(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    extra: wgpu::TextureUsages,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | extra,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some(label),
+        ..Default::default()
+    });
+    (tex, view)
+}
+
+#[derive(Debug)]
+pub(super) struct VbgiTemporalState {
+    pub(super) history_gi_tex: wgpu::Texture,
+    pub(super) history_meta_tex: wgpu::Texture,
+    pub(super) temporal_bg: wgpu::BindGroup,
+    pub(super) prev_camera: Option<Camera>,
+    pub(super) frame_index: u32,
 }
 
 #[derive(Debug)]
 pub(super) struct VbgiAttachments {
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) half_res: bool,
+    pub(super) res_divisor: u32,
     pub(super) ubo: wgpu::Buffer,
-    pub(super) _norm_tex: wgpu::Texture,
+    pub(super) norm_tex: wgpu::Texture,
     pub(super) norm_view: wgpu::TextureView,
-    pub(super) _gi_tex: wgpu::Texture,
+    pub(super) gi_tex: wgpu::Texture,
     pub(super) gi_view: wgpu::TextureView,
     pub(super) _temp_tex: wgpu::Texture,
     pub(super) temp_view: wgpu::TextureView,
@@ -190,6 +279,7 @@ pub(super) struct VbgiAttachments {
     pub(super) raymarch_bg: wgpu::BindGroup,
     pub(super) blur_h_bg: wgpu::BindGroup,
     pub(super) blur_v_bg: wgpu::BindGroup,
+    pub(super) temporal: Option<VbgiTemporalState>,
 }
 
 impl EffectComposer {
@@ -205,12 +295,13 @@ impl EffectComposer {
     }
 
     pub(super) fn ensure_vbgi_attachments(&mut self, device: &wgpu::Device) {
-        let half_res = self.config.ssao.half_res;
+        let res_divisor = self.config.ssao.resolution_divisor();
+        let temporal = self.config.ssao.temporal;
         if self
             .attachments
             .vbgi
             .as_ref()
-            .is_some_and(|v| v.half_res == half_res)
+            .is_some_and(|v| v.res_divisor == res_divisor && v.temporal.is_some() == temporal)
         {
             return;
         }
@@ -218,11 +309,10 @@ impl EffectComposer {
         self.attachments.ssao = None;
 
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
-        let (ao_w, ao_h) = if half_res {
-            (w.div_ceil(2).max(1), h.div_ceil(2).max(1))
-        } else {
-            (w.max(1), h.max(1))
-        };
+        let (ao_w, ao_h) = (
+            w.div_ceil(res_divisor).max(1),
+            h.div_ceil(res_divisor).max(1),
+        );
         let hdr_depth = self
             .hdr_target
             .depth_view()
@@ -230,10 +320,27 @@ impl EffectComposer {
         let hdr_resolve = self.hdr_target.resolve_view();
 
         let ubo = uniform_buffer::<VbgiUniforms>(device, "relic-vbgi-ub");
-        let (norm_tex, norm_view) =
-            create_2d_attachment(device, "relic-vbgi-normals", ao_w, ao_h, VBGI_NORM_FORMAT);
-        let (gi_tex, gi_view) =
-            create_2d_attachment(device, "relic-vbgi-gi", ao_w, ao_h, VBGI_GI_FORMAT);
+        let copy_src = if temporal {
+            wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::empty()
+        };
+        let (norm_tex, norm_view) = create_vbgi_attachment(
+            device,
+            "relic-vbgi-normals",
+            ao_w,
+            ao_h,
+            VBGI_NORM_FORMAT,
+            copy_src,
+        );
+        let (gi_tex, gi_view) = create_vbgi_attachment(
+            device,
+            "relic-vbgi-gi",
+            ao_w,
+            ao_h,
+            VBGI_GI_FORMAT,
+            copy_src,
+        );
         let (temp_tex, temp_view) =
             create_2d_attachment(device, "relic-vbgi-blur-h", ao_w, ao_h, VBGI_GI_FORMAT);
 
@@ -254,14 +361,20 @@ impl EffectComposer {
                 sampler_bind(4, &self.linear_sampler),
             ],
         });
+        // When temporal is enabled: raymarch -> temp_view, blur_h(temp_view) -> gi_view,
+        // blur_v(gi_view) -> temp_view, temporal(temp_view) -> gi_view.
+        let (blur_h_src, blur_v_src) = if temporal {
+            (&temp_view, &gi_view)
+        } else {
+            (&gi_view, &temp_view)
+        };
         let blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-vbgi-blur-h-bg"),
             layout: &pipes.blur_bgl,
             entries: &[
                 buffer_entry(0, &ubo),
-                view_entry(1, hdr_depth),
-                view_entry(2, &norm_view),
-                view_entry(3, &gi_view),
+                view_entry(1, &norm_view),
+                view_entry(2, blur_h_src),
             ],
         });
         let blur_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -269,20 +382,59 @@ impl EffectComposer {
             layout: &pipes.blur_bgl,
             entries: &[
                 buffer_entry(0, &ubo),
-                view_entry(1, hdr_depth),
-                view_entry(2, &norm_view),
-                view_entry(3, &temp_view),
+                view_entry(1, &norm_view),
+                view_entry(2, blur_v_src),
             ],
         });
+        let temporal_state = if temporal {
+            let (history_gi_tex, history_gi_view) = create_vbgi_attachment(
+                device,
+                "relic-vbgi-history-gi",
+                ao_w,
+                ao_h,
+                VBGI_GI_FORMAT,
+                wgpu::TextureUsages::COPY_DST,
+            );
+            let (history_meta_tex, history_meta_view) = create_vbgi_attachment(
+                device,
+                "relic-vbgi-history-meta",
+                ao_w,
+                ao_h,
+                VBGI_NORM_FORMAT,
+                wgpu::TextureUsages::COPY_DST,
+            );
+            let temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("relic-vbgi-temporal-bg"),
+                layout: &pipes.temporal_bgl,
+                entries: &[
+                    buffer_entry(0, &ubo),
+                    view_entry(1, hdr_depth),
+                    view_entry(2, &norm_view),
+                    view_entry(3, &temp_view),
+                    view_entry(4, &history_gi_view),
+                    view_entry(5, &history_meta_view),
+                    sampler_bind(6, &self.linear_sampler),
+                ],
+            });
+            Some(VbgiTemporalState {
+                history_gi_tex,
+                history_meta_tex,
+                temporal_bg,
+                prev_camera: None,
+                frame_index: 0,
+            })
+        } else {
+            None
+        };
 
         self.attachments.vbgi = Some(VbgiAttachments {
             width: ao_w,
             height: ao_h,
-            half_res,
+            res_divisor,
             ubo,
-            _norm_tex: norm_tex,
+            norm_tex,
             norm_view,
-            _gi_tex: gi_tex,
+            gi_tex,
             gi_view,
             _temp_tex: temp_tex,
             temp_view,
@@ -290,12 +442,13 @@ impl EffectComposer {
             raymarch_bg,
             blur_h_bg,
             blur_v_bg,
+            temporal: temporal_state,
         });
         self.attachments.composite_bg_dirty = true;
     }
 
     pub(super) fn encode_vbgi(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -303,21 +456,46 @@ impl EffectComposer {
         hdr_w: f32,
         hdr_h: f32,
     ) {
-        let Some(vbgi_att) = &self.attachments.vbgi else {
+        let Some(vbgi_att) = &mut self.attachments.vbgi else {
             return;
         };
         let proj = camera.proj_matrix();
         let inv_proj = proj.inverse();
+        let (prev_proj, prev_inv_proj, cur_to_prev_view, frame_f, reset) =
+            if let Some(t) = &mut vbgi_att.temporal {
+                let reset = t
+                    .prev_camera
+                    .as_ref()
+                    .is_none_or(|prev| is_camera_cut(prev, camera));
+                let (pp, pip, c2p) = if let Some(prev) = t.prev_camera.as_ref().filter(|_| !reset) {
+                    let pp = prev.proj_matrix();
+                    let pip = pp.inverse();
+                    let cur_v = camera.view_matrix().as_dmat4();
+                    let prev_v = prev.view_matrix().as_dmat4();
+                    (pp, pip, (prev_v * cur_v.inverse()).as_mat4())
+                } else {
+                    (proj, inv_proj, glam::Mat4::IDENTITY)
+                };
+                let frame_f = (t.frame_index & 63) as f32;
+                t.frame_index = t.frame_index.wrapping_add(1);
+                t.prev_camera = Some(*camera);
+                (pp, pip, c2p, frame_f, reset)
+            } else {
+                (proj, inv_proj, glam::Mat4::IDENTITY, 0.0, true)
+            };
+
         let ssao = &self.config.ssao;
         let vbgi_u = VbgiUniforms {
             proj: proj.to_cols_array_2d(),
             inv_proj: inv_proj.to_cols_array_2d(),
+            prev_proj: prev_proj.to_cols_array_2d(),
+            cur_to_prev_view: cur_to_prev_view.to_cols_array_2d(),
             viewport: [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h],
             params: [
                 ssao.radius.max(0.01),
                 ssao.bias.max(0.0),
                 ssao.intensity.max(0.0),
-                if vbgi_att.half_res { 1.0 } else { 0.0 },
+                vbgi_att.res_divisor as f32,
             ],
             params2: [
                 ssao.gi_intensity.max(0.0),
@@ -325,15 +503,33 @@ impl EffectComposer {
                 vbgi_att.width as f32,
                 vbgi_att.height as f32,
             ],
+            temporal: [frame_f, if reset { 1.0 } else { 0.0 }, 0.15, 0.0],
+            prev_depth_proj: [
+                prev_inv_proj.z_axis.z,
+                prev_inv_proj.w_axis.z,
+                prev_inv_proj.z_axis.w,
+                prev_inv_proj.w_axis.w,
+            ],
         };
         queue.write_buffer(&vbgi_att.ubo, 0, bytemuck::bytes_of(&vbgi_u));
 
+        let vbgi_att = self
+            .attachments
+            .vbgi
+            .as_ref()
+            .unwrap_or_else(|| unreachable!());
         let pipes = self.active_vbgi_pipelines(device);
         let clear_gi = wgpu::Color {
             r: 0.0,
             g: 0.0,
             b: 0.0,
             a: 1.0,
+        };
+        let temporal_on = vbgi_att.temporal.is_some();
+        let (ray_dst, blur_h_dst, blur_v_dst) = if temporal_on {
+            (&vbgi_att.temp_view, &vbgi_att.gi_view, &vbgi_att.temp_view)
+        } else {
+            (&vbgi_att.gi_view, &vbgi_att.temp_view, &vbgi_att.gi_view)
         };
         for (label, view, clear, pipeline, bg) in [
             (
@@ -345,21 +541,21 @@ impl EffectComposer {
             ),
             (
                 "relic-vbgi-raymarch-pass",
-                &vbgi_att.gi_view,
+                ray_dst,
                 clear_gi,
                 &pipes.raymarch_pipeline,
                 &vbgi_att.raymarch_bg,
             ),
             (
                 "relic-vbgi-blur-h-pass",
-                &vbgi_att.temp_view,
+                blur_h_dst,
                 clear_gi,
                 &pipes.blur_h_pipeline,
                 &vbgi_att.blur_h_bg,
             ),
             (
                 "relic-vbgi-blur-v-pass",
-                &vbgi_att.gi_view,
+                blur_v_dst,
                 clear_gi,
                 &pipes.blur_v_pipeline,
                 &vbgi_att.blur_v_bg,
@@ -384,6 +580,45 @@ impl EffectComposer {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+
+        if let Some(t) = &vbgi_att.temporal {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("relic-vbgi-temporal-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &vbgi_att.gi_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_gi),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: self.timestamps("vbgi"),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipes.temporal_pipeline);
+                pass.set_bind_group(0, &t.temporal_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let copy_size = wgpu::Extent3d {
+                width: vbgi_att.width.max(1),
+                height: vbgi_att.height.max(1),
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(
+                vbgi_att.gi_tex.as_image_copy(),
+                t.history_gi_tex.as_image_copy(),
+                copy_size,
+            );
+            encoder.copy_texture_to_texture(
+                vbgi_att.norm_tex.as_image_copy(),
+                t.history_meta_tex.as_image_copy(),
+                copy_size,
+            );
         }
     }
 }

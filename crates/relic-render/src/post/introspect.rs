@@ -63,10 +63,22 @@ impl EffectComposer {
     pub fn estimated_post_attachment_bytes(&self) -> u64 {
         let mut total = 0_u64;
         if let Some(s) = &self.attachments.ssao {
-            total += u64::from(s.width) * u64::from(s.height) * super::ssao::SSAO_BYTES_PER_TEXEL;
+            let bpt = super::ssao::SSAO_BYTES_PER_TEXEL
+                + if s.temporal.is_some() {
+                    super::ssao::SSAO_TEMPORAL_EXTRA_BYTES_PER_TEXEL
+                } else {
+                    0
+                };
+            total += u64::from(s.width) * u64::from(s.height) * bpt;
         }
         if let Some(v) = &self.attachments.vbgi {
-            total += u64::from(v.width) * u64::from(v.height) * super::vbgi::VBGI_BYTES_PER_TEXEL;
+            let bpt = super::vbgi::VBGI_BYTES_PER_TEXEL
+                + if v.temporal.is_some() {
+                    super::vbgi::VBGI_TEMPORAL_EXTRA_BYTES_PER_TEXEL
+                } else {
+                    0
+                };
+            total += u64::from(v.width) * u64::from(v.height) * bpt;
         }
         if let Some(b) = &self.attachments.bloom {
             for m in &b.bloom_mips {

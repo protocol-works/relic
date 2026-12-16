@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Opaque Depth Pre-Pass & Z-Binned Clustered Forward+ Light Culling
+
+- Added a fragment-free camera opaque depth pre-pass (`Renderer::set_depth_prepass` /
+  `Renderer::depth_prepass`, default `true`, timed as `"depth prepass"` in `GpuTimings`) that writes
+  purely opaque instanced/LOD depth with `CompareFunction::Less` (`@invariant` clip positions) and
+  shades opaque color with `CompareFunction::Equal`, `depth_write_enabled: false`, and a
+  `discard`-free WGSL variant (preserving hardware Early-Z and TBDR hidden-surface removal), while
+  `AlphaMode::Mask`, dithered `Lod` cross-fades, `SkinnedMesh`, `VatMesh`, and `ShaderMaterial`
+  draws execute cleanly in the color pass with `CompareFunction::LessEqual`.
+- Upgraded clustered Forward+ culling (`LightClusterGrid` / `LightClusters`, `wgpu::Features::empty()`
+  and `Limits::downlevel_defaults()` compatible) to a `48 × 27 × 64` 3D frustum-cell grid plus `512`
+  fine 1D view-depth Z-bins (`Rgba32Uint` texture), exact 3D view-space frustum-cell vs sphere
+  rejection, tight spot-cone minimum bounding spheres, view-depth sorting of unshadowed point
+  lights, unrolled single-clause 9-tap Poisson PCF shadow sampling, and a two-phase SIMD-uniform
+  prefix shadow loop + low-register isotropic point-light fast path (**2.3–2.6×** faster 128-light
+  `scene opaque` GPU pass at `2560×1440` 4× MSAA on Apple M5).
+
+### Performance — Non-Blocking Render & Main-Thread Fixes
+
+- Decoupled 3D-only animation (TAA settling, `warm_scene`, `set_animating`, `is_animating`,
+  `cx.time()`) from Rune 2D widget tree invalidation in `RelicCompositor` (adding opt-in
+  `RelicFrame::invalidate_ui()`), eliminating redundant 60–120 Hz HUD tree rebuilds while
+  preserving `0%` idle GPU once settled.
+- Added `EffectComposer::warm_pipelines(...)` (`post/warm.rs`) and wired `Renderer::warm_scene` /
+  `Viewport::warm_scene` to pre-compile active PostFX and procedural `Atmosphere` pipelines within
+  `WarmBudget::max_pipelines`.
+- Added `MipGenerator::encode_mips(...)` and batched `TextureCache` mip-chain generation into the
+  active frame's `CommandEncoder` (or one shared command buffer during `prepare` / `warm_scene`),
+  eliminating per-texture `queue.submit` flushes.
+- Exposed `MeshData::warm_bvh(&self)` so callers can pre-build the SAH QBVH on a loading thread
+  instead of stalling the first interactive raycast.
+
+### Performance — Static Shadow Atlas Caching, Amortized CSM Cascades & `RenderBundle` Replay
+
+- Added deterministic per-tile static shadow-atlas caching in `Renderer` (`Renderer::set_shadow_caching`,
+  `Renderer::invalidate_shadow_cache`, enabled by default): unchanged shadow tiles are preserved via
+  `LoadOp::Load` while only dirty tiles are cleared via a portable scissor-clipped depth-clear pass
+  (`ShadowPass::clear_tile`); when every active tile is clean, the shadow render pass is skipped
+  completely (`RenderStats::cached_shadow_tiles`).
+- Added opt-in amortized CSM cascade scheduling (`DirectionalLight::with_csm_far_cadence`, default
+  `1` = every frame, `1..=16`) so distant cascades (`2` and `3`) deterministically reuse cached
+  shadow tiles across gentle camera motion and refresh immediately on camera cuts or light changes.
+- Added [`wgpu::RenderBundle`] static opaque batch caching (`Renderer::set_render_bundles`,
+  `Renderer::invalidate_render_bundles`, enabled by default, `RenderStats::render_bundle_replays`)
+  keyed on target formats, draw list, and GPU buffer/bind-group generations with 2-frame stability
+  hysteresis so unchanged static opaque draws replay in a single `RenderPass::execute_bundles` call.
+
+### Performance — Quarter-Res Temporal VBGI/SSAO & Dual-Kawase Bloom
+
+- Added opt-in `SsaoConfig::quarter_res` (`with_quarter_res`, `w/4 × h/4`) and
+  `SsaoConfig::temporal` (`with_temporal`) for both classic SSAO and Visibility-Bitmask SSGI
+  (`vbgi`): rotates per-pixel IGN slice angles per frame, denoises with separable bilateral blur,
+  blends motion-reprojected history with depth/normal disocclusion rejection and camera-cut resets,
+  and bilaterally upsamples in both `COMPOSITE_WGSL` and `OcclusionStage`.
+- Upgraded `EffectComposer`'s HDR bloom prefilter, downsample, and upsample passes to Arm's
+  bandwidth-efficient Dual-Kawase filter (5-tap half-pixel-offset downsample with Karis firefly
+  weighting + 8-tap tent upsample).
+
 ### Tooling — Landmines-Inspired Clippy Guardrails
 
 - Expanded `[workspace.lints.clippy]` (mirrored in `crates/relic-rune`, `examples/scenes`, and

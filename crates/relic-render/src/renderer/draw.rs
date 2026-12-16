@@ -4,7 +4,8 @@
 use relic_core::{NodeId, Scene};
 
 use super::{ActiveBackdrop, LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
-use crate::mesh::ActiveMeshDrawState;
+use crate::mesh::{ActiveMeshDrawState, MeshDrawEncoder, OpaqueColorMode};
+use crate::target::OffscreenTarget;
 
 /// Whether `node` or one of its ancestors is marked for the selection outline.
 pub(super) fn is_node_outlined(scene: &Scene, mut node: NodeId) -> bool {
@@ -23,6 +24,66 @@ pub(super) fn is_node_outlined(scene: &Scene, mut node: NodeId) -> bool {
 }
 
 impl Renderer {
+    /// Enables or disables the camera opaque depth pre-pass (default `true`).
+    ///
+    /// When enabled, [`Self::encode_into`] and everything built on it record a fragment-free
+    /// (`fragment: None`, `CompareFunction::Less`) depth pass over purely opaque meshes before
+    /// shading opaque color with `CompareFunction::Equal` and `depth_write_enabled: false`, while
+    /// alpha-cutout (`AlphaMode::Mask`), dithered LOD cross-fade, skeletal, VAT, and custom-shader
+    /// draws execute in the color pass with `CompareFunction::LessEqual` and depth writing.
+    ///
+    /// [`Self::prepare`] + [`Self::draw`] into a caller-owned render pass always shade in a single
+    /// pass without requiring a preceding depth pre-pass.
+    pub fn set_depth_prepass(&mut self, enabled: bool) {
+        self.depth_prepass = enabled;
+    }
+
+    /// Whether the camera opaque depth pre-pass is enabled (see [`Self::set_depth_prepass`]).
+    #[inline]
+    pub fn depth_prepass(&self) -> bool {
+        self.depth_prepass
+    }
+
+    /// Records the camera opaque depth pre-pass onto `encoder` when enabled and `target` owns a
+    /// depth attachment and at least one solid opaque draw is queued, returning `true` when the
+    /// depth buffer was initialized by the pre-pass.
+    pub(super) fn encode_depth_prepass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenTarget,
+    ) -> bool {
+        if !self.depth_prepass || !target.has_depth() || !self.opaque_draws.iter().any(|d| d.solid)
+        {
+            return false;
+        }
+        let timestamps = self.pass_timestamps("depth prepass");
+        let Some(mut pass) = target.begin_depth_prepass(encoder, timestamps) else {
+            return false;
+        };
+        pass.set_bind_group(0, &self.depth_camera_bg, &[]);
+        let mut active_double_sided: Option<bool> = None;
+        let mut active_batch_ptr = 0usize;
+        for draw in &self.opaque_draws {
+            if !draw.solid {
+                continue;
+            }
+            let Some(batch) = self.batches.get(&draw.key) else {
+                continue;
+            };
+            let ds = draw.pipeline.double_sided;
+            if active_double_sided != Some(ds) {
+                pass.set_pipeline(self.mesh_shared.depth_pipeline(ds));
+                active_double_sided = Some(ds);
+            }
+            batch.pass.draw_depth_prepass_tracked(
+                &mut pass,
+                draw.range.clone(),
+                &mut active_batch_ptr,
+            );
+        }
+        true
+    }
+
     /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when
     /// no light casts shadows), rendering both instanced static/LOD/morphed casters and
     /// [`crate::SkinnedMeshPass`] skeletal casters culled per shadow slot.
@@ -46,10 +107,28 @@ impl Renderer {
         let Some(shadow_pass) = &self.shadow_pass else {
             return;
         };
+        let dirty_count = self.shadow_cache.dirty_count();
+        if dirty_count == 0 {
+            return;
+        }
+        let partial_update = dirty_count < count;
+        let load_op = if partial_update {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(1.0)
+        };
         let timestamps = self.pass_timestamps("shadow maps");
-        let mut pass = self.shadow_atlas.begin_timed_pass(encoder, timestamps);
+        let mut pass = self
+            .shadow_atlas
+            .begin_timed_pass_with_load(encoder, load_op, timestamps);
         for slot in 0..count {
+            if partial_update && !self.shadow_cache.is_dirty(slot) {
+                continue;
+            }
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
+            if partial_update {
+                shadow_pass.clear_tile(&mut pass);
+            }
             if !self.shadow_draws[slot].is_empty() {
                 let slot_bg = shadow_pass.slot_bind_group(slot);
                 let mut active_pipe = ActiveShadowPipe::None;
@@ -108,12 +187,15 @@ impl Renderer {
                 }
             }
         }
+        drop(pass);
+        self.shadow_cache.commit_rendered();
     }
 
-    fn draw_mesh_with_state(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
+    pub(super) fn draw_mesh_with_state<'a, E: MeshDrawEncoder<'a>>(
+        &'a self,
+        pass: &mut E,
         draw: &MeshDraw,
+        mode: OpaqueColorMode,
         state: &mut ActiveMeshDrawState,
     ) {
         let Some(batch) = self.batches.get(&draw.key) else {
@@ -128,6 +210,7 @@ impl Renderer {
         batch.pass.draw_detailed_with_state(
             pass,
             draw.pipeline,
+            mode,
             scene_bg,
             material_bg,
             detail_bg,
@@ -149,9 +232,38 @@ impl Renderer {
     }
 
     pub(super) fn draw_opaque_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let mut mesh_state = ActiveMeshDrawState::default();
-        for draw in &self.opaque_draws {
-            self.draw_mesh_with_state(pass, draw, &mut mesh_state);
+        self.draw_opaque_phase_with_prepass(pass, false);
+    }
+
+    pub(super) fn draw_opaque_phase_with_prepass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        prepass_ran: bool,
+    ) {
+        if let Some(bundle) = self.opaque_bundle.active_bundle_for(prepass_ran) {
+            pass.execute_bundles(std::iter::once(bundle));
+        } else {
+            let mut mesh_state = ActiveMeshDrawState::default();
+            let solid_mode = if prepass_ran {
+                OpaqueColorMode::SolidAfterPrepass
+            } else {
+                OpaqueColorMode::Solid
+            };
+            for draw in &self.opaque_draws {
+                if draw.solid {
+                    self.draw_mesh_with_state(pass, draw, solid_mode, &mut mesh_state);
+                }
+            }
+            for draw in &self.opaque_draws {
+                if !draw.solid {
+                    self.draw_mesh_with_state(
+                        pass,
+                        draw,
+                        OpaqueColorMode::Standard,
+                        &mut mesh_state,
+                    );
+                }
+            }
         }
         for draw in &self.vat_state.opaque_draws {
             self.draw_vat(pass, draw);
@@ -188,7 +300,12 @@ impl Renderer {
         for draw in &self.transmissive_draws {
             match draw {
                 TransmissiveDraw::Mesh(mesh) => {
-                    self.draw_mesh_with_state(pass, mesh, &mut mesh_state);
+                    self.draw_mesh_with_state(
+                        pass,
+                        mesh,
+                        OpaqueColorMode::Standard,
+                        &mut mesh_state,
+                    );
                 }
                 TransmissiveDraw::Vat(vat) => {
                     mesh_state = ActiveMeshDrawState::default();
@@ -206,7 +323,12 @@ impl Renderer {
         for draw in &self.sorted_draws {
             match draw {
                 SortedDraw::Mesh(mesh) => {
-                    self.draw_mesh_with_state(pass, mesh, &mut mesh_state);
+                    self.draw_mesh_with_state(
+                        pass,
+                        mesh,
+                        OpaqueColorMode::Standard,
+                        &mut mesh_state,
+                    );
                 }
                 SortedDraw::Vat(vat) => {
                     mesh_state = ActiveMeshDrawState::default();

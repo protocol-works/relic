@@ -82,6 +82,8 @@ pub(super) struct TextureCache {
     /// `content_id` of an sRGB-flagged texture → key of its linear copy in `map`.
     linear_copies: HashMap<u64, u64>,
     mips: MipGenerator,
+    /// Keys in `map` whose base level was uploaded and still need GPU mip generation encoded.
+    pending_mips: Vec<u64>,
     budget: TextureBudget,
     targets: HashMap<u64, GpuTexture2D>,
     bound_targets: HashMap<TextureId, u64>,
@@ -105,6 +107,7 @@ impl TextureCache {
         self.budget = normalized;
         self.map.clear();
         self.linear_copies.clear();
+        self.pending_mips.clear();
         true
     }
 
@@ -184,21 +187,23 @@ impl TextureCache {
         }
         let tex = scene.texture(id)?;
         let key = tex.content_id();
-        let mips = &self.mips;
-        let max_dim = self.budget.max_texture_dim;
-        let entry = self.map.entry(key).or_insert_with(|| {
-            let gpu = upload_with_budget(
-                mips,
-                device,
-                queue,
-                "relic-scene-texture",
-                tex,
-                max_dim,
-                normal_map,
-            );
-            Cached::new(gpu, frame)
-        });
-        entry.last_used = frame;
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.last_used = frame;
+            return Some(key);
+        }
+        let (gpu, needs_gpu_mips) = upload_with_budget_deferred(
+            &self.mips,
+            device,
+            queue,
+            "relic-scene-texture",
+            tex,
+            self.budget.max_texture_dim,
+            normal_map,
+        );
+        self.map.insert(key, Cached::new(gpu, frame));
+        if needs_gpu_mips {
+            self.pending_mips.push(key);
+        }
         Some(key)
     }
 
@@ -226,7 +231,7 @@ impl TextureCache {
         }
         let linear = tex.clone().with_srgb(false);
         let copy = linear.content_id();
-        let gpu = upload_with_budget(
+        let (gpu, needs_gpu_mips) = upload_with_budget_deferred(
             &self.mips,
             device,
             queue,
@@ -236,8 +241,48 @@ impl TextureCache {
             false,
         );
         self.map.insert(copy, Cached::new(gpu, frame));
+        if needs_gpu_mips {
+            self.pending_mips.push(copy);
+        }
         self.linear_copies.insert(key, copy);
         Some(copy)
+    }
+
+    /// Encodes GPU mip-chain generation for every newly uploaded texture into `encoder`, sharing
+    /// the caller's command buffer instead of submitting one command buffer per texture.
+    pub(super) fn flush_pending_mips(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        for key in self.pending_mips.drain(..) {
+            if let Some(cached) = self.map.get(&key) {
+                let gpu = &cached.value;
+                self.mips.encode_mips(
+                    device,
+                    encoder,
+                    gpu.texture(),
+                    gpu.mip_level_count(),
+                    gpu.format().is_srgb(),
+                );
+            }
+        }
+    }
+
+    /// Encodes GPU mip-chain generation for every newly uploaded texture into one shared
+    /// [`wgpu::CommandEncoder`] and submits it once (no-op if no textures need mip generation).
+    pub(super) fn submit_pending_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-mipgen-batch-encoder"),
+        });
+        self.flush_pending_mips(device, &mut encoder);
+        queue.submit([encoder.finish()]);
     }
 
     /// Drops uploads whose `last_used` frame is not `fresh`, and forgets linear copies so dropped.
@@ -321,6 +366,23 @@ fn upload_with_budget(
         return mips.upload(device, queue, label, &capped);
     }
     mips.upload(device, queue, label, texture)
+}
+
+fn upload_with_budget_deferred(
+    mips: &MipGenerator,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    texture: &Texture2D,
+    max_dim: Option<u32>,
+    normal_map: bool,
+) -> (GpuTexture2D, bool) {
+    if let Some(cap) = max_dim
+        && let Some(capped) = cap_texture_to_max_dim(texture, cap, normal_map)
+    {
+        return mips.upload_deferred(device, queue, label, &capped);
+    }
+    mips.upload_deferred(device, queue, label, texture)
 }
 
 /// Deterministically downsamples `texture` by mip halvings until `max(width, height) <= max_dim`.
@@ -521,6 +583,7 @@ impl Renderer {
     pub fn set_texture_budget(&mut self, budget: TextureBudget) {
         if self.textures.set_budget(budget) {
             self.material_bgs.clear();
+            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
             self.lightmaps.evict(&self.material_bgs);
             self.surface_details.evict(&self.material_bgs);
             self.sprite_bgs.clear();

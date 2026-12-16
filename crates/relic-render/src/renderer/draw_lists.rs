@@ -44,6 +44,7 @@ impl Renderer {
                 if last.key == draw.key
                     && last.pipeline == draw.pipeline
                     && last.tex == draw.tex
+                    && last.solid == draw.solid
                     && last.range.end == draw.range.start =>
             {
                 last.range.end = draw.range.end;

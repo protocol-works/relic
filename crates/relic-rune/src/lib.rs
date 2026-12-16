@@ -924,4 +924,57 @@ mod tests {
         comp2.step_headless(&mut rt, 0.0);
         assert!(!comp2.animating());
     }
+
+    #[test]
+    fn three_d_only_animation_does_not_rebuild_rune_ui_tree() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct AnimApp {
+            rebuilds: Rc<Cell<usize>>,
+        }
+
+        fn ui(s: &AnimApp, _cx: &mut Cx<AnimApp>) -> El {
+            s.rebuilds.set(s.rebuilds.get() + 1);
+            rune::col()
+                .size(320.0, 240.0)
+                .with_scene3d("anim-only", |v| {
+                    v.init(|cx| {
+                        cx.upsert_mesh("cube", BoxGeometry::cube(1.0), StandardMaterial::gold());
+                    })
+                    .sync(|_s: &AnimApp, cx: &mut Cx3d<'_>| {
+                        let _t = cx.time();
+                    })
+                })
+        }
+
+        let rebuilds = Rc::new(Cell::new(0));
+        let cfg = RelicConfig::<AnimApp>::new().is_animating(|_| true);
+        let mut rt = Runtime::new(
+            AnimApp {
+                rebuilds: Rc::clone(&rebuilds),
+            },
+            ui,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        let mut comp = RelicCompositor::with_config(cfg);
+
+        // Frame 0 bootstraps the retained 3D slot (one initial build + one Frame-0 sync).
+        comp.step_headless(&mut rt, 0.0);
+        assert!(comp.animating());
+        let after_bootstrap = rebuilds.get();
+
+        // Subsequent 3D-only animation frames keep `animating() == true` without rebuilding UI.
+        for _ in 0..10 {
+            comp.step_headless(&mut rt, 1.0 / 60.0);
+            assert!(comp.animating());
+        }
+        assert_eq!(
+            rebuilds.get(),
+            after_bootstrap,
+            "3D-only animation must not trigger Rune UI tree rebuilds"
+        );
+    }
 }

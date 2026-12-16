@@ -292,6 +292,27 @@ impl AtmosphereState {
         }
     }
 
+    pub(super) fn is_sky_warm(&self, formats: TargetFormats) -> bool {
+        self.sky_pass.as_ref().is_some_and(|p| p.formats == formats)
+    }
+
+    pub(super) fn warm_sky(&mut self, device: &wgpu::Device, formats: TargetFormats) {
+        let pass = self
+            .sky_pass
+            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats));
+        pass.ensure_formats(device, formats);
+    }
+
+    pub(super) fn is_ibl_baker_warm(&self) -> bool {
+        self.ibl_baker.is_some()
+    }
+
+    pub(super) fn warm_ibl_baker(&mut self, device: &wgpu::Device, ibl_cache: &IblCache) {
+        let _ = self
+            .ibl_baker
+            .get_or_insert_with(|| AtmosphereIblBaker::new(device, ibl_cache));
+    }
+
     pub(super) fn prepare_sky(
         &mut self,
         device: &wgpu::Device,

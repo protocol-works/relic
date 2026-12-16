@@ -20,6 +20,22 @@ pub(super) fn mesh_pipeline_key(material: &StandardMaterial) -> MeshPipelineKey 
         .with_surface_detail(material.has_surface_detail())
 }
 
+/// Whether an opaque draw never discards fragments (`alpha_cutoff == 0`, `lod_fade == 0`) and
+/// writes depth without multisample coverage modification, making it eligible for the fragment-free
+/// camera depth pre-pass and `discard`-free Early-Z color shading.
+#[inline]
+pub(super) fn is_solid_opaque(
+    material: &StandardMaterial,
+    pipeline: MeshPipelineKey,
+    lod_fade: f32,
+) -> bool {
+    pipeline.blend == GpuBlendMode::Opaque
+        && pipeline.depth_write
+        && !pipeline.alpha_to_coverage
+        && !material.is_alpha_masked()
+        && lod_fade.abs() < 1.0e-4
+}
+
 pub(super) fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
     let blend = match shader.blend_mode {
         BlendMode::Additive => GpuBlendMode::Additive,

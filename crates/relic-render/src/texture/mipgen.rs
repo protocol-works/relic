@@ -136,39 +136,52 @@ impl MipGenerator {
         })
     }
 
-    /// Regenerates mip levels `first_level..` of `texture` from the level above each, submitting
-    /// one command buffer. `first_level` is clamped to `>= 1`; nothing happens when the texture
-    /// has no such level.
+    /// Encodes mip-level generation for levels `1..mip_level_count` of `texture` into `encoder`
+    /// without submitting a command buffer, allowing multiple texture uploads to share a single
+    /// [`wgpu::CommandEncoder`] and [`wgpu::Queue::submit`].
     ///
-    /// Writes queued with [`GpuTexture2D::update_rgba8`] or [`GpuTexture2D::write_mip_level`]
-    /// before this call are applied first.
-    pub fn generate_from(
+    /// Nothing is recorded when `mip_level_count <= 1`.
+    pub fn encode_mips(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        texture: &GpuTexture2D,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        mip_level_count: u32,
+        is_srgb: bool,
+    ) {
+        let format = if is_srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        self.encode_from(device, encoder, texture, format, 1, mip_level_count);
+    }
+
+    fn encode_from(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
         first_level: u32,
+        mip_level_count: u32,
     ) {
         let first_level = first_level.max(1);
-        // Compressed textures are not render targets; their levels come from the source file.
-        if first_level >= texture.mip_level_count() || texture.compressed_format().is_some() {
+        if first_level >= mip_level_count {
             return;
         }
-        let pipeline = self.pipeline(device, texture.format());
+        let pipeline = self.pipeline(device, format);
         let shared = self.shared(device);
         let level_view = |level: u32| {
-            texture.texture().create_view(&wgpu::TextureViewDescriptor {
+            texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("relic-mipgen-level"),
                 base_mip_level: level,
                 mip_level_count: Some(1),
                 ..Default::default()
             })
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-mipgen-encoder"),
-        });
         let mut src = level_view(first_level - 1);
-        for level in first_level..texture.mip_level_count() {
+        for level in first_level..mip_level_count {
             let dst = level_view(level);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-mipgen-bg"),
@@ -201,6 +214,37 @@ impl MipGenerator {
             }
             src = dst;
         }
+    }
+
+    /// Regenerates mip levels `first_level..` of `texture` from the level above each, submitting
+    /// one command buffer. `first_level` is clamped to `>= 1`; nothing happens when the texture
+    /// has no such level.
+    ///
+    /// Writes queued with [`GpuTexture2D::update_rgba8`] or [`GpuTexture2D::write_mip_level`]
+    /// before this call are applied first.
+    pub fn generate_from(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &GpuTexture2D,
+        first_level: u32,
+    ) {
+        let first_level = first_level.max(1);
+        // Compressed textures are not render targets; their levels come from the source file.
+        if first_level >= texture.mip_level_count() || texture.compressed_format().is_some() {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-mipgen-encoder"),
+        });
+        self.encode_from(
+            device,
+            &mut encoder,
+            texture.texture(),
+            texture.format(),
+            first_level,
+            texture.mip_level_count(),
+        );
         queue.submit([encoder.finish()]);
     }
 
@@ -231,6 +275,25 @@ impl MipGenerator {
         label: &str,
         texture: &Texture2D,
     ) -> GpuTexture2D {
+        let (gpu, needs_gpu_mips) = self.upload_deferred(device, queue, label, texture);
+        if needs_gpu_mips {
+            self.generate(device, queue, &gpu);
+        }
+        gpu
+    }
+
+    /// Uploads a CPU [`Texture2D`] without submitting a GPU mip-generation command buffer.
+    ///
+    /// Returns `(gpu_texture, needs_gpu_mips)`. When `needs_gpu_mips` is `true`, the caller must
+    /// call [`Self::encode_mips`] into a shared [`wgpu::CommandEncoder`] before sampling the
+    /// texture so multiple uploads batch into a single `queue.submit`.
+    pub(crate) fn upload_deferred(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        texture: &Texture2D,
+    ) -> (GpuTexture2D, bool) {
         let (width, height) = (texture.width(), texture.height());
         let stored = texture.mip_level_count();
         let mip_level_count = if texture.filter() != TextureFilter::Linear {
@@ -252,7 +315,7 @@ impl MipGenerator {
             && compressed.level_count() >= mip_level_count
             && let Some(gpu) = GpuTexture2D::from_compressed(device, queue, desc, compressed)
         {
-            return gpu;
+            return (gpu, false);
         }
         let gpu = GpuTexture2D::new(device, queue, desc, texture.rgba());
         if stored > 1 {
@@ -261,10 +324,11 @@ impl MipGenerator {
                     gpu.write_mip_level(queue, level, bytes);
                 }
             }
+            (gpu, false)
         } else {
-            self.generate(device, queue, &gpu);
+            let needs_gpu_mips = gpu.mip_level_count() > 1 && gpu.compressed_format().is_none();
+            (gpu, needs_gpu_mips)
         }
-        gpu
     }
 }
 
@@ -530,5 +594,52 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         assert!(uploaded.update_rgba8(&gpu.queue, &[40_u8, 40, 40, 255].repeat(4 * 4)));
         mips.generate(&gpu.device, &gpu.queue, &uploaded);
         assert!(read_level(&gpu, &uploaded, 2)[0].abs_diff(40) <= 1);
+    }
+
+    #[test]
+    fn encode_mips_batches_multiple_textures_into_one_encoder() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mips = MipGenerator::new();
+        let linear = Texture2D::from_linear_rgba8(8, 8, [64_u8, 128, 192, 255].repeat(64));
+        let srgb = Texture2D::from_rgba8(8, 8, [200_u8, 100, 50, 255].repeat(64));
+
+        let (gpu_linear, needs_lin) =
+            mips.upload_deferred(&gpu.device, &gpu.queue, "batch-linear", &linear);
+        let (gpu_srgb, needs_srgb) =
+            mips.upload_deferred(&gpu.device, &gpu.queue, "batch-srgb", &srgb);
+        assert!(needs_lin && needs_srgb);
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("batch-mipgen-test"),
+            });
+        mips.encode_mips(
+            &gpu.device,
+            &mut encoder,
+            gpu_linear.texture(),
+            gpu_linear.mip_level_count(),
+            false,
+        );
+        mips.encode_mips(
+            &gpu.device,
+            &mut encoder,
+            gpu_srgb.texture(),
+            gpu_srgb.mip_level_count(),
+            true,
+        );
+        gpu.queue.submit([encoder.finish()]);
+
+        let lin_top = read_level(&gpu, &gpu_linear, 3);
+        assert!(lin_top[0].abs_diff(64) <= 1);
+        assert!(lin_top[1].abs_diff(128) <= 1);
+        assert!(lin_top[2].abs_diff(192) <= 1);
+
+        let srgb_top = read_level(&gpu, &gpu_srgb, 3);
+        assert!(srgb_top[0].abs_diff(200) <= 1);
+        assert!(srgb_top[1].abs_diff(100) <= 1);
+        assert!(srgb_top[2].abs_diff(50) <= 1);
     }
 }

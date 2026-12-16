@@ -44,15 +44,19 @@ pub(crate) fn sync(
     queue: &wgpu::Queue,
     mesh: &MeshData,
     capacity: usize,
-) {
+) -> bool {
     let count = mesh.vertices.len();
     match stream {
         Some(buffer) if buffer.size() >= count.max(capacity) as u64 * LIGHTMAP_UV_STRIDE => {
             let uvs: Vec<[f32; 2]> = (0..count).map(|i| mesh.lightmap_uv(i)).collect();
             queue.write_buffer(buffer, 0, bytemuck::cast_slice(&uvs));
+            false
         }
-        Some(_) => *stream = Some(create_buffer(device, mesh, capacity)),
-        None => {}
+        Some(_) => {
+            *stream = Some(create_buffer(device, mesh, capacity));
+            true
+        }
+        None => false,
     }
 }
 

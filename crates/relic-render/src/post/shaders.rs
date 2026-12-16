@@ -12,11 +12,11 @@ pub(super) use froxel::{
 };
 pub(super) use ssao::{
     AO_RAW_FORMAT, MULTI_BOUNCE_AO_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
-    SSAO_DEPTH_MSAA_DECL,
+    SSAO_DEPTH_MSAA_DECL, SSAO_TEMPORAL_BODY_WGSL,
 };
 pub(super) use vbgi::{
     VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORMALS_BODY_WGSL, VBGI_RECEIVER_WGSL, vbgi_blur_wgsl,
-    vbgi_raymarch_wgsl,
+    vbgi_raymarch_wgsl, vbgi_temporal_wgsl,
 };
 
 pub(super) const OUTLINE_MASK_INSTANCED_WGSL: &str = r#"
@@ -250,32 +250,16 @@ fn karis_weight(c: vec3<f32>) -> f32 {
 fn fs_bloom_prefilter(in: FsOut) -> @location(0) vec4<f32> {
     let dt = u.texel_threshold.xy;
     let uv = in.uv;
-
-    // All 13 Jimenez taps unconditionally in uniform control flow.
-    let a = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt).rgb;
-    let b = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt).rgb;
-    let c = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt).rgb;
-    let d = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt).rgb;
-
-    let e = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-2.0, -2.0) * dt).rgb;
-    let f = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 2.0, -2.0) * dt).rgb;
-    let g = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-2.0,  2.0) * dt).rgb;
-    let h = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 2.0,  2.0) * dt).rgb;
-
-    let i = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -2.0) * dt).rgb;
-    let j = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-2.0,  0.0) * dt).rgb;
-    let k = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 2.0,  0.0) * dt).rgb;
-    let l = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  2.0) * dt).rgb;
-    let m = textureSample(src_tex, lin_sampler, uv).rgb;
-
     let th = u.texel_threshold.z;
     let kn = u.texel_threshold.w;
 
-    let g0 = soft_threshold((a + b + c + d) * 0.25, th, kn);
-    let g1 = soft_threshold((e + i + j + m) * 0.25, th, kn);
-    let g2 = soft_threshold((i + f + m + k) * 0.25, th, kn);
-    let g3 = soft_threshold((j + m + g + l) * 0.25, th, kn);
-    let g4 = soft_threshold((m + k + l + h) * 0.25, th, kn);
+    // Arm Dual-Kawase 5-tap prefilter with Karis firefly weighting:
+    // center (4/8) + 4 half-destination-pixel corners (1/8 each).
+    let g0 = soft_threshold(textureSample(src_tex, lin_sampler, uv).rgb, th, kn);
+    let g1 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt).rgb, th, kn);
+    let g2 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt).rgb, th, kn);
+    let g3 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt).rgb, th, kn);
+    let g4 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt).rgb, th, kn);
 
     let w0 = karis_weight(g0) * 0.5;
     let w1 = karis_weight(g1) * 0.125;
@@ -293,49 +277,35 @@ fn fs_bloom_downsample(in: FsOut) -> @location(0) vec4<f32> {
     let dt = u.texel_threshold.xy;
     let uv = in.uv;
 
-    let a = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt).rgb, vec3<f32>(0.0));
-    let b = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt).rgb, vec3<f32>(0.0));
-    let c = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt).rgb, vec3<f32>(0.0));
-    let d = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt).rgb, vec3<f32>(0.0));
+    // Arm Dual-Kawase 5-tap downsample: center (4/8) + 4 half-destination-pixel corners (1/8 each).
+    let c0 = max(textureSample(src_tex, lin_sampler, uv).rgb, vec3<f32>(0.0));
+    let c1 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt).rgb, vec3<f32>(0.0));
+    let c2 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt).rgb, vec3<f32>(0.0));
+    let c3 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt).rgb, vec3<f32>(0.0));
+    let c4 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt).rgb, vec3<f32>(0.0));
 
-    let e = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-2.0, -2.0) * dt).rgb, vec3<f32>(0.0));
-    let f = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 2.0, -2.0) * dt).rgb, vec3<f32>(0.0));
-    let g = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-2.0,  2.0) * dt).rgb, vec3<f32>(0.0));
-    let h = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 2.0,  2.0) * dt).rgb, vec3<f32>(0.0));
-
-    let i = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -2.0) * dt).rgb, vec3<f32>(0.0));
-    let j = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-2.0,  0.0) * dt).rgb, vec3<f32>(0.0));
-    let k = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 2.0,  0.0) * dt).rgb, vec3<f32>(0.0));
-    let l = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  2.0) * dt).rgb, vec3<f32>(0.0));
-    let m = max(textureSample(src_tex, lin_sampler, uv).rgb, vec3<f32>(0.0));
-
-    let g0 = (a + b + c + d) * 0.25;
-    let g1 = (e + i + j + m) * 0.25;
-    let g2 = (i + f + m + k) * 0.25;
-    let g3 = (j + m + g + l) * 0.25;
-    let g4 = (m + k + l + h) * 0.25;
-
-    let out_rgb = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
+    let out_rgb = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
     return vec4<f32>(out_rgb, 1.0);
 }
 
 @fragment
 fn fs_bloom_upsample(in: FsOut) -> @location(0) vec4<f32> {
     let d = u.texel_threshold.xy * max(u.params.x, 0.1);
+    let hd = d * 0.5;
     let uv = in.uv;
 
-    // 9-tap 3x3 tent filter ([1, 2, 1; 2, 4, 2; 1, 2, 1] / 16).
-    let s0 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x, -d.y)).rgb;
-    let s1 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -d.y)).rgb * 2.0;
-    let s2 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x, -d.y)).rgb;
-    let s3 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  0.0)).rgb * 2.0;
-    let s4 = textureSample(src_tex, lin_sampler, uv).rgb * 4.0;
-    let s5 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  0.0)).rgb * 2.0;
-    let s6 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  d.y)).rgb;
-    let s7 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  d.y)).rgb * 2.0;
-    let s8 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  d.y)).rgb;
+    // Arm Dual-Kawase 8-tap tent upsample: 4 cardinals (1/12 each) + 4 half-offset diagonals (2/12 each).
+    let s0 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  0.0)).rgb;
+    let s1 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  0.0)).rgb;
+    let s2 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -d.y)).rgb;
+    let s3 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  d.y)).rgb;
 
-    let tent = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8) * (1.0 / 16.0);
+    let s4 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-hd.x, -hd.y)).rgb * 2.0;
+    let s5 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( hd.x, -hd.y)).rgb * 2.0;
+    let s6 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-hd.x,  hd.y)).rgb * 2.0;
+    let s7 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( hd.x,  hd.y)).rgb * 2.0;
+
+    let tent = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * (1.0 / 12.0);
     return vec4<f32>(max(tent, vec3<f32>(0.0)) * max(u.params.y, 0.0), 1.0);
 }
 "#;
@@ -443,31 +413,28 @@ fn bilateral_upsample_vbgi(uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
     }
     let z_full = composite_view_z(d_full);
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
-    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
     let max_ao = ao_dims - vec2<i32>(1);
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(f));
     let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
     let inv_sigma = u.mode.w;
 
+    // `ao_depth_tex` holds `Rgba16Float` `(view_normal.xyz, linear_view_z)` for VBGI.
     var best_dz = 1e9;
     var n_ref = vec3<f32>(0.0, 0.0, 1.0);
     var has_ref = false;
+    var tap_nd: array<vec4<f32>, 4>;
     for (var ry: i32 = 0; ry <= 1; ry = ry + 1) {
         for (var rx: i32 = 0; rx <= 1; rx = rx + 1) {
             let rp = clamp(base + vec2<i32>(rx, ry), vec2<i32>(0), max_ao);
-            let rn_packed = textureLoad(ao_depth_tex, rp, 0);
-            if rn_packed.a > 0.5 {
-                let r_uv = (vec2<f32>(rp) + vec2<f32>(0.5)) * inv_ao_dims;
-                let r_px = clamp(vec2<i32>(r_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
-                let r_d = load_depth(r_px);
-                if r_d < 0.99999 {
-                    let dz = abs(composite_view_z(r_d) - z_full);
-                    if dz < best_dz {
-                        best_dz = dz;
-                        n_ref = normalize(rn_packed.rgb * 2.0 - vec3<f32>(1.0));
-                        has_ref = true;
-                    }
+            let nd = textureLoad(ao_depth_tex, rp, 0);
+            tap_nd[ry * 2 + rx] = nd;
+            if nd.w < -1e-4 {
+                let dz = abs(nd.w - z_full);
+                if dz < best_dz {
+                    best_dz = dz;
+                    n_ref = normalize(nd.xyz);
+                    has_ref = true;
                 }
             }
         }
@@ -479,25 +446,19 @@ fn bilateral_upsample_vbgi(uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
         let wy = select(1.0 - frac.y, frac.y, oy == 1);
         for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
             let wx = select(1.0 - frac.x, frac.x, ox == 1);
-            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
-            let n_packed = textureLoad(ao_depth_tex, p, 0);
-            if n_packed.a > 0.5 {
-                let p_uv = (vec2<f32>(p) + vec2<f32>(0.5)) * inv_ao_dims;
-                let p_px = clamp(vec2<i32>(p_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
-                let d_ao = load_depth(p_px);
-                if d_ao < 0.99999 {
-                    let z_ao = composite_view_z(d_ao);
-                    var w_norm = 1.0;
-                    if has_ref {
-                        let tap_n = normalize(n_packed.rgb * 2.0 - vec3<f32>(1.0));
-                        let nd = clamp(dot(tap_n, n_ref), 0.0, 1.0);
-                        let nd2 = nd * nd;
-                        w_norm = nd2 * nd2;
-                    }
-                    let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma) * w_norm;
-                    sum_val += textureLoad(ao_tex, p, 0) * w;
-                    sum_w += w;
+            let nd = tap_nd[oy * 2 + ox];
+            if nd.w < -1e-4 {
+                var w_norm = 1.0;
+                if has_ref {
+                    let tap_n = normalize(nd.xyz);
+                    let d_n = clamp(dot(tap_n, n_ref), 0.0, 1.0);
+                    let d_n2 = d_n * d_n;
+                    w_norm = d_n2 * d_n2;
                 }
+                let w = wx * wy * exp(-abs(nd.w - z_full) * inv_sigma) * w_norm;
+                let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+                sum_val += textureLoad(ao_tex, p, 0) * w;
+                sum_w += w;
             }
         }
     }

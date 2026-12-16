@@ -24,6 +24,9 @@ use crate::texture::{
     create_surface_detail_bind_group, create_surface_detail_layout, sampled_texture_entry,
 };
 
+use super::depth_wgsl::{
+    DEPTH_INSTANCE_ATTRS, DEPTH_PREPASS_WGSL, DEPTH_VERTEX_ATTRS, OpaqueColorMode,
+};
 use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
 use super::{
     GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey, MeshUniforms,
@@ -54,15 +57,23 @@ pub(crate) struct SharedMeshResources {
     detail_layout: wgpu::PipelineLayout,
     /// Surface-detail bind group with both layers off, for a surface-detail draw given none.
     no_detail_bg: wgpu::BindGroup,
+    /// `@group(0)` layout of the vertex-only camera depth pre-pass (`view_proj` uniform).
+    depth_bgl: wgpu::BindGroupLayout,
+    depth_layout: wgpu::PipelineLayout,
+    depth_shader: OnceLock<wgpu::ShaderModule>,
     /// The lit shader variants, indexed by [`shader_index`]: cutouts that discard or write
-    /// coverage, without and with surface detail (see [`wgsl::build_mesh_wgsl`]).
-    shaders: [OnceLock<wgpu::ShaderModule>; 4],
+    /// coverage, and pure-solid opaque shaders with zero `discard`, each without and with detail.
+    shaders: [OnceLock<wgpu::ShaderModule>; 6],
 }
 
-/// Position of the lit shader variant with `coverage` edges and `detail` in
-/// [`SharedMeshResources::shader`]'s cache.
-const fn shader_index(coverage: bool, detail: bool) -> usize {
-    (coverage as usize) | ((detail as usize) << 1)
+/// Position of the lit shader variant with `solid` (no `discard`), `coverage` edges and `detail`
+/// in [`SharedMeshResources::shader`]'s cache.
+const fn shader_index(solid: bool, coverage: bool, detail: bool) -> usize {
+    if solid {
+        4 + (detail as usize)
+    } else {
+        (coverage as usize) | ((detail as usize) << 1)
+    }
 }
 
 impl SharedMeshResources {
@@ -130,6 +141,15 @@ impl SharedMeshResources {
                 params: &no_detail,
             },
         );
+        let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-mesh-depth-prepass-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+        });
+        let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-mesh-depth-prepass-pl"),
+            bind_group_layouts: &[Some(&depth_bgl)],
+            immediate_size: 0,
+        });
         let (dummy_shadow_texture, dummy_shadow_view) =
             create_depth_texture(device, "relic-mesh-dummy-shadow", 1);
         let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
@@ -172,8 +192,37 @@ impl SharedMeshResources {
             detail_bgl,
             detail_layout,
             no_detail_bg,
+            depth_bgl,
+            depth_layout,
+            depth_shader: OnceLock::new(),
             shaders: std::array::from_fn(|_| OnceLock::new()),
         }
+    }
+
+    /// Creates the `@group(0)` bind group for the vertex-only camera depth pre-pass reading
+    /// `view_proj` from `camera_uniform_buf` ([`crate::CameraBinding::buffer`]).
+    pub(crate) fn create_depth_bind_group(
+        &self,
+        camera_uniform_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-mesh-depth-prepass-bg"),
+            layout: &self.depth_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_uniform_buf.as_entire_binding(),
+            }],
+        })
+    }
+
+    fn depth_shader(&self) -> &wgpu::ShaderModule {
+        self.depth_shader.get_or_init(|| {
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-mesh-depth-prepass-shader"),
+                    source: wgpu::ShaderSource::Wgsl(DEPTH_PREPASS_WGSL.into()),
+                })
+        })
     }
 
     /// The surface-detail bind group with both layers off.
@@ -267,18 +316,20 @@ impl SharedMeshResources {
         })
     }
 
-    /// The lit shader module: the one that discards below the alpha cutoff, or with
-    /// `coverage` the one that turns cutout edges into multisample coverage; with `detail` the
-    /// one that also reads the material's detail map and parallax height.
-    fn shader(&self, coverage: bool, detail: bool) -> &wgpu::ShaderModule {
-        let label = match (coverage, detail) {
-            (false, false) => "relic-mesh-shader",
-            (true, false) => "relic-mesh-coverage-shader",
-            (false, true) => "relic-mesh-detail-shader",
-            (true, true) => "relic-mesh-coverage-detail-shader",
+    /// The lit shader module: the one that discards below the alpha cutoff, with `coverage` the
+    /// one that turns cutout edges into multisample coverage, or with `solid` the `discard`-free
+    /// opaque shader; with `detail` also reading the material's detail map and parallax height.
+    fn shader(&self, solid: bool, coverage: bool, detail: bool) -> &wgpu::ShaderModule {
+        let label = match (solid, coverage, detail) {
+            (false, false, false) => "relic-mesh-shader",
+            (false, true, false) => "relic-mesh-coverage-shader",
+            (false, false, true) => "relic-mesh-detail-shader",
+            (false, true, true) => "relic-mesh-coverage-detail-shader",
+            (true, _, false) => "relic-mesh-solid-shader",
+            (true, _, true) => "relic-mesh-solid-detail-shader",
         };
-        self.shaders[shader_index(coverage, detail)].get_or_init(|| {
-            let mesh_wgsl = wgsl::build_mesh_wgsl_variant(coverage, detail);
+        self.shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
+            let mesh_wgsl = wgsl::build_mesh_wgsl_mode(solid, coverage, detail);
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
@@ -311,13 +362,23 @@ const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
     alpha: wgpu::BlendComponent::OVER,
 };
 
+const STANDARD_PIPELINE_SLOTS: usize = 4 * MeshPipelineKey::KEY_COUNT;
+const SOLID_PIPELINE_SLOTS: usize = 8;
+
 #[derive(Debug)]
 pub(crate) struct SharedMeshPipelines {
     resources: Arc<SharedMeshResources>,
     formats: TargetFormats,
-    /// One per [`MeshPipelineKey::index`], repeated per lit shader variant in
-    /// [`shader_index`] order.
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 4 * MeshPipelineKey::KEY_COUNT],
+    /// Standard (cutout / coverage / translucent) pipelines: one per [`MeshPipelineKey::index`],
+    /// repeated per non-solid lit shader variant.
+    pipelines: [OnceLock<wgpu::RenderPipeline>; STANDARD_PIPELINE_SLOTS],
+    /// Pure-solid (`no discard`) opaque color pipelines for [`OpaqueColorMode::Solid`] (`Less`,
+    /// depth-write on) and [`OpaqueColorMode::SolidAfterPrepass`] (`Equal`, depth-write off),
+    /// indexed by `(after_prepass << 2) | (detail << 1) | double_sided`.
+    solid_pipelines: [OnceLock<wgpu::RenderPipeline>; SOLID_PIPELINE_SLOTS],
+    /// Vertex-only camera depth pre-pass pipelines (`fragment: None`, `CompareFunction::Less`),
+    /// indexed by `double_sided as usize`.
+    depth_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
 }
 
 impl SharedMeshPipelines {
@@ -333,6 +394,8 @@ impl SharedMeshPipelines {
             resources,
             formats,
             pipelines: std::array::from_fn(|_| OnceLock::new()),
+            solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            depth_pipelines: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 
@@ -342,51 +405,81 @@ impl SharedMeshPipelines {
     }
 
     #[inline]
-    pub(crate) fn pipeline_slot(&self, key: MeshPipelineKey) -> usize {
-        let coverage = key.covers(self.formats.samples);
-        let detail = key.surface_detail;
-        key.index() + shader_index(coverage, detail) * MeshPipelineKey::KEY_COUNT
+    const fn solid_slot(key: MeshPipelineKey, after_prepass: bool) -> usize {
+        ((after_prepass as usize) << 2)
+            | ((key.surface_detail as usize) << 1)
+            | (key.double_sided as usize)
     }
 
     #[inline]
-    pub(crate) fn has_pipeline(&self, key: MeshPipelineKey) -> bool {
-        self.pipelines[self.pipeline_slot(key)].get().is_some()
+    pub(crate) fn pipeline_slot_for_mode(
+        &self,
+        key: MeshPipelineKey,
+        mode: OpaqueColorMode,
+    ) -> usize {
+        match mode {
+            OpaqueColorMode::Standard => {
+                let coverage = key.covers(self.formats.samples);
+                let detail = key.surface_detail;
+                key.index() + shader_index(false, coverage, detail) * MeshPipelineKey::KEY_COUNT
+            }
+            OpaqueColorMode::Solid => STANDARD_PIPELINE_SLOTS + Self::solid_slot(key, false),
+            OpaqueColorMode::SolidAfterPrepass => {
+                STANDARD_PIPELINE_SLOTS + Self::solid_slot(key, true)
+            }
+        }
     }
 
-    pub(crate) fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
-        let coverage = key.covers(self.formats.samples);
-        let detail = key.surface_detail;
-        let idx = self.pipeline_slot(key);
-        self.pipelines[idx].get_or_init(|| {
-            let shader = self.resources.shader(coverage, detail);
-            let (blend, multisample) = if coverage {
-                (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
-            } else {
-                (key.blend.to_blend_state(), self.formats.multisample())
-            };
+    #[inline]
+    pub(crate) const fn depth_pipeline_slot(double_sided: bool) -> usize {
+        STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS + (double_sided as usize)
+    }
+
+    #[inline]
+    pub(crate) fn has_pipeline_for_mode(
+        &self,
+        key: MeshPipelineKey,
+        mode: OpaqueColorMode,
+    ) -> bool {
+        match mode {
+            OpaqueColorMode::Standard => {
+                let slot = self.pipeline_slot_for_mode(key, mode);
+                self.pipelines[slot].get().is_some()
+            }
+            OpaqueColorMode::Solid => self.solid_pipelines[Self::solid_slot(key, false)]
+                .get()
+                .is_some(),
+            OpaqueColorMode::SolidAfterPrepass => self.solid_pipelines[Self::solid_slot(key, true)]
+                .get()
+                .is_some(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_depth_pipeline(&self, double_sided: bool) -> bool {
+        self.depth_pipelines[usize::from(double_sided)]
+            .get()
+            .is_some()
+    }
+
+    /// Vertex-only (`fragment: None`) camera depth pre-pass pipeline writing depth with
+    /// `CompareFunction::Less`.
+    pub(crate) fn depth_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
+        self.depth_pipelines[usize::from(double_sided)].get_or_init(|| {
+            let shader = self.resources.depth_shader();
             let buffers = [
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &VERTEX_ATTRS,
+                    attributes: &DEPTH_VERTEX_ATTRS,
                 }),
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<InstanceData>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRS,
-                }),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: LIGHTMAP_UV_STRIDE,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &LIGHTMAP_UV_ATTRS,
+                    attributes: &DEPTH_INSTANCE_ATTRS,
                 }),
             ];
-            let compare = if key.depth_write {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
-            let cull_mode = if key.double_sided {
+            let cull_mode = if double_sided {
                 None
             } else {
                 Some(wgpu::Face::Back)
@@ -394,36 +487,157 @@ impl SharedMeshPipelines {
             self.resources
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("relic-mesh-pipeline"),
-                    layout: Some(if detail {
-                        &self.resources.detail_layout
-                    } else {
-                        &self.resources.layout
-                    }),
+                    label: Some("relic-mesh-depth-prepass-pipeline"),
+                    layout: Some(&self.resources.depth_layout),
                     vertex: wgpu::VertexState {
                         module: shader,
-                        entry_point: Some("vs_main"),
+                        entry_point: Some("vs_depth"),
                         compilation_options: Default::default(),
                         buffers: &buffers,
                     },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: Default::default(),
-                        targets: &color_target(self.formats.color, blend),
-                    }),
+                    fragment: None,
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
                         front_face: wgpu::FrontFace::Ccw,
                         cull_mode,
                         ..Default::default()
                     },
-                    depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                    multisample,
+                    depth_stencil: self.formats.depth_state(true, wgpu::CompareFunction::Less),
+                    multisample: self.formats.multisample(),
                     multiview_mask: None,
                     cache: None,
                 })
         })
+    }
+
+    pub(crate) fn pipeline_for_mode(
+        &self,
+        key: MeshPipelineKey,
+        mode: OpaqueColorMode,
+    ) -> &wgpu::RenderPipeline {
+        match mode {
+            OpaqueColorMode::Standard => {
+                let coverage = key.covers(self.formats.samples);
+                let detail = key.surface_detail;
+                let idx = self.pipeline_slot_for_mode(key, mode);
+                self.pipelines[idx].get_or_init(|| {
+                    let shader = self.resources.shader(false, coverage, detail);
+                    let (blend, multisample) = if coverage {
+                        (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
+                    } else {
+                        (key.blend.to_blend_state(), self.formats.multisample())
+                    };
+                    self.build_lit_pipeline(
+                        "relic-mesh-pipeline",
+                        shader,
+                        detail,
+                        blend,
+                        multisample,
+                        key.double_sided,
+                        key.depth_write,
+                        wgpu::CompareFunction::LessEqual,
+                    )
+                })
+            }
+            OpaqueColorMode::Solid | OpaqueColorMode::SolidAfterPrepass => {
+                let after_prepass = mode == OpaqueColorMode::SolidAfterPrepass;
+                let detail = key.surface_detail;
+                let idx = Self::solid_slot(key, after_prepass);
+                self.solid_pipelines[idx].get_or_init(|| {
+                    let shader = self.resources.shader(true, false, detail);
+                    let (depth_write, compare, label) = if after_prepass {
+                        (
+                            false,
+                            wgpu::CompareFunction::Equal,
+                            "relic-mesh-solid-prepass-pipeline",
+                        )
+                    } else {
+                        (
+                            true,
+                            wgpu::CompareFunction::Less,
+                            "relic-mesh-solid-pipeline",
+                        )
+                    };
+                    self.build_lit_pipeline(
+                        label,
+                        shader,
+                        detail,
+                        None,
+                        self.formats.multisample(),
+                        key.double_sided,
+                        depth_write,
+                        compare,
+                    )
+                })
+            }
+        }
+    }
+
+    fn build_lit_pipeline(
+        &self,
+        label: &str,
+        shader: &wgpu::ShaderModule,
+        detail: bool,
+        blend: Option<wgpu::BlendState>,
+        multisample: wgpu::MultisampleState,
+        double_sided: bool,
+        depth_write: bool,
+        compare: wgpu::CompareFunction,
+    ) -> wgpu::RenderPipeline {
+        let buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &INSTANCE_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: LIGHTMAP_UV_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LIGHTMAP_UV_ATTRS,
+            }),
+        ];
+        let cull_mode = if double_sided {
+            None
+        } else {
+            Some(wgpu::Face::Back)
+        };
+        self.resources
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(if detail {
+                    &self.resources.detail_layout
+                } else {
+                    &self.resources.layout
+                }),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &color_target(self.formats.color, blend),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: self.formats.depth_state(depth_write, compare),
+                multisample,
+                multiview_mask: None,
+                cache: None,
+            })
     }
 }
 
@@ -445,7 +659,7 @@ impl SharedMeshResources {
         ibl: Option<&IblEnvironment>,
         grab_view: Option<&wgpu::TextureView>,
         frame: &LitFrameBindings,
-    ) -> &'a wgpu::BindGroup {
+    ) -> (&'a wgpu::BindGroup, bool) {
         let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
             camera,
             scene_lighting,
@@ -559,7 +773,7 @@ impl SharedMeshResources {
             *cached_bg = Some((key, bg));
         }
         match cached_bg.as_ref() {
-            Some((_, bg)) => bg,
+            Some((_, bg)) => (bg, !cache_hit),
             None => unreachable!(),
         }
     }
@@ -571,6 +785,7 @@ impl SharedMeshResources {
 pub(crate) struct SharedLitScene {
     uniform_buf: Option<wgpu::Buffer>,
     cached_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
+    bg_generation: u64,
 }
 
 impl SharedLitScene {
@@ -598,7 +813,7 @@ impl SharedLitScene {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         });
-        let _ = resources.update_lit_scene_bg(
+        let (_, rebuilt) = resources.update_lit_scene_bg(
             device,
             queue,
             uniform_buf,
@@ -611,11 +826,20 @@ impl SharedLitScene {
             grab_view,
             frame,
         );
+        if rebuilt {
+            self.bg_generation = self.bg_generation.wrapping_add(1);
+        }
     }
 
     #[inline]
     pub(crate) fn bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.cached_bg.as_ref().map(|(_, bg)| bg)
+    }
+
+    /// Monotonic generation incremented whenever the cached `@group(0)` bind group is rebuilt.
+    #[inline]
+    pub(crate) fn bg_generation(&self) -> u64 {
+        self.bg_generation
     }
 }
 
@@ -623,9 +847,100 @@ impl SharedLitScene {
 /// pipeline, bind-group, and vertex/index buffer commands are skipped.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ActiveMeshDrawState {
-    pub(crate) pipeline: Option<MeshPipelineKey>,
+    pub(crate) pipeline: Option<(MeshPipelineKey, OpaqueColorMode)>,
     pub(crate) bg0_ptr: usize,
     pub(crate) bg1_ptr: usize,
     pub(crate) bg2_ptr: usize,
     pub(crate) batch_ptr: usize,
+}
+
+/// Minimal draw-command encoder abstraction shared between [`wgpu::RenderPass`] and
+/// [`wgpu::RenderBundleEncoder`] so direct draws and cached render bundles emit identical commands.
+pub(crate) trait MeshDrawEncoder<'a> {
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline);
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup);
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>);
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    );
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    );
+}
+
+impl<'a> MeshDrawEncoder<'a> for wgpu::RenderPass<'_> {
+    #[inline]
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        self.set_pipeline(pipeline);
+    }
+
+    #[inline]
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup) {
+        self.set_bind_group(index, bind_group, &[]);
+    }
+
+    #[inline]
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>) {
+        self.set_vertex_buffer(slot, buffer_slice);
+    }
+
+    #[inline]
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    ) {
+        self.set_index_buffer(buffer_slice, index_format);
+    }
+
+    #[inline]
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    ) {
+        self.draw_indexed(indices, base_vertex, instances);
+    }
+}
+
+impl<'a> MeshDrawEncoder<'a> for wgpu::RenderBundleEncoder<'a> {
+    #[inline]
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        self.set_pipeline(pipeline);
+    }
+
+    #[inline]
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup) {
+        self.set_bind_group(index, bind_group, &[]);
+    }
+
+    #[inline]
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>) {
+        self.set_vertex_buffer(slot, buffer_slice);
+    }
+
+    #[inline]
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    ) {
+        self.set_index_buffer(buffer_slice, index_format);
+    }
+
+    #[inline]
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    ) {
+        self.draw_indexed(indices, base_vertex, instances);
+    }
 }

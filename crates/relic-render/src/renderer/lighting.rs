@@ -149,8 +149,26 @@ impl Renderer {
                         0.65,
                     );
                     lighting = lighting.with_csm_splits(splits);
-                    for vp in matrices {
-                        assignments[assignment_count] = ShadowAssignment {
+                    let atlas_gen = self.shadow_atlas.atlas_generation();
+                    let main_view = self.offscreen.pass.is_none();
+                    for (cascade_idx, fresh_vp) in matrices.into_iter().enumerate() {
+                        let slot = assignment_count;
+                        let vp = if main_view {
+                            self.shadow_cache.resolve_csm_cascade(
+                                slot,
+                                cascade_idx,
+                                self.frame,
+                                atlas_gen,
+                                light.direction,
+                                camera.eye,
+                                light.csm_max_distance,
+                                light.csm_far_cadence,
+                                fresh_vp,
+                            )
+                        } else {
+                            fresh_vp
+                        };
+                        assignments[slot] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
                             is_directional: true,
@@ -237,8 +255,8 @@ impl Renderer {
             lighting.lights.push(gpu_light);
         }
 
-        // Shadow-casting point lights first, then area lights (never casters, but few and bright),
-        // then the unshadowed point lights that fill whatever room is left.
+        // Shadow-casting point lights first, then area and hemisphere lights (never casters, few
+        // and global), then the unshadowed point lights as a contiguous trailing slice.
         for want_shadow in [true, false] {
             if !want_shadow {
                 for light in scene.rect_area_lights() {
@@ -264,7 +282,19 @@ impl Renderer {
                         light.intensity,
                     ));
                 }
+                if let Some(hemi) = scene.hemisphere_light
+                    && hemi.intensity > 0.0
+                    && lighting.lights.len() < MAX_LIGHTS
+                {
+                    lighting.lights.push(GpuLight::hemisphere(
+                        hemi.up,
+                        hemi.sky_color,
+                        hemi.ground_color,
+                        hemi.intensity,
+                    ));
+                }
             }
+            let unshadowed_start = lighting.lights.len();
             for light in scene.point_lights() {
                 if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
                     continue;
@@ -293,18 +323,18 @@ impl Renderer {
                 }
                 lighting.lights.push(gpu_light);
             }
-        }
-
-        if let Some(hemi) = scene.hemisphere_light
-            && hemi.intensity > 0.0
-            && lighting.lights.len() < MAX_LIGHTS
-        {
-            lighting.lights.push(GpuLight::hemisphere(
-                hemi.up,
-                hemi.sky_color,
-                hemi.ground_color,
-                hemi.intensity,
-            ));
+            if !want_shadow && lighting.lights.len() > unshadowed_start + 1 {
+                // Depth-sort unshadowed point lights along the view axis (stable on ties) so
+                // Z-binned 32-bit/8-bit cluster masks pack active lights into contiguous slots at
+                // each depth while keeping identical accumulation order whether culling is on/off.
+                let eye = camera.eye;
+                let fwd = camera.forward();
+                lighting.lights[unshadowed_start..].sort_by(|a, b| {
+                    let pa = Vec3::new(a.pos_kind[0], a.pos_kind[1], a.pos_kind[2]);
+                    let pb = Vec3::new(b.pos_kind[0], b.pos_kind[1], b.pos_kind[2]);
+                    (pa - eye).dot(fwd).total_cmp(&(pb - eye).dot(fwd))
+                });
+            }
         }
 
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
@@ -317,6 +347,7 @@ impl Renderer {
                 lighting.shadows[slot] =
                     self.shadow_atlas
                         .slot_descriptor(slot, count, a.view_proj, a.bias);
+                self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
                 shadow_pass.upload_slot(queue, slot, a.view_proj);
                 if let Some(skinned_pass) = &self.skinned_pass {
                     skinned_pass.upload_shadow_slot(queue, slot, a.view_proj);

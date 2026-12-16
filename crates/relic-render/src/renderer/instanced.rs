@@ -21,10 +21,11 @@ use relic_core::{
     StandardMaterial, bounding_sphere_of_aabb, transform_aabb,
 };
 
+use super::shadow_cache::DeterministicHasher;
 use super::{
     Bounds, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw, SortedItem,
     SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale, draw::is_node_outlined,
-    mesh_pipeline_key, pipeline_key::quantized_front_to_back_depth,
+    is_solid_opaque, mesh_pipeline_key, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -59,6 +60,28 @@ pub(super) struct InstancedCache {
     pub(super) lod_tier_scales: Vec<Vec3>,
     /// Last authored geometry key uploaded for each [`GeoKey::InstancedLod`] batch.
     pub(super) lod_geo_keys: HashMap<GeoKey, GeoKey>,
+}
+
+impl InstancedCache {
+    /// Hashes the retained GPU instance state of `key` for deterministic shadow-tile caching
+    /// in `O(1)` without scanning per-instance matrices.
+    pub(super) fn hash_retained_shadow(&self, key: GeoKey, h: &mut DeterministicHasher) {
+        use std::hash::Hash;
+        if let Some(state) = self.states.get(&key) {
+            h.mix_u64(1);
+            h.mix_u64(state.index_id);
+            h.mix_u64(state.version);
+            state.geometry.hash(h);
+            h.write_mat4(state.world);
+            h.write_bool(state.material.double_sided);
+            h.write_f32_norm(state.material.opacity);
+            h.write_f32_norm(state.material.alpha_cutoff);
+            h.write_f32_slice(&state.material.uv_scale);
+            h.write_f32_slice(&state.material.uv_offset);
+        } else {
+            h.mix_u64(0);
+        }
+    }
 }
 
 /// What a frame writes to a retained instance buffer.
@@ -535,6 +558,7 @@ impl Renderer {
             let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
             let depth = (center - camera.eye).dot(forward);
             let depth_bucket = quantized_front_to_back_depth(depth);
+            let solid = is_solid_opaque(material, pipeline, 0.0);
             for range in &ranges {
                 if outlined {
                     self.outline_mesh_draws.push((key, range.clone()));
@@ -545,6 +569,7 @@ impl Renderer {
                     pipeline,
                     tex,
                     depth_bucket,
+                    solid,
                 };
                 if material.is_transmissive() {
                     transmissive.push(TransmissiveItem {

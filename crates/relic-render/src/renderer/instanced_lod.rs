@@ -19,7 +19,7 @@ use super::draw::is_node_outlined;
 use super::instanced::{InstancedCaster, Part};
 use super::{
     Bounds, GeoBatch, GeoKey, MeshDraw, Renderer, SortedItem, SortedKind, TransmissiveItem,
-    TransmissiveKind, base_mesh, base_scale, mesh_pipeline_key,
+    TransmissiveKind, base_mesh, base_scale, is_solid_opaque, mesh_pipeline_key,
     pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
@@ -280,6 +280,7 @@ impl Renderer {
         let depth = (center - camera.eye).dot(camera.forward());
         let depth_bucket = quantized_front_to_back_depth(depth);
 
+        let solid = is_solid_opaque(material, pipeline, 0.0);
         for (tier, bucket) in lod_buckets.iter().enumerate().take(tier_count) {
             if bucket.is_empty() {
                 continue;
@@ -304,6 +305,7 @@ impl Renderer {
                 pipeline,
                 tex,
                 depth_bucket,
+                solid,
             };
             if material.is_transmissive() {
                 transmissive.push(TransmissiveItem {

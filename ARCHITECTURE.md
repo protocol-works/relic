@@ -96,10 +96,14 @@ The frame then records four phases:
    shadows. Shadow casters are culled against each light's frustum, and alpha-cutout casters sample
    their albedo so perforated meshes cast exact shadows. A receiver past a map's far side is
    compared at the far plane, so recorded casters still shadow it; one in front or beside it is lit.
-2. **Opaque and sky.** Into the `OffscreenTarget` (4× MSAA by default; `Rgba16Float` when an
-   `EffectComposer` follows, `Rgba8UnormSrgb` otherwise): PBR and cutout batches, skinned meshes,
-   opaque custom-shader meshes and lines, then the skybox from `Scene::environment` or a procedural
-   Rayleigh/Mie `AtmosphereConfig` (whose matching IBL cubemap is cached per sun direction).
+2. **Opaque depth pre-pass, color and sky.** Into the `OffscreenTarget` (4× MSAA by default;
+   `Rgba16Float` when an `EffectComposer` follows, `Rgba8UnormSrgb` otherwise): a fragment-free
+   depth pre-pass (`Renderer::set_depth_prepass`, on by default) writes purely opaque instanced and
+   LOD depth (`Less`), after which solid opaque batches shade at `Equal` without `discard` or depth
+   writes; alpha-cutout and dithered-LOD batches, VAT and skinned meshes, and opaque custom-shader
+   meshes and lines follow with `LessEqual` depth writes, then the skybox from `Scene::environment`
+   or a procedural Rayleigh/Mie `AtmosphereConfig` (whose matching IBL cubemap is cached per sun
+   direction).
 3. **Transmission and transparency.** If any visible mesh transmits light, the opaque result is
    resolved into a blurred mip pyramid, and refractive meshes sample it (Snell refraction with
    roughness-driven blur). Water in view needs only the full-resolution copy and a copy of the

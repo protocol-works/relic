@@ -131,5 +131,10 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             }
             let slot = frame.pool_mut().viewport(RELIC_SLOT);
             state.gpu_timings = slot.and_then(|v| v.renderer().gpu_timings()).cloned();
+            if state.show_perf_overlay
+                || (state.scene == SceneKind::Tier3Studio && state.is_moving())
+            {
+                frame.invalidate_ui();
+            }
         })
 }

@@ -54,6 +54,7 @@ mod taa_watch;
 mod taa_wgsl;
 mod upscale;
 mod vbgi;
+mod warm;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{
@@ -1194,7 +1195,7 @@ impl EffectComposer {
             bloom::skipped_level_weights(self.config.bloom.radius.clamp(0.05, 1.5), b.skipped).1
         });
         let apply_ao = run_ssao && !self.lazy.ao_folded;
-        let bilateral_ao = apply_ao && self.config.ssao.half_res;
+        let bilateral_ao = apply_ao && self.config.ssao.is_downsampled();
         let comp_u = CompositeUniforms::new(&self.config, apply_ao, run_bloom, run_ldr)
             .with_bloom_gain(bloom_gain)
             .with_bilateral_ao(
@@ -1304,7 +1305,7 @@ mod tests {
 
     #[test]
     fn post_process_gpu_uniform_layouts_are_16_byte_aligned_and_configs_build() {
-        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 336);
         assert_eq!(std::mem::size_of::<SsaoUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>(), 32);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>() % 16, 0);

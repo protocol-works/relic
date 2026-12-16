@@ -68,8 +68,13 @@ pub(in crate::post) const SSAO_BODY_WGSL: &str = concat!(
 struct SsaoUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
     viewport: vec4<f32>,
     params: vec4<f32>,
+    ao_dims: vec4<f32>,
+    temporal: vec4<f32>,
+    prev_depth_proj: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
@@ -122,13 +127,8 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let d_c = load_depth(px);
 
     // The depth the blur weighs this texel by: that of the scene pixel under the texel centre.
-    // When `half_res` is set (`u.params.w > 0.5`), this target is half the scene's size, rounded up.
-    let ao_dims = select(
-        max(vec2<i32>(u.viewport.xy), vec2<i32>(1)),
-        max((vec2<i32>(u.viewport.xy) + vec2<i32>(1)) / 2, vec2<i32>(1)),
-        u.params.w > 0.5,
-    );
-    let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * (vec2<f32>(1.0) / vec2<f32>(ao_dims));
+    let ao_dims = max(u.ao_dims.xy, vec2<f32>(1.0));
+    let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) / ao_dims;
     let blur_px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
     var d_blur = d_c;
     if any(blur_px != px) {
@@ -168,8 +168,11 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     }
     let n = raw_n * inverseSqrt(n_len2);
 
-    // Deterministic per-pixel Interleaved Gradient Noise (IGN) tangent-plane rotation.
-    let ign = fract(52.9829189 * fract(0.06711056 * f32(ao_px.x) + 0.00583715 * f32(ao_px.y)));
+    // Deterministic per-pixel Interleaved Gradient Noise (IGN) tangent-plane rotation
+    // (rotated per frame with Jimenez spatiotemporal offset when temporal accumulation is active).
+    let frame_f = u.temporal.x;
+    let px_t = vec2<f32>(ao_px) + vec2<f32>(5.588238 * frame_f);
+    let ign = fract(52.9829189 * fract(0.06711056 * px_t.x + 0.00583715 * px_t.y));
     let angle = ign * 6.2831853;
     let ca = cos(angle);
     let sa = sin(angle);
@@ -219,8 +222,13 @@ pub(in crate::post) const SSAO_BLUR_BODY_WGSL: &str = concat!(
 struct SsaoUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
     viewport: vec4<f32>,
     params: vec4<f32>,
+    ao_dims: vec4<f32>,
+    temporal: vec4<f32>,
+    prev_depth_proj: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
@@ -287,6 +295,96 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
     return blur_ssao_1d(in.position.xy, vec2<i32>(0, 1), true);
+}
+"#
+);
+
+/// Temporal reprojection + depth-disocclusion rejection pass for classic SSAO.
+pub(in crate::post) const SSAO_TEMPORAL_BODY_WGSL: &str = concat!(
+    ao_depth_pack_wgsl!(),
+    r#"
+struct SsaoUniforms {
+    proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
+    viewport: vec4<f32>,
+    params: vec4<f32>,
+    ao_dims: vec4<f32>,
+    temporal: vec4<f32>,
+    prev_depth_proj: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SsaoUniforms;
+@group(0) @binding(1) var ao_depth_tex: texture_2d<f32>;
+@group(0) @binding(2) var cur_ao_tex: texture_2d<f32>;
+@group(0) @binding(3) var hist_ao_tex: texture_2d<f32>;
+@group(0) @binding(4) var hist_depth_tex: texture_2d<f32>;
+@group(0) @binding(5) var lin_sampler: sampler;
+
+fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let v = u.inv_proj * ndc;
+    return v.xyz / max(v.w, 1e-6);
+}
+
+fn prev_view_z(depth: f32) -> f32 {
+    let vz = depth * u.prev_depth_proj.x + u.prev_depth_proj.y;
+    let vw = depth * u.prev_depth_proj.z + u.prev_depth_proj.w;
+    return vz / max(vw, 1e-6);
+}
+
+@fragment
+fn fs_ssao_temporal(in: FsOut) -> @location(0) vec4<f32> {
+    let ao_dims_i = max(vec2<i32>(textureDimensions(cur_ao_tex)), vec2<i32>(1));
+    let max_ao = ao_dims_i - vec2<i32>(1);
+    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao);
+    let cur_ao = textureLoad(cur_ao_tex, ao_px, 0).r;
+    let d_c = unpack_depth(textureLoad(ao_depth_tex, ao_px, 0));
+
+    if d_c >= 0.99999 || u.temporal.y > 0.5 {
+        return vec4<f32>(cur_ao, 0.0, 0.0, 1.0);
+    }
+
+    let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * u.ao_dims.zw;
+    let p_c = reconstruct_view_pos(c_uv, d_c);
+    let p_prev = (u.cur_to_prev_view * vec4<f32>(p_c, 1.0)).xyz;
+    let prev_clip = u.prev_proj * vec4<f32>(p_prev, 1.0);
+    if prev_clip.w <= 1e-5 {
+        return vec4<f32>(cur_ao, 0.0, 0.0, 1.0);
+    }
+    let prev_ndc = prev_clip.xy / prev_clip.w;
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    if prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 {
+        return vec4<f32>(cur_ao, 0.0, 0.0, 1.0);
+    }
+
+    let prev_px = clamp(vec2<i32>(prev_uv * vec2<f32>(ao_dims_i)), vec2<i32>(0), max_ao);
+    let prev_d = unpack_depth(textureLoad(hist_depth_tex, prev_px, 0));
+    if prev_d >= 0.99999 {
+        return vec4<f32>(cur_ao, 0.0, 0.0, 1.0);
+    }
+    let prev_z = prev_view_z(prev_d);
+    let rel_dz = abs(prev_z - p_prev.z) / max(abs(p_prev.z), 0.1);
+    if rel_dz > 0.06 {
+        return vec4<f32>(cur_ao, 0.0, 0.0, 1.0);
+    }
+
+    // 3x3 neighborhood clamping prevents ghosting from dynamic objects or lighting changes.
+    var min_ao = cur_ao;
+    var max_ao_v = cur_ao;
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            let n_px = clamp(ao_px + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+            let n_ao = textureLoad(cur_ao_tex, n_px, 0).r;
+            min_ao = min(min_ao, n_ao);
+            max_ao_v = max(max_ao_v, n_ao);
+        }
+    }
+    let hist_ao = textureSampleLevel(hist_ao_tex, lin_sampler, prev_uv, 0.0).r;
+    let clamped_hist = clamp(hist_ao, max(min_ao - 0.025, 0.0), min(max_ao_v + 0.025, 1.0));
+    let alpha = clamp(u.temporal.z, 0.05, 1.0);
+    return vec4<f32>(mix(clamped_hist, cur_ao, alpha), 0.0, 0.0, 1.0);
 }
 "#
 );
@@ -470,8 +568,13 @@ fn fs_check(in: FsOut) -> @location(0) vec4<f32> {
 struct SsaoUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
     viewport: vec4<f32>,
     params: vec4<f32>,
+    ao_dims: vec4<f32>,
+    temporal: vec4<f32>,
+    prev_depth_proj: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;

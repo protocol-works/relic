@@ -65,6 +65,7 @@ pub(super) struct SurfaceDetailCache {
     /// Uniforms met in the view being prepared, per detail texture.
     seen: HashMap<Option<u64>, Vec<[u32; 16]>>,
     groups: HashMap<DetailKey, DetailGroup>,
+    generation: u64,
 }
 
 impl SurfaceDetailCache {
@@ -96,9 +97,19 @@ impl SurfaceDetailCache {
 
     /// Drops the bind groups that no bind group in `live` uses any more.
     pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+        let before = self.groups.len();
         let used: std::collections::HashSet<DetailKey> =
             live.keys().filter_map(|key| key.detail).collect();
         self.groups.retain(|key, _| used.contains(key));
+        if self.groups.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic generation incremented whenever a detail bind group is created or evicted.
+    #[inline]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -228,7 +239,9 @@ impl Renderer {
             let resources = self.mesh_shared.resources();
             let detail_texture = self.textures.get(texture);
             let bits = uniform.bits();
+            let mut created_detail_bg = false;
             let group = self.surface_details.groups.entry(key).or_insert_with(|| {
+                created_detail_bg = true;
                 let params = SurfaceDetailParams::new(device, &uniform);
                 let binding = SurfaceDetailBinding {
                     detail: detail_texture,
@@ -246,6 +259,9 @@ impl Renderer {
             if group.held != bits {
                 group.params.set(queue, &uniform);
                 group.held = bits;
+            }
+            if created_detail_bg {
+                self.surface_details.generation = self.surface_details.generation.wrapping_add(1);
             }
         }
         if let Some(lightmap) = lightmap.filter(|l| l.intensity > 0.0)
@@ -296,7 +312,9 @@ impl Renderer {
         let lightmap_params = &self.lightmaps.params;
         let lightmap_off = self.lightmaps.off.as_ref().filter(|_| tex.lightmap_off);
         let defaults = &self.mesh_shared.resources().defaults;
+        let mut created_mat_bg = false;
         let entry = self.material_bgs.entry(tex).or_insert_with(|| {
+            created_mat_bg = true;
             let sampler = tex
                 .maps
                 .iter()
@@ -317,6 +335,9 @@ impl Renderer {
             )
         });
         entry.last_used = frame;
+        if created_mat_bg {
+            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
+        }
         tex
     }
 
