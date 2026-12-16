@@ -39,15 +39,22 @@ pub struct SweepHit {
     pub center_at_hit: Vec3,
 }
 
-/// Outcome of a collide-and-slide [`crate::PhysicsWorld::move_character`] step.
+/// Outcome of a collide-and-slide [`crate::PhysicsWorld::move_character`] or
+/// [`crate::CharacterController::step`] update.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterMoveResult {
-    /// Resolved world-space capsule center position after sliding along obstacles.
+    /// Resolved world-space position (capsule center for [`crate::PhysicsWorld::move_character`],
+    /// feet position for [`crate::CharacterController::step`]).
     pub position: Vec3,
+    /// Smoothed world-space eye position (equal to `position` for low-level
+    /// [`crate::PhysicsWorld::move_character`]).
+    pub eye_position: Vec3,
     /// Whether the character rests on a walkable surface (`ground_normal.y >= max_slope_cos`).
     pub grounded: bool,
     /// Unit world-space normal of the supporting ground (`Vec3::Y` when ungrounded).
     pub ground_normal: Vec3,
+    /// Whether the character stepped up or snapped down across a stair/step during this update.
+    pub stepped: bool,
 }
 
 /// Outcome of a raycast [`crate::PhysicsWorld::sample_vehicle_wheel`] suspension probe.

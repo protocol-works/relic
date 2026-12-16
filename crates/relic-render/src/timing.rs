@@ -206,10 +206,24 @@ pub(crate) struct PassTimer {
 }
 
 impl PassTimer {
-    /// Timestamp writes for a pass named `name`, or `None` outside a timed frame.
+    /// Timestamp writes for a render pass named `name`, or `None` outside a timed frame.
     pub(crate) fn pass(&self, name: &'static str) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         let (begin, end) = self.book.lock().ok()?.push(name)?;
         Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(end),
+        })
+    }
+
+    /// Timestamp writes for a compute pass named `name`, or `None` outside a timed frame.
+    #[cfg(feature = "compute")]
+    pub(crate) fn compute_pass(
+        &self,
+        name: &'static str,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let (begin, end) = self.book.lock().ok()?.push(name)?;
+        Some(wgpu::ComputePassTimestampWrites {
             query_set: &self.query_set,
             beginning_of_pass_write_index: Some(begin),
             end_of_pass_write_index: Some(end),
@@ -224,6 +238,16 @@ pub(crate) fn pass_writes<'a>(
     name: &'static str,
 ) -> Option<wgpu::RenderPassTimestampWrites<'a>> {
     timer?.pass(name)
+}
+
+/// [`PassTimer::compute_pass`] through an optional timer: `None` while timings are off.
+#[cfg(feature = "compute")]
+#[inline]
+pub(crate) fn compute_pass_writes<'a>(
+    timer: Option<&'a PassTimer>,
+    name: &'static str,
+) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
+    timer?.compute_pass(name)
 }
 
 const MAP_PENDING: u8 = 0;

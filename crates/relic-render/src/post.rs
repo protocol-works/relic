@@ -38,6 +38,7 @@ mod introspect;
 mod outline;
 mod outline_mask;
 mod pass_timer;
+mod radiance_cascades;
 mod shaders;
 mod shafts;
 mod shafts_wgsl;
@@ -58,7 +59,8 @@ mod warm;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use config::{
-    BloomConfig, FroxelFogConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping,
+    BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
+    PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
 };
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
@@ -74,6 +76,8 @@ pub use shafts::{
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub use ssr_surface::SsrSurfacePipeline;
+#[cfg(feature = "compute")]
+pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
 pub(crate) use taa_velocity::TaaPrevInstance;
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};

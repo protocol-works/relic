@@ -100,7 +100,12 @@ macro_rules! kept_by_value {
     )*};
 }
 
-kept_by_value!(SpriteEntry, ReflectorEntry, WaterEntry);
+kept_by_value!(
+    SpriteEntry,
+    ReflectorEntry,
+    WaterEntry,
+    relic_core::DecalEntry
+);
 
 impl Kept for RibbonCurve {
     fn same(&self, other: &Self) -> bool {
@@ -195,6 +200,7 @@ pub(super) struct ContentWatch {
     sprites: Vec<SpriteEntry>,
     reflectors: Vec<ReflectorEntry>,
     waters: Vec<WaterEntry>,
+    decals: Vec<relic_core::DecalEntry>,
     ribbons: Vec<RibbonCurve>,
     lines: Vec<LineEntry>,
     points: Vec<PointsEntry>,
@@ -220,6 +226,7 @@ impl ContentWatch {
         changed |= sync_entries(&mut self.sprites, scene.sprites());
         changed |= sync_entries(&mut self.reflectors, scene.reflectors());
         changed |= sync_entries(&mut self.waters, scene.waters());
+        changed |= sync_entries(&mut self.decals, scene.decals());
         changed |= sync_entries(&mut self.ribbons, scene.ribbons());
         changed |= sync_keys(
             &mut self.lines,
@@ -298,6 +305,7 @@ fn placements(scene: &Scene) -> impl Iterator<Item = (NodeId, Mat4, bool)> + '_ 
         .chain(scene.batched_meshes().iter().map(|e| e.node))
         .chain(scene.reflectors().iter().map(|e| e.node))
         .chain(scene.waters().iter().map(|e| e.node))
+        .chain(scene.decals().iter().map(|e| e.node))
         .map(move |node| (node, graph.world_matrix(node), graph.world_visible(node)))
 }
 

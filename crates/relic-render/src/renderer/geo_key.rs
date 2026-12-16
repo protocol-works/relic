@@ -12,7 +12,7 @@ const SPHERE_SLICES: u32 = 68;
 
 /// Instancing bucket: meshes with equal keys share one [`crate::InstancedMeshPass`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum GeoKey {
+pub(crate) enum GeoKey {
     Box,
     Sphere,
     Plane,

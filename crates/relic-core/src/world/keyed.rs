@@ -184,6 +184,7 @@ impl Scene {
         let _ = self.remove_outlined_node(id);
         self.offscreen.reflectors.retain(|r| r.node != id);
         self.offscreen.waters.retain(|w| w.node != id);
+        self.decals.retain(|d| d.node != id);
         if let Some(key) = self.take_node_key(id)
             && self.key_to_node.get(&key) == Some(&id)
         {
@@ -217,6 +218,7 @@ impl Scene {
         self.lines.clear();
         self.points.clear();
         self.ribbons.clear();
+        self.decals.clear();
         self.extra_directional_lights.clear();
         self.point_lights.clear();
         self.spot_lights.clear();

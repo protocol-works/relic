@@ -91,6 +91,7 @@ impl Renderer {
         self.shadow_atlas.release_atlas();
         self.transmission_grab = None;
         self.offscreen.release(&mut self.textures);
+        self.release_gpu_cull_transient_targets();
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.

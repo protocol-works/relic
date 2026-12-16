@@ -50,9 +50,13 @@
 
 #[cfg(feature = "compute")]
 mod gpu_sort;
+mod oit;
 #[cfg(test)]
 mod tests;
 mod wgsl;
+
+pub use oit::SplatOitTargets;
+pub use relic_core::SplatTransparencyMode;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3};
@@ -90,6 +94,9 @@ pub enum SplatSort {
     Cpu,
     /// A GPU sort was recorded into the encoder.
     Gpu,
+    /// Order-independent transparency ([`SplatTransparencyMode::WeightedOit`] or
+    /// [`SplatTransparencyMode::Hybrid`]) is active, so sorting was skipped completely.
+    Skipped,
 }
 
 /// Uniform block for [`SplatPass`] (160 bytes, 16-byte aligned).
@@ -102,7 +109,8 @@ pub struct SplatUniforms {
     pub proj: [[f32; 4]; 4],
     /// `x`, `y` = viewport size in pixels.
     pub viewport: [f32; 4],
-    /// `x` = data texture width in texels, `y` = splat count.
+    /// `x` = data texture width in texels, `y` = splat count, `z` = transparency mode
+    /// (`0` = sorted, `1` = weighted OIT, `2` = hybrid OIT).
     pub dims: [u32; 4],
 }
 
@@ -117,11 +125,35 @@ impl SplatUniforms {
         data_width: u32,
         count: u32,
     ) -> Self {
+        Self::with_transparency_mode(
+            view_model,
+            proj,
+            viewport,
+            data_width,
+            count,
+            SplatTransparencyMode::Sorted,
+        )
+    }
+
+    /// Uniforms with an explicit [`SplatTransparencyMode`].
+    pub fn with_transparency_mode(
+        view_model: &Mat4,
+        proj: &Mat4,
+        viewport: [f32; 2],
+        data_width: u32,
+        count: u32,
+        mode: SplatTransparencyMode,
+    ) -> Self {
+        let mode_id = match mode {
+            SplatTransparencyMode::Sorted => 0,
+            SplatTransparencyMode::WeightedOit => 1,
+            SplatTransparencyMode::Hybrid => 2,
+        };
         Self {
             view_model: view_model.to_cols_array_2d(),
             proj: proj.to_cols_array_2d(),
             viewport: [viewport[0].max(1.0), viewport[1].max(1.0), 0.0, 0.0],
-            dims: [data_width.max(1), count, 0, 0],
+            dims: [data_width.max(1), count, mode_id, 0],
         }
     }
 }
@@ -253,6 +285,7 @@ pub struct SplatMesh {
     bounds: Option<Aabb>,
     transform: Mat4,
     sort_mode: SplatSortMode,
+    transparency_mode: SplatTransparencyMode,
     sorter: SplatDepthSorter,
     /// Bits of what the current order was built for: the depth row, and for a GPU sort the
     /// projection's depth terms.
@@ -321,15 +354,42 @@ impl SplatMesh {
         self.set_sort_mode(mode);
         self
     }
+
+    /// How overlapping splats are composited.
+    pub fn transparency_mode(&self) -> SplatTransparencyMode {
+        self.transparency_mode
+    }
+
+    /// Selects sorted alpha blending or order-independent transparency.
+    ///
+    /// Switching back to [`SplatTransparencyMode::Sorted`] invalidates the cached sort order so
+    /// the next [`SplatPass::prepare`] sorts for the current camera.
+    pub fn set_transparency_mode(&mut self, mode: SplatTransparencyMode) {
+        if self.transparency_mode != mode {
+            self.transparency_mode = mode;
+            if mode == SplatTransparencyMode::Sorted {
+                self.sorted_for = None;
+            }
+        }
+    }
+
+    /// Builder form of [`Self::set_transparency_mode`].
+    #[must_use]
+    pub fn with_transparency_mode(mut self, mode: SplatTransparencyMode) -> Self {
+        self.set_transparency_mode(mode);
+        self
+    }
 }
 
 /// Instanced elliptical Gaussian splat pass.
 ///
 /// One pass serves any number of [`SplatMesh`]es. Each mesh is sorted on its own, so two meshes
-/// that interpenetrate blend in draw-call order where they overlap.
+/// that interpenetrate blend in draw-call order where they overlap — or draw them together with
+/// [`Self::encode_oit_to_target`] / [`Self::encode_oit_accum`] for order-independent compositing.
 #[derive(Debug)]
 pub struct SplatPass {
     pipeline: wgpu::RenderPipeline,
+    oit: oit::OitPipelines,
     quad_buf: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
     max_texture_dimension: u32,
@@ -347,7 +407,7 @@ impl SplatPass {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-splat-bgl"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX),
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX,
@@ -411,8 +471,11 @@ impl SplatPass {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let oit = oit::OitPipelines::new(device, &shader, &layout, formats);
+
         Self {
             pipeline,
+            oit,
             quad_buf,
             bind_group_layout,
             max_texture_dimension: device.limits().max_texture_dimension_2d,
@@ -537,6 +600,7 @@ impl SplatPass {
             bounds: cloud.aabb(),
             transform: Mat4::IDENTITY,
             sort_mode: SplatSortMode::default(),
+            transparency_mode: cloud.transparency_mode(),
             sorter: SplatDepthSorter::new(),
             sorted_for: None,
             prepared: false,
@@ -570,17 +634,21 @@ impl SplatPass {
         viewport: [f32; 2],
     ) -> SplatSort {
         let view_model = camera.view_matrix() * mesh.transform;
-        let uniforms = SplatUniforms::new(
+        let uniforms = SplatUniforms::with_transparency_mode(
             &view_model,
             &camera.proj_matrix(),
             viewport,
             mesh.data_width,
             mesh.count,
+            mesh.transparency_mode,
         );
         queue.write_buffer(&mesh.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         mesh.prepared = true;
         if mesh.count == 0 {
             return SplatSort::Unchanged;
+        }
+        if mesh.transparency_mode != SplatTransparencyMode::Sorted {
+            return SplatSort::Skipped;
         }
 
         // View depth is the dot product of row 2 of `view * model` with (center, 1). Its first

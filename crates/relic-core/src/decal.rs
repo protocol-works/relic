@@ -3,9 +3,12 @@
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 
+use crate::color::{hex_rgb, srgb_to_linear};
 use crate::cull::transform_aabb;
 use crate::geometry::{Geometry, MeshData, Vertex};
 use crate::raycast::Aabb;
+use crate::scene::{NodeId, Transform};
+use crate::texture::TextureId;
 
 /// Default outward normal offset (`0.003` world units) preventing decal z-fighting.
 pub const DEFAULT_DECAL_NORMAL_OFFSET: f32 = 0.003;
@@ -118,6 +121,210 @@ impl DecalProjector {
 /// Three.js-style surface-projected decal geometry builder (`THREE.DecalGeometry` analogue).
 #[derive(Clone, Copy, Debug)]
 pub struct DecalGeometry;
+
+/// Screen-space projected decal volume (`[-0.5, 0.5]^3` in local space) rendered over opaque
+/// scene geometry by `relic-render`'s `DecalPass`.
+///
+/// The node's world transform defines the oriented projection box: `scale` sets `(width, height,
+/// depth)`, `rotation` orients local `+Z` outward along the target surface normal, and
+/// `position` centers the box. Projected UVs map local `x ∈ [-0.5, 0.5]` to `u ∈ [0, 1]` and
+/// local `y ∈ [-0.5, 0.5]` to `v ∈ [1, 0]` (top-down image orientation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decal {
+    /// Human-readable scene-graph node name.
+    pub name: String,
+    /// Local transform defining the `[-0.5, 0.5]^3` projection box.
+    pub transform: Transform,
+    /// Albedo + alpha texture projected across the decal volume.
+    pub albedo_map: TextureId,
+    /// **Linear** RGB color multiplier applied to `albedo_map` (default `[1.0, 1.0, 1.0]`).
+    pub color: [f32; 3],
+    /// Overall decal opacity in `0.0..=1.0` (default `1.0`).
+    pub opacity: f32,
+    /// Optional surface roughness hint in `0.0..=1.0` (default `None`).
+    pub roughness: Option<f32>,
+    /// Wetness darkening / sheen factor in `0.0..=1.0` (default `0.0`).
+    pub wetness: f32,
+    /// Grazing-angle normal fade strength in `0.0..=1.0` (default `0.35`; `0.0` disables angle
+    /// fade, higher values fade out more aggressively as the surface normal diverges from the
+    /// decal's local `±Z` axis).
+    pub normal_fade: f32,
+    /// Initial scene-graph visibility of the decal node (default `true`).
+    pub visible: bool,
+}
+
+impl Default for Decal {
+    fn default() -> Self {
+        Self {
+            name: String::from("decal"),
+            transform: Transform::IDENTITY,
+            albedo_map: TextureId::from_raw(0),
+            color: [1.0, 1.0, 1.0],
+            opacity: 1.0,
+            roughness: None,
+            wetness: 0.0,
+            normal_fade: 0.35,
+            visible: true,
+        }
+    }
+}
+
+impl Decal {
+    /// Creates a new projected decal using `albedo_map` with unit box transform and full opacity.
+    pub fn new(albedo_map: TextureId) -> Self {
+        Self {
+            albedo_map,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the scene-graph node name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Sets the projection box transform.
+    #[inline]
+    #[must_use]
+    pub const fn with_transform(mut self, transform: Transform) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    /// Sets the projection box center position.
+    #[inline]
+    #[must_use]
+    pub const fn with_position(mut self, position: Vec3) -> Self {
+        self.transform.position = position;
+        self
+    }
+
+    /// Sets the projection box center position from `(x, y, z)`.
+    #[inline]
+    #[must_use]
+    pub const fn with_xyz(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.transform.position = Vec3::new(x, y, z);
+        self
+    }
+
+    /// Sets the projection box orientation quaternion.
+    #[inline]
+    #[must_use]
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.transform.rotation = rotation.normalize();
+        self
+    }
+
+    /// Sets the projection box scale (full `(width, height, depth)` of the `[-0.5, 0.5]^3` box).
+    #[inline]
+    #[must_use]
+    pub const fn with_scale(mut self, scale: Vec3) -> Self {
+        self.transform.scale = scale;
+        self
+    }
+
+    /// Sets the projection box full `(width, height, depth)` dimensions.
+    #[inline]
+    #[must_use]
+    pub fn with_size(mut self, width: f32, height: f32, depth: f32) -> Self {
+        self.transform.scale = Vec3::new(width.abs(), height.abs(), depth.abs());
+        self
+    }
+
+    /// Sets the projected albedo + alpha texture.
+    #[inline]
+    #[must_use]
+    pub const fn with_albedo_map(mut self, albedo_map: TextureId) -> Self {
+        self.albedo_map = albedo_map;
+        self
+    }
+
+    /// Sets the **linear** RGB tint multiplier.
+    #[inline]
+    #[must_use]
+    pub const fn with_color(mut self, color: [f32; 3]) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Sets the tint multiplier from an sRGB `0xRRGGBB` hex literal (decoded to linear RGB).
+    #[inline]
+    #[must_use]
+    pub fn with_color_hex(mut self, hex_srgb: u32) -> Self {
+        self.color = srgb_to_linear(hex_rgb(hex_srgb));
+        self
+    }
+
+    /// Sets overall opacity in `0.0..=1.0`.
+    #[inline]
+    #[must_use]
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        if opacity.is_finite() {
+            self.opacity = opacity.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Sets an optional surface roughness hint in `0.0..=1.0`.
+    #[inline]
+    #[must_use]
+    pub fn with_roughness(mut self, roughness: f32) -> Self {
+        if roughness.is_finite() {
+            self.roughness = Some(roughness.clamp(0.0, 1.0));
+        }
+        self
+    }
+
+    /// Sets wetness darkening / sheen factor in `0.0..=1.0`.
+    #[inline]
+    #[must_use]
+    pub fn with_wetness(mut self, wetness: f32) -> Self {
+        if wetness.is_finite() {
+            self.wetness = wetness.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Sets grazing-angle normal fade strength in `0.0..=1.0`.
+    #[inline]
+    #[must_use]
+    pub fn with_normal_fade(mut self, normal_fade: f32) -> Self {
+        if normal_fade.is_finite() {
+            self.normal_fade = normal_fade.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Sets initial scene-graph visibility of the decal node.
+    #[inline]
+    #[must_use]
+    pub const fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+}
+
+/// Stored scene entry for a projected [`Decal`] attached to a [`SceneGraph`](crate::SceneGraph)
+/// node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalEntry {
+    /// Scene-graph node owning this decal's world transform and visibility.
+    pub node: NodeId,
+    /// Projected albedo + alpha texture.
+    pub albedo_map: TextureId,
+    /// **Linear** RGB tint multiplier.
+    pub color: [f32; 3],
+    /// Overall decal opacity in `0.0..=1.0`.
+    pub opacity: f32,
+    /// Optional surface roughness hint in `0.0..=1.0`.
+    pub roughness: Option<f32>,
+    /// Wetness darkening / sheen factor in `0.0..=1.0`.
+    pub wetness: f32,
+    /// Grazing-angle normal fade strength in `0.0..=1.0`.
+    pub normal_fade: f32,
+}
 
 impl DecalGeometry {
     /// Projects `projector` onto `target` transformed by `target_world`, returning a world-space

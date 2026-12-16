@@ -385,6 +385,32 @@ impl OffscreenTarget {
         }))
     }
 
+    /// Begins a continuation fragment-free depth pre-pass loading the already-populated depth
+    /// attachment (`LoadOp::Load`) and storing updated depth (`StoreOp::Store`), used to stamp
+    /// late-phase disoccluded indirect draws after Hi-Z pyramid construction.
+    #[cfg(feature = "compute")]
+    pub(crate) fn begin_depth_prepass_load<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> Option<wgpu::RenderPass<'e>> {
+        let (_, view) = self.depth.as_ref()?;
+        Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-depth-prepass-late"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }))
+    }
+
     /// Begins the main color pass after [`Self::begin_depth_prepass`], clearing color to `clear`
     /// while loading the already-populated depth attachment (`LoadOp::Load`).
     pub(crate) fn begin_after_depth_prepass<'e>(

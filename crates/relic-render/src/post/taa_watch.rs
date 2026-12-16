@@ -13,17 +13,18 @@ use relic_core::{
 
 use super::{
     BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
-    SsaoConfig, SsrConfig, TaaConfig,
+    RadianceCascadesConfig, SsaoConfig, SsrConfig, TaaConfig,
 };
 
 /// The settings of the post stages whose output the resolve accumulates: ambient occlusion,
-/// contact shadows, screen-space reflections, light shafts and depth of field run before it,
-/// and TAA's own. Bloom, tone mapping, exposure, the outline, FXAA, SMAA, film grain and the
-/// vignette run after it on the resolved image and are left out.
+/// contact shadows, Radiance Cascades, screen-space reflections, light shafts and depth of field
+/// run before it, and TAA's own. Bloom, tone mapping, exposure, the outline, FXAA, SMAA, film
+/// grain and the vignette run after it on the resolved image and are left out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct UpstreamConfig {
     ssao: SsaoConfig,
     contact_shadows: ContactShadowConfig,
+    radiance_cascades: Option<RadianceCascadesConfig>,
     ssr: SsrConfig,
     light_shafts: LightShaftConfig,
     froxel_fog: Option<FroxelFogConfig>,
@@ -50,10 +51,12 @@ impl UpstreamConfig {
             film_grain: _,
             vignette: _,
             froxel_fog,
+            radiance_cascades,
         } = *config;
         Self {
             ssao,
             contact_shadows,
+            radiance_cascades,
             ssr,
             light_shafts,
             froxel_fog,

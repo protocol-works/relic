@@ -53,6 +53,7 @@
 pub mod body;
 mod broadphase;
 pub mod bvh;
+pub mod character;
 pub mod collide;
 pub mod controls;
 pub mod joints;
@@ -64,6 +65,7 @@ pub mod world;
 
 pub use body::{BodyType, ColliderMaterial, PhysicsShape, RigidBody, RigidBodyId};
 pub use bvh::{CachedTriangle, TriBvhNode, TriMeshBvh};
+pub use character::{CharacterController, CharacterControllerConfig, CharacterMoveInput};
 pub use collide::{
     ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, ManifoldPoints, closest_point_on_triangle,
     closest_points_segment_segment, collide_bodies, collide_shapes,

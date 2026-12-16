@@ -287,6 +287,26 @@ impl Renderer {
         for draw in &self.opaque_draws {
             if let Some(batch) = self.batches.get(&draw.key) {
                 let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
+                #[cfg(feature = "compute")]
+                if draw.gpu_indirect {
+                    if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                        let late_buf = cull_batch
+                            .two_phase_this_frame
+                            .then_some(cull_batch.late_instance_buf.as_ref())
+                            .flatten();
+                        surface_pipe.draw_instanced_material_indirect(
+                            &mut pass,
+                            &batch.pass,
+                            material_bg,
+                            &cull_batch.early_instance_buf,
+                            late_buf,
+                            &cull_batch.indirect_args_buf,
+                            crate::compute::cull::EARLY_INDIRECT_OFFSET,
+                            crate::compute::cull::LATE_INDIRECT_OFFSET,
+                        );
+                    }
+                    continue;
+                }
                 surface_pipe.draw_instanced_material(
                     &mut pass,
                     &batch.pass,

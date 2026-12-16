@@ -14,6 +14,8 @@ use super::contact::OcclusionStage;
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
 use super::froxel::{FroxelStage, supports_froxel_compute};
+#[cfg(feature = "compute")]
+use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
 use super::shafts::{LightShaftSources, ShaftStage};
 use super::smaa::SmaaStage;
 use super::ssr::SsrStage;
@@ -28,11 +30,15 @@ const SHAFT_BIT: u8 = 1 << 3;
 const TAA_BIT: u8 = 1 << 4;
 #[cfg(feature = "compute")]
 const FROXEL_BIT: u8 = 1 << 5;
+#[cfg(feature = "compute")]
+const RADIANCE_CASCADES_BIT: u8 = 1 << 6;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
 pub(super) struct LazyStages {
     pub(super) occlusion: Option<Box<OcclusionStage>>,
+    #[cfg(feature = "compute")]
+    pub(super) radiance_cascades: Option<Box<RadianceCascadesStage>>,
     pub(super) ssr: Option<Box<SsrStage>>,
     pub(super) shafts: Option<Box<ShaftStage>>,
     #[cfg(feature = "compute")]
@@ -62,6 +68,10 @@ impl LazyStages {
     /// Frees every screen-sized lazy target after the HDR scene target was reallocated.
     pub(super) fn invalidate(&mut self) {
         if let Some(stage) = &mut self.occlusion {
+            stage.release();
+        }
+        #[cfg(feature = "compute")]
+        if let Some(stage) = &mut self.radiance_cascades {
             stage.release();
         }
         if let Some(stage) = &mut self.ssr {
@@ -101,7 +111,11 @@ impl LazyStages {
         let froxel = self.froxel.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "compute"))]
         let froxel = 0;
-        base + froxel
+        #[cfg(feature = "compute")]
+        let rc = self.radiance_cascades.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "compute"))]
+        let rc = 0;
+        base + froxel + rc
     }
 }
 
@@ -149,10 +163,25 @@ impl EffectComposer {
         }
     }
 
+    /// Returns `true` when screen-space Radiance Cascades GI is configured, active, and supported
+    /// on this build and device (`--features compute` + compute-capable limits).
+    pub(super) fn radiance_cascades_active(&self) -> bool {
+        #[cfg(feature = "compute")]
+        {
+            self.config.radiance_cascades.is_some_and(|c| c.active())
+                && supports_radiance_cascades_compute(&self.device)
+        }
+        #[cfg(not(feature = "compute"))]
+        {
+            false
+        }
+    }
+
     /// Returns `true` when an enabled stage reads the scene depth buffer after the scene pass, so
     /// the renderer must store depth instead of discarding it.
     pub fn needs_scene_depth(&self) -> bool {
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
+            || self.radiance_cascades_active()
             || self.config.ssr.active()
             || self.config.light_shafts.active()
             || self.froxel_fog_active()
@@ -231,6 +260,22 @@ impl EffectComposer {
         }
     }
 
+    /// Returns `true` if the screen-space Radiance Cascades pyramid, cascade ping-pong, SH probe,
+    /// and composite targets are allocated.
+    pub fn has_radiance_cascades_attachments(&self) -> bool {
+        #[cfg(feature = "compute")]
+        {
+            self.lazy
+                .radiance_cascades
+                .as_ref()
+                .is_some_and(|s| s.has_attachments())
+        }
+        #[cfg(not(feature = "compute"))]
+        {
+            false
+        }
+    }
+
     /// Returns `true` if the depth-of-field targets are allocated.
     pub fn has_bokeh_attachments(&self) -> bool {
         self.lazy
@@ -258,7 +303,11 @@ impl EffectComposer {
         let froxel = self.lazy.froxel.is_some();
         #[cfg(not(feature = "compute"))]
         let froxel = false;
-        base || froxel
+        #[cfg(feature = "compute")]
+        let rc = self.lazy.radiance_cascades.is_some();
+        #[cfg(not(feature = "compute"))]
+        let rc = false;
+        base || froxel || rc
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -266,7 +315,9 @@ impl EffectComposer {
         let cfg = self.config;
         let ssao = cfg.ssao.active();
         let froxel_active = self.froxel_fog_active();
-        let hdr_reader = cfg.ssr.active()
+        let rc_active = self.radiance_cascades_active();
+        let hdr_reader = rc_active
+            || cfg.ssr.active()
             || cfg.light_shafts.active()
             || froxel_active
             || cfg.bokeh.active()
@@ -275,6 +326,11 @@ impl EffectComposer {
         if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
         {
+            chain_freed |= stage.has_attachments();
+            stage.release();
+        }
+        #[cfg(feature = "compute")]
+        if !rc_active && let Some(stage) = &mut self.lazy.radiance_cascades {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
@@ -339,16 +395,22 @@ impl EffectComposer {
             });
         let shafts = shaft_sources.is_some();
         let froxel = self.froxel_fog_active();
+        let rc = self.radiance_cascades_active();
         let bokeh = cfg.bokeh.active();
         let taa = cfg.taa.enabled;
         // Ambient occlusion is folded into the HDR color before a stage that reads it, so it is
-        // reflected, defocused and accumulated together with the surfaces it darkens.
-        let occlusion = contact || (run_ssao && (ssr || shafts || froxel || bokeh || taa));
+        // bounced, reflected, defocused and accumulated together with the surfaces it darkens.
+        let occlusion = contact || (run_ssao && (rc || ssr || shafts || froxel || bokeh || taa));
         #[cfg(feature = "compute")]
         let froxel_bit = u8::from(froxel) * FROXEL_BIT;
         #[cfg(not(feature = "compute"))]
         let froxel_bit = 0;
+        #[cfg(feature = "compute")]
+        let rc_bit = u8::from(rc) * RADIANCE_CASCADES_BIT;
+        #[cfg(not(feature = "compute"))]
+        let rc_bit = 0;
         let mask = (u8::from(occlusion) * OCCLUSION_BIT)
+            | rc_bit
             | (u8::from(ssr) * SSR_BIT)
             | (u8::from(shafts) * SHAFT_BIT)
             | froxel_bit
@@ -356,6 +418,10 @@ impl EffectComposer {
             | (u8::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
+            stage.release();
+        }
+        #[cfg(feature = "compute")]
+        if !rc && let Some(stage) = &mut self.lazy.radiance_cascades {
             stage.release();
         }
         if !ssr && let Some(stage) = &mut self.lazy.ssr {
@@ -423,6 +489,14 @@ impl EffectComposer {
                 .occlusion
                 .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
                 .prepare(&cx, &color, ao, ao_norm);
+        }
+        #[cfg(feature = "compute")]
+        if rc && let Some(rc_cfg) = &cfg.radiance_cascades {
+            color = self
+                .lazy
+                .radiance_cascades
+                .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
+                .prepare(&cx, &color, rc_cfg);
         }
         if ssr
             && let Some(stage) = &mut self.lazy.ssr
@@ -517,6 +591,15 @@ impl EffectComposer {
                 self.lazy.ao_folded,
                 &self.config.ssao,
             );
+        }
+        #[cfg(feature = "compute")]
+        if mask & RADIANCE_CASCADES_BIT != 0
+            && let (Some(stage), Some(cfg)) = (
+                &mut self.lazy.radiance_cascades,
+                &self.config.radiance_cascades,
+            )
+        {
+            stage.encode(&cx, encoder, cfg);
         }
         if mask & SSR_BIT != 0
             && let Some(stage) = &self.lazy.ssr

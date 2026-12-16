@@ -15,6 +15,8 @@ use relic_core::{
 
 mod compressed;
 mod mipgen;
+#[cfg(feature = "compute")]
+mod spd;
 mod surface_detail;
 
 pub use compressed::{
@@ -239,6 +241,10 @@ impl GpuTexture2D {
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         if mip_level_count > 1 {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+            #[cfg(feature = "compute")]
+            if !desc.srgb && spd::supports_spd(device) {
+                usage |= wgpu::TextureUsages::STORAGE_BINDING;
+            }
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: desc.label,

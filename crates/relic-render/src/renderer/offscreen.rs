@@ -327,10 +327,16 @@ impl Renderer {
     }
 
     /// Draws every offscreen view of `scene` that is due, ahead of the main view from `camera`.
+    ///
+    /// When `frame_encoder` is provided, offscreen passes that do not alias `self`'s uniform or
+    /// instance buffers (such as nested-scene [`RenderTarget`]s when no subsequent mid-frame
+    /// submit reads them) record directly into `frame_encoder` to avoid extra `queue.submit`
+    /// flushes.
     pub(super) fn render_offscreen_views(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        frame_encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
     ) {
@@ -348,7 +354,17 @@ impl Renderer {
             return;
         }
         let frame = self.frame + 1;
-        self.render_targets(device, queue, scene, frame);
+        // Nested-scene render targets can share the frame's command encoder only when no later
+        // mid-frame submit (probes, mirrors, or water reflections) could sample them first.
+        let targets_can_share = scene.cube_cameras().next().is_none()
+            && scene.reflectors().is_empty()
+            && scene.waters().is_empty();
+        let target_encoder = if targets_can_share {
+            frame_encoder
+        } else {
+            None
+        };
+        self.render_targets(device, queue, target_encoder, scene, frame);
         self.render_probes(device, queue, scene, frame);
         self.render_mirrors(device, queue, scene, camera, frame);
         self.render_water_reflections(device, queue, scene, camera, frame);
@@ -372,7 +388,7 @@ impl Renderer {
         pass: ViewPass,
         hide_target: Option<u64>,
         linear: bool,
-        after: impl FnOnce(&mut wgpu::CommandEncoder),
+        after: impl FnOnce(&Self, &mut wgpu::CommandEncoder),
     ) {
         let saved = (
             self.viewport,
@@ -398,7 +414,7 @@ impl Renderer {
             |_| false,
             |_, _| {},
         );
-        after(&mut encoder);
+        after(self, &mut encoder);
         queue.submit([encoder.finish()]);
 
         self.textures.hide_target(None);
@@ -417,6 +433,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mut frame_encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         frame: u64,
     ) {
@@ -503,7 +520,7 @@ impl Renderer {
                             ViewPass::default(),
                             Some(slot.key),
                             false,
-                            |_| {},
+                            |_, _| {},
                         );
                     }
                     Some(other) => {
@@ -514,16 +531,27 @@ impl Renderer {
                             renderer
                         });
                         nested.set_hdr_output(self.hdr_output);
-                        let mut encoder = view_encoder(device);
-                        nested.encode_into(
-                            device,
-                            queue,
-                            &mut encoder,
-                            other,
-                            &camera,
-                            &slot.target,
-                        );
-                        queue.submit([encoder.finish()]);
+                        if let Some(encoder) = frame_encoder.as_deref_mut() {
+                            nested.encode_into(
+                                device,
+                                queue,
+                                encoder,
+                                other,
+                                &camera,
+                                &slot.target,
+                            );
+                        } else {
+                            let mut encoder = view_encoder(device);
+                            nested.encode_into(
+                                device,
+                                queue,
+                                &mut encoder,
+                                other,
+                                &camera,
+                                &slot.target,
+                            );
+                            queue.submit([encoder.finish()]);
+                        }
                         self.offscreen.count(nested.stats());
                     }
                 }
@@ -622,16 +650,18 @@ impl Renderer {
                         },
                         None,
                         true,
-                        |encoder| {
+                        |renderer, encoder| {
                             probe.encode_face_copy(encoder, face_target.resolve_texture(), face);
+                            // Fold IBL convolution into the final face's encoder to eliminate an
+                            // extra mid-frame queue.submit while preserving GPU ordering before
+                            // any subsequent mirror/water/main pass.
+                            if face == 5
+                                && let Some(baker) = &renderer.offscreen.probe_baker
+                            {
+                                probe.encode_bake(encoder, renderer.ibl_cache(), baker);
+                            }
                         },
                     );
-                }
-                if let Some(baker) = &self.offscreen.probe_baker {
-                    let mut encoder = view_encoder(device);
-                    slot.probe
-                        .encode_bake(&mut encoder, self.ibl_cache(), baker);
-                    queue.submit([encoder.finish()]);
                 }
                 slot.since = Some(0);
                 slot.state = Some(*cube);
@@ -723,7 +753,7 @@ impl Renderer {
                 },
                 None,
                 false,
-                |encoder| {
+                |_, encoder| {
                     if let Some(pyramid) = pyramid {
                         pyramid.capture_target(device, queue, encoder, target);
                     }

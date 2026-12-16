@@ -28,15 +28,13 @@ use crate::texture::{DefaultTextures, GpuFilterMode, GpuTexture2D};
 /// and [`crate::SkinnedMeshPass`].
 pub const MAX_LIGHTS: usize = 128;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct GpuVertex {
-    pub(crate) pos: [f32; 3],
-    pub(crate) normal: [f32; 3],
-    pub(crate) uv: [f32; 2],
-}
+mod vertex;
+pub use vertex::{F16_MAX, decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16};
+pub(crate) use vertex::{GpuVertex, VERTEX_ATTRS};
 
+mod indirect;
 mod light;
+use indirect::instance_buffer_usages;
 pub use light::{GpuLight, GpuSpotGobo, MAX_SPOT_GOBOS};
 pub(crate) use light::{SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING};
 
@@ -738,8 +736,6 @@ pub(crate) use shared::{
     ActiveMeshDrawState, MeshDrawEncoder, SharedLitScene, SharedMeshPipelines, SharedMeshResources,
 };
 
-pub(crate) const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
 /// Second vertex stream of the lit mesh pipelines: one lightmap UV per vertex.
 pub(crate) const LIGHTMAP_UV_ATTRS: [wgpu::VertexAttribute; 1] =
     wgpu::vertex_attr_array![15 => Float32x2];
@@ -848,11 +844,7 @@ impl InstancedMeshPass {
         } else {
             mesh.vertices
                 .iter()
-                .map(|v| GpuVertex {
-                    pos: v.pos,
-                    normal: v.normal,
-                    uv: v.uv,
-                })
+                .map(GpuVertex::from_mesh_vertex)
                 .collect()
         };
         let indices: &[u16] = if mesh.indices.is_empty() {
@@ -876,7 +868,7 @@ impl InstancedMeshPass {
         let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-mesh-instances"),
             size: (capacity * std::mem::size_of::<InstanceData>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: instance_buffer_usages(device),
             mapped_at_creation: false,
         });
 
@@ -977,11 +969,7 @@ impl InstancedMeshPass {
         } else {
             mesh.vertices
                 .iter()
-                .map(|v| GpuVertex {
-                    pos: v.pos,
-                    normal: v.normal,
-                    uv: v.uv,
-                })
+                .map(GpuVertex::from_mesh_vertex)
                 .collect()
         };
         if gpu_verts.len() <= self.vertex_capacity && mesh.indices.len() as u32 == self.index_count
@@ -1040,7 +1028,7 @@ impl InstancedMeshPass {
         self.instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-mesh-instances"),
             size: (new_cap * std::mem::size_of::<InstanceData>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: instance_buffer_usages(device),
             mapped_at_creation: false,
         });
         self.capacity = new_cap;

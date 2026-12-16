@@ -114,7 +114,8 @@ The frame then records four phases:
    or half resolution, with optional multi-bounce coloring or Visibility-Bitmask SSGI via
    `SsaoConfig::with_vbgi`), bloom, exposure and tone mapping (ACES, AgX, PBR Neutral or Reinhard),
    FXAA, and selection outlines for `Scene::outlined_nodes`. Opt-in stages allocate nothing until
-   enabled: contact shadows, energy-conserving screen-space reflections, sky-masked light shafts,
+   enabled: contact shadows, screen-space Radiance Cascades dynamic GI (`RadianceCascadesConfig`,
+   behind `compute`), energy-conserving screen-space reflections, sky-masked light shafts,
    compute froxel volumetric fog (`FroxelFogConfig`, behind `compute`), and depth of field rewrite
    the HDR color between SSAO and bloom; SMAA replaces FXAA; film grain and a vignette run in the
    tone-mapping pass. Light shafts and froxel fog read the shadow atlas for occluded beams.
@@ -154,7 +155,7 @@ at rest so sub-pixel detail and HDR highlights keep their energy.
 | `InstancedMesh` and `BatchedMesh` instances | each one's version; their other settings by value |
 | Textures added or replaced | content ids |
 | Render targets and cube cameras | settings, camera, the identity of a separate scene, refresh requests |
-| Post settings before the resolve: ambient occlusion, contact shadows, SSR, light shafts, depth of field, TAA's own | compared by value |
+| Post settings before the resolve: ambient occlusion, contact shadows, Radiance Cascades, SSR, light shafts, depth of field, TAA's own | compared by value |
 | Post settings after the resolve: bloom, tone mapping, exposure, outline, FXAA, SMAA, film grain, vignette | cannot affect what TAA accumulates |
 | Custom draws and compute particles or cloth marked in the reactive mask (`reactive_draws` reporting motion) | the current frame where they are and were; the frame counts as an edit |
 | Custom draws, splats, compute particles, other GPU-side writes, a separate render-target scene changed in place, `Renderer::ibl_cache_mut` | `EffectComposer::note_taa_content_changed` |
@@ -249,8 +250,9 @@ bodies about to move more than a centimetre from where they were last detected
 The same inputs give bit-identical results. Queries (`raycast`, `sweep_sphere`, `move_character`,
 `sample_vehicle_wheel`) read the world, and `sync_to_scene` writes poses back to a `Scene`.
 
-The `compute` feature adds `GpuParticleSystem`, `GpuSpringCloth`, and opt-in froxel volumetric fog
-(`FroxelFogConfig`). All run in baseline WebGPU compute shaders with no CPU readback and no
+The `compute` feature adds `GpuParticleSystem`, `GpuSpringCloth`, opt-in froxel volumetric fog
+(`FroxelFogConfig`), and opt-in screen-space Radiance Cascades dynamic GI
+(`RadianceCascadesConfig`). All run in baseline WebGPU compute shaders with no CPU readback and no
 optional `wgpu::Features`, and `supports_compute` lets a caller fall back at runtime.
 
 ## Testing

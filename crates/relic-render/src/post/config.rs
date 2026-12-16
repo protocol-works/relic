@@ -482,6 +482,10 @@ pub struct PostProcessConfig {
     /// zero cost; executes on compute-capable devices when compiled with `--features compute`,
     /// and is a graceful no-op otherwise).
     pub froxel_fog: Option<FroxelFogConfig>,
+    /// Opt-in hierarchical screen-space Radiance Cascades dynamic global illumination (`None` by
+    /// default = completely off, zero cost and zero allocations; executes on compute-capable
+    /// devices when compiled with `--features compute`, and is a graceful no-op otherwise).
+    pub radiance_cascades: Option<RadianceCascadesConfig>,
 }
 
 impl Default for PostProcessConfig {
@@ -529,6 +533,7 @@ impl PostProcessConfig {
             film_grain: FilmGrainConfig::disabled(),
             vignette: VignetteConfig::disabled(),
             froxel_fog: None,
+            radiance_cascades: None,
         }
     }
 
@@ -705,6 +710,26 @@ impl PostProcessConfig {
         self.froxel_fog = None;
         self
     }
+
+    /// Enables opt-in hierarchical screen-space Radiance Cascades dynamic global illumination.
+    #[inline]
+    #[must_use]
+    pub const fn with_radiance_cascades(
+        mut self,
+        radiance_cascades: RadianceCascadesConfig,
+    ) -> Self {
+        self.radiance_cascades = Some(radiance_cascades);
+        self
+    }
+
+    /// Disables screen-space Radiance Cascades dynamic global illumination
+    /// (`radiance_cascades = None`, freeing any allocated GPU targets).
+    #[inline]
+    #[must_use]
+    pub const fn without_radiance_cascades(mut self) -> Self {
+        self.radiance_cascades = None;
+        self
+    }
 }
 
 /// Opt-in temporally filtered froxel volumetric fog settings for [`super::EffectComposer`].
@@ -839,5 +864,134 @@ impl FroxelFogConfig {
     #[must_use]
     pub fn active(&self) -> bool {
         self.density > 0.0 && self.max_distance > 0.0
+    }
+}
+
+/// Minimum supported number of hierarchical cascades in [`RadianceCascadesConfig::cascade_count`].
+pub const MIN_RADIANCE_CASCADES: u32 = 3;
+
+/// Maximum supported number of hierarchical cascades in [`RadianceCascadesConfig::cascade_count`].
+pub const MAX_RADIANCE_CASCADES: u32 = 5;
+
+/// Opt-in hierarchical screen-space Radiance Cascades dynamic global illumination settings for
+/// [`super::EffectComposer`].
+///
+/// Traces deterministic, disjoint ray intervals coarse-to-fine against a half-resolution depth,
+/// view-normal, and HDR radiance pyramid using WebGPU compute shaders when compiled with
+/// `--features compute` on a compute-capable device, and falls back to a zero-cost no-op
+/// otherwise. Requires zero ray-tracing hardware and zero temporal denoising.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadianceCascadesConfig {
+    /// Linear indirect diffuse irradiance multiplier composited before tone mapping
+    /// (default `1.0`).
+    pub intensity: f32,
+    /// Number of coarse-to-fine radiance cascades, clamped to
+    /// [`MIN_RADIANCE_CASCADES`]`..=`[`MAX_RADIANCE_CASCADES`] (`3..=5`, default `4`).
+    pub cascade_count: u32,
+    /// Base cascade-0 spatial probe spacing in full-resolution pixels, clamped to `2.0..=16.0`
+    /// on upload (default `8.0`, i.e. `4` half-resolution pyramid texels).
+    pub probe_spacing: f32,
+    /// Multiplier on the raymarch step stride within each cascade interval, clamped to
+    /// `0.25..=4.0` on upload (`1.0` default; smaller values march denser steps).
+    pub ray_step_scale: f32,
+    /// Far end of the coarsest cascade's world-space ray interval in world units
+    /// (default `12.0`).
+    pub max_distance: f32,
+    /// Multiplier applied to unoccluded sky / far-plane radiance when coarsest-cascade rays escape
+    /// into open sky (`depth >= 0.99999`, default `0.15`; `0.0` restricts GI strictly to on-screen
+    /// surface inter-reflection).
+    pub sky_intensity: f32,
+}
+
+impl Default for RadianceCascadesConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RadianceCascadesConfig {
+    /// Default screen-space Radiance Cascades preset (`4` cascades, `8 px` base probe spacing,
+    /// `12.0` world-unit reach, `1.0` intensity).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            intensity: 1.0,
+            cascade_count: 4,
+            probe_spacing: 8.0,
+            ray_step_scale: 1.0,
+            max_distance: 12.0,
+            sky_intensity: 0.15,
+        }
+    }
+
+    /// Sets the linear indirect diffuse irradiance multiplier (clamped to `>= 0.0` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    /// Sets the number of coarse-to-fine cascades (clamped to `3..=5` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_cascade_count(mut self, cascade_count: u32) -> Self {
+        self.cascade_count = cascade_count;
+        self
+    }
+
+    /// Sets the cascade-0 spatial probe spacing in full-resolution pixels (clamped to
+    /// `2.0..=16.0` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_probe_spacing(mut self, probe_spacing: f32) -> Self {
+        self.probe_spacing = probe_spacing;
+        self
+    }
+
+    /// Sets the raymarch step-stride multiplier within each cascade interval (clamped to
+    /// `0.25..=4.0` on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_ray_step_scale(mut self, ray_step_scale: f32) -> Self {
+        self.ray_step_scale = ray_step_scale;
+        self
+    }
+
+    /// Sets the maximum world-space reach of the coarsest cascade in world units.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_distance(mut self, max_distance: f32) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Sets the sky radiance multiplier for rays escaping into unoccluded sky (`>= 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_sky_intensity(mut self, sky_intensity: f32) -> Self {
+        self.sky_intensity = sky_intensity;
+        self
+    }
+
+    /// Clamped cascade count in [`MIN_RADIANCE_CASCADES`]`..=`[`MAX_RADIANCE_CASCADES`].
+    #[inline]
+    #[must_use]
+    pub const fn sanitized_cascade_count(&self) -> u32 {
+        if self.cascade_count < MIN_RADIANCE_CASCADES {
+            MIN_RADIANCE_CASCADES
+        } else if self.cascade_count > MAX_RADIANCE_CASCADES {
+            MAX_RADIANCE_CASCADES
+        } else {
+            self.cascade_count
+        }
+    }
+
+    /// Whether this configuration would contribute any indirect illumination.
+    #[inline]
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.intensity > 0.0 && self.max_distance > 0.0
     }
 }

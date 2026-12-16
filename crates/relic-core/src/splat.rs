@@ -144,22 +144,69 @@ fn unit_rotation([w, x, y, z]: [f32; 4]) -> Quat {
     }
 }
 
+/// How overlapping 3D Gaussian splats are composited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SplatTransparencyMode {
+    /// Exact back-to-front depth-sorted alpha blending (default).
+    ///
+    /// Requires sorting splats whenever the camera view direction changes.
+    #[default]
+    Sorted,
+    /// Order-independent weighted-blended transparency (McGuire & Bavoil).
+    ///
+    /// Accumulates depth-weighted premultiplied color and multiplicative revealage in a
+    /// two-target pass and resolves onto the scene target. Skips per-frame CPU/GPU depth
+    /// sorting and eliminates sort-order popping under camera rotation.
+    WeightedOit,
+    /// Hybrid order-independent transparency inspired by Hahlbohm et al. (Eurographics 2025).
+    ///
+    /// Uses a steeper depth- and opacity-aware weighting function during MRT accumulation and
+    /// revealage so near, opaque splats strongly dominate background splats without sorting,
+    /// eliminating sort-order popping while preserving foreground occlusion.
+    Hybrid,
+}
+
 /// A set of Gaussian splats.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GaussianSplatCloud {
     /// The splats, in file order.
     pub splats: Vec<GaussianSplat>,
+    /// Transparency compositing mode requested when uploading to a renderer.
+    transparency_mode: SplatTransparencyMode,
 }
 
 impl GaussianSplatCloud {
     /// An empty cloud.
     pub const fn new() -> Self {
-        Self { splats: Vec::new() }
+        Self {
+            splats: Vec::new(),
+            transparency_mode: SplatTransparencyMode::Sorted,
+        }
     }
 
-    /// Wraps existing splats.
+    /// Wraps existing splats with the default [`SplatTransparencyMode::Sorted`] mode.
     pub const fn from_splats(splats: Vec<GaussianSplat>) -> Self {
-        Self { splats }
+        Self {
+            splats,
+            transparency_mode: SplatTransparencyMode::Sorted,
+        }
+    }
+
+    /// Transparency compositing mode for this cloud.
+    pub const fn transparency_mode(&self) -> SplatTransparencyMode {
+        self.transparency_mode
+    }
+
+    /// Sets the transparency compositing mode for this cloud.
+    pub const fn set_transparency_mode(&mut self, mode: SplatTransparencyMode) {
+        self.transparency_mode = mode;
+    }
+
+    /// Builder form of [`Self::set_transparency_mode`].
+    #[must_use]
+    pub const fn with_transparency_mode(mut self, mode: SplatTransparencyMode) -> Self {
+        self.transparency_mode = mode;
+        self
     }
 
     /// Number of splats.
@@ -361,7 +408,7 @@ pub fn parse_splat(bytes: &[u8]) -> Result<GaussianSplatCloud, PlyError> {
             splats.push(splat);
         }
     }
-    Ok(GaussianSplatCloud { splats })
+    Ok(GaussianSplatCloud::from_splats(splats))
 }
 
 /// Reads Gaussian splats from `path`, choosing the reader by content: files that start with

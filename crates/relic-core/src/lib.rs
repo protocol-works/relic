@@ -83,6 +83,7 @@ pub mod lightmap;
 pub mod lod;
 pub mod material;
 pub mod math;
+pub mod mesh_opt;
 #[cfg(test)]
 pub(crate) mod mesh_tests;
 pub mod offscreen;
@@ -134,7 +135,9 @@ pub use curve::{
     CurvePath, CurvePath2, CurvePath3, CurvePoint, DEFAULT_ARC_DIVISIONS, EllipseCurve, LineCurve,
     LineCurve2, LineCurve3, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3,
 };
-pub use decal::{DEFAULT_DECAL_NORMAL_OFFSET, DecalGeometry, DecalProjector, decal_mesh};
+pub use decal::{
+    DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalProjector, decal_mesh,
+};
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,
     parse_hdr, write_hdr,
@@ -170,6 +173,7 @@ pub use material::{
     Parallax, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial,
     blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
+pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
     RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,
@@ -195,7 +199,7 @@ pub use skin::{
 };
 pub use splat::{
     GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
-    load_splats_from_path, parse_ply_splats, parse_splat,
+    SplatTransparencyMode, load_splats_from_path, parse_ply_splats, parse_splat,
 };
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 pub use text::{

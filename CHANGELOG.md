@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — GPU-Driven Frustum & Hi-Z Indirect Instance Culling (`compute`)
+
+- Added `HiZPyramid` (`crates/relic-render/src/compute/hiz.rs`, re-exported in `relic_render` and
+  `relic::prelude` under `--features compute`): SPD-style workgroup shared-memory hierarchical
+  max-Z compute depth pyramid (`R32Float`, `w/2 × h/2` down to `1 × 1`, up to 4 mip levels per
+  dispatch within `wgpu::Features::empty()` and `Limits::downlevel_defaults()`, conservative odd
+  border-texel folding, `1×` and `4×` MSAA `Depth32Float`, timed as `"hiz pyramid"` in `GpuTimings`).
+- Added GPU-driven persistent instance transform composition, 6-plane frustum + Mara-McGuire 2D
+  sphere silhouette `HiZPyramid` occlusion culling, atomic visibility-index compaction, and zero-readback
+  `RenderPass::draw_indexed_indirect` rendering (`Renderer::set_gpu_culling` / `Renderer::gpu_culling`,
+  default `true` when `compute` + `supports_compute` are available with seamless CPU SIMD frustum
+  fallback otherwise; **13.3×** faster static and **2.33×** faster parent-moving 50k `InstancedMesh`
+  occluded 3D+Shadow frames at `1920×1080` 4× MSAA on Apple M5, with two-phase zero-lag disocclusion).
+
+### Performance — 20-Byte Compressed `GpuVertex`, Forsyth Vertex-Cache Optimizer & Single-Encoder Offscreen
+
+- Compressed `GpuVertex` from `32 B` (`pos: [f32; 3]`, `normal: [f32; 3]`, `uv: [f32; 2]`) to `20 B`
+  (`pos: [f32; 3]` `Float32x3`, `normal_oct: [i16; 2]` `Snorm16x2` octahedral normal, `uv_f16: [u16; 2]`
+  `Float16x2` IEEE-754 half-float UV — `-37.5%` vertex fetch bandwidth, pure core WebGPU formats with
+  `wgpu::Features::empty()` and no `shader-f16` required). Exposed deterministic CPU helpers
+  `encode_oct_snorm16`, `decode_oct_snorm16`, `encode_f16`, and `decode_f16` in `relic-render`, and
+  updated all mesh, shadow-cutout, SSR surface, and custom `ShaderPass` pipelines with branchless WGSL
+  `decode_oct_normal`.
+- Added Forsyth's linear-speed vertex-cache index optimizer in `relic_core::mesh_opt`
+  (`MeshData::optimize_vertex_cache`, `optimize_vertex_cache_indices`, `compute_acmr`) to reorder
+  triangle indices for GPU post-transform vertex cache locality while preserving triangle winding and
+  invalidating cached BVHs.
+- Consolidated offscreen rendering in `Renderer` to fold `CubeCamera` IBL convolution into the final
+  face's command encoder and record nested-scene `RenderTarget`s into the frame's shared
+  `CommandEncoder` where safe, eliminating redundant mid-frame `queue.submit` flushes.
+- Added in-place chunk & hierarchy AABB refitting on `InstanceBvh` (`InstanceBvh::refit_all`,
+  `InstancedMesh::refit_matrices`) so animating all instances without changing instance count updates
+  bounds in `O(N)` without re-sorting or changing `InstanceBvh::id`.
+
+### Added — Kinematic `CharacterController`, Projected `Decal` & 3DGS OIT + Compute SPD Mipgen
+
+- **`relic-physics`: First-class kinematic `CharacterController`** (`CharacterController`,
+  `CharacterControllerConfig`, `CharacterMoveInput`, extended `CharacterMoveResult` with
+  `eye_position` and `stepped`, re-exported in `relic::prelude`): deterministic `dt`-driven
+  capsule controller with exact-distance step-up (zero horizontal teleport lunge, flat-tread &
+  walkable-slope support check), strictly vertical grounded settle and `step_height` step-down
+  snap (zero lateral drift on sharp stair edges), and an analytic critically-damped vertical
+  eye-height spring (zero horizontal lag, zero overshoot).
+- **`relic-core` + `relic-render`: Projected `Decal` primitive & `DecalPass`** (`Decal`,
+  `DecalEntry`, `Scene::add_decal` / `add_decal_to` / `decals` / `decal_mut`, `DecalPass` /
+  `DecalUniforms` / `DecalGpu`, re-exported in `relic::prelude`): oriented `[-0.5, 0.5]^3`
+  screen-space projected decal volumes with depth-buffer world reconstruction, box-edge and
+  grazing-angle (`normal_fade`) falloffs, wetness sheen, `1×` and `4×` MSAA + HDR `EffectComposer`
+  support (`Features::empty()`, `Limits::downlevel_defaults()`), TAA signature tracking, and lazy
+  pipeline initialization (zero cost when `scene.decals().is_empty()`).
+- **3DGS OIT / Hybrid Transparency & Compute SPD Mipgen**: added opt-in `SplatTransparencyMode`
+  (`Sorted`, `WeightedOit`, `Hybrid`) and `SplatOitTargets` (skipping CPU/GPU radix sorting with
+  zero camera-angle popping, pure `Features::empty()`), plus AMD FidelityFX SPD-style compute
+  mipmap generation (`texture/spd.rs`, `--features compute`) for `Rgba8Unorm`/`Rgba16Float`.
+
+### Added — Opt-in Screen-Space Radiance Cascades Dynamic GI (`--features compute`)
+
+- Added `RadianceCascadesConfig` (`MIN_RADIANCE_CASCADES..=MAX_RADIANCE_CASCADES`, `3..=5` cascades,
+  `intensity`, `probe_spacing`, `ray_step_scale`, `max_distance`, `sky_intensity`) and
+  `PostProcessConfig::radiance_cascades` (`with_radiance_cascades`, `without_radiance_cascades`,
+  default `None` = zero cost and zero GPU allocations), re-exported in `relic_render` and
+  `relic::prelude`.
+- Added a baseline-WebGPU compute hierarchical screen-space Radiance Cascades GI pipeline
+  (`wgpu::Features::empty()`, graceful no-op fallback when `compute` is disabled or unsupported):
+  builds a half-resolution HDR radiance + view-normal/depth pyramid (`1×` and `4×` MSAA), injects
+  stateless coarse secondary bounce emission, dispatches coarse-to-fine direction-major cascades
+  over disjoint 3D ray intervals with bilateral energy-preserving merging, projects cascade 0 into
+  bilaterally filtered L1 Spherical Harmonics, and composites non-negative Geomerics L1
+  clamped-cosine diffuse irradiance into linear HDR color before tone mapping (timed as
+  `"radiance cascades"` in `GpuTimings`).
+
 ### Performance — Opaque Depth Pre-Pass & Z-Binned Clustered Forward+ Light Culling
 
 - Added a fragment-free camera opaque depth pre-pass (`Renderer::set_depth_prepass` /

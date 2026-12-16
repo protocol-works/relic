@@ -105,6 +105,16 @@ impl MeshData {
         !self.vertices.is_empty() && self.lightmap_uvs.len() == self.vertices.len()
     }
 
+    /// Reorders [`Self::indices`] in place using Forsyth's linear-speed vertex-cache optimization
+    /// algorithm to minimize GPU post-transform vertex cache misses (ACMR).
+    ///
+    /// Preserves the exact triangle set and vertex winding while invalidating any cached [`Bvh`]
+    /// so subsequent raycasts stay consistent with the new triangle order.
+    pub fn optimize_vertex_cache(&mut self) {
+        crate::mesh_opt::optimize_vertex_cache_indices(&mut self.indices, self.vertices.len());
+        self.bvh_cache.take();
+    }
+
     /// The UV a lightmap is read at for vertex `index`: its [`Self::lightmap_uvs`] entry, or
     /// [`Vertex::uv`] when the mesh has no second set (`[0.0, 0.0]` past the last vertex).
     #[inline]

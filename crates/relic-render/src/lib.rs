@@ -57,6 +57,7 @@ pub mod blit;
 #[cfg(feature = "compute")]
 pub mod compute;
 pub mod context;
+pub mod decal;
 pub mod ibl;
 mod irradiance_volume;
 mod light_clusters;
@@ -81,8 +82,9 @@ mod water;
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
 pub use compute::{
-    ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuParticleParams,
-    GpuParticleSystem, GpuSimParticle, GpuSpringCloth, MAX_GPU_COLLIDER_PRIMITIVES,
+    ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
+    GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT, HiZPyramid,
+    MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS,
 };
 #[cfg(feature = "compute")]
 pub use context::supports_compute;
@@ -90,6 +92,7 @@ pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
     GpuContextOptions, RenderError, SceneUniforms, TargetFormats,
 };
+pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 pub use ibl::{
     DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
     IblCache, IblEnvironment, SkyboxParams, SkyboxPass, TRANSMISSION_GRAB_MIPS,
@@ -99,8 +102,9 @@ pub use line::{
     LineBlend, LinePass, LineUniforms, LineVertex, PrimBlendMode, push_transformed_segments,
 };
 pub use mesh::{
-    GpuBlendMode, GpuLight, GpuSpotGobo, InstanceData, InstancedMeshPass, Lighting, MAX_LIGHTS,
-    MAX_SPOT_GOBOS, Material, MeshPipelineKey, SceneLighting, StandardMaterial,
+    F16_MAX, GpuBlendMode, GpuLight, GpuSpotGobo, InstanceData, InstancedMeshPass, Lighting,
+    MAX_LIGHTS, MAX_SPOT_GOBOS, Material, MeshPipelineKey, SceneLighting, StandardMaterial,
+    decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16,
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
@@ -108,9 +112,10 @@ pub use post::{
     FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
     FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
     MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
-    MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
-    OUTLINE_MASK_FORMAT, OutlineConfig, OutlineMaskPipeline, PostProcessConfig, SmaaConfig,
-    SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
+    MAX_RADIANCE_CASCADES, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
+    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OutlineConfig,
+    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig, SsaoConfig,
+    SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
     VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
@@ -131,7 +136,10 @@ pub use shadow::{
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
 };
-pub use splat::{SplatFootprint, SplatMesh, SplatPass, SplatSort, SplatSortMode, SplatUniforms};
+pub use splat::{
+    SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,
+    SplatTransparencyMode, SplatUniforms,
+};
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 pub use texture::{

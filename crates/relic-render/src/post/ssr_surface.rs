@@ -177,6 +177,42 @@ impl SsrSurfacePipeline {
         );
         pass.draw_indexed(0..mesh_pass.index_count(), 0, start..end);
     }
+
+    /// Stamps GPU-culled indirect instances of `mesh_pass` into an active SSR surface prepass.
+    #[cfg(feature = "compute")]
+    pub(crate) fn draw_instanced_material_indirect(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh_pass: &InstancedMeshPass,
+        material_bg: Option<&wgpu::BindGroup>,
+        early_instances: &wgpu::Buffer,
+        late_instances: Option<&wgpu::Buffer>,
+        indirect_args: &wgpu::Buffer,
+        early_offset: wgpu::BufferAddress,
+        late_offset: wgpu::BufferAddress,
+    ) {
+        if mesh_pass.count() == 0 || mesh_pass.index_count() == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.camera_bg, &[]);
+        pass.set_bind_group(
+            1,
+            material_bg.unwrap_or(&self.defaults.default_bind_group),
+            &[],
+        );
+        pass.set_vertex_buffer(0, mesh_pass.vertex_buffer().slice(..));
+        pass.set_index_buffer(
+            mesh_pass.index_buffer().slice(..),
+            wgpu::IndexFormat::Uint16,
+        );
+        pass.set_vertex_buffer(1, early_instances.slice(..));
+        pass.draw_indexed_indirect(indirect_args, early_offset);
+        if let Some(late_buf) = late_instances {
+            pass.set_vertex_buffer(1, late_buf.slice(..));
+            pass.draw_indexed_indirect(indirect_args, late_offset);
+        }
+    }
 }
 
 #[cfg(test)]

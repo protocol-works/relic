@@ -12,6 +12,8 @@ use super::contact::OcclusionStage;
 use super::froxel::{FroxelStage, supports_froxel_compute};
 use super::outline::OutlineOverlayPipelines;
 use super::outline_mask::OutlineMaskPipeline;
+#[cfg(feature = "compute")]
+use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
 use super::shafts::ShaftStage;
 use super::smaa::SmaaStage;
 use super::ssao::SsaoPipelines;
@@ -193,6 +195,25 @@ impl EffectComposer {
         if cfg.contact_shadows.active() && self.lazy.occlusion.is_none() {
             if compiled < max_pipelines {
                 self.lazy.occlusion = Some(Box::new(OcclusionStage::new(device)));
+                compiled += 1;
+            } else {
+                remaining += 1;
+            }
+        }
+        #[cfg(feature = "compute")]
+        if cfg.radiance_cascades.is_some_and(|c| c.active())
+            && supports_radiance_cascades_compute(device)
+            && !self
+                .lazy
+                .radiance_cascades
+                .as_ref()
+                .is_some_and(|s| s.has_pipelines_for(multisampled))
+        {
+            if compiled < max_pipelines {
+                self.lazy
+                    .radiance_cascades
+                    .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
+                    .ensure_pipelines(device, multisampled);
                 compiled += 1;
             } else {
                 remaining += 1;

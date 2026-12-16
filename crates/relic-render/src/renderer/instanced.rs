@@ -33,22 +33,22 @@ use crate::shadow::MAX_SHADOW_MAPS;
 
 /// What a retained instance buffer was last written from.
 #[derive(Debug)]
-struct InstancedState {
-    index_id: u64,
-    version: u64,
-    geometry: GeoKey,
-    world: Mat4,
-    material: StandardMaterial,
-    receive_shadow: bool,
+pub(super) struct InstancedState {
+    pub(super) index_id: u64,
+    pub(super) version: u64,
+    pub(super) geometry: GeoKey,
+    pub(super) world: Mat4,
+    pub(super) material: StandardMaterial,
+    pub(super) receive_shadow: bool,
     /// World-space bounds of the instances: the union of the chunk bounds, which stays tight
     /// under a rotated node where the bounds of the whole mesh would not.
-    world_aabb: Option<Aabb>,
+    pub(super) world_aabb: Option<Aabb>,
 }
 
 /// Upload state of every retained batch, with scratch buffers reused across batches and frames.
 #[derive(Debug, Default)]
 pub(super) struct InstancedCache {
-    states: HashMap<GeoKey, InstancedState>,
+    pub(super) states: HashMap<GeoKey, InstancedState>,
     scratch: Vec<InstanceData>,
     ranges: Vec<Range<u32>>,
     culled_ranges: Vec<Range<u32>>,
@@ -86,7 +86,7 @@ impl InstancedCache {
 
 /// What a frame writes to a retained instance buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sync {
+pub(super) enum Sync {
     /// The buffer already holds this frame's instances.
     Nothing,
     /// Only the chunks stamped after the version the buffer was written from.
@@ -101,7 +101,7 @@ enum Sync {
 /// The buffer is laid out in the slot order of one spatial index and holds instances composed
 /// with the node's world matrix, material and shadow flag, so a change to any of those leaves
 /// no slot valid.
-fn plan_sync(
+pub(super) fn plan_sync(
     previous: Option<&InstancedState>,
     current: &InstancedState,
     reallocated: bool,
@@ -127,16 +127,16 @@ fn plan_sync(
 
 /// What one retained batch is written from: a geometry and the instances that draw it.
 #[derive(Clone, Copy)]
-struct Instances<'a> {
-    geometry: &'a Geometry,
-    matrices: &'a [Mat4],
-    colors: Option<&'a [[f32; 3]]>,
-    version: u64,
-    index: &'a InstanceBvh,
+pub(super) struct Instances<'a> {
+    pub(super) geometry: &'a Geometry,
+    pub(super) matrices: &'a [Mat4],
+    pub(super) colors: Option<&'a [[f32; 3]]>,
+    pub(super) version: u64,
+    pub(super) index: &'a InstanceBvh,
 }
 
 impl Instances<'_> {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.matrices.len()
     }
 }
@@ -170,7 +170,7 @@ impl<'a> From<BatchPart<'a>> for Instances<'a> {
 pub(super) struct Part<'a> {
     pub(super) key: GeoKey,
     pub(super) node: NodeId,
-    instances: Instances<'a>,
+    pub(super) instances: Instances<'a>,
     instanced_lod: Option<&'a InstancedMesh>,
     pub(super) material: &'a StandardMaterial,
     pub(super) cast_shadow: bool,
@@ -449,6 +449,7 @@ impl Renderer {
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (scene, camera): (&Scene, &Camera),
+        use_gpu_cull: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
         (sorted, transmissive): (&mut Vec<SortedItem>, &mut Vec<TransmissiveItem>),
     ) {
@@ -499,11 +500,24 @@ impl Renderer {
                 );
                 continue;
             }
-            let world_aabb = self.sync_instanced(device, queue, &part, world, frame);
-
-            let index = mesh.index;
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
             let pipeline = mesh_pipeline_key(material);
+            let opaque = !material.is_transparent() && !material.is_transmissive();
+            let solid = is_solid_opaque(material, pipeline, 0.0);
+            let part_gpu_cull = use_gpu_cull && opaque;
+            #[cfg(feature = "compute")]
+            let world_aabb = if part_gpu_cull {
+                self.sync_instanced_gpu(device, queue, &part, world, solid && opaque, frame)
+            } else {
+                self.sync_instanced(device, queue, &part, world, frame)
+            };
+            #[cfg(not(feature = "compute"))]
+            let world_aabb = {
+                let _ = part_gpu_cull;
+                self.sync_instanced(device, queue, &part, world, frame)
+            };
+
+            let index = mesh.index;
 
             ranges.clear();
             if part.frustum_culled {
@@ -515,6 +529,7 @@ impl Renderer {
                 if batch_in_frustum {
                     index.visible_slots(&frustum, world, &mut ranges);
                     if main_view
+                        && !part_gpu_cull
                         && !ranges.is_empty()
                         && let Some(local_aabb) = mesh.geometry.local_aabb()
                     {
@@ -536,7 +551,6 @@ impl Renderer {
             self.stats.instances += visible;
             self.stats.culled_meshes += count as u32 - visible;
 
-            let opaque = !material.is_transparent() && !material.is_transmissive();
             if opaque && part.cast_shadow {
                 match world_aabb {
                     Some(aabb) if matches!(mesh.geometry, Geometry::Plane(_)) => {
@@ -558,7 +572,44 @@ impl Renderer {
             let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
             let depth = (center - camera.eye).dot(forward);
             let depth_bucket = quantized_front_to_back_depth(depth);
-            let solid = is_solid_opaque(material, pipeline, 0.0);
+            #[cfg(feature = "compute")]
+            if part_gpu_cull {
+                if outlined {
+                    for range in &ranges {
+                        self.outline_mesh_draws.push((key, range.clone()));
+                    }
+                }
+                if visible > 0 {
+                    if let Some(culler) = self.gpu_cull.culler.as_mut() {
+                        culler.mark_camera_drawn(key, solid && opaque);
+                    }
+                    let draw = MeshDraw {
+                        key,
+                        range: 0..visible,
+                        pipeline,
+                        tex,
+                        depth_bucket,
+                        solid,
+                        gpu_indirect: true,
+                    };
+                    if material.is_transmissive() {
+                        transmissive.push(TransmissiveItem {
+                            depth,
+                            order: transmissive.len(),
+                            kind: TransmissiveKind::Batch(draw),
+                        });
+                    } else if material.is_transparent() {
+                        sorted.push(SortedItem {
+                            depth,
+                            order: sorted.len(),
+                            kind: SortedKind::Batch(draw),
+                        });
+                    } else {
+                        Self::push_mesh_draw(&mut self.opaque_draws, draw);
+                    }
+                }
+                continue;
+            }
             for range in &ranges {
                 if outlined {
                     self.outline_mesh_draws.push((key, range.clone()));
@@ -570,6 +621,7 @@ impl Renderer {
                     tex,
                     depth_bucket,
                     solid,
+                    gpu_indirect: false,
                 };
                 if material.is_transmissive() {
                     transmissive.push(TransmissiveItem {

@@ -1188,8 +1188,10 @@ impl PhysicsWorld {
 
         CharacterMoveResult {
             position: pos,
+            eye_position: pos,
             grounded,
             ground_normal,
+            stepped: false,
         }
     }
 
