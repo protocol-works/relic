@@ -57,6 +57,13 @@ impl CompositeUniforms {
             seed: [grain.seed, 0, 0, 0],
         }
     }
+
+    /// Scales the bloom intensity by `gain`: the weight of a bloom pyramid that left out its
+    /// finest levels (`post/bloom.rs`).
+    pub(super) fn with_bloom_gain(mut self, gain: f32) -> Self {
+        self.params[1] *= gain;
+        self
+    }
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ use crate::context::{DEFAULT_SAMPLES, DEPTH_FORMAT, TargetFormats, color_target,
 use crate::target::OffscreenTarget;
 use crate::texture::sampled_texture_entry;
 
+mod bloom;
 mod bokeh;
 mod chain;
 mod composite;
@@ -228,6 +229,9 @@ struct SsaoAttachments {
 #[derive(Debug)]
 struct BloomAttachments {
     bloom_mips: Vec<BloomMip>,
+    /// Finest levels of the full pyramid left out because they exceed half the scene's size
+    /// (`post/bloom.rs`); `0` unless TAA upscales.
+    skipped: u32,
     bloom_down_bgs: Vec<wgpu::BindGroup>,
     bloom_up_bgs: Vec<wgpu::BindGroup>,
 }
@@ -341,6 +345,8 @@ pub struct EffectComposer {
     bloom_prefilter_pipeline: wgpu::RenderPipeline,
     bloom_downsample_pipeline: wgpu::RenderPipeline,
     bloom_upsample_pipeline: wgpu::RenderPipeline,
+    /// Prefilter of a pyramid that starts below half its source, compiled on first use.
+    bloom_wide_prefilter_pipeline: OnceLock<wgpu::RenderPipeline>,
     bloom_down_ubos: [wgpu::Buffer; MAX_BLOOM_MIPS],
     bloom_up_ubos: [wgpu::Buffer; MAX_BLOOM_MIPS],
     composite_shader: wgpu::ShaderModule,
@@ -617,6 +623,7 @@ impl EffectComposer {
             bloom_prefilter_pipeline,
             bloom_downsample_pipeline,
             bloom_upsample_pipeline,
+            bloom_wide_prefilter_pipeline: OnceLock::new(),
             bloom_down_ubos,
             bloom_up_ubos,
             composite_shader,
@@ -751,11 +758,14 @@ impl EffectComposer {
         if self.attachments.bloom.is_some() {
             return;
         }
-        let (w, h) = self.scene_color_size();
-        let mut bloom_mips = Vec::with_capacity(MAX_BLOOM_MIPS);
-        let mut mw = (w / 2).max(1);
-        let mut mh = (h / 2).max(1);
-        for level in 0..MAX_BLOOM_MIPS {
+        let scene = (self.hdr_target.width(), self.hdr_target.height());
+        let (levels, skipped) = bloom::bloom_levels(self.scene_color_size(), scene);
+        if skipped > 0 {
+            self.bloom_wide_prefilter_pipeline
+                .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl));
+        }
+        let mut bloom_mips = Vec::with_capacity(levels.len());
+        for (level, (mw, mh)) in levels.into_iter().enumerate() {
             let label = format!("relic-bloom-mip-{level}");
             let (tex, view) = create_2d_attachment(device, &label, mw, mh, HDR_COLOR_FORMAT);
             bloom_mips.push(BloomMip {
@@ -764,11 +774,6 @@ impl EffectComposer {
                 _texture: tex,
                 view,
             });
-            if mw == 1 && mh == 1 {
-                break;
-            }
-            mw = (mw / 2).max(1);
-            mh = (mh / 2).max(1);
         }
 
         let mut bloom_down_bgs = Vec::with_capacity(bloom_mips.len());
@@ -822,6 +827,7 @@ impl EffectComposer {
 
         self.attachments.bloom = Some(BloomAttachments {
             bloom_mips,
+            skipped,
             bloom_down_bgs,
             bloom_up_bgs,
         });
@@ -1291,6 +1297,12 @@ impl EffectComposer {
             let knee = self.config.bloom.knee.max(1e-4);
             let tent_radius = self.config.bloom.radius.clamp(0.1, 3.0);
             let upsample_weight = self.config.bloom.radius.clamp(0.05, 1.5);
+            let skipped = bloom_att.skipped;
+            let (last_upsample_weight, _) = bloom::skipped_level_weights(upsample_weight, skipped);
+            let wide_prefilter = self
+                .bloom_wide_prefilter_pipeline
+                .get()
+                .filter(|_| skipped > 0);
 
             for level in 0..mip_count {
                 let (src_w, src_h) = if level == 0 {
@@ -1300,10 +1312,13 @@ impl EffectComposer {
                     let prev = &bloom_att.bloom_mips[level - 1];
                     (prev.width as f32, prev.height as f32)
                 };
-                let down_u = BloomPassUniforms {
+                let mut down_u = BloomPassUniforms {
                     texel_threshold: [1.0 / src_w, 1.0 / src_h, threshold, knee],
                     params: [tent_radius, 1.0, 0.0, 0.0],
                 };
+                if level == 0 && wide_prefilter.is_some() {
+                    down_u.params[2] = bloom::wide_prefilter_steps(skipped) as f32;
+                }
                 queue.write_buffer(&self.bloom_down_ubos[level], 0, bytemuck::bytes_of(&down_u));
 
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1323,7 +1338,7 @@ impl EffectComposer {
                     multiview_mask: None,
                 });
                 if level == 0 {
-                    pass.set_pipeline(&self.bloom_prefilter_pipeline);
+                    pass.set_pipeline(wide_prefilter.unwrap_or(&self.bloom_prefilter_pipeline));
                 } else {
                     pass.set_pipeline(&self.bloom_downsample_pipeline);
                 }
@@ -1340,7 +1355,16 @@ impl EffectComposer {
                         0.0,
                         0.0,
                     ],
-                    params: [tent_radius, upsample_weight, 0.0, 0.0],
+                    params: [
+                        tent_radius,
+                        if level == 1 {
+                            last_upsample_weight
+                        } else {
+                            upsample_weight
+                        },
+                        0.0,
+                        0.0,
+                    ],
                 };
                 queue.write_buffer(&self.bloom_up_ubos[level], 0, bytemuck::bytes_of(&up_u));
 
@@ -1374,12 +1398,16 @@ impl EffectComposer {
         };
         self.ensure_composite_pipeline(device, composite_dst_format);
 
+        let bloom_gain = self.attachments.bloom.as_ref().map_or(1.0, |b| {
+            bloom::skipped_level_weights(self.config.bloom.radius.clamp(0.05, 1.5), b.skipped).1
+        });
         let comp_u = CompositeUniforms::new(
             &self.config,
             run_ssao && !self.lazy.ao_folded,
             run_bloom,
             run_ldr,
-        );
+        )
+        .with_bloom_gain(bloom_gain);
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
         if let Some(comp_pipeline) = self.composite_pipelines.get(&composite_dst_format) {

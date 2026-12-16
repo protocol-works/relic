@@ -3,7 +3,9 @@
 //!
 //! Every row draws through a [`ViewportPool`] slot laid out at `2560×1440` and blits the slot
 //! into a `2560×1440` surface, so the stretch (or the 1:1 copy) is part of the frame. One object
-//! moves every frame, so TAA resolves every frame instead of holding a converged image.
+//! moves every frame, so TAA resolves every frame instead of holding a converged image. The last
+//! two rows add light shafts to the bloom and SSAO every row has, to price the post stages that
+//! run around the resolve.
 //!
 //! With `--gpu-timings` (and an adapter with timestamp queries) each row is followed by the
 //! median GPU time of every pass ([`GpuTimings`]); the slot blit is the host's pass and untimed.
@@ -25,11 +27,14 @@ pub(crate) fn bench_temporal_upscaling(
 ) -> Result<(), Box<dyn Error>> {
     let taa = pbr_bench_postfx().with_taa(TaaConfig::new());
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
+    let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
     for (label, post, scale) in [
         ("native 2560x1440 TAA            ", taa, 1.0),
         ("67% TAA upscaling (1715x965)    ", upscaled, 0.67),
         ("50% TAA upscaling (1280x720)    ", upscaled, 0.5),
         ("50% TAA + bilinear stretch      ", taa, 0.5),
+        ("+ shafts, native TAA            ", heavy(taa), 1.0),
+        ("+ shafts, 50% TAA upscaling     ", heavy(upscaled), 0.5),
     ] {
         let (ms, passes) = bench_pool_frame(gpu, post, scale, gpu_timings)?;
         println!(

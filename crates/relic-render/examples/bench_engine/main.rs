@@ -13,9 +13,9 @@
 //!    Its 3-light variant is repeated with a ground mirror, a render target and a per-frame
 //!    reflection probe, to price each kind of offscreen view. Then a still cloud of a million
 //!    points and half a million line segments, and the `50,000`-mesh scatter, with FXAA and with
-//!    TAA at rest, to price TAA's per-frame change check. Last, native TAA against temporal
-//!    upscaling; `--upscale-only` runs just those rows, and `--gpu-timings` adds each pass's
-//!    median GPU time under them.
+//!    TAA at rest, to price TAA's per-frame change check, and TAA upscaling against native TAA;
+//!    `--upscale-only` runs just those rows, and `--gpu-timings` adds each pass's median GPU time
+//!    under them.
 //! 3. **250,000 `PointsPass` Particle Cloud + PostFX (`2560×1440` 4× MSAA)**: `250,000` instanced
 //!    anti-aliased 3D soft-disc particles rendered into `4×` MSAA HDR + PostFX.
 //! 4. **WebGPU Compute (`1,048,576` `GpuParticleSystem` + `48×32` PBD `GpuSpringCloth`)**: both
