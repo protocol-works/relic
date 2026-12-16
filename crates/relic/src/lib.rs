@@ -389,12 +389,12 @@ pub mod prelude {
         SkyboxParams, SkyboxPass, SmaaConfig, SplatFootprint, SplatMesh, SplatPass, SplatSort,
         SplatSortMode, SplatUniforms, SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig,
         SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES,
-        TRANSMISSION_GRAB_MIPS, TaaConfig, TargetFormats, ToneMapping, TransmissionGrabChain,
-        VatCarrierKey, VatMeshPass, VatUniforms, ViewportPool, VignetteConfig,
-        csm_directional_matrices, directional_shadow_matrix, point_light_shadow_matrices,
-        push_polyline_ribbon, push_ribbon, push_transformed_segments, spot_shadow_matrix,
-        supported_gpu_timing_features, supported_texture_compression, supports_compressed_format,
-        supports_gpu_timings,
+        TRANSMISSION_GRAB_MIPS, TaaConfig, TargetFormats, TextureBudget, ToneMapping,
+        TransmissionGrabChain, VatCarrierKey, VatMeshPass, VatUniforms, ViewportPool,
+        VignetteConfig, WarmBudget, WarmProgress, csm_directional_matrices,
+        directional_shadow_matrix, point_light_shadow_matrices, push_polyline_ribbon, push_ribbon,
+        push_transformed_segments, spot_shadow_matrix, supported_gpu_timing_features,
+        supported_texture_compression, supports_compressed_format, supports_gpu_timings,
     };
     #[cfg(feature = "compute")]
     pub use relic_render::{

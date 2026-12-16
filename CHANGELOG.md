@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scattering on unoccluded sky / far-plane pixels (`depth >= 0.99999`) during both the IGN-jittered
   march and upsample composite.
 
+### Added — Staged Scene Pre-Warm, Draw Sorting/Culling & Texture Residency Budget
+
+- `Renderer::warm_scene` (with `WarmBudget` and `WarmProgress`, plus `EmbeddedViewport::warm_scene`,
+  `ViewportPool::warm_slot`, `RelicFrame::warm_scene`, `RelicFrame::warm_retained_scene`, and
+  opt-in `RelicConfig::on_prewarm` / `RelicCompositor::set_prewarm_hook`) incrementally uploads 2D
+  textures, creates geometry batches, and pre-compiles render pipelines across frames to avoid
+  single-frame WebGPU hitches on scene cuts and seam crossings.
+- Opaque PBR draw lists in `Renderer::prepare_for` sort in-place by
+  `(pipeline_bucket, mat_tex_key, quantized_front_to_back_depth)` with zero per-frame allocations
+  to minimize pipeline/bind-group switches and maximize early-Z rejection, and main-camera views
+  apply per-batch and per-instance bounding-sphere frustum culling to `InstancedMesh` and
+  `BatchedMesh` draws while preserving shadow-caster and offscreen/mirror passes.
+- `TextureBudget` (`Renderer::set_texture_budget`, `Renderer::set_max_texture_dim`,
+  `ViewportPool::set_texture_budget`, `RelicConfig::texture_budget`, default `None`) caps uploaded
+  2D scene texture dimensions via deterministic mip halving (averaging sRGB textures in linear
+  light, re-normalizing tangent-space normal maps, and avoiding re-uploads when unchanged).
+
 ### Added — Mirror Ripples, Reflection Culling, Specular AA & Cross-Faded CSM Shadows
 
 - `Reflector::with_ripples` and `Reflector::with_ripple_strength` add opt-in animated multi-wave UV

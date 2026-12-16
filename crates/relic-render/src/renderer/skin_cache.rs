@@ -55,6 +55,18 @@ impl Default for SkinCache {
 }
 
 impl SkinCache {
+    /// Returns `true` if `entry` is already uploaded and up to date (stamping `last_used = frame`).
+    pub(super) fn touch_current(&mut self, entry: &SkinnedMeshEntry, frame: u64) -> bool {
+        if let Some(uploaded) = self.entries.get_mut(&entry.node)
+            && Arc::ptr_eq(&uploaded.base_mesh, &entry.base_mesh)
+            && uploaded.morph_generation == entry.morph_generation
+        {
+            uploaded.last_used = frame;
+            return true;
+        }
+        false
+    }
+
     /// The slot of `entry`, marked as drawn in `frame`, recording `entry`'s current mesh and
     /// morph weights as uploaded: the caller must perform [`SkinSlot::upload`].
     pub(super) fn sync(&mut self, entry: &SkinnedMeshEntry, frame: u64) -> SkinSlot {

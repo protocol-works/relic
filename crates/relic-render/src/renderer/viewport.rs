@@ -8,7 +8,7 @@ use crate::context::{DEPTH_FORMAT, TargetFormats};
 use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
 use crate::target::OffscreenTarget;
 
-use super::{RenderStats, Renderer};
+use super::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
 
 /// Turnkey zero-copy 3D viewport for embedding Relic inside external [`wgpu`] UI compositors
 /// (such as Rune) or windowed swapchains without any UI-framework dependency.
@@ -175,6 +175,30 @@ impl EmbeddedViewport {
     /// Mutable access to the underlying [`Renderer`].
     pub fn renderer_mut(&mut self) -> &mut Renderer {
         &mut self.renderer
+    }
+
+    /// Incrementally pre-warms textures, geometry batches, and pipelines for `scene` on this
+    /// viewport's [`Renderer`] within `budget` (see [`Renderer::warm_scene`]).
+    pub fn warm_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        budget: WarmBudget,
+    ) -> WarmProgress {
+        self.renderer.warm_scene(device, queue, scene, budget)
+    }
+
+    /// Active 2D texture residency budget of this viewport's [`Renderer`].
+    #[inline]
+    pub fn texture_budget(&self) -> TextureBudget {
+        self.renderer.texture_budget()
+    }
+
+    /// Sets the 2D texture residency budget of this viewport's [`Renderer`] (see
+    /// [`Renderer::set_texture_budget`]).
+    pub fn set_texture_budget(&mut self, budget: TextureBudget) {
+        self.renderer.set_texture_budget(budget);
     }
 
     /// Currently allocated [`OffscreenTarget`], if screen-sized offscreen targets are resident.

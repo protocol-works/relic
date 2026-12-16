@@ -198,8 +198,13 @@ impl Renderer {
             material.ao_map,
         ];
         let mut tex = NO_TEXTURES;
-        for (slot, id) in tex.maps.iter_mut().zip(ids) {
-            *slot = self.textures.resolve(device, queue, scene, id, frame);
+        for (i, (slot, id)) in tex.maps.iter_mut().zip(ids).enumerate() {
+            *slot = if i == 1 {
+                self.textures
+                    .resolve_normal(device, queue, scene, id, frame)
+            } else {
+                self.textures.resolve(device, queue, scene, id, frame)
+            };
         }
         // Surface detail is part of the key, so it is settled before the lightmap uniform is
         // stored under that key.

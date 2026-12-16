@@ -315,10 +315,22 @@ impl SharedMeshPipelines {
         &self.resources
     }
 
+    #[inline]
+    pub(crate) fn pipeline_slot(&self, key: MeshPipelineKey) -> usize {
+        let coverage = key.covers(self.formats.samples);
+        let detail = key.surface_detail;
+        key.index() + shader_index(coverage, detail) * MeshPipelineKey::KEY_COUNT
+    }
+
+    #[inline]
+    pub(crate) fn has_pipeline(&self, key: MeshPipelineKey) -> bool {
+        self.pipelines[self.pipeline_slot(key)].get().is_some()
+    }
+
     pub(crate) fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
         let detail = key.surface_detail;
-        let idx = key.index() + shader_index(coverage, detail) * MeshPipelineKey::KEY_COUNT;
+        let idx = self.pipeline_slot(key);
         self.pipelines[idx].get_or_init(|| {
             let shader = self.resources.shader(coverage, detail);
             let (blend, multisample) = if coverage {

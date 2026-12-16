@@ -111,7 +111,10 @@ pub use post::{
     TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
-pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};
+pub use renderer::{
+    EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool,
+    WarmBudget, WarmProgress,
+};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{
     RelicModel, RelicScene, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, ShaderDrawCall,

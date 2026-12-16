@@ -6,7 +6,8 @@ use std::fmt;
 
 use relic::prelude::{
     Camera, Key3d, OrbitSpec, OutlineConfig, PostProcessConfig, RenderStats, Renderer, Scene,
-    SceneHost, SpringCamera, TargetFormats, Vec2, Vec3, ViewportPool, wgpu,
+    SceneHost, SpringCamera, TargetFormats, TextureBudget, Vec2, Vec3, ViewportPool, WarmBudget,
+    WarmProgress, wgpu,
 };
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::{App, Env, Runtime};
@@ -35,10 +36,12 @@ type ReleaseGpuHook = Box<dyn FnMut()>;
 pub struct RelicConfig<S: 'static> {
     pub(crate) formats: TargetFormats,
     pub(crate) default_post_processing: Option<PostProcessConfig>,
+    pub(crate) texture_budget: TextureBudget,
     pub(crate) features: wgpu::Features,
     pub(crate) on_tick: Option<TickCallback<S>>,
     pub(crate) is_animating: Option<AnimatingPred<S>>,
     pub(crate) on_frame: Option<FrameHook<S>>,
+    pub(crate) on_prewarm: Option<FrameHook<S>>,
     pub(crate) on_release_gpu: Option<ReleaseGpuHook>,
 }
 
@@ -68,10 +71,12 @@ impl<S: 'static> RelicConfig<S> {
         Self {
             formats: TargetFormats::default(),
             default_post_processing: Some(post),
+            texture_budget: TextureBudget::unlimited(),
             features: wgpu::Features::empty(),
             on_tick: None,
             is_animating: None,
             on_frame: None,
+            on_prewarm: None,
             on_release_gpu: None,
         }
     }
@@ -88,6 +93,13 @@ impl<S: 'static> RelicConfig<S> {
     #[must_use]
     pub fn formats(mut self, formats: TargetFormats) -> Self {
         self.formats = formats;
+        self
+    }
+
+    /// Sets the 2D [`TextureBudget`] applied to all 3D viewport slots created by the compositor.
+    #[must_use]
+    pub fn texture_budget(mut self, budget: TextureBudget) -> Self {
+        self.texture_budget = budget;
         self
     }
 
@@ -143,6 +155,16 @@ impl<S: 'static> RelicConfig<S> {
     #[must_use]
     pub fn on_frame(mut self, hook: impl FnMut(&mut S, &mut RelicFrame<'_>) + 'static) -> Self {
         self.on_frame = Some(Box::new(hook));
+        self
+    }
+
+    /// Registers an opt-in per-frame pre-warm hook `(state, frame)` invoked after mounted 3D slots
+    /// are encoded so applications can stream-warm upcoming [`Scene`]s via
+    /// [`RelicFrame::warm_scene`] or [`RelicFrame::warm_retained_scene`] across frames without
+    /// single-frame WebGPU hitches.
+    #[must_use]
+    pub fn on_prewarm(mut self, hook: impl FnMut(&mut S, &mut RelicFrame<'_>) + 'static) -> Self {
+        self.on_prewarm = Some(Box::new(hook));
         self
     }
 
@@ -385,6 +407,31 @@ impl<'a> RelicFrame<'a> {
         self.pool.slot_stats(slot)
     }
 
+    /// Incrementally pre-warms textures, geometry batches, and render pipelines for `scene` on
+    /// `slot`'s renderer within `budget` (see [`Renderer::warm_scene`]).
+    ///
+    /// Automatically keeps the compositor animating while `!progress.complete` so warming finishes
+    /// across frames even when the camera is stationary, then rests at `0%` GPU once complete.
+    pub fn warm_scene(&mut self, slot: u32, scene: &Scene, budget: WarmBudget) -> WarmProgress {
+        let progress = self
+            .pool
+            .warm_slot(slot, self.device, self.queue, scene, budget);
+        self.animating |= !progress.complete;
+        progress
+    }
+
+    /// Like [`Self::warm_scene`], resolving a retained `Scene3d` / `canvas3d` viewport by its
+    /// [`Key3d`] (`None` if no slot has been registered under `viewport_key` yet).
+    pub fn warm_retained_scene(
+        &mut self,
+        viewport_key: impl Into<Key3d>,
+        scene: &Scene,
+        budget: WarmBudget,
+    ) -> Option<WarmProgress> {
+        let slot = lookup_slot_key(&viewport_key.into())?;
+        Some(self.warm_scene(slot, scene, budget))
+    }
+
     /// Returns `camera` with the sub-pixel jitter `slot`'s scene is drawn with this frame while
     /// `postfx` has TAA on, or `camera` unchanged otherwise
     /// ([`ViewportPool::slot_taa_jittered_camera`]). Call it before
@@ -562,6 +609,7 @@ impl<S: 'static> RelicCompositor<S> {
     pub fn with_config(config: RelicConfig<S>) -> Self {
         let mut pool = ViewportPool::with_formats(config.formats);
         pool.set_default_post_processing(config.default_post_processing);
+        pool.set_texture_budget(config.texture_budget);
         Self {
             config,
             device_key: None,
@@ -583,6 +631,22 @@ impl<S: 'static> RelicCompositor<S> {
     #[inline]
     pub fn pool_mut(&mut self) -> &mut ViewportPool {
         &mut self.pool
+    }
+
+    /// Installs or replaces the opt-in per-frame pre-warm hook (see [`RelicConfig::on_prewarm`]).
+    pub fn set_prewarm_hook(&mut self, hook: impl FnMut(&mut S, &mut RelicFrame<'_>) + 'static) {
+        self.config.on_prewarm = Some(Box::new(hook));
+    }
+
+    /// Removes any installed pre-warm hook.
+    pub fn clear_prewarm_hook(&mut self) {
+        self.config.on_prewarm = None;
+    }
+
+    /// Returns `true` when an opt-in pre-warm hook is currently installed.
+    #[inline]
+    pub fn has_prewarm_hook(&self) -> bool {
+        self.config.on_prewarm.is_some()
     }
 
     /// Active [`Camera`] resolved for the retained 3D viewport `viewport_key`, if mounted.
@@ -1041,7 +1105,23 @@ impl<S: 'static> RelicCompositor<S> {
                 animating: false,
             };
             on_frame(&mut f.rt.state, &mut rframe);
-            frame_hook_animating = rframe.animating;
+            frame_hook_animating |= rframe.animating;
+        }
+        if let Some(on_prewarm) = &mut self.config.on_prewarm {
+            let mut rframe = RelicFrame {
+                dt,
+                scale,
+                device: f.device,
+                queue: f.queue,
+                encoder: f.encoder,
+                surface_format: f.format,
+                layer_format,
+                pool: &mut self.pool,
+                mounted_slots: &mounted,
+                animating: false,
+            };
+            on_prewarm(&mut f.rt.state, &mut rframe);
+            frame_hook_animating |= rframe.animating;
         }
 
         self.pool.evict_unused(IDLE_SLOT_EVICT_FRAMES);
