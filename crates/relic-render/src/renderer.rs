@@ -478,7 +478,7 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
     ) {
-        self.render_offscreen_views(device, queue, scene, camera);
+        self.render_offscreen_views(device, queue, None, scene, camera);
         self.prepare_for(device, queue, scene, camera, None);
         self.textures.submit_pending_mips(device, queue);
     }
@@ -2029,7 +2029,7 @@ impl Renderer {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
         let size = [target.width(), target.height()];
-        self.render_offscreen_views(device, queue, scene, camera);
+        self.render_offscreen_views(device, queue, Some(encoder), scene, camera);
         self.prepare_for(device, queue, scene, camera, Some(size));
         self.textures.flush_pending_mips(device, encoder);
         self.encode_shadows(encoder);

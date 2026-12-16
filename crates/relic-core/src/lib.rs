@@ -83,6 +83,7 @@ pub mod lightmap;
 pub mod lod;
 pub mod material;
 pub mod math;
+pub mod mesh_opt;
 #[cfg(test)]
 pub(crate) mod mesh_tests;
 pub mod offscreen;
@@ -170,6 +171,7 @@ pub use material::{
     Parallax, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial,
     blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
+pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
     RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,

@@ -115,9 +115,17 @@ fn rotate_env_y(v: vec3<f32>, cos_yaw: f32, sin_yaw: f32) -> vec3<f32> {
 "#;
 
 pub(crate) const MESH_VERTEX_WGSL: &str = r#"
+fn decode_oct_normal(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+
 struct VertIn {
     @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) normal_oct: vec2<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) inst_pos_emissive: vec4<f32>,
     @location(4) inst_scale_fog: vec4<f32>,
@@ -139,7 +147,8 @@ fn vs_main(v: VertIn) -> VertOut {
     let scaled = v.pos * v.inst_scale_fog.xyz;
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
     let safe_scale = max(abs(v.inst_scale_fog.xyz), vec3<f32>(1e-5));
-    let world_normal = normalize(quat_rotate(v.inst_rot, v.normal / safe_scale));
+    let local_normal = decode_oct_normal(v.normal_oct);
+    let world_normal = normalize(quat_rotate(v.inst_rot, local_normal / safe_scale));
 
     var out: VertOut;
     out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);

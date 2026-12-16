@@ -445,3 +445,53 @@ fn keyed_upsert_retains_instances_and_removal_detaches_them() {
     scene.clear();
     assert!(scene.instanced_meshes().is_empty());
 }
+
+#[test]
+fn refit_matrices_updates_chunk_aabbs_in_place_without_changing_id_or_order() {
+    let mut mesh = scatter(200, 30.0);
+    let initial_id = mesh.spatial_index().id();
+    let initial_order = mesh.spatial_index().order().to_vec();
+
+    // Animate every instance with a vertical lift without changing instance count.
+    mesh.refit_matrices(|i, m| {
+        m.w_axis.y += 5.0 + (i % 7) as f32;
+    });
+    let version = mesh.version();
+    let bvh = mesh.spatial_index();
+    assert_eq!(bvh.id(), initial_id, "in-place refit must preserve BVH id");
+    assert_eq!(
+        bvh.order(),
+        initial_order.as_slice(),
+        "in-place refit must preserve slot order"
+    );
+
+    // Every leaf chunk AABB and the root AABB must match exact brute-force bounds,
+    // and every chunk must be stamped with the new version.
+    let mut expected_root: Option<Aabb> = None;
+    for chunk in 0..bvh.chunk_count() {
+        assert_eq!(bvh.chunk_version(chunk), version, "chunk {chunk} stamped");
+        let exact = bvh
+            .chunk_slots(chunk)
+            .map(|slot| brute_force_bounds(&mesh, bvh.order()[slot as usize] as usize))
+            .reduce(union);
+        assert_eq!(bvh.chunk_aabb(chunk), exact, "chunk {chunk} bounds");
+        if let Some(c) = exact {
+            expected_root = Some(match expected_root {
+                Some(r) => union(r, c),
+                None => c,
+            });
+        }
+    }
+    assert_eq!(bvh.root_aabb(), expected_root);
+
+    // Direct InstanceBvh::refit_all rejects mismatched counts.
+    let mut standalone = InstanceBvh::build(
+        mesh.geometry().local_aabb().expect("box has bounds"),
+        mesh.matrices(),
+    );
+    assert!(!standalone.refit_all(
+        mesh.geometry().local_aabb().expect("box has bounds"),
+        &mesh.matrices()[..10],
+        99,
+    ));
+}

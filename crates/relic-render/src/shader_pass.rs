@@ -60,9 +60,17 @@ struct RelicModel {
 @group(1) @binding(4) var tex2: texture_2d<f32>;
 @group(1) @binding(5) var tex3: texture_2d<f32>;
 
+fn decode_oct_normal(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+
 struct VertIn {
     @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) normal_oct: vec2<f32>,
     @location(2) uv: vec2<f32>,
 };
 
@@ -76,7 +84,8 @@ struct VertOut {
 @vertex
 fn vs_main(v: VertIn) -> VertOut {
     let wp = model.world * vec4<f32>(v.pos, 1.0);
-    let wn = (model.normal_mat * vec4<f32>(v.normal, 0.0)).xyz;
+    let local_normal = decode_oct_normal(v.normal_oct);
+    let wn = (model.normal_mat * vec4<f32>(local_normal, 0.0)).xyz;
     var out: VertOut;
     out.clip_pos = scene.view_proj * wp;
     out.world_pos = wp.xyz;
@@ -507,11 +516,7 @@ impl ShaderPass {
         } else {
             mesh.vertices
                 .iter()
-                .map(|v| GpuVertex {
-                    pos: v.pos,
-                    normal: v.normal,
-                    uv: v.uv,
-                })
+                .map(GpuVertex::from_mesh_vertex)
                 .collect()
         };
         let indices: &[u16] = if mesh.indices.is_empty() {

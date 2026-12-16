@@ -297,7 +297,7 @@ impl Renderer {
                 },
                 None,
                 false,
-                |_| {},
+                |_, _| {},
             );
             self.offscreen.water.reflecting = None;
             self.offscreen

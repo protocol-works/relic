@@ -26,7 +26,7 @@ pub(crate) enum OpaqueColorMode {
     SolidAfterPrepass,
 }
 
-/// Vertex attributes read by [`DEPTH_PREPASS_WGSL`]: position only (`12` B of `32` B stride).
+/// Vertex attributes read by [`DEPTH_PREPASS_WGSL`]: position only (`12` B of `20` B stride).
 pub(crate) const DEPTH_VERTEX_ATTRS: [wgpu::VertexAttribute; 1] =
     wgpu::vertex_attr_array![0 => Float32x3];
 

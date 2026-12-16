@@ -288,6 +288,26 @@ impl InstancedMesh {
         self.drop_index();
     }
 
+    /// Rewrites every instance matrix through `update(index, &mut matrix)` and refits the
+    /// existing [`InstanceBvh`] chunk AABBs in place without re-sorting instances or changing
+    /// [`InstanceBvh::id`].
+    ///
+    /// Prefer this over [`Self::update_matrices`] when animating instances that stay near their
+    /// original neighbours (e.g. bobbing, swaying, or rotating props): it avoids the `O(N log N)`
+    /// Morton sort while keeping chunk bounds exact and marking every chunk dirty for upload.
+    /// Call [`Self::rebuild_spatial_index`] if instances drift far enough that chunks overlap.
+    pub fn refit_matrices(&mut self, mut update: impl FnMut(usize, &mut Mat4)) {
+        for (i, matrix) in self.matrices.iter_mut().enumerate() {
+            update(i, matrix);
+        }
+        self.version += 1;
+        if let Some(bvh) = self.index.get_mut()
+            && !bvh.refit_all(self.geometry_aabb, &self.matrices, self.version)
+        {
+            self.drop_index();
+        }
+    }
+
     /// **Linear** RGB tint of every instance, or `None` while no instance has been tinted.
     #[inline]
     pub fn colors(&self) -> Option<&[[f32; 3]]> {
@@ -670,6 +690,46 @@ impl InstanceBvh {
                 _ => left,
             };
         }
+    }
+
+    /// Refits every leaf chunk and internal node AABB in place for `matrices` without changing
+    /// [`Self::id`] or the instance slot ordering, stamping every chunk with `version`.
+    ///
+    /// Returns `true` if `matrices.len()` matches the index's instance count and the refit
+    /// succeeded, or `false` if the count changed and a full [`Self::build`] is required.
+    pub fn refit_all(&mut self, geometry_aabb: Aabb, matrices: &[Mat4], version: u64) -> bool {
+        if matrices.len() != self.order.len() {
+            return false;
+        }
+        for (dst, matrix) in self.bounds.iter_mut().zip(matrices.iter()) {
+            *dst = instance_aabb(geometry_aabb, *matrix);
+        }
+        let chunk_count = self.chunk_versions.len();
+        for chunk in 0..chunk_count {
+            let slots = self.node_slots(0, chunk);
+            self.boxes[chunk] = self.order[slots.start as usize..slots.end as usize]
+                .iter()
+                .map(|&i| self.bounds[i as usize])
+                .reduce(union)
+                .unwrap_or(ZERO_AABB);
+            self.chunk_versions[chunk] = version;
+        }
+        for level in 1..self.level_starts.len() {
+            let child_start = self.level_starts[level - 1] as usize;
+            let child_len = self.level_len(level - 1);
+            let dst_start = self.level_starts[level] as usize;
+            let dst_len = self.level_len(level);
+            for pair in 0..dst_len {
+                let left = self.boxes[child_start + pair * 2];
+                let merged = if pair * 2 + 1 < child_len {
+                    union(left, self.boxes[child_start + pair * 2 + 1])
+                } else {
+                    left
+                };
+                self.boxes[dst_start + pair] = merged;
+            }
+        }
+        true
     }
 
     /// Stamps the chunk of `instance` with `version` without touching its bounds.

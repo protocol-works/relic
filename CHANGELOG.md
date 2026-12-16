@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — 20-Byte Compressed `GpuVertex`, Forsyth Vertex-Cache Optimizer & Single-Encoder Offscreen
+
+- Compressed `GpuVertex` from `32 B` (`pos: [f32; 3]`, `normal: [f32; 3]`, `uv: [f32; 2]`) to `20 B`
+  (`pos: [f32; 3]` `Float32x3`, `normal_oct: [i16; 2]` `Snorm16x2` octahedral normal, `uv_f16: [u16; 2]`
+  `Float16x2` IEEE-754 half-float UV — `-37.5%` vertex fetch bandwidth, pure core WebGPU formats with
+  `wgpu::Features::empty()` and no `shader-f16` required). Exposed deterministic CPU helpers
+  `encode_oct_snorm16`, `decode_oct_snorm16`, `encode_f16`, and `decode_f16` in `relic-render`, and
+  updated all mesh, shadow-cutout, SSR surface, and custom `ShaderPass` pipelines with branchless WGSL
+  `decode_oct_normal`.
+- Added Forsyth's linear-speed vertex-cache index optimizer in `relic_core::mesh_opt`
+  (`MeshData::optimize_vertex_cache`, `optimize_vertex_cache_indices`, `compute_acmr`) to reorder
+  triangle indices for GPU post-transform vertex cache locality while preserving triangle winding and
+  invalidating cached BVHs.
+- Consolidated offscreen rendering in `Renderer` to fold `CubeCamera` IBL convolution into the final
+  face's command encoder and record nested-scene `RenderTarget`s into the frame's shared
+  `CommandEncoder` where safe, eliminating redundant mid-frame `queue.submit` flushes.
+- Added in-place chunk & hierarchy AABB refitting on `InstanceBvh` (`InstanceBvh::refit_all`,
+  `InstancedMesh::refit_matrices`) so animating all instances without changing instance count updates
+  bounds in `O(N)` without re-sorting or changing `InstanceBvh::id`.
+
 ### Performance — Opaque Depth Pre-Pass & Z-Binned Clustered Forward+ Light Culling
 
 - Added a fragment-free camera opaque depth pre-pass (`Renderer::set_depth_prepass` /

@@ -590,12 +590,12 @@ const SHADOW_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_arra
 const SHADOW_CUTOUT_VERTEX_ATTRS: [wgpu::VertexAttribute; 2] = [
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x3,
-        offset: 0,
+        offset: std::mem::offset_of!(GpuVertex, pos) as u64,
         shader_location: 0,
     },
     wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x2,
-        offset: 24,
+        format: wgpu::VertexFormat::Float16x2,
+        offset: std::mem::offset_of!(GpuVertex, uv_f16) as u64,
         shader_location: 2,
     },
 ];

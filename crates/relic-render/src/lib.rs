@@ -99,8 +99,9 @@ pub use line::{
     LineBlend, LinePass, LineUniforms, LineVertex, PrimBlendMode, push_transformed_segments,
 };
 pub use mesh::{
-    GpuBlendMode, GpuLight, GpuSpotGobo, InstanceData, InstancedMeshPass, Lighting, MAX_LIGHTS,
-    MAX_SPOT_GOBOS, Material, MeshPipelineKey, SceneLighting, StandardMaterial,
+    F16_MAX, GpuBlendMode, GpuLight, GpuSpotGobo, InstanceData, InstancedMeshPass, Lighting,
+    MAX_LIGHTS, MAX_SPOT_GOBOS, Material, MeshPipelineKey, SceneLighting, StandardMaterial,
+    decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16,
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
