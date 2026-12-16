@@ -67,11 +67,25 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let lod_scale = exp2(u.irr_fog.y);
     let gx = duv1 * lod_scale;
     let gy = duv2 * lod_scale;
-    let albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy);
-    let normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy);
-    let roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy);
-    let emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy);
-    let ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy);
+    var albedo_sample: vec4<f32>;
+    var normal_sample: vec4<f32>;
+    var roughness_sample: vec4<f32>;
+    var emissive_sample: vec4<f32>;
+    var ao_sample: vec4<f32>;
+    if surface_detail.parallax.w > 0.5 {
+        let ht = hex_tile_setup(surface_uv, gx, gy);
+        albedo_sample = hex_sample_rgba(albedo_tex, mat_sampler, ht);
+        normal_sample = hex_sample_normal(normal_tex, mat_sampler, ht);
+        roughness_sample = hex_sample_rgba(roughness_tex, mat_sampler, ht);
+        emissive_sample = hex_sample_rgba(emissive_tex, mat_sampler, ht);
+        ao_sample = hex_sample_rgba(ao_tex, mat_sampler, ht);
+    } else {
+        albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy);
+        normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy);
+        roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy);
+        emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy);
+        ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy);
+    }
     let detail_sample = sample_detail(surface_uv, gx, gy);
     let detail_mask = select(1.0, roughness_sample.a, surface_detail.detail.z > 0.5);"#;
 
@@ -92,7 +106,7 @@ struct SurfaceDetail {
     detail_uv: vec4<f32>,
     // `x` albedo strength, `y` normal strength, `z` masked by roughness alpha, `w` texture bound.
     detail: vec4<f32>,
-    // `x` scale in base repeats (`0.0` off), `y` minimum and `z` maximum layers.
+    // `x` scale in base repeats (`0.0` off), `y` minimum and `z` maximum layers, `w` hex-tiling.
     parallax: vec4<f32>,
     // `x` fade start, `y` fade end, in world units from the camera.
     parallax_fade: vec4<f32>,
@@ -290,6 +304,121 @@ fn parallax_uv(
         }
     }
     return result;
+}
+
+// ---- Mikkelsen (JCGT) zero-LUT 3-tap hex-tiling anti-repetition --------------------------
+
+struct HexTileSetup {
+    uv1: vec2<f32>,
+    uv2: vec2<f32>,
+    uv3: vec2<f32>,
+    gx1: vec2<f32>,
+    gy1: vec2<f32>,
+    gx2: vec2<f32>,
+    gy2: vec2<f32>,
+    gx3: vec2<f32>,
+    gy3: vec2<f32>,
+    cs1: vec2<f32>,
+    cs2: vec2<f32>,
+    cs3: vec2<f32>,
+    weights: vec3<f32>,
+};
+
+// Deterministic 2D integer-lattice hash returning `[offset_u, offset_v, angle_01]` in `[0, 1)`.
+fn hex_hash3(v: vec2<f32>) -> vec3<f32> {
+    let p = vec2<i32>(floor(v + vec2<f32>(0.5)));
+    var h = bitcast<vec3<u32>>(vec3<i32>(p.x, p.y, p.x * 73856093 ^ p.y * 19349663));
+    h = h * 1664525u + vec3<u32>(1013904223u);
+    h.x += h.y * h.z;
+    h.y += h.z * h.x;
+    h.z += h.x * h.y;
+    h = h ^ (h >> vec3<u32>(16u));
+    h.x += h.y * h.z;
+    h.y += h.z * h.x;
+    h.z += h.x * h.y;
+    return vec3<f32>(h & vec3<u32>(0x00ffffffu)) * (1.0 / 16777216.0);
+}
+
+fn hex_rot2(v: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
+}
+
+fn hex_inv_rot2(v: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(v.x * cs.x + v.y * cs.y, -v.x * cs.y + v.y * cs.x);
+}
+
+// Decomposes `uv` into 3 equilateral triangle-lattice vertices with C0-continuous barycentric
+// weights, random per-tile rotations & translations, and properly rotated screen-space gradients.
+fn hex_tile_setup(uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> HexTileSetup {
+    // Skew UV space into the equilateral triangle lattice (`1/sqrt(3)` and `2/sqrt(3)`).
+    let s = vec2<f32>(uv.x - uv.y * 0.57735027, uv.y * 1.15470054);
+    let base_id = floor(s);
+    let f = s - base_id;
+    let z = 1.0 - f.x - f.y;
+
+    var v1: vec2<f32>;
+    var v2: vec2<f32>;
+    var v3: vec2<f32>;
+    var w: vec3<f32>;
+    if z > 0.0 {
+        v1 = base_id;
+        v2 = base_id + vec2<f32>(1.0, 0.0);
+        v3 = base_id + vec2<f32>(0.0, 1.0);
+        w = vec3<f32>(z, f.x, f.y);
+    } else {
+        v1 = base_id + vec2<f32>(1.0, 1.0);
+        v2 = base_id + vec2<f32>(1.0, 0.0);
+        v3 = base_id + vec2<f32>(0.0, 1.0);
+        w = vec3<f32>(-z, 1.0 - f.y, 1.0 - f.x);
+    }
+
+    // Sharpen barycentric weights to preserve local contrast across tile transitions.
+    let w_pow = pow(max(w, vec3<f32>(1e-5)), vec3<f32>(7.0));
+    let weights = w_pow / (w_pow.x + w_pow.y + w_pow.z);
+
+    let h1 = hex_hash3(v1);
+    let h2 = hex_hash3(v2);
+    let h3 = hex_hash3(v3);
+    let a1 = h1.z * TAU;
+    let a2 = h2.z * TAU;
+    let a3 = h3.z * TAU;
+
+    var out: HexTileSetup;
+    out.cs1 = vec2<f32>(cos(a1), sin(a1));
+    out.cs2 = vec2<f32>(cos(a2), sin(a2));
+    out.cs3 = vec2<f32>(cos(a3), sin(a3));
+    out.uv1 = hex_rot2(uv, out.cs1) + h1.xy;
+    out.uv2 = hex_rot2(uv, out.cs2) + h2.xy;
+    out.uv3 = hex_rot2(uv, out.cs3) + h3.xy;
+    out.gx1 = hex_rot2(gx, out.cs1);
+    out.gy1 = hex_rot2(gy, out.cs1);
+    out.gx2 = hex_rot2(gx, out.cs2);
+    out.gy2 = hex_rot2(gy, out.cs2);
+    out.gx3 = hex_rot2(gx, out.cs3);
+    out.gy3 = hex_rot2(gy, out.cs3);
+    out.weights = weights;
+    return out;
+}
+
+fn hex_sample_rgba(tex: texture_2d<f32>, samp: sampler, ht: HexTileSetup) -> vec4<f32> {
+    let c1 = textureSampleGrad(tex, samp, ht.uv1, ht.gx1, ht.gy1);
+    let c2 = textureSampleGrad(tex, samp, ht.uv2, ht.gx2, ht.gy2);
+    let c3 = textureSampleGrad(tex, samp, ht.uv3, ht.gx3, ht.gy3);
+    return c1 * ht.weights.x + c2 * ht.weights.y + c3 * ht.weights.z;
+}
+
+// Samples a tangent-space normal map with hex-tiling, counter-rotating each tap's XY slope back
+// into the unrotated UV tangent frame before blending.
+fn hex_sample_normal(tex: texture_2d<f32>, samp: sampler, ht: HexTileSetup) -> vec4<f32> {
+    let t1 = textureSampleGrad(tex, samp, ht.uv1, ht.gx1, ht.gy1);
+    let t2 = textureSampleGrad(tex, samp, ht.uv2, ht.gx2, ht.gy2);
+    let t3 = textureSampleGrad(tex, samp, ht.uv3, ht.gx3, ht.gy3);
+    let n1 = vec3<f32>(hex_inv_rot2(t1.xy * 2.0 - vec2<f32>(1.0), ht.cs1), t1.z * 2.0 - 1.0);
+    let n2 = vec3<f32>(hex_inv_rot2(t2.xy * 2.0 - vec2<f32>(1.0), ht.cs2), t2.z * 2.0 - 1.0);
+    let n3 = vec3<f32>(hex_inv_rot2(t3.xy * 2.0 - vec2<f32>(1.0), ht.cs3), t3.z * 2.0 - 1.0);
+    let blended = normalize(n1 * ht.weights.x + n2 * ht.weights.y + n3 * ht.weights.z);
+    let height = t1.a * ht.weights.x + t2.a * ht.weights.y + t3.a * ht.weights.z;
+    return vec4<f32>(blended * 0.5 + vec3<f32>(0.5), height);
 }
 "#;
 

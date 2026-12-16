@@ -33,6 +33,7 @@ mod composite;
 mod config;
 mod contact;
 mod film;
+mod froxel;
 mod introspect;
 mod outline;
 mod outline_mask;
@@ -52,11 +53,18 @@ mod taa_velocity;
 mod taa_watch;
 mod taa_wgsl;
 mod upscale;
+mod vbgi;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
-pub use config::{BloomConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping};
+pub use config::{
+    BloomConfig, FroxelFogConfig, OutlineConfig, PostProcessConfig, SsaoConfig, ToneMapping,
+};
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
+pub use froxel::{
+    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
+    MAX_FROXEL_LIGHTS,
+};
 pub use outline_mask::OutlineMaskPipeline;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
@@ -73,6 +81,7 @@ use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{BLOOM_WGSL, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
+use vbgi::{VbgiAttachments, VbgiPipelines};
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
 pub const MAX_BLOOM_MIPS: usize = 5;
@@ -138,6 +147,7 @@ struct PostAttachments {
     _dummy_bloom_tex: wgpu::Texture,
     dummy_bloom_view: wgpu::TextureView,
     ssao: Option<SsaoAttachments>,
+    vbgi: Option<VbgiAttachments>,
     bloom: Option<BloomAttachments>,
     fxaa: Option<FxaaAttachments>,
     outline: Option<OutlineAttachments>,
@@ -227,6 +237,8 @@ pub struct EffectComposer {
     ssao_1x: OnceLock<SsaoPipelines>,
     ssao_msaa: OnceLock<SsaoPipelines>,
     ssao_uniform_buf: wgpu::Buffer,
+    vbgi_1x: OnceLock<VbgiPipelines>,
+    vbgi_msaa: OnceLock<VbgiPipelines>,
     bloom_bgl: wgpu::BindGroupLayout,
     bloom_prefilter_pipeline: wgpu::RenderPipeline,
     bloom_downsample_pipeline: wgpu::RenderPipeline,
@@ -465,6 +477,7 @@ impl EffectComposer {
             _dummy_bloom_tex: dummy_bloom_tex,
             dummy_bloom_view,
             ssao: None,
+            vbgi: None,
             bloom: None,
             fxaa: None,
             outline: None,
@@ -483,6 +496,8 @@ impl EffectComposer {
             ssao_1x: OnceLock::new(),
             ssao_msaa: OnceLock::new(),
             ssao_uniform_buf,
+            vbgi_1x: OnceLock::new(),
+            vbgi_msaa: OnceLock::new(),
             bloom_bgl,
             bloom_prefilter_pipeline,
             bloom_downsample_pipeline,
@@ -703,16 +718,16 @@ impl EffectComposer {
                 .unwrap_or_else(|| unreachable!())
                 .bgl
         };
-        let ao_view = self
-            .attachments
-            .ssao
-            .as_ref()
-            .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_blur_view);
-        let ao_depth_view = self
-            .attachments
-            .ssao
-            .as_ref()
-            .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_raw_view);
+        let (ao_view, ao_depth_view) = if let Some(v) = &self.attachments.vbgi {
+            (&v.gi_view, &v.norm_view)
+        } else if let Some(s) = &self.attachments.ssao {
+            (&s.ao_blur_view, &s.ao_raw_view)
+        } else {
+            (
+                &self.attachments.dummy_ao_view,
+                &self.attachments.dummy_ao_view,
+            )
+        };
         let bloom_view = self
             .attachments
             .bloom
@@ -749,6 +764,7 @@ impl EffectComposer {
     fn invalidate_attachments(&mut self, device: &wgpu::Device) {
         self.lazy.invalidate();
         self.attachments.ssao = None;
+        self.attachments.vbgi = None;
         self.attachments.bloom = None;
         self.attachments.fxaa = None;
         self.attachments.outline = None;
@@ -839,9 +855,10 @@ impl EffectComposer {
     /// whose stage is now disabled.
     pub fn set_config(&mut self, config: PostProcessConfig) {
         self.config = config;
-        if !(config.ssao.enabled && config.ssao.intensity > 0.0)
-            && self.attachments.ssao.take().is_some()
-        {
+        if !config.ssao.ssao_only_active() && self.attachments.ssao.take().is_some() {
+            self.attachments.composite_bg_dirty = true;
+        }
+        if !config.ssao.vbgi_active() && self.attachments.vbgi.take().is_some() {
             self.attachments.composite_bg_dirty = true;
         }
         if !(config.bloom.enabled && config.bloom.intensity > 0.0)
@@ -1015,7 +1032,9 @@ impl EffectComposer {
         let hdr_w = self.hdr_target.width().max(1) as f32;
         let hdr_h = self.hdr_target.height().max(1) as f32;
 
-        let run_ssao = self.config.ssao.enabled && self.config.ssao.intensity > 0.0;
+        let run_vbgi = self.config.ssao.vbgi_active();
+        let run_classic_ssao = self.config.ssao.ssao_only_active();
+        let run_ssao = run_vbgi || run_classic_ssao;
         let run_bloom = self.config.bloom.enabled && self.config.bloom.intensity > 0.0;
         let run_smaa = self.config.smaa_active();
         let run_fxaa = self.config.fxaa_active();
@@ -1026,10 +1045,17 @@ impl EffectComposer {
             && self.attachments.outline.is_some();
 
         // Lazily allocate enabled optional stages and release disabled ones immediately.
-        if run_ssao {
+        if run_vbgi {
+            self.ensure_vbgi_attachments(device);
+        } else if run_classic_ssao {
             self.ensure_ssao_attachments(device);
-        } else if self.attachments.ssao.take().is_some() {
-            self.attachments.composite_bg_dirty = true;
+        } else {
+            if self.attachments.ssao.take().is_some() {
+                self.attachments.composite_bg_dirty = true;
+            }
+            if self.attachments.vbgi.take().is_some() {
+                self.attachments.composite_bg_dirty = true;
+            }
         }
         self.prepare_hdr_chain(device, queue, camera, run_ssao);
         if run_bloom {
@@ -1049,8 +1075,10 @@ impl EffectComposer {
         }
         self.ensure_composite_bg(device);
 
-        // Stage 1: Depth-reconstructed SSAO + separable 2-pass (5+5) cross-bilateral blur.
-        if run_ssao {
+        // Stage 1: Classic SSAO or Visibility-Bitmask SSGI (VBGI) + separable bilateral blur.
+        if run_vbgi {
+            self.encode_vbgi(device, queue, encoder, camera, hdr_w, hdr_h);
+        } else if run_classic_ssao {
             self.encode_ssao(device, queue, encoder, camera, hdr_w, hdr_h);
         }
 

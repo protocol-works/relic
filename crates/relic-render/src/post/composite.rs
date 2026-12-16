@@ -9,6 +9,7 @@ use super::config::PostProcessConfig;
 use super::film::FILM_WGSL;
 use super::shaders::{
     COMPOSITE_DEPTH_1X_DECL, COMPOSITE_DEPTH_MSAA_DECL, COMPOSITE_WGSL, MULTI_BOUNCE_AO_WGSL,
+    VBGI_RECEIVER_WGSL,
 };
 use super::{FXAA_INTERMEDIATE_FORMAT, create_fullscreen_pipeline};
 use crate::context::uniform_entry;
@@ -24,9 +25,9 @@ pub(super) struct CompositeUniforms {
     mode: [f32; 4],
     /// `[intensity, radius, softness, 0.0]`; an `intensity` of `0.0` skips the vignette.
     vignette: [f32; 4],
-    /// `[intensity, size_px, 0.0, 0.0]`; an `intensity` of `0.0` skips the grain.
+    /// `[intensity, size_px, vbgi_gi_intensity, 0.0]`; an `intensity` of `0.0` skips the grain.
     grain: [f32; 4],
-    /// `[grain_seed, multi_bounce_ao, 0, 0]`.
+    /// `[grain_seed, multi_bounce_ao, vbgi_active, 0]`.
     seed: [u32; 4],
     /// `[inv_proj[2].z, inv_proj[3].z, inv_proj[2].w, inv_proj[3].w]` for view-space Z reconstruction.
     depth_proj: [f32; 4],
@@ -45,6 +46,12 @@ impl CompositeUniforms {
     ) -> Self {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         let (vignette, grain) = (config.vignette, config.film_grain);
+        let vbgi_on = apply_ao && config.ssao.vbgi;
+        let vbgi_gi = if vbgi_on {
+            config.ssao.gi_intensity.max(0.0)
+        } else {
+            0.0
+        };
         Self {
             params: [
                 config.exposure.max(0.0),
@@ -64,14 +71,14 @@ impl CompositeUniforms {
                 [0.0; 4]
             },
             grain: if grain.active() {
-                [grain.intensity, grain.size_px.max(1.0), 0.0, 0.0]
+                [grain.intensity, grain.size_px.max(1.0), vbgi_gi, 0.0]
             } else {
-                [0.0; 4]
+                [0.0, 0.0, vbgi_gi, 0.0]
             },
             seed: [
                 grain.seed,
                 u32::from(apply_ao && config.ssao.multi_bounce),
-                0,
+                u32::from(vbgi_on),
                 0,
             ],
             depth_proj: [0.0; 4],
@@ -86,7 +93,8 @@ impl CompositeUniforms {
         self
     }
 
-    /// Enables the depth-aware `2×2` bilateral upsample for half-resolution SSAO.
+    /// Populates the HDR scene viewport dimensions and enables depth-aware `2×2` bilateral
+    /// upsampling when half-resolution SSAO or VBGI is active.
     pub(super) fn with_bilateral_ao(
         mut self,
         enabled: bool,
@@ -95,6 +103,9 @@ impl CompositeUniforms {
         hdr_w: f32,
         hdr_h: f32,
     ) -> Self {
+        let w = hdr_w.max(1.0);
+        let h = hdr_h.max(1.0);
+        self.viewport = [w, h, 1.0 / w, 1.0 / h];
         if enabled {
             self.mode[2] = 1.0;
             self.mode[3] = 1.0 / (ao_radius.max(0.01) * 0.15).max(0.025);
@@ -104,9 +115,6 @@ impl CompositeUniforms {
                 inv_proj.z_axis.w,
                 inv_proj.w_axis.w,
             ];
-            let w = hdr_w.max(1.0);
-            let h = hdr_h.max(1.0);
-            self.viewport = [w, h, 1.0 / w, 1.0 / h];
         }
         self
     }
@@ -132,8 +140,10 @@ impl CompositePipelines {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-composite-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{FILM_WGSL}\n{MULTI_BOUNCE_AO_WGSL}\n{depth_decl}\n{COMPOSITE_WGSL}")
-                    .into(),
+                format!(
+                    "{FILM_WGSL}\n{MULTI_BOUNCE_AO_WGSL}\n{VBGI_RECEIVER_WGSL}\n{depth_decl}\n{COMPOSITE_WGSL}"
+                )
+                .into(),
             ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -260,5 +270,13 @@ mod tests {
         assert_eq!(u.grain, [0.1, 1.0, 0.0, 0.0]);
         assert_eq!(u.seed, [7, 0, 0, 0]);
         assert_eq!(u.vignette, [1.0, 0.0, 1e-4, 0.0]);
+    }
+
+    #[test]
+    fn pbr_neutral_tone_mapping_uploads_code_4() {
+        let config =
+            PostProcessConfig::new().with_tone_mapping(crate::post::ToneMapping::PbrNeutral);
+        let u = CompositeUniforms::new(&config, false, false, false);
+        assert_eq!(u.mode[0], 4.0);
     }
 }

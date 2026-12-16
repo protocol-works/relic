@@ -106,6 +106,9 @@ pub struct Scene {
     /// decoupled from [`Self::environment_intensity`]; `0.0` disables studio fill/rim for natural
     /// exterior or golden-hour lighting while keeping HDR/IBL reflections active).
     pub studio_fill_intensity: f32,
+    /// Enables Turquin multi-scattering GGX energy compensation so rough metals and dielectrics
+    /// preserve energy instead of darkening (default `true`).
+    pub multi_scattering_ggx: bool,
     /// Edge bevel highlight on box geometries (`0.0` disables; default `0.14`).
     pub box_bevel: f32,
     /// Animation time in seconds passed to animated shaders (such as ribbon pulses and custom WGSL).
@@ -155,6 +158,7 @@ impl Scene {
             atmosphere: None,
             environment_intensity: 1.0,
             studio_fill_intensity: 1.0,
+            multi_scattering_ggx: true,
             box_bevel: 0.14,
             time: 0.0,
         }
@@ -245,6 +249,13 @@ impl Scene {
     #[must_use]
     pub fn with_environment_intensity(mut self, intensity: f32) -> Self {
         self.environment_intensity = intensity.max(0.0);
+        self
+    }
+
+    /// Enables or disables Turquin multi-scattering GGX energy compensation (default `true`).
+    #[must_use]
+    pub fn with_multi_scattering_ggx(mut self, enabled: bool) -> Self {
+        self.multi_scattering_ggx = enabled;
         self
     }
 

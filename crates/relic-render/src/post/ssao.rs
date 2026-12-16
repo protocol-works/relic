@@ -207,6 +207,8 @@ impl EffectComposer {
         {
             return;
         }
+        // Release VBGI attachments when switching back to classic SSAO.
+        self.attachments.vbgi = None;
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
         let (ao_w, ao_h) = if half_res {
             (w.div_ceil(2).max(1), h.div_ceil(2).max(1))

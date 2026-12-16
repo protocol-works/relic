@@ -12,8 +12,8 @@ use relic_core::{
 };
 
 use super::{
-    BokehConfig, ContactShadowConfig, LightShaftConfig, PostProcessConfig, SsaoConfig, SsrConfig,
-    TaaConfig,
+    BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
+    SsaoConfig, SsrConfig, TaaConfig,
 };
 
 /// The settings of the post stages whose output the resolve accumulates: ambient occlusion,
@@ -26,6 +26,7 @@ pub(super) struct UpstreamConfig {
     contact_shadows: ContactShadowConfig,
     ssr: SsrConfig,
     light_shafts: LightShaftConfig,
+    froxel_fog: Option<FroxelFogConfig>,
     bokeh: BokehConfig,
     taa: TaaConfig,
 }
@@ -48,12 +49,14 @@ impl UpstreamConfig {
             taa,
             film_grain: _,
             vignette: _,
+            froxel_fog,
         } = *config;
         Self {
             ssao,
             contact_shadows,
             ssr,
             light_shafts,
+            froxel_fog,
             bokeh,
             taa,
         }
@@ -101,6 +104,7 @@ pub(super) struct SceneWatch {
     background: [u32; 3],
     environment_intensity: u32,
     studio_fill_intensity: u32,
+    multi_scattering_ggx: bool,
     box_bevel: u32,
     /// [`Scene::environment`], compared by `EnvironmentConfig::draws_like`.
     environment: Option<EnvironmentConfig>,
@@ -168,6 +172,7 @@ impl SceneWatch {
             &mut self.studio_fill_intensity,
             scene.studio_fill_intensity.to_bits(),
         );
+        changed |= update(&mut self.multi_scattering_ggx, scene.multi_scattering_ggx);
         changed |= update(&mut self.box_bevel, scene.box_bevel.to_bits());
         changed |= match (&mut self.environment, &scene.environment) {
             (Some(kept), Some(env)) if kept.draws_like(env) => false,

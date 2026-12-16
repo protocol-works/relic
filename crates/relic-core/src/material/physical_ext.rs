@@ -120,6 +120,34 @@ impl StandardMaterial {
         self.iridescence_thickness_range[1]
     }
 
+    /// Enables constant-time stochastic microfacet glints (snow, car-paint metallic flakes,
+    /// mineral sparkle) with sparkle `strength` (`0.0..=4.0`, `0.0` = off) and UV-space cell
+    /// `density` (`1.0..=16384.0`, default `64.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_glints(mut self, strength: f32, density: f32) -> Self {
+        self.glint_strength = if strength.is_finite() {
+            strength.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        self.glint_density = if density.is_finite() {
+            density.clamp(1.0, 16_384.0)
+        } else {
+            64.0
+        };
+        self
+    }
+
+    /// Enables or disables real-time Mikkelsen 3-tap hex-tiling anti-repetition sampling on this
+    /// material's base texture maps (default `false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_hex_tiling(mut self, enabled: bool) -> Self {
+        self.hex_tiling = enabled;
+        self
+    }
+
     /// Beer–Lambert absorption coefficient `σₐ = -ln(attenuation_color) / attenuation_distance`
     /// per world unit and colour channel, so light that travels a distance `d` through the volume
     /// keeps `exp(-σₐ · d)` of its energy. All zero when the volume does not absorb.

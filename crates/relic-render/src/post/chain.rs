@@ -11,6 +11,9 @@ use relic_core::Camera;
 use super::EffectComposer;
 use super::bokeh::BokehStage;
 use super::contact::OcclusionStage;
+use super::froxel::FroxelFogSources;
+#[cfg(feature = "compute")]
+use super::froxel::{FroxelStage, supports_froxel_compute};
 use super::shafts::{LightShaftSources, ShaftStage};
 use super::smaa::SmaaStage;
 use super::ssr::SsrStage;
@@ -23,6 +26,8 @@ const SSR_BIT: u8 = 1 << 1;
 const BOKEH_BIT: u8 = 1 << 2;
 const SHAFT_BIT: u8 = 1 << 3;
 const TAA_BIT: u8 = 1 << 4;
+#[cfg(feature = "compute")]
+const FROXEL_BIT: u8 = 1 << 5;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -30,6 +35,8 @@ pub(super) struct LazyStages {
     occlusion: Option<Box<OcclusionStage>>,
     ssr: Option<Box<SsrStage>>,
     shafts: Option<Box<ShaftStage>>,
+    #[cfg(feature = "compute")]
+    froxel: Option<Box<FroxelStage>>,
     bokeh: Option<Box<BokehStage>>,
     smaa: Option<Box<SmaaStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
@@ -37,6 +44,8 @@ pub(super) struct LazyStages {
     light_dir: Option<Vec3>,
     /// Shadow maps and lights that form light shafts.
     shaft_sources: Option<LightShaftSources>,
+    /// Shadow atlas and scene lights for froxel volumetric fog.
+    froxel_sources: Option<FroxelFogSources>,
     /// Whether the SSR surface prepass was prepared since the last [`EffectComposer::encode_post`].
     ssr_surface_stamped: bool,
     /// HDR chain stages that ran last frame.
@@ -61,6 +70,10 @@ impl LazyStages {
         if let Some(stage) = &mut self.shafts {
             stage.release();
         }
+        #[cfg(feature = "compute")]
+        if let Some(stage) = &mut self.froxel {
+            stage.release();
+        }
         if let Some(stage) = &mut self.bokeh {
             stage.release();
         }
@@ -78,12 +91,17 @@ impl LazyStages {
 
     /// Estimated GPU bytes of every allocated lazy target.
     pub(super) fn bytes(&self) -> u64 {
-        self.occlusion.as_ref().map_or(0, |s| s.bytes())
+        let base = self.occlusion.as_ref().map_or(0, |s| s.bytes())
             + self.ssr.as_ref().map_or(0, |s| s.bytes())
             + self.shafts.as_ref().map_or(0, |s| s.bytes())
             + self.bokeh.as_ref().map_or(0, |s| s.bytes())
             + self.smaa.as_ref().map_or(0, |s| s.bytes())
-            + self.taa.as_ref().map_or(0, |s| s.bytes())
+            + self.taa.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(feature = "compute")]
+        let froxel = self.froxel.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "compute"))]
+        let froxel = 0;
+        base + froxel
     }
 }
 
@@ -108,12 +126,36 @@ impl EffectComposer {
         self.lazy.shaft_sources = sources;
     }
 
+    /// Sets the shadow atlas and scene lights consumed by froxel volumetric fog
+    /// ([`super::FroxelFogConfig`]), or `None` for ambient-only fog.
+    ///
+    /// [`crate::Renderer`] calls this each frame automatically. The next [`Self::encode_post`]
+    /// consumes and drops the sources, so standalone callers should set them each frame.
+    pub fn set_froxel_fog_sources(&mut self, sources: Option<FroxelFogSources>) {
+        self.lazy.froxel_sources = sources;
+    }
+
+    /// Returns `true` when froxel volumetric fog is configured, active, and supported on this
+    /// build and device (`--features compute` + compute-capable limits).
+    pub(super) fn froxel_fog_active(&self) -> bool {
+        #[cfg(feature = "compute")]
+        {
+            self.config.froxel_fog.is_some_and(|c| c.active())
+                && supports_froxel_compute(&self.device)
+        }
+        #[cfg(not(feature = "compute"))]
+        {
+            false
+        }
+    }
+
     /// Returns `true` when an enabled stage reads the scene depth buffer after the scene pass, so
     /// the renderer must store depth instead of discarding it.
     pub fn needs_scene_depth(&self) -> bool {
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
             || self.config.ssr.active()
             || self.config.light_shafts.active()
+            || self.froxel_fog_active()
             || self.config.bokeh.active()
             || self.config.taa.enabled
     }
@@ -174,6 +216,21 @@ impl EffectComposer {
             .is_some_and(|s| s.has_attachments())
     }
 
+    /// Returns `true` if the 3D froxel volumetric fog volumes and composite target are allocated.
+    pub fn has_froxel_fog_attachments(&self) -> bool {
+        #[cfg(feature = "compute")]
+        {
+            self.lazy
+                .froxel
+                .as_ref()
+                .is_some_and(|s| s.has_attachments())
+        }
+        #[cfg(not(feature = "compute"))]
+        {
+            false
+        }
+    }
+
     /// Returns `true` if the depth-of-field targets are allocated.
     pub fn has_bokeh_attachments(&self) -> bool {
         self.lazy
@@ -187,24 +244,33 @@ impl EffectComposer {
         self.lazy.smaa.as_ref().is_some_and(|s| s.has_attachments())
     }
 
-    /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, bokeh, SMAA, TAA)
-    /// has been created and compiled its pipelines. A composer whose config never enabled one
-    /// returns `false`.
+    /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, froxel fog,
+    /// bokeh, SMAA, TAA) has been created and compiled its pipelines. A composer whose config
+    /// never enabled one returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
-        self.lazy.occlusion.is_some()
+        let base = self.lazy.occlusion.is_some()
             || self.lazy.ssr.is_some()
             || self.lazy.shafts.is_some()
             || self.lazy.bokeh.is_some()
             || self.lazy.smaa.is_some()
-            || self.lazy.taa.is_some()
+            || self.lazy.taa.is_some();
+        #[cfg(feature = "compute")]
+        let froxel = self.lazy.froxel.is_some();
+        #[cfg(not(feature = "compute"))]
+        let froxel = false;
+        base || froxel
     }
 
     /// Frees the targets of every lazy stage the current config disables.
     pub(super) fn release_disabled_lazy_stages(&mut self) {
         let cfg = self.config;
-        let ssao = cfg.ssao.enabled && cfg.ssao.intensity > 0.0;
-        let hdr_reader =
-            cfg.ssr.active() || cfg.light_shafts.active() || cfg.bokeh.active() || cfg.taa.enabled;
+        let ssao = cfg.ssao.active();
+        let froxel_active = self.froxel_fog_active();
+        let hdr_reader = cfg.ssr.active()
+            || cfg.light_shafts.active()
+            || froxel_active
+            || cfg.bokeh.active()
+            || cfg.taa.enabled;
         let mut chain_freed = false;
         if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
@@ -221,6 +287,11 @@ impl EffectComposer {
         if !cfg.light_shafts.active()
             && let Some(stage) = &mut self.lazy.shafts
         {
+            chain_freed |= stage.has_attachments();
+            stage.release();
+        }
+        #[cfg(feature = "compute")]
+        if !froxel_active && let Some(stage) = &mut self.lazy.froxel {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
@@ -267,14 +338,20 @@ impl EffectComposer {
                 cfg.light_shafts.active() && s.lights().any(cfg.light_shafts.spot_lights)
             });
         let shafts = shaft_sources.is_some();
+        let froxel = self.froxel_fog_active();
         let bokeh = cfg.bokeh.active();
         let taa = cfg.taa.enabled;
         // Ambient occlusion is folded into the HDR color before a stage that reads it, so it is
         // reflected, defocused and accumulated together with the surfaces it darkens.
-        let occlusion = contact || (run_ssao && (ssr || shafts || bokeh || taa));
+        let occlusion = contact || (run_ssao && (ssr || shafts || froxel || bokeh || taa));
+        #[cfg(feature = "compute")]
+        let froxel_bit = u8::from(froxel) * FROXEL_BIT;
+        #[cfg(not(feature = "compute"))]
+        let froxel_bit = 0;
         let mask = (u8::from(occlusion) * OCCLUSION_BIT)
             | (u8::from(ssr) * SSR_BIT)
             | (u8::from(shafts) * SHAFT_BIT)
+            | froxel_bit
             | (u8::from(bokeh) * BOKEH_BIT)
             | (u8::from(taa) * TAA_BIT);
 
@@ -285,6 +362,10 @@ impl EffectComposer {
             stage.release();
         }
         if !shafts && let Some(stage) = &mut self.lazy.shafts {
+            stage.release();
+        }
+        #[cfg(feature = "compute")]
+        if !froxel && let Some(stage) = &mut self.lazy.froxel {
             stage.release();
         }
         if !bokeh && let Some(stage) = &mut self.lazy.bokeh {
@@ -327,16 +408,21 @@ impl EffectComposer {
         };
         let mut color = self.hdr_target.resolve_view().clone();
         if occlusion {
-            let ao = self
-                .attachments
-                .ssao
-                .as_ref()
-                .map_or(&self.attachments.dummy_ao_view, |s| &s.ao_blur_view);
+            let (ao, ao_norm) = if let Some(v) = &self.attachments.vbgi {
+                (&v.gi_view, &v.norm_view)
+            } else if let Some(s) = &self.attachments.ssao {
+                (&s.ao_blur_view, &self.attachments.dummy_ao_view)
+            } else {
+                (
+                    &self.attachments.dummy_ao_view,
+                    &self.attachments.dummy_ao_view,
+                )
+            };
             color = self
                 .lazy
                 .occlusion
                 .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
-                .prepare(&cx, &color, ao);
+                .prepare(&cx, &color, ao, ao_norm);
         }
         if ssr
             && let Some(stage) = &mut self.lazy.ssr
@@ -350,6 +436,15 @@ impl EffectComposer {
                 .shafts
                 .get_or_insert_with(|| Box::new(ShaftStage::new(device)))
                 .prepare(&cx, &color, sources);
+        }
+        #[cfg(feature = "compute")]
+        if froxel {
+            let froxel_sources = self.lazy.froxel_sources.as_ref();
+            color = self
+                .lazy
+                .froxel
+                .get_or_insert_with(|| Box::new(FroxelStage::new(device)))
+                .prepare(&cx, &color, froxel_sources);
         }
         if bokeh {
             color = self
@@ -392,6 +487,9 @@ impl EffectComposer {
         // The sources belong to this frame only: dropping them here keeps a composer that is no
         // longer fed from holding the shadow atlas or marching another frame's lights.
         let shaft_sources = self.lazy.shaft_sources.take();
+        let froxel_sources = self.lazy.froxel_sources.take();
+        #[cfg(not(feature = "compute"))]
+        let _ = froxel_sources;
         let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
             return;
         };
@@ -417,7 +515,7 @@ impl EffectComposer {
                 &self.config.contact_shadows,
                 self.lazy.light_dir,
                 self.lazy.ao_folded,
-                self.config.ssao.multi_bounce,
+                &self.config.ssao,
             );
         }
         if mask & SSR_BIT != 0
@@ -429,6 +527,12 @@ impl EffectComposer {
             && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
         {
             stage.encode(&cx, encoder, &self.config.light_shafts, sources);
+        }
+        #[cfg(feature = "compute")]
+        if mask & FROXEL_BIT != 0
+            && let (Some(stage), Some(cfg)) = (&mut self.lazy.froxel, &self.config.froxel_fog)
+        {
+            stage.encode(&cx, encoder, cfg, froxel_sources.as_ref());
         }
         if mask & BOKEH_BIT != 0
             && let Some(stage) = &self.lazy.bokeh

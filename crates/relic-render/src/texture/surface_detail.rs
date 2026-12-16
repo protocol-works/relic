@@ -26,7 +26,8 @@ pub(crate) struct SurfaceDetailUniform {
     /// `x` albedo strength, `y` normal strength, `z` `1.0` when the roughness map's alpha masks
     /// the detail, `w` `1.0` when a detail texture is bound.
     pub(crate) detail: [f32; 4],
-    /// `x` parallax scale in base repeats (`0.0` off), `y` minimum and `z` maximum layers.
+    /// `x` parallax scale in base repeats (`0.0` off), `y` minimum and `z` maximum layers,
+    /// `w` `1.0` when Mikkelsen 3-tap hex-tiling anti-repetition is enabled.
     pub(crate) parallax: [f32; 4],
     /// `x` distance where parallax starts to fade, `y` where it is gone.
     pub(crate) parallax_fade: [f32; 4],
@@ -77,6 +78,13 @@ impl SurfaceDetailUniform {
             uniform.parallax_fade = [start, end, 0.0, 0.0];
         }
         uniform
+    }
+
+    /// Enables or disables Mikkelsen 3-tap hex-tiling anti-repetition (`parallax.w`).
+    #[inline]
+    pub(crate) const fn with_hex_tiling(mut self, enabled: bool) -> Self {
+        self.parallax[3] = if enabled { 1.0 } else { 0.0 };
+        self
     }
 
     /// The uniform's bits, which key the bind group holding it.

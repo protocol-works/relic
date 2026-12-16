@@ -1829,6 +1829,7 @@ mod tests {
         assert!(world.toggle_fxaa());
 
         assert_eq!(world.cycle_tone_mapping(), ToneMapping::AgX);
+        assert_eq!(world.cycle_tone_mapping(), ToneMapping::PbrNeutral);
         assert_eq!(world.cycle_tone_mapping(), ToneMapping::Reinhard);
         assert_eq!(world.cycle_tone_mapping(), ToneMapping::None);
         assert_eq!(world.cycle_tone_mapping(), ToneMapping::Aces);

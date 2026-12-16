@@ -3,10 +3,17 @@
 use super::EffectComposer;
 
 impl EffectComposer {
-    /// Returns `true` if half-resolution SSAO attachments are currently allocated on the GPU.
+    /// Returns `true` if SSAO or VBGI attachments are currently allocated on the GPU.
     #[inline]
     pub fn has_ssao_attachments(&self) -> bool {
-        self.attachments.ssao.is_some()
+        self.attachments.ssao.is_some() || self.attachments.vbgi.is_some()
+    }
+
+    /// Returns `true` if Visibility-Bitmask SSGI (VBGI) attachments are currently allocated on the
+    /// GPU.
+    #[inline]
+    pub fn has_vbgi_attachments(&self) -> bool {
+        self.attachments.vbgi.is_some()
     }
 
     /// Returns `true` if the HDR bloom mip pyramid is currently allocated on the GPU.
@@ -28,10 +35,18 @@ impl EffectComposer {
         self.attachments.outline.is_some()
     }
 
-    /// Returns `true` if either `1×` or `4×` MSAA SSAO render pipelines have been compiled.
+    /// Returns `true` if either `1×` or `4×` MSAA SSAO (or VBGI) render pipelines have been
+    /// compiled.
     #[inline]
     pub fn has_ssao_pipelines(&self) -> bool {
-        self.ssao_1x.get().is_some() || self.ssao_msaa.get().is_some()
+        self.ssao_1x.get().is_some() || self.ssao_msaa.get().is_some() || self.has_vbgi_pipelines()
+    }
+
+    /// Returns `true` if either `1×` or `4×` MSAA Visibility-Bitmask SSGI (VBGI) render pipelines
+    /// have been compiled.
+    #[inline]
+    pub fn has_vbgi_pipelines(&self) -> bool {
+        self.vbgi_1x.get().is_some() || self.vbgi_msaa.get().is_some()
     }
 
     /// Returns `true` if outline mask or overlay render pipelines have been compiled.
@@ -49,6 +64,9 @@ impl EffectComposer {
         let mut total = 0_u64;
         if let Some(s) = &self.attachments.ssao {
             total += u64::from(s.width) * u64::from(s.height) * super::ssao::SSAO_BYTES_PER_TEXEL;
+        }
+        if let Some(v) = &self.attachments.vbgi {
+            total += u64::from(v.width) * u64::from(v.height) * super::vbgi::VBGI_BYTES_PER_TEXEL;
         }
         if let Some(b) = &self.attachments.bloom {
             for m in &b.bloom_mips {

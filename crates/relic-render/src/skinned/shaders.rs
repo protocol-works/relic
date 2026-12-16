@@ -215,6 +215,7 @@ struct BrdfSurface {
     aniso_at: f32,
     aniso_ab: f32,
     aniso_iso: f32,
+    ms_comp: vec3<f32>,
 };
 
 fn build_brdf_surface(
@@ -272,6 +273,7 @@ fn build_brdf_surface(
     surf.aniso_at = alpha;
     surf.aniso_ab = alpha;
     surf.aniso_iso = alpha * alpha;
+    surf.ms_comp = vec3<f32>(1.0);
     return surf;
 }
 
@@ -291,7 +293,7 @@ fn eval_direct_brdf(
     let f = f_schlick(vdoth, surf.f0);
 
     let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * g * inv_denom) * f;
+    let spec = (d * g * inv_denom) * f * surf.ms_comp;
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if surf.has_sheen {
@@ -487,6 +489,14 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             n, v, ndotv, albedo, f0, metallic, roughness,
             diffuse_loss, clearcoat, cc_rough, sheen_rgb, sheen_rough,
         );
+        let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
+        let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
+        let ms_comp = select(
+            vec3<f32>(1.0),
+            vec3<f32>(1.0) + f0 * (1.0 / e_ss - 1.0),
+            u.irr_fog.w > 0.5,
+        );
+        surf.ms_comp = ms_comp;
         let aniso_strength = min(length(aniso_film.xy), 1.0);
         if aniso_strength > 1e-4 {
             let stretch = aniso_direction(n, dp1, dp2, duv1, duv2, aniso_film.xy / aniso_strength);
@@ -537,13 +547,12 @@ const SKINNED_TAIL_WGSL: &str = r#"
         if ibl_intensity > 0.0 {
             let rot_n = rotate_env_y(n, u.ibl_params.y, u.ibl_params.z);
             let rot_refl = rotate_env_y(refl, u.ibl_params.y, u.ibl_params.z);
-            let brdf = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
             let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
             let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
 
             ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
-            env_spec = prefiltered * (f_env * brdf.x + vec3<f32>(brdf.y)) * ao * cc_atten;
+            env_spec = prefiltered * (f_env * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp * ao * cc_atten;
 
             if surf.has_clearcoat {
                 let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;
@@ -559,7 +568,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
             ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
             env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
-                * f_env * env_scale * ao * cc_atten;
+                * f_env * ms_comp * env_scale * ao * cc_atten;
             if surf.has_clearcoat {
                 env_spec += studio_env(refl, primary_key_dir, primary_key_tint, cc_rough)
                     * (clearcoat * f_cc_env * env_scale * ao);

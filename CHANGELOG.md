@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Multi-Scattering GGX, Khronos PBR Neutral Tone Mapping, Stochastic Glints & Hex-Tiling
+
+- `Scene::multi_scattering_ggx` (`Scene::with_multi_scattering_ggx`, `Scene::set_multi_scattering_ggx`,
+  `SceneLighting::with_multi_scattering_ggx`, default `true`) applies Turquin's multi-scattering GGX
+  energy-compensation factor (`1 + F0 * (1 / max(E_ss, 0.05) - 1)`) across instanced, VAT, and
+  skinned mesh shaders by reusing the existing `brdf_ltc_lut` with zero extra textures or passes.
+- `ToneMapping::PbrNeutral` adds the official Khronos PBR Neutral display transform to
+  `EffectComposer`, preserving saturated midtone colors with zero hue shift and smooth highlight
+  desaturation.
+- `StandardMaterial::glint_strength` and `StandardMaterial::glint_density`
+  (`StandardMaterial::with_glints`, `InstanceData::with_glints`, default `0.0` / `64.0`) add an
+  O(1) memory-free screen-footprint stochastic microfacet glint lobe packed into existing instance
+  attributes (still 16 vertex attributes, zero cost when disabled).
+- `StandardMaterial::hex_tiling` (`StandardMaterial::with_hex_tiling`, default `false`) enables
+  zero-LUT Mikkelsen 3-tap triangle/hex-grid stochastic UV sampling with rotated `textureSampleGrad`
+  derivatives and tangent-space normal counter-rotation (zero cost when disabled).
+- Added two interactive Relic+Rune feature showcase scenes in `relic-example-scenes` (`pbr-papers`
+  and `vbgi-atmosphere`) with `FeatureScene` hooks for tone mapping, VBGI, and froxel fog wired in
+  `rune-embed`.
+
+### Added — Visibility-Bitmask Screen-Space Indirect Lighting (VBGI)
+
+- `SsaoConfig::vbgi` (`SsaoConfig::with_vbgi`, `SsaoConfig::gi_intensity` /
+  `with_gi_intensity`, `SsaoConfig::gi_thickness` / `with_gi_thickness`,
+  `EffectComposer::has_vbgi_attachments`, `EffectComposer::has_vbgi_pipelines`, default `false`)
+  upgrades SSAO to Visibility-Bitmask Screen-Space Indirect Lighting (Therrien et al. 2023) using
+  32-bit `u32` cosine-weighted sector bitmasks across IGN-rotated slices for thin-geometry-accurate
+  ambient occlusion, 4-octant popcount bent-normal alignment, 1-bounce colored diffuse global
+  illumination, and separable `7+7` depth/normal-aware cross-bilateral denoising + upsampling across
+  both direct tone-map compositing and HDR occlusion folding (`ContactShadowConfig` / `TaaConfig`),
+  requiring only `wgpu::Features::empty()`.
+
+### Added — Opt-in Temporally Filtered Froxel Volumetric Fog (`--features compute`)
+
+- `FroxelFogConfig` (`PostProcessConfig::froxel_fog: Option<FroxelFogConfig>`,
+  `PostProcessConfig::with_froxel_fog`, `PostProcessConfig::without_froxel_fog`, default `None` =
+  zero-cost no-op; re-exported in `relic::prelude`) adds opt-in temporally filtered froxel
+  volumetric fog over a frustum-aligned `96 × 54 × 48` `Rgba16Float` 3D grid under
+  `--features compute` (with `Features::empty()` and graceful no-op fallback on non-compute
+  devices or default builds).
+- Three-pass compute + HDR composite pipeline (`FroxelFogLights`, `FroxelFogSources`,
+  `EffectComposer::set_froxel_fog_sources`, `EffectComposer::has_froxel_fog_attachments`):
+  Pass 1 evaluates exponential height-fog density, directional CSM shadows, point/spot light
+  scattering, Henyey-Greenstein phase anisotropy, and previous-frame temporal reprojection;
+  Pass 2 performs front-to-back analytical transmittance and in-scattering accumulation;
+  Pass 3 composites via a single trilinear 3D texture lookup respecting scene depth.
+
 ### Added — Screen-Space Coverage LOD, IGN Dithered Cross-Fade & Per-Instance InstancedMesh LOD
 
 - `Lod` and `LodEntry` support opt-in FOV- and resolution-independent screen-space coverage

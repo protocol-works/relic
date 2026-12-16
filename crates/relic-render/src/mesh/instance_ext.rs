@@ -6,6 +6,55 @@ use relic_core::StandardMaterial;
 
 use super::InstanceData;
 
+/// Packs `ao_intensity` (`0.0..=1.0`), `glint_strength` (`0.0..=4.0`), and `glint_density`
+/// (`1.0..=16384.0`) into a single `f32` for [`InstanceData::shadow_flags`]`[1]`.
+///
+/// When `glint_strength <= 0.0`, returns `ao_intensity` unchanged (`>= 0.0`) for full backwards
+/// compatibility. When `glint_strength > 0.0`, encodes a 24-bit integer `(ao_q << 17) | (str_q <<
+/// 8) | dens_q` as a negative exact `f32` (`<= -256.0`).
+pub(crate) fn pack_ao_and_glints(
+    ao_intensity: f32,
+    glint_strength: f32,
+    glint_density: f32,
+) -> f32 {
+    let ao = if ao_intensity.is_finite() {
+        ao_intensity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let strength = if glint_strength.is_finite() {
+        glint_strength.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    if strength <= 0.0 {
+        return ao;
+    }
+    let density = if glint_density.is_finite() {
+        glint_density.clamp(1.0, 16_384.0)
+    } else {
+        64.0
+    };
+    let ao_q = (ao * 127.0).round() as u32;
+    let str_q = ((strength / 4.0) * 511.0).round().clamp(1.0, 511.0) as u32;
+    let dens_q = ((density.log2() / 14.0) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let bits = (ao_q << 17) | (str_q << 8) | dens_q;
+    -(bits as f32)
+}
+
+/// Unpacks `(ao_intensity, glint_strength, glint_density)` encoded by [`pack_ao_and_glints`],
+/// mirroring `unpack_ao_glint` in WGSL.
+pub(crate) fn unpack_ao_and_glints(packed: f32) -> (f32, f32, f32) {
+    if packed >= 0.0 {
+        return (packed.clamp(0.0, 1.0), 0.0, 64.0);
+    }
+    let bits = (-packed + 0.5).floor() as u32;
+    let ao = ((bits >> 17) & 127) as f32 * (1.0 / 127.0);
+    let strength = ((bits >> 8) & 511) as f32 * (4.0 / 511.0);
+    let density = ((bits & 255) as f32 * (14.0 / 255.0)).exp2();
+    (ao, strength, density)
+}
+
 /// Packs an alpha-cutout `cutoff` (`0.0..=1.0`) and screen-space `mip_scale` (`0.0..=2.0`) into a
 /// single `f32` for [`InstanceData::shadow_flags`]`[2]` and [`crate::SkinnedDrawUniforms`].
 ///
@@ -163,6 +212,7 @@ impl InstanceData {
             .with_transmission(m.transmission, m.ior, thickness)
             .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
             .with_ao_intensity(m.ao_intensity)
+            .with_glints(m.glint_strength, m.glint_density)
             .with_alpha_cutoff_and_mip_scale(m.alpha_cutoff, m.effective_alpha_mip_scale())
             .with_volume_absorption(m.attenuation_coefficient())
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
@@ -297,6 +347,17 @@ impl InstanceData {
         self.volume_iridescence[3] = strength;
         self.aniso_film[2] = ior;
         self.aniso_film[3] = thickness_nm;
+        self
+    }
+
+    /// Enables constant-time stochastic microfacet glints with sparkle `strength` (`0.0..=4.0`,
+    /// `0.0` = disabled) and UV-space cell `density` (`1.0..=16384.0`, default `64.0`), preserving
+    /// the instance's ambient occlusion intensity.
+    #[inline]
+    #[must_use]
+    pub fn with_glints(mut self, strength: f32, density: f32) -> Self {
+        let (ao, _, _) = unpack_ao_and_glints(self.shadow_flags[1]);
+        self.shadow_flags[1] = pack_ao_and_glints(ao, strength, density);
         self
     }
 }

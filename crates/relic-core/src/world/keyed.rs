@@ -324,6 +324,13 @@ impl Scene {
         self
     }
 
+    /// Enables or disables Turquin multi-scattering GGX energy compensation (default `true`) in
+    /// place.
+    pub fn set_multi_scattering_ggx(&mut self, enabled: bool) -> &mut Self {
+        self.multi_scattering_ggx = enabled;
+        self
+    }
+
     /// Sets box-edge bevel highlight strength (`0.0` disables; default `0.14`) in place.
     pub fn set_box_bevel(&mut self, bevel: f32) -> &mut Self {
         self.box_bevel = if bevel.is_finite() {

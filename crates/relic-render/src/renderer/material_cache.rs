@@ -218,7 +218,8 @@ impl Renderer {
             });
             // Parallax reads the height from the normal map's alpha.
             let parallax = material.parallax.filter(|_| tex.maps[1].is_some());
-            let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax);
+            let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax)
+                .with_hex_tiling(material.hex_tiling);
             let key = DetailKey {
                 texture,
                 slot: self.surface_details.slot(texture, &uniform),

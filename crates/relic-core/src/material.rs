@@ -134,6 +134,16 @@ pub struct StandardMaterial {
     /// Surface wetness / puddle saturation in `0.0..=1.0` (`0.0` = dry, `1.0` = soaked; see
     /// [`Self::with_wetness`]).
     pub wetness: f32,
+    /// Stochastic microfacet glint sparkle intensity (`0.0` = disabled, default `0.0`; see
+    /// [`Self::with_glints`]).
+    pub glint_strength: f32,
+    /// UV-space microfacet cell density for stochastic glints (default `64.0`; see
+    /// [`Self::with_glints`]).
+    pub glint_density: f32,
+    /// Enables real-time Mikkelsen 3-tap hex-grid stochastic UV sampling to eliminate visible
+    /// texture tiling repetition without lookup textures (default `false`; see
+    /// [`Self::with_hex_tiling`]).
+    pub hex_tiling: bool,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -202,6 +212,9 @@ impl StandardMaterial {
             detail_map: None,
             parallax: None,
             wetness: 0.0,
+            glint_strength: 0.0,
+            glint_density: 64.0,
+            hex_tiling: false,
         }
     }
 
