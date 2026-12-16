@@ -704,7 +704,7 @@ fn letters_whose_glyph_the_font_cannot_supply_are_counted() {
         .map(|i| (i as i16, (i % 2 * 100) as i16, true))
         .collect();
     let font = font_with_glyph(teeth);
-    assert!(font.try_outline(font.glyph_id('#')).is_err());
+    let _err = font.try_outline(font.glyph_id('#')).unwrap_err();
 
     let solid = text_mesh("I#I", &font, &TextOptions::default());
     assert_eq!(solid.omitted, 1);

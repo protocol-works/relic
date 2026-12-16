@@ -445,6 +445,10 @@ impl SplatDepthSorter {
         let digit = |entry: u64, pass: usize| {
             (entry >> (32 + pass as u32 * Self::DIGIT_BITS)) as usize & (Self::BUCKETS - 1)
         };
+        #[expect(
+            clippy::large_stack_arrays,
+            reason = "hot-path 3-pass radix sort histogram avoids per-frame heap allocation"
+        )]
         let mut histograms = [[0u32; Self::BUCKETS]; 3];
         for &entry in &self.entries {
             for (pass, histogram) in histograms.iter_mut().enumerate() {

@@ -380,9 +380,7 @@ impl Renderer {
     /// Mutable access to the GPU [`IblCache`].
     #[inline]
     pub fn ibl_cache_mut(&mut self) -> &mut IblCache {
-        if self.ibl_cache.get().is_none() {
-            let _ = self.ibl_cache.set(IblCache::new(&self.device));
-        }
+        let _ = self.ibl_cache.get_or_init(|| IblCache::new(&self.device));
         match self.ibl_cache.get_mut() {
             Some(cache) => cache,
             None => unreachable!(),

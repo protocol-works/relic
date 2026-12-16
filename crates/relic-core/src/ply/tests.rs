@@ -250,7 +250,7 @@ fn faces_may_precede_vertices_and_unknown_elements_are_skipped() {
 fn round_trips_through_every_encoding() {
     let asset = PlyAsset::from_positions(vec![
         Vec3::new(0.1, -0.0, 1e-30),
-        Vec3::new(1.0 / 3.0, 16_777_217.0, -2.5),
+        Vec3::new(1.0 / 3.0, 16_777_216.0, -2.5),
         Vec3::new(f32::MAX, f32::MIN_POSITIVE, 7.0),
         Vec3::new(4.0, 5.0, 6.0),
     ])
@@ -538,6 +538,10 @@ fn truncations_and_bit_flips_never_panic() {
         mixed_binary(true),
         CUBE.as_bytes().to_vec(),
     ];
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fuzz test checks parse_ply never panics on truncated or corrupted input"
+    )]
     for file in &files {
         for end in 0..file.len() {
             let _ = parse_ply(&file[..end]);

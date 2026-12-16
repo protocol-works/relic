@@ -372,7 +372,10 @@ impl GpuTimer {
             .iter()
             .any(|s| matches!(s.phase, SlotPhase::InFlight(_)))
         {
-            // Runs the map callbacks of finished submissions; never blocks.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "non-blocking poll only pumps map callbacks of finished submissions"
+            )]
             let _ = device.poll(wgpu::PollType::Poll);
         }
         for index in 0..RING {

@@ -267,7 +267,8 @@ impl ProceduralGeometry {
         }
         for solid in Solid::ALL {
             let outline_changed = solid.is_extruded_outline()
-                && (previous.depth != recipe.depth || previous.bevel != recipe.bevel);
+                && (previous.depth.to_bits() != recipe.depth.to_bits()
+                    || previous.bevel != recipe.bevel);
             if !(outline_changed || previous.detail != recipe.detail) {
                 continue;
             }

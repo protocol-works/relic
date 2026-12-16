@@ -14,3 +14,37 @@ relic-physics = { path = "../../crates/relic-physics" }
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+get_unwrap = "deny"
+unwrap_used = "warn"
+unwrap_in_result = "warn"
+empty_drop = "warn"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+cfg_not_test = "deny"
+ignore_without_reason = "deny"
+assertions_on_result_states = "warn"
+float_cmp = "warn"
+lossy_float_literal = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+fn_params_excessive_bools = "warn"
+large_stack_arrays = "warn"
+large_futures = "warn"
+mutex_atomic = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+infinite_loop = "warn"

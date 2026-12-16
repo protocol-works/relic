@@ -3083,7 +3083,7 @@ fn main() {
         return;
     }
 
-    let _ = START_CONFIG.set(startup);
+    let _ = START_CONFIG.get_or_init(|| startup);
     let rune_args = build_rune_args(&cli);
 
     let spec = AppSpec::<AppState> {
@@ -3571,9 +3571,9 @@ mod tests {
             cli.passthrough,
             args(&["--size", "640x360", "--scene", "shattered"])
         );
-        assert!(parse_cli(args(&["--snap"])).is_err());
-        assert!(parse_cli(args(&["--lights", "129"])).is_err());
-        assert!(parse_cli(args(&["--particles", "250001"])).is_err());
+        let _err = parse_cli(args(&["--snap"])).unwrap_err();
+        let _err = parse_cli(args(&["--lights", "129"])).unwrap_err();
+        let _err = parse_cli(args(&["--particles", "250001"])).unwrap_err();
         let ui = parse_cli(args(&["--ui-snap", "ui.png", "--scene", "2", "--perf"])).expect("ok");
         assert_eq!(ui.ui_snap.as_deref(), Some("ui.png"));
         assert_eq!(
@@ -3592,11 +3592,12 @@ mod tests {
         assert!(set.passthrough.is_empty());
         // A setting has no control to reach without a feature scene.
         let wave = args(&["wave=on"]);
-        assert!(feature_host::settings_have_a_scene(&wave, None).is_err());
-        assert!(feature_host::settings_have_a_scene(&wave, Some(SceneKind::Sculpture)).is_err());
-        assert!(feature_host::settings_have_a_scene(&wave, set.scene).is_ok());
-        assert!(feature_host::settings_have_a_scene(&[], None).is_ok());
-        assert!(parse_cli(args(&["--set"])).is_err());
+        let _err = feature_host::settings_have_a_scene(&wave, None).unwrap_err();
+        let _err =
+            feature_host::settings_have_a_scene(&wave, Some(SceneKind::Sculpture)).unwrap_err();
+        feature_host::settings_have_a_scene(&wave, set.scene).unwrap();
+        feature_host::settings_have_a_scene(&[], None).unwrap();
+        let _err = parse_cli(args(&["--set"])).unwrap_err();
 
         let feature =
             parse_cli(args(&["--scene", "primitives", "--ui-snap", "ui.png"])).expect("ok");
@@ -3662,7 +3663,7 @@ mod tests {
         });
         assert!(!no_fx_state.postfx_enabled);
         assert!(no_fx_state.active_postfx().is_none());
-        assert!(parse_cli(args(&["--size", "0x0"])).is_err());
+        let _err = parse_cli(args(&["--size", "0x0"])).unwrap_err();
 
         // Native Rune flags (--list-scenes, --tree, --at, --strip, --frames) and --fire-cannon
         // compose cleanly with named scenes.
@@ -3705,7 +3706,7 @@ mod tests {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[12..16], b"IHDR");
         assert_eq!(&png[png.len() - 4..], &[0xae, 0x42, 0x60, 0x82]);
-        assert!(encode_png(2, 2, &[0; 8]).is_err());
+        let _err = encode_png(2, 2, &[0; 8]).unwrap_err();
     }
 
     #[test]

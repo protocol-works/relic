@@ -28,7 +28,10 @@ use crate::mesh::{InstanceData, InstancedMeshPass};
 impl Renderer {
     /// Buckets visible instances of a multi-LOD [`InstancedMesh`] into per-tier GPU batches by
     /// camera distance or projected screen-space height, reusing persistent scratch buffers.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "instanced LOD collection takes explicit frame, camera, and batch pass state"
+    )]
     pub(super) fn collect_instanced_lod(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -323,7 +326,6 @@ impl Renderer {
         self.instanced.lod_tier_scales = tier_scales;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn upload_instanced_lod_tier(
         &mut self,
         device: &wgpu::Device,

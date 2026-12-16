@@ -929,45 +929,51 @@ fn synthesize_crystal_obj_and_mtl() -> (String, String) {
 
     let sides = 8_usize;
     let mut obj = String::from("mtllib crystal.mtl\no CrystalArtifact\nusemtl CrystalGem\n");
-    // Vertex 1: top apex; Vertex 2: bottom apex.
-    let _ = writeln!(obj, "v 0.0 0.68 0.0");
-    let _ = writeln!(obj, "v 0.0 -0.56 0.0");
-    // Vertices 3..=10: upper girdle; 11..=18: lower girdle.
-    for i in 0..sides {
-        let a = (i as f32 / sides as f32) * TAU;
-        let _ = writeln!(obj, "v {:.5} 0.14 {:.5}", a.cos() * 0.36, a.sin() * 0.36);
-    }
-    for i in 0..sides {
-        let a = ((i as f32 + 0.5) / sides as f32) * TAU;
-        let _ = writeln!(obj, "v {:.5} -0.14 {:.5}", a.cos() * 0.30, a.sin() * 0.30);
-    }
-    for i in 0..sides {
-        let u0 = 3 + i;
-        let u1 = 3 + (i + 1) % sides;
-        let l0 = 11 + i;
-        let l1 = 11 + (i + 1) % sides;
-        // Top crown triangles, middle facets, bottom pavilion triangles (outward CCW).
-        let _ = writeln!(obj, "f 1 {u1} {u0}");
-        let _ = writeln!(obj, "f {u0} {u1} {l0}");
-        let _ = writeln!(obj, "f {u1} {l1} {l0}");
-        let _ = writeln!(obj, "f 2 {l0} {l1}");
-    }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write on String is infallible"
+    )]
+    {
+        // Vertex 1: top apex; Vertex 2: bottom apex.
+        let _ = writeln!(obj, "v 0.0 0.68 0.0");
+        let _ = writeln!(obj, "v 0.0 -0.56 0.0");
+        // Vertices 3..=10: upper girdle; 11..=18: lower girdle.
+        for i in 0..sides {
+            let a = (i as f32 / sides as f32) * TAU;
+            let _ = writeln!(obj, "v {:.5} 0.14 {:.5}", a.cos() * 0.36, a.sin() * 0.36);
+        }
+        for i in 0..sides {
+            let a = ((i as f32 + 0.5) / sides as f32) * TAU;
+            let _ = writeln!(obj, "v {:.5} -0.14 {:.5}", a.cos() * 0.30, a.sin() * 0.30);
+        }
+        for i in 0..sides {
+            let u0 = 3 + i;
+            let u1 = 3 + (i + 1) % sides;
+            let l0 = 11 + i;
+            let l1 = 11 + (i + 1) % sides;
+            // Top crown triangles, middle facets, bottom pavilion triangles (outward CCW).
+            let _ = writeln!(obj, "f 1 {u1} {u0}");
+            let _ = writeln!(obj, "f {u0} {u1} {l0}");
+            let _ = writeln!(obj, "f {u1} {l1} {l0}");
+            let _ = writeln!(obj, "f 2 {l0} {l1}");
+        }
 
-    // Second submesh: octagonal golden bezel ring (`19..=34`) using quad faces (`f a b c d`).
-    obj.push_str("g GoldSetting\nusemtl GoldCrown\n");
-    let base = 19_usize;
-    for i in 0..sides {
-        let a = (i as f32 / sides as f32) * TAU;
-        let (c, s) = (a.cos(), a.sin());
-        let _ = writeln!(obj, "v {:.5} -0.05 {:.5}", c * 0.44, s * 0.44);
-        let _ = writeln!(obj, "v {:.5} -0.22 {:.5}", c * 0.48, s * 0.48);
-    }
-    for i in 0..sides {
-        let t0 = base + i * 2;
-        let b0 = t0 + 1;
-        let t1 = base + ((i + 1) % sides) * 2;
-        let b1 = t1 + 1;
-        let _ = writeln!(obj, "f {t0} {t1} {b1} {b0}");
+        // Second submesh: octagonal golden bezel ring (`19..=34`) using quad faces (`f a b c d`).
+        obj.push_str("g GoldSetting\nusemtl GoldCrown\n");
+        let base = 19_usize;
+        for i in 0..sides {
+            let a = (i as f32 / sides as f32) * TAU;
+            let (c, s) = (a.cos(), a.sin());
+            let _ = writeln!(obj, "v {:.5} -0.05 {:.5}", c * 0.44, s * 0.44);
+            let _ = writeln!(obj, "v {:.5} -0.22 {:.5}", c * 0.48, s * 0.48);
+        }
+        for i in 0..sides {
+            let t0 = base + i * 2;
+            let b0 = t0 + 1;
+            let t1 = base + ((i + 1) % sides) * 2;
+            let b1 = t1 + 1;
+            let _ = writeln!(obj, "f {t0} {t1} {b1} {b0}");
+        }
     }
 
     (obj, mtl)

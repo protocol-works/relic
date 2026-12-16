@@ -349,7 +349,6 @@ impl Renderer {
         tracker.finish()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn warm_material_textures(
         &mut self,
         device: &wgpu::Device,
@@ -407,7 +406,6 @@ impl Renderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn warm_texture(
         &mut self,
         device: &wgpu::Device,

@@ -787,34 +787,21 @@ fn sanitize_f32(v: f32) -> f32 {
 }
 
 /// Exports `mesh` to a Wavefront `.obj` text string (`v`, `vt`, `vn`, and 1-based `f v/vt/vn`).
+#[expect(clippy::let_underscore_must_use, reason = "String write is infallible")]
 pub fn write_obj(mesh: &MeshData) -> String {
     let mut out = String::with_capacity(mesh.vertices.len() * 80 + mesh.indices.len() * 12);
     out.push_str("# Exported by relic-core\n");
     for v in &mesh.vertices {
-        let _ = writeln!(
-            out,
-            "v {} {} {}",
-            sanitize_f32(v.pos[0]),
-            sanitize_f32(v.pos[1]),
-            sanitize_f32(v.pos[2])
-        );
+        let [x, y, z] = v.pos.map(sanitize_f32);
+        let _ = writeln!(out, "v {x} {y} {z}");
     }
     for v in &mesh.vertices {
-        let _ = writeln!(
-            out,
-            "vt {} {}",
-            sanitize_f32(v.uv[0]),
-            sanitize_f32(v.uv[1])
-        );
+        let [u, w] = v.uv.map(sanitize_f32);
+        let _ = writeln!(out, "vt {u} {w}");
     }
     for v in &mesh.vertices {
-        let _ = writeln!(
-            out,
-            "vn {} {} {}",
-            sanitize_f32(v.normal[0]),
-            sanitize_f32(v.normal[1]),
-            sanitize_f32(v.normal[2])
-        );
+        let [x, y, z] = v.normal.map(sanitize_f32);
+        let _ = writeln!(out, "vn {x} {y} {z}");
     }
     for tri in mesh.indices.as_chunks::<3>().0 {
         let a = u32::from(tri[0]) + 1;
@@ -5078,6 +5065,10 @@ fn json_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write on String is infallible"
+                )]
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -5093,6 +5084,10 @@ pub(crate) fn fmt_json_f32(v: f32) -> String {
     format!("{clean}")
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write on String is infallible"
+)]
 pub(crate) fn fmt_json_f32_slice(slice: &[f32]) -> String {
     let mut out = String::from("[");
     for (i, &v) in slice.iter().enumerate() {
@@ -5248,13 +5243,13 @@ mod tests {
         for i in 0..vert_count {
             let x = (i % 300) as f32 * 0.1;
             let y = (i / 300) as f32 * 0.1;
-            let _ = writeln!(obj, "v {x} {y} 0.0");
+            writeln!(obj, "v {x} {y} 0.0").expect("write to String");
         }
         for t in 0..tri_count {
             let a = t * 3 + 1;
             let b = a + 1;
             let c = a + 2;
-            let _ = writeln!(obj, "f {a} {b} {c}");
+            writeln!(obj, "f {a} {b} {c}").expect("write to String");
         }
 
         let asset = parse_obj(&obj).expect("parse >65535 vertex OBJ");
@@ -5701,7 +5696,7 @@ mod tests {
 
         // Filesystem round-trip for OBJ+MTL, GLB, and glTF.
         let dir = std::env::temp_dir().join(format!("relic_assets_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
         let obj_path = dir.join("mesh.obj");
         let mtl_path = dir.join("mesh.mtl");
         let glb_path = dir.join("scene.glb");
@@ -5728,6 +5723,10 @@ mod tests {
             load_gltf_from_path_with_options(&gltf_path, opts).expect("load_gltf_from_path");
         assert_eq!(loaded_gltf.meshes.len(), 1);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of temp test directory"
+        )]
         let _ = fs::remove_dir_all(&dir);
     }
 
