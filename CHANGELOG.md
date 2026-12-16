@@ -37,6 +37,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keyed on target formats, draw list, and GPU buffer/bind-group generations with 2-frame stability
   hysteresis so unchanged static opaque draws replay in a single `RenderPass::execute_bundles` call.
 
+### Performance — Quarter-Res Temporal VBGI/SSAO & Dual-Kawase Bloom
+
+- Added opt-in `SsaoConfig::quarter_res` (`with_quarter_res`, `w/4 × h/4`) and
+  `SsaoConfig::temporal` (`with_temporal`) for both classic SSAO and Visibility-Bitmask SSGI
+  (`vbgi`): rotates per-pixel IGN slice angles per frame, denoises with separable bilateral blur,
+  blends motion-reprojected history with depth/normal disocclusion rejection and camera-cut resets,
+  and bilaterally upsamples in both `COMPOSITE_WGSL` and `OcclusionStage`.
+- Upgraded `EffectComposer`'s HDR bloom prefilter, downsample, and upsample passes to Arm's
+  bandwidth-efficient Dual-Kawase filter (5-tap half-pixel-offset downsample with Karis firefly
+  weighting + 8-tap tent upsample).
+
 ### Tooling — Landmines-Inspired Clippy Guardrails
 
 - Expanded `[workspace.lints.clippy]` (mirrored in `crates/relic-rune`, `examples/scenes`, and

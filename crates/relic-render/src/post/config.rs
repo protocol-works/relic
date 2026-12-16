@@ -55,6 +55,13 @@ pub struct SsaoConfig {
     /// (`width/2 × height/2`) with a bilateral depth-aware `2×2` upsample during composite
     /// (default `false` = full resolution).
     pub half_res: bool,
+    /// Whether SSAO/VBGI sampling and separable bilateral blur run at quarter resolution
+    /// (`width/4 × height/4`) with a bilateral depth+normal-aware `2×2` upsample during composite
+    /// (default `false`). Takes precedence over [`Self::half_res`] when both are `true`.
+    pub quarter_res: bool,
+    /// Whether per-frame IGN angle rotation and motion-reprojected temporal accumulation with
+    /// depth/normal disocclusion rejection are enabled (default `false`).
+    pub temporal: bool,
     /// Approximates colored inter-reflection bounce in occluded crevices using Jiménez 2016's
     /// cubic multi-bounce polynomial so corners retain surface chroma instead of turning grey
     /// (default `true`).
@@ -80,6 +87,8 @@ impl Default for SsaoConfig {
             bias: 0.025,
             intensity: 1.15,
             half_res: false,
+            quarter_res: false,
+            temporal: false,
             multi_bounce: true,
             vbgi: false,
             gi_intensity: 1.0,
@@ -99,6 +108,8 @@ impl SsaoConfig {
             bias: 0.025,
             intensity: 1.15,
             half_res: false,
+            quarter_res: false,
+            temporal: false,
             multi_bounce: true,
             vbgi: false,
             gi_intensity: 1.0,
@@ -147,6 +158,27 @@ impl SsaoConfig {
         self
     }
 
+    /// Runs SSAO/VBGI sampling and separable bilateral blur at quarter resolution
+    /// (`width/4 × height/4`) with a bilateral depth+normal-aware `2×2` upsample during composite.
+    ///
+    /// Takes precedence over [`Self::half_res`] when both are enabled. Pair with
+    /// [`Self::with_temporal`] for temporally stable quarter-resolution indirect lighting.
+    #[inline]
+    #[must_use]
+    pub const fn with_quarter_res(mut self, quarter_res: bool) -> Self {
+        self.quarter_res = quarter_res;
+        self
+    }
+
+    /// Enables or disables per-frame IGN slice rotation and motion-reprojected temporal
+    /// accumulation with depth/normal disocclusion rejection and camera-cut reset.
+    #[inline]
+    #[must_use]
+    pub const fn with_temporal(mut self, temporal: bool) -> Self {
+        self.temporal = temporal;
+        self
+    }
+
     /// Enables or disables Jiménez 2016 multi-bounce colored ambient occlusion during composite.
     #[inline]
     #[must_use]
@@ -180,6 +212,25 @@ impl SsaoConfig {
     pub const fn with_gi_thickness(mut self, gi_thickness: f32) -> Self {
         self.gi_thickness = gi_thickness;
         self
+    }
+
+    /// Resolution divisor for SSAO/VBGI targets (`4` for quarter-res, `2` for half-res, `1` for
+    /// native full resolution).
+    #[inline]
+    pub(crate) const fn resolution_divisor(&self) -> u32 {
+        if self.quarter_res {
+            4
+        } else if self.half_res {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Whether SSAO/VBGI executes below native resolution and requires bilateral upsampling.
+    #[inline]
+    pub(crate) const fn is_downsampled(&self) -> bool {
+        self.quarter_res || self.half_res
     }
 
     /// Whether the classic depth-only SSAO stage should execute this frame.
@@ -451,6 +502,8 @@ impl PostProcessConfig {
                 bias: 0.025,
                 intensity: 1.15,
                 half_res: false,
+                quarter_res: false,
+                temporal: false,
                 multi_bounce: true,
                 vbgi: false,
                 gi_intensity: 1.0,

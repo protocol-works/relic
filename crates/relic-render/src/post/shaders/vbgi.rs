@@ -12,8 +12,8 @@
 //! 4. `VBGI_COMPOSITE_WGSL`: shared diffuse receiver albedo estimator and depth/normal-aware `2×2`
 //!    bilateral upsampler consumed by both `COMPOSITE_WGSL` and `OcclusionStage`.
 
-/// Packed view-space normal (`rgb = N * 0.5 + 0.5`) + geometry mask (`a = 1.0`, `0.0` on sky).
-pub(in crate::post) const VBGI_NORM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Packed view-space normal (`xyz = N`) + linear view-space depth (`w = view_z < 0`, `0.0` on sky).
+pub(in crate::post) const VBGI_NORM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Linear HDR indirect diffuse radiance (`rgb`) + visibility ambient occlusion (`a` in `0..=1`).
 pub(in crate::post) const VBGI_GI_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -22,12 +22,18 @@ const VBGI_COMMON_WGSL: &str = r#"
 struct VbgiUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
     // [hdr_w, hdr_h, 1 / hdr_w, 1 / hdr_h]
     viewport: vec4<f32>,
-    // [radius, bias, ao_intensity, half_res_flag]
+    // [radius, bias, ao_intensity, res_divisor]
     params: vec4<f32>,
     // [gi_intensity, gi_thickness, ao_w, ao_h]
     params2: vec4<f32>,
+    // [frame_index_f, reset_flag, blend_alpha, 0.0]
+    temporal: vec4<f32>,
+    // [prev_inv_proj[2].z, prev_inv_proj[3].z, prev_inv_proj[2].w, prev_inv_proj[3].w]
+    prev_depth_proj: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VbgiUniforms;
@@ -71,9 +77,13 @@ pub(in crate::post) const VBGI_NORMALS_BODY_WGSL: &str = r#"
 struct VbgiUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
     viewport: vec4<f32>,
     params: vec4<f32>,
     params2: vec4<f32>,
+    temporal: vec4<f32>,
+    prev_depth_proj: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VbgiUniforms;
@@ -101,7 +111,7 @@ fn fs_vbgi_normals(in: FsOut) -> @location(0) vec4<f32> {
     let px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
     let d_c = load_depth(px);
     if d_c >= 0.99999 {
-        return vec4<f32>(0.5, 0.5, 1.0, 0.0);
+        return vec4<f32>(0.0, 0.0, 1.0, 0.0);
     }
 
     let p_c = reconstruct_view_pos(px_to_uv(px), d_c);
@@ -125,7 +135,7 @@ fn fs_vbgi_normals(in: FsOut) -> @location(0) vec4<f32> {
     let raw_n = cross(dp_dx, dp_dy);
     let n_len2 = dot(raw_n, raw_n);
     if n_len2 <= 1e-14 {
-        return vec4<f32>(0.5, 0.5, 1.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 1.0, min(p_c.z, -1e-3));
     }
     var n = raw_n * inverseSqrt(n_len2);
     let is_persp = u.proj[3][3] < 0.5;
@@ -133,7 +143,7 @@ fn fs_vbgi_normals(in: FsOut) -> @location(0) vec4<f32> {
     if dot(n, view_dir) < 0.0 {
         n = -n;
     }
-    return vec4<f32>(clamp(n * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(n, min(p_c.z, -1e-3));
 }
 "#;
 
@@ -184,7 +194,7 @@ fn u_sector_bitmask(u_min: f32, u_max: f32) -> u32 {
 fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let ao_px = clamp_ao_px(vec2<i32>(in.position.xy));
     let n_packed = textureLoad(norm_tex, ao_px, 0);
-    if n_packed.a < 0.5 {
+    if n_packed.w >= -1e-4 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
@@ -196,7 +206,7 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let p_c = reconstruct_view_pos(px_to_uv(c_px), d_c);
-    let n_c = normalize(n_packed.rgb * 2.0 - vec3<f32>(1.0));
+    let n_c = normalize(n_packed.xyz);
     let is_persp = u.proj[3][3] < 0.5;
     let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(-p_c), is_persp);
 
@@ -219,10 +229,13 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let uv_rad_gi = raw_uv_rad * uv_scale;
     let min_step_uv = u.viewport.zw * 1.25;
 
-    // Decorrelated deterministic per-pixel IGN azimuth + R2 radial step jitter.
+    // Decorrelated deterministic per-pixel IGN azimuth + R2 radial step jitter
+    // (rotated per frame when temporal accumulation is active).
+    let frame_f = u.temporal.x;
     let px_f = vec2<f32>(ao_px);
-    let ign_phi = fract(52.9829189 * fract(0.06711056 * px_f.x + 0.00583715 * px_f.y));
-    let ign_step = fract(0.754877666 * px_f.x + 0.569840291 * px_f.y);
+    let px_t = px_f + vec2<f32>(5.588238 * frame_f);
+    let ign_phi = fract(52.9829189 * fract(0.06711056 * px_t.x + 0.00583715 * px_t.y));
+    let ign_step = fract(0.754877666 * px_f.x + 0.569840291 * px_f.y + 0.618033989 * frame_f);
 
     var occ_accum = 0.0;
     var weight_accum = 0.0;
@@ -321,8 +334,8 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
                 if gi_enabled && new_bits != 0u {
                     let s_ao_px = clamp_ao_px(vec2<i32>(s_uv * u.params2.zw));
                     let sn_packed = textureLoad(norm_tex, s_ao_px, 0);
-                    if sn_packed.a > 0.5 {
-                        let n_s = normalize(sn_packed.rgb * 2.0 - vec3<f32>(1.0));
+                    if sn_packed.w < -1e-4 {
+                        let n_s = normalize(sn_packed.xyz);
                         let emitter_facing = smoothstep(-0.05, 0.25, dot(n_s, -v_f / dist));
                         if emitter_facing > 1e-4 {
                             let raw_hdr = max(
@@ -373,31 +386,26 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
 }
 
 /// Pass 3 & 4: separable `7 + 7`-tap depth- and normal-aware cross-bilateral denoiser.
+/// Reads view-space normal and linear view-space depth directly from `norm_tex` (`Rgba16Float`),
+/// avoiding full-resolution MSAA depth fetches.
 pub(in crate::post) fn vbgi_blur_wgsl() -> String {
     format!(
         "{VBGI_COMMON_WGSL}\n{}",
         r#"
-@group(0) @binding(2) var norm_tex: texture_2d<f32>;
-@group(0) @binding(3) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var norm_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_tex: texture_2d<f32>;
 
 const SPATIAL_1D: array<f32, 4> = array<f32, 4>(1.0, 0.800737, 0.411112, 0.135335);
 
 fn blur_vbgi_1d(in_pos: vec2<f32>, step_dir: vec2<i32>) -> vec4<f32> {
     let ao_px = clamp_ao_px(vec2<i32>(in_pos));
     let c_norm_packed = textureLoad(norm_tex, ao_px, 0);
-    if c_norm_packed.a < 0.5 {
+    if c_norm_packed.w >= -1e-4 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    let c_uv = ao_px_to_uv(ao_px);
-    let c_depth_px = clamp_px(vec2<i32>(c_uv * u.viewport.xy));
-    let d_c = load_depth(c_depth_px);
-    if d_c >= 0.99999 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
-
-    let n_c = normalize(c_norm_packed.rgb * 2.0 - vec3<f32>(1.0));
-    let z_c = reconstruct_view_z(px_to_uv(c_depth_px), d_c);
+    let n_c = normalize(c_norm_packed.xyz);
+    let z_c = c_norm_packed.w;
     let inv_depth_sigma = 1.0 / max(u.params.x * 0.14, 0.025);
 
     var sum_val = vec4<f32>(0.0);
@@ -405,23 +413,17 @@ fn blur_vbgi_1d(in_pos: vec2<f32>, step_dir: vec2<i32>) -> vec4<f32> {
     for (var delta: i32 = -3; delta <= 3; delta = delta + 1) {
         let tap_ao_px = clamp_ao_px(ao_px + step_dir * delta);
         let tap_norm_packed = textureLoad(norm_tex, tap_ao_px, 0);
-        if tap_norm_packed.a > 0.5 {
-            let tap_uv = ao_px_to_uv(tap_ao_px);
-            let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
-            let tap_d = load_depth(tap_depth_px);
-            if tap_d < 0.99999 {
-                let tap_n = normalize(tap_norm_packed.rgb * 2.0 - vec3<f32>(1.0));
-                let n_dot = clamp(dot(tap_n, n_c), 0.0, 1.0);
-                let n2 = n_dot * n_dot;
-                let n4 = n2 * n2;
-                let w_norm = n4 * n4;
-                let tap_z = reconstruct_view_z(px_to_uv(tap_depth_px), tap_d);
-                let w_depth = exp(-abs(tap_z - z_c) * inv_depth_sigma);
-                let w = SPATIAL_1D[abs(delta)] * w_depth * w_norm;
-                if w > 1e-6 {
-                    sum_val += textureLoad(src_tex, tap_ao_px, 0) * w;
-                    sum_w += w;
-                }
+        if tap_norm_packed.w < -1e-4 {
+            let tap_n = normalize(tap_norm_packed.xyz);
+            let n_dot = clamp(dot(tap_n, n_c), 0.0, 1.0);
+            let n2 = n_dot * n_dot;
+            let n4 = n2 * n2;
+            let w_norm = n4 * n4;
+            let w_depth = exp(-abs(tap_norm_packed.w - z_c) * inv_depth_sigma);
+            let w = SPATIAL_1D[abs(delta)] * w_depth * w_norm;
+            if w > 1e-6 {
+                sum_val += textureLoad(src_tex, tap_ao_px, 0) * w;
+                sum_w += w;
             }
         }
     }
@@ -440,6 +442,89 @@ fn fs_vbgi_blur_h(in: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_vbgi_blur_v(in: FsOut) -> @location(0) vec4<f32> {
     return blur_vbgi_1d(in.position.xy, vec2<i32>(0, 1));
+}
+"#
+    )
+}
+
+/// Pass 5 (opt-in temporal): motion-reprojected temporal accumulation with depth + normal
+/// disocclusion rejection and 3×3 neighborhood clamping.
+pub(in crate::post) fn vbgi_temporal_wgsl() -> String {
+    format!(
+        "{VBGI_COMMON_WGSL}\n{}",
+        r#"
+@group(0) @binding(2) var norm_tex: texture_2d<f32>;
+@group(0) @binding(3) var cur_gi_tex: texture_2d<f32>;
+@group(0) @binding(4) var hist_gi_tex: texture_2d<f32>;
+@group(0) @binding(5) var hist_meta_tex: texture_2d<f32>;
+@group(0) @binding(6) var lin_sampler: sampler;
+
+@fragment
+fn fs_vbgi_temporal(in: FsOut) -> @location(0) vec4<f32> {
+    let ao_px = clamp_ao_px(vec2<i32>(in.position.xy));
+    let cur_val = textureLoad(cur_gi_tex, ao_px, 0);
+    let n_packed = textureLoad(norm_tex, ao_px, 0);
+    if n_packed.w >= -1e-4 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    if u.temporal.y > 0.5 {
+        return cur_val;
+    }
+
+    let c_uv = ao_px_to_uv(ao_px);
+    let c_px = clamp_px(vec2<i32>(c_uv * u.viewport.xy));
+    let d_c = load_depth(c_px);
+    if d_c >= 0.99999 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let p_c = reconstruct_view_pos(px_to_uv(c_px), d_c);
+    let n_c = normalize(n_packed.xyz);
+
+    let p_prev = (u.cur_to_prev_view * vec4<f32>(p_c, 1.0)).xyz;
+    let n_prev_exp = normalize((u.cur_to_prev_view * vec4<f32>(n_c, 0.0)).xyz);
+    let prev_clip = u.prev_proj * vec4<f32>(p_prev, 1.0);
+    if prev_clip.w <= 1e-5 {
+        return cur_val;
+    }
+    let prev_ndc = prev_clip.xy / prev_clip.w;
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    if prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 {
+        return cur_val;
+    }
+
+    let prev_ao_px = clamp_ao_px(vec2<i32>(prev_uv * u.params2.zw));
+    let prev_meta = textureLoad(hist_meta_tex, prev_ao_px, 0);
+    if prev_meta.w >= -1e-4 {
+        return cur_val;
+    }
+    let rel_dz = abs(prev_meta.w - p_prev.z) / max(abs(p_prev.z), 0.1);
+    let prev_n_len2 = dot(prev_meta.xyz, prev_meta.xyz);
+    let prev_n = select(vec3<f32>(0.0, 0.0, 1.0), prev_meta.xyz * inverseSqrt(prev_n_len2), prev_n_len2 > 1e-8);
+    let n_dot = dot(prev_n, n_prev_exp);
+    if rel_dz > 0.06 || n_dot < 0.85 {
+        return cur_val;
+    }
+
+    // 3x3 neighborhood clamping prevents ghosting from moving objects or dynamic lights.
+    var min_v = cur_val;
+    var max_v = cur_val;
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            let n_px = clamp_ao_px(ao_px + vec2<i32>(ox, oy));
+            let s = textureLoad(cur_gi_tex, n_px, 0);
+            min_v = min(min_v, s);
+            max_v = max(max_v, s);
+        }
+    }
+    let pad = vec4<f32>(0.02, 0.02, 0.02, 0.025);
+    let lo = max(min_v - pad, vec4<f32>(0.0));
+    let hi = vec4<f32>(max_v.rgb + pad.rgb, min(max_v.a + pad.a, 1.0));
+    let hist_val = textureSampleLevel(hist_gi_tex, lin_sampler, prev_uv, 0.0);
+    let clamped_hist = clamp(hist_val, lo, hi);
+    let alpha = clamp(u.temporal.z, 0.05, 1.0);
+    return mix(clamped_hist, cur_val, alpha);
 }
 "#
     )

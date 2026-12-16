@@ -411,7 +411,7 @@ impl EffectComposer {
             let (ao, ao_norm) = if let Some(v) = &self.attachments.vbgi {
                 (&v.gi_view, &v.norm_view)
             } else if let Some(s) = &self.attachments.ssao {
-                (&s.ao_blur_view, &self.attachments.dummy_ao_view)
+                (&s.ao_blur_view, &s.ao_raw_view)
             } else {
                 (
                     &self.attachments.dummy_ao_view,

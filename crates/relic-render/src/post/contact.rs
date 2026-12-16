@@ -261,7 +261,11 @@ impl OcclusionStage {
                 },
             ],
             params3: [
-                if vbgi_on && ssao.half_res { 1.0 } else { 0.0 },
+                if ao_enabled && ssao.is_downsampled() {
+                    1.0
+                } else {
+                    0.0
+                },
                 inv_sigma,
                 0.0,
                 0.0,
@@ -429,35 +433,64 @@ fn contact_shadow(px: vec2<i32>, d_c: f32) -> f32 {
     return 0.0;
 }
 
-fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback: vec4<f32>) -> vec4<f32> {
-    let full_dims = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+fn unpack_ao_depth_occ(texel: vec4<f32>) -> f32 {
+    let channels = vec3<u32>(texel.gba * 255.0 + vec3<f32>(0.5));
+    return f32((channels.x << 16u) | (channels.y << 8u) | channels.z) / 16777216.0;
+}
+
+fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback_ao: f32) -> f32 {
     let z_full = view_pos(px, d_full).z;
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
-    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
     let max_ao = ao_dims - vec2<i32>(1);
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(f));
     let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
     let inv_sigma = u.params3.y;
 
+    var sum_ao = 0.0;
+    var sum_w = 0.0;
+    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
+        let wy = select(1.0 - frac.y, frac.y, oy == 1);
+        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
+            let wx = select(1.0 - frac.x, frac.x, ox == 1);
+            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+            let d_ao = unpack_ao_depth_occ(textureLoad(ao_norm_tex, p, 0));
+            if d_ao < 0.99999 {
+                let z_ao = view_pos(px, d_ao).z;
+                let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma);
+                sum_ao += textureLoad(ao_tex, p, 0).r * w;
+                sum_w += w;
+            }
+        }
+    }
+    return select(fallback_ao, sum_ao / sum_w, sum_w > 1e-5);
+}
+
+fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback: vec4<f32>) -> vec4<f32> {
+    let z_full = view_pos(px, d_full).z;
+    let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
+    let max_ao = ao_dims - vec2<i32>(1);
+    let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(f));
+    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+    let inv_sigma = u.params3.y;
+
+    // `ao_norm_tex` holds `Rgba16Float` `(view_normal.xyz, linear_view_z)` for VBGI.
     var best_dz = 1e9;
     var n_ref = vec3<f32>(0.0, 0.0, 1.0);
     var has_ref = false;
+    var tap_nd: array<vec4<f32>, 4>;
     for (var ry: i32 = 0; ry <= 1; ry = ry + 1) {
         for (var rx: i32 = 0; rx <= 1; rx = rx + 1) {
             let rp = clamp(base + vec2<i32>(rx, ry), vec2<i32>(0), max_ao);
-            let rn_packed = textureLoad(ao_norm_tex, rp, 0);
-            if rn_packed.a > 0.5 {
-                let r_uv = (vec2<f32>(rp) + vec2<f32>(0.5)) * inv_ao_dims;
-                let r_px = clamp(vec2<i32>(r_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
-                let r_d = load_depth(r_px);
-                if r_d < 0.99999 {
-                    let dz = abs(view_pos(r_px, r_d).z - z_full);
-                    if dz < best_dz {
-                        best_dz = dz;
-                        n_ref = normalize(rn_packed.rgb * 2.0 - vec3<f32>(1.0));
-                        has_ref = true;
-                    }
+            let nd = textureLoad(ao_norm_tex, rp, 0);
+            tap_nd[ry * 2 + rx] = nd;
+            if nd.w < -1e-4 {
+                let dz = abs(nd.w - z_full);
+                if dz < best_dz {
+                    best_dz = dz;
+                    n_ref = normalize(nd.xyz);
+                    has_ref = true;
                 }
             }
         }
@@ -469,25 +502,19 @@ fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallba
         let wy = select(1.0 - frac.y, frac.y, oy == 1);
         for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
             let wx = select(1.0 - frac.x, frac.x, ox == 1);
-            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
-            let n_packed = textureLoad(ao_norm_tex, p, 0);
-            if n_packed.a > 0.5 {
-                let p_uv = (vec2<f32>(p) + vec2<f32>(0.5)) * inv_ao_dims;
-                let p_px = clamp(vec2<i32>(p_uv * u.viewport.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
-                let d_ao = load_depth(p_px);
-                if d_ao < 0.99999 {
-                    let z_ao = view_pos(p_px, d_ao).z;
-                    var w_norm = 1.0;
-                    if has_ref {
-                        let tap_n = normalize(n_packed.rgb * 2.0 - vec3<f32>(1.0));
-                        let nd = clamp(dot(tap_n, n_ref), 0.0, 1.0);
-                        let nd2 = nd * nd;
-                        w_norm = nd2 * nd2;
-                    }
-                    let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma) * w_norm;
-                    sum_val += textureLoad(ao_tex, p, 0) * w;
-                    sum_w += w;
+            let nd = tap_nd[oy * 2 + ox];
+            if nd.w < -1e-4 {
+                var w_norm = 1.0;
+                if has_ref {
+                    let tap_n = normalize(nd.xyz);
+                    let d_n = clamp(dot(tap_n, n_ref), 0.0, 1.0);
+                    let d_n2 = d_n * d_n;
+                    w_norm = d_n2 * d_n2;
                 }
+                let w = wx * wy * exp(-abs(nd.w - z_full) * inv_sigma) * w_norm;
+                let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
+                sum_val += textureLoad(ao_tex, p, 0) * w;
+                sum_w += w;
             }
         }
     }
@@ -521,7 +548,10 @@ fn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {
                 gi_bounce = vbgi_receiver_albedo(rgb) * gi_rgb * max(u.params2.w, 0.0);
             }
         } else {
-            let ao = ao_texel.r;
+            var ao = ao_texel.r;
+            if u.params3.x > 0.5 && d_c < 0.99999 {
+                ao = bilateral_upsample_ao_occ(in.uv, px, d_c, ao);
+            }
             visibility = select(
                 vec3<f32>(ao),
                 multi_bounce_ao(ao, estimate_hdr_albedo(rgb)),

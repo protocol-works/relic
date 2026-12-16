@@ -28,14 +28,24 @@ pub(crate) fn bench_temporal_upscaling(
     let taa = pbr_bench_postfx().with_taa(TaaConfig::new());
     let mut taa_half_ssao = taa;
     taa_half_ssao.ssao = taa_half_ssao.ssao.with_half_res(true);
+    let mut taa_qtr_ssao = taa;
+    taa_qtr_ssao.ssao = taa_qtr_ssao.ssao.with_quarter_res(true).with_temporal(true);
     let mut taa_half_vbgi = taa;
     taa_half_vbgi.ssao = taa_half_vbgi.ssao.with_half_res(true).with_vbgi(true);
+    let mut taa_qtr_vbgi = taa;
+    taa_qtr_vbgi.ssao = taa_qtr_vbgi
+        .ssao
+        .with_quarter_res(true)
+        .with_temporal(true)
+        .with_vbgi(true);
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
     for (label, post, scale) in [
         ("native 2560x1440 TAA            ", taa, 1.0),
         ("native 2560x1440 TAA (half SSAO)", taa_half_ssao, 1.0),
+        ("native 2560x1440 TAA (qtr SSAO) ", taa_qtr_ssao, 1.0),
         ("native 2560x1440 TAA (half VBGI)", taa_half_vbgi, 1.0),
+        ("native 2560x1440 TAA (qtr VBGI) ", taa_qtr_vbgi, 1.0),
         ("67% TAA upscaling (1715x965)    ", upscaled, 0.67),
         ("50% TAA upscaling (1280x720)    ", upscaled, 0.5),
         ("50% TAA + bilinear stretch      ", taa, 0.5),
