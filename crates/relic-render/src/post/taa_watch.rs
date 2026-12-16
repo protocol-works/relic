@@ -100,6 +100,7 @@ pub(super) struct SceneWatch {
     morphs: u64,
     background: [u32; 3],
     environment_intensity: u32,
+    studio_fill_intensity: u32,
     box_bevel: u32,
     /// [`Scene::environment`], compared by `EnvironmentConfig::draws_like`.
     environment: Option<EnvironmentConfig>,
@@ -161,6 +162,10 @@ impl SceneWatch {
         changed |= update(
             &mut self.environment_intensity,
             scene.environment_intensity.to_bits(),
+        );
+        changed |= update(
+            &mut self.studio_fill_intensity,
+            scene.studio_fill_intensity.to_bits(),
         );
         changed |= update(&mut self.box_bevel, scene.box_bevel.to_bits());
         changed |= match (&mut self.environment, &scene.environment) {

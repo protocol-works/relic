@@ -5,7 +5,8 @@
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::camera::rh::{proj::directx, view::look_at_mat4};
+use glam::{Mat4, Vec3};
 
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::texture::TextureId;
@@ -124,6 +125,9 @@ pub struct StandardMaterial {
     /// Parallax occlusion mapping from the height in the normal map's alpha (see
     /// [`Parallax`]; default `None`).
     pub parallax: Option<Parallax>,
+    /// Surface wetness / puddle saturation in `0.0..=1.0` (`0.0` = dry, `1.0` = soaked; see
+    /// [`Self::with_wetness`]).
+    pub wetness: f32,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -190,6 +194,7 @@ impl StandardMaterial {
             translucency_color: [1.0, 1.0, 1.0],
             detail_map: None,
             parallax: None,
+            wetness: 0.0,
         }
     }
 
@@ -560,6 +565,23 @@ impl StandardMaterial {
     #[must_use]
     pub const fn with_ao_intensity(mut self, intensity: f32) -> Self {
         self.ao_intensity = intensity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets surface wetness / puddle saturation (`0.0..=1.0`, where `0.0` is dry and `1.0` is
+    /// soaked; non-finite values clamp to `0.0`).
+    ///
+    /// Wetness darkens porous dielectric albedo, sharpens roughness toward mirror-smooth water,
+    /// and boosts grazing Fresnel reflectance, pooling first in height, ambient-occlusion, and
+    /// normal-map micro-cavities.
+    #[inline]
+    #[must_use]
+    pub const fn with_wetness(mut self, wetness: f32) -> Self {
+        self.wetness = if wetness >= 0.0 {
+            if wetness <= 1.0 { wetness } else { 1.0 }
+        } else {
+            0.0
+        };
         self
     }
 
@@ -1023,6 +1045,10 @@ pub struct SpotLight {
     pub cast_shadow: bool,
     /// Depth comparison bias preventing shadow acne (default `0.0012`).
     pub shadow_bias: f32,
+    /// Optional projected gobo / cookie texture (`None` by default), sampled in the spotlight's
+    /// perspective frustum UV space (`[0.0, 1.0]²`) to modulate beam color and intensity
+    /// (`rgb * a`).
+    pub gobo: Option<TextureId>,
 }
 
 impl SpotLight {
@@ -1048,6 +1074,7 @@ impl SpotLight {
             outer_angle: outer,
             cast_shadow: false,
             shadow_bias: 0.0012,
+            gobo: None,
         }
     }
 
@@ -1125,6 +1152,48 @@ impl SpotLight {
     pub const fn with_range(mut self, range: f32) -> Self {
         self.range = if range > 1e-3 { range } else { 1e-3 };
         self
+    }
+
+    /// Attaches a projected gobo / cookie texture sampled across the spotlight's cone frustum
+    /// (`rgb * a`).
+    #[inline]
+    #[must_use]
+    pub const fn with_gobo(mut self, texture: TextureId) -> Self {
+        self.gobo = Some(texture);
+        self
+    }
+
+    /// Clears any projected gobo / cookie texture (`gobo = None`).
+    #[inline]
+    #[must_use]
+    pub const fn without_gobo(mut self) -> Self {
+        self.gobo = None;
+        self
+    }
+
+    /// Builds the world-to-clip perspective view-projection matrix spanning `2 * outer_angle`
+    /// (`aspect = 1.0`, clip depth `0.0..=1.0`) from `near` to `range.max(1.0)`.
+    pub fn projection_matrix(&self, near: f32) -> Mat4 {
+        let dir = self.direction.normalize_or(Vec3::NEG_Y);
+        let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let safe_near = near.max(0.05);
+        let safe_far = self.range.max(1.0).max(safe_near + 0.1);
+        let fov = (self.outer_angle * 2.0).clamp(0.05, 3.0);
+        directx::perspective(fov, 1.0, safe_near, safe_far)
+            * look_at_mat4(self.position, self.position + dir, up)
+    }
+
+    /// Projects `world_pos` into normalized `[0.0, 1.0]²` spotlight gobo UV coordinates, returning
+    /// `None` when `world_pos` lies behind [`Self::position`] or outside the frustum square.
+    pub fn project_uv(&self, world_pos: Vec3) -> Option<[f32; 2]> {
+        let clip = self.projection_matrix(0.05) * world_pos.extend(1.0);
+        if !clip.is_finite() || clip.w <= 1e-5 {
+            return None;
+        }
+        let inv_w = 1.0 / clip.w;
+        let u = (clip.x * inv_w) * 0.5 + 0.5;
+        let v = 0.5 - (clip.y * inv_w) * 0.5;
+        ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some([u, v])
     }
 }
 
@@ -1315,5 +1384,43 @@ mod tests {
             .with_shadow_bias(0.0045);
         assert!(pt_shadow.cast_shadow);
         assert!((pt_shadow.shadow_bias - 0.0045).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_gobo_projection_and_material_wetness_builders_clamp_and_project() {
+        let gobo_tex = TextureId::from_raw(42);
+        let spot = SpotLight::look_at(
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::ZERO,
+            0xffffff,
+            10.0,
+            16.0,
+            0.5,
+        );
+        assert_eq!(spot.gobo, None);
+        let with_gobo = spot.with_gobo(gobo_tex);
+        assert_eq!(with_gobo.gobo, Some(gobo_tex));
+        assert_eq!(with_gobo.without_gobo().gobo, None);
+
+        let center_uv = with_gobo
+            .project_uv(Vec3::ZERO)
+            .expect("beam center inside frustum");
+        assert!((center_uv[0] - 0.5).abs() < 1e-5);
+        assert!((center_uv[1] - 0.5).abs() < 1e-5);
+        assert!(
+            with_gobo.project_uv(Vec3::new(0.0, 5.0, 0.0)).is_none(),
+            "point behind spotlight must not project"
+        );
+        assert!(
+            with_gobo.project_uv(Vec3::new(20.0, 0.0, 0.0)).is_none(),
+            "point outside cone frustum must not project"
+        );
+
+        let dry = StandardMaterial::default();
+        assert_eq!(dry.wetness, 0.0);
+        assert!((dry.with_wetness(0.65).wetness - 0.65).abs() < 1e-6);
+        assert_eq!(dry.with_wetness(-0.5).wetness, 0.0);
+        assert_eq!(dry.with_wetness(2.5).wetness, 1.0);
+        assert_eq!(dry.with_wetness(f32::NAN).wetness, 0.0);
     }
 }

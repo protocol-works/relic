@@ -1,0 +1,713 @@
+//! Non-blocking staged GPU scene pre-warming ([`WarmBudget`], [`WarmProgress`],
+//! [`Renderer::warm_scene`]).
+//!
+//! Spreads texture uploads, geometry buffer creation, and render-pipeline compilation for an
+//! upcoming [`Scene`] across multiple frames so cuts or seam crossings avoid single-frame GPU
+//! hitches on WebGPU and native backends.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId};
+
+use super::geo_key::{GeoKey, base_mesh};
+use super::pipeline_key::mesh_pipeline_key;
+use super::{GeoBatch, Renderer};
+use crate::mesh::{InstancedMeshPass, MeshPipelineKey};
+
+/// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
+///
+/// Each limit caps how many new resources of that category are uploaded or compiled in a single
+/// call. Already-resident resources are stamped as fresh for free without consuming budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WarmBudget {
+    /// Maximum number of 2D textures uploaded to the GPU in one call (`0` skips texture uploads).
+    pub max_textures: usize,
+    /// Maximum number of geometry batches / meshes uploaded in one call (`0` skips mesh uploads).
+    pub max_meshes: usize,
+    /// Maximum number of render pipelines pre-compiled in one call (`0` skips pipeline compiles).
+    pub max_pipelines: usize,
+}
+
+impl Default for WarmBudget {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_textures: 4,
+            max_meshes: 8,
+            max_pipelines: 2,
+        }
+    }
+}
+
+impl WarmBudget {
+    /// Creates a frame-friendly default budget (`4` textures, `8` meshes, `2` pipelines).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            max_textures: 4,
+            max_meshes: 8,
+            max_pipelines: 2,
+        }
+    }
+
+    /// Creates an unbounded budget that warms the entire scene in a single call.
+    #[inline]
+    pub const fn unlimited() -> Self {
+        Self {
+            max_textures: usize::MAX,
+            max_meshes: usize::MAX,
+            max_pipelines: usize::MAX,
+        }
+    }
+
+    /// Sets the per-call texture upload cap.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_textures(mut self, max_textures: usize) -> Self {
+        self.max_textures = max_textures;
+        self
+    }
+
+    /// Sets the per-call mesh/geometry batch upload cap.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_meshes(mut self, max_meshes: usize) -> Self {
+        self.max_meshes = max_meshes;
+        self
+    }
+
+    /// Sets the per-call pipeline pre-compilation cap.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_pipelines(mut self, max_pipelines: usize) -> Self {
+        self.max_pipelines = max_pipelines;
+        self
+    }
+}
+
+/// Progress reported by one staged [`Renderer::warm_scene`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WarmProgress {
+    /// Number of 2D textures uploaded during this call.
+    pub uploaded_textures: usize,
+    /// Number of geometry batches / meshes uploaded during this call.
+    pub uploaded_meshes: usize,
+    /// Number of render pipelines compiled during this call.
+    pub compiled_pipelines: usize,
+    /// Total remaining un-warmed textures, meshes, and pipelines for this scene.
+    pub remaining: usize,
+    /// `true` once every texture, mesh, and pipeline needed by the scene is resident on the GPU
+    /// (`remaining == 0`).
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TexWarmKind {
+    Standard,
+    Normal,
+    LinearData,
+}
+
+struct WarmTracker {
+    budget: WarmBudget,
+    uploaded_textures: usize,
+    uploaded_meshes: usize,
+    compiled_pipelines: usize,
+    pending_textures: HashSet<(u64, bool)>,
+    pending_meshes: HashSet<GeoKey>,
+    pending_skinned: HashSet<NodeId>,
+    pending_pipelines: HashSet<usize>,
+}
+
+impl WarmTracker {
+    fn new(budget: WarmBudget) -> Self {
+        Self {
+            budget,
+            uploaded_textures: 0,
+            uploaded_meshes: 0,
+            compiled_pipelines: 0,
+            pending_textures: HashSet::new(),
+            pending_meshes: HashSet::new(),
+            pending_skinned: HashSet::new(),
+            pending_pipelines: HashSet::new(),
+        }
+    }
+
+    fn finish(self) -> WarmProgress {
+        let remaining = self.pending_textures.len()
+            + self.pending_meshes.len()
+            + self.pending_skinned.len()
+            + self.pending_pipelines.len();
+        WarmProgress {
+            uploaded_textures: self.uploaded_textures,
+            uploaded_meshes: self.uploaded_meshes,
+            compiled_pipelines: self.compiled_pipelines,
+            remaining,
+            complete: remaining == 0,
+        }
+    }
+}
+
+impl Renderer {
+    /// Incrementally uploads textures, creates geometry batches, and pre-compiles render pipelines
+    /// needed by `scene`, stopping each category once `budget` is reached.
+    ///
+    /// Already-resident resources are stamped with the current frame so idle eviction will not
+    /// drop them while warming spans multiple frames, and do not consume `budget`. Call this once
+    /// per frame until [`WarmProgress::complete`] is `true` to stream an upcoming scene onto the
+    /// GPU without a single-frame hitch.
+    pub fn warm_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        budget: WarmBudget,
+    ) -> WarmProgress {
+        let frame = self.frame;
+        let mut tracker = WarmTracker::new(budget);
+
+        // 1. Regular meshes (textures, geometry batches, pipelines).
+        for entry in scene.meshes() {
+            if let Some(shader) = &entry.shader {
+                for id in shader.textures.into_iter().flatten() {
+                    self.warm_texture(
+                        device,
+                        queue,
+                        scene,
+                        id,
+                        TexWarmKind::Standard,
+                        frame,
+                        &mut tracker,
+                    );
+                }
+                continue;
+            }
+            if entry.material.wireframe {
+                continue;
+            }
+            self.warm_material_textures(
+                device,
+                queue,
+                scene,
+                &entry.material,
+                entry.lightmap,
+                frame,
+                &mut tracker,
+            );
+            let key = GeoKey::of(&entry.geometry);
+            self.warm_geometry_batch(device, key, &entry.geometry, None, frame, &mut tracker);
+            self.warm_mesh_pipeline(mesh_pipeline_key(&entry.material), &mut tracker);
+        }
+
+        // 2. LODs (all level geometries + shared material).
+        for lod in scene.lods() {
+            if lod.material.wireframe {
+                continue;
+            }
+            self.warm_material_textures(
+                device,
+                queue,
+                scene,
+                &lod.material,
+                None,
+                frame,
+                &mut tracker,
+            );
+            for level in &lod.levels {
+                let key = GeoKey::of(&level.geometry);
+                self.warm_geometry_batch(device, key, &level.geometry, None, frame, &mut tracker);
+            }
+            self.warm_mesh_pipeline(mesh_pipeline_key(&lod.material), &mut tracker);
+        }
+
+        // 3. Instanced meshes.
+        for entry in scene.instanced_meshes() {
+            let count = entry.mesh.matrices().len();
+            if count == 0 || entry.mesh.material.wireframe {
+                continue;
+            }
+            self.warm_material_textures(
+                device,
+                queue,
+                scene,
+                &entry.mesh.material,
+                None,
+                frame,
+                &mut tracker,
+            );
+            let key = GeoKey::Instanced(entry.node);
+            self.warm_geometry_batch(
+                device,
+                key,
+                entry.mesh.geometry(),
+                Some(count),
+                frame,
+                &mut tracker,
+            );
+            self.warm_mesh_pipeline(mesh_pipeline_key(&entry.mesh.material), &mut tracker);
+        }
+
+        // 4. Batched meshes.
+        for entry in scene.batched_meshes() {
+            let batch = &entry.mesh;
+            if batch.material.wireframe {
+                continue;
+            }
+            self.warm_material_textures(
+                device,
+                queue,
+                scene,
+                &batch.material,
+                None,
+                frame,
+                &mut tracker,
+            );
+            for g in 0..batch.geometry_count() as u32 {
+                if let Some(part) = batch.part(g)
+                    && !part.matrices().is_empty()
+                {
+                    let key = GeoKey::Batched(entry.node, g);
+                    self.warm_geometry_batch(
+                        device,
+                        key,
+                        part.geometry(),
+                        Some(part.matrices().len()),
+                        frame,
+                        &mut tracker,
+                    );
+                }
+            }
+            self.warm_mesh_pipeline(mesh_pipeline_key(&batch.material), &mut tracker);
+        }
+
+        // 5. Skinned meshes.
+        for entry in scene.skinned_meshes() {
+            if entry.base_mesh.is_empty() || entry.material.wireframe {
+                continue;
+            }
+            self.warm_material_textures(
+                device,
+                queue,
+                scene,
+                &entry.material,
+                entry.lightmap,
+                frame,
+                &mut tracker,
+            );
+            if !self.skinned_meshes.touch_current(entry, frame) {
+                if tracker.uploaded_meshes < tracker.budget.max_meshes {
+                    let _ = self.ensure_skinned_mesh(device, queue, entry, frame);
+                    tracker.uploaded_meshes += 1;
+                } else {
+                    tracker.pending_skinned.insert(entry.node);
+                }
+            }
+        }
+
+        // 6. Sprites and point clouds.
+        for entry in scene.sprites() {
+            if let Some(id) = entry.texture {
+                self.warm_texture(
+                    device,
+                    queue,
+                    scene,
+                    id,
+                    TexWarmKind::Standard,
+                    frame,
+                    &mut tracker,
+                );
+            }
+        }
+        for entry in scene.points() {
+            if let Some(id) = entry.material.texture {
+                self.warm_texture(
+                    device,
+                    queue,
+                    scene,
+                    id,
+                    TexWarmKind::Standard,
+                    frame,
+                    &mut tracker,
+                );
+            }
+        }
+
+        tracker.finish()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn warm_material_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        material: &StandardMaterial,
+        lightmap: Option<Lightmap>,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
+        let slots = [
+            (material.albedo_map, TexWarmKind::Standard),
+            (material.normal_map, TexWarmKind::Normal),
+            (material.roughness_map, TexWarmKind::Standard),
+            (material.emissive_map, TexWarmKind::Standard),
+            (material.ao_map, TexWarmKind::Standard),
+        ];
+        for (id, kind) in slots {
+            if let Some(id) = id {
+                self.warm_texture(device, queue, scene, id, kind, frame, tracker);
+            }
+        }
+        if let Some(detail) = material.detail_map.filter(|d| d.is_active()) {
+            self.warm_texture(
+                device,
+                queue,
+                scene,
+                detail.texture,
+                TexWarmKind::LinearData,
+                frame,
+                tracker,
+            );
+        }
+        if let Some(lm) = lightmap.filter(|l| l.intensity > 0.0) {
+            self.warm_texture(
+                device,
+                queue,
+                scene,
+                lm.texture,
+                TexWarmKind::Standard,
+                frame,
+                tracker,
+            );
+            if let Some(dir) = lm.direction {
+                self.warm_texture(
+                    device,
+                    queue,
+                    scene,
+                    dir,
+                    TexWarmKind::Standard,
+                    frame,
+                    tracker,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn warm_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        id: TextureId,
+        kind: TexWarmKind,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
+        let Some(tex) = scene.texture(id) else {
+            return;
+        };
+        let content_id = tex.content_id();
+        let is_linear_copy = kind == TexWarmKind::LinearData && tex.srgb();
+        let resident = if kind == TexWarmKind::LinearData {
+            self.textures.touch_linear(tex, frame)
+        } else {
+            self.textures.touch(content_id, frame)
+        };
+        if resident {
+            return;
+        }
+        if tracker.uploaded_textures < tracker.budget.max_textures {
+            match kind {
+                TexWarmKind::Standard => {
+                    let _ = self.textures.resolve(device, queue, scene, Some(id), frame);
+                }
+                TexWarmKind::Normal => {
+                    let _ = self
+                        .textures
+                        .resolve_normal(device, queue, scene, Some(id), frame);
+                }
+                TexWarmKind::LinearData => {
+                    let _ = self
+                        .textures
+                        .resolve_linear(device, queue, scene, Some(id), frame);
+                }
+            }
+            tracker.uploaded_textures += 1;
+            tracker
+                .pending_textures
+                .remove(&(content_id, is_linear_copy));
+        } else {
+            tracker
+                .pending_textures
+                .insert((content_id, is_linear_copy));
+        }
+    }
+
+    fn warm_geometry_batch(
+        &mut self,
+        device: &wgpu::Device,
+        key: GeoKey,
+        geometry: &Geometry,
+        capacity: Option<usize>,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
+        if let Some(batch) = self.batches.get_mut(&key) {
+            batch.last_used = frame;
+            return;
+        }
+        if tracker.uploaded_meshes < tracker.budget.max_meshes {
+            let initial_cap = capacity.unwrap_or(match key {
+                GeoKey::Box => self.box_capacity,
+                GeoKey::Sphere => self.sphere_capacity,
+                GeoKey::Plane => 128,
+                _ => 64,
+            });
+            let mesh = base_mesh(geometry);
+            let bevel = key == GeoKey::Box
+                || (matches!(key, GeoKey::Instanced(_) | GeoKey::Batched(_, _))
+                    && GeoKey::of(geometry) == GeoKey::Box);
+            let pass = InstancedMeshPass::with_shared(
+                device,
+                Arc::clone(&self.mesh_shared),
+                &mesh,
+                initial_cap.max(1),
+            );
+            self.batches.insert(
+                key,
+                GeoBatch {
+                    pass,
+                    mesh,
+                    instances: Vec::new(),
+                    bevel,
+                    order: usize::MAX,
+                    uses_shared_scene_bg: false,
+                    last_used: frame,
+                },
+            );
+            tracker.uploaded_meshes += 1;
+            tracker.pending_meshes.remove(&key);
+        } else {
+            tracker.pending_meshes.insert(key);
+        }
+    }
+
+    fn warm_mesh_pipeline(&self, key: MeshPipelineKey, tracker: &mut WarmTracker) {
+        if self.mesh_shared.has_pipeline(key) {
+            return;
+        }
+        let slot = self.mesh_shared.pipeline_slot(key);
+        if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+            let _ = self.mesh_shared.pipeline(key);
+            tracker.compiled_pipelines += 1;
+            tracker.pending_pipelines.remove(&slot);
+        } else {
+            tracker.pending_pipelines.insert(slot);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+    use relic_core::{
+        BoxGeometry, CylinderGeometry, DetailMap, InstancedMesh, Mesh, PerspectiveCamera, Scene,
+        SphereGeometry, StandardMaterial, Texture2D, TorusGeometry,
+    };
+
+    use super::*;
+    use crate::renderer::pipeline_key::{pipeline_bucket, quantized_front_to_back_depth};
+    use crate::{GpuContext, TargetFormats, ViewportPool};
+
+    #[test]
+    fn warm_budget_builders_and_defaults_behave_as_expected() {
+        let def = WarmBudget::default();
+        assert_eq!(def, WarmBudget::new());
+        assert!(def.max_textures > 0 && def.max_meshes > 0 && def.max_pipelines > 0);
+        let custom = WarmBudget::new()
+            .with_max_textures(2)
+            .with_max_meshes(3)
+            .with_max_pipelines(1);
+        assert_eq!(
+            (custom.max_textures, custom.max_meshes, custom.max_pipelines),
+            (2, 3, 1)
+        );
+        let unl = WarmBudget::unlimited();
+        assert_eq!(unl.max_textures, usize::MAX);
+    }
+
+    #[test]
+    fn warm_scene_converges_incrementally_under_budget_and_is_idempotent() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let t0 = scene.add_texture(Texture2D::checkerboard(16, 4, 0xff0000, 0x00ff00));
+        let t1 = scene.add_texture(Texture2D::normal_wave(16, 2.0, 0.5));
+        let t2 = scene.add_texture(Texture2D::roughness_checker(16, 4, 0.2, 0.8));
+        let t3 = scene.add_texture(Texture2D::solid_rgba8([128, 128, 128, 255], true));
+
+        scene.add_mesh(Mesh::new(
+            BoxGeometry::cube(1.0),
+            StandardMaterial::default().with_albedo_map(t0),
+        ));
+        scene.add_mesh(Mesh::new(
+            SphereGeometry::new(0.5, 16),
+            StandardMaterial::default()
+                .with_normal_map(t1)
+                .with_double_sided(true),
+        ));
+        scene.add_mesh(Mesh::new(
+            TorusGeometry::new(0.6, 0.2, 12, 24),
+            StandardMaterial::default()
+                .with_roughness_map(t2)
+                .with_detail_map(DetailMap::new(t3)),
+        ));
+        scene.add_mesh(Mesh::new(
+            CylinderGeometry::uniform(0.3, 1.0, 16),
+            StandardMaterial::glass(0x88ccff, 0.4),
+        ));
+        scene.add_instanced_mesh(InstancedMesh::new(
+            BoxGeometry::cube(0.5),
+            StandardMaterial::gold(),
+            4,
+        ));
+
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+
+        // Zero budget reports remaining work without uploading or compiling anything.
+        let probe = renderer.warm_scene(
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            WarmBudget::new()
+                .with_max_textures(0)
+                .with_max_meshes(0)
+                .with_max_pipelines(0),
+        );
+        assert_eq!(probe.uploaded_textures, 0);
+        assert_eq!(probe.uploaded_meshes, 0);
+        assert_eq!(probe.compiled_pipelines, 0);
+        assert!(probe.remaining >= 4 + 5 + 4);
+        assert!(!probe.complete);
+
+        // Stepping with budget (1, 1, 1) strictly reduces remaining work until complete.
+        let step_budget = WarmBudget::new()
+            .with_max_textures(1)
+            .with_max_meshes(1)
+            .with_max_pipelines(1);
+        let mut prev_remaining = probe.remaining;
+        let mut steps = 0;
+        loop {
+            let p = renderer.warm_scene(&gpu.device, &gpu.queue, &scene, step_budget);
+            assert!(p.uploaded_textures <= 1);
+            assert!(p.uploaded_meshes <= 1);
+            assert!(p.compiled_pipelines <= 1);
+            assert!(p.remaining < prev_remaining || p.complete);
+            prev_remaining = p.remaining;
+            steps += 1;
+            if p.complete {
+                assert_eq!(p.remaining, 0);
+                break;
+            }
+            assert!(steps < 32, "warm_scene did not converge");
+        }
+        assert!(steps >= 4, "staged warm should span multiple frames");
+
+        // Once complete, subsequent calls do zero GPU work.
+        let idle = renderer.warm_scene(&gpu.device, &gpu.queue, &scene, step_budget);
+        assert!(idle.complete);
+        assert_eq!(
+            (
+                idle.uploaded_textures,
+                idle.uploaded_meshes,
+                idle.compiled_pipelines,
+                idle.remaining,
+            ),
+            (0, 0, 0, 0)
+        );
+
+        // ViewportPool::warm_slot converges as well.
+        let mut pool = ViewportPool::new();
+        let pool_prog = pool.warm_slot(1, &gpu.device, &gpu.queue, &scene, WarmBudget::unlimited());
+        assert!(pool_prog.complete);
+    }
+
+    #[test]
+    fn opaque_draws_are_sorted_by_pipeline_material_and_front_to_back_depth() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let tex_a = scene.add_texture(Texture2D::solid_rgba8([200, 50, 50, 255], true));
+        let tex_b = scene.add_texture(Texture2D::solid_rgba8([50, 50, 200, 255], true));
+
+        // Submit meshes intentionally out of order: far, double-sided, near, different textures.
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::cube(1.0),
+                StandardMaterial::default().with_albedo_map(tex_b),
+            )
+            .with_xyz(0.0, 0.0, -20.0),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                SphereGeometry::new(0.5, 16),
+                StandardMaterial::default()
+                    .with_albedo_map(tex_a)
+                    .with_double_sided(true),
+            )
+            .with_xyz(0.0, 0.0, -3.0),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                TorusGeometry::new(0.4, 0.15, 10, 20),
+                StandardMaterial::default().with_albedo_map(tex_b),
+            )
+            .with_xyz(0.0, 0.0, -2.5),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                CylinderGeometry::uniform(0.4, 1.0, 16),
+                StandardMaterial::default().with_albedo_map(tex_a),
+            )
+            .with_xyz(0.0, 0.0, -12.0),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::cube(1.0),
+                StandardMaterial::default().with_albedo_map(tex_a),
+            )
+            .with_xyz(0.0, 0.0, -2.0),
+        );
+
+        let camera = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, -10.0))
+            .into_camera();
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+
+        let samples = renderer.formats().samples;
+        assert!(renderer.opaque_draws.len() >= 4);
+        let keys: Vec<_> = renderer
+            .opaque_draws
+            .iter()
+            .map(|d| (pipeline_bucket(d.pipeline, samples), d.tex, d.depth_bucket))
+            .collect();
+        for pair in keys.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "opaque draws must be sorted by (pipeline_bucket, mat_tex_key, depth_bucket): {:?} > {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // Sanity check quantized depth helper monotonicity.
+        assert_eq!(quantized_front_to_back_depth(-5.0), 0);
+        assert_eq!(quantized_front_to_back_depth(f32::NAN), 0);
+        assert!(quantized_front_to_back_depth(2.0) < quantized_front_to_back_depth(10.0));
+        assert!(quantized_front_to_back_depth(10.0) < quantized_front_to_back_depth(50.0));
+    }
+}

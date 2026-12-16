@@ -141,6 +141,15 @@ pub(crate) struct IrradianceVolumeBinding {
     pub(crate) counts: [f32; 4],
 }
 
+/// Projected spotlight gobo texture (or multi-gobo atlas) bound at `@group(0) @binding(9)`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpotGoboBinding {
+    /// Gobo texture or atlas view.
+    pub(crate) view: wgpu::TextureView,
+    /// When `true`, sample with nearest-neighbor `ClampToEdge` filtering instead of linear.
+    pub(crate) nearest: bool,
+}
+
 /// What a lit forward pass binds for one frame besides lights, shadows and the environment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LitFrameBindings {
@@ -148,6 +157,8 @@ pub(crate) struct LitFrameBindings {
     pub(crate) clusters: Option<LightClusterBinding>,
     /// Baked probe light (`None` adds none).
     pub(crate) irradiance: Option<IrradianceVolumeBinding>,
+    /// Projected spotlight gobo texture or multi-gobo atlas (`None` binds `1 × 1` white).
+    pub(crate) gobo: Option<SpotGoboBinding>,
     /// Whether the scene's fog takes the probe light ([`relic_core::Fog::probe_light`]).
     pub(crate) fog_probe_light: bool,
     /// Mip bias material textures are sampled with (`0` unless TAA upscales).
@@ -175,6 +186,22 @@ impl LitFrameBindings {
             Some(volume) => &volume.view,
             None => shared.dummy_ibl().grab_view(),
         }
+    }
+
+    /// The spotlight gobo texture view to bind, or `1 × 1` linear white when none is active.
+    pub(crate) fn gobo_view<'a>(
+        &'a self,
+        shared: &'a SharedMeshResources,
+    ) -> &'a wgpu::TextureView {
+        match &self.gobo {
+            Some(gobo) => &gobo.view,
+            None => shared.defaults.white_linear.view(),
+        }
+    }
+
+    /// The `ClampToEdge` sampler for spotlight gobo projection.
+    pub(crate) fn gobo_sampler<'a>(&self, shared: &'a SharedMeshResources) -> &'a wgpu::Sampler {
+        shared.gobo_sampler(self.gobo.as_ref().is_some_and(|g| g.nearest))
     }
 
     /// Whether fog is multiplied by probe light this frame: it opted in and there is a volume.

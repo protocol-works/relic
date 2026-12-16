@@ -98,8 +98,8 @@ pub use line::{
     LineBlend, LinePass, LineUniforms, LineVertex, PrimBlendMode, push_transformed_segments,
 };
 pub use mesh::{
-    GpuBlendMode, GpuLight, InstanceData, InstancedMeshPass, Lighting, MAX_LIGHTS, Material,
-    MeshPipelineKey, SceneLighting, StandardMaterial,
+    GpuBlendMode, GpuLight, GpuSpotGobo, InstanceData, InstancedMeshPass, Lighting, MAX_LIGHTS,
+    MAX_SPOT_GOBOS, Material, MeshPipelineKey, SceneLighting, StandardMaterial,
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::{
@@ -111,7 +111,10 @@ pub use post::{
     TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, VignetteConfig,
 };
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
-pub use renderer::{EmbeddedViewport, RenderStats, Renderer, SceneRenderer, ViewportPool};
+pub use renderer::{
+    EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool,
+    WarmBudget, WarmProgress,
+};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{
     RelicModel, RelicScene, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, ShaderDrawCall,

@@ -20,9 +20,9 @@ use wgpu::util::DeviceExt;
 
 use crate::context::TargetFormats;
 use crate::ibl::IblEnvironment;
-use crate::irradiance_volume::LitFrameBindings;
+use crate::irradiance_volume::{LitFrameBindings, SpotGoboBinding};
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE};
-use crate::texture::DefaultTextures;
+use crate::texture::{DefaultTextures, GpuFilterMode, GpuTexture2D};
 
 /// Maximum number of simultaneous dynamic lights evaluated per fragment in [`InstancedMeshPass`]
 /// and [`crate::SkinnedMeshPass`].
@@ -36,192 +36,9 @@ pub(crate) struct GpuVertex {
     pub(crate) uv: [f32; 2],
 }
 
-/// Packed GPU light record (64 bytes, 16-byte aligned).
-///
-/// The light type is selected by `pos_kind[3]`:
-/// * `0.0`: Directional (`dir_range.xyz` points *towards* the light).
-/// * `1.0`: Point (`pos_kind.xyz` = world position, `dir_range.w` = cutoff range or `0.0` for infinite).
-/// * `2.0`: Spot (`pos_kind.xyz` = world position, `dir_range.xyz` points *towards* the light, i.e.
-///   `-shine_direction`; `spot_shadow.xy` = `(cos_inner, cos_outer)`).
-/// * `3.0`: Hemisphere (`dir_range.xyz` = sky `up`, `color_intensity.xyz` = linear sky color,
-///   `spot_shadow.xyz` = linear ground color).
-/// * `4.0`: Rect area (`pos_kind.xyz` = panel centre, `dir_range.xyz` and `spot_shadow.xyz` = its
-///   half-width and half-height edge vectors; see [`Self::rect_area`]).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct GpuLight {
-    /// `xyz` = world position (Point / Spot / Rect area); `w` = light kind (`0.0..=4.0`).
-    pub pos_kind: [f32; 4],
-    /// `xyz` = unit direction (*towards* light for Directional/Spot; `up` axis for Hemisphere),
-    /// or the half-width edge vector of a Rect area panel;
-    /// `w` = distance cutoff range (`<= 0.0` disables range cutoff).
-    pub dir_range: [f32; 4],
-    /// `xyz` = **linear** RGB color (or sky RGB for Hemisphere); `w` = radiance intensity.
-    pub color_intensity: [f32; 4],
-    /// Shadow and cone encoding by light kind:
-    /// * Directional (`kind == 0.0`): `x` = CSM cascade count (`1.0..=4.0`), `z` = first shadow
-    ///   slot (`-1.0` = unshadowed), `w` = world-space normal offset (default `0.015`).
-    /// * Point (`kind == 1.0`): `z` = first of 6 contiguous cube-face shadow slots (`-1.0` =
-    ///   unshadowed, `base..base + 5` = `+X, -X, +Y, -Y, +Z, -Z`), `w` = normal offset.
-    /// * Spot (`kind == 2.0`): `x` = `cos_inner`, `y` = `cos_outer`, `z` = shadow slot, `w` =
-    ///   normal offset.
-    /// * Hemisphere (`kind == 3.0`): `xyz` = **linear** RGB ground color, `w` = `0.0`.
-    /// * Rect area (`kind == 4.0`): `xyz` = half-height edge vector, with the half-width edge
-    ///   vector in `dir_range.xyz` (see [`Self::rect_area`]).
-    pub spot_shadow: [f32; 4],
-}
-
-impl GpuLight {
-    /// Creates a directional light where `direction_towards_light` points *towards* the light source.
-    #[inline]
-    pub fn directional(
-        direction_towards_light: Vec3,
-        linear_color: [f32; 3],
-        intensity: f32,
-    ) -> Self {
-        let d = direction_towards_light.normalize_or(Vec3::Y);
-        Self {
-            pos_kind: [0.0, 0.0, 0.0, 0.0],
-            dir_range: [d.x, d.y, d.z, 0.0],
-            color_intensity: [
-                linear_color[0],
-                linear_color[1],
-                linear_color[2],
-                intensity.max(0.0),
-            ],
-            spot_shadow: [1.0, 1.0, -1.0, 0.015],
-        }
-    }
-
-    /// Creates an omnidirectional point light at `position` with optional cutoff `range`
-    /// (`range <= 0.0` uses unbounded inverse-square falloff).
-    #[inline]
-    pub fn point(position: Vec3, linear_color: [f32; 3], intensity: f32, range: f32) -> Self {
-        Self {
-            pos_kind: [position.x, position.y, position.z, 1.0],
-            dir_range: [0.0, 1.0, 0.0, range.max(0.0)],
-            color_intensity: [
-                linear_color[0],
-                linear_color[1],
-                linear_color[2],
-                intensity.max(0.0),
-            ],
-            spot_shadow: [1.0, 1.0, -1.0, 0.015],
-        }
-    }
-
-    /// Creates a cone spot light at `position` shining along `shine_direction` (from the light
-    /// towards its target), storing `-shine_direction.normalize()` in `dir_range.xyz`.
-    ///
-    /// `inner_half_angle` and `outer_half_angle` are cone half-angles in radians.
-    #[inline]
-    pub fn spot(
-        position: Vec3,
-        shine_direction: Vec3,
-        linear_color: [f32; 3],
-        intensity: f32,
-        range: f32,
-        inner_half_angle: f32,
-        outer_half_angle: f32,
-    ) -> Self {
-        let towards_light = (-shine_direction).normalize_or(Vec3::Y);
-        let outer = outer_half_angle.clamp(0.001, std::f32::consts::PI * 0.499);
-        let inner = inner_half_angle.clamp(0.0, outer);
-        Self {
-            pos_kind: [position.x, position.y, position.z, 2.0],
-            dir_range: [
-                towards_light.x,
-                towards_light.y,
-                towards_light.z,
-                range.max(0.0),
-            ],
-            color_intensity: [
-                linear_color[0],
-                linear_color[1],
-                linear_color[2],
-                intensity.max(0.0),
-            ],
-            spot_shadow: [inner.cos(), outer.cos(), -1.0, 0.015],
-        }
-    }
-
-    /// Creates a sky-to-ground hemisphere diffuse irradiance light aligned with `up`.
-    #[inline]
-    pub fn hemisphere(
-        up: Vec3,
-        sky_linear: [f32; 3],
-        ground_linear: [f32; 3],
-        intensity: f32,
-    ) -> Self {
-        let u = up.normalize_or(Vec3::Y);
-        Self {
-            pos_kind: [0.0, 0.0, 0.0, 3.0],
-            dir_range: [u.x, u.y, u.z, 0.0],
-            color_intensity: [
-                sky_linear[0],
-                sky_linear[1],
-                sky_linear[2],
-                intensity.max(0.0),
-            ],
-            spot_shadow: [ground_linear[0], ground_linear[1], ground_linear[2], 0.0],
-        }
-    }
-
-    /// Associates this light with shadow-atlas `slot` (`0..MAX_SHADOW_MAPS`).
-    ///
-    /// For directional lights this assigns a single-cascade shadow slot (`cascade_count = 1`);
-    /// use [`Self::with_csm_shadow_slots`] for multi-cascade CSM or
-    /// [`Self::with_point_shadow_slots`] for 6-face omnidirectional point shadows.
-    /// Ignored for [`Self::hemisphere`] lights (whose `spot_shadow` holds ground RGB).
-    #[inline]
-    #[must_use]
-    pub fn with_shadow_slot(mut self, slot: usize) -> Self {
-        if self.pos_kind[3] < 2.5 && slot < MAX_SHADOW_MAPS {
-            self.spot_shadow[2] = slot as f32;
-            if self.pos_kind[3] < 0.5 {
-                self.spot_shadow[0] = 1.0;
-            }
-        }
-        self
-    }
-
-    /// Associates a directional light with `cascade_count` (`1..=4`) contiguous CSM shadow-atlas
-    /// slots starting at `first_slot` (`first_slot + cascade_count <= MAX_SHADOW_MAPS`).
-    #[inline]
-    #[must_use]
-    pub fn with_csm_shadow_slots(mut self, first_slot: usize, cascade_count: usize) -> Self {
-        if self.pos_kind[3] < 0.5 {
-            let k = cascade_count.clamp(1, 4);
-            if first_slot + k <= MAX_SHADOW_MAPS {
-                self.spot_shadow[0] = k as f32;
-                self.spot_shadow[2] = first_slot as f32;
-            }
-        }
-        self
-    }
-
-    /// Associates a point light with 6 contiguous omnidirectional cube-face shadow-atlas slots
-    /// (`+X, -X, +Y, -Y, +Z, -Z`) starting at `first_slot` (`first_slot + 6 <= MAX_SHADOW_MAPS`).
-    #[inline]
-    #[must_use]
-    pub fn with_point_shadow_slots(mut self, first_slot: usize) -> Self {
-        if (self.pos_kind[3] - 1.0).abs() < 0.25 && first_slot + 6 <= MAX_SHADOW_MAPS {
-            self.spot_shadow[2] = first_slot as f32;
-        }
-        self
-    }
-
-    /// Sets the world-space normal offset applied before projecting shadow receiver points
-    /// (default `0.015`).
-    #[inline]
-    #[must_use]
-    pub fn with_shadow_normal_offset(mut self, normal_offset: f32) -> Self {
-        if self.pos_kind[3] < 2.5 {
-            self.spot_shadow[3] = normal_offset.max(0.0);
-        }
-        self
-    }
-}
+mod light;
+pub use light::{GpuLight, GpuSpotGobo, MAX_SPOT_GOBOS};
+pub(crate) use light::{SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING};
 
 /// Multi-light, shadow-aware scene lighting configuration uploaded via
 /// [`InstancedMeshPass::upload_lit`].
@@ -233,8 +50,11 @@ pub struct SceneLighting {
     pub ambient_intensity: f32,
     /// Analytic studio IBL reflection intensity (`1.0` = standard studio reflection).
     pub environment_intensity: f32,
-    /// Counter-fill & grazing Fresnel rim intensity.
+    /// Counter-fill & grazing Fresnel rim base intensity (`0.45` in standard studio lighting).
     pub rim_intensity: f32,
+    /// Decoupled studio counter-fill & Fresnel rim multiplier (`1.0` = default, `0.0` disables
+    /// built-in studio fill/rim independently of [`Self::environment_intensity`]).
+    pub studio_fill_intensity: f32,
     /// Optional box-face UV edge bevel highlight (`0.0` for smooth meshes).
     pub bevel: f32,
     /// **Linear** RGB distance fog color.
@@ -263,6 +83,10 @@ pub struct SceneLighting {
     /// View-space split distances `[split_0, split_1, split_2, split_3]` produced by
     /// [`crate::csm_directional_matrices`].
     pub csm_splits: [f32; 4],
+    /// Projected spotlight gobo / cookie frusta and tile bounds (`0..MAX_SPOT_GOBOS`).
+    pub gobos: [GpuSpotGobo; MAX_SPOT_GOBOS],
+    /// Per-light index into [`Self::gobos`] (`-1` when the light has no projected gobo).
+    pub light_gobo_slots: [i32; MAX_LIGHTS],
 }
 
 impl Default for SceneLighting {
@@ -280,6 +104,7 @@ impl SceneLighting {
             ambient_intensity: lighting.ambient,
             environment_intensity: lighting.specular,
             rim_intensity: lighting.rim_light,
+            studio_fill_intensity: 1.0,
             bevel: lighting.bevel,
             fog_color: lighting.fog_color,
             fog_near: lighting.fog_near,
@@ -296,7 +121,35 @@ impl SceneLighting {
             ibl_intensity: 0.0,
             ibl_rotation_yaw: 0.0,
             csm_splits: [0.0; 4],
+            gobos: [GpuSpotGobo::zeroed(); MAX_SPOT_GOBOS],
+            light_gobo_slots: [-1; MAX_LIGHTS],
         }
+    }
+
+    /// Sets the decoupled studio counter-fill and Fresnel rim multiplier (`1.0` = default, `0.0`
+    /// disables built-in studio fill/rim).
+    #[inline]
+    #[must_use]
+    pub const fn with_studio_fill_intensity(mut self, intensity: f32) -> Self {
+        self.studio_fill_intensity = if intensity > 0.0 { intensity } else { 0.0 };
+        self
+    }
+
+    /// Assigns `gobo` to `gobo_slot` (`0..MAX_SPOT_GOBOS`) and links `light_index` (`0..MAX_LIGHTS`)
+    /// to sample it.
+    #[inline]
+    #[must_use]
+    pub const fn with_spot_gobo(
+        mut self,
+        light_index: usize,
+        gobo_slot: usize,
+        gobo: GpuSpotGobo,
+    ) -> Self {
+        if light_index < MAX_LIGHTS && gobo_slot < MAX_SPOT_GOBOS {
+            self.gobos[gobo_slot] = gobo;
+            self.light_gobo_slots[light_index] = gobo_slot as i32;
+        }
+        self
     }
 
     /// Enables or disables raw linear HDR radiance output (default `false`).
@@ -331,7 +184,8 @@ impl SceneLighting {
 pub struct InstanceData {
     /// `xyz` world position; `w < 0` draws flat unlit color, `w >= 0` is emissive self-illumination.
     pub pos_emissive: [f32; 4],
-    /// `xyz` per-axis scale applied to the mesh's local vertices; `w` fog weight (`1` = fogged, `0` = unfogged).
+    /// `xyz` per-axis scale applied to the mesh's local vertices; `w` packs fog participation and
+    /// surface wetness (`1.0 + wetness` when fogged, `-wetness` when unfogged; default `1.0`).
     pub scale_fog: [f32; 4],
     /// Unit rotation quaternion `[x, y, z, w]`.
     pub rotation: [f32; 4],
@@ -424,7 +278,8 @@ impl InstanceData {
         Self::new(center, Vec3::splat(radius), Quat::IDENTITY, linear_rgb)
     }
 
-    /// Applies a complete [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
+    /// Applies a complete [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`,
+    /// `wetness`).
     #[inline]
     #[must_use]
     pub fn with_material(mut self, material: Material) -> Self {
@@ -437,7 +292,7 @@ impl InstanceData {
         self.material_params[0] = material.roughness.clamp(0.04, 1.0);
         self.material_params[1] = material.rim.clamp(0.0, 2.0);
         self.pos_emissive[3] = material.emissive.max(0.0);
-        self
+        self.with_wetness(material.wetness)
     }
 
     /// Sets the metallic factor (`0.0..=1.0`).
@@ -587,11 +442,43 @@ impl InstanceData {
         self
     }
 
-    /// Excludes this instance from distance fog.
+    /// Sets surface wetness / puddle saturation (`0.0..=1.0`, preserving fog participation).
+    #[inline]
+    #[must_use]
+    pub fn with_wetness(mut self, wetness: f32) -> Self {
+        let w = if wetness.is_finite() {
+            wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fogged = self.scale_fog[3] >= 0.5;
+        self.scale_fog[3] = if fogged {
+            1.0 + w
+        } else if w > 0.0 {
+            -w
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Decoded surface wetness (`0.0..=1.0`) packed in [`Self::scale_fog`].
+    #[inline]
+    pub fn wetness(&self) -> f32 {
+        let raw = self.scale_fog[3];
+        if raw >= 0.5 {
+            (raw - 1.0).clamp(0.0, 1.0)
+        } else {
+            (-raw).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Excludes this instance from distance fog (preserving [`Self::wetness`]).
     #[inline]
     #[must_use]
     pub fn unfogged(mut self) -> Self {
-        self.scale_fog[3] = 0.0;
+        let w = self.wetness();
+        self.scale_fog[3] = if w > 0.0 { -w } else { 0.0 };
         self
     }
 
@@ -683,10 +570,14 @@ pub(crate) struct MeshUniforms {
     /// [`crate::irradiance_volume::IrradianceVolumeBinding::counts`].
     irr_counts: [f32; 4],
     /// `x` is `1.0` when the fog colour is multiplied by the probe light, `y` the mip bias of
-    /// material textures ([`LitFrameBindings::texture_lod_bias`]).
+    /// material textures ([`LitFrameBindings::texture_lod_bias`]), `z` `studio_fill_intensity`.
     irr_fog: [f32; 4],
+    /// Per-light index into `gobos` (`-1` when the light has no projected gobo), packed 4 per
+    /// `vec4<i32>`.
+    light_gobo_slots: [[i32; 4]; MAX_LIGHTS / 4],
     lights: [GpuLight; MAX_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
+    gobos: [GpuSpotGobo; MAX_SPOT_GOBOS],
 }
 
 impl MeshUniforms {
@@ -714,6 +605,15 @@ impl MeshUniforms {
             }
         } else {
             0.0
+        };
+        let mut light_gobo_slots = [[-1_i32; 4]; MAX_LIGHTS / 4];
+        for (idx, &slot) in scene.light_gobo_slots.iter().enumerate() {
+            light_gobo_slots[idx / 4][idx % 4] = slot;
+        }
+        let studio_fill = if scene.studio_fill_intensity.is_finite() {
+            scene.studio_fill_intensity.max(0.0)
+        } else {
+            1.0
         };
         let fwd = camera.forward();
         Self {
@@ -756,9 +656,11 @@ impl MeshUniforms {
             irr_origin: [0.0; 4],
             irr_inv_size: [0.0; 4],
             irr_counts: [0.0; 4],
-            irr_fog: [0.0; 4],
+            irr_fog: [0.0, 0.0, studio_fill, 0.0],
+            light_gobo_slots,
             lights,
             shadows: scene.shadows,
+            gobos: scene.gobos,
         }
     }
 
@@ -780,6 +682,7 @@ impl MeshUniforms {
 }
 
 pub(crate) mod instance_ext;
+pub(crate) mod lighting_ext_wgsl;
 pub(crate) mod lightmap_uv;
 pub(crate) mod lightmap_wgsl;
 pub(crate) mod physical_wgsl;
@@ -827,6 +730,8 @@ pub(crate) struct SceneBindGroupKey {
     pub(crate) grab_view: wgpu::TextureView,
     pub(crate) clusters_view: wgpu::TextureView,
     pub(crate) volume_view: wgpu::TextureView,
+    pub(crate) gobo_view: wgpu::TextureView,
+    pub(crate) gobo_sampler: wgpu::Sampler,
 }
 
 impl SceneBindGroupKey {
@@ -958,6 +863,15 @@ impl InstancedMeshPass {
         if self.frame != *frame {
             self.frame = frame.clone();
         }
+    }
+
+    /// Binds an optional projected spotlight gobo texture (or multi-gobo atlas) for low-level
+    /// [`Self::upload_lit`] / [`Self::upload_lit_ibl`] draws (`None` restores `1 × 1` white).
+    pub fn set_spot_gobo_texture(&mut self, texture: Option<&GpuTexture2D>) {
+        self.frame.gobo = texture.map(|tex| SpotGoboBinding {
+            view: tex.view().clone(),
+            nearest: tex.filter() == GpuFilterMode::Nearest,
+        });
     }
 
     #[inline]
@@ -1475,7 +1389,7 @@ mod tests {
         assert!(std::mem::size_of::<GpuLight>() <= 16_384);
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 9760);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 10_912);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 

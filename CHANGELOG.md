@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Projected Spotlight Gobos, Decoupled Studio Fill & Material Wetness
+
+- `SpotLight::gobo` (`SpotLight::with_gobo`, `SpotLight::without_gobo`, `SpotLight::projection_matrix`,
+  `SpotLight::project_uv`) projects RGBA gobo / cookie textures (`rgb * a`, `None` by default) in
+  spotlight cone UV space across both real-time lit forward passes and CPU lightmap/probe baking,
+  binding single-gobo views directly with zero extra passes and packing multi-gobo views into a
+  cached 2D atlas.
+- `Scene::studio_fill_intensity` (`Scene::with_studio_fill_intensity`,
+  `Scene::set_studio_fill_intensity`, `SceneLighting::with_studio_fill_intensity`, default `1.0`)
+  decouples the built-in cool counter-fill and grazing Fresnel rim light from
+  `Scene::environment_intensity`, so `0.0` cleanly disables studio fill/rim for natural exteriors
+  while preserving full HDR IBL reflections.
+- `StandardMaterial::wetness` (`StandardMaterial::with_wetness`, `NodeMut::set_wetness`,
+  `InstanceData::with_wetness`, `SkinnedDrawUniforms::with_wetness`, default `0.0`) adds
+  height/AO/normal-cavity-modulated porous diffuse darkening, water-film roughness sharpening,
+  micro-normal puddle leveling, and boosted grazing Fresnel reflectance.
+
+### Added — PostFX Fidelity: Material-Mapped Energy-Conserving SSR & Sky-Masked Light Shafts
+
+- `SsrSurfacePipeline` (`draw_instanced_material`) samples material albedo, normal, roughness, and
+  emissive maps (with UV transforms, alpha cutout, and specular AA) instead of flat geometric
+  normals, and `SSR_RESOLVE_WGSL` uses per-channel energy-conserving Fresnel blending that shields
+  emissive surfaces and direct lighting from darkening.
+- `LightShaftConfig::with_sky_mask(bool)` (default `false`) suppresses volumetric light-shaft
+  scattering on unoccluded sky / far-plane pixels (`depth >= 0.99999`) during both the IGN-jittered
+  march and upsample composite.
+
+### Added — Staged Scene Pre-Warm, Draw Sorting/Culling & Texture Residency Budget
+
+- `Renderer::warm_scene` (with `WarmBudget` and `WarmProgress`, plus `EmbeddedViewport::warm_scene`,
+  `ViewportPool::warm_slot`, `RelicFrame::warm_scene`, `RelicFrame::warm_retained_scene`, and
+  opt-in `RelicConfig::on_prewarm` / `RelicCompositor::set_prewarm_hook`) incrementally uploads 2D
+  textures, creates geometry batches, and pre-compiles render pipelines across frames to avoid
+  single-frame WebGPU hitches on scene cuts and seam crossings.
+- Opaque PBR draw lists in `Renderer::prepare_for` sort in-place by
+  `(pipeline_bucket, mat_tex_key, quantized_front_to_back_depth)` with zero per-frame allocations
+  to minimize pipeline/bind-group switches and maximize early-Z rejection, and main-camera views
+  apply per-batch and per-instance bounding-sphere frustum culling to `InstancedMesh` and
+  `BatchedMesh` draws while preserving shadow-caster and offscreen/mirror passes.
+- `TextureBudget` (`Renderer::set_texture_budget`, `Renderer::set_max_texture_dim`,
+  `ViewportPool::set_texture_budget`, `RelicConfig::texture_budget`, default `None`) caps uploaded
+  2D scene texture dimensions via deterministic mip halving (averaging sRGB textures in linear
+  light, re-normalizing tangent-space normal maps, and avoiding re-uploads when unchanged).
+
 ### Added — Mirror Ripples, Reflection Culling, Specular AA & Cross-Faded CSM Shadows
 
 - `Reflector::with_ripples` and `Reflector::with_ripple_strength` add opt-in animated multi-wave UV

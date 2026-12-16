@@ -47,6 +47,7 @@ impl Renderer {
                     && last.range.end == draw.range.start =>
             {
                 last.range.end = draw.range.end;
+                last.depth_bucket = last.depth_bucket.min(draw.depth_bucket);
             }
             _ => list.push(draw),
         }

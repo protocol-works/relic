@@ -892,4 +892,35 @@ mod tests {
             after_anchor.screen[1] - 10.0
         );
     }
+
+    #[test]
+    fn compositor_prewarm_hook_and_texture_budget_config_are_opt_in_and_idle_safe() {
+        let mut comp = RelicCompositor::<TestApp>::new();
+        assert!(!comp.has_prewarm_hook());
+        assert_eq!(comp.pool().texture_budget(), TextureBudget::unlimited());
+
+        let cfg = RelicConfig::<TestApp>::new()
+            .texture_budget(TextureBudget::new().with_max_texture_dim(512))
+            .on_prewarm(|_state, _frame| {});
+        let mut comp2 = RelicCompositor::with_config(cfg);
+        assert!(comp2.has_prewarm_hook());
+        assert_eq!(
+            comp2.pool().texture_budget(),
+            TextureBudget::new().with_max_texture_dim(512)
+        );
+        comp2.clear_prewarm_hook();
+        assert!(!comp2.has_prewarm_hook());
+        comp2.set_prewarm_hook(|_state, _frame| {});
+        assert!(comp2.has_prewarm_hook());
+
+        // Zero-GPU headless step works cleanly with a pre-warm hook registered and rests idle.
+        let mut rt = Runtime::new(
+            TestApp::default(),
+            retained_ui,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        comp2.step_headless(&mut rt, 0.0);
+        assert!(!comp2.animating());
+    }
 }

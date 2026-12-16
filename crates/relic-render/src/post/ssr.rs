@@ -2,10 +2,11 @@
 //! the HDR scene color, blurred by roughness through an HDR color pyramid, and faded back to the
 //! surface's existing image-based specular at screen edges and on rough surfaces.
 //!
-//! Receivers come from a lazy surface prepass ([`SsrSurfacePipeline`]) that stamps the view-space
-//! normal, roughness, and specular color of opaque instanced meshes. Skinned, vertex-animated,
-//! and custom-shader geometry still appears *in* reflections but does not receive them, and
-//! roughness / normal textures are not sampled by the prepass.
+//! Receivers come from a lazy surface prepass ([`SsrSurfacePipeline`]) that stamps the
+//! normal-mapped view-space normal, roughness (respecting material normal and roughness maps),
+//! specular color, and emissive receiver mask of opaque instanced meshes. Skinned,
+//! vertex-animated, and custom-shader geometry still appears *in* reflections but does not receive
+//! them.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -33,9 +34,9 @@ const MAX_PYRAMID_LEVELS: u32 = 5;
 
 /// Screen-space reflection settings for [`super::EffectComposer`].
 ///
-/// Where a reflection is found, it is blended over the finished HDR color of the pixel by the
-/// surface's Fresnel reflectance. That dims the whole pixel by the same share, including its
-/// direct lighting and emission, not only the image-based reflection it stands in for.
+/// Where a reflection is found, it is blended into the pixel's specular reflection using
+/// roughness-aware Schlick Fresnel in an energy-conserving pass that preserves emissive surfaces
+/// and direct lighting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SsrConfig {
     /// Whether the reflection passes execute each frame.

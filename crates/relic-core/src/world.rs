@@ -98,6 +98,10 @@ pub struct Scene {
     pub environment: Option<EnvironmentConfig>,
     /// Studio specular / environment reflection multiplier (`1.0` = default).
     pub environment_intensity: f32,
+    /// Built-in cool studio counter-fill and grazing Fresnel rim multiplier (`1.0` = default,
+    /// decoupled from [`Self::environment_intensity`]; `0.0` disables studio fill/rim for natural
+    /// exterior or golden-hour lighting while keeping HDR/IBL reflections active).
+    pub studio_fill_intensity: f32,
     /// Edge bevel highlight on box geometries (`0.0` disables; default `0.14`).
     pub box_bevel: f32,
     /// Animation time in seconds passed to animated shaders (such as ribbon pulses and custom WGSL).
@@ -145,6 +149,7 @@ impl Scene {
             irradiance_volume: None,
             environment: None,
             environment_intensity: 1.0,
+            studio_fill_intensity: 1.0,
             box_bevel: 0.14,
             time: 0.0,
         }
@@ -215,6 +220,18 @@ impl Scene {
     #[must_use]
     pub fn with_environment_intensity(mut self, intensity: f32) -> Self {
         self.environment_intensity = intensity.max(0.0);
+        self
+    }
+
+    /// Sets the built-in studio counter-fill and grazing Fresnel rim intensity (`1.0` = default,
+    /// `0.0` disables studio fill/rim independently of [`Self::environment_intensity`]).
+    #[must_use]
+    pub fn with_studio_fill_intensity(mut self, intensity: f32) -> Self {
+        self.studio_fill_intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            1.0
+        };
         self
     }
 
@@ -1945,5 +1962,26 @@ mod tests {
             Points::new(vec![Vec3::Z], PointsMaterial::default()),
         );
         assert_ne!(scene.primitives_revision(), after_lines, "different points");
+    }
+
+    #[test]
+    fn studio_fill_intensity_and_node_wetness_configure_independently() {
+        let mut scene = Scene::new()
+            .with_environment_intensity(1.25)
+            .with_studio_fill_intensity(0.0);
+        assert!((scene.environment_intensity - 1.25).abs() < 1e-6);
+        assert_eq!(scene.studio_fill_intensity, 0.0);
+
+        scene.set_studio_fill_intensity(-2.0);
+        assert_eq!(scene.studio_fill_intensity, 0.0);
+        scene.set_studio_fill_intensity(f32::NAN);
+        assert_eq!(scene.studio_fill_intensity, 1.0);
+
+        scene
+            .upsert_mesh("stone", BoxGeometry::cube(1.0), StandardMaterial::default())
+            .set_wetness(0.75);
+        let id = scene.node_id_of("stone").expect("stone node");
+        let mat = scene.material_mut(id).expect("stone material");
+        assert!((mat.wetness - 0.75).abs() < 1e-6);
     }
 }

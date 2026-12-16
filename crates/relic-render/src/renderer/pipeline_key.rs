@@ -37,6 +37,26 @@ pub(super) fn line_blend(mode: BlendMode) -> LineBlend {
     }
 }
 
+/// Compact sort bucket identifying the exact [`wgpu::RenderPipeline`] permutation used for `key`
+/// at `samples`, ordering standard depth-writing opaque pipelines before surface-detail and
+/// alpha-to-coverage cutout variants.
+#[inline]
+pub(super) const fn pipeline_bucket(key: MeshPipelineKey, samples: u32) -> u8 {
+    let coverage = if key.covers(samples) { 1_u8 } else { 0_u8 };
+    let detail = if key.surface_detail { 1_u8 } else { 0_u8 };
+    (coverage << 5) | (detail << 4) | (key.index() as u8)
+}
+
+/// Quantizes view-space front-to-back `depth` into a monotonic `u16` bucket so nearby opaque
+/// geometry sorts finely for early-Z rejection while distant draws at similar depth can coalesce.
+#[inline]
+pub(super) fn quantized_front_to_back_depth(depth: f32) -> u16 {
+    if !depth.is_finite() || depth <= 0.0 {
+        return 0;
+    }
+    ((depth + 1.0).ln() * 64.0).clamp(0.0, f32::from(u16::MAX)) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

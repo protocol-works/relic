@@ -39,6 +39,7 @@ mod outline_mask;
 mod pass_timer;
 mod shaders;
 mod shafts;
+mod shafts_wgsl;
 mod smaa;
 mod ssao;
 mod ssr;

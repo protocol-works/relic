@@ -53,7 +53,10 @@ use crate::vat::VatMeshPass;
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
-use pipeline_key::{line_blend, mesh_pipeline_key, shader_pipeline_key};
+use pipeline_key::{
+    line_blend, mesh_pipeline_key, pipeline_bucket, quantized_front_to_back_depth,
+    shader_pipeline_key,
+};
 use scratch::{
     AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SkinnedItem,
     SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
@@ -124,6 +127,7 @@ struct MeshDraw {
     range: Range<u32>,
     pipeline: MeshPipelineKey,
     tex: MatTexKey,
+    depth_bucket: u16,
 }
 
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
@@ -639,6 +643,7 @@ impl Renderer {
                 self.ensure_batch(device, key, &entry.geometry, frame)
             };
             let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
+            let depth = view_depth(center);
             let item = MeshItem {
                 node: entry.node,
                 key,
@@ -646,6 +651,7 @@ impl Renderer {
                 instance,
                 pipeline: mesh_pipeline_key(material),
                 tex,
+                depth_bucket: quantized_front_to_back_depth(depth),
                 cutout,
                 cast_shadow: entry.cast_shadow,
                 frustum_culled: entry.frustum_culled,
@@ -654,13 +660,13 @@ impl Renderer {
             };
             if material.is_transmissive() {
                 scratch.transmissive.push(TransmissiveItem {
-                    depth: view_depth(center),
+                    depth,
                     order: scratch.transmissive.len(),
                     kind: TransmissiveKind::Mesh(Box::new(item)),
                 });
             } else if material.is_transparent() {
                 scratch.sorted.push(SortedItem {
-                    depth: view_depth(center),
+                    depth,
                     order: scratch.sorted.len(),
                     kind: SortedKind::Mesh(item),
                 });
@@ -762,6 +768,7 @@ impl Renderer {
                 .then_some((tex, material.double_sided));
             let batch_order = self.ensure_batch(device, key, geometry, frame);
             let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
+            let depth = view_depth(center);
             let item = MeshItem {
                 node: lod.node,
                 key,
@@ -769,6 +776,7 @@ impl Renderer {
                 instance,
                 pipeline: mesh_pipeline_key(material),
                 tex,
+                depth_bucket: quantized_front_to_back_depth(depth),
                 cutout,
                 cast_shadow: lod.cast_shadow,
                 frustum_culled: lod.frustum_culled,
@@ -777,13 +785,13 @@ impl Renderer {
             };
             if material.is_transmissive() {
                 scratch.transmissive.push(TransmissiveItem {
-                    depth: view_depth(center),
+                    depth,
                     order: scratch.transmissive.len(),
                     kind: TransmissiveKind::Mesh(Box::new(item)),
                 });
             } else if material.is_transparent() {
                 scratch.sorted.push(SortedItem {
-                    depth: view_depth(center),
+                    depth,
                     order: scratch.sorted.len(),
                     kind: SortedKind::Mesh(item),
                 });
@@ -1043,13 +1051,17 @@ impl Renderer {
             (&mut scratch.sorted, &mut scratch.transmissive),
         );
 
-        // 5. Assign instance ranges: opaque batches first (casters first within each batch).
-        scratch.opaque.sort_by_key(|item| {
+        // 5. Assign instance ranges: sort opaque items by (pipeline_bucket, mat_tex_key,
+        //    quantized front-to-back depth, batch_order) with zero per-frame allocations to
+        //    minimize WebGPU pipeline/bind-group switches and maximize early-Z rejection.
+        let samples = self.formats.samples;
+        scratch.opaque.sort_unstable_by_key(|item| {
             (
+                pipeline_bucket(item.pipeline, samples),
+                item.tex,
+                item.depth_bucket,
                 item.batch_order,
                 !item.cast_shadow,
-                item.pipeline.index(),
-                item.tex,
             )
         });
 
@@ -1079,9 +1091,18 @@ impl Renderer {
                 range: start..start + 1,
                 pipeline: item.pipeline,
                 tex: item.tex,
+                depth_bucket: item.depth_bucket,
             };
             Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
+        self.opaque_draws.sort_unstable_by_key(|draw| {
+            (
+                pipeline_bucket(draw.pipeline, samples),
+                draw.tex,
+                draw.depth_bucket,
+                draw.range.start,
+            )
+        });
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 
         // 6a. Back-to-front screen-space refractive transmission sub-phase (Pass 2, before translucent).
@@ -1115,6 +1136,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
                         tex: mesh.tex,
+                        depth_bucket: mesh.depth_bucket,
                     };
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Mesh(last))
@@ -1203,6 +1225,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
                         tex: mesh.tex,
+                        depth_bucket: mesh.depth_bucket,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Mesh(last))
@@ -2202,11 +2225,14 @@ mod taa_signature;
 mod texture_cache;
 mod vat_encode;
 mod viewport;
+mod warm;
 mod water;
 mod wireframe;
 
 pub use stats::RenderStats;
+pub use texture_cache::TextureBudget;
 pub use viewport::{EmbeddedViewport, ViewportPool};
+pub use warm::{WarmBudget, WarmProgress};
 
 #[cfg(test)]
 mod tests {

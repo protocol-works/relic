@@ -18,13 +18,13 @@ use std::sync::Arc;
 use glam::{Mat4, Quat, Vec3};
 use relic_core::{
     Aabb, BatchPart, Camera, Frustum, Geometry, InstanceBvh, InstancedMesh, NodeId, Scene,
-    StandardMaterial, transform_aabb,
+    StandardMaterial, bounding_sphere_of_aabb, transform_aabb,
 };
 
 use super::{
     Bounds, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw, SortedItem,
     SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale, draw::is_node_outlined,
-    mesh_pipeline_key,
+    mesh_pipeline_key, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -50,6 +50,7 @@ pub(super) struct InstancedCache {
     states: HashMap<GeoKey, InstancedState>,
     scratch: Vec<InstanceData>,
     ranges: Vec<Range<u32>>,
+    culled_ranges: Vec<Range<u32>>,
     /// Shadow casters of the frame being prepared.
     casters: Vec<InstancedCaster>,
 }
@@ -250,6 +251,62 @@ impl Composer<'_> {
     }
 }
 
+/// Minimum contiguous run of culled instance slots required before splitting a visible draw
+/// range into two draw calls (leading and trailing culled slots are always trimmed for free).
+const MIN_CULLED_GAP: u32 = 8;
+
+/// Refines BVH-visible slot `ranges` on the main camera view by testing each instance's
+/// world-space bounding sphere against `frustum`, trimming leading/trailing culled slots and
+/// splitting across runs of at least [`MIN_CULLED_GAP`] culled slots.
+fn cull_instance_ranges_by_sphere(
+    frustum: &Frustum,
+    world: Mat4,
+    mesh: Instances<'_>,
+    local_aabb: Aabb,
+    ranges: &[Range<u32>],
+    out: &mut Vec<Range<u32>>,
+) {
+    out.clear();
+    let (local_center, local_radius) = bounding_sphere_of_aabb(local_aabb);
+    let order = mesh.index.order();
+    for range in ranges {
+        let mut open_start: Option<u32> = None;
+        let mut last_visible = range.start;
+        for slot in range.start..range.end {
+            let Some(&inst_idx) = order.get(slot as usize) else {
+                continue;
+            };
+            let local = mesh
+                .matrices
+                .get(inst_idx as usize)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let m = world * local;
+            let sx = m.x_axis.truncate().length_squared();
+            let sy = m.y_axis.truncate().length_squared();
+            let sz = m.z_axis.truncate().length_squared();
+            let max_scale = sx.max(sy).max(sz).sqrt();
+            let visible = max_scale > 0.0
+                && frustum
+                    .intersects_sphere(m.transform_point3(local_center), local_radius * max_scale);
+            if visible {
+                if open_start.is_none() {
+                    open_start = Some(slot);
+                }
+                last_visible = slot;
+            } else if let Some(start) = open_start
+                && slot - last_visible >= MIN_CULLED_GAP
+            {
+                out.push(start..last_visible + 1);
+                open_start = None;
+            }
+        }
+        if let Some(start) = open_start {
+            out.push(start..last_visible + 1);
+        }
+    }
+}
+
 impl Renderer {
     /// Brings the retained instance buffer of every visible [`relic_core::InstancedMesh`] and
     /// [`relic_core::BatchedMesh`] geometry up to date and queues the slot ranges `camera`
@@ -276,8 +333,10 @@ impl Renderer {
         let forward = camera.forward();
         let worlds = scene.graph().world_matrices_slice();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
+        let mut culled_ranges = std::mem::take(&mut self.instanced.culled_ranges);
 
         let mirror_pass = self.offscreen.is_mirror_pass();
+        let main_view = self.offscreen.pass.is_none();
         for part in parts(scene) {
             if mirror_pass && !part.reflect_in_mirrors {
                 continue;
@@ -300,7 +359,28 @@ impl Renderer {
 
             ranges.clear();
             if part.frustum_culled {
-                index.visible_slots(&frustum, world, &mut ranges);
+                let batch_in_frustum = !main_view
+                    || world_aabb.is_none_or(|aabb| {
+                        let (center, radius) = bounding_sphere_of_aabb(aabb);
+                        frustum.intersects_sphere(center, radius)
+                    });
+                if batch_in_frustum {
+                    index.visible_slots(&frustum, world, &mut ranges);
+                    if main_view
+                        && !ranges.is_empty()
+                        && let Some(local_aabb) = mesh.geometry.local_aabb()
+                    {
+                        cull_instance_ranges_by_sphere(
+                            &frustum,
+                            world,
+                            mesh,
+                            local_aabb,
+                            &ranges,
+                            &mut culled_ranges,
+                        );
+                        std::mem::swap(&mut ranges, &mut culled_ranges);
+                    }
+                }
             } else {
                 ranges.push(0..count as u32);
             }
@@ -329,6 +409,7 @@ impl Renderer {
             let outlined = is_node_outlined(scene, part.node);
             let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
             let depth = (center - camera.eye).dot(forward);
+            let depth_bucket = quantized_front_to_back_depth(depth);
             for range in &ranges {
                 if outlined {
                     self.outline_mesh_draws.push((key, range.clone()));
@@ -338,6 +419,7 @@ impl Renderer {
                     range: range.clone(),
                     pipeline,
                     tex,
+                    depth_bucket,
                 };
                 if material.is_transmissive() {
                     transmissive.push(TransmissiveItem {
@@ -357,6 +439,7 @@ impl Renderer {
             }
         }
         self.instanced.ranges = ranges;
+        self.instanced.culled_ranges = culled_ranges;
         self.instanced.casters = casters;
     }
 
@@ -579,5 +662,68 @@ mod tests {
                 "{current:?}"
             );
         }
+    }
+
+    #[test]
+    fn main_view_bounding_sphere_culling_trims_instanced_and_batched_draws_while_preserving_shadows()
+     {
+        use relic_core::{
+            BatchedMesh, BoxGeometry, DirectionalLight, PerspectiveCamera, SphereGeometry,
+        };
+
+        use crate::{GpuContext, TargetFormats};
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new().with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.3, -1.0, -0.2), 1.5).with_cast_shadow(true),
+        );
+
+        // 1. InstancedMesh with 128 boxes: 32 in front of the camera (z = -6), 96 behind (z = +20).
+        let mut inst = InstancedMesh::new(BoxGeometry::cube(0.5), StandardMaterial::gold(), 128)
+            .with_cast_shadow(true);
+        for i in 0..128 {
+            let x = ((i % 16) as f32 - 7.5) * 0.4;
+            let z = if i < 32 { -6.0 } else { 20.0 };
+            inst.set_matrix_at(i, Mat4::from_translation(Vec3::new(x, 0.0, z)));
+        }
+        scene.add_instanced_mesh(inst);
+
+        // 2. BatchedMesh with two parts: part 0 completely off-camera (x = 500), part 1 in view.
+        let mut batch = BatchedMesh::new(StandardMaterial::obsidian()).with_cast_shadow(true);
+        let g_far = batch.add_geometry(SphereGeometry::new(0.4, 12));
+        let g_near = batch.add_geometry(BoxGeometry::cube(0.4));
+        for i in 0..32 {
+            batch.add_instance(
+                g_far,
+                Mat4::from_translation(Vec3::new(500.0 + i as f32, 0.0, -5.0)),
+            );
+        }
+        for i in 0..16 {
+            batch.add_instance(
+                g_near,
+                Mat4::from_translation(Vec3::new((i as f32 - 7.5) * 0.3, 1.0, -6.0)),
+            );
+        }
+        scene.add_batched_mesh(batch);
+
+        let camera = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 0.5, 4.0), Vec3::new(0.0, 0.5, -6.0))
+            .into_camera();
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+
+        // Total authored instances = 128 + 32 + 16 = 176; only the 32 + 16 = 48 in-view instances
+        // should be drawn on the main camera view, and at least 128 culled!
+        assert_eq!(renderer.stats().instances, 48);
+        assert_eq!(renderer.stats().culled_meshes, 128);
+
+        // Shadow casters must still be queued for shadow rendering (not dropped by main-view cull).
+        assert!(renderer.shadow_count > 0);
+        assert!(
+            !renderer.shadow_draws[0].is_empty(),
+            "instanced/batched shadow draws must be preserved"
+        );
     }
 }

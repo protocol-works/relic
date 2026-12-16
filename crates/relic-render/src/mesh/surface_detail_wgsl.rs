@@ -43,10 +43,10 @@ pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sampl
 
 /// The base albedo.
 pub(crate) const BASE_ALBEDO_WGSL: &str =
-    "    let albedo = in.color_metallic.rgb * albedo_sample.rgb;";
+    "    var albedo = in.color_metallic.rgb * albedo_sample.rgb;";
 
 /// The base shading normal.
-pub(crate) const BASE_NORMAL_WGSL: &str = "        let n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);";
+pub(crate) const BASE_NORMAL_WGSL: &str = "        let mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);";
 
 /// The surface-detail reads: derivatives and the lightmap first, in uniform control flow; then
 /// the parallax march, which only uses explicit-gradient reads; then every map at the shifted
@@ -76,10 +76,10 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let detail_mask = select(1.0, roughness_sample.a, surface_detail.detail.z > 0.5);"#;
 
 /// The albedo with the detail albedo multiplied in.
-pub(crate) const DETAIL_ALBEDO_WGSL: &str = "    let albedo = in.color_metallic.rgb\n        * detail_albedo(albedo_sample.rgb, detail_sample, surface_detail.detail.x * detail_mask);";
+pub(crate) const DETAIL_ALBEDO_WGSL: &str = "    var albedo = in.color_metallic.rgb\n        * detail_albedo(albedo_sample.rgb, detail_sample, surface_detail.detail.x * detail_mask);";
 
 /// The shading normal with the detail normal blended over the base normal.
-pub(crate) const DETAIL_NORMAL_WGSL: &str = r#"        let n = perturb_normal_detailed(
+pub(crate) const DETAIL_NORMAL_WGSL: &str = r#"        let mapped_n = perturb_normal_detailed(
             geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale,
             decode_detail_normal(detail_sample, surface_detail.detail.y * detail_mask),
         );"#;

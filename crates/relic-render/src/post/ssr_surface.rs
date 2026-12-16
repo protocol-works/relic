@@ -10,7 +10,8 @@ use relic_core::Camera;
 use super::ssr_wgsl::SSR_SURFACE_WGSL;
 use super::stage::{buffer_entry, uniform_buffer};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
-use crate::mesh::{GpuVertex, INSTANCE_ATTRS, InstanceData, InstancedMeshPass};
+use crate::mesh::{GpuVertex, INSTANCE_ATTRS, InstanceData, InstancedMeshPass, VERTEX_ATTRS};
+use crate::texture::DefaultTextures;
 
 /// Color format of the SSR surface prepass normal + roughness target.
 pub(super) const SURFACE_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -24,20 +25,21 @@ struct SurfaceCameraUniforms {
     view: [[f32; 4]; 4],
 }
 
-const SURFACE_VERTEX_ATTRS: [wgpu::VertexAttribute; 2] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
-/// The prepass shader reads the first five [`InstanceData`] attributes (locations 3-7: position,
-/// scale, rotation, color / metallic, material). Slicing the shared table keeps their formats and
-/// offsets identical to the main pass; the count must match `SSR_SURFACE_WGSL`'s vertex inputs.
-const SURFACE_INSTANCE_ATTR_COUNT: usize = 5;
+/// The prepass shader reads the first seven [`InstanceData`] attributes (locations 3-9: position,
+/// scale, rotation, color / metallic, material, UV transform, shadow / alpha-cutoff flags).
+/// Slicing the shared table keeps their formats and offsets identical to the main pass; the count
+/// must match `SSR_SURFACE_WGSL`'s vertex inputs.
+const SURFACE_INSTANCE_ATTR_COUNT: usize = 7;
 
 /// Surface prepass pipeline stamping instanced `(GpuVertex, InstanceData)` meshes into
-/// [`super::EffectComposer::begin_ssr_surface`]: view-space normal + roughness and specular color.
+/// [`super::EffectComposer::begin_ssr_surface`]: normal-mapped view-space normal + roughness
+/// (respecting material normal/roughness maps) and specular color + receiver mask.
 #[derive(Debug)]
 pub struct SsrSurfacePipeline {
     pipeline: wgpu::RenderPipeline,
     camera_buf: wgpu::Buffer,
     camera_bg: wgpu::BindGroup,
+    defaults: DefaultTextures,
 }
 
 impl SsrSurfacePipeline {
@@ -49,18 +51,19 @@ impl SsrSurfacePipeline {
         });
         let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-ssr-surface-cam-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
+        let defaults = DefaultTextures::from_device(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-ssr-surface-pl"),
-            bind_group_layouts: &[Some(&cam_bgl)],
+            bind_group_layouts: &[Some(&cam_bgl), Some(&defaults.layout)],
             immediate_size: 0,
         });
         let buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &SURFACE_VERTEX_ATTRS,
+                attributes: &VERTEX_ATTRS,
             }),
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<InstanceData>() as u64,
@@ -118,11 +121,13 @@ impl SsrSurfacePipeline {
             pipeline,
             camera_buf,
             camera_bg,
+            defaults,
         }
     }
 
     /// Uploads `camera`'s view and view-projection matrices prior to recording surface draws.
     pub fn upload_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
+        self.defaults.ensure_uploaded_shared(queue);
         let uniforms = SurfaceCameraUniforms {
             view_proj: camera.view_proj().to_cols_array_2d(),
             view: camera.view_matrix().to_cols_array_2d(),
@@ -130,12 +135,26 @@ impl SsrSurfacePipeline {
         queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// Stamps `instance_range` of an [`InstancedMeshPass`] into an active surface prepass (call
-    /// [`Self::upload_camera`] and [`super::EffectComposer::begin_ssr_surface`] first).
+    /// Stamps `instance_range` of an [`InstancedMeshPass`] into an active surface prepass using
+    /// default fallback material maps (call [`Self::upload_camera`] and
+    /// [`super::EffectComposer::begin_ssr_surface`] first).
     pub fn draw_instanced(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         mesh_pass: &InstancedMeshPass,
+        instance_range: Range<u32>,
+    ) {
+        self.draw_instanced_material(pass, mesh_pass, None, instance_range);
+    }
+
+    /// Stamps `instance_range` of an [`InstancedMeshPass`] into an active surface prepass with an
+    /// optional `@group(1)` PBR material bind group (albedo, normal, roughness, and emissive maps)
+    /// matching [`DefaultTextures::layout`].
+    pub fn draw_instanced_material(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh_pass: &InstancedMeshPass,
+        material_bg: Option<&wgpu::BindGroup>,
         instance_range: Range<u32>,
     ) {
         let start = instance_range.start.min(mesh_pass.count());
@@ -145,6 +164,11 @@ impl SsrSurfacePipeline {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.camera_bg, &[]);
+        pass.set_bind_group(
+            1,
+            material_bg.unwrap_or(&self.defaults.default_bind_group),
+            &[],
+        );
         pass.set_vertex_buffer(0, mesh_pass.vertex_buffer().slice(..));
         pass.set_vertex_buffer(1, mesh_pass.instance_buffer().slice(..));
         pass.set_index_buffer(

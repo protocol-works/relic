@@ -21,6 +21,7 @@ pub(super) struct MeshItem {
     pub(super) instance: InstanceData,
     pub(super) pipeline: MeshPipelineKey,
     pub(super) tex: MatTexKey,
+    pub(super) depth_bucket: u16,
     pub(super) cutout: Option<(MatTexKey, bool)>,
     pub(super) cast_shadow: bool,
     pub(super) frustum_culled: bool,

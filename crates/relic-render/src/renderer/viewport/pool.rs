@@ -10,7 +10,7 @@ use super::EmbeddedViewport;
 use crate::blit::BlitPass;
 use crate::context::TargetFormats;
 use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
-use crate::renderer::{RenderStats, Renderer};
+use crate::renderer::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
 
 #[derive(Debug)]
 struct ViewportSlotEntry {
@@ -34,6 +34,7 @@ pub struct ViewportPool {
     default_post_config: Option<PostProcessConfig>,
     slot_post_overrides: HashMap<u32, Option<PostProcessConfig>>,
     slots: HashMap<u32, ViewportSlotEntry>,
+    texture_budget: TextureBudget,
     render_scale: f32,
     frame: u64,
 }
@@ -59,6 +60,7 @@ impl ViewportPool {
             default_post_config: Some(PostProcessConfig::default()),
             slot_post_overrides: HashMap::new(),
             slots: HashMap::new(),
+            texture_budget: TextureBudget::unlimited(),
             render_scale: 1.0,
             frame: 0,
         }
@@ -223,9 +225,12 @@ impl ViewportPool {
     pub fn viewport_mut(&mut self, device: &wgpu::Device, slot: u32) -> &mut EmbeddedViewport {
         let formats = self.formats;
         let effective_post = self.slot_post_processing(slot);
+        let texture_budget = self.texture_budget;
         let frame = self.frame;
         let entry = self.slots.entry(slot).or_insert_with(|| {
-            let viewport = EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
+            let mut viewport =
+                EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
+            viewport.set_texture_budget(texture_budget);
             ViewportSlotEntry {
                 viewport,
                 last_used_frame: frame,
@@ -233,6 +238,39 @@ impl ViewportPool {
             }
         });
         &mut entry.viewport
+    }
+
+    /// Active 2D texture residency budget applied to every viewport slot in this pool.
+    #[inline]
+    pub fn texture_budget(&self) -> TextureBudget {
+        self.texture_budget
+    }
+
+    /// Sets the 2D texture residency budget for all existing and future viewport slots in this
+    /// pool (see [`Renderer::set_texture_budget`]).
+    pub fn set_texture_budget(&mut self, budget: TextureBudget) {
+        let normalized = budget.normalized();
+        if self.texture_budget == normalized {
+            return;
+        }
+        self.texture_budget = normalized;
+        for entry in self.slots.values_mut() {
+            entry.viewport.set_texture_budget(normalized);
+        }
+    }
+
+    /// Incrementally pre-warms textures, geometry batches, and pipelines for `scene` on `slot`'s
+    /// [`Renderer`] within `budget` (see [`Renderer::warm_scene`]).
+    pub fn warm_slot(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        budget: WarmBudget,
+    ) -> WarmProgress {
+        self.viewport_mut(device, slot)
+            .warm_scene(device, queue, scene, budget)
     }
 
     /// Advances the pool's frame counter and resets per-frame active markers before encoding slots

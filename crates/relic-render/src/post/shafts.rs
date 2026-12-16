@@ -8,6 +8,9 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::HDR_COLOR_FORMAT;
+use super::shafts_wgsl::{
+    SHAFT_BLUR_WGSL, SHAFT_COMMON_WGSL, SHAFT_COMPOSITE_WGSL, SHAFT_MARCH_WGSL,
+};
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
     fullscreen_shader, sampler_bind, uniform_buffer, view_entry,
@@ -50,6 +53,9 @@ pub struct LightShaftConfig {
     pub anisotropy: f32,
     /// Whether shadow-casting spot lights form shafts as well (default `true`).
     pub spot_lights: bool,
+    /// When `true`, masks out shafts on unoccluded sky / far-plane pixels (`depth >= 0.99999`) so
+    /// shafts attenuate against open sky without requiring blocker geometry (default `false`).
+    pub sky_mask: bool,
 }
 
 impl Default for LightShaftConfig {
@@ -71,6 +77,7 @@ impl LightShaftConfig {
             steps: 24,
             anisotropy: 0.35,
             spot_lights: true,
+            sky_mask: false,
         }
     }
 
@@ -134,6 +141,15 @@ impl LightShaftConfig {
     #[must_use]
     pub const fn with_spot_lights(mut self, spot_lights: bool) -> Self {
         self.spot_lights = spot_lights;
+        self
+    }
+
+    /// Enables or disables sky-depth masking (`depth >= 0.99999`) so unoccluded sky pixels do not
+    /// accumulate light shafts without needing invisible blocker geometry.
+    #[inline]
+    #[must_use]
+    pub const fn with_sky_mask(mut self, sky_mask: bool) -> Self {
+        self.sky_mask = sky_mask;
         self
     }
 
@@ -232,7 +248,7 @@ pub(super) struct ShaftUniforms {
     half: [f32; 4],
     /// `[density, max_distance, steps, anisotropy]`.
     params: [f32; 4],
-    /// `[intensity, light_count, 0.0, 0.0]`.
+    /// `[intensity, light_count, sky_mask, 0.0]`.
     params2: [f32; 4],
     /// Projection terms `[m22, m32, m23, m33]` that turn clip depth into view distance.
     depth_lin: [f32; 4],
@@ -413,7 +429,12 @@ impl ShaftStage {
                 cfg.steps.clamp(1, MAX_LIGHT_SHAFT_STEPS) as f32,
                 cfg.anisotropy.clamp(-0.95, 0.95),
             ],
-            params2: [cfg.intensity.max(0.0), count as f32, 0.0, 0.0],
+            params2: [
+                cfg.intensity.max(0.0),
+                count as f32,
+                if cfg.sky_mask { 1.0 } else { 0.0 },
+                0.0,
+            ],
             depth_lin: [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w],
             lights,
             shadows: sources.lights.slots,
@@ -543,255 +564,6 @@ impl ShaftStage {
     }
 }
 
-/// Uniforms and depth helpers shared by the three light-shaft shaders.
-const SHAFT_COMMON_WGSL: &str = r#"
-struct ShaftLight {
-    pos_kind: vec4<f32>,
-    dir_range: vec4<f32>,
-    color_intensity: vec4<f32>,
-    spot_shadow: vec4<f32>,
-};
-
-struct ShaftShadowSlot {
-    light_view_proj: mat4x4<f32>,
-    atlas_rect_bias: vec4<f32>,
-};
-
-struct ShaftUniforms {
-    inv_view_proj: mat4x4<f32>,
-    viewport: vec4<f32>,
-    half: vec4<f32>,
-    params: vec4<f32>,
-    params2: vec4<f32>,
-    depth_lin: vec4<f32>,
-    lights: array<ShaftLight, 4>,
-    shadows: array<ShaftShadowSlot, 16>,
-};
-
-@group(0) @binding(0) var<uniform> u: ShaftUniforms;
-
-// Full-resolution pixel whose depth stands for a half-resolution pixel.
-fn full_px(half_px: vec2<i32>) -> vec2<i32> {
-    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
-    return clamp(half_px * 2, vec2<i32>(0), max_px);
-}
-
-fn clamp_half(half_px: vec2<i32>) -> vec2<i32> {
-    let max_px = max(vec2<i32>(u.half.xy) - vec2<i32>(1), vec2<i32>(0));
-    return clamp(half_px, vec2<i32>(0), max_px);
-}
-
-// Distance in front of the camera for a clip-space depth, for either projection.
-fn view_distance(depth: f32) -> f32 {
-    let denom = depth * u.depth_lin.z - u.depth_lin.x;
-    let z = (u.depth_lin.y - depth * u.depth_lin.w) / select(denom, 1e-6, abs(denom) < 1e-6);
-    return abs(z);
-}
-
-fn half_distance(half_px: vec2<i32>) -> f32 {
-    return view_distance(load_depth(full_px(clamp_half(half_px))));
-}
-
-// Weight of a neighbor whose surface lies `other` away when the center lies `center` away.
-fn depth_weight(center: f32, other: f32) -> f32 {
-    return max(0.0, 1.0 - abs(other - center) / (0.08 * center + 0.02));
-}
-"#;
-
-const SHAFT_MARCH_WGSL: &str = r#"
-@group(0) @binding(2) var shadow_atlas: texture_depth_2d;
-@group(0) @binding(3) var shadow_sampler: sampler_comparison;
-
-fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let w = u.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    return w.xyz / select(w.w, 1e-6, abs(w.w) < 1e-6);
-}
-
-// `x` = fraction of light reaching `p` through shadow slot `idx`; `y` = 1.0 when `p` lies inside
-// the slot's frustum by `margin`, 0.5 when it lies past the far side but inside it sideways, and
-// 0.0 otherwise. Past the far side compares at the far plane, so the casters the slot recorded
-// still shadow it; in front of the near side or beside the frustum is lit.
-fn slot_light(idx: u32, p: vec3<f32>, margin: f32) -> vec2<f32> {
-    let slot = u.shadows[min(idx, 15u)];
-    let tile_size = slot.atlas_rect_bias.z;
-    let clip = slot.light_view_proj * vec4<f32>(p, 1.0);
-    if tile_size <= 0.0 || clip.w <= 1e-6 {
-        return vec2<f32>(1.0, 0.0);
-    }
-    let ndc = clip.xyz / clip.w;
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let lo = margin;
-    let hi = 1.0 - margin;
-    if local_uv.x < lo || local_uv.x > hi || local_uv.y < lo || local_uv.y > hi || ndc.z < lo {
-        return vec2<f32>(1.0, 0.0);
-    }
-    let tile_min = slot.atlas_rect_bias.xy;
-    let half_texel = 0.5 / vec2<f32>(textureDimensions(shadow_atlas));
-    let uv = clamp(
-        tile_min + local_uv * tile_size,
-        tile_min + half_texel,
-        tile_min + vec2<f32>(tile_size) - half_texel,
-    );
-    let ref_depth = clamp(ndc.z - slot.atlas_rect_bias.w, 0.0, 1.0);
-    let lit = textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth);
-    return vec2<f32>(lit, select(1.0, 0.5, ndc.z > hi));
-}
-
-// Light reaching `p` from a directional light: the first cascade that contains it decides, then
-// the first one it lies past the far side of.
-fn directional_light(base_slot: u32, cascades: u32, p: vec3<f32>) -> f32 {
-    var past_far = vec2<f32>(1.0, 0.0);
-    for (var c: u32 = 0u; c < cascades; c = c + 1u) {
-        let lit = slot_light(base_slot + c, p, select(0.0, 0.02, cascades > 1u));
-        if lit.y > 0.75 {
-            return lit.x;
-        }
-        if lit.y > 0.25 && past_far.y < 0.25 {
-            past_far = lit;
-        }
-    }
-    return past_far.x;
-}
-
-fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
-    let inv_sq = 1.0 / max(dist2, 0.04);
-    if cutoff_range <= 0.0 {
-        return inv_sq;
-    }
-    let r2 = dist2 / (cutoff_range * cutoff_range);
-    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
-    return inv_sq * window * window;
-}
-
-// Henyey-Greenstein phase function scaled so that even scattering (`g = 0`) is `1.0`.
-fn phase(cos_theta: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5);
-}
-
-// Light scattered toward the camera at `p` along the unit view ray `ray`.
-fn scattered(p: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
-    let g = u.params.w;
-    let count = u32(u.params2.y);
-    var sum = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < count; i = i + 1u) {
-        let light = u.lights[i];
-        let radiance = light.color_intensity.rgb * light.color_intensity.w;
-        let slot = u32(light.spot_shadow.z + 0.5);
-        if light.pos_kind.w < 0.5 {
-            let l = normalize(light.dir_range.xyz);
-            let cascades = clamp(u32(light.spot_shadow.x + 0.5), 1u, 4u);
-            sum += radiance * (directional_light(slot, cascades, p) * phase(dot(ray, l), g));
-        } else {
-            let to_light = light.pos_kind.xyz - p;
-            let dist2 = dot(to_light, to_light);
-            let l = to_light * inverseSqrt(max(dist2, 1e-8));
-            let cos_outer = light.spot_shadow.y;
-            let cos_theta = dot(l, normalize(light.dir_range.xyz));
-            if cos_theta <= cos_outer {
-                continue;
-            }
-            let cone = smoothstep(cos_outer, max(light.spot_shadow.x, cos_outer + 1e-4), cos_theta);
-            let falloff = distance_attenuation_sq(dist2, light.dir_range.w) * cone;
-            if falloff <= 0.0 {
-                continue;
-            }
-            sum += radiance * (falloff * slot_light(slot, p, 0.0).x * phase(dot(ray, l), g));
-        }
-    }
-    return sum;
-}
-
-@fragment
-fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
-    let half_px = clamp_half(vec2<i32>(in.position.xy));
-    let px = full_px(half_px);
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
-    let origin = world_at(uv, 0.0);
-    let span = world_at(uv, load_depth(px)) - origin;
-    let span_len = length(span);
-    if span_len <= 1e-5 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
-    let ray = span / span_len;
-    let density = u.params.x;
-    let steps = u32(clamp(u.params.z, 1.0, 64.0));
-    let step_len = min(span_len, u.params.y) / f32(steps);
-
-    // Interleaved gradient noise shifts each pixel's samples so banding turns into fine grain.
-    let ign = fract(52.9829189 * fract(0.06711056 * f32(half_px.x) + 0.00583715 * f32(half_px.y)));
-    var sum = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        let t = (f32(i) + ign) * step_len;
-        sum += scattered(origin + ray * t, ray) * exp(-density * t);
-    }
-    return vec4<f32>(sum * (density * step_len * u.params2.x), 1.0);
-}
-"#;
-
-const SHAFT_BLUR_WGSL: &str = r#"
-@group(0) @binding(2) var src_tex: texture_2d<f32>;
-
-fn blur(center_px: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
-    let center = half_distance(center_px);
-    var sum = textureLoad(src_tex, center_px, 0).rgb;
-    var weight = 1.0;
-    for (var i: i32 = 1; i <= 3; i = i + 1) {
-        let falloff = exp(-0.22 * f32(i * i));
-        for (var side: i32 = -1; side <= 1; side = side + 2) {
-            let tap = clamp_half(center_px + axis * (i * side));
-            let w = falloff * depth_weight(center, half_distance(tap));
-            sum += textureLoad(src_tex, tap, 0).rgb * w;
-            weight += w;
-        }
-    }
-    return vec4<f32>(sum / weight, 1.0);
-}
-
-@fragment
-fn fs_blur_h(in: FsOut) -> @location(0) vec4<f32> {
-    return blur(clamp_half(vec2<i32>(in.position.xy)), vec2<i32>(1, 0));
-}
-
-@fragment
-fn fs_blur_v(in: FsOut) -> @location(0) vec4<f32> {
-    return blur(clamp_half(vec2<i32>(in.position.xy)), vec2<i32>(0, 1));
-}
-"#;
-
-const SHAFT_COMPOSITE_WGSL: &str = r#"
-@group(0) @binding(2) var shaft_tex: texture_2d<f32>;
-@group(0) @binding(3) var color_tex: texture_2d<f32>;
-
-@fragment
-fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(in.position.xy);
-    let color = textureLoad(color_tex, px, 0);
-    let center = view_distance(load_depth(px));
-
-    // Bilinear upsample that favors half-resolution texels on the same surface as this pixel.
-    let pos = (vec2<f32>(px) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(pos));
-    let f = pos - floor(pos);
-    var sum = vec3<f32>(0.0);
-    var weight = 0.0;
-    var plain = vec3<f32>(0.0);
-    for (var j: i32 = 0; j <= 1; j = j + 1) {
-        for (var i: i32 = 0; i <= 1; i = i + 1) {
-            let tap = clamp_half(base + vec2<i32>(i, j));
-            let bilinear = select(1.0 - f.x, f.x, i == 1) * select(1.0 - f.y, f.y, j == 1);
-            let shaft = textureLoad(shaft_tex, tap, 0).rgb;
-            let w = bilinear * depth_weight(center, half_distance(tap));
-            sum += shaft * w;
-            weight += w;
-            plain += shaft * bilinear;
-        }
-    }
-    let shafts = select(plain, sum / max(weight, 1e-5), weight > 1e-3);
-    return vec4<f32>(max(color.rgb, vec3<f32>(0.0)) + shafts, color.a);
-}
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,6 +572,14 @@ mod tests {
     fn shaft_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<ShaftUniforms>(), 1680);
         assert_eq!(std::mem::size_of::<ShaftUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn sky_mask_defaults_off_and_builder_toggles_it() {
+        let cfg = LightShaftConfig::new();
+        assert!(!cfg.sky_mask);
+        assert!(cfg.with_sky_mask(true).sky_mask);
+        assert!(!cfg.with_sky_mask(true).with_sky_mask(false).sky_mask);
     }
 
     #[test]

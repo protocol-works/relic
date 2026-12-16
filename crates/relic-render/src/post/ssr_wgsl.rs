@@ -1,7 +1,8 @@
 //! WGSL for [`super::ssr`]: the surface prepass, Hi-Z depth pyramid, HDR color pyramid, and the
 //! hierarchical screen-space reflection resolve.
 
-/// Instanced surface prepass: view-space normal + roughness, and specular color (F0).
+/// Instanced surface prepass: normal-mapped view-space normal + roughness (respecting material
+/// normal/roughness maps and alpha cutout), and specular color (F0) + emissive receiver mask.
 pub(super) const SSR_SURFACE_WGSL: &str = r#"
 struct SurfaceCamera {
     view_proj: mat4x4<f32>,
@@ -10,26 +11,76 @@ struct SurfaceCamera {
 
 @group(0) @binding(0) var<uniform> cam: SurfaceCamera;
 
+@group(1) @binding(0) var mat_sampler: sampler;
+@group(1) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(1) @binding(2) var normal_tex: texture_2d<f32>;
+@group(1) @binding(3) var roughness_tex: texture_2d<f32>;
+@group(1) @binding(4) var emissive_tex: texture_2d<f32>;
+
 struct VertIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
     @location(3) inst_pos_emissive: vec4<f32>,
     @location(4) inst_scale_fog: vec4<f32>,
     @location(5) inst_rot: vec4<f32>,
     @location(6) inst_color_metallic: vec4<f32>,
     @location(7) inst_material: vec4<f32>,
+    @location(8) inst_uv_transform: vec4<f32>,
+    @location(9) inst_shadow_flags: vec4<f32>,
 };
 
 struct VertOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) view_normal: vec3<f32>,
-    @location(1) specular_color: vec3<f32>,
-    @location(2) roughness: f32,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) @interpolate(flat) color_metallic: vec4<f32>,
+    @location(4) @interpolate(flat) mat_params: vec4<f32>,
+    @location(5) @interpolate(flat) emissive_cutoff: vec2<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let t = 2.0 * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
+}
+
+fn perturb_normal(
+    geom_n: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    map_rgb: vec3<f32>,
+    normal_scale: f32,
+) -> vec3<f32> {
+    if abs(normal_scale) <= 1e-4 {
+        return geom_n;
+    }
+    let duv_len2 = dot(duv1, duv1) + dot(duv2, duv2);
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if abs(det) <= 1e-6 * duv_len2 {
+        return geom_n;
+    }
+    let sign_det = select(-1.0, 1.0, det >= 0.0);
+    let pu = (dp1 * duv2.y - dp2 * duv1.y) * sign_det;
+    let pv = (dp2 * duv1.x - dp1 * duv2.x) * sign_det;
+    let t_ortho = pu - geom_n * dot(geom_n, pu);
+    let b_ortho = pv - geom_n * dot(geom_n, pv);
+    let t_len2 = dot(t_ortho, t_ortho);
+    let b_len2 = dot(b_ortho, b_ortho);
+    let frame_len2 = (dot(dp1, dp1) + dot(dp2, dp2)) * duv_len2;
+    if t_len2 <= 1e-8 * frame_len2 || b_len2 <= 1e-8 * frame_len2 {
+        return geom_n;
+    }
+    let t = t_ortho * inverseSqrt(t_len2);
+    let b = b_ortho * inverseSqrt(b_len2);
+    let ts_n = vec3<f32>(
+        (map_rgb.x * 2.0 - 1.0) * normal_scale,
+        (map_rgb.y * 2.0 - 1.0) * normal_scale,
+        max(map_rgb.z * 2.0 - 1.0, 1e-3),
+    );
+    return normalize(t * ts_n.x + b * ts_n.y + geom_n * ts_n.z);
 }
 
 @vertex
@@ -40,13 +91,14 @@ fn vs_surface(v: VertIn) -> VertOut {
     let safe_scale = select(scale, vec3<f32>(1.0), abs(scale) < vec3<f32>(1e-6));
     let world_normal = quat_rotate(v.inst_rot, v.normal / safe_scale);
 
-    let metallic = clamp(v.inst_color_metallic.w, 0.0, 1.0);
     var out: VertOut;
     out.position = cam.view_proj * vec4<f32>(world_pos, 1.0);
-    out.view_normal = (cam.view * vec4<f32>(world_normal, 0.0)).xyz;
-    out.specular_color = mix(vec3<f32>(0.04), max(v.inst_color_metallic.rgb, vec3<f32>(0.0)), metallic);
-    // Flat unlit instances (`emissive < 0`) never receive reflections.
-    out.roughness = select(clamp(v.inst_material.x, 0.0, 1.0), 1.0, v.inst_pos_emissive.w < 0.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_normal;
+    out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
+    out.color_metallic = v.inst_color_metallic;
+    out.mat_params = v.inst_material;
+    out.emissive_cutoff = vec2<f32>(v.inst_pos_emissive.w, v.inst_shadow_flags.z);
     return out;
 }
 
@@ -57,10 +109,61 @@ struct SurfaceOut {
 
 @fragment
 fn fs_surface(in: VertOut, @builtin(front_facing) front_facing: bool) -> SurfaceOut {
-    let n = normalize(in.view_normal) * select(-1.0, 1.0, front_facing);
+    // Sample material maps and derivatives in uniform control flow before any discard.
+    let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
+    let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
+    let roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
+    let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+    let unit_world_n = normalize(in.world_normal);
+    let dn1 = dpdx(unit_world_n);
+    let dn2 = dpdy(unit_world_n);
+
+    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+    let alpha_cutoff = in.emissive_cutoff.y;
+    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
+        discard;
+    }
+
+    let geom_n = unit_world_n * select(-1.0, 1.0, front_facing);
+    let world_n = perturb_normal(
+        geom_n,
+        dp1,
+        dp2,
+        duv1,
+        duv2,
+        normal_sample.rgb,
+        in.mat_params.w,
+    );
+    let raw_view_n = (cam.view * vec4<f32>(world_n, 0.0)).xyz;
+    let vn_len2 = dot(raw_view_n, raw_view_n);
+    let view_n = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        raw_view_n * inverseSqrt(vn_len2),
+        vn_len2 > 1e-12,
+    );
+
+    let glow = in.emissive_cutoff.x;
+    let raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
+    let kernel_rough2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    let aa_roughness = clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.04, 1.0);
+    // Flat unlit instances (`emissive < 0`) never receive reflections.
+    let roughness = select(aa_roughness, 1.0, glow < 0.0);
+
+    let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
+    let albedo = max(in.color_metallic.rgb * albedo_sample.rgb, vec3<f32>(0.0));
+    let specular_color = mix(vec3<f32>(0.04), albedo, metallic);
+    let emissive_lum = max(glow, 0.0)
+        * dot(max(emissive_sample.rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+    // `1.0` for normal lit receivers, `0.0` for unlit or strongly emissive surfaces.
+    let receiver_mask = select(clamp(1.0 - emissive_lum * 2.0, 0.0, 1.0), 0.0, glow < 0.0);
+
     var out: SurfaceOut;
-    out.normal_roughness = vec4<f32>(n, in.roughness);
-    out.specular = vec4<f32>(in.specular_color, 1.0);
+    out.normal_roughness = vec4<f32>(view_n, roughness);
+    out.specular = vec4<f32>(specular_color, receiver_mask);
     return out;
 }
 "#;
@@ -245,10 +348,16 @@ fn fs_ssr(in: FsOut) -> @location(0) vec4<f32> {
     let base = vec4<f32>(max(color.rgb, vec3<f32>(0.0)), color.a);
 
     let surface = textureLoad(surface_nr_tex, px, 0);
+    let surface_f0 = textureLoad(surface_f0_tex, px, 0);
     let roughness = surface.a;
+    let receiver_mask = surface_f0.a;
     let max_roughness = u.params.w;
     let depth = textureLoad(hiz_tex, px, 0);
-    if depth >= 0.99999 || roughness >= max_roughness || dot(surface.xyz, surface.xyz) < 0.25 {
+    if depth >= 0.99999
+        || roughness >= max_roughness
+        || receiver_mask <= 1e-3
+        || dot(surface.xyz, surface.xyz) < 0.25
+    {
         return base;
     }
     // The prepass covers opaque instanced meshes only: skip pixels another pass drew in front.
@@ -306,14 +415,19 @@ fn fs_ssr(in: FsOut) -> @location(0) vec4<f32> {
     ).rgb;
     let reflected = max(mix(sharp, blurred, clamp(cone_lod, 0.0, 1.0)), vec3<f32>(0.0));
 
-    // Roughness-aware Schlick Fresnel.
-    let f0 = textureLoad(surface_f0_tex, px, 0).rgb;
+    // Roughness-aware Schlick Fresnel with energy-conserving specular replacement.
+    let f0 = surface_f0.rgb;
     let ndv = clamp(dot(n, -v), 0.0, 1.0);
     let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
-    let weight = confidence * u.params.z;
-    // The reflection takes a Fresnel-sized share of the finished pixel. The pass cannot tell
-    // image-based specular from direct light or emission, so all of them give up that share.
-    let replaced = weight * dot(fresnel, vec3<f32>(1.0 / 3.0));
-    return vec4<f32>(base.rgb * (1.0 - replaced) + reflected * fresnel * weight, base.a);
+    let weight = clamp(confidence * u.params.z, 0.0, 1.0) * receiver_mask;
+    let k_s = clamp(fresnel * weight, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Shield HDR direct highlights and emissive surfaces from darkening, and scale base-color
+    // replacement by metallic share so direct diffuse lighting on dielectrics is preserved while
+    // metallic mirrors cleanly replace their indirect specular lobe.
+    let base_lum = dot(base.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let direct_shield = clamp((base_lum - 1.0) * 0.5, 0.0, 1.0);
+    let metallic_est = clamp((max(f0.r, max(f0.g, f0.b)) - 0.04) / 0.96, 0.0, 1.0);
+    let replace_k = k_s * mix(0.25, 1.0, metallic_est) * (1.0 - direct_shield);
+    return vec4<f32>(base.rgb * (vec3<f32>(1.0) - replace_k) + reflected * k_s, base.a);
 }
 "#;
