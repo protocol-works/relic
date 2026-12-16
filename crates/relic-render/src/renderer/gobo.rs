@@ -150,6 +150,7 @@ impl GoboAtlasCache {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: Option<&mut wgpu::CommandEncoder>,
         textures: &TextureCache,
         pending: &[PendingSpotGobo],
         gobos_out: &mut [GpuSpotGobo; MAX_SPOT_GOBOS],
@@ -233,10 +234,7 @@ impl GoboAtlasCache {
             let blit = self
                 .blit
                 .get_or_insert_with(|| GoboBlitPipeline::new(device));
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("relic-spot-gobo-atlas-blit"),
-            });
-            {
+            let encode_blit = |enc: &mut wgpu::CommandEncoder| {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("relic-spot-gobo-atlas-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -293,8 +291,16 @@ impl GoboAtlasCache {
                     pass.set_bind_group(0, &bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
+            };
+            if let Some(enc) = encoder {
+                encode_blit(enc);
+            } else {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("relic-spot-gobo-atlas-blit"),
+                });
+                encode_blit(&mut enc);
+                queue.submit([enc.finish()]);
             }
-            queue.submit([enc.finish()]);
             atlas.cached_keys.clear();
             atlas.cached_keys.extend_from_slice(&unique_keys);
         }

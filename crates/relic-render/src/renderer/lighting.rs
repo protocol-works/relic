@@ -72,6 +72,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
         fit: Option<(Vec3, f32)>,
@@ -384,9 +385,15 @@ impl Renderer {
             self.lit_frame
                 .irradiance
                 .update(device, queue, scene.irradiance_volume.as_ref());
+        if !pending_gobos.is_empty()
+            && let Some(enc) = encoder.as_deref_mut()
+        {
+            self.textures.flush_pending_mips(device, enc);
+        }
         let gobo = self.lit_frame.gobo.resolve(
             device,
             queue,
+            encoder,
             &self.textures,
             &pending_gobos,
             &mut lighting.gobos,

@@ -485,16 +485,21 @@ impl Renderer {
         camera: &Camera,
     ) {
         self.render_offscreen_views(device, queue, None, scene, camera);
-        self.prepare_for(device, queue, scene, camera, None);
+        self.prepare_for(device, queue, None, scene, camera, None);
         self.textures.submit_pending_mips(device, queue);
     }
 
     /// [`Self::prepare`] for a frame drawn into a full target of `target_size` pixels, which
     /// lets the light clusters map fragment coordinates to tiles (`None` shades unculled).
+    ///
+    /// When `encoder` is `Some`, mid-frame GPU bakes (IBL convolution, procedural atmosphere IBL,
+    /// BRDF/LTC LUT init, dummy shadow/IBL clears, and spotlight gobo atlas blits) record directly
+    /// onto `encoder` so the frame executes in a single [`wgpu::Queue::submit`].
     fn prepare_for(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
         target_size: Option<[u32; 2]>,
@@ -502,7 +507,11 @@ impl Renderer {
         // Offscreen views are drawn within the frame of the main view that follows them.
         self.frame += u64::from(self.offscreen.pass.is_none());
         let frame = self.frame;
-        self.shadow_atlas.ensure_initialized(queue);
+        if let Some(enc) = encoder.as_deref_mut() {
+            self.shadow_atlas.ensure_dummy_cleared(enc);
+        } else {
+            self.shadow_atlas.ensure_initialized(queue);
+        }
         self.mesh_shared
             .resources()
             .defaults
@@ -1250,6 +1259,7 @@ impl Renderer {
         let (lighting, shadow_frustums, lit) = self.build_lighting(
             device,
             queue,
+            encoder.as_deref_mut(),
             scene,
             camera,
             fit,
@@ -1378,9 +1388,15 @@ impl Renderer {
         }
         let formats = self.formats;
         let hdr_output = self.hdr_output;
+        if let Some(enc) = encoder.as_deref_mut()
+            && let Some(cache) = self.ibl_cache.get_mut()
+        {
+            cache.encode_init(device, enc);
+        }
         let (ibl_env, backdrop) = prepare_backdrop_and_ibl(
             device,
             queue,
+            encoder.as_deref_mut(),
             BackdropView {
                 formats,
                 hdr_output,
@@ -1393,6 +1409,11 @@ impl Renderer {
             &mut self.atmosphere,
         );
         self.backdrop = backdrop;
+        if let Some(enc) = encoder {
+            self.mesh_shared
+                .resources()
+                .encode_fallback_init(queue, enc, ibl_env.is_none());
+        }
         let grab_view = (self.scene_capture.any())
             .then(|| {
                 self.transmission_grab
@@ -2059,7 +2080,7 @@ impl Renderer {
         self.set_viewport_size(target.width(), target.height());
         let size = [target.width(), target.height()];
         self.render_offscreen_views(device, queue, Some(encoder), scene, camera);
-        self.prepare_for(device, queue, scene, camera, Some(size));
+        self.prepare_for(device, queue, Some(encoder), scene, camera, Some(size));
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);

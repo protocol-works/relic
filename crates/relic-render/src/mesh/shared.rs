@@ -352,6 +352,35 @@ impl SharedMeshResources {
             queue.submit([cmd]);
         }
     }
+
+    /// Records all one-time fallback clears and LUT bakes (LTC + BRDF LUT, dummy shadow depth
+    /// clear, and dummy IBL when initialized or requested) directly onto `encoder`, avoiding
+    /// standalone mid-frame [`wgpu::Queue::submit`] calls.
+    pub(crate) fn encode_fallback_init(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        init_dummy_ibl: bool,
+    ) {
+        self.defaults.ensure_uploaded_shared(queue);
+        self.ltc_lut.encode_init(&self.device, queue, encoder);
+        if init_dummy_ibl {
+            self.dummy_ibl().encode_init(&self.device, encoder);
+        } else if let Some(dummy_ibl) = self.dummy_ibl.get() {
+            dummy_ibl.encode_init(&self.device, encoder);
+        }
+        let had_shadow = match self.dummy_shadow_init_cmd.lock() {
+            Ok(mut guard) => guard.take().is_some(),
+            Err(poisoned) => poisoned.into_inner().take().is_some(),
+        };
+        if had_shadow {
+            record_depth_clear_pass(
+                encoder,
+                &self.dummy_shadow_view,
+                "relic-mesh-dummy-shadow-clear",
+            );
+        }
+    }
 }
 
 /// Blend of a pipeline with coverage edges: the colour replaces what is there, as on any opaque

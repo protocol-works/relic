@@ -598,7 +598,7 @@ impl Renderer {
                 continue;
             }
             let index = (registry, id.index() as u32);
-            self.ibl_cache_mut().ensure_initialized(queue);
+            let _ = self.ibl_cache_mut();
             if self.offscreen.probe_baker.is_none() {
                 self.offscreen.probe_baker = Some(ProbeBaker::new(device));
             }
