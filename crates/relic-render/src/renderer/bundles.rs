@@ -155,7 +155,7 @@ impl Renderer {
             return;
         }
 
-        let prepass_ran = self.has_solid_depth_prepass();
+        let prepass_ran = self.depth_prepass() && self.opaque_draws.iter().any(|d| d.solid);
         let sig = self.compute_opaque_bundle_signature(prepass_ran);
         if self
             .opaque_bundle
