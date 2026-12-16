@@ -127,12 +127,22 @@ impl SsrSurfacePipeline {
 
     /// Uploads `camera`'s view and view-projection matrices prior to recording surface draws.
     pub fn upload_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
-        self.defaults.ensure_uploaded_shared(queue);
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_camera_with(&mut uploader, camera);
+    }
+
+    /// Like [`Self::upload_camera`], writing through `uploader`.
+    pub(crate) fn upload_camera_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+    ) {
+        self.defaults.ensure_uploaded_shared(uploader.queue());
         let uniforms = SurfaceCameraUniforms {
             view_proj: camera.view_proj().to_cols_array_2d(),
             view: camera.view_matrix().to_cols_array_2d(),
         };
-        queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Stamps `instance_range` of an [`InstancedMeshPass`] into an active surface prepass using

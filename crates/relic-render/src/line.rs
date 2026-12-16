@@ -371,11 +371,23 @@ impl LinePass {
         fog: Option<Fog>,
         vertices: &[LineVertex],
     ) -> u32 {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_with(&mut uploader, camera, fog, vertices)
+    }
+
+    /// Like [`Self::upload`], writing uniforms and vertices through `uploader`.
+    pub(crate) fn upload_with(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        fog: Option<Fog>,
+        vertices: &[LineVertex],
+    ) -> u32 {
         let uniforms = LineUniforms::new(camera, fog);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = (vertices.len().min(self.capacity)) / 2 * 2;
         if n > 0 {
-            queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&vertices[..n]));
+            uploader.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&vertices[..n]));
         }
         self.count = n as u32;
         self.count
@@ -386,11 +398,12 @@ impl LinePass {
     pub(crate) fn set_probe_light(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         volume: Option<&IrradianceVolumeBinding>,
         tint_fog: bool,
     ) {
-        self.probe_light.set(device, queue, volume, tint_fog);
+        self.probe_light
+            .set_with(device, uploader, volume, tint_fog);
     }
 
     /// Convenience draw recording `0..self.count` with [`LineBlend::Alpha`] and `depth_write = false`.

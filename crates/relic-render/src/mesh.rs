@@ -964,6 +964,17 @@ impl InstancedMeshPass {
     /// Updates the vertex buffer in place from `mesh` (growing vertex and index buffers if the
     /// vertex or index count changed, e.g. for morph-target deformation).
     pub fn update_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshData) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.update_vertices_with(device, &mut uploader, mesh);
+    }
+
+    /// Like [`Self::update_vertices`], writing vertex updates through `uploader`.
+    pub(crate) fn update_vertices_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        mesh: &MeshData,
+    ) {
         let gpu_verts: Vec<GpuVertex> = if mesh.vertices.is_empty() {
             vec![GpuVertex::zeroed()]
         } else {
@@ -974,7 +985,7 @@ impl InstancedMeshPass {
         };
         if gpu_verts.len() <= self.vertex_capacity && mesh.indices.len() as u32 == self.index_count
         {
-            queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&gpu_verts));
+            uploader.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&gpu_verts));
         } else {
             self.vertex_capacity = gpu_verts.len();
             self.vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -996,7 +1007,13 @@ impl InstancedMeshPass {
             self.buffer_generation = self.buffer_generation.wrapping_add(1);
         }
         let capacity = self.vertex_capacity;
-        if lightmap_uv::sync(&mut self.lightmap_uv_buf, device, queue, mesh, capacity) {
+        if lightmap_uv::sync(
+            &mut self.lightmap_uv_buf,
+            device,
+            uploader.queue(),
+            mesh,
+            capacity,
+        ) {
             self.buffer_generation = self.buffer_generation.wrapping_add(1);
         }
     }
@@ -1158,6 +1175,37 @@ impl InstancedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_lit_ibl_with(
+            device,
+            &mut uploader,
+            camera,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            instances,
+        )
+    }
+
+    /// Like [`Self::upload_lit_ibl`], writing uniforms and instances through `uploader`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "low-level upload binds camera, lighting, shadow atlas, IBL environment, and transmission grab explicitly"
+    )]
+    pub(crate) fn upload_lit_ibl_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        instances: &[InstanceData],
+    ) -> u32 {
         if !self.retained {
             self.ensure_capacity(device, instances.len());
         }
@@ -1170,7 +1218,7 @@ impl InstancedMeshPass {
         });
         let (_, rebuilt) = self.shared.resources().update_lit_scene_bg(
             device,
-            queue,
+            uploader,
             uniform_buf,
             &mut self.cached_lit_scene_bg,
             camera,
@@ -1191,7 +1239,7 @@ impl InstancedMeshPass {
         }
         let n = instances.len().min(self.capacity);
         if n > 0 {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
+            uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
         }
         self.count = n as u32;
         self.count
@@ -1202,7 +1250,7 @@ impl InstancedMeshPass {
     pub(crate) fn upload_instances_only(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         instances: &[InstanceData],
     ) -> u32 {
         if self.retained {
@@ -1211,7 +1259,7 @@ impl InstancedMeshPass {
         self.ensure_capacity(device, instances.len());
         let n = instances.len().min(self.capacity);
         if n > 0 {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
+            uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
         }
         self.count = n as u32;
         self.count

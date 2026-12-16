@@ -327,6 +327,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
     ) {
@@ -344,7 +345,14 @@ impl EffectComposer {
                 self.outline_mask_per_output_pixel(),
             ],
         };
-        queue.write_buffer(&self.outline_uniform_buf, 0, bytemuck::bytes_of(&outline_u));
+        crate::upload::write_buffer_maybe_belt(
+            queue,
+            encoder,
+            belt,
+            &self.outline_uniform_buf,
+            0,
+            bytemuck::bytes_of(&outline_u),
+        );
 
         self.active_outline_pipelines_mut(device)
             .ensure_format(device, dst_format);

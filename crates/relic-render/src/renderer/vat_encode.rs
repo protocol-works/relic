@@ -649,11 +649,14 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: Option<&mut wgpu::CommandEncoder>,
     ) {
         if self.vat_state.sources.is_empty() {
             return;
         }
         let formats = self.formats;
+        let mut uploader =
+            crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
         for (slot, &(key, uniforms)) in self.vat_state.sources.iter().enumerate() {
             let view_opt = match key {
                 ResolvedVatSourceKey::SceneTexture { content_id, .. } => {
@@ -667,7 +670,7 @@ impl Renderer {
                     .get_or_insert_with(|| {
                         VatMeshPass::with_shared_resources(device, formats, shared)
                     })
-                    .prepare_source_slot(device, queue, slot, uniforms, view);
+                    .prepare_source_slot_with(device, &mut uploader, slot, uniforms, view);
             }
         }
     }

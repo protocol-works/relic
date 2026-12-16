@@ -678,7 +678,7 @@ impl SharedMeshResources {
     pub(crate) fn update_lit_scene_bg<'a>(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         uniform_buf: &wgpu::Buffer,
         cached_bg: &'a mut Option<(SceneBindGroupKey, wgpu::BindGroup)>,
         camera: &Camera,
@@ -696,7 +696,7 @@ impl SharedMeshResources {
             grab_view.is_some(),
         )
         .with_frame_bindings(frame);
-        queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let (ibl_sampler, irr_view, pref_view) = match ibl {
             Some(env) => (env.sampler(), env.irradiance_view(), env.prefiltered_view()),
@@ -715,7 +715,7 @@ impl SharedMeshResources {
         let volume_view = frame.irradiance_view(self);
         let gobo_view = frame.gobo_view(self);
         let gobo_sampler = frame.gobo_sampler(self);
-        self.flush_fallback_init(queue);
+        self.flush_fallback_init(uploader.queue());
 
         let cache_hit = cached_bg.as_ref().is_some_and(|(key, _)| {
             key.matches(
@@ -825,7 +825,7 @@ impl SharedLitScene {
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         resources: &SharedMeshResources,
         camera: &Camera,
         scene_lighting: &SceneLighting,
@@ -844,7 +844,7 @@ impl SharedLitScene {
         });
         let (_, rebuilt) = resources.update_lit_scene_bg(
             device,
-            queue,
+            uploader,
             uniform_buf,
             &mut self.cached_bg,
             camera,

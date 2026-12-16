@@ -509,15 +509,28 @@ impl PointsPass {
         fog: Option<Fog>,
         instances: &[PointInstance],
     ) -> u32 {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_with(&mut uploader, camera, viewport, fog, instances)
+    }
+
+    /// Like [`Self::upload`], writing uniforms and instances through `uploader`.
+    pub(crate) fn upload_with(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        viewport: [f32; 2],
+        fog: Option<Fog>,
+        instances: &[PointInstance],
+    ) -> u32 {
         if !self.white_initialized {
-            write_white_pixel(queue, &self.white_texture);
+            write_white_pixel(uploader.queue(), &self.white_texture);
             self.white_initialized = true;
         }
         let uniforms = PointsUniforms::new(camera, viewport, fog);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = instances.len().min(self.capacity);
         if n > 0 {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
+            uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
         }
         self.count = n as u32;
         self.count
@@ -528,11 +541,12 @@ impl PointsPass {
     pub(crate) fn set_probe_light(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         volume: Option<&IrradianceVolumeBinding>,
         tint_fog: bool,
     ) {
-        self.probe_light.set(device, queue, volume, tint_fog);
+        self.probe_light
+            .set_with(device, uploader, volume, tint_fog);
     }
 
     /// Convenience draw recording `0..self.count` as anti-aliased soft circular discs with standard

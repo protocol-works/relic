@@ -89,10 +89,10 @@ impl EffectComposer {
     /// velocity prepass for the jittered `camera` the scene was drawn with. Returns `true` when
     /// the renderer should stamp moved meshes with [`Self::taa_velocity_pipeline`] into
     /// [`Self::begin_taa_velocity`].
-    pub(crate) fn prepare_taa_velocity(
+    pub(crate) fn prepare_taa_velocity_with(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
         objects_moved: bool,
         content_changed: bool,
@@ -112,7 +112,7 @@ impl EffectComposer {
         let prev = stage.prev_camera.map_or(unjittered, |c| c.view_proj());
         stage
             .velocity
-            .upload_camera(queue, camera.view_proj(), unjittered, prev);
+            .upload_camera_with(uploader, camera.view_proj(), unjittered, prev);
         stage.stamped = true;
         true
     }

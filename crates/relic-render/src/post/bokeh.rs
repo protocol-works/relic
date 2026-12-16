@@ -281,6 +281,7 @@ impl BokehStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         cfg: &BokehConfig,
     ) {
         let (Some(pipes), Some(targets), Some(bgs)) =
@@ -299,8 +300,14 @@ impl BokehStage {
                 0.0,
             ],
         };
-        cx.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        crate::upload::write_buffer_maybe_belt(
+            cx.queue,
+            encoder,
+            belt,
+            &self.ubo,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
         fullscreen_pass(
             encoder,
             "relic-bokeh-prefilter-pass",

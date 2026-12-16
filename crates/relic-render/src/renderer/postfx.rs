@@ -152,8 +152,16 @@ impl Renderer {
         if prev_outline && !stamped {
             composer.config_mut().outline.enabled = false;
         }
-        composer.encode_post(device, queue, encoder, &jittered, output_target);
+        composer.encode_post_with_belt(
+            device,
+            queue,
+            encoder,
+            &mut self.staging_belt,
+            &jittered,
+            output_target,
+        );
         composer.config_mut().outline.enabled = prev_outline;
+        self.staging_belt.finish_and_recall_on_submit(encoder);
         self.end_timed_frame();
     }
 
@@ -217,7 +225,7 @@ impl Renderer {
     }
 
     pub(super) fn encode_outline_mask_if_needed(
-        &self,
+        &mut self,
         composer: &mut EffectComposer,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -232,11 +240,15 @@ impl Renderer {
         }
         composer.prepare_outline_mask(device);
         let outline_pipe = composer.outline_pipeline(device);
-        outline_pipe.upload_camera(queue, camera);
-        if !self.vat_state.outline_draws.is_empty()
-            && let Some(vat_pass) = &self.vat_pass
         {
-            vat_pass.upload_outline_camera(queue, camera);
+            let mut uploader =
+                crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
+            outline_pipe.upload_camera_with(&mut uploader, camera);
+            if !self.vat_state.outline_draws.is_empty()
+                && let Some(vat_pass) = &self.vat_pass
+            {
+                vat_pass.upload_outline_camera_with(&mut uploader, camera);
+            }
         }
         let Some(mut mask_pass) = composer.begin_outline_mask(encoder) else {
             return false;
@@ -267,7 +279,7 @@ impl Renderer {
     /// Stamps every opaque instanced mesh drawn this frame into `composer`'s screen-space
     /// reflection surface prepass. Does nothing (and allocates nothing) while SSR is disabled.
     pub(super) fn encode_ssr_surface_if_needed(
-        &self,
+        &mut self,
         composer: &mut EffectComposer,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -280,7 +292,11 @@ impl Renderer {
         let Some(surface_pipe) = composer.ssr_surface_pipeline() else {
             return;
         };
-        surface_pipe.upload_camera(queue, camera);
+        {
+            let mut uploader =
+                crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
+            surface_pipe.upload_camera_with(&mut uploader, camera);
+        }
         let Some(mut pass) = composer.begin_ssr_surface(encoder) else {
             return;
         };

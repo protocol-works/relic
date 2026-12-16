@@ -343,6 +343,7 @@ mod compute_impl {
             &mut self,
             cx: &StageCx<'_>,
             encoder: &mut wgpu::CommandEncoder,
+            mut belt: Option<&mut wgpu::util::StagingBelt>,
             cfg: &RadianceCascadesConfig,
         ) {
             let (Some(pipes), Some(probes), Some(out), Some(groups)) =
@@ -383,8 +384,14 @@ mod compute_impl {
                     key.bounce_mip as f32,
                 ],
             };
-            cx.queue
-                .write_buffer(&self.common_ubo, 0, bytemuck::bytes_of(&common_u));
+            crate::upload::write_buffer_maybe_belt(
+                cx.queue,
+                encoder,
+                belt.as_deref_mut(),
+                &self.common_ubo,
+                0,
+                bytemuck::bytes_of(&common_u),
+            );
 
             for mip in 1..key.pyramid_mips {
                 let (sw, sh) = mip_extent(key.half_w, key.half_h, mip - 1);
@@ -392,7 +399,10 @@ mod compute_impl {
                 let down_u = RcMipDownUniforms {
                     dims: [sw, sh, dw, dh],
                 };
-                cx.queue.write_buffer(
+                crate::upload::write_buffer_maybe_belt(
+                    cx.queue,
+                    encoder,
+                    belt.as_deref_mut(),
                     &self.down_ubos[mip as usize],
                     0,
                     bytemuck::bytes_of(&down_u),
@@ -432,7 +442,10 @@ mod compute_impl {
                     trace_params: [near_plane, sky_intensity, rad_mip, geom_mip],
                     atlas_dims: [probes.atlas_w, probes.atlas_h, key.pyramid_mips, 1],
                 };
-                cx.queue.write_buffer(
+                crate::upload::write_buffer_maybe_belt(
+                    cx.queue,
+                    encoder,
+                    belt.as_deref_mut(),
                     &self.cascade_ubos[c as usize],
                     0,
                     bytemuck::bytes_of(&cas_u),

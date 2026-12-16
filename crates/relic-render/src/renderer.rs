@@ -265,6 +265,8 @@ pub struct Renderer {
     motion: motion::MotionHistory,
     gpu_cull: gpu_cull::RendererGpuCull,
     gpu_timer: Option<crate::timing::GpuTimer>,
+    staging_belt: wgpu::util::StagingBelt,
+    staging_belt_chunk_size: wgpu::BufferAddress,
     stats: RenderStats,
 }
 
@@ -370,8 +372,40 @@ impl Renderer {
             motion: motion::MotionHistory::default(),
             gpu_cull: gpu_cull::RendererGpuCull::new(device),
             gpu_timer: None,
+            staging_belt: wgpu::util::StagingBelt::new(
+                device.clone(),
+                crate::upload::DEFAULT_STAGING_BELT_CHUNK_SIZE,
+            ),
+            staging_belt_chunk_size: crate::upload::DEFAULT_STAGING_BELT_CHUNK_SIZE,
             stats: RenderStats::default(),
         }
+    }
+
+    /// Current [`wgpu::util::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
+    /// buffer uploads.
+    #[inline]
+    pub fn staging_belt_chunk_size(&self) -> wgpu::BufferAddress {
+        self.staging_belt_chunk_size
+    }
+
+    /// Sets the [`wgpu::util::StagingBelt`] chunk size in bytes for future dynamic buffer uploads
+    /// (clamped to at least 64 KiB and aligned to [`wgpu::COPY_BUFFER_ALIGNMENT`]).
+    pub fn set_staging_belt_chunk_size(&mut self, chunk_size: wgpu::BufferAddress) {
+        let sanitized = crate::upload::sanitize_chunk_size(chunk_size);
+        if sanitized != self.staging_belt_chunk_size {
+            self.staging_belt_chunk_size = sanitized;
+            self.staging_belt = wgpu::util::StagingBelt::new(self.device.clone(), sanitized);
+        }
+    }
+
+    /// Recalls any finished staging-belt chunks back to the ring buffer.
+    ///
+    /// [`Self::encode_into`], [`Self::encode_with_composer`], [`Self::render`], and
+    /// [`Self::render_with_composer`] schedule automatic recall on submission via
+    /// `StagingBelt::finish_and_recall_on_submit`, so calling this explicitly is optional and
+    /// harmless.
+    pub fn recall_staging_belt(&mut self) {
+        self.staging_belt.recall();
     }
 
     /// Target formats this renderer is currently compiled for.
@@ -517,8 +551,15 @@ impl Renderer {
             .defaults
             .ensure_uploaded_shared(queue);
         let bg = scene.background;
-        self.camera_binding
-            .write(queue, &SceneUniforms::new(camera, bg, scene.time));
+        {
+            let mut uploader = crate::upload::BufferUploader::new(
+                &mut self.staging_belt,
+                encoder.as_deref_mut(),
+                queue,
+            );
+            self.camera_binding
+                .write_with(&mut uploader, &SceneUniforms::new(camera, bg, scene.time));
+        }
 
         self.reset_frame_state();
         self.begin_gpu_cull_view(target_size);
@@ -1376,7 +1417,7 @@ impl Renderer {
         self.evaluate_shadow_cache(&scratch.skinned_items);
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
-        self.bind_active_vat_source_slots(device, queue);
+        self.bind_active_vat_source_slots(device, queue, encoder.as_deref_mut());
         if self.scene_capture.any() {
             let gw = (self.viewport[0].round() as u32).max(1);
             let gh = (self.viewport[1].round() as u32).max(1);
@@ -1430,141 +1471,163 @@ impl Renderer {
             frame,
         };
         let main_view = self.offscreen.pass.is_none();
-        (self.offscreen.water).upload(device, queue, scene, camera, main_view, water_frame);
-        self.decals.upload(
-            device,
-            queue,
-            scene,
-            camera,
-            &self.textures,
-            &self.mesh_shared.resources().defaults,
-            hdr_output,
-            frame,
-        );
+        {
+            let mut uploader = crate::upload::BufferUploader::new(
+                &mut self.staging_belt,
+                encoder.as_deref_mut(),
+                queue,
+            );
+            (self.offscreen.water).upload(
+                device,
+                &mut uploader,
+                scene,
+                camera,
+                main_view,
+                water_frame,
+            );
+            self.decals.upload(
+                device,
+                &mut uploader,
+                scene,
+                camera,
+                &self.textures,
+                &self.mesh_shared.resources().defaults,
+                hdr_output,
+                frame,
+            );
 
-        let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
-        let shadow_sampler = self.shadow_atlas.sampler();
-        let mut shared_scene_prepared = false;
-        for key in &self.batch_order {
-            let Some(batch) = self.batches.get_mut(key) else {
-                continue;
-            };
-            if batch.instances.is_empty() && !batch.pass.is_retained() {
-                continue;
-            }
-            let probe_env = self.offscreen.probe_env(key);
-            let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
-            if !needs_bevel && probe_env.is_none() {
-                if !shared_scene_prepared {
-                    self.shared_lit_scene.prepare(
+            let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
+            let shadow_sampler = self.shadow_atlas.sampler();
+            let mut shared_scene_prepared = false;
+            for key in &self.batch_order {
+                let Some(batch) = self.batches.get_mut(key) else {
+                    continue;
+                };
+                if batch.instances.is_empty() && !batch.pass.is_retained() {
+                    continue;
+                }
+                let probe_env = self.offscreen.probe_env(key);
+                let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
+                if !needs_bevel && probe_env.is_none() {
+                    if !shared_scene_prepared {
+                        self.shared_lit_scene.prepare(
+                            device,
+                            &mut uploader,
+                            self.mesh_shared.resources(),
+                            camera,
+                            &lighting,
+                            shadow_view,
+                            shadow_sampler,
+                            ibl_env,
+                            grab_view,
+                            &lit,
+                        );
+                        shared_scene_prepared = true;
+                    }
+                    batch.uses_shared_scene_bg = true;
+                    batch
+                        .pass
+                        .upload_instances_only(device, &mut uploader, &batch.instances);
+                } else {
+                    batch.uses_shared_scene_bg = false;
+                    let mut batch_lighting = lighting.clone();
+                    if needs_bevel {
+                        batch_lighting.bevel = scene.box_bevel;
+                    } else {
+                        batch_lighting =
+                            batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
+                    }
+                    batch.pass.set_frame_bindings(&lit);
+                    batch.pass.upload_lit_ibl_with(
                         device,
-                        queue,
-                        self.mesh_shared.resources(),
+                        &mut uploader,
                         camera,
-                        &lighting,
+                        &batch_lighting,
                         shadow_view,
                         shadow_sampler,
-                        ibl_env,
+                        probe_env.or(ibl_env),
                         grab_view,
-                        &lit,
+                        &batch.instances,
                     );
-                    shared_scene_prepared = true;
                 }
-                batch.uses_shared_scene_bg = true;
-                batch
-                    .pass
-                    .upload_instances_only(device, queue, &batch.instances);
-            } else {
-                batch.uses_shared_scene_bg = false;
-                let mut batch_lighting = lighting.clone();
-                if needs_bevel {
-                    batch_lighting.bevel = scene.box_bevel;
-                } else {
-                    batch_lighting =
-                        batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
-                }
-                batch.pass.set_frame_bindings(&lit);
-                batch.pass.upload_lit_ibl(
+            }
+            if !self.vat_state.instances.is_empty() {
+                let shared = Arc::clone(self.mesh_shared.resources());
+                let vat_pass = self.vat_pass.get_or_insert_with(|| {
+                    VatMeshPass::with_shared_resources(device, formats, shared)
+                });
+                vat_pass.set_frame_bindings(&lit);
+                vat_pass.upload_lit_ibl_with(
                     device,
-                    queue,
+                    &mut uploader,
                     camera,
-                    &batch_lighting,
+                    &lighting,
                     shadow_view,
                     shadow_sampler,
-                    probe_env.or(ibl_env),
+                    ibl_env,
                     grab_view,
-                    &batch.instances,
+                    &self.vat_state.instances,
+                );
+            }
+
+            // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
+            if !scratch.skinned_items.is_empty() {
+                let skin_calls: Vec<SkinnedDrawCall<'_>> = scratch
+                    .skinned_items
+                    .iter()
+                    .map(|item| {
+                        let mut call = SkinnedDrawCall::new(item.mesh_id, item.uniforms)
+                            .with_key(item.pipeline)
+                            .with_cast_shadow(
+                                item.cast_shadow && item.pipeline.blend == GpuBlendMode::Opaque,
+                            );
+                        if let Some(bg) = self.material_bgs.get(&item.tex) {
+                            call = call.with_material_bind_group(&bg.value);
+                        }
+                        call
+                    })
+                    .collect();
+                let shared = Arc::clone(self.mesh_shared.resources());
+                let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
+                    SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                });
+                skinned_pass.set_frame_bindings(&lit);
+                skinned_pass.prepare_lit_ibl_with(
+                    device,
+                    &mut uploader,
+                    camera,
+                    &lighting,
+                    shadow_view,
+                    shadow_sampler,
+                    ibl_env,
+                    grab_view,
+                    &skin_calls,
+                );
+            } else if let Some(skinned_pass) = &mut self.skinned_pass {
+                skinned_pass.prepare_lit_ibl_with(
+                    device,
+                    &mut uploader,
+                    camera,
+                    &lighting,
+                    shadow_view,
+                    shadow_sampler,
+                    ibl_env,
+                    grab_view,
+                    &[],
                 );
             }
         }
-        if !self.vat_state.instances.is_empty() {
-            let shared = Arc::clone(self.mesh_shared.resources());
-            let vat_pass = self
-                .vat_pass
-                .get_or_insert_with(|| VatMeshPass::with_shared_resources(device, formats, shared));
-            vat_pass.set_frame_bindings(&lit);
-            vat_pass.upload_lit_ibl(
-                device,
-                queue,
-                camera,
-                &lighting,
-                shadow_view,
-                shadow_sampler,
-                ibl_env,
-                grab_view,
-                &self.vat_state.instances,
-            );
-        }
-
-        // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
-        if !scratch.skinned_items.is_empty() {
-            let skin_calls: Vec<SkinnedDrawCall<'_>> = scratch
-                .skinned_items
-                .iter()
-                .map(|item| {
-                    let mut call = SkinnedDrawCall::new(item.mesh_id, item.uniforms)
-                        .with_key(item.pipeline)
-                        .with_cast_shadow(
-                            item.cast_shadow && item.pipeline.blend == GpuBlendMode::Opaque,
-                        );
-                    if let Some(bg) = self.material_bgs.get(&item.tex) {
-                        call = call.with_material_bind_group(&bg.value);
-                    }
-                    call
-                })
-                .collect();
-            let shared = Arc::clone(self.mesh_shared.resources());
-            let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
-                SkinnedMeshPass::with_shared_resources(device, formats, shared)
-            });
-            skinned_pass.set_frame_bindings(&lit);
-            skinned_pass.prepare_lit_ibl(
-                device,
-                queue,
-                camera,
-                &lighting,
-                shadow_view,
-                shadow_sampler,
-                ibl_env,
-                grab_view,
-                &skin_calls,
-            );
-        } else if let Some(skinned_pass) = &mut self.skinned_pass {
-            skinned_pass.prepare_lit_ibl(
-                device,
-                queue,
-                camera,
-                &lighting,
-                shadow_view,
-                shadow_sampler,
-                ibl_env,
-                grab_view,
-                &[],
-            );
-        }
 
         let fog = scene.fog;
-        self.upload_prims(device, queue, camera, formats, fog, &lit);
+        self.upload_prims(
+            device,
+            queue,
+            encoder.as_deref_mut(),
+            camera,
+            formats,
+            fog,
+            &lit,
+        );
 
         // Custom shader draws (opaque first, then transparent in sorted order).
         if !scratch.shader_items.is_empty() || self.shader_pass.is_some() {
@@ -1606,9 +1669,14 @@ impl Renderer {
                     })
                 })
                 .collect();
+            let mut uploader = crate::upload::BufferUploader::new(
+                &mut self.staging_belt,
+                encoder.as_deref_mut(),
+                queue,
+            );
             self.shader_pass
                 .get_or_insert_with(|| ShaderPass::new(device, formats))
-                .prepare_lit(device, queue, &relic_scene, &calls, frame, &lit);
+                .prepare_lit_with(device, &mut uploader, &relic_scene, &calls, frame, &lit);
         }
 
         // Ribbons.
@@ -1646,16 +1714,20 @@ impl Renderer {
                 ),
             }
         }
-        if !self.ribbon_verts.is_empty() {
-            let cap = self.ribbon_vertex_capacity;
-            let camera_binding = &self.camera_binding;
-            let ribbons = self
-                .ribbons
-                .get_or_insert_with(|| RibbonPass::new(device, camera_binding, formats, cap));
-            ribbons.ensure_capacity(device, self.ribbon_verts.len());
-            ribbons.upload(queue, &self.ribbon_verts);
-        } else if let Some(ribbons) = &mut self.ribbons {
-            ribbons.upload(queue, &[]);
+        {
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
+            if !self.ribbon_verts.is_empty() {
+                let cap = self.ribbon_vertex_capacity;
+                let camera_binding = &self.camera_binding;
+                let ribbons = self
+                    .ribbons
+                    .get_or_insert_with(|| RibbonPass::new(device, camera_binding, formats, cap));
+                ribbons.ensure_capacity(device, self.ribbon_verts.len());
+                ribbons.upload_with(&mut uploader, &self.ribbon_verts);
+            } else if let Some(ribbons) = &mut self.ribbons {
+                ribbons.upload_with(&mut uploader, &[]);
+            }
         }
 
         self.evict_stale();
@@ -2062,6 +2134,7 @@ impl Renderer {
             |_| true,
             custom_draws,
         );
+        self.staging_belt.finish_and_recall_on_submit(encoder);
         self.end_timed_frame();
     }
 

@@ -208,6 +208,7 @@ impl OcclusionStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
         cfg: &ContactShadowConfig,
         light_dir_world: Option<Vec3>,
         ao_enabled: bool,
@@ -271,8 +272,14 @@ impl OcclusionStage {
                 0.0,
             ],
         };
-        cx.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        crate::upload::write_buffer_maybe_belt(
+            cx.queue,
+            encoder,
+            belt,
+            &self.ubo,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
         fullscreen_pass(
             encoder,
             "relic-occlusion-pass",

@@ -406,6 +406,15 @@ impl CameraBinding {
     pub fn write(&self, queue: &wgpu::Queue, uniforms: &SceneUniforms) {
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniforms));
     }
+
+    /// Uploads new camera uniforms via `uploader` (batched staging belt or direct queue).
+    pub(crate) fn write_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        uniforms: &SceneUniforms,
+    ) {
+        uploader.write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniforms));
+    }
 }
 
 pub(crate) fn uniform_entry(

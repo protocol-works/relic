@@ -402,6 +402,7 @@ mod compute_impl {
             &mut self,
             cx: &StageCx<'_>,
             encoder: &mut wgpu::CommandEncoder,
+            belt: Option<&mut wgpu::util::StagingBelt>,
             cfg: &FroxelFogConfig,
             sources: Option<&FroxelFogSources>,
         ) {
@@ -475,8 +476,14 @@ mod compute_impl {
                 lights: lights.lights,
                 shadows: lights.slots,
             };
-            cx.queue
-                .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+            crate::upload::write_buffer_maybe_belt(
+                cx.queue,
+                encoder,
+                belt,
+                &self.ubo,
+                0,
+                bytemuck::bytes_of(&uniforms),
+            );
 
             let write_i = self.write_idx;
             let wg_x = FROXEL_GRID_X.div_ceil(8);

@@ -622,6 +622,19 @@ impl VatMeshPass {
         uniforms: VatUniforms,
         vat_texture_view: &wgpu::TextureView,
     ) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.prepare_source_slot_with(device, &mut uploader, slot, uniforms, vat_texture_view);
+    }
+
+    /// Like [`Self::prepare_source_slot`], writing uniforms through `uploader`.
+    pub(crate) fn prepare_source_slot_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        uniforms: VatUniforms,
+        vat_texture_view: &wgpu::TextureView,
+    ) {
         while self.source_pool.len() <= slot {
             let idx = self.source_pool.len();
             let label = format!("relic-vat-source-ub-{idx}");
@@ -639,7 +652,7 @@ impl VatMeshPass {
 
         let entry = &mut self.source_pool[slot];
         if entry.last_uniforms != Some(uniforms) {
-            queue.write_buffer(&entry.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            uploader.write_buffer(&entry.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
             entry.last_uniforms = Some(uniforms);
         }
 
@@ -717,11 +730,42 @@ impl VatMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_lit_ibl_with(
+            device,
+            &mut uploader,
+            camera,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            instances,
+        )
+    }
+
+    /// Like [`Self::upload_lit_ibl`], writing uniforms and instances through `uploader`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "low-level VAT upload binds camera, lighting, shadow atlas, IBL environment, and transmission grab explicitly"
+    )]
+    pub(crate) fn upload_lit_ibl_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        instances: &[InstanceData],
+    ) -> u32 {
         self.ensure_instance_capacity(device, instances.len());
 
         let _ = self.shared.update_lit_scene_bg(
             device,
-            queue,
+            uploader,
             &self.uniform_buf,
             &mut self.cached_lit_scene_bg,
             camera,
@@ -735,7 +779,7 @@ impl VatMeshPass {
         self.use_lit_scene_bg = true;
 
         if !instances.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
+            uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
         }
         self.instance_count = instances.len() as u32;
         self.instance_count
@@ -743,20 +787,41 @@ impl VatMeshPass {
 
     /// Uploads `light_view_proj` for shadow-atlas tile `slot` (`0..MAX_SHADOW_MAPS`).
     pub fn upload_shadow_slot(&self, queue: &wgpu::Queue, slot: usize, light_view_proj: Mat4) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_shadow_slot_with(&mut uploader, slot, light_view_proj);
+    }
+
+    /// Like [`Self::upload_shadow_slot`], writing through `uploader`.
+    pub(crate) fn upload_shadow_slot_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        light_view_proj: Mat4,
+    ) {
         if let Some(buf) = self.shadow_slot_buffers.get(slot) {
             let u = VatProjUniforms {
                 view_proj: light_view_proj.to_cols_array_2d(),
             };
-            queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+            uploader.write_buffer(buf, 0, bytemuck::bytes_of(&u));
         }
     }
 
     /// Uploads `camera.view_proj()` for silhouette selection-outline mask draws.
     pub fn upload_outline_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_outline_camera_with(&mut uploader, camera);
+    }
+
+    /// Like [`Self::upload_outline_camera`], writing through `uploader`.
+    pub(crate) fn upload_outline_camera_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+    ) {
         let u = VatProjUniforms {
             view_proj: camera.view_proj().to_cols_array_2d(),
         };
-        queue.write_buffer(&self.outline_cam_buf, 0, bytemuck::bytes_of(&u));
+        uploader.write_buffer(&self.outline_cam_buf, 0, bytemuck::bytes_of(&u));
     }
 
     /// Records a hardware-instanced PBR bicubic VAT draw for `instance_range` using `carrier`,

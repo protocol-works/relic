@@ -341,6 +341,8 @@ impl Renderer {
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
         let count = assignment_count;
         if count > 0 {
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
             let shadow_pass = self
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));
@@ -349,12 +351,12 @@ impl Renderer {
                     self.shadow_atlas
                         .slot_descriptor(slot, count, a.view_proj, a.bias);
                 self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
-                shadow_pass.upload_slot(queue, slot, a.view_proj);
+                shadow_pass.upload_slot_with(&mut uploader, slot, a.view_proj);
                 if let Some(skinned_pass) = &self.skinned_pass {
-                    skinned_pass.upload_shadow_slot(queue, slot, a.view_proj);
+                    skinned_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
                 }
                 if let Some(vat_pass) = &self.vat_pass {
-                    vat_pass.upload_shadow_slot(queue, slot, a.view_proj);
+                    vat_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
                 }
                 let frustum = Frustum::from_view_proj(a.view_proj);
                 shadow_frustums[slot] = if a.is_directional {

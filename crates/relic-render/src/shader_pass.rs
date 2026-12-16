@@ -741,18 +741,18 @@ impl ShaderPass {
     /// [`Self::prepare_stamped`], then points the pass at the probe volume of `lit` for this
     /// frame: without one the probe helpers of [`SHADER_PROBE_LIGHT_WGSL`] return no light and
     /// `relic_fog_color` is the plain fog colour.
-    pub(crate) fn prepare_lit(
+    pub(crate) fn prepare_lit_with(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         scene: &RelicScene,
         calls: &[ShaderDrawCall<'_>],
         frame: u64,
         lit: &LitFrameBindings,
     ) {
-        self.prepare_stamped(device, queue, scene, calls, frame);
+        self.prepare_stamped_with(device, uploader, scene, calls, frame);
         self.probe_light
-            .set(device, queue, lit.irradiance.as_ref(), lit.tints_fog());
+            .set_with(device, uploader, lit.irradiance.as_ref(), lit.tints_fog());
     }
 
     /// Compiles any uncached custom WGSL pipelines, caches any uncached mesh vertex/index buffers,
@@ -779,13 +779,25 @@ impl ShaderPass {
         calls: &[ShaderDrawCall<'_>],
         frame: u64,
     ) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.prepare_stamped_with(device, &mut uploader, scene, calls, frame);
+    }
+
+    pub(crate) fn prepare_stamped_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        scene: &RelicScene,
+        calls: &[ShaderDrawCall<'_>],
+        frame: u64,
+    ) {
         self.frame = frame;
         if !self.fallback_uploaded {
             self.fallback_white
-                .update_rgba8(queue, &[255, 255, 255, 255]);
+                .update_rgba8(uploader.queue(), &[255, 255, 255, 255]);
             self.fallback_uploaded = true;
         }
-        queue.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(scene));
+        uploader.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(scene));
         self.prepared.clear();
 
         for (slot_idx, call) in calls.iter().enumerate() {
@@ -797,7 +809,7 @@ impl ShaderPass {
             self.ensure_pool_slot(device, slot_idx);
 
             let model = RelicModel::new(call.world, call.custom);
-            queue.write_buffer(
+            uploader.write_buffer(
                 &self.model_pool[slot_idx].buffer,
                 0,
                 bytemuck::bytes_of(&model),
