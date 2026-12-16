@@ -327,7 +327,7 @@ struct HexTileSetup {
 // Deterministic 2D integer-lattice hash returning `[offset_u, offset_v, angle_01]` in `[0, 1)`.
 fn hex_hash3(v: vec2<f32>) -> vec3<f32> {
     let p = vec2<i32>(floor(v + vec2<f32>(0.5)));
-    var h = bitcast<vec3<u32>>(vec3<i32>(p.x, p.y, p.x * 73856093 ^ p.y * 19349663));
+    var h = bitcast<vec3<u32>>(vec3<i32>(p.x, p.y, (p.x * 73856093) ^ (p.y * 19349663)));
     h = h * 1664525u + vec3<u32>(1013904223u);
     h.x += h.y * h.z;
     h.y += h.z * h.x;
