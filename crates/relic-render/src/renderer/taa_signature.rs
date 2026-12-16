@@ -48,7 +48,7 @@ struct InstancesKey {
     version: u64,
     geometry: GeometryIdentity,
     material: StandardMaterial,
-    flags: [bool; 4],
+    flags: [bool; 5],
 }
 
 impl InstancesKey {

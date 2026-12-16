@@ -36,7 +36,10 @@ pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sampl
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
-    let duv2 = dpdy(in.uv);"#;
+    let duv2 = dpdy(in.uv);
+    let unit_world_n = normalize(in.world_normal);
+    let dn1 = dpdx(unit_world_n);
+    let dn2 = dpdy(unit_world_n);"#;
 
 /// The base albedo.
 pub(crate) const BASE_ALBEDO_WGSL: &str =
@@ -55,7 +58,10 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
-    let surface_n = normalize(in.world_normal) * select(-1.0, 1.0, front_facing);
+    let unit_world_n = normalize(in.world_normal);
+    let dn1 = dpdx(unit_world_n);
+    let dn2 = dpdy(unit_world_n);
+    let surface_n = unit_world_n * select(-1.0, 1.0, front_facing);
     let surface_uv = parallax_uv(in.uv, in.world_pos, surface_n, dp1, dp2, duv1, duv2);
     // The mip bias (`u.irr_fog.y`) scales the gradients of every map read.
     let lod_scale = exp2(u.irr_fog.y);

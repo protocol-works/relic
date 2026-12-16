@@ -20,8 +20,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::TargetFormats;
 use crate::ibl::IblEnvironment;
-use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, LitFrameBindings};
-use crate::light_clusters::LIGHT_CLUSTER_BINDING;
+use crate::irradiance_volume::LitFrameBindings;
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE};
 use crate::texture::DefaultTextures;
 
@@ -793,7 +792,9 @@ pub(crate) mod translucency_wgsl;
 pub(crate) mod wgsl;
 
 pub use pipeline_key::{GpuBlendMode, MeshPipelineKey};
-pub(crate) use shared::{SharedMeshPipelines, SharedMeshResources};
+pub(crate) use shared::{
+    ActiveMeshDrawState, SharedLitScene, SharedMeshPipelines, SharedMeshResources,
+};
 
 pub(crate) const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
@@ -863,7 +864,7 @@ pub struct InstancedMeshPass {
     /// Lightmap UV stream, present once [`Self::ensure_lightmap_uvs`] was called for this pass.
     lightmap_uv_buf: Option<wgpu::Buffer>,
     instance_buf: wgpu::Buffer,
-    uniform_buf: wgpu::Buffer,
+    uniform_buf: OnceLock<wgpu::Buffer>,
     default_scene_bg: OnceLock<wgpu::BindGroup>,
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     use_lit_scene_bg: bool,
@@ -932,11 +933,6 @@ impl InstancedMeshPass {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-mesh-uniforms"),
-            contents: bytemuck::bytes_of(&MeshUniforms::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
 
         Self {
             shared,
@@ -946,7 +942,7 @@ impl InstancedMeshPass {
             index_count: mesh.indices.len() as u32,
             lightmap_uv_buf: None,
             instance_buf,
-            uniform_buf,
+            uniform_buf: OnceLock::new(),
             default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             use_lit_scene_bg: false,
@@ -969,11 +965,24 @@ impl InstancedMeshPass {
         self.shared = shared;
     }
 
+    fn uniform_buf(&self) -> &wgpu::Buffer {
+        self.uniform_buf.get_or_init(|| {
+            self.shared
+                .resources()
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("relic-mesh-uniforms"),
+                    contents: bytemuck::bytes_of(&MeshUniforms::zeroed()),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                })
+        })
+    }
+
     fn default_scene_bg(&self) -> &wgpu::BindGroup {
         self.default_scene_bg.get_or_init(|| {
             self.shared
                 .resources()
-                .create_default_scene_bg("relic-mesh-default-scene-bg", &self.uniform_buf)
+                .create_default_scene_bg("relic-mesh-default-scene-bg", self.uniform_buf())
         })
     }
 
@@ -1128,7 +1137,7 @@ impl InstancedMeshPass {
         self.flush_fallback_init(queue);
         let scene_lighting = SceneLighting::from_legacy(lighting);
         let uniforms = MeshUniforms::from_scene_lighting(camera, &scene_lighting);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(self.uniform_buf(), 0, bytemuck::bytes_of(&uniforms));
         self.use_lit_scene_bg = false;
 
         let n = instances.len().min(self.capacity);
@@ -1188,122 +1197,51 @@ impl InstancedMeshPass {
         if !self.retained {
             self.ensure_capacity(device, instances.len());
         }
-
-        let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
+        let uniform_buf = self.uniform_buf.get_or_init(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-mesh-uniforms"),
+                contents: bytemuck::bytes_of(&MeshUniforms::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        });
+        let _ = self.shared.resources().update_lit_scene_bg(
+            device,
+            queue,
+            uniform_buf,
+            &mut self.cached_lit_scene_bg,
             camera,
             scene_lighting,
-            ibl.is_some(),
-            grab_view.is_some(),
-        )
-        .with_frame_bindings(&self.frame);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
-            Some(env) => (
-                env.sampler(),
-                env.irradiance_view(),
-                env.prefiltered_view(),
-                env.brdf_lut_view(),
-            ),
-            None => {
-                let dummy_ibl = self.shared.resources().dummy_ibl();
-                (
-                    dummy_ibl.sampler(),
-                    dummy_ibl.irradiance_view(),
-                    dummy_ibl.prefiltered_view(),
-                    dummy_ibl.brdf_lut_view(),
-                )
-            }
-        };
-        let active_grab =
-            grab_view.unwrap_or_else(|| self.shared.resources().dummy_ibl().grab_view());
-        let clusters_view = self.frame.clusters_view(self.shared.resources());
-        let volume_view = self.frame.irradiance_view(self.shared.resources());
-        self.flush_fallback_init(queue);
-
-        let cache_hit = self.cached_lit_scene_bg.as_ref().is_some_and(|(key, _)| {
-            key.matches(
-                shadow_view,
-                shadow_sampler,
-                ibl_sampler,
-                irr_view,
-                pref_view,
-                lut_view,
-                active_grab,
-            ) && key.clusters_view == *clusters_view
-                && key.volume_view == *volume_view
-        });
-        if !cache_hit {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-mesh-lit-scene-bg"),
-                layout: &self.shared.resources().scene_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(ibl_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(irr_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(pref_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(active_grab),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: LIGHT_CLUSTER_BINDING,
-                        resource: wgpu::BindingResource::TextureView(clusters_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: IRRADIANCE_VOLUME_BINDING,
-                        resource: wgpu::BindingResource::TextureView(volume_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: crate::area_light::LTC_LUT_BINDING,
-                        resource: wgpu::BindingResource::TextureView(
-                            self.shared.resources().ltc_lut().view(),
-                        ),
-                    },
-                ],
-            });
-            let key = SceneBindGroupKey {
-                shadow_view: shadow_view.clone(),
-                shadow_sampler: shadow_sampler.clone(),
-                ibl_sampler: ibl_sampler.clone(),
-                irr_view: irr_view.clone(),
-                pref_view: pref_view.clone(),
-                lut_view: lut_view.clone(),
-                grab_view: active_grab.clone(),
-                clusters_view: clusters_view.clone(),
-                volume_view: volume_view.clone(),
-            };
-            self.cached_lit_scene_bg = Some((key, bg));
-        }
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            &self.frame,
+        );
         self.use_lit_scene_bg = true;
 
         if self.retained {
             return self.count;
         }
+        let n = instances.len().min(self.capacity);
+        if n > 0 {
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
+        }
+        self.count = n as u32;
+        self.count
+    }
+
+    /// Uploads only the per-instance stream for a batch drawn against a [`SharedLitScene`]
+    /// `@group(0)` bind group (skipping per-batch `9,760` B [`MeshUniforms`] uploads).
+    pub(crate) fn upload_instances_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[InstanceData],
+    ) -> u32 {
+        if self.retained {
+            return self.count;
+        }
+        self.ensure_capacity(device, instances.len());
         let n = instances.len().min(self.capacity);
         if n > 0 {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
@@ -1339,38 +1277,87 @@ impl InstancedMeshPass {
         detail_bg: Option<&wgpu::BindGroup>,
         instance_range: Range<u32>,
     ) {
+        let mut state = ActiveMeshDrawState::default();
+        self.draw_detailed_with_state(
+            pass,
+            key,
+            None,
+            material_bg,
+            detail_bg,
+            instance_range,
+            &mut state,
+        );
+    }
+
+    pub(crate) fn draw_detailed_with_state(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        key: MeshPipelineKey,
+        scene_bg_override: Option<&wgpu::BindGroup>,
+        material_bg: Option<&wgpu::BindGroup>,
+        detail_bg: Option<&wgpu::BindGroup>,
+        instance_range: Range<u32>,
+        state: &mut ActiveMeshDrawState,
+    ) {
         let start = instance_range.start.min(self.count);
         let end = instance_range.end.min(self.count);
         if start >= end || self.index_count == 0 {
             return;
         }
-        let scene_bg = if self.use_lit_scene_bg {
-            self.cached_lit_scene_bg
-                .as_ref()
-                .map_or_else(|| self.default_scene_bg(), |(_, bg)| bg)
-        } else {
-            self.default_scene_bg()
-        };
-        let mat_bg = material_bg.unwrap_or_else(|| self.shared.resources().defaults.bind_group());
+        let scene_bg = scene_bg_override.unwrap_or_else(|| {
+            if self.use_lit_scene_bg {
+                self.cached_lit_scene_bg
+                    .as_ref()
+                    .map_or_else(|| self.default_scene_bg(), |(_, bg)| bg)
+            } else {
+                self.default_scene_bg()
+            }
+        });
+        let resources = self.shared.resources();
+        let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
 
-        pass.set_pipeline(self.shared.pipeline(key));
-        pass.set_bind_group(0, scene_bg, &[]);
-        pass.set_bind_group(1, mat_bg, &[]);
-        if key.surface_detail {
-            let resources = self.shared.resources();
-            pass.set_bind_group(
-                2,
-                detail_bg.unwrap_or(resources.no_detail_bind_group()),
-                &[],
-            );
+        if state.pipeline != Some(key) {
+            if state
+                .pipeline
+                .is_none_or(|prev| prev.surface_detail != key.surface_detail)
+            {
+                state.bg0_ptr = 0;
+                state.bg1_ptr = 0;
+                state.bg2_ptr = 0;
+            }
+            pass.set_pipeline(self.shared.pipeline(key));
+            state.pipeline = Some(key);
         }
-        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        let lightmap_uvs = self.lightmap_uv_buf.as_ref();
-        let lightmap_uvs =
-            lightmap_uvs.unwrap_or_else(|| self.shared.resources().no_lightmap_uvs());
-        pass.set_vertex_buffer(2, lightmap_uvs.slice(..));
-        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        let bg0_ptr = std::ptr::from_ref(scene_bg) as usize;
+        if state.bg0_ptr != bg0_ptr {
+            pass.set_bind_group(0, scene_bg, &[]);
+            state.bg0_ptr = bg0_ptr;
+        }
+        let bg1_ptr = std::ptr::from_ref(mat_bg) as usize;
+        if state.bg1_ptr != bg1_ptr {
+            pass.set_bind_group(1, mat_bg, &[]);
+            state.bg1_ptr = bg1_ptr;
+        }
+        if key.surface_detail {
+            let det_bg = detail_bg.unwrap_or_else(|| resources.no_detail_bind_group());
+            let bg2_ptr = std::ptr::from_ref(det_bg) as usize;
+            if state.bg2_ptr != bg2_ptr {
+                pass.set_bind_group(2, det_bg, &[]);
+                state.bg2_ptr = bg2_ptr;
+            }
+        }
+        let batch_ptr = std::ptr::from_ref(self) as usize;
+        if state.batch_ptr != batch_ptr {
+            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            let lightmap_uvs = self
+                .lightmap_uv_buf
+                .as_ref()
+                .unwrap_or_else(|| resources.no_lightmap_uvs());
+            pass.set_vertex_buffer(2, lightmap_uvs.slice(..));
+            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            state.batch_ptr = batch_ptr;
+        }
         pass.draw_indexed(0..self.index_count, 0, start..end);
     }
 
@@ -1416,6 +1403,60 @@ impl InstancedMeshPass {
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
         pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..self.index_count, 0, start..end);
+    }
+
+    /// Tracked shadow draw inside a slot where `@group(0)` is already bound for the active shadow
+    /// pipeline, skipping redundant vertex/index buffer binds across consecutive BVH ranges.
+    pub(crate) fn draw_shadow_tracked(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance_range: Range<u32>,
+        active_batch_ptr: &mut usize,
+    ) {
+        let start = instance_range.start.min(self.count);
+        let end = instance_range.end.min(self.count);
+        if start >= end || self.index_count == 0 {
+            return;
+        }
+        let batch_ptr = std::ptr::from_ref(self) as usize;
+        if *active_batch_ptr != batch_ptr {
+            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            *active_batch_ptr = batch_ptr;
+        }
+        pass.draw_indexed(0..self.index_count, 0, start..end);
+    }
+
+    /// Tracked alpha-cutout shadow draw inside a slot where `@group(0)` is already bound,
+    /// deduplicating `@group(1)` and vertex/index buffer binds across consecutive ranges.
+    pub(crate) fn draw_shadow_cutout_tracked(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        material_bg: Option<&wgpu::BindGroup>,
+        instance_range: Range<u32>,
+        active_batch_ptr: &mut usize,
+        active_mat_ptr: &mut usize,
+    ) {
+        let start = instance_range.start.min(self.count);
+        let end = instance_range.end.min(self.count);
+        if start >= end || self.index_count == 0 {
+            return;
+        }
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.resources().defaults.bind_group());
+        let mat_ptr = std::ptr::from_ref(mat_bg) as usize;
+        if *active_mat_ptr != mat_ptr {
+            pass.set_bind_group(1, mat_bg, &[]);
+            *active_mat_ptr = mat_ptr;
+        }
+        let batch_ptr = std::ptr::from_ref(self) as usize;
+        if *active_batch_ptr != batch_ptr {
+            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            *active_batch_ptr = batch_ptr;
+        }
         pass.draw_indexed(0..self.index_count, 0, start..end);
     }
 }

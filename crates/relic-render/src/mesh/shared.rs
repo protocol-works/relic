@@ -5,10 +5,16 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use bytemuck::Zeroable;
+use relic_core::Camera;
+use wgpu::util::DeviceExt;
+
 use crate::area_light::{LTC_LUT_BINDING, LtcLut};
 use crate::context::{TargetFormats, color_target, uniform_entry};
-use crate::ibl::{DummyIbl, sampled_cube_entry};
-use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, irradiance_volume_entry};
+use crate::ibl::{DummyIbl, IblEnvironment, sampled_cube_entry};
+use crate::irradiance_volume::{
+    IRRADIANCE_VOLUME_BINDING, LitFrameBindings, irradiance_volume_entry,
+};
 use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create_cluster_texture};
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
@@ -20,7 +26,8 @@ use crate::texture::{
 
 use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
 use super::{
-    GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey, VERTEX_ATTRS, wgsl,
+    GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey, MeshUniforms,
+    SceneBindGroupKey, SceneLighting, VERTEX_ATTRS, wgsl,
 };
 
 #[derive(Debug)]
@@ -380,4 +387,202 @@ impl SharedMeshPipelines {
                 })
         })
     }
+}
+
+impl SharedMeshResources {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scene bind group key checks shadow atlas, IBL environment, grab mip chain, clusters, and irradiance volume explicitly"
+    )]
+    pub(crate) fn update_lit_scene_bg<'a>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uniform_buf: &wgpu::Buffer,
+        cached_bg: &'a mut Option<(SceneBindGroupKey, wgpu::BindGroup)>,
+        camera: &Camera,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        frame: &LitFrameBindings,
+    ) -> &'a wgpu::BindGroup {
+        let uniforms = MeshUniforms::from_scene_lighting_with_ibl(
+            camera,
+            scene_lighting,
+            ibl.is_some(),
+            grab_view.is_some(),
+        )
+        .with_frame_bindings(frame);
+        queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let (ibl_sampler, irr_view, pref_view, lut_view) = match ibl {
+            Some(env) => (
+                env.sampler(),
+                env.irradiance_view(),
+                env.prefiltered_view(),
+                env.brdf_lut_view(),
+            ),
+            None => {
+                let dummy_ibl = self.dummy_ibl();
+                (
+                    dummy_ibl.sampler(),
+                    dummy_ibl.irradiance_view(),
+                    dummy_ibl.prefiltered_view(),
+                    dummy_ibl.brdf_lut_view(),
+                )
+            }
+        };
+        let active_grab = grab_view.unwrap_or_else(|| self.dummy_ibl().grab_view());
+        let clusters_view = frame.clusters_view(self);
+        let volume_view = frame.irradiance_view(self);
+        self.flush_fallback_init(queue);
+
+        let cache_hit = cached_bg.as_ref().is_some_and(|(key, _)| {
+            key.matches(
+                shadow_view,
+                shadow_sampler,
+                ibl_sampler,
+                irr_view,
+                pref_view,
+                lut_view,
+                active_grab,
+            ) && key.clusters_view == *clusters_view
+                && key.volume_view == *volume_view
+        });
+        if !cache_hit {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("relic-mesh-lit-scene-bg"),
+                layout: &self.scene_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(shadow_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(ibl_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(irr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(pref_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(lut_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(active_grab),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: LIGHT_CLUSTER_BINDING,
+                        resource: wgpu::BindingResource::TextureView(clusters_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: IRRADIANCE_VOLUME_BINDING,
+                        resource: wgpu::BindingResource::TextureView(volume_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: LTC_LUT_BINDING,
+                        resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
+                    },
+                ],
+            });
+            let key = SceneBindGroupKey {
+                shadow_view: shadow_view.clone(),
+                shadow_sampler: shadow_sampler.clone(),
+                ibl_sampler: ibl_sampler.clone(),
+                irr_view: irr_view.clone(),
+                pref_view: pref_view.clone(),
+                lut_view: lut_view.clone(),
+                grab_view: active_grab.clone(),
+                clusters_view: clusters_view.clone(),
+                volume_view: volume_view.clone(),
+            };
+            *cached_bg = Some((key, bg));
+        }
+        match cached_bg.as_ref() {
+            Some((_, bg)) => bg,
+            None => unreachable!(),
+        }
+    }
+}
+
+/// Renderer-owned `@group(0)` uniform buffer and cached bind group shared across all standard lit
+/// [`super::InstancedMeshPass`] batches in a view.
+#[derive(Debug, Default)]
+pub(crate) struct SharedLitScene {
+    uniform_buf: Option<wgpu::Buffer>,
+    cached_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
+}
+
+impl SharedLitScene {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "uploads shared scene lighting, shadow atlas, IBL environment, grab mip chain, and frame bindings in one place"
+    )]
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resources: &SharedMeshResources,
+        camera: &Camera,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        frame: &LitFrameBindings,
+    ) {
+        let uniform_buf = self.uniform_buf.get_or_insert_with(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-shared-mesh-uniforms"),
+                contents: bytemuck::bytes_of(&MeshUniforms::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        });
+        let _ = resources.update_lit_scene_bg(
+            device,
+            queue,
+            uniform_buf,
+            &mut self.cached_bg,
+            camera,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            frame,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.cached_bg.as_ref().map(|(_, bg)| bg)
+    }
+}
+
+/// Active render-pass state across consecutive [`super::InstancedMeshPass`] draws so redundant
+/// pipeline, bind-group, and vertex/index buffer commands are skipped.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ActiveMeshDrawState {
+    pub(crate) pipeline: Option<MeshPipelineKey>,
+    pub(crate) bg0_ptr: usize,
+    pub(crate) bg1_ptr: usize,
+    pub(crate) bg2_ptr: usize,
+    pub(crate) batch_ptr: usize,
 }

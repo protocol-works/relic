@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3};
 use relic_core::{
-    Aabb, BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
+    BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
     SkinnedMeshEntry, Vertex, transform_aabb,
 };
 
@@ -37,7 +37,7 @@ use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxParams, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
-    GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SceneLighting,
+    GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SharedLitScene,
     SharedMeshPipelines,
 };
 use crate::points::{PointInstance, PointsPass};
@@ -54,11 +54,13 @@ use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
 use pipeline_key::{line_blend, mesh_pipeline_key, shader_pipeline_key};
+use scratch::{
+    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SkinnedItem,
+    SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
+};
 use skin_cache::{SkinCache, SkinUpload};
 use texture_cache::TextureCache;
-use vat_encode::{
-    AssignedVatCaster, DecodedVideoVatCache, VatDraw, VatFrameState, VatItem, push_outline_vat_draw,
-};
+use vat_encode::{DecodedVideoVatCache, VatDraw, VatFrameState, push_outline_vat_draw};
 use water::SceneCapture;
 
 /// Alias for [`Renderer`].
@@ -83,6 +85,12 @@ struct GeoBatch {
     instances: Vec<InstanceData>,
     /// Bevel highlight applied to this batch (box batches only).
     bevel: bool,
+    /// Position of this batch in [`Renderer::batch_order`] during the current view (`usize::MAX`
+    /// while untouched).
+    order: usize,
+    /// Whether this batch binds [`Renderer::shared_lit_scene`] at `@group(0)` instead of its own
+    /// uniform buffer.
+    uses_shared_scene_bg: bool,
     last_used: u64,
 }
 
@@ -162,130 +170,6 @@ enum SortedDraw {
     Sprite(PrimDraw),
 }
 
-/// Per-frame PBR mesh record before instance-buffer assignment.
-#[derive(Clone, Copy, Debug)]
-struct MeshItem {
-    node: NodeId,
-    key: GeoKey,
-    instance: InstanceData,
-    pipeline: MeshPipelineKey,
-    tex: MatTexKey,
-    cutout: Option<(MatTexKey, bool)>,
-    cast_shadow: bool,
-    frustum_culled: bool,
-    world_aabb: Option<Aabb>,
-    outlined: bool,
-}
-
-/// Off-camera opaque PBR shadow caster skipped by camera culling but eligible for shadow slots.
-#[derive(Clone, Copy, Debug)]
-struct OffscreenCaster {
-    key: GeoKey,
-    instance: InstanceData,
-    cutout: Option<(MatTexKey, bool)>,
-    frustum_culled: bool,
-    world_aabb: Option<Aabb>,
-}
-
-/// Per-frame GPU-skinned mesh record before `SkinnedMeshPass` upload.
-#[derive(Clone, Debug)]
-struct SkinnedItem {
-    mesh_id: u64,
-    tri_count: u64,
-    uniforms: SkinnedDrawUniforms,
-    pipeline: MeshPipelineKey,
-    tex: MatTexKey,
-    cast_shadow: bool,
-    frustum_culled: bool,
-    world_aabb: Option<Aabb>,
-    outlined: bool,
-}
-
-/// Per-frame custom-shader mesh record.
-#[derive(Clone, Copy, Debug)]
-struct ShaderItem {
-    key: GeoKey,
-    entry_index: usize,
-    world: Mat4,
-    pipeline: MeshPipelineKey,
-    tex: ShaderTexKey,
-}
-
-#[derive(Clone, Debug)]
-enum TransmissiveKind {
-    Mesh(Box<MeshItem>),
-    /// A draw of instances already in their batch's buffer.
-    Batch(MeshDraw),
-    Vat(Box<VatItem>),
-    Skinned(Box<SkinnedItem>),
-}
-
-/// A refractive transmissive draw awaiting back-to-front sorting in Pass 2.
-#[derive(Clone, Debug)]
-struct TransmissiveItem {
-    depth: f32,
-    order: usize,
-    kind: TransmissiveKind,
-}
-
-#[derive(Clone, Debug)]
-enum SortedKind {
-    Mesh(MeshItem),
-    /// A draw of instances already in their batch's buffer.
-    Batch(MeshDraw),
-    Vat(VatItem),
-    Skinned(Box<SkinnedItem>),
-    Shader(ShaderItem),
-    Sprite(SpriteInstance, Option<u64>, [bool; 3]),
-}
-
-/// A transparent draw awaiting back-to-front sorting.
-#[derive(Clone, Debug)]
-struct SortedItem {
-    depth: f32,
-    order: usize,
-    kind: SortedKind,
-}
-
-/// Accumulates world-space bounds of shadow casters for directional auto-fitting.
-#[derive(Clone, Copy, Debug)]
-struct Bounds {
-    min: Vec3,
-    max: Vec3,
-    any: bool,
-}
-
-impl Default for Bounds {
-    fn default() -> Self {
-        Self {
-            min: Vec3::splat(f32::INFINITY),
-            max: Vec3::splat(f32::NEG_INFINITY),
-            any: false,
-        }
-    }
-}
-
-impl Bounds {
-    fn add_aabb(&mut self, aabb: Aabb) {
-        if aabb.min.is_finite() && aabb.max.is_finite() {
-            let lo = aabb.min.min(aabb.max);
-            let hi = aabb.min.max(aabb.max);
-            self.min = self.min.min(lo);
-            self.max = self.max.max(hi);
-            self.any = true;
-        }
-    }
-
-    fn sphere(&self) -> Option<(Vec3, f32)> {
-        self.any.then(|| {
-            (
-                (self.min + self.max) * 0.5,
-                (self.max - self.min).length() * 0.5,
-            )
-        })
-    }
-}
-
 /// High-level Three.js-style scene renderer.
 ///
 /// Evaluates a [`Scene`]'s transform hierarchy, camera & shadow frustum culling,
@@ -308,8 +192,10 @@ pub struct Renderer {
     ribbon_vertex_capacity: usize,
     camera_binding: CameraBinding,
     mesh_shared: Arc<SharedMeshPipelines>,
+    shared_lit_scene: SharedLitScene,
     batches: HashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
+    scratch: PrepareScratch,
     instanced: instanced::InstancedCache,
     morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
     skinned_meshes: SkinCache,
@@ -399,8 +285,10 @@ impl Renderer {
             ribbon_vertex_capacity,
             camera_binding,
             mesh_shared,
+            shared_lit_scene: SharedLitScene::default(),
             batches: HashMap::new(),
             batch_order: Vec::new(),
+            scratch: PrepareScratch::default(),
             instanced: instanced::InstancedCache::default(),
             morphed_meshes: HashMap::new(),
             skinned_meshes: SkinCache::default(),
@@ -469,7 +357,7 @@ impl Renderer {
         self.hdr_output = hdr_output;
     }
 
-    /// Whether raw linear HDR output mode is enabled on [`SceneLighting`].
+    /// Whether raw linear HDR output mode is enabled on [`crate::SceneLighting`].
     #[inline]
     pub fn hdr_output(&self) -> bool {
         self.hdr_output
@@ -601,24 +489,21 @@ impl Renderer {
         let view_depth = |p: Vec3| (p - eye).dot(forward);
         let camera_frustum = Frustum::from_camera(camera);
 
-        let mut opaque: Vec<MeshItem> = Vec::new();
-        let mut offscreen_casters: Vec<OffscreenCaster> = Vec::new();
-        let mut opaque_skinned: Vec<SkinnedItem> = Vec::new();
-        let mut offscreen_skinned_casters: Vec<SkinnedItem> = Vec::new();
-        let mut opaque_vat: Vec<VatItem> = Vec::new();
-        let mut offscreen_vat_casters: Vec<VatItem> = Vec::new();
-        let mut opaque_shaders: Vec<ShaderItem> = Vec::new();
-        let mut transmissive: Vec<TransmissiveItem> = Vec::new();
-        let mut sorted: Vec<SortedItem> = Vec::new();
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
         let mut caster_bounds = Bounds::default();
         let mut plane_bounds = Bounds::default();
 
         let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
+        let mirror_pass = self.offscreen.is_mirror_pass();
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
             let probe = offscreen::live_probe(scene, entry);
-            if !scene.graph().world_visible(entry.node) || self.offscreen.hides(probe) {
+            if (mirror_pass && !entry.reflect_in_mirrors)
+                || !scene.graph().world_visible(entry.node)
+                || self.offscreen.hides(probe)
+            {
                 continue;
             }
             let world = world_of(entry.node);
@@ -674,13 +559,14 @@ impl Renderer {
                         );
                         (tex, entry.material.double_sided)
                     });
-                    if let Some((morph_gen, ref mesh_arc)) = morphed {
-                        self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame);
+                    let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
+                        self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame)
                     } else {
-                        self.ensure_batch(device, key, &entry.geometry, frame);
-                    }
-                    offscreen_casters.push(OffscreenCaster {
+                        self.ensure_batch(device, key, &entry.geometry, frame)
+                    };
+                    scratch.offscreen_casters.push(OffscreenCaster {
                         key,
+                        batch_order,
                         instance,
                         cutout,
                         frustum_culled: entry.frustum_culled,
@@ -712,13 +598,13 @@ impl Renderer {
                 };
                 self.stats.instances += 1;
                 if shader.is_transparent() {
-                    sorted.push(SortedItem {
+                    scratch.sorted.push(SortedItem {
                         depth: view_depth(center),
-                        order: sorted.len(),
+                        order: scratch.sorted.len(),
                         kind: SortedKind::Shader(item),
                     });
                 } else {
-                    opaque_shaders.push(item);
+                    scratch.shader_items.push(item);
                 }
                 continue;
             }
@@ -747,15 +633,16 @@ impl Renderer {
             let cutout = material
                 .is_alpha_masked()
                 .then_some((tex, material.double_sided));
-            if let Some((morph_gen, ref mesh_arc)) = morphed {
-                self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame);
+            let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
+                self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame)
             } else {
-                self.ensure_batch(device, key, &entry.geometry, frame);
-            }
+                self.ensure_batch(device, key, &entry.geometry, frame)
+            };
             let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
             let item = MeshItem {
                 node: entry.node,
                 key,
+                batch_order,
                 instance,
                 pipeline: mesh_pipeline_key(material),
                 tex,
@@ -766,15 +653,15 @@ impl Renderer {
                 outlined: is_node_outlined(entry.node),
             };
             if material.is_transmissive() {
-                transmissive.push(TransmissiveItem {
+                scratch.transmissive.push(TransmissiveItem {
                     depth: view_depth(center),
-                    order: transmissive.len(),
+                    order: scratch.transmissive.len(),
                     kind: TransmissiveKind::Mesh(Box::new(item)),
                 });
             } else if material.is_transparent() {
-                sorted.push(SortedItem {
+                scratch.sorted.push(SortedItem {
                     depth: view_depth(center),
-                    order: sorted.len(),
+                    order: scratch.sorted.len(),
                     kind: SortedKind::Mesh(item),
                 });
             } else {
@@ -787,13 +674,13 @@ impl Renderer {
                         caster_bounds.add_aabb(wb);
                     }
                 }
-                opaque.push(item);
+                scratch.opaque.push(item);
             }
         }
 
         // 1b. Discrete distance LOD entries routed directly into hardware-instanced batches.
         for lod in scene.lods() {
-            if !scene.graph().world_visible(lod.node) {
+            if (mirror_pass && !lod.reflect_in_mirrors) || !scene.graph().world_visible(lod.node) {
                 continue;
             }
             let world = world_of(lod.node);
@@ -840,9 +727,10 @@ impl Renderer {
                         );
                         (tex, lod.material.double_sided)
                     });
-                    self.ensure_batch(device, key, geometry, frame);
-                    offscreen_casters.push(OffscreenCaster {
+                    let batch_order = self.ensure_batch(device, key, geometry, frame);
+                    scratch.offscreen_casters.push(OffscreenCaster {
                         key,
+                        batch_order,
                         instance,
                         cutout,
                         frustum_culled: lod.frustum_culled,
@@ -872,11 +760,12 @@ impl Renderer {
             let cutout = material
                 .is_alpha_masked()
                 .then_some((tex, material.double_sided));
-            self.ensure_batch(device, key, geometry, frame);
+            let batch_order = self.ensure_batch(device, key, geometry, frame);
             let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
             let item = MeshItem {
                 node: lod.node,
                 key,
+                batch_order,
                 instance,
                 pipeline: mesh_pipeline_key(material),
                 tex,
@@ -887,15 +776,15 @@ impl Renderer {
                 outlined: is_node_outlined(lod.node),
             };
             if material.is_transmissive() {
-                transmissive.push(TransmissiveItem {
+                scratch.transmissive.push(TransmissiveItem {
                     depth: view_depth(center),
-                    order: transmissive.len(),
+                    order: scratch.transmissive.len(),
                     kind: TransmissiveKind::Mesh(Box::new(item)),
                 });
             } else if material.is_transparent() {
-                sorted.push(SortedItem {
+                scratch.sorted.push(SortedItem {
                     depth: view_depth(center),
-                    order: sorted.len(),
+                    order: scratch.sorted.len(),
                     kind: SortedKind::Mesh(item),
                 });
             } else {
@@ -908,13 +797,16 @@ impl Renderer {
                         caster_bounds.add_aabb(wb);
                     }
                 }
-                opaque.push(item);
+                scratch.opaque.push(item);
             }
         }
 
         // 1c. GPU-skinned meshes (with bind-space morph target caching and shadow casting).
         for entry in scene.skinned_meshes() {
-            if !scene.graph().world_visible(entry.node) || entry.base_mesh.is_empty() {
+            if (mirror_pass && !entry.reflect_in_mirrors)
+                || !scene.graph().world_visible(entry.node)
+                || entry.base_mesh.is_empty()
+            {
                 continue;
             }
             let world_aabb = entry.world_aabb(worlds);
@@ -939,7 +831,7 @@ impl Renderer {
                         &entry.material,
                     )
                     .with_receive_shadow(entry.receive_shadow);
-                    offscreen_skinned_casters.push(SkinnedItem {
+                    scratch.offscreen_skinned_casters.push(SkinnedItem {
                         mesh_id,
                         tri_count,
                         uniforms,
@@ -986,9 +878,9 @@ impl Renderer {
                     || world_of(entry.node).w_axis.truncate(),
                     |b| (b.min + b.max) * 0.5,
                 );
-                transmissive.push(TransmissiveItem {
+                scratch.transmissive.push(TransmissiveItem {
                     depth: view_depth(center),
-                    order: transmissive.len(),
+                    order: scratch.transmissive.len(),
                     kind: TransmissiveKind::Skinned(Box::new(item)),
                 });
             } else if entry.material.is_transparent() {
@@ -996,9 +888,9 @@ impl Renderer {
                     || world_of(entry.node).w_axis.truncate(),
                     |b| (b.min + b.max) * 0.5,
                 );
-                sorted.push(SortedItem {
+                scratch.sorted.push(SortedItem {
                     depth: view_depth(center),
-                    order: sorted.len(),
+                    order: scratch.sorted.len(),
                     kind: SortedKind::Skinned(Box::new(item)),
                 });
             } else {
@@ -1007,7 +899,7 @@ impl Renderer {
                 {
                     caster_bounds.add_aabb(wb);
                 }
-                opaque_skinned.push(item);
+                scratch.skinned_items.push(item);
             }
         }
 
@@ -1022,10 +914,10 @@ impl Renderer {
             forward,
             is_node_outlined,
             frame,
-            &mut opaque_vat,
-            &mut offscreen_vat_casters,
-            &mut transmissive,
-            &mut sorted,
+            &mut scratch.opaque_vat,
+            &mut scratch.offscreen_vat_casters,
+            &mut scratch.transmissive,
+            &mut scratch.sorted,
             &mut caster_bounds,
         );
 
@@ -1053,9 +945,9 @@ impl Renderer {
                 self.ensure_prim_bind_group(device, key, true, frame);
             }
             let additive = entry.blend_mode == BlendMode::Additive;
-            sorted.push(SortedItem {
+            scratch.sorted.push(SortedItem {
                 depth: view_depth(pos),
-                order: sorted.len(),
+                order: scratch.sorted.len(),
                 kind: SortedKind::Sprite(
                     instance,
                     tex,
@@ -1148,32 +1040,20 @@ impl Renderer {
             (device, queue),
             (scene, camera),
             (&mut caster_bounds, &mut plane_bounds),
-            (&mut sorted, &mut transmissive),
+            (&mut scratch.sorted, &mut scratch.transmissive),
         );
 
         // 5. Assign instance ranges: opaque batches first (casters first within each batch).
-        let order_of = |key: &GeoKey, order: &[GeoKey]| {
-            order.iter().position(|k| k == key).unwrap_or(usize::MAX)
-        };
-        opaque.sort_by_cached_key(|item| {
+        scratch.opaque.sort_by_key(|item| {
             (
-                order_of(&item.key, &self.batch_order),
+                item.batch_order,
                 !item.cast_shadow,
                 item.pipeline.index(),
                 item.tex,
             )
         });
 
-        struct AssignedCaster {
-            key: GeoKey,
-            inst_idx: u32,
-            cutout: Option<(MatTexKey, bool)>,
-            frustum_culled: bool,
-            world_aabb: Option<Aabb>,
-        }
-        let mut assigned_casters: Vec<AssignedCaster> = Vec::new();
-
-        for item in &opaque {
+        for item in &scratch.opaque {
             let Some(batch) = self.batches.get_mut(&item.key) else {
                 continue;
             };
@@ -1185,8 +1065,9 @@ impl Renderer {
                 Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, item.key, start);
             }
             if item.cast_shadow {
-                assigned_casters.push(AssignedCaster {
+                scratch.assigned_casters.push(AssignedCaster {
                     key: item.key,
+                    batch_order: item.batch_order,
                     inst_idx: start,
                     cutout: item.cutout,
                     frustum_culled: item.frustum_culled,
@@ -1201,22 +1082,21 @@ impl Renderer {
             };
             Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
-        let mut assigned_vat_casters: Vec<AssignedVatCaster> = Vec::new();
-        self.assign_opaque_vat_draws(opaque_vat, &mut assigned_vat_casters);
+        self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 
         // 6a. Back-to-front screen-space refractive transmission sub-phase (Pass 2, before translucent).
-        transmissive.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
-        let mut shader_items = opaque_shaders;
-        self.opaque_shader_count = shader_items.len();
-        let mut skinned_items = opaque_skinned;
-        self.opaque_skinned_count = skinned_items.len();
-        for (idx, item) in skinned_items.iter().enumerate() {
+        scratch
+            .transmissive
+            .sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
+        self.opaque_shader_count = scratch.shader_items.len();
+        self.opaque_skinned_count = scratch.skinned_items.len();
+        for (idx, item) in scratch.skinned_items.iter().enumerate() {
             if item.outlined {
                 Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, idx);
             }
         }
 
-        for item in transmissive {
+        for item in scratch.transmissive.drain(..) {
             match item.kind {
                 TransmissiveKind::Batch(draw) => {
                     self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
@@ -1280,11 +1160,11 @@ impl Renderer {
                     }
                 }
                 TransmissiveKind::Skinned(skinned) => {
-                    let index = skinned_items.len();
+                    let index = scratch.skinned_items.len();
                     if skinned.outlined {
                         Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, index);
                     }
-                    skinned_items.push(*skinned);
+                    scratch.skinned_items.push(*skinned);
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Skinned(last)) if last.end == index => {
                             last.end = index + 1;
@@ -1302,9 +1182,11 @@ impl Renderer {
         self.scene_capture = SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
-        sorted.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
+        scratch
+            .sorted
+            .sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
 
-        for item in sorted {
+        for item in scratch.sorted.drain(..) {
             match item.kind {
                 SortedKind::Batch(draw) => self.sorted_draws.push(SortedDraw::Mesh(draw)),
                 SortedKind::Mesh(mesh) => {
@@ -1366,11 +1248,11 @@ impl Renderer {
                     }
                 }
                 SortedKind::Skinned(skinned) => {
-                    let index = skinned_items.len();
+                    let index = scratch.skinned_items.len();
                     if skinned.outlined {
                         Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, index);
                     }
-                    skinned_items.push(*skinned);
+                    scratch.skinned_items.push(*skinned);
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Skinned(last)) if last.end == index => {
                             last.end = index + 1;
@@ -1381,8 +1263,8 @@ impl Renderer {
                     }
                 }
                 SortedKind::Shader(shader) => {
-                    let index = shader_items.len();
-                    shader_items.push(shader);
+                    let index = scratch.shader_items.len();
+                    scratch.shader_items.push(shader);
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Shader(last)) if last.end == index => {
                             last.end = index + 1;
@@ -1418,14 +1300,21 @@ impl Renderer {
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
         let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-        let (lighting, shadow_frustums, lit) =
-            self.build_lighting(device, queue, scene, camera, fit, target_size);
+        let (lighting, shadow_frustums, lit) = self.build_lighting(
+            device,
+            queue,
+            scene,
+            camera,
+            fit,
+            target_size,
+            std::mem::take(&mut scratch.lights),
+        );
 
         if self.shadow_count > 0 {
             self.shadow_atlas.ensure_atlas(device);
             self.shadow_last_used_frame = frame;
-            offscreen_casters.sort_by_cached_key(|c| order_of(&c.key, &self.batch_order));
-            for off in &offscreen_casters {
+            scratch.offscreen_casters.sort_by_key(|c| c.batch_order);
+            for off in &scratch.offscreen_casters {
                 let any_slot = (0..self.shadow_count).any(|slot| {
                     !off.frustum_culled
                         || off
@@ -1440,8 +1329,9 @@ impl Renderer {
                 };
                 let inst_idx = batch.instances.len() as u32;
                 batch.instances.push(off.instance);
-                assigned_casters.push(AssignedCaster {
+                scratch.assigned_casters.push(AssignedCaster {
                     key: off.key,
+                    batch_order: off.batch_order,
                     inst_idx,
                     cutout: off.cutout,
                     frustum_culled: off.frustum_culled,
@@ -1449,11 +1339,12 @@ impl Renderer {
                 });
             }
 
-            assigned_casters
-                .sort_by_cached_key(|c| (order_of(&c.key, &self.batch_order), c.inst_idx));
+            scratch
+                .assigned_casters
+                .sort_by_key(|c| (c.batch_order, c.inst_idx));
             for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
                 let slot_list = &mut self.shadow_draws[slot];
-                for caster in &assigned_casters {
+                for caster in &scratch.assigned_casters {
                     let visible_in_slot = !caster.frustum_culled
                         || caster
                             .world_aabb
@@ -1480,7 +1371,7 @@ impl Renderer {
 
             // Append off-camera skinned casters after all camera-visible skinned draws so camera
             // passes never draw them, while shadow passes draw any slot they intersect.
-            for off_skin in offscreen_skinned_casters {
+            for off_skin in scratch.offscreen_skinned_casters.drain(..) {
                 let any_slot = (0..self.shadow_count).any(|slot| {
                     !off_skin.frustum_culled
                         || off_skin
@@ -1488,13 +1379,13 @@ impl Renderer {
                             .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
                 });
                 if any_slot {
-                    skinned_items.push(off_skin);
+                    scratch.skinned_items.push(off_skin);
                 }
             }
 
             for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
                 let slot_list = &mut self.skinned_shadow_draws[slot];
-                for (idx, item) in skinned_items.iter().enumerate() {
+                for (idx, item) in scratch.skinned_items.iter().enumerate() {
                     if !item.cast_shadow {
                         continue;
                     }
@@ -1521,8 +1412,8 @@ impl Renderer {
         }
         self.assign_instanced_shadow_draws(scene, &shadow_frustums);
         self.assign_vat_shadow_draws(
-            offscreen_vat_casters,
-            assigned_vat_casters,
+            &mut scratch.offscreen_vat_casters,
+            &mut scratch.assigned_vat_casters,
             &shadow_frustums,
         );
 
@@ -1600,6 +1491,7 @@ impl Renderer {
 
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
+        let mut shared_scene_prepared = false;
         for key in &self.batch_order {
             let Some(batch) = self.batches.get_mut(key) else {
                 continue;
@@ -1607,34 +1499,50 @@ impl Renderer {
             if batch.instances.is_empty() && !batch.pass.is_retained() {
                 continue;
             }
-            let batch_lighting;
             let probe_env = self.offscreen.probe_env(key);
-            let lighting_ref = if batch.bevel {
-                batch_lighting = SceneLighting {
-                    bevel: scene.box_bevel,
-                    ..lighting.clone()
-                };
-                &batch_lighting
-            } else if probe_env.is_some() {
-                batch_lighting = lighting
-                    .clone()
-                    .with_ibl(scene.environment_intensity.max(0.0), 0.0);
-                &batch_lighting
+            let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
+            if !needs_bevel && probe_env.is_none() {
+                if !shared_scene_prepared {
+                    self.shared_lit_scene.prepare(
+                        device,
+                        queue,
+                        self.mesh_shared.resources(),
+                        camera,
+                        &lighting,
+                        shadow_view,
+                        shadow_sampler,
+                        ibl_env,
+                        grab_view,
+                        &lit,
+                    );
+                    shared_scene_prepared = true;
+                }
+                batch.uses_shared_scene_bg = true;
+                batch
+                    .pass
+                    .upload_instances_only(device, queue, &batch.instances);
             } else {
-                &lighting
-            };
-            batch.pass.set_frame_bindings(&lit);
-            batch.pass.upload_lit_ibl(
-                device,
-                queue,
-                camera,
-                lighting_ref,
-                shadow_view,
-                shadow_sampler,
-                probe_env.or(ibl_env),
-                grab_view,
-                &batch.instances,
-            );
+                batch.uses_shared_scene_bg = false;
+                let mut batch_lighting = lighting.clone();
+                if needs_bevel {
+                    batch_lighting.bevel = scene.box_bevel;
+                } else {
+                    batch_lighting =
+                        batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
+                }
+                batch.pass.set_frame_bindings(&lit);
+                batch.pass.upload_lit_ibl(
+                    device,
+                    queue,
+                    camera,
+                    &batch_lighting,
+                    shadow_view,
+                    shadow_sampler,
+                    probe_env.or(ibl_env),
+                    grab_view,
+                    &batch.instances,
+                );
+            }
         }
         if !self.vat_state.instances.is_empty() {
             let shared = Arc::clone(self.mesh_shared.resources());
@@ -1656,8 +1564,9 @@ impl Renderer {
         }
 
         // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
-        if !skinned_items.is_empty() {
-            let skin_calls: Vec<SkinnedDrawCall<'_>> = skinned_items
+        if !scratch.skinned_items.is_empty() {
+            let skin_calls: Vec<SkinnedDrawCall<'_>> = scratch
+                .skinned_items
                 .iter()
                 .map(|item| {
                     let mut call = SkinnedDrawCall::new(item.mesh_id, item.uniforms)
@@ -1705,8 +1614,7 @@ impl Renderer {
         self.upload_prims(device, queue, camera, formats, fog, &lit);
 
         // Custom shader draws (opaque first, then transparent in sorted order).
-        let mut shader_tri_counts: Vec<u64> = Vec::with_capacity(shader_items.len());
-        if !shader_items.is_empty() || self.shader_pass.is_some() {
+        if !scratch.shader_items.is_empty() || self.shader_pass.is_some() {
             let (fog_color, fog_near, fog_far) = match fog {
                 Some(f) => (f.color, f.near, f.far),
                 None => (bg, 0.0, 0.0),
@@ -1714,12 +1622,15 @@ impl Renderer {
             let relic_scene =
                 RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
             let meshes = scene.meshes();
-            let calls: Vec<ShaderDrawCall<'_>> = shader_items
+            let calls: Vec<ShaderDrawCall<'_>> = scratch
+                .shader_items
                 .iter()
                 .filter_map(|item| {
                     let shader = meshes.get(item.entry_index)?.shader.as_ref()?;
                     let (mesh_id, _, mesh) = &self.shader_meshes.get(&item.key)?.value;
-                    shader_tri_counts.push((mesh.indices.len() / 3) as u64);
+                    scratch
+                        .shader_tri_counts
+                        .push((mesh.indices.len() / 3) as u64);
                     let mut textures = [None; 4];
                     for (slot, key) in textures.iter_mut().zip(item.tex) {
                         *slot = self.textures.get(key).map(GpuTexture2D::view);
@@ -1797,14 +1708,22 @@ impl Renderer {
         self.evict_stale();
 
         // 9. Finalize exact RenderStats across shadow + main passes.
-        self.finalize_stats(&lighting, &skinned_items, &shader_tri_counts);
+        self.finalize_stats(
+            &lighting,
+            &scratch.skinned_items,
+            &scratch.shader_tri_counts,
+        );
+        scratch.lights = lighting.lights;
+        self.scratch = scratch;
     }
 
     fn reset_frame_state(&mut self) {
-        for batch in self.batches.values_mut() {
-            batch.instances.clear();
+        for key in self.batch_order.drain(..) {
+            if let Some(batch) = self.batches.get_mut(&key) {
+                batch.instances.clear();
+                batch.order = usize::MAX;
+            }
         }
-        self.batch_order.clear();
         self.motion.begin_view();
         self.lightmaps.begin_view();
         self.surface_details.begin_view();
@@ -1871,7 +1790,7 @@ impl Renderer {
         key: GeoKey,
         geometry: &Geometry,
         frame: u64,
-    ) {
+    ) -> usize {
         let initial_cap = match key {
             GeoKey::Box => self.box_capacity,
             GeoKey::Sphere => self.sphere_capacity,
@@ -1891,13 +1810,17 @@ impl Renderer {
                 mesh,
                 instances: Vec::new(),
                 bevel: key == GeoKey::Box,
+                order: usize::MAX,
+                uses_shared_scene_bg: false,
                 last_used: frame,
             }
         });
         batch.last_used = frame;
-        if !self.batch_order.contains(&key) {
+        if batch.order == usize::MAX {
+            batch.order = self.batch_order.len();
             self.batch_order.push(key);
         }
+        batch.order
     }
 
     fn ensure_morphed_batch(
@@ -1908,16 +1831,17 @@ impl Renderer {
         morphed_mesh: &Arc<MeshData>,
         generation: u64,
         frame: u64,
-    ) {
+    ) -> usize {
         let _ = generation;
         let mesh_shared = &self.mesh_shared;
-        match self.batches.get_mut(&key) {
+        let batch = match self.batches.get_mut(&key) {
             Some(batch) => {
                 if !Arc::ptr_eq(&batch.mesh, morphed_mesh) {
                     batch.pass.update_vertices(device, queue, morphed_mesh);
                     batch.mesh = Arc::clone(morphed_mesh);
                 }
                 batch.last_used = frame;
+                batch
             }
             None => {
                 let pass = InstancedMeshPass::with_shared(
@@ -1926,21 +1850,22 @@ impl Renderer {
                     morphed_mesh,
                     4,
                 );
-                self.batches.insert(
-                    key,
-                    GeoBatch {
-                        pass,
-                        mesh: Arc::clone(morphed_mesh),
-                        instances: Vec::new(),
-                        bevel: false,
-                        last_used: frame,
-                    },
-                );
+                self.batches.entry(key).or_insert(GeoBatch {
+                    pass,
+                    mesh: Arc::clone(morphed_mesh),
+                    instances: Vec::new(),
+                    bevel: false,
+                    order: usize::MAX,
+                    uses_shared_scene_bg: false,
+                    last_used: frame,
+                })
             }
-        }
-        if !self.batch_order.contains(&key) {
+        };
+        if batch.order == usize::MAX {
+            batch.order = self.batch_order.len();
             self.batch_order.push(key);
         }
+        batch.order
     }
 
     fn collect_morphed_skin_verts(
@@ -2270,6 +2195,7 @@ mod offscreen;
 mod pipeline_key;
 mod postfx;
 mod prims;
+mod scratch;
 mod skin_cache;
 mod stats;
 mod taa_signature;
@@ -2314,21 +2240,6 @@ mod tests {
         assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
         assert!(!GeoKey::of(&a).is_persistent());
         assert!(!GeoKey::Morphed(n1).is_persistent());
-    }
-
-    #[test]
-    fn bounds_fit_world_space_boxes_into_a_bounding_sphere() {
-        let mut b = Bounds::default();
-        assert!(b.sphere().is_none());
-        b.add_aabb(transform_aabb(
-            Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0)),
-            Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
-        ));
-        let Some((center, radius)) = b.sphere() else {
-            panic!("bounds should be non-empty");
-        };
-        assert!((center - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
-        assert!((radius - 3.0_f32.sqrt()).abs() < 1e-5);
     }
 
     #[test]

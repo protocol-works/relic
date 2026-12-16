@@ -4,6 +4,7 @@
 use relic_core::{NodeId, Scene};
 
 use super::{LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
+use crate::mesh::ActiveMeshDrawState;
 
 /// Whether `node` or one of its ancestors is marked for the selection outline.
 pub(super) fn is_node_outlined(scene: &Scene, mut node: NodeId) -> bool {
@@ -52,6 +53,8 @@ impl Renderer {
             if !self.shadow_draws[slot].is_empty() {
                 let slot_bg = shadow_pass.slot_bind_group(slot);
                 let mut active_pipe = ActiveShadowPipe::None;
+                let mut active_batch_ptr = 0usize;
+                let mut active_mat_ptr = 0usize;
                 for draw in &self.shadow_draws[slot] {
                     let Some(batch) = self.batches.get(&draw.key) else {
                         continue;
@@ -59,23 +62,31 @@ impl Renderer {
                     if let Some((tex, double_sided)) = draw.cutout {
                         if active_pipe != ActiveShadowPipe::Cutout(double_sided) {
                             shadow_pass.bind_cutout_pipeline(&mut pass, double_sided);
+                            pass.set_bind_group(0, slot_bg, &[]);
                             active_pipe = ActiveShadowPipe::Cutout(double_sided);
+                            active_batch_ptr = 0;
+                            active_mat_ptr = 0;
                         }
                         let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
-                        batch.pass.draw_shadow_cutout(
+                        batch.pass.draw_shadow_cutout_tracked(
                             &mut pass,
-                            slot_bg,
                             mat_bg,
                             draw.range.clone(),
+                            &mut active_batch_ptr,
+                            &mut active_mat_ptr,
                         );
                     } else {
                         if active_pipe != ActiveShadowPipe::DepthOnly {
                             shadow_pass.bind_pipeline(&mut pass);
+                            pass.set_bind_group(0, slot_bg, &[]);
                             active_pipe = ActiveShadowPipe::DepthOnly;
+                            active_batch_ptr = 0;
                         }
-                        batch
-                            .pass
-                            .draw_shadow(&mut pass, slot_bg, draw.range.clone());
+                        batch.pass.draw_shadow_tracked(
+                            &mut pass,
+                            draw.range.clone(),
+                            &mut active_batch_ptr,
+                        );
                     }
                 }
             }
@@ -99,16 +110,30 @@ impl Renderer {
         }
     }
 
-    pub(super) fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, draw: &MeshDraw) {
+    fn draw_mesh_with_state(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw: &MeshDraw,
+        state: &mut ActiveMeshDrawState,
+    ) {
         let Some(batch) = self.batches.get(&draw.key) else {
             return;
         };
+        let scene_bg = batch
+            .uses_shared_scene_bg
+            .then(|| self.shared_lit_scene.bind_group())
+            .flatten();
         let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
         let detail_bg = self.surface_details.bind_group(&draw.tex);
-        let range = draw.range.clone();
-        batch
-            .pass
-            .draw_detailed(pass, draw.pipeline, material_bg, detail_bg, range);
+        batch.pass.draw_detailed_with_state(
+            pass,
+            draw.pipeline,
+            scene_bg,
+            material_bg,
+            detail_bg,
+            draw.range.clone(),
+            state,
+        );
     }
 
     fn draw_lines(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[LineDraw]) {
@@ -124,8 +149,9 @@ impl Renderer {
     }
 
     pub(super) fn draw_opaque_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let mut mesh_state = ActiveMeshDrawState::default();
         for draw in &self.opaque_draws {
-            self.draw_mesh(pass, draw);
+            self.draw_mesh_with_state(pass, draw, &mut mesh_state);
         }
         for draw in &self.vat_state.opaque_draws {
             self.draw_vat(pass, draw);
@@ -152,12 +178,19 @@ impl Renderer {
     pub(super) fn draw_transmissive_and_transparent_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
         // Water covers the opaque scene it shows, and what is transparent blends over it.
         self.offscreen.water.draw(pass);
+        let mut mesh_state = ActiveMeshDrawState::default();
         for draw in &self.transmissive_draws {
             match draw {
-                TransmissiveDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
-                TransmissiveDraw::Vat(vat) => self.draw_vat(pass, vat),
+                TransmissiveDraw::Mesh(mesh) => {
+                    self.draw_mesh_with_state(pass, mesh, &mut mesh_state);
+                }
+                TransmissiveDraw::Vat(vat) => {
+                    mesh_state = ActiveMeshDrawState::default();
+                    self.draw_vat(pass, vat);
+                }
                 TransmissiveDraw::Skinned(range) => {
                     if let Some(skinned_pass) = &self.skinned_pass {
+                        mesh_state = ActiveMeshDrawState::default();
                         skinned_pass.draw_range(pass, range.clone());
                     }
                 }
@@ -166,20 +199,28 @@ impl Renderer {
 
         for draw in &self.sorted_draws {
             match draw {
-                SortedDraw::Mesh(mesh) => self.draw_mesh(pass, mesh),
-                SortedDraw::Vat(vat) => self.draw_vat(pass, vat),
+                SortedDraw::Mesh(mesh) => {
+                    self.draw_mesh_with_state(pass, mesh, &mut mesh_state);
+                }
+                SortedDraw::Vat(vat) => {
+                    mesh_state = ActiveMeshDrawState::default();
+                    self.draw_vat(pass, vat);
+                }
                 SortedDraw::Skinned(range) => {
                     if let Some(skinned_pass) = &self.skinned_pass {
+                        mesh_state = ActiveMeshDrawState::default();
                         skinned_pass.draw_range(pass, range.clone());
                     }
                 }
                 SortedDraw::Shader(range) => {
                     if let Some(shader_pass) = &self.shader_pass {
+                        mesh_state = ActiveMeshDrawState::default();
                         shader_pass.draw_range(pass, range.clone());
                     }
                 }
                 SortedDraw::Sprite(sprite) => {
                     if let Some(sprites) = &self.sprites {
+                        mesh_state = ActiveMeshDrawState::default();
                         let bg = sprite
                             .tex
                             .and_then(|k| self.sprite_bgs.get(&k))

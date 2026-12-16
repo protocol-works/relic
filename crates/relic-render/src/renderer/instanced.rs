@@ -145,6 +145,7 @@ struct Part<'a> {
     cast_shadow: bool,
     receive_shadow: bool,
     frustum_culled: bool,
+    reflect_in_mirrors: bool,
 }
 
 /// The parts of every instanced and batched node of `scene`.
@@ -157,6 +158,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
         cast_shadow: entry.mesh.cast_shadow,
         receive_shadow: entry.mesh.receive_shadow,
         frustum_culled: entry.mesh.frustum_culled,
+        reflect_in_mirrors: entry.mesh.reflect_in_mirrors,
     });
     let batched = scene.batched_meshes().iter().flat_map(|entry| {
         let batch = &entry.mesh;
@@ -169,6 +171,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
                 cast_shadow: batch.cast_shadow,
                 receive_shadow: batch.receive_shadow,
                 frustum_culled: batch.frustum_culled,
+                reflect_in_mirrors: batch.reflect_in_mirrors,
             })
         })
     });
@@ -274,7 +277,11 @@ impl Renderer {
         let worlds = scene.graph().world_matrices_slice();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
 
+        let mirror_pass = self.offscreen.is_mirror_pass();
         for part in parts(scene) {
+            if mirror_pass && !part.reflect_in_mirrors {
+                continue;
+            }
             let mesh = part.instances;
             let count = mesh.count();
             let (key, material) = (part.key, part.material);
@@ -383,11 +390,14 @@ impl Renderer {
                 mesh: base,
                 instances: Vec::new(),
                 bevel: geo == GeoKey::Box,
+                order: usize::MAX,
+                uses_shared_scene_bg: false,
                 last_used: frame,
             }
         });
         batch.last_used = frame;
-        if !self.batch_order.contains(&key) {
+        if batch.order == usize::MAX {
+            batch.order = self.batch_order.len();
             self.batch_order.push(key);
         }
         let reallocated = batch.pass.retain_instances(device, count);

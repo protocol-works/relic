@@ -31,6 +31,7 @@ struct Uniforms {
     size_fog: vec4<f32>,
     fog_color: vec4<f32>,
     normal: vec4<f32>,
+    ripples: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -40,6 +41,7 @@ struct Uniforms {
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
+    @location(1) local_xz: vec2<f32>,
 };
 
 @vertex
@@ -53,6 +55,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertOut {
     let world = u.world * vec4<f32>(corner.x, 0.0, corner.y, 1.0);
     var out: VertOut;
     out.world_pos = world.xyz;
+    out.local_xz = corner;
     out.clip_pos = u.view_proj * world;
     return out;
 }
@@ -61,19 +64,37 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertOut {
 fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let clip = u.mirror_view_proj * vec4<f32>(in.world_pos, 1.0);
     let ndc = clip.xy / max(clip.w, 1e-6);
-    let uv = clamp(
-        vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5),
-        vec2<f32>(0.001),
-        vec2<f32>(0.999),
-    );
+    let to_eye = u.camera_pos_lod.xyz - in.world_pos;
+    let dist = length(to_eye);
+    var surf_normal = u.normal.xyz;
+    var uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let ripple_strength = u.ripples.x;
+    if ripple_strength > 1e-5 {
+        let p = in.local_xz * max(u.ripples.y, 1e-3);
+        let t = u.ripples.z;
+        let ph0 = dot(p, vec2<f32>(1.0, 0.32)) + t * 1.15;
+        let ph1 = dot(p, vec2<f32>(-0.58, 0.86)) - t * 0.92;
+        let ph2 = dot(p, vec2<f32>(0.37, -1.14)) + t * 1.43;
+        let grad = (vec2<f32>(1.0, 0.32) * cos(ph0)
+            + vec2<f32>(-0.58, 0.86) * cos(ph1) * 0.75
+            + vec2<f32>(0.37, -1.14) * cos(ph2) * 0.55) * 0.43;
+        let dist_fade = 1.0 / (1.0 + 0.06 * dist);
+        uv += grad * (ripple_strength * dist_fade);
+        let tx_raw = u.world[0].xyz;
+        let tz_raw = u.world[2].xyz;
+        let tx = select(vec3<f32>(1.0, 0.0, 0.0), normalize(tx_raw), dot(tx_raw, tx_raw) > 1e-8);
+        let tz = select(vec3<f32>(0.0, 0.0, 1.0), normalize(tz_raw), dot(tz_raw, tz_raw) > 1e-8);
+        surf_normal = normalize(
+            surf_normal + (tx * grad.x + tz * grad.y) * (ripple_strength * 3.0 * dist_fade)
+        );
+    }
+    uv = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
     let mirrored = max(
         textureSampleLevel(reflection, reflection_sampler, uv, u.camera_pos_lod.w).rgb,
         vec3<f32>(0.0),
     );
 
-    let to_eye = u.camera_pos_lod.xyz - in.world_pos;
-    let dist = length(to_eye);
-    let ndotv = clamp(dot(u.normal.xyz, to_eye / max(dist, 1e-6)), 0.0, 1.0);
+    let ndotv = clamp(dot(surf_normal, to_eye / max(dist, 1e-6)), 0.0, 1.0);
     let grazing = 1.0 - ndotv;
     let grazing2 = grazing * grazing;
     let f0 = clamp(u.color_reflectivity.w, 0.0, 1.0);
@@ -109,6 +130,8 @@ pub struct ReflectorUniforms {
     pub fog_color: [f32; 4],
     /// Unit world-space normal of the mirror in `xyz`.
     pub normal: [f32; 4],
+    /// `[ripple_strength, ripple_scale, time * ripple_speed, ripple_speed]` (`[0.0, ..]` = flat).
+    pub ripples: [f32; 4],
 }
 
 impl ReflectorUniforms {
@@ -143,7 +166,22 @@ impl ReflectorUniforms {
             size_fog: [entry.size.x, entry.size.y, fog_near, fog_range],
             fog_color: [fog_color[0], fog_color[1], fog_color[2], 0.0],
             normal: [normal.x, normal.y, normal.z, 0.0],
+            ripples: [
+                entry.ripple_strength.max(0.0),
+                entry.ripple_scale.max(1e-3),
+                0.0,
+                entry.ripple_speed,
+            ],
         }
+    }
+
+    /// Evaluates animated ripple phase at `time` seconds (`time * ripple_speed`).
+    #[inline]
+    #[must_use]
+    pub fn with_time(mut self, time: f32) -> Self {
+        let t = if time.is_finite() { time } else { 0.0 };
+        self.ripples[2] = t * self.ripples[3];
+        self
     }
 }
 
@@ -334,13 +372,16 @@ mod tests {
             roughness,
             resolution_scale: 1.0,
             clip_bias: 0.0,
+            ripple_strength: 0.0,
+            ripple_scale: 4.0,
+            ripple_speed: 1.0,
         }
     }
 
     #[test]
     fn uniforms_are_16_byte_aligned_and_pick_a_mip_from_roughness() {
         assert_eq!(std::mem::size_of::<ReflectorUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<ReflectorUniforms>(), 3 * 64 + 5 * 16);
+        assert_eq!(std::mem::size_of::<ReflectorUniforms>(), 3 * 64 + 6 * 16);
 
         let mut scene = Scene::new();
         let node = scene.add_reflector(Reflector::new(4.0, 2.0));

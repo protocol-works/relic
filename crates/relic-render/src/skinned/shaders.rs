@@ -89,10 +89,10 @@ struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
-    @location(2) color_metallic: vec4<f32>,
+    @location(2) @interpolate(flat) color_metallic: vec4<f32>,
     @location(3) uv: vec2<f32>,
-    @location(4) emissive_fog_shadow: vec3<f32>,
-    @location(5) mat_params: vec4<f32>,
+    @location(4) @interpolate(flat) emissive_fog_shadow: vec3<f32>,
+    @location(5) @interpolate(flat) mat_params: vec4<f32>,
     @location(6) lightmap_uv: vec2<f32>,
 };
 
@@ -349,6 +349,11 @@ fn perturb_normal(
     return normalize(t * ts_n.x + b * ts_n.y + geom_n * ts_n.z);
 }
 
+fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> f32 {
+    let kernel_rough2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    return clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.04, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // CRITICAL PORTABILITY: sample all 6 material textures and compute derivatives unconditionally
@@ -381,6 +386,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
+    let unit_world_n = normalize(in.world_normal);
+    let dn1 = dpdx(unit_world_n);
+    let dn2 = dpdy(unit_world_n);
 
     let albedo = in.color_metallic.rgb * albedo_sample.rgb;
     let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
@@ -396,7 +404,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
-        let roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
+        let raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
+        let roughness = specular_aa_roughness(raw_roughness, dn1, dn2);
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
         let receive_shadow = in.emissive_fog_shadow.z >= 0.5;
@@ -404,7 +413,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
         let clearcoat = clamp(skin.physical_params.x, 0.0, 1.0);
-        let cc_rough = clamp(skin.physical_params.y, 0.04, 1.0);
+        let cc_rough = specular_aa_roughness(clamp(skin.physical_params.y, 0.04, 1.0), dn1, dn2);
         let transmission = clamp(skin.physical_params.z, 0.0, 1.0);
         let ior = clamp(skin.physical_params.w, 1.0, 2.5);
         let thickness_slot = skin.extra_params.z;
@@ -413,7 +422,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let sheen_rough = clamp(skin.sheen_params.w, 0.04, 1.0);
 
         let face_sign = select(-1.0, 1.0, front_facing);
-        let geom_n = normalize(in.world_normal) * face_sign;
+        let geom_n = unit_world_n * face_sign;
         let n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
         let v = normalize(u.camera_pos.xyz - in.world_pos);
         let ndotv = max(dot(n, v), 1e-4);

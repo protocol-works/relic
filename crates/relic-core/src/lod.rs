@@ -130,6 +130,9 @@ pub struct Lod {
     pub pickable: bool,
     /// Whether camera frustum culling may skip this object when offscreen (default `true`).
     pub frustum_culled: bool,
+    /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this LOD object
+    /// (default `true`).
+    pub reflect_in_mirrors: bool,
 }
 
 impl Lod {
@@ -145,6 +148,7 @@ impl Lod {
             receive_shadow: true,
             pickable: true,
             frustum_culled: true,
+            reflect_in_mirrors: true,
         }
     }
 
@@ -253,6 +257,14 @@ impl Lod {
         self
     }
 
+    /// Controls whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw this
+    /// object (default `true`).
+    #[must_use]
+    pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
+        self.reflect_in_mirrors = reflect_in_mirrors;
+        self
+    }
+
     /// Selects the highest-index `(level_index, &Geometry)` whose `min_distance <= distance`
     /// (falling back to level `0` when `distance < levels[0].min_distance`, or `None` if empty).
     pub fn select_level_at_distance(&self, distance: f32) -> Option<(usize, &Geometry)> {
@@ -304,6 +316,8 @@ pub struct LodEntry {
     pub pickable: bool,
     /// Whether camera frustum culling applies to this entry.
     pub frustum_culled: bool,
+    /// Whether planar mirror passes draw this entry.
+    pub reflect_in_mirrors: bool,
 }
 
 impl LodEntry {
@@ -318,6 +332,7 @@ impl LodEntry {
             receive_shadow: lod.receive_shadow,
             pickable: lod.pickable,
             frustum_culled: lod.frustum_culled,
+            reflect_in_mirrors: lod.reflect_in_mirrors,
         }
     }
 

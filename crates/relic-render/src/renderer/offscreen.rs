@@ -35,7 +35,10 @@ const MAX_VIEW_DEPTH: u8 = 2;
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ViewPass {
     /// Index of the reflection probe being captured: meshes lit by it are not drawn into it.
-    hide_probe: Option<usize>,
+    pub(super) hide_probe: Option<usize>,
+    /// Whether this view is a planar mirror or water reflection pass, which skips objects with
+    /// `reflect_in_mirrors = false`.
+    pub(super) mirror: bool,
 }
 
 /// A view slot: the identity of the scene's registry ([`Scene::offscreen_views_id`]) and the
@@ -156,6 +159,12 @@ impl OffscreenViews {
             (Some(pass), Some(probe)) => pass.hide_probe == Some(probe.index()),
             _ => false,
         }
+    }
+
+    /// Whether the view currently being prepared is a planar mirror or water reflection pass.
+    #[inline]
+    pub(super) fn is_mirror_pass(&self) -> bool {
+        self.pass.is_some_and(|p| p.mirror)
     }
 
     /// The probe environment that lights the batch `key`, if it is a probed mesh.
@@ -609,6 +618,7 @@ impl Renderer {
                         &mut slot.grab,
                         ViewPass {
                             hide_probe: Some(id.index()),
+                            mirror: false,
                         },
                         None,
                         true,
@@ -707,7 +717,10 @@ impl Renderer {
                 &mirrored,
                 target,
                 &mut slot.grab,
-                ViewPass::default(),
+                ViewPass {
+                    hide_probe: None,
+                    mirror: true,
+                },
                 None,
                 false,
                 |encoder| {
@@ -721,7 +734,8 @@ impl Renderer {
                 Some(pyramid) => (pyramid.view(), pyramid.sampler(), pyramid.mip_count()),
                 None => (slot.target.resolve_view(), mirror_pass.sampler(), 1),
             };
-            let uniforms = ReflectorUniforms::new(entry, world, camera, &mirrored, mips, scene.fog);
+            let uniforms = ReflectorUniforms::new(entry, world, camera, &mirrored, mips, scene.fog)
+                .with_time(scene.time);
             slot.surface
                 .upload(device, queue, &mirror_pass, &uniforms, reflection, sampler);
             self.offscreen.mirror_draws.push(entry.node);

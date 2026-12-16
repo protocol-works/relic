@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Mirror Ripples, Reflection Culling, Specular AA & Cross-Faded CSM Shadows
+
+- `Reflector::with_ripples` and `Reflector::with_ripple_strength` add opt-in animated multi-wave UV
+  and Fresnel-normal ripple distortion driven deterministically by `Scene::time` (`0.0` by default,
+  leaving existing mirrors unchanged).
+- `Mesh`, `Lod`, `InstancedMesh`, `BatchedMesh`, `SkinnedMesh` and `VatMesh` gain
+  `reflect_in_mirrors` (`with_reflect_in_mirrors`, `NodeMut::set_reflect_in_mirrors`, default
+  `true`) so scenes can omit small clutter from planar `Reflector` and `Water` mirror passes while
+  keeping them in main and `RenderTarget` views.
+- `StandardMaterial::with_translucency_amount` sets untinted thin-surface backlit translucency
+  without altering `translucency_color`.
+- Lit fragment shaders apply screen-space geometric normal-variance specular anti-aliasing to
+  base and clearcoat roughness, cross-fade Cascaded Shadow Map boundaries across adjacent cascades,
+  and filter shadow-atlas tiles with a 9-tap IGN-rotated Poisson disk.
+
+### Performance — Shared Scene Uniforms, O(1) Batch Prep & Separable SSAO Blur
+
+- `Renderer` shares one `MeshUniforms` buffer and `@group(0)` bind group across standard lit
+  geometry batches (retaining per-batch overrides only for active box bevels and `CubeCamera`
+  probes), deduplicates pipeline, bind-group, and vertex/index buffer binds across opaque,
+  transparent, and shadow passes, indexes batch order in `O(1)` on `GeoBatch`, and reuses
+  persistent preparation scratch buffers across frames.
+- Per-instance constant varyings on lit instanced, VAT, and skinned pipelines use
+  `@interpolate(flat)`, and `EffectComposer`'s half-resolution SSAO bilateral filter is split from
+  a 25-tap `5 × 5` kernel into a 10-tap (`5 + 5`) separable two-pass blur.
+
 ### Added — Per-Pass GPU Timings
 
 - `Renderer::set_gpu_timings` turns on timestamp queries around every pass the renderer and its

@@ -13,8 +13,8 @@ pub struct InstanceDraw<'a> {
     pub geometry: &'a Geometry,
     /// The shared material.
     pub material: StandardMaterial,
-    /// `[pickable, cast_shadow, receive_shadow, frustum_culled]`.
-    pub flags: [bool; 4],
+    /// `[pickable, cast_shadow, receive_shadow, frustum_culled, reflect_in_mirrors]`.
+    pub flags: [bool; 5],
     /// Changes with every edit to the instance matrices or tints.
     pub version: u64,
 }
@@ -32,6 +32,7 @@ impl InstancedMesh {
             cast_shadow,
             receive_shadow,
             frustum_culled,
+            reflect_in_mirrors,
             geometry,
             // Derived from `geometry`.
             geometry_aabb: _,
@@ -48,7 +49,13 @@ impl InstancedMesh {
         InstanceDraw {
             geometry,
             material: *material,
-            flags: [*pickable, *cast_shadow, *receive_shadow, *frustum_culled],
+            flags: [
+                *pickable,
+                *cast_shadow,
+                *receive_shadow,
+                *frustum_culled,
+                *reflect_in_mirrors,
+            ],
             version: *version,
         }
     }

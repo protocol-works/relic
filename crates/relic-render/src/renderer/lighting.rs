@@ -68,7 +68,9 @@ impl Renderer {
         camera: &Camera,
         fit: Option<(Vec3, f32)>,
         target_size: Option<[u32; 2]>,
+        mut lights_buf: Vec<GpuLight>,
     ) -> (SceneLighting, [Frustum; MAX_SHADOW_MAPS], LitFrameBindings) {
+        lights_buf.clear();
         let (fog_color, fog_near, fog_far) = match scene.fog {
             Some(f) => (f.color, f.near, f.far),
             None => (scene.background, 0.0, 0.0),
@@ -82,7 +84,7 @@ impl Renderer {
             fog_color,
             fog_near,
             fog_far,
-            lights: Vec::with_capacity(MAX_LIGHTS),
+            lights: lights_buf,
             shadow_atlas_size: self.shadow_atlas.size() as f32,
             hdr_output: self.hdr_output,
             ..SceneLighting::default()
@@ -93,7 +95,11 @@ impl Renderer {
                 cfg.rotation_yaw,
             );
         }
-        let mut assignments: Vec<ShadowAssignment> = Vec::new();
+        let mut assignments = [ShadowAssignment {
+            view_proj: Mat4::IDENTITY,
+            bias: 0.0,
+        }; MAX_SHADOW_MAPS];
+        let mut assignment_count = 0usize;
 
         // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
         // zero-intensity lights are skipped so active_lights reflects live contributors.
@@ -110,12 +116,12 @@ impl Renderer {
                 GpuLight::directional(light.direction, light.color, light.intensity);
             if let Some((center, radius)) = fit
                 && Self::casts(light)
-                && assignments.len() < MAX_SHADOW_MAPS
+                && assignment_count < MAX_SHADOW_MAPS
             {
-                let avail = MAX_SHADOW_MAPS - assignments.len();
+                let avail = MAX_SHADOW_MAPS - assignment_count;
                 let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
                 let k = requested_csm.min(avail);
-                let first_slot = assignments.len();
+                let first_slot = assignment_count;
                 if light.csm_cascades > 1 && k > 1 {
                     let (matrices, splits) = csm_directional_matrices(
                         light.direction,
@@ -126,10 +132,11 @@ impl Renderer {
                     );
                     lighting = lighting.with_csm_splits(splits);
                     for vp in matrices {
-                        assignments.push(ShadowAssignment {
+                        assignments[assignment_count] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
-                        });
+                        };
+                        assignment_count += 1;
                     }
                     gpu_light = gpu_light.with_csm_shadow_slots(first_slot, k);
                 } else {
@@ -138,10 +145,11 @@ impl Renderer {
                     } else {
                         radius.max(MIN_SHADOW_RADIUS)
                     };
-                    assignments.push(ShadowAssignment {
+                    assignments[assignment_count] = ShadowAssignment {
                         view_proj: directional_shadow_matrix(light.direction, center, radius),
                         bias: light.shadow_bias,
-                    });
+                    };
+                    assignment_count += 1;
                     gpu_light = gpu_light.with_shadow_slot(first_slot);
                 }
             }
@@ -163,9 +171,9 @@ impl Renderer {
                 light.inner_angle,
                 light.outer_angle,
             );
-            if fit.is_some() && light.cast_shadow && assignments.len() < MAX_SHADOW_MAPS {
-                let slot = assignments.len();
-                assignments.push(ShadowAssignment {
+            if fit.is_some() && light.cast_shadow && assignment_count < MAX_SHADOW_MAPS {
+                let slot = assignment_count;
+                assignments[assignment_count] = ShadowAssignment {
                     view_proj: spot_shadow_matrix(
                         light.position,
                         light.direction,
@@ -174,7 +182,8 @@ impl Renderer {
                         light.range.max(1.0),
                     ),
                     bias: light.shadow_bias,
-                });
+                };
+                assignment_count += 1;
                 gpu_light = gpu_light.with_shadow_slot(slot);
             }
             lighting.lights.push(gpu_light);
@@ -217,18 +226,19 @@ impl Renderer {
                 }
                 let mut gpu_light =
                     GpuLight::point(light.position, light.color, light.intensity, light.range);
-                if want_shadow && fit.is_some() && assignments.len() + 6 <= MAX_SHADOW_MAPS {
-                    let first_slot = assignments.len();
+                if want_shadow && fit.is_some() && assignment_count + 6 <= MAX_SHADOW_MAPS {
+                    let first_slot = assignment_count;
                     let far = if light.range > 0.0 {
                         light.range.max(1.0)
                     } else {
                         32.0
                     };
                     for vp in point_light_shadow_matrices(light.position, 0.12, far) {
-                        assignments.push(ShadowAssignment {
+                        assignments[assignment_count] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
-                        });
+                        };
+                        assignment_count += 1;
                     }
                     gpu_light = gpu_light.with_point_shadow_slots(first_slot);
                 }
@@ -249,12 +259,12 @@ impl Renderer {
         }
 
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
-        let count = assignments.len();
+        let count = assignment_count;
         if count > 0 {
             let shadow_pass = self
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));
-            for (slot, a) in assignments.iter().enumerate() {
+            for (slot, a) in assignments[..count].iter().enumerate() {
                 lighting.shadows[slot] =
                     self.shadow_atlas
                         .slot_descriptor(slot, count, a.view_proj, a.bias);

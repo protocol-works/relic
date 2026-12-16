@@ -52,6 +52,7 @@ impl MeshEntry {
             cast_shadow,
             receive_shadow,
             frustum_culled,
+            reflect_in_mirrors,
             env_probe,
             lightmap,
             // Derived from `morph_targets`.
@@ -64,13 +65,19 @@ impl MeshEntry {
             && Arc::ptr_eq(morph_targets, &other.morph_targets)
             && *morph_weights == other.morph_weights
             && *morph_generation == other.morph_generation
-            && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
-                == [
-                    other.pickable,
-                    other.cast_shadow,
-                    other.receive_shadow,
-                    other.frustum_culled,
-                ]
+            && [
+                *pickable,
+                *cast_shadow,
+                *receive_shadow,
+                *frustum_culled,
+                *reflect_in_mirrors,
+            ] == [
+                other.pickable,
+                other.cast_shadow,
+                other.receive_shadow,
+                other.frustum_culled,
+                other.reflect_in_mirrors,
+            ]
             && *env_probe == other.env_probe
             && *lightmap == other.lightmap
     }
@@ -94,6 +101,7 @@ impl SkinnedMeshEntry {
             receive_shadow,
             pickable,
             frustum_culled,
+            reflect_in_mirrors,
             lightmap,
             // Derived from the mesh, skin and morph targets.
             base_local_aabb: _,
@@ -109,13 +117,19 @@ impl SkinnedMeshEntry {
             && *morph_generation == other.morph_generation
             && *skeleton == other.skeleton
             && *material == other.material
-            && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
-                == [
-                    other.pickable,
-                    other.cast_shadow,
-                    other.receive_shadow,
-                    other.frustum_culled,
-                ]
+            && [
+                *pickable,
+                *cast_shadow,
+                *receive_shadow,
+                *frustum_culled,
+                *reflect_in_mirrors,
+            ] == [
+                other.pickable,
+                other.cast_shadow,
+                other.receive_shadow,
+                other.frustum_culled,
+                other.reflect_in_mirrors,
+            ]
             && *lightmap == other.lightmap
     }
 }
@@ -178,6 +192,7 @@ impl VatMeshEntry {
             cast_shadow,
             receive_shadow,
             frustum_culled,
+            reflect_in_mirrors,
             outlined,
             lightmap,
             lightmap_uvs,
@@ -192,6 +207,7 @@ impl VatMeshEntry {
                 *cast_shadow,
                 *receive_shadow,
                 *frustum_culled,
+                *reflect_in_mirrors,
                 *outlined,
             ] == [
                 other.double_sided,
@@ -199,6 +215,7 @@ impl VatMeshEntry {
                 other.cast_shadow,
                 other.receive_shadow,
                 other.frustum_culled,
+                other.reflect_in_mirrors,
                 other.outlined,
             ]
             && *lightmap == other.lightmap
@@ -231,6 +248,7 @@ impl LodEntry {
             receive_shadow,
             pickable,
             frustum_culled,
+            reflect_in_mirrors,
         } = self;
         *node == other.node
             && levels.len() == other.levels.len()
@@ -240,13 +258,19 @@ impl LodEntry {
                 .all(|(a, b)| a.draws_like(b))
             && *material == other.material
             && same(*hysteresis, other.hysteresis)
-            && [*pickable, *cast_shadow, *receive_shadow, *frustum_culled]
-                == [
-                    other.pickable,
-                    other.cast_shadow,
-                    other.receive_shadow,
-                    other.frustum_culled,
-                ]
+            && [
+                *pickable,
+                *cast_shadow,
+                *receive_shadow,
+                *frustum_culled,
+                *reflect_in_mirrors,
+            ] == [
+                other.pickable,
+                other.cast_shadow,
+                other.receive_shadow,
+                other.frustum_culled,
+                other.reflect_in_mirrors,
+            ]
     }
 }
 
@@ -330,6 +354,7 @@ impl MeshEntry {
             cast_shadow,
             receive_shadow,
             frustum_culled,
+            reflect_in_mirrors,
             env_probe,
             lightmap,
             morph_max_deltas,
@@ -345,6 +370,7 @@ impl MeshEntry {
         *cast_shadow = other.cast_shadow;
         *receive_shadow = other.receive_shadow;
         *frustum_culled = other.frustum_culled;
+        *reflect_in_mirrors = other.reflect_in_mirrors;
         *env_probe = other.env_probe;
         lightmap.clone_from(&other.lightmap);
         morph_max_deltas.clone_from(&other.morph_max_deltas);
@@ -369,6 +395,7 @@ impl SkinnedMeshEntry {
             receive_shadow,
             pickable,
             frustum_culled,
+            reflect_in_mirrors,
             lightmap,
             base_local_aabb,
             joint_local_aabbs,
@@ -392,6 +419,7 @@ impl SkinnedMeshEntry {
         *receive_shadow = other.receive_shadow;
         *pickable = other.pickable;
         *frustum_culled = other.frustum_culled;
+        *reflect_in_mirrors = other.reflect_in_mirrors;
         lightmap.clone_from(&other.lightmap);
         *base_local_aabb = other.base_local_aabb;
         joint_local_aabbs.clone_from(&other.joint_local_aabbs);
