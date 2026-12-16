@@ -3,6 +3,7 @@
 //! [`bounding_sphere_of_aabb`]).
 
 use glam::{BVec4A, Mat4, Vec3, Vec4};
+use pulp::{Arch, Simd, WithSimd};
 
 use crate::camera::Camera;
 use crate::raycast::Aabb;
@@ -160,6 +161,120 @@ impl Frustum {
             (mask & 4) != 0,
             (mask & 8) != 0,
         ]
+    }
+
+    /// Conservative variable-width SIMD sphere–frustum batch test using runtime-dispatched
+    /// [`pulp::Arch`] (8-wide AVX2 / 16-wide AVX-512 on `x86_64`, 4-wide NEON on `aarch64`,
+    /// 4-wide SIMD on `wasm32`, scalar fallback otherwise).
+    ///
+    /// Tests `n = cx.len().min(cy.len()).min(cz.len()).min(r.len()).min(out_visible.len())`
+    /// spheres against all 6 frustum planes and writes visibility flags into `out_visible[..n]`.
+    pub fn intersects_spheres_batch(
+        &self,
+        cx: &[f32],
+        cy: &[f32],
+        cz: &[f32],
+        r: &[f32],
+        out_visible: &mut [bool],
+    ) {
+        struct SpheresBatch<'a> {
+            frustum: &'a Frustum,
+            cx: &'a [f32],
+            cy: &'a [f32],
+            cz: &'a [f32],
+            r: &'a [f32],
+            out_visible: &'a mut [bool],
+        }
+
+        impl WithSimd for SpheresBatch<'_> {
+            type Output = ();
+
+            #[inline(always)]
+            fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+                let n = self
+                    .cx
+                    .len()
+                    .min(self.cy.len())
+                    .min(self.cz.len())
+                    .min(self.r.len())
+                    .min(self.out_visible.len());
+                if n == 0 {
+                    return;
+                }
+
+                let (cx_v, cx_rem) = S::as_simd_f32s(&self.cx[..n]);
+                let (cy_v, cy_rem) = S::as_simd_f32s(&self.cy[..n]);
+                let (cz_v, cz_rem) = S::as_simd_f32s(&self.cz[..n]);
+                let (r_v, r_rem) = S::as_simd_f32s(&self.r[..n]);
+                let lane_width = core::mem::size_of::<S::f32s>() / core::mem::size_of::<f32>();
+
+                let planes = self.frustum.planes.map(|p| {
+                    (
+                        simd.splat_f32s(p.normal.x),
+                        simd.splat_f32s(p.normal.y),
+                        simd.splat_f32s(p.normal.z),
+                        simd.splat_f32s(p.d),
+                    )
+                });
+                let zero = simd.splat_f32s(0.0);
+                let one_u32 = simd.splat_u32s(1);
+                let zero_u32 = simd.splat_u32s(0);
+                let mut vis_buf = [0_u32; 16];
+
+                for i in 0..cx_v.len() {
+                    let x = cx_v[i];
+                    let y = cy_v[i];
+                    let z = cz_v[i];
+                    let rad = r_v[i];
+                    let r_clamped = simd.select_f32s(simd.greater_than_f32s(rad, zero), rad, zero);
+                    let neg_r = simd.neg_f32s(r_clamped);
+
+                    let (nx0, ny0, nz0, d0) = planes[0];
+                    let dist0 = simd.mul_add_f32s(
+                        nz0,
+                        z,
+                        simd.mul_add_f32s(ny0, y, simd.mul_add_f32s(nx0, x, d0)),
+                    );
+                    let mut inside = simd.greater_than_or_equal_f32s(dist0, neg_r);
+
+                    for &(nx, ny, nz, d) in &planes[1..] {
+                        let dist = simd.mul_add_f32s(
+                            nz,
+                            z,
+                            simd.mul_add_f32s(ny, y, simd.mul_add_f32s(nx, x, d)),
+                        );
+                        inside =
+                            simd.and_m32s(inside, simd.greater_than_or_equal_f32s(dist, neg_r));
+                    }
+
+                    let vis_u32 = simd.select_u32s(inside, one_u32, zero_u32);
+                    let (buf_v, _) = S::as_mut_simd_u32s(&mut vis_buf[..lane_width]);
+                    buf_v[0] = vis_u32;
+
+                    let base = i * lane_width;
+                    let dst = &mut self.out_visible[base..base + lane_width];
+                    for lane in 0..lane_width {
+                        dst[lane] = vis_buf[lane] != 0;
+                    }
+                }
+
+                let tail_base = cx_v.len() * lane_width;
+                for k in 0..cx_rem.len() {
+                    self.out_visible[tail_base + k] = self
+                        .frustum
+                        .intersects_sphere(Vec3::new(cx_rem[k], cy_rem[k], cz_rem[k]), r_rem[k]);
+                }
+            }
+        }
+
+        Arch::new().dispatch(SpheresBatch {
+            frustum: self,
+            cx,
+            cy,
+            cz,
+            r,
+            out_visible,
+        });
     }
 
     /// Conservative 4-wide SoA world-space [`Aabb`]–frustum test returning a 4-bit visibility mask
@@ -632,6 +747,52 @@ mod tests {
                 ),
             );
             assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn intersects_spheres_batch_matches_scalar_across_lengths_and_edge_cases() {
+        let cam = PerspectiveCamera::new(std::f32::consts::FRAC_PI_2, 1.5, 0.5, 50.0)
+            .look_at(Vec3::new(1.0, 2.0, 3.0), Vec3::new(-2.0, 0.5, -10.0))
+            .into_camera();
+        let frustum = Frustum::from_camera(&cam);
+
+        for len in [0_usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 67] {
+            let mut cx = Vec::with_capacity(len);
+            let mut cy = Vec::with_capacity(len);
+            let mut cz = Vec::with_capacity(len);
+            let mut r = Vec::with_capacity(len);
+            let mut expected = Vec::with_capacity(len);
+
+            for i in 0..len {
+                let (c, rad) = match i {
+                    0 => (Vec3::new(-1.0, 1.0, -5.0), 0.5),
+                    1 => (Vec3::new(1000.0, 0.0, 0.0), 1.0),
+                    2 => (Vec3::new(f32::NAN, 0.0, -5.0), 1.0),
+                    3 => (Vec3::new(-1.0, 1.0, -5.0), -2.0),
+                    4 => (Vec3::new(-1.0, 1.0, -5.0), f32::NAN),
+                    _ => {
+                        let f = i as f32;
+                        (
+                            Vec3::new(
+                                (f * 13.37).sin() * 35.0,
+                                (f * 7.19).cos() * 25.0,
+                                (f * 3.73).sin() * 60.0 - 10.0,
+                            ),
+                            ((i % 9) as f32 - 1.0) * 0.6,
+                        )
+                    }
+                };
+                cx.push(c.x);
+                cy.push(c.y);
+                cz.push(c.z);
+                r.push(rad);
+                expected.push(frustum.intersects_sphere(c, rad));
+            }
+
+            let mut got = vec![false; len];
+            frustum.intersects_spheres_batch(&cx, &cy, &cz, &r, &mut got);
+            assert_eq!(got, expected, "mismatch for batch len={len}");
         }
     }
 }

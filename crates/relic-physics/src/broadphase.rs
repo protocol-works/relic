@@ -1,7 +1,7 @@
 //! Deterministic sweep-and-prune broadphase: which pairs of bodies are close enough to hand to the
 //! narrowphase in [`crate::collide`].
 
-use glam::Vec4;
+use pulp::{Arch, Simd, WithSimd};
 use relic_core::Aabb;
 
 use crate::body::{BodyType, RigidBodyId};
@@ -18,7 +18,7 @@ pub(crate) struct BroadphaseProxy {
     pub(crate) aabb: Aabb,
 }
 
-/// Reusable Structure-of-Arrays AABB scratch buffers for 4-wide SIMD sweep-and-prune.
+/// Reusable Structure-of-Arrays AABB scratch buffers for variable-width SIMD sweep-and-prune.
 #[derive(Default)]
 pub(crate) struct BroadphaseSoa {
     min_x: Vec<f32>,
@@ -31,8 +31,9 @@ pub(crate) struct BroadphaseSoa {
 /// Deterministic `+X` sweep-and-prune broadphase returning canonical `(min_id, max_id)` candidate
 /// pairs sorted in lexicographical [`RigidBodyId`] order.
 ///
-/// Uses 4-wide SoA `Vec4` overlap checks over sorted proxy bounds with zero steady-state
-/// allocations. Skips non-dynamic pairs (`Static–Static`, `Static–Kinematic`,
+/// Uses runtime-dispatched [`pulp::Arch`] SoA SIMD overlap checks (8-wide AVX2 / 16-wide AVX-512
+/// on `x86_64`, 4-wide NEON on `aarch64`, 4-wide SIMD on `wasm32`) over sorted proxy bounds with
+/// zero steady-state allocations. Skips non-dynamic pairs (`Static–Static`, `Static–Kinematic`,
 /// `Kinematic–Kinematic`) as well as `Sleeping–Sleeping` and `Sleeping–Static` pairs.
 pub(crate) fn sweep_and_prune(
     proxies: &mut [BroadphaseProxy],
@@ -71,86 +72,123 @@ pub(crate) fn sweep_and_prune(
         soa.max_z.push(p.aabb.max.z);
     }
 
-    let min_x_s = soa.min_x.as_slice();
-    let min_y_s = soa.min_y.as_slice();
-    let max_y_s = soa.max_y.as_slice();
-    let min_z_s = soa.min_z.as_slice();
-    let max_z_s = soa.max_z.as_slice();
+    struct SweepDispatch<'a> {
+        proxies: &'a [BroadphaseProxy],
+        min_x: &'a [f32],
+        min_y: &'a [f32],
+        max_y: &'a [f32],
+        min_z: &'a [f32],
+        max_z: &'a [f32],
+        out_pairs: &'a mut Vec<(RigidBodyId, RigidBodyId)>,
+    }
 
-    for i in 0..n {
-        let a = proxies[i];
-        let max_x = a.aabb.max.x;
-        let a_max_x = Vec4::splat(max_x);
-        let a_min_y = Vec4::splat(a.aabb.min.y);
-        let a_max_y = Vec4::splat(a.aabb.max.y);
-        let a_min_z = Vec4::splat(a.aabb.min.z);
-        let a_max_z = Vec4::splat(a.aabb.max.z);
+    impl WithSimd for SweepDispatch<'_> {
+        type Output = ();
 
-        let mut j = i + 1;
-        let mut hit_x_end = false;
-        while j + 4 <= n {
-            let b_min_x = Vec4::from_slice(&min_x_s[j..j + 4]);
-            let x_ok = b_min_x.cmple(a_max_x);
-            let x_mask = x_ok.bitmask();
-            if x_mask == 0 {
-                hit_x_end = true;
-                break;
-            }
-            let b_min_y = Vec4::from_slice(&min_y_s[j..j + 4]);
-            let b_max_y = Vec4::from_slice(&max_y_s[j..j + 4]);
-            let b_min_z = Vec4::from_slice(&min_z_s[j..j + 4]);
-            let b_max_z = Vec4::from_slice(&max_z_s[j..j + 4]);
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+            let n = self.proxies.len();
+            let lane_width = core::mem::size_of::<S::f32s>() / core::mem::size_of::<f32>();
+            let one_u32 = simd.splat_u32s(1);
+            let zero_u32 = simd.splat_u32s(0);
+            let mut hit_buf = [0_u32; 16];
 
-            let hit = x_ok
-                & a_min_y.cmple(b_max_y)
-                & a_max_y.cmpge(b_min_y)
-                & a_min_z.cmple(b_max_z)
-                & a_max_z.cmpge(b_min_z);
-            let mut mask = hit.bitmask();
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let b = proxies[j + lane];
-                if should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping) {
-                    let pair = if a.id < b.id {
-                        (a.id, b.id)
-                    } else {
-                        (b.id, a.id)
-                    };
-                    out_pairs.push(pair);
-                }
-            }
-            if x_mask != 0b1111 {
-                hit_x_end = true;
-                break;
-            }
-            j += 4;
-        }
+            for i in 0..n {
+                let a = self.proxies[i];
+                let max_x = a.aabb.max.x;
+                let a_max_x = simd.splat_f32s(max_x);
+                let a_min_y = simd.splat_f32s(a.aabb.min.y);
+                let a_max_y = simd.splat_f32s(a.aabb.max.y);
+                let a_min_z = simd.splat_f32s(a.aabb.min.z);
+                let a_max_z = simd.splat_f32s(a.aabb.max.z);
 
-        if !hit_x_end {
-            for b in &proxies[j..n] {
-                if b.aabb.min.x > max_x {
-                    break;
+                let tail_start = i + 1;
+                let (min_x_v, _) = S::as_simd_f32s(&self.min_x[tail_start..n]);
+                let (min_y_v, _) = S::as_simd_f32s(&self.min_y[tail_start..n]);
+                let (max_y_v, _) = S::as_simd_f32s(&self.max_y[tail_start..n]);
+                let (min_z_v, _) = S::as_simd_f32s(&self.min_z[tail_start..n]);
+                let (max_z_v, _) = S::as_simd_f32s(&self.max_z[tail_start..n]);
+
+                let mut hit_x_end = false;
+                for c in 0..min_x_v.len() {
+                    let j = tail_start + c * lane_width;
+                    if self.min_x[j] > max_x {
+                        hit_x_end = true;
+                        break;
+                    }
+                    let x_ok = simd.less_than_or_equal_f32s(min_x_v[c], a_max_x);
+                    let y_ok = simd.and_m32s(
+                        simd.less_than_or_equal_f32s(a_min_y, max_y_v[c]),
+                        simd.greater_than_or_equal_f32s(a_max_y, min_y_v[c]),
+                    );
+                    let z_ok = simd.and_m32s(
+                        simd.less_than_or_equal_f32s(a_min_z, max_z_v[c]),
+                        simd.greater_than_or_equal_f32s(a_max_z, min_z_v[c]),
+                    );
+                    let hit = simd.and_m32s(x_ok, simd.and_m32s(y_ok, z_ok));
+
+                    let hit_u32 = simd.select_u32s(hit, one_u32, zero_u32);
+                    let (buf_v, _) = S::as_mut_simd_u32s(&mut hit_buf[..lane_width]);
+                    buf_v[0] = hit_u32;
+
+                    for (lane, &is_hit) in hit_buf.iter().enumerate().take(lane_width) {
+                        if is_hit != 0 {
+                            let b = self.proxies[j + lane];
+                            if should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping)
+                            {
+                                let pair = if a.id < b.id {
+                                    (a.id, b.id)
+                                } else {
+                                    (b.id, a.id)
+                                };
+                                self.out_pairs.push(pair);
+                            }
+                        }
+                    }
+
+                    if self.min_x[j + lane_width - 1] > max_x {
+                        hit_x_end = true;
+                        break;
+                    }
                 }
-                let overlaps_yz = (a.aabb.min.y <= b.aabb.max.y)
-                    & (a.aabb.max.y >= b.aabb.min.y)
-                    & (a.aabb.min.z <= b.aabb.max.z)
-                    & (a.aabb.max.z >= b.aabb.min.z);
-                if !overlaps_yz {
-                    continue;
+
+                if !hit_x_end {
+                    let rem_start = tail_start + min_x_v.len() * lane_width;
+                    for b in &self.proxies[rem_start..n] {
+                        if b.aabb.min.x > max_x {
+                            break;
+                        }
+                        let overlaps_yz = (a.aabb.min.y <= b.aabb.max.y)
+                            & (a.aabb.max.y >= b.aabb.min.y)
+                            & (a.aabb.min.z <= b.aabb.max.z)
+                            & (a.aabb.max.z >= b.aabb.min.z);
+                        if !overlaps_yz {
+                            continue;
+                        }
+                        if !should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping) {
+                            continue;
+                        }
+                        let pair = if a.id < b.id {
+                            (a.id, b.id)
+                        } else {
+                            (b.id, a.id)
+                        };
+                        self.out_pairs.push(pair);
+                    }
                 }
-                if !should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping) {
-                    continue;
-                }
-                let pair = if a.id < b.id {
-                    (a.id, b.id)
-                } else {
-                    (b.id, a.id)
-                };
-                out_pairs.push(pair);
             }
         }
     }
+
+    Arch::new().dispatch(SweepDispatch {
+        proxies,
+        min_x: soa.min_x.as_slice(),
+        min_y: soa.min_y.as_slice(),
+        max_y: soa.max_y.as_slice(),
+        min_z: soa.min_z.as_slice(),
+        max_z: soa.max_z.as_slice(),
+        out_pairs,
+    });
 
     // Live bodies have unique slot indices, so ordering by the packed index pair is the same as
     // ordering by the full ids, with one integer comparison instead of four.
