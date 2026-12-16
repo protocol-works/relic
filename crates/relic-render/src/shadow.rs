@@ -660,12 +660,21 @@ struct CutoutVertIn {
 struct CutoutVertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) opacity_cutoff: vec2<f32>,
+    @location(1) @interpolate(flat) opacity_cutoff: vec2<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let t = 2.0 * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
+}
+
+fn unpack_alpha_cutoff(packed: f32) -> vec2<f32> {
+    if packed >= 0.0 {
+        return vec2<f32>(packed, 0.0);
+    }
+    let raw = -packed;
+    let q = floor((raw - 1e-5) * 0.5);
+    return vec2<f32>(clamp(raw - q * 2.0, 0.0, 1.0), q * (1.0 / 512.0));
 }
 
 @vertex
@@ -681,8 +690,15 @@ fn vs_cutout(v: CutoutVertIn) -> CutoutVertOut {
 
 @fragment
 fn fs_cutout(in: CutoutVertOut) {
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
     let a = textureSample(albedo_tex, mat_sampler, in.uv).a * clamp(in.opacity_cutoff.x, 0.0, 1.0);
-    if in.opacity_cutoff.y > 0.0 && a < in.opacity_cutoff.y {
+    let cp = unpack_alpha_cutoff(in.opacity_cutoff.y);
+    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
+    let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
+    let kept = a * (1.0 + cp.y * mip);
+    if cp.x > 0.0 && kept < cp.x {
         discard;
     }
 }

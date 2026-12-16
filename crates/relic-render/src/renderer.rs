@@ -34,7 +34,7 @@ use relic_core::{
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
-use crate::ibl::{IblCache, SkyboxParams, SkyboxPass, TransmissionGrabChain};
+use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
     GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SharedLitScene,
@@ -50,6 +50,7 @@ use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 use crate::vat::VatMeshPass;
+use atmosphere::{ActiveBackdrop, AtmosphereState, BackdropView, prepare_backdrop_and_ibl};
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
@@ -222,7 +223,8 @@ pub struct Renderer {
     skinned_shadow_draws: [Vec<Range<usize>>; MAX_SHADOW_MAPS],
     ibl_cache: OnceLock<IblCache>,
     skybox: Option<SkyboxPass>,
-    skybox_active: bool,
+    atmosphere: AtmosphereState,
+    backdrop: ActiveBackdrop,
     transmission_grab: Option<TransmissionGrabChain>,
     transmission_last_used_frame: u64,
     scene_capture: SceneCapture,
@@ -315,7 +317,8 @@ impl Renderer {
             skinned_shadow_draws: std::array::from_fn(|_| Vec::new()),
             ibl_cache: OnceLock::new(),
             skybox: None,
-            skybox_active: false,
+            atmosphere: AtmosphereState::default(),
+            backdrop: ActiveBackdrop::None,
             transmission_grab: None,
             transmission_last_used_frame: 0,
             scene_capture: SceneCapture::None,
@@ -424,6 +427,7 @@ impl Renderer {
         if let Some(skybox) = &mut self.skybox {
             skybox.ensure_formats(device, formats);
         }
+        self.atmosphere.ensure_formats(device, formats);
         if self.skinned_pass.take().is_some() {
             self.skinned_meshes.clear();
         }
@@ -1336,47 +1340,21 @@ impl Renderer {
         }
         let formats = self.formats;
         let hdr_output = self.hdr_output;
-        let mut skybox_active = false;
-        let ibl_env = match scene.environment() {
-            Some(cfg) => {
-                if self.ibl_cache.get().is_none() {
-                    let _ = self.ibl_cache.set(IblCache::new(device));
-                }
-                let Some(ibl_cache) = self.ibl_cache.get_mut() else {
-                    unreachable!();
-                };
-                let env = ibl_cache.get_or_bake_stamped(
-                    device,
-                    queue,
-                    cfg.map.content_id(),
-                    cfg.map.width(),
-                    cfg.map.height(),
-                    cfg.map.pixels(),
-                    frame,
-                );
-                if cfg.render_skybox {
-                    let skybox = self
-                        .skybox
-                        .get_or_insert_with(|| SkyboxPass::new(device, formats));
-                    skybox.ensure_formats(device, formats);
-                    skybox.prepare(
-                        device,
-                        queue,
-                        camera,
-                        env,
-                        SkyboxParams::new()
-                            .with_rotation_yaw(cfg.rotation_yaw)
-                            .with_background_blur(cfg.background_blur)
-                            .with_background_intensity(cfg.background_intensity)
-                            .with_hdr_output(hdr_output),
-                    );
-                    skybox_active = true;
-                }
-                Some(env)
-            }
-            None => None,
-        };
-        self.skybox_active = skybox_active;
+        let (ibl_env, backdrop) = prepare_backdrop_and_ibl(
+            device,
+            queue,
+            BackdropView {
+                formats,
+                hdr_output,
+                frame,
+            },
+            scene,
+            camera,
+            &mut self.ibl_cache,
+            &mut self.skybox,
+            &mut self.atmosphere,
+        );
+        self.backdrop = backdrop;
         let grab_view = (self.scene_capture.any())
             .then(|| {
                 self.transmission_grab
@@ -1640,7 +1618,7 @@ impl Renderer {
         self.sorted_draws.clear();
         self.outline_mesh_draws.clear();
         self.outline_skinned_draws.clear();
-        self.skybox_active = false;
+        self.backdrop = ActiveBackdrop::None;
         self.scene_capture = SceneCapture::None;
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
@@ -1948,6 +1926,7 @@ impl Renderer {
         if let Some(ibl_cache) = self.ibl_cache.get_mut() {
             ibl_cache.evict_stale(frame, EVICT_AFTER_FRAMES);
         }
+        self.atmosphere.evict_stale(frame, EVICT_AFTER_FRAMES);
         if let Some(shader_pass) = &mut self.shader_pass {
             shader_pass.evict_stale(frame, EVICT_AFTER_FRAMES);
         }
@@ -2088,6 +2067,7 @@ impl Renderer {
     }
 }
 
+mod atmosphere;
 mod draw;
 mod draw_lists;
 mod edge_cache;

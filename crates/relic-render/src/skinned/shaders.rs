@@ -403,8 +403,21 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     var albedo = in.color_metallic.rgb * albedo_sample.rgb;
     let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let alpha_cutoff = skin.extra_params.y;
-    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
+    let raw_cutoff = skin.extra_params.y;
+    var alpha_cutoff = raw_cutoff;
+    var mip_scale = 0.0;
+    if raw_cutoff < 0.0 {
+        let packed = -raw_cutoff;
+        let q = floor((packed - 1e-5) * 0.5);
+        alpha_cutoff = clamp(packed - q * 2.0, 0.0, 1.0);
+        mip_scale = q * (1.0 / 512.0);
+    }
+    let alb_size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let alb_texels = max(dot(duv1 * alb_size, duv1 * alb_size), dot(duv2 * alb_size, duv2 * alb_size));
+    let alb_mip = max(0.5 * log2(max(alb_texels, 1e-8)) + lod_bias, 0.0);
+    let kept_alpha = alpha * (1.0 + mip_scale * alb_mip);
+    let sharp_alpha = clamp((kept_alpha - alpha_cutoff) / max(fwidth(kept_alpha), 1e-4) + 0.5, 0.0, 1.0);
+    if alpha_cutoff > 0.0 && sharp_alpha < 0.5 {
         discard;
     }
 

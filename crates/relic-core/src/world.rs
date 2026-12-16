@@ -7,6 +7,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::area_light::RectAreaLight;
+use crate::atmosphere::AtmosphereConfig;
 use crate::camera::{Camera, Projection, Ray};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvironmentConfig;
@@ -96,6 +97,9 @@ pub struct Scene {
     pub irradiance_volume: Option<IrradianceVolume>,
     /// Optional HDR equirectangular environment map for Image-Based Lighting (IBL) and skybox rendering.
     pub environment: Option<EnvironmentConfig>,
+    /// Optional analytical Rayleigh + Mie procedural sky dome and synthesized IBL environment
+    /// driven by [`Self::directional_light`].
+    pub atmosphere: Option<AtmosphereConfig>,
     /// Studio specular / environment reflection multiplier (`1.0` = default).
     pub environment_intensity: f32,
     /// Built-in cool studio counter-fill and grazing Fresnel rim multiplier (`1.0` = default,
@@ -148,6 +152,7 @@ impl Scene {
             fog: None,
             irradiance_volume: None,
             environment: None,
+            atmosphere: None,
             environment_intensity: 1.0,
             studio_fill_intensity: 1.0,
             box_bevel: 0.14,
@@ -214,6 +219,26 @@ impl Scene {
     #[inline]
     pub fn environment(&self) -> Option<&EnvironmentConfig> {
         self.environment.as_ref()
+    }
+
+    /// Configures an analytical Rayleigh + Mie [`AtmosphereConfig`] driven by
+    /// [`Self::directional_light`] for procedural sky-dome rendering and cached PMREM/IBL
+    /// reflections (active when no explicit HDRI skybox overrides it).
+    #[must_use]
+    pub fn with_atmosphere(mut self, atmosphere: AtmosphereConfig) -> Self {
+        self.atmosphere = Some(atmosphere);
+        self
+    }
+
+    /// Sets or clears (`None`) the scene's procedural [`AtmosphereConfig`].
+    pub fn set_atmosphere(&mut self, atmosphere: Option<AtmosphereConfig>) {
+        self.atmosphere = atmosphere;
+    }
+
+    /// Active procedural [`AtmosphereConfig`], if configured.
+    #[inline]
+    pub fn atmosphere(&self) -> Option<&AtmosphereConfig> {
+        self.atmosphere.as_ref()
     }
 
     /// Sets studio environment specular / reflection intensity (`1.0` = default).

@@ -1,0 +1,685 @@
+//! Analytical Rayleigh + Mie procedural sky dome pass and cached GPU PMREM/IBL cubemap baker for
+//! [`relic_core::AtmosphereConfig`].
+
+use std::sync::OnceLock;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use relic_core::{AtmosphereConfig, Camera, Scene};
+use wgpu::util::DeviceExt;
+
+use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::ibl::{IblCache, IblEnvironment, SkyboxParams, SkyboxPass};
+
+use super::Renderer;
+
+const ATMOSPHERE_EQUIRECT_WIDTH: u32 = 256;
+const ATMOSPHERE_EQUIRECT_HEIGHT: u32 = 128;
+const MAX_CACHED_ATMOSPHERE_IBLS: usize = 4;
+const EQUIRECT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Active far-plane sky backdrop selected for the prepared view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ActiveBackdrop {
+    /// No skybox pass draws; background clear color remains visible.
+    #[default]
+    None,
+    /// Explicit HDRI cubemap [`SkyboxPass`].
+    Cubemap,
+    /// Analytical per-pixel Rayleigh + Mie procedural sky dome.
+    Atmosphere,
+}
+
+impl ActiveBackdrop {
+    #[inline]
+    pub(super) const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct AtmosphereUniforms {
+    inv_view_proj: [[f32; 4]; 4],
+    /// `[sun_dir.x, sun_dir.y, sun_dir.z, sun_intensity]`.
+    sun_dir_intensity: [f32; 4],
+    /// `[turbidity, rayleigh, mie_coefficient, mie_directional_g]`.
+    scatter_params: [f32; 4],
+    /// `[ground_albedo.r, ground_albedo.g, ground_albedo.b, exposure]`.
+    ground_exposure: [f32; 4],
+    /// `[hdr_output, disc_mode (1.0 = crisp sky dome, 2.0 = IBL equirect), 0.0, 0.0]`.
+    mode: [f32; 4],
+}
+
+impl AtmosphereUniforms {
+    fn from_config(
+        inv_view_proj: Mat4,
+        config: &AtmosphereConfig,
+        sun_dir: Vec3,
+        hdr_output: bool,
+        disc_mode: f32,
+    ) -> Self {
+        let cfg = config.sanitized();
+        let sun = sun_dir.normalize_or(Vec3::Y);
+        Self {
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            sun_dir_intensity: [sun.x, sun.y, sun.z, cfg.sun_intensity],
+            scatter_params: [
+                cfg.turbidity,
+                cfg.rayleigh,
+                cfg.mie_coefficient,
+                cfg.mie_directional_g,
+            ],
+            ground_exposure: [
+                cfg.ground_albedo[0],
+                cfg.ground_albedo[1],
+                cfg.ground_albedo[2],
+                cfg.exposure,
+            ],
+            mode: [if hdr_output { 1.0 } else { 0.0 }, disc_mode, 0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AtmosphereSkyPass {
+    formats: TargetFormats,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl AtmosphereSkyPass {
+    fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-atmosphere-sky-shader"),
+            source: wgpu::ShaderSource::Wgsl(ATMOSPHERE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-atmosphere-sky-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-atmosphere-sky-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-atmosphere-sky-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky_dome"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky_dome"),
+                compilation_options: Default::default(),
+                targets: &color_target(formats.color, None),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
+            multisample: formats.multisample(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-atmosphere-sky-ub"),
+            contents: bytemuck::bytes_of(&AtmosphereUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-atmosphere-sky-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        Self {
+            formats,
+            pipeline,
+            uniform_buf,
+            bind_group,
+        }
+    }
+
+    fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
+        if self.formats != formats {
+            *self = Self::new(device, formats);
+        }
+    }
+
+    fn prepare(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        config: &AtmosphereConfig,
+        sun_dir: Vec3,
+        hdr_output: bool,
+    ) {
+        let inv_vp = camera.unclipped_view_proj().inverse();
+        let u = AtmosphereUniforms::from_config(inv_vp, config, sun_dir, hdr_output, 1.0);
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+#[derive(Debug)]
+struct AtmosphereIblBaker {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    _equirect_tex: wgpu::Texture,
+    equirect_view: wgpu::TextureView,
+    equirect_bg: wgpu::BindGroup,
+}
+
+impl AtmosphereIblBaker {
+    fn new(device: &wgpu::Device, ibl_cache: &IblCache) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-atmosphere-equirect-shader"),
+            source: wgpu::ShaderSource::Wgsl(ATMOSPHERE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-atmosphere-equirect-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT)],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-atmosphere-equirect-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-atmosphere-equirect-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_equirect"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_equirect"),
+                compilation_options: Default::default(),
+                targets: &color_target(EQUIRECT_FORMAT, None),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-atmosphere-equirect-ub"),
+            contents: bytemuck::bytes_of(&AtmosphereUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-atmosphere-equirect-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let equirect_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-atmosphere-equirect-tex"),
+            size: wgpu::Extent3d {
+                width: ATMOSPHERE_EQUIRECT_WIDTH,
+                height: ATMOSPHERE_EQUIRECT_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: EQUIRECT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let equirect_view = equirect_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-atmosphere-equirect-view"),
+            ..Default::default()
+        });
+        let equirect_bg = ibl_cache.equirect_bind_group(device, &equirect_view);
+        Self {
+            pipeline,
+            uniform_buf,
+            bind_group,
+            _equirect_tex: equirect_tex,
+            equirect_view,
+            equirect_bg,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedAtmosphereIbl {
+    key: u64,
+    env: IblEnvironment,
+    last_used_frame: u64,
+}
+
+/// Persistent GPU state for procedural [`AtmosphereConfig`] sky rendering and cached IBL cubemaps.
+#[derive(Debug, Default)]
+pub(super) struct AtmosphereState {
+    sky_pass: Option<AtmosphereSkyPass>,
+    ibl_baker: Option<AtmosphereIblBaker>,
+    cached_ibls: Vec<CachedAtmosphereIbl>,
+    bake_count: u64,
+}
+
+impl AtmosphereState {
+    pub(super) fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
+        if let Some(sky) = &mut self.sky_pass {
+            sky.ensure_formats(device, formats);
+        }
+    }
+
+    pub(super) fn prepare_sky(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        formats: TargetFormats,
+        camera: &Camera,
+        config: &AtmosphereConfig,
+        sun_dir: Vec3,
+        hdr_output: bool,
+    ) {
+        let pass = self
+            .sky_pass
+            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats));
+        pass.ensure_formats(device, formats);
+        pass.prepare(queue, camera, config, sun_dir, hdr_output);
+    }
+
+    pub(super) fn draw_sky(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(sky) = &self.sky_pass {
+            sky.draw(pass);
+        }
+    }
+
+    pub(super) fn get_or_bake_ibl(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ibl_cache: &mut IblCache,
+        config: &AtmosphereConfig,
+        sun_dir: Vec3,
+        frame: u64,
+    ) -> &IblEnvironment {
+        let key = config.cache_key(sun_dir);
+        if let Some(idx) = self.cached_ibls.iter().position(|e| e.key == key) {
+            self.cached_ibls[idx].last_used_frame = frame;
+            return &self.cached_ibls[idx].env;
+        }
+
+        ibl_cache.ensure_initialized(queue);
+        let baker = self
+            .ibl_baker
+            .get_or_insert_with(|| AtmosphereIblBaker::new(device, ibl_cache));
+
+        let quantized_sun = AtmosphereConfig::quantized_sun_vector(sun_dir);
+        let u = AtmosphereUniforms::from_config(Mat4::IDENTITY, config, quantized_sun, true, 2.0);
+        queue.write_buffer(&baker.uniform_buf, 0, bytemuck::bytes_of(&u));
+
+        let slot_idx = if self.cached_ibls.len() < MAX_CACHED_ATMOSPHERE_IBLS {
+            let env = ibl_cache.new_environment(device);
+            self.cached_ibls.push(CachedAtmosphereIbl {
+                key,
+                env,
+                last_used_frame: frame,
+            });
+            self.cached_ibls.len() - 1
+        } else {
+            let lru_idx = self
+                .cached_ibls
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_frame)
+                .map_or(0, |(i, _)| i);
+            self.cached_ibls[lru_idx].key = key;
+            self.cached_ibls[lru_idx].last_used_frame = frame;
+            lru_idx
+        };
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("relic-atmosphere-ibl-bake-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-atmosphere-equirect-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &baker.equirect_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&baker.pipeline);
+            pass.set_bind_group(0, &baker.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        ibl_cache.encode_convolution(
+            &mut encoder,
+            &baker.equirect_bg,
+            &self.cached_ibls[slot_idx].env,
+        );
+        queue.submit([encoder.finish()]);
+
+        self.bake_count += 1;
+        &self.cached_ibls[slot_idx].env
+    }
+
+    pub(super) fn evict_stale(&mut self, frame: u64, max_idle_frames: u64) {
+        self.cached_ibls
+            .retain(|entry| entry.last_used_frame.saturating_add(max_idle_frames) >= frame);
+    }
+
+    #[inline]
+    pub(super) const fn bake_count(&self) -> u64 {
+        self.bake_count
+    }
+}
+
+pub(super) struct BackdropView {
+    pub(super) formats: TargetFormats,
+    pub(super) hdr_output: bool,
+    pub(super) frame: u64,
+}
+
+pub(super) fn prepare_backdrop_and_ibl<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: BackdropView,
+    scene: &Scene,
+    camera: &Camera,
+    ibl_cache: &'a mut OnceLock<IblCache>,
+    skybox: &mut Option<SkyboxPass>,
+    atmosphere: &'a mut AtmosphereState,
+) -> (Option<&'a IblEnvironment>, ActiveBackdrop) {
+    let BackdropView {
+        formats,
+        hdr_output,
+        frame,
+    } = view;
+    if let Some(cfg) = scene.environment() {
+        if ibl_cache.get().is_none() {
+            let _ = ibl_cache.set(IblCache::new(device));
+        }
+        let Some(cache) = ibl_cache.get_mut() else {
+            unreachable!();
+        };
+        let env = cache.get_or_bake_stamped(
+            device,
+            queue,
+            cfg.map.content_id(),
+            cfg.map.width(),
+            cfg.map.height(),
+            cfg.map.pixels(),
+            frame,
+        );
+        let backdrop = if cfg.render_skybox {
+            let pass = skybox.get_or_insert_with(|| SkyboxPass::new(device, formats));
+            pass.ensure_formats(device, formats);
+            pass.prepare(
+                device,
+                queue,
+                camera,
+                env,
+                SkyboxParams::new()
+                    .with_rotation_yaw(cfg.rotation_yaw)
+                    .with_background_blur(cfg.background_blur)
+                    .with_background_intensity(cfg.background_intensity)
+                    .with_hdr_output(hdr_output),
+            );
+            ActiveBackdrop::Cubemap
+        } else if let Some(atmo) = scene.atmosphere() {
+            atmosphere.prepare_sky(
+                device,
+                queue,
+                formats,
+                camera,
+                atmo,
+                scene.directional_light.direction,
+                hdr_output,
+            );
+            ActiveBackdrop::Atmosphere
+        } else {
+            ActiveBackdrop::None
+        };
+        (Some(env), backdrop)
+    } else if let Some(atmo) = scene.atmosphere() {
+        if ibl_cache.get().is_none() {
+            let _ = ibl_cache.set(IblCache::new(device));
+        }
+        let Some(cache) = ibl_cache.get_mut() else {
+            unreachable!();
+        };
+        let sun_dir = scene.directional_light.direction;
+        atmosphere.prepare_sky(device, queue, formats, camera, atmo, sun_dir, hdr_output);
+        let env = atmosphere.get_or_bake_ibl(device, queue, cache, atmo, sun_dir, frame);
+        (Some(env), ActiveBackdrop::Atmosphere)
+    } else {
+        (None, ActiveBackdrop::None)
+    }
+}
+
+impl Renderer {
+    /// Total number of procedural [`AtmosphereConfig`] PMREM/IBL cubemap bakes executed by this
+    /// renderer since construction.
+    ///
+    /// Remains constant (`0` per-frame delta) whenever `scene.atmosphere` and the quantized
+    /// `scene.directional_light.direction` hit the cached cubemap.
+    #[inline]
+    pub fn atmosphere_bake_count(&self) -> u64 {
+        self.atmosphere.bake_count()
+    }
+}
+
+const ATMOSPHERE_WGSL: &str = r#"
+const PI: f32 = 3.14159265359;
+const TAU: f32 = 6.28318530718;
+
+const TOTAL_RAYLEIGH: vec3<f32> = vec3<f32>(5.804543e-6, 1.3562911e-5, 3.0265902e-5);
+const MIE_PER_TURBIDITY: vec3<f32> = vec3<f32>(1.5971129e-3, 2.4128685e-3, 3.5406136e-3);
+const RAYLEIGH_ZENITH_LENGTH: f32 = 8400.0;
+const MIE_ZENITH_LENGTH: f32 = 1250.0;
+const RADIANCE_SCALE: f32 = 2.5;
+const SUN_CUTOFF_ANGLE: f32 = 1.6110732;
+const SUN_STEEPNESS: f32 = 1.5;
+
+struct AtmosphereUniforms {
+    inv_view_proj: mat4x4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    scatter_params: vec4<f32>,
+    ground_exposure: vec4<f32>,
+    mode: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: AtmosphereUniforms;
+
+struct SkyOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+struct EquirectOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_sky_dome(@builtin(vertex_index) vi: u32) -> SkyOut {
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    let ndc = vec2<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0);
+    var out: SkyOut;
+    out.position = vec4<f32>(ndc.x, ndc.y, 1.0, 1.0);
+    out.ndc = ndc;
+    return out;
+}
+
+@vertex
+fn vs_equirect(@builtin(vertex_index) vi: u32) -> EquirectOut {
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    var out: EquirectOut;
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+struct UpperScatter {
+    rgb: vec3<f32>,
+    f_ex: vec3<f32>,
+};
+
+fn eval_upper_sky(
+    ray: vec3<f32>,
+    sun: vec3<f32>,
+    beta_r: vec3<f32>,
+    beta_m: vec3<f32>,
+    g: f32,
+    e_sun: f32,
+    sunset_t: f32,
+    exposure: f32,
+) -> UpperScatter {
+    let cos_z = max(ray.y, 0.0);
+    let z_deg = acos(clamp(cos_z, 0.0, 1.0)) * (180.0 / PI);
+    let denom = max(cos_z + 0.15 * pow(max(93.885 - z_deg, 0.5), -1.253), 1e-4);
+    let s_r = RAYLEIGH_ZENITH_LENGTH / denom;
+    let s_m = MIE_ZENITH_LENGTH / denom;
+    let f_ex = exp(-(beta_r * s_r + beta_m * s_m));
+
+    let cos_theta = clamp(dot(ray, sun), -1.0, 1.0);
+    let r_phase = (3.0 / (16.0 * PI)) * (1.0 + cos_theta * cos_theta);
+    let g2 = g * g;
+    let m_phase = (1.0 / (4.0 * PI)) * (1.0 - g2) / pow(max(1.0 - 2.0 * g * cos_theta + g2, 1e-4), 1.5);
+
+    let beta_sum = beta_r + beta_m;
+    let safe_sum = max(beta_sum, vec3<f32>(1e-10));
+    let raw_scatter = (beta_r * r_phase + beta_m * m_phase) / safe_sum;
+    let scatter = select(vec3<f32>(0.0), raw_scatter, beta_sum > vec3<f32>(1e-10));
+
+    let base = pow(max(e_sun * scatter * (vec3<f32>(1.0) - f_ex), vec3<f32>(0.0)), vec3<f32>(1.5));
+    let sunset_mul = max(
+        vec3<f32>(1.0) + sunset_t * (sqrt(max(e_sun * scatter * f_ex, vec3<f32>(0.0))) - vec3<f32>(1.0)),
+        vec3<f32>(0.0),
+    );
+    let night_floor = vec3<f32>(0.002, 0.0025, 0.004);
+    var res: UpperScatter;
+    res.rgb = (base * sunset_mul * RADIANCE_SCALE + night_floor) * exposure;
+    res.f_ex = f_ex;
+    return res;
+}
+
+fn eval_atmosphere_sky(world_dir: vec3<f32>) -> vec3<f32> {
+    let exposure = max(u.ground_exposure.w, 0.0);
+    if exposure <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let sun = normalize(u.sun_dir_intensity.xyz);
+    let sun_intensity = max(u.sun_dir_intensity.w, 0.0);
+    let turbidity = max(u.scatter_params.x, 0.1);
+    let rayleigh = max(u.scatter_params.y, 0.0);
+    let mie_coeff = max(u.scatter_params.z, 0.0);
+    let g = clamp(u.scatter_params.w, -0.995, 0.995);
+    let ground_albedo = clamp(u.ground_exposure.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let sun_fade = exp(min(sun.y, 0.0) * 5.0);
+    let rayleigh_coeff = max(rayleigh - (1.0 - sun_fade), 0.0);
+    let beta_r = TOTAL_RAYLEIGH * rayleigh_coeff;
+    let beta_m = MIE_PER_TURBIDITY * (turbidity * mie_coeff);
+
+    let sun_zenith = acos(clamp(sun.y, -1.0, 1.0));
+    let e_sun = sun_intensity * max(1.0 - exp(-((SUN_CUTOFF_ANGLE - sun_zenith) / SUN_STEEPNESS)), 0.0);
+    let sl = clamp(1.0 - sun.y, 0.0, 1.0);
+    let sl2 = sl * sl;
+    let sunset_t = sl2 * sl2 * sl;
+
+    var rgb = vec3<f32>(0.0);
+    if world_dir.y >= 0.0 {
+        let upper = eval_upper_sky(world_dir, sun, beta_r, beta_m, g, e_sun, sunset_t, exposure);
+        let cos_theta = clamp(dot(world_dir, sun), -1.0, 1.0);
+        let horizon_mask = smoothstep(-0.015, 0.015, world_dir.y);
+        var disc_boost = 0.0;
+        if u.mode.y > 1.5 {
+            disc_boost = smoothstep(0.9945, 0.9990, cos_theta) * 1.8;
+        } else if u.mode.y > 0.5 {
+            disc_boost = smoothstep(0.99972, 0.99992, cos_theta) * 3.2;
+        }
+        rgb = upper.rgb + upper.f_ex * (disc_boost * e_sun * exposure * horizon_mask);
+    } else {
+        let horiz_raw = vec3<f32>(world_dir.x, 0.015, world_dir.z);
+        let horiz_len2 = dot(horiz_raw, horiz_raw);
+        let horiz_dir = select(vec3<f32>(0.0, 1.0, 0.0), horiz_raw * inverseSqrt(horiz_len2), horiz_len2 > 1e-8);
+        let horiz = eval_upper_sky(horiz_dir, sun, beta_r, beta_m, g, e_sun, sunset_t, exposure);
+        let zenith = eval_upper_sky(vec3<f32>(0.0, 1.0, 0.0), sun, beta_r, beta_m, g, e_sun, sunset_t, exposure);
+        let sun_clamp_dir = normalize(vec3<f32>(sun.x, max(sun.y, 0.02), sun.z));
+        let sun_upper = eval_upper_sky(sun_clamp_dir, sun, beta_r, beta_m, g, e_sun, sunset_t, exposure);
+        let direct_ground = sun_upper.f_ex * (e_sun * 0.08 * max(sun.y, 0.0) * exposure);
+        let ground_lit = ground_albedo * (horiz.rgb * 0.55 + zenith.rgb * 0.45 + direct_ground);
+        let t_ground = smoothstep(0.0, 0.16, -world_dir.y);
+        rgb = mix(horiz.rgb, ground_lit, t_ground);
+    }
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(65000.0));
+}
+
+@fragment
+fn fs_sky_dome(in: SkyOut) -> @location(0) vec4<f32> {
+    let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);
+    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);
+    let near_p = near_h.xyz / select(near_h.w, 1e-6, abs(near_h.w) < 1e-6);
+    let far_p = far_h.xyz / select(far_h.w, 1e-6, abs(far_h.w) < 1e-6);
+    let world_dir = normalize(far_p - near_p);
+
+    let hdr = eval_atmosphere_sky(world_dir);
+    let ldr = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+    let out_rgb = select(ldr, hdr, u.mode.x >= 0.5);
+    return vec4<f32>(out_rgb, 1.0);
+}
+
+@fragment
+fn fs_equirect(in: EquirectOut) -> @location(0) vec4<f32> {
+    let phi = (in.uv.x - 0.5) * TAU;
+    let theta = clamp(in.uv.y, 0.0, 1.0) * PI;
+    let sin_t = sin(theta);
+    let dir = vec3<f32>(sin_t * cos(phi), cos(theta), sin_t * sin(phi));
+    return vec4<f32>(eval_atmosphere_sky(dir), 1.0);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atmosphere_uniforms_are_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<AtmosphereUniforms>() % 16, 0);
+    }
+}

@@ -7,8 +7,8 @@
 //! renderer's content watch.
 
 use relic_core::{
-    AmbientLight, DirectionalLight, EnvironmentConfig, Fog, HemisphereLight, PointLight,
-    RectAreaLight, Scene, SpotLight,
+    AmbientLight, AtmosphereConfig, DirectionalLight, EnvironmentConfig, Fog, HemisphereLight,
+    PointLight, RectAreaLight, Scene, SpotLight,
 };
 
 use super::{
@@ -104,6 +104,7 @@ pub(super) struct SceneWatch {
     box_bevel: u32,
     /// [`Scene::environment`], compared by `EnvironmentConfig::draws_like`.
     environment: Option<EnvironmentConfig>,
+    atmosphere: Option<AtmosphereConfig>,
     /// Content id and intensity of [`Scene::irradiance_volume`].
     irradiance: Option<(u64, u32)>,
     ambient: Option<AmbientLight>,
@@ -176,6 +177,7 @@ impl SceneWatch {
                 true
             }
         };
+        changed |= update(&mut self.atmosphere, scene.atmosphere);
         changed |= update(&mut self.irradiance, irradiance);
         changed |= update(&mut self.ambient, Some(scene.ambient_light));
         changed |= update(&mut self.hemisphere, scene.hemisphere_light);
@@ -256,6 +258,10 @@ mod tests {
 
         scene.fog = Some(Fog::new(0x000000, 1.0, 10.0));
         assert!(watch.observe(&scene).changed, "fog");
+        assert!(!watch.observe(&scene).changed);
+
+        scene.set_atmosphere(Some(AtmosphereConfig::golden_hour()));
+        assert!(watch.observe(&scene).changed, "procedural atmosphere");
         assert!(!watch.observe(&scene).changed);
 
         watch.reset();

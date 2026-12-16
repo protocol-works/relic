@@ -106,6 +106,8 @@ impl Renderer {
                 (cfg.intensity * scene.environment_intensity).max(0.0),
                 cfg.rotation_yaw,
             );
+        } else if scene.atmosphere.is_some() {
+            lighting = lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
         }
         let mut assignments = [ShadowAssignment {
             view_proj: Mat4::IDENTITY,

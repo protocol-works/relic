@@ -52,6 +52,10 @@ pub struct SsaoConfig {
     /// (`width/2 × height/2`) with a bilateral depth-aware `2×2` upsample during composite
     /// (default `false` = full resolution).
     pub half_res: bool,
+    /// Approximates colored inter-reflection bounce in occluded crevices using Jiménez 2016's
+    /// cubic multi-bounce polynomial so corners retain surface chroma instead of turning grey
+    /// (default `true`).
+    pub multi_bounce: bool,
 }
 
 impl Default for SsaoConfig {
@@ -62,6 +66,7 @@ impl Default for SsaoConfig {
             bias: 0.025,
             intensity: 1.15,
             half_res: false,
+            multi_bounce: true,
         }
     }
 }
@@ -77,6 +82,7 @@ impl SsaoConfig {
             bias: 0.025,
             intensity: 1.15,
             half_res: false,
+            multi_bounce: true,
         }
     }
 
@@ -118,6 +124,14 @@ impl SsaoConfig {
     #[must_use]
     pub const fn with_half_res(mut self, half_res: bool) -> Self {
         self.half_res = half_res;
+        self
+    }
+
+    /// Enables or disables Jiménez 2016 multi-bounce colored ambient occlusion during composite.
+    #[inline]
+    #[must_use]
+    pub const fn with_multi_bounce(mut self, multi_bounce: bool) -> Self {
+        self.multi_bounce = multi_bounce;
         self
     }
 }
@@ -364,6 +378,7 @@ impl PostProcessConfig {
                 bias: 0.025,
                 intensity: 1.15,
                 half_res: false,
+                multi_bounce: true,
             },
             bloom: BloomConfig {
                 enabled: true,

@@ -256,7 +256,10 @@ impl SkinnedDrawUniforms {
                 material.sheen_color,
             )
             .with_ao_intensity(material.ao_intensity)
-            .with_alpha_cutoff(material.alpha_cutoff)
+            .with_alpha_cutoff_and_mip_scale(
+                material.alpha_cutoff,
+                material.effective_alpha_mip_scale(),
+            )
             .with_volume_absorption(material.attenuation_coefficient())
             .with_anisotropy(material.anisotropy, material.anisotropy_rotation)
             .with_iridescence(
@@ -448,6 +451,15 @@ impl SkinnedDrawUniforms {
     #[must_use]
     pub fn with_alpha_cutoff(mut self, alpha_cutoff: f32) -> Self {
         self.extra_params[1] = alpha_cutoff.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the alpha-mask cutout threshold (`0.0..=1.0`) paired with a screen-space mip-coverage
+    /// boost factor (`0.0..=2.0`; see [`relic_core::StandardMaterial::with_alpha_mip_scale`]).
+    #[inline]
+    #[must_use]
+    pub fn with_alpha_cutoff_and_mip_scale(mut self, cutoff: f32, mip_scale: f32) -> Self {
+        self.extra_params[1] = crate::mesh::instance_ext::pack_alpha_cutoff(cutoff, mip_scale);
         self
     }
 

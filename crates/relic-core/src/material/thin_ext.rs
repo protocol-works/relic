@@ -3,6 +3,10 @@
 use super::StandardMaterial;
 use crate::color::{hex_rgb, srgb_to_linear};
 
+/// Default mip-level alpha boost factor (`0.25`) used by coverage-preserving cutouts
+/// ([`StandardMaterial::with_cutout_mip_coverage`] and [`StandardMaterial::with_alpha_to_coverage`]).
+pub const DEFAULT_ALPHA_MIP_SCALE: f32 = 0.25;
+
 impl StandardMaterial {
     /// Smooths the edges of an alpha cutout ([`Self::alpha_cutoff`]) with multisample coverage.
     ///
@@ -27,6 +31,55 @@ impl StandardMaterial {
     #[inline]
     pub fn uses_alpha_to_coverage(&self) -> bool {
         self.alpha_to_coverage && self.is_alpha_masked() && !self.is_transparent()
+    }
+
+    /// Sets the screen-space mip-level alpha boost factor (`0.0..=2.0`; non-finite or negative
+    /// values clamp to `0.0`) used to preserve silhouette density of `AlphaMode::Mask` cutouts
+    /// (`alpha * (1.0 + scale * mip)`) at distance and grazing angles across `1×` and MSAA passes.
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_mip_scale(mut self, scale: f32) -> Self {
+        self.alpha_mip_scale = if scale >= 0.0 {
+            if scale <= 2.0 { scale } else { 2.0 }
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Enables or disables screen-space derivative mip-coverage preservation on an alpha-masked
+    /// cutout using [`DEFAULT_ALPHA_MIP_SCALE`] (`0.25` when `enabled`, `0.0` when disabled).
+    #[inline]
+    #[must_use]
+    pub const fn with_cutout_mip_coverage(mut self, enabled: bool) -> Self {
+        self.alpha_mip_scale = if enabled {
+            DEFAULT_ALPHA_MIP_SCALE
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Effective mip-level alpha boost factor (`0.0..=2.0`) for this material's cutout test:
+    /// `0.0` when [`Self::is_alpha_masked`] is `false`, [`Self::alpha_mip_scale`] when explicitly
+    /// set (`> 0.0`), or [`DEFAULT_ALPHA_MIP_SCALE`] when [`Self::alpha_to_coverage`] is enabled.
+    #[inline]
+    pub fn effective_alpha_mip_scale(&self) -> f32 {
+        if !self.is_alpha_masked() {
+            return 0.0;
+        }
+        let explicit = if self.alpha_mip_scale.is_finite() {
+            self.alpha_mip_scale.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        if explicit > 0.0 {
+            explicit
+        } else if self.alpha_to_coverage {
+            DEFAULT_ALPHA_MIP_SCALE
+        } else {
+            0.0
+        }
     }
 
     /// Lets `amount` (`0.0..=1.0`) of the diffuse light through a thin surface, tinted by the
@@ -124,5 +177,47 @@ mod tests {
         let glass = lit.with_transmission(0.9, 1.5);
         assert!(!glass.is_translucent());
         assert_eq!(glass.translucency_through(), [0.0; 3]);
+    }
+
+    #[test]
+    fn cutout_mip_scale_requires_alpha_mask_and_clamps_cleanly() {
+        let opaque = StandardMaterial::default().with_cutout_mip_coverage(true);
+        assert_eq!(
+            opaque.effective_alpha_mip_scale(),
+            0.0,
+            "inactive without alpha_cutoff"
+        );
+
+        let masked = StandardMaterial::default().with_alpha_cutoff(0.5);
+        assert_eq!(masked.effective_alpha_mip_scale(), 0.0);
+        assert_eq!(
+            masked
+                .with_cutout_mip_coverage(true)
+                .effective_alpha_mip_scale(),
+            DEFAULT_ALPHA_MIP_SCALE
+        );
+        assert_eq!(
+            masked
+                .with_alpha_to_coverage(true)
+                .effective_alpha_mip_scale(),
+            DEFAULT_ALPHA_MIP_SCALE
+        );
+        assert_eq!(
+            masked
+                .with_alpha_to_coverage(true)
+                .with_alpha_mip_scale(0.6)
+                .effective_alpha_mip_scale(),
+            0.6
+        );
+        assert_eq!(
+            masked.with_alpha_mip_scale(5.0).effective_alpha_mip_scale(),
+            2.0
+        );
+        assert_eq!(
+            masked
+                .with_alpha_mip_scale(f32::NAN)
+                .effective_alpha_mip_scale(),
+            0.0
+        );
     }
 }

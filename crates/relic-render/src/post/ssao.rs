@@ -16,6 +16,47 @@ use crate::texture::sampled_texture_entry;
 /// horizontal blur intermediate (`1` B), and `R8Unorm` vertical blur output (`1` B).
 pub(super) const SSAO_BYTES_PER_TEXEL: u64 = 6;
 
+/// Estimates diffuse surface albedo `[0.0..=0.85]` from linear HDR scene radiance for
+/// [`multi_bounce_ao`], mirroring `estimate_hdr_albedo` in WGSL.
+#[cfg(test)]
+#[inline]
+pub(crate) fn estimate_hdr_albedo(hdr: [f32; 3]) -> [f32; 3] {
+    let r = hdr[0].max(0.0);
+    let g = hdr[1].max(0.0);
+    let b = hdr[2].max(0.0);
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let scale = 0.5 / (lum + 0.35).max(1e-4);
+    [
+        (r * scale).clamp(0.0, 0.85),
+        (g * scale).clamp(0.0, 0.85),
+        (b * scale).clamp(0.0, 0.85),
+    ]
+}
+
+/// Jiménez et al. 2016 cubic multi-bounce ambient occlusion polynomial, returning per-channel
+/// colored visibility `[0.0..=1.0]` from scalar `visibility` and estimated linear `albedo`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn multi_bounce_ao(visibility: f32, albedo: [f32; 3]) -> [f32; 3] {
+    let v = if visibility.is_finite() {
+        visibility.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    albedo.map(|alb| {
+        let alb = if alb.is_finite() {
+            alb.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = 2.0404 * alb - 0.3324;
+        let b = -4.7951 * alb + 0.6417;
+        let c = 2.7552 * alb + 0.6903;
+        let bounced = ((v * a + b) * v + c) * v;
+        bounced.max(v).clamp(0.0, 1.0)
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct SsaoUniforms {
@@ -318,5 +359,25 @@ impl EffectComposer {
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{estimate_hdr_albedo, multi_bounce_ao};
+
+    #[test]
+    fn multi_bounce_ao_preserves_endpoints_and_boosts_warm_chroma_over_greyscale() {
+        let terracotta = estimate_hdr_albedo([0.75, 0.16, 0.05]);
+        assert!(terracotta[0] > terracotta[1] && terracotta[1] > terracotta[2]);
+        assert_eq!(multi_bounce_ao(0.0, terracotta), [0.0, 0.0, 0.0]);
+        assert_eq!(multi_bounce_ao(1.0, terracotta), [1.0, 1.0, 1.0]);
+        assert_eq!(multi_bounce_ao(0.4, [0.0, 0.0, 0.0]), [0.4, 0.4, 0.4]);
+
+        let bounced = multi_bounce_ao(0.4, terracotta);
+        assert!(
+            bounced[0] > 0.52 && bounced[0] > bounced[1] && bounced[1] >= bounced[2],
+            "warm surface must bounce more red than green/blue in crevices: {bounced:?}"
+        );
     }
 }

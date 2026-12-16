@@ -24,6 +24,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scratch buffers (zero per-frame allocations after warmup) while preserving shadow casting and
   offscreen views.
 
+### Added — Multi-Bounce Colored SSAO, Coverage-Preserving Cutouts & Procedural Rayleigh/Mie Sky + IBL
+
+- `SsaoConfig::multi_bounce` (`SsaoConfig::with_multi_bounce`, default `true`) applies Jiménez
+  2016's cubic multi-bounce ambient occlusion polynomial during both direct tone-map compositing
+  and HDR occlusion folding (`ContactShadowConfig` / `SsrConfig` / `TaaConfig`) so occluded
+  crevices retain warm surface chroma instead of darkening to neutral grey, with zero extra passes.
+- `StandardMaterial::alpha_mip_scale` (`StandardMaterial::with_alpha_mip_scale`,
+  `StandardMaterial::with_cutout_mip_coverage`, `DEFAULT_ALPHA_MIP_SCALE`,
+  `InstanceData::with_alpha_cutoff_and_mip_scale`,
+  `SkinnedDrawUniforms::with_alpha_cutoff_and_mip_scale`, default `0.0`) preserves distant
+  `AlphaMode::Mask` foliage and lattice silhouette density across mip levels with `fwidth`
+  derivative sharpening across `1×`, MSAA, shadow-caster, SSR, VAT, and skinned passes.
+- `AtmosphereConfig` (`AtmosphereConfig::daylight`, `AtmosphereConfig::golden_hour`,
+  `Scene::atmosphere`, `Scene::with_atmosphere`, `Scene::set_atmosphere`,
+  `Renderer::atmosphere_bake_count`) renders an analytical Rayleigh + Mie procedural sky dome
+  driven by `Scene::directional_light.direction` (when no explicit HDRI skybox overrides it),
+  synthesizes a matching GPU PMREM/IBL cubemap cached by quantized sun direction and configuration
+  hash with zero stationary frame-loop churn, and feeds CPU lightmap/probe baking.
+
 ### Performance — Shadow Frustum Culling, Half-Res Bilateral SSAO & Fast Raycast/Key Lookup
 
 - Directional and CSM shadow-slot frustum culling now uses `Frustum::without_near_plane()` (culling

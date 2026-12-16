@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use super::HDR_COLOR_FORMAT;
+use super::shaders::MULTI_BOUNCE_AO_WGSL;
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
     fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
@@ -125,7 +126,7 @@ pub(super) struct OcclusionUniforms {
     light_dir: [f32; 4],
     /// `[max_distance, thickness, intensity, ao_enabled]`.
     params: [f32; 4],
-    /// `[steps, 0.0, 0.0, 0.0]`.
+    /// `[steps, multi_bounce_ao, 0.0, 0.0]`.
     params2: [f32; 4],
 }
 
@@ -205,6 +206,7 @@ impl OcclusionStage {
         cfg: &ContactShadowConfig,
         light_dir_world: Option<Vec3>,
         ao_enabled: bool,
+        ao_multi_bounce: bool,
     ) {
         let (Some(pipe), Some(out), Some(bind_group)) =
             (&self.pipeline, &self.out, &self.bind_group)
@@ -239,7 +241,11 @@ impl OcclusionStage {
             ],
             params2: [
                 cfg.steps.clamp(1, MAX_CONTACT_SHADOW_STEPS) as f32,
-                0.0,
+                if ao_enabled && ao_multi_bounce {
+                    1.0
+                } else {
+                    0.0
+                },
                 0.0,
                 0.0,
             ],
@@ -271,12 +277,8 @@ impl OcclusionStage {
     }
 
     fn build_pipeline(device: &wgpu::Device, msaa: bool) -> OcclusionPipeline {
-        let shader = fullscreen_shader(
-            device,
-            "relic-occlusion-shader",
-            Some(msaa),
-            OCCLUSION_BODY_WGSL,
-        );
+        let body = format!("{MULTI_BOUNCE_AO_WGSL}\n{OCCLUSION_BODY_WGSL}");
+        let shader = fullscreen_shader(device, "relic-occlusion-shader", Some(msaa), &body);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-occlusion-bgl"),
             entries: &[
@@ -412,10 +414,15 @@ fn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {
     let px = clamp_px(vec2<i32>(in.position.xy));
     let color = textureLoad(color_tex, px, 0);
     let ao = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0).r;
+    let rgb = max(color.rgb, vec3<f32>(0.0));
 
-    var visibility = 1.0;
+    var visibility = vec3<f32>(1.0);
     if u.params.w > 0.5 {
-        visibility = ao;
+        visibility = select(
+            vec3<f32>(ao),
+            multi_bounce_ao(ao, estimate_hdr_albedo(rgb)),
+            u.params2.y > 0.5,
+        );
     }
     if u.light_dir.w > 0.5 {
         let d_c = load_depth(px);
@@ -425,10 +432,9 @@ fn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     // Shield self-luminous HDR emissive pixels from occlusion darkening.
-    let rgb = max(color.rgb, vec3<f32>(0.0));
     let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
-    return vec4<f32>(rgb * mix(visibility, 1.0, shield), color.a);
+    return vec4<f32>(rgb * mix(visibility, vec3<f32>(1.0), shield), color.a);
 }
 "#;
 

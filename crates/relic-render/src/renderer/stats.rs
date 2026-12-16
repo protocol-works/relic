@@ -204,7 +204,7 @@ impl Renderer {
             }
         }
         draw_calls = draw_calls.saturating_add(self.opaque_line_draws.len() as u32);
-        if self.skybox_active {
+        if self.backdrop.is_active() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add(1);
         }

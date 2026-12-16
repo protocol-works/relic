@@ -21,6 +21,24 @@ fn load_depth(px: vec2<i32>) -> f32 {
 /// the texel centre in the other three channels, so the blur reads both from one texel.
 pub(in crate::post) const AO_RAW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Jiménez et al. 2016 ("Practical Realtime Strategies for Accurate Indirect Occlusion") cubic
+/// multi-bounce ambient occlusion helper shared by the HDR occlusion fold and tone-map composite.
+pub(in crate::post) const MULTI_BOUNCE_AO_WGSL: &str = r#"
+fn estimate_hdr_albedo(hdr: vec3<f32>) -> vec3<f32> {
+    let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return clamp(hdr * (0.5 / max(lum + 0.35, 1e-4)), vec3<f32>(0.0), vec3<f32>(0.85));
+}
+
+fn multi_bounce_ao(visibility: f32, albedo: vec3<f32>) -> vec3<f32> {
+    let v = clamp(visibility, 0.0, 1.0);
+    let a =  2.0404 * albedo - vec3<f32>(0.3324);
+    let b = -4.7951 * albedo + vec3<f32>(0.6417);
+    let c =  2.7552 * albedo + vec3<f32>(0.6903);
+    let bounced = ((v * a + b) * v + c) * v;
+    return clamp(max(vec3<f32>(v), bounced), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"#;
+
 /// Packs a depth beside the occlusion in an [`AO_RAW_FORMAT`] texel, and reads it back.
 macro_rules! ao_depth_pack_wgsl {
     () => {

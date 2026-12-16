@@ -6,6 +6,47 @@ use relic_core::StandardMaterial;
 
 use super::InstanceData;
 
+/// Packs an alpha-cutout `cutoff` (`0.0..=1.0`) and screen-space `mip_scale` (`0.0..=2.0`) into a
+/// single `f32` for [`InstanceData::shadow_flags`]`[2]` and [`crate::SkinnedDrawUniforms`].
+///
+/// When `mip_scale == 0.0` (or `cutoff <= 0.0`), returns `cutoff` unchanged (`>= 0.0`) for full
+/// backwards compatibility. When `mip_scale > 0.0` and `cutoff > 0.0`, quantizes `mip_scale` in
+/// `1/512` steps (`1..=1024`) and encodes `-(q * 2.0 + cutoff)`.
+pub(crate) fn pack_alpha_cutoff(cutoff: f32, mip_scale: f32) -> f32 {
+    let c = if cutoff.is_finite() {
+        cutoff.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if c <= 0.0 {
+        return 0.0;
+    }
+    let s = if mip_scale.is_finite() {
+        mip_scale.clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+    let q = (s * 512.0).round() as u32;
+    if q == 0 {
+        c
+    } else {
+        -((q as f32) * 2.0 + c.max(1e-4))
+    }
+}
+
+/// Unpacks `(alpha_cutoff, alpha_mip_scale)` encoded by [`pack_alpha_cutoff`], mirroring
+/// `unpack_alpha_cutoff` in WGSL.
+#[cfg(test)]
+pub(crate) fn unpack_alpha_cutoff(packed: f32) -> (f32, f32) {
+    if packed >= 0.0 {
+        return (packed, 0.0);
+    }
+    let raw = -packed;
+    let q = ((raw - 1e-5) * 0.5).floor();
+    let cutoff = (raw - q * 2.0).clamp(0.0, 1.0);
+    let mip_scale = q * (1.0 / 512.0);
+    (cutoff, mip_scale)
+}
 /// Per-channel Beer–Lambert coefficients as the shaders expect them: finite and non-negative.
 pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
     absorption.map(|sigma| {
@@ -122,7 +163,7 @@ impl InstanceData {
             .with_transmission(m.transmission, m.ior, thickness)
             .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
             .with_ao_intensity(m.ao_intensity)
-            .with_alpha_cutoff(m.alpha_cutoff)
+            .with_alpha_cutoff_and_mip_scale(m.alpha_cutoff, m.effective_alpha_mip_scale())
             .with_volume_absorption(m.attenuation_coefficient())
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
             .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
@@ -166,6 +207,15 @@ impl InstanceData {
     pub fn with_lod_fade(mut self, signed_fade: f32) -> Self {
         let mode = decode_shadow_mode(self.shadow_flags[0]);
         self.shadow_flags[0] = pack_shadow_mode_and_lod_fade(mode, signed_fade);
+        self
+    }
+
+    /// Sets the alpha-mask cutout threshold (`0.0..=1.0`) paired with a screen-space mip-coverage
+    /// boost factor (`0.0..=2.0`; see [`relic_core::StandardMaterial::with_alpha_mip_scale`]).
+    #[inline]
+    #[must_use]
+    pub fn with_alpha_cutoff_and_mip_scale(mut self, cutoff: f32, mip_scale: f32) -> Self {
+        self.shadow_flags[2] = pack_alpha_cutoff(cutoff, mip_scale);
         self
     }
 
@@ -415,5 +465,28 @@ mod tests {
         let faded_then_shadow = base.with_lod_fade(-0.6).with_receive_shadow(false);
         assert!((decode_shadow_mode(faded_then_shadow.shadow_flags[0]) - 0.0).abs() < 1e-6);
         assert!((decode_lod_fade(faded_then_shadow.shadow_flags[0]) - (-0.6)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn alpha_cutoff_and_mip_scale_pack_losslessly_and_preserve_plain_cutoffs() {
+        assert_eq!(pack_alpha_cutoff(0.45, 0.0), 0.45);
+        assert_eq!(unpack_alpha_cutoff(0.45), (0.45, 0.0));
+        assert_eq!(pack_alpha_cutoff(0.0, 0.5), 0.0);
+
+        for cutoff in [1e-4_f32, 0.25, 0.5, 0.85, 1.0] {
+            for mip_scale in [0.125_f32, 0.25, 0.5, 1.0, 2.0] {
+                let packed = pack_alpha_cutoff(cutoff, mip_scale);
+                assert!(packed < 0.0, "packed={packed}");
+                let (got_c, got_s) = unpack_alpha_cutoff(packed);
+                assert!(
+                    (got_c - cutoff).abs() < 5e-4,
+                    "cutoff {cutoff} unpacked as {got_c} (mip_scale={mip_scale})"
+                );
+                assert!(
+                    (got_s - mip_scale).abs() < 1e-6,
+                    "mip_scale {mip_scale} unpacked as {got_s}"
+                );
+            }
+        }
     }
 }

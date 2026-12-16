@@ -7,7 +7,9 @@ use glam::Mat4;
 
 use super::config::PostProcessConfig;
 use super::film::FILM_WGSL;
-use super::shaders::{COMPOSITE_DEPTH_1X_DECL, COMPOSITE_DEPTH_MSAA_DECL, COMPOSITE_WGSL};
+use super::shaders::{
+    COMPOSITE_DEPTH_1X_DECL, COMPOSITE_DEPTH_MSAA_DECL, COMPOSITE_WGSL, MULTI_BOUNCE_AO_WGSL,
+};
 use super::{FXAA_INTERMEDIATE_FORMAT, create_fullscreen_pipeline};
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
@@ -24,7 +26,7 @@ pub(super) struct CompositeUniforms {
     vignette: [f32; 4],
     /// `[intensity, size_px, 0.0, 0.0]`; an `intensity` of `0.0` skips the grain.
     grain: [f32; 4],
-    /// `[grain_seed, 0, 0, 0]`.
+    /// `[grain_seed, multi_bounce_ao, 0, 0]`.
     seed: [u32; 4],
     /// `[inv_proj[2].z, inv_proj[3].z, inv_proj[2].w, inv_proj[3].w]` for view-space Z reconstruction.
     depth_proj: [f32; 4],
@@ -66,7 +68,12 @@ impl CompositeUniforms {
             } else {
                 [0.0; 4]
             },
-            seed: [grain.seed, 0, 0, 0],
+            seed: [
+                grain.seed,
+                u32::from(apply_ao && config.ssao.multi_bounce),
+                0,
+                0,
+            ],
             depth_proj: [0.0; 4],
             viewport: [1.0, 1.0, 1.0, 1.0],
         }
@@ -125,7 +132,8 @@ impl CompositePipelines {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-composite-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{FILM_WGSL}\n{depth_decl}\n{COMPOSITE_WGSL}").into(),
+                format!("{FILM_WGSL}\n{MULTI_BOUNCE_AO_WGSL}\n{depth_decl}\n{COMPOSITE_WGSL}")
+                    .into(),
             ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

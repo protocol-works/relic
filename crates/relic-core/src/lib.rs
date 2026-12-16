@@ -55,6 +55,7 @@
 pub mod animation;
 pub mod area_light;
 pub mod assets;
+pub mod atmosphere;
 pub mod bake;
 pub mod batched;
 pub mod bvh;
@@ -113,6 +114,10 @@ pub use assets::{
     load_obj_from_path, parse_glb, parse_glb_with_options, parse_gltf, parse_gltf_with_options,
     parse_gltf_with_resolver, parse_mtl, parse_obj, parse_obj_with_mtl, write_obj,
 };
+pub use atmosphere::{
+    ATMOSPHERE_MIE_PER_TURBIDITY, ATMOSPHERE_MIE_ZENITH_LENGTH, ATMOSPHERE_RADIANCE_SCALE,
+    ATMOSPHERE_RAYLEIGH_ZENITH_LENGTH, ATMOSPHERE_TOTAL_RAYLEIGH, AtmosphereConfig,
+};
 pub use bake::{
     BakeSettings, LightmapBake, LightmapPlacement, LightmapUnwrap, MAX_BAKE_BOUNCES, UnwrapOptions,
     bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, generate_lightmap_uvs,
@@ -159,10 +164,10 @@ pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_screen_height};
 pub use material::{
-    AmbientLight, BlendMode, DETAIL_NEUTRAL, DetailMap, DirectionalLight, Fog, HemisphereLight,
-    MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax,
-    PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial, blend_detail_normal,
-    decode_detail_normal, detail_albedo_factor,
+    AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
+    Fog, HemisphereLight, MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS,
+    Parallax, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial,
+    blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,

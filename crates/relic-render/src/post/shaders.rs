@@ -4,7 +4,8 @@
 mod ssao;
 
 pub(super) use ssao::{
-    AO_RAW_FORMAT, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
+    AO_RAW_FORMAT, MULTI_BOUNCE_AO_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
+    SSAO_DEPTH_MSAA_DECL,
 };
 
 pub(super) const OUTLINE_MASK_INSTANCED_WGSL: &str = r#"
@@ -491,7 +492,12 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
         // Shield self-luminous / blazing HDR emissive pixels from ambient occlusion darkening.
         let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
         let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
-        hdr = hdr * mix(ao_val, 1.0, shield);
+        let ao_rgb = select(
+            vec3<f32>(ao_val),
+            multi_bounce_ao(ao_val, estimate_hdr_albedo(hdr)),
+            u.seed.y != 0u,
+        );
+        hdr = hdr * mix(ao_rgb, vec3<f32>(1.0), shield);
     }
     if u.params.w > 0.5 {
         hdr = hdr + max(bloom_sample, vec3<f32>(0.0)) * max(u.params.y, 0.0);
