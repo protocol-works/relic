@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    AntiAliasing, ControlInput, ControlKind, Detail, FeatureDeck, FeatureId, FeatureScene, Gesture,
-    HostSetup, LightShafts, SceneKind,
+    AntiAliasing, ControlInput, ControlKind, Detail, FeatureDeck, FeatureFroxelFog, FeatureId,
+    FeatureScene, FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -37,6 +37,52 @@ fn with_anti_aliasing(config: PostProcessConfig, mode: Option<AntiAliasing>) -> 
         .with_fxaa(mode == AntiAliasing::Fxaa)
         .with_smaa(SmaaConfig::new().with_enabled(mode == AntiAliasing::Smaa))
         .with_taa(TaaConfig::new().with_enabled(mode == AntiAliasing::Taa))
+}
+
+/// `config` with the tone mapping operator a feature scene asks for.
+fn with_tone_mapping(
+    config: PostProcessConfig,
+    tone: Option<FeatureToneMapping>,
+) -> PostProcessConfig {
+    let Some(tone) = tone else {
+        return config;
+    };
+    config.with_tone_mapping(match tone {
+        FeatureToneMapping::Aces => ToneMapping::Aces,
+        FeatureToneMapping::AgX => ToneMapping::AgX,
+        FeatureToneMapping::PbrNeutral => ToneMapping::PbrNeutral,
+        FeatureToneMapping::Reinhard => ToneMapping::Reinhard,
+        FeatureToneMapping::None => ToneMapping::None,
+    })
+}
+
+/// `config` with the Visibility-Bitmask SSGI settings a feature scene asks for.
+fn with_vbgi(config: PostProcessConfig, vbgi: Option<FeatureVbgi>) -> PostProcessConfig {
+    let Some(vbgi) = vbgi else {
+        return config;
+    };
+    let ssao = config
+        .ssao
+        .with_enabled(true)
+        .with_half_res(true)
+        .with_vbgi(vbgi.enabled)
+        .with_gi_intensity(vbgi.gi_intensity)
+        .with_radius(vbgi.radius);
+    config.with_ssao(ssao)
+}
+
+/// `config` with the froxel volumetric fog a feature scene asks for.
+fn with_froxel_fog(config: PostProcessConfig, fog: Option<FeatureFroxelFog>) -> PostProcessConfig {
+    let Some(fog) = fog else {
+        return config;
+    };
+    config.with_froxel_fog(
+        FroxelFogConfig::new()
+            .with_density(fog.density)
+            .with_anisotropy(fog.anisotropy)
+            .with_max_distance(fog.max_distance)
+            .with_scattering_color(fog.color),
+    )
 }
 
 static FONT: OnceLock<Option<relic::core::Font>> = OnceLock::new();
@@ -265,10 +311,11 @@ impl AppState {
         match self.scene {
             SceneKind::Feature(id) => {
                 let scene = self.features.get(id);
-                with_anti_aliasing(
-                    with_light_shafts(config, scene.light_shafts()),
-                    scene.anti_aliasing(),
-                )
+                let config = with_light_shafts(config, scene.light_shafts());
+                let config = with_anti_aliasing(config, scene.anti_aliasing());
+                let config = with_tone_mapping(config, scene.tone_mapping());
+                let config = with_vbgi(config, scene.vbgi());
+                with_froxel_fog(config, scene.froxel_fog())
             }
             _ => config,
         }

@@ -324,13 +324,7 @@ struct BrdfSurface {
     aniso_at: f32,
     aniso_ab: f32,
     aniso_iso: f32,
-    ms_comp: vec3<f32>,
-    glint_strength: f32,
-    glint_density: f32,
-    glint_footprint: f32,
-    glint_uv: vec2<f32>,
-    glint_t: vec3<f32>,
-    glint_b: vec3<f32>,
+    ms_k: f32,
 };
 
 fn build_brdf_surface(
@@ -388,13 +382,7 @@ fn build_brdf_surface(
     surf.aniso_at = alpha;
     surf.aniso_ab = alpha;
     surf.aniso_iso = alpha * alpha;
-    surf.ms_comp = vec3<f32>(1.0);
-    surf.glint_strength = 0.0;
-    surf.glint_density = 64.0;
-    surf.glint_footprint = 0.0;
-    surf.glint_uv = vec2<f32>(0.0);
-    surf.glint_t = vec3<f32>(1.0, 0.0, 0.0);
-    surf.glint_b = vec3<f32>(0.0, 0.0, 1.0);
+    surf.ms_k = 0.0;
     return surf;
 }
 
@@ -414,11 +402,7 @@ fn eval_direct_brdf(
     let f = f_schlick(vdoth, surf.f0);
 
     let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    var spec = (d * g * inv_denom) * f * surf.ms_comp;
-    if surf.glint_strength > 0.0 {
-        let d_glint = eval_stochastic_glint_ndf(surf, h, ndoth);
-        spec += (d_glint * g * inv_denom) * f * surf.glint_strength;
-    }
+    let spec = (d * g * inv_denom) * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if surf.has_sheen {
@@ -527,10 +511,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
         let receive_shadow = shadow_mode >= 0.5;
-        let ao_glint = unpack_ao_glint(in.emissive_fog_shadow_ao.w);
-        let ao_intensity = ao_glint.x;
-        let glint_strength = ao_glint.y;
-        let glint_density = ao_glint.z;
+        let ao_intensity = unpack_ao_glint(in.emissive_fog_shadow_ao.w).x;
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
         let base_clearcoat = clamp(in.physical_params.x, 0.0, 1.0);
@@ -587,21 +568,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         );
         let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
         let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
-        let ms_comp = select(
-            vec3<f32>(1.0),
-            vec3<f32>(1.0) + f0 * (1.0 / e_ss - 1.0),
-            u.irr_fog.w > 0.5,
-        );
-        surf.ms_comp = ms_comp;
-        if glint_strength > 0.0 {
-            let gt = glint_tangent_frame(n, dp1, dp2, duv1, duv2);
-            surf.glint_strength = glint_strength;
-            surf.glint_density = glint_density;
-            surf.glint_footprint = max(length(duv1), length(duv2));
-            surf.glint_uv = in.uv;
-            surf.glint_t = gt;
-            surf.glint_b = cross(n, gt);
-        }
+        let ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        surf.ms_k = ms_k;
         let aniso_strength = min(length(aniso_film.xy), 1.0);
         if aniso_strength > 1e-4 {
             let stretch = aniso_direction(n, dp1, dp2, duv1, duv2, aniso_film.xy / aniso_strength);
@@ -798,6 +766,14 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let pos_kind = u.li
 
 /// Fragment stage after the light loop.
 const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
+        let ao_glint_tail = unpack_ao_glint(in.emissive_fog_shadow_ao.w);
+        if ao_glint_tail.y > 0.0 {
+            lo += eval_glint_direct(
+                surf, in.world_pos, in.uv, dp1, dp2, duv1, duv2,
+                ao_glint_tail.y, ao_glint_tail.z, shadow_mask,
+            );
+        }
+        let ms_comp = vec3<f32>(1.0) + f0 * ms_k;
         let studio_fill = max(u.irr_fog.z, 0.0);
         if rim_global > 0.0 && env_scale > 0.0 && studio_fill > 0.0 {
             let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));

@@ -103,20 +103,29 @@ fn eval_glint_level(
 }
 
 // Constant-time O(1) screen-footprint stochastic microfacet glint NDF for half-vector `h`.
-fn eval_stochastic_glint_ndf(surf: BrdfSurface, h: vec3<f32>, ndoth: f32) -> f32 {
+fn eval_stochastic_glint_ndf(
+    alpha2: f32,
+    glint_t: vec3<f32>,
+    glint_b: vec3<f32>,
+    glint_uv: vec2<f32>,
+    glint_density: f32,
+    glint_footprint: f32,
+    h: vec3<f32>,
+    ndoth: f32,
+) -> f32 {
     if ndoth <= 1e-3 {
         return 0.0;
     }
     let inv_ndoth = 1.0 / max(ndoth, 0.05);
-    let slope_h = vec2<f32>(dot(h, surf.glint_t), dot(h, surf.glint_b)) * inv_ndoth;
+    let slope_h = vec2<f32>(dot(h, glint_t), dot(h, glint_b)) * inv_ndoth;
 
-    let macro_sigma = max(sqrt(surf.alpha2), 0.04) * 0.75;
+    let macro_sigma = max(sqrt(alpha2), 0.04) * 0.75;
     // Microfacet angular aperture: tight enough for crisp sparkles, wide enough to remain stable.
     let micro_sigma = clamp(macro_sigma * 0.14, 0.012, 0.08);
     let micro_r2 = micro_sigma * micro_sigma;
 
-    let p = surf.glint_uv * surf.glint_density;
-    let fp = max(surf.glint_footprint * surf.glint_density, 1e-4);
+    let p = glint_uv * glint_density;
+    let fp = max(glint_footprint * glint_density, 1e-4);
     let lod = clamp(log2(fp), 0.0, 12.0);
     let l0 = i32(floor(lod));
     let frac_lod = fract(lod);
@@ -127,5 +136,78 @@ fn eval_stochastic_glint_ndf(surf: BrdfSurface, h: vec3<f32>, ndoth: f32) -> f32
     let ndoth2 = ndoth * ndoth;
     let jacobian = 1.0 / max(ndoth2 * ndoth2, 0.05);
     return mix(g0, g1, frac_lod) * jacobian * 0.035;
+}
+
+// Evaluates direct-light stochastic glints outside the main clustered light loop so non-glint
+// materials pay zero register pressure in the hot `eval_direct_brdf` loop.
+fn eval_glint_direct(
+    surf: BrdfSurface,
+    world_pos: vec3<f32>,
+    uv: vec2<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    glint_strength: f32,
+    glint_density: f32,
+    shadow_mask: f32,
+) -> vec3<f32> {
+    let gt = glint_tangent_frame(surf.n, dp1, dp2, duv1, duv2);
+    let gb = cross(surf.n, gt);
+    let footprint = max(length(duv1), length(duv2));
+    let count = min(u32(u.counts.x + 0.5), 128u);
+    var accum = vec3<f32>(0.0);
+
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let pos_kind = u.lights[i].pos_kind;
+        let kind = pos_kind.w;
+        let color_int = u.lights[i].color_intensity;
+        let l_intensity = color_int.w;
+        if l_intensity <= 0.0 || kind >= 2.5 {
+            continue;
+        }
+        var l = vec3<f32>(0.0, 1.0, 0.0);
+        var rad = vec3<f32>(0.0);
+        if kind < 0.5 {
+            l = normalize(u.lights[i].dir_range.xyz);
+            rad = vec3<f32>(1.0, 0.985, 0.96) * color_int.rgb * (l_intensity * 2.35 * shadow_mask);
+        } else {
+            let to_light = pos_kind.xyz - world_pos;
+            let dist2 = dot(to_light, to_light);
+            let range = u.lights[i].dir_range.w;
+            if range > 0.0 && dist2 >= range * range {
+                continue;
+            }
+            l = to_light * inverseSqrt(max(dist2, 1e-8));
+            let atten = distance_attenuation_sq(dist2, range);
+            var cone = 1.0;
+            if kind >= 1.5 {
+                let spot_dir = normalize(u.lights[i].dir_range.xyz);
+                let cos_a = dot(-l, spot_dir);
+                let spot_shadow = u.lights[i].spot_shadow;
+                cone = smoothstep(spot_shadow.y, spot_shadow.x, cos_a);
+                if cone <= 0.0 {
+                    continue;
+                }
+            }
+            rad = color_int.rgb * (l_intensity * 2.35 * atten * cone * shadow_mask);
+        }
+        let ndotl = dot(surf.n, l);
+        if ndotl <= 0.0 {
+            continue;
+        }
+        let h = normalize(surf.v + l);
+        let ndoth = max(dot(surf.n, h), 0.0);
+        let vdoth = max(dot(surf.v, h), 0.0);
+        let d_glint = eval_stochastic_glint_ndf(
+            surf.alpha2, gt, gb, uv, glint_density, footprint, h, ndoth,
+        );
+        let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
+        let g = surf.gv * gl;
+        let f = f_schlick(vdoth, surf.f0);
+        let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
+        accum += (d_glint * g * inv_denom) * f * (glint_strength * ndotl) * rad;
+    }
+    return accum;
 }
 "#;

@@ -15,12 +15,14 @@ mod geometry;
 mod gltf_export;
 mod instancing;
 mod light_shafts;
+mod pbr_papers;
 mod primitives;
 mod reflections;
 mod splats;
 mod stage;
 mod surface_detail;
 mod text;
+mod vbgi_atmosphere;
 
 use std::path::Path;
 
@@ -38,11 +40,13 @@ pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
+pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
 pub use splats::GaussianSplats;
 pub use surface_detail::SurfaceDetail;
 pub use text::Typography;
+pub use vbgi_atmosphere::VbgiAtmosphere;
 
 /// Static description of a feature scene, shown in menus and the info panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +129,14 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SurfaceDetail::INFO,
         build: || Box::new(SurfaceDetail::new()),
+    },
+    FeatureEntry {
+        info: PbrPapers::INFO,
+        build: || Box::new(PbrPapers::new()),
+    },
+    FeatureEntry {
+        info: VbgiAtmosphere::INFO,
+        build: || Box::new(VbgiAtmosphere::new()),
     },
 ];
 
@@ -465,6 +477,48 @@ pub struct LightShafts {
     pub anisotropy: f32,
 }
 
+/// Tone mapping operator a feature scene asks its host to use (see
+/// [`FeatureScene::tone_mapping`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureToneMapping {
+    /// ACES filmic tone mapping.
+    Aces,
+    /// Blender-style AgX filmic tone mapping.
+    AgX,
+    /// Khronos PBR Neutral tone mapping.
+    PbrNeutral,
+    /// Reinhard tone mapping.
+    Reinhard,
+    /// Linear pass-through without tone mapping.
+    None,
+}
+
+/// Visibility-bitmask SSGI settings a feature scene asks its host to apply (see
+/// [`FeatureScene::vbgi`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureVbgi {
+    /// Whether Visibility-Bitmask SSGI is enabled on top of SSAO.
+    pub enabled: bool,
+    /// Indirect diffuse color-bounce strength.
+    pub gi_intensity: f32,
+    /// World-space horizon-search radius.
+    pub radius: f32,
+}
+
+/// Froxel volumetric fog settings a feature scene asks its host to apply (see
+/// [`FeatureScene::froxel_fog`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureFroxelFog {
+    /// Base volumetric density per world unit.
+    pub density: f32,
+    /// Henyey-Greenstein forward-scattering anisotropy in `-0.95..=0.95`.
+    pub anisotropy: f32,
+    /// Maximum distance of the froxel volume in world units.
+    pub max_distance: f32,
+    /// Linear RGB scattering tint.
+    pub color: [f32; 3],
+}
+
 /// An anti-aliasing mode a scene asks its host for (see [`FeatureScene::anti_aliasing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AntiAliasing {
@@ -596,6 +650,22 @@ pub trait FeatureScene {
     /// The anti-aliasing mode the host should use right now, or `None` for the host's own
     /// choice. Hosts without post-processing ignore it.
     fn anti_aliasing(&self) -> Option<AntiAliasing> {
+        None
+    }
+
+    /// The tone mapping operator the host should use right now, or `None` for the host's default.
+    fn tone_mapping(&self) -> Option<FeatureToneMapping> {
+        None
+    }
+
+    /// Visibility-bitmask SSGI parameters the host should apply right now, or `None` to keep the
+    /// host's default SSAO settings.
+    fn vbgi(&self) -> Option<FeatureVbgi> {
+        None
+    }
+
+    /// Froxel volumetric fog parameters the host should apply right now, if any.
+    fn froxel_fog(&self) -> Option<FeatureFroxelFog> {
         None
     }
 

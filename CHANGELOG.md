@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StandardMaterial::hex_tiling` (`StandardMaterial::with_hex_tiling`, default `false`) enables
   zero-LUT Mikkelsen 3-tap triangle/hex-grid stochastic UV sampling with rotated `textureSampleGrad`
   derivatives and tangent-space normal counter-rotation (zero cost when disabled).
+- Added two interactive Relic+Rune feature showcase scenes in `relic-example-scenes` (`pbr-papers`
+  and `vbgi-atmosphere`) with `FeatureScene` hooks for tone mapping, VBGI, and froxel fog wired in
+  `rune-embed`.
 
 ### Added — Visibility-Bitmask Screen-Space Indirect Lighting (VBGI)
 
