@@ -5,7 +5,7 @@
 
 use std::f32::consts::TAU;
 
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 use relic_core::Camera;
 
 const MAX_SUBSTEP: f32 = 1.0 / 240.0;
@@ -169,11 +169,18 @@ impl SpringVec3 {
         let steps = (dt / MAX_SUBSTEP).ceil().max(1.0) as u32;
         let h = dt / steps as f32;
         let before = self.value;
+        let target = Vec3A::from(self.target);
+        let mut value = Vec3A::from(self.value);
+        let mut velocity = Vec3A::from(self.velocity);
+        let stiffness = self.stiffness;
+        let damping = self.damping;
         for _ in 0..steps {
-            let accel = (self.target - self.value) * self.stiffness - self.velocity * self.damping;
-            self.velocity += accel * h;
-            self.value += self.velocity * h;
+            let accel = (target - value) * stiffness - velocity * damping;
+            velocity += accel * h;
+            value += velocity * h;
         }
+        self.value = Vec3::from(value);
+        self.velocity = Vec3::from(velocity);
         // See `SpringValue::step`: a step that cannot move the value any closer has arrived.
         let reach = STALL_TOLERANCE * self.target.abs().max_element().max(1.0);
         let stalled =

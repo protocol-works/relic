@@ -1,19 +1,23 @@
 //! Flat, array-backed 12-bin Surface Area Heuristic (SAH) Bounding Volume Hierarchy ([`Bvh`])
-//! for `O(log N)` exact Möller–Trumbore triangle-mesh raycasting.
+//! collapsed into a 4-wide SoA QBVH (`glam::Vec4` / `glam::Vec3A`) for `O(log N)` exact
+//! Möller–Trumbore triangle-mesh raycasting.
 //!
 //! [`MeshData`] builds and caches a [`Bvh`] lazily on demand for meshes with at
 //! least 24 triangles, keeping small primitives (`BoxGeometry`, `PlaneGeometry`) allocation-free
 //! while accelerating dense procedural and custom meshes by orders of magnitude.
 
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec3A};
 
 use crate::camera::Ray;
 use crate::geometry::{MeshData, Vertex};
-use crate::raycast::{Aabb, TriangleHit, raycast_triangle};
+use crate::raycast::{Aabb, TriangleHit};
 
+mod binary;
+mod sah;
 mod wide;
 
-const NUM_SAH_BINS: usize = 12;
+use binary::{LeafTester, RaySlabPrecomp};
+
 const MAX_LEAF_TRIS: usize = 4;
 const MAX_TREE_DEPTH: u32 = 48;
 const TRAVERSAL_STACK_CAP: usize = 64;
@@ -51,62 +55,17 @@ struct BvhNode {
     tri_count: u32,
 }
 
-#[derive(Clone, Copy)]
-struct TriBuildInfo {
-    face_index: u32,
-    a: Vec3,
-    e1: Vec3,
-    e2: Vec3,
-    aabb: Aabb,
-    centroid: Vec3,
-}
-
+/// Pre-packed 16-byte-aligned SIMD triangle (`Vec3A`) with cached surface normal and UVs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LeafTri {
-    a: Vec3,
-    e1: Vec3,
-    e2: Vec3,
+    a: Vec3A,
+    e1: Vec3A,
+    e2: Vec3A,
     face_index: u32,
-}
-
-#[derive(Clone, Copy)]
-struct SahBin {
-    count: u32,
-    aabb: Aabb,
-}
-
-impl SahBin {
-    const EMPTY: Self = Self {
-        count: 0,
-        aabb: Aabb {
-            min: Vec3::splat(f32::INFINITY),
-            max: Vec3::splat(f32::NEG_INFINITY),
-        },
-    };
-
-    #[inline]
-    fn include(&mut self, tri_aabb: Aabb) {
-        self.count += 1;
-        self.aabb.min = self.aabb.min.min(tri_aabb.min);
-        self.aabb.max = self.aabb.max.max(tri_aabb.max);
-    }
-
-    #[inline]
-    fn merge(self, other: Self) -> Self {
-        if self.count == 0 {
-            return other;
-        }
-        if other.count == 0 {
-            return self;
-        }
-        Self {
-            count: self.count + other.count,
-            aabb: Aabb {
-                min: self.aabb.min.min(other.aabb.min),
-                max: self.aabb.max.max(other.aabb.max),
-            },
-        }
-    }
+    normal: Vec3,
+    uv_a: Vec2,
+    uv_b: Vec2,
+    uv_c: Vec2,
 }
 
 #[inline]
@@ -121,136 +80,26 @@ fn aabb_half_area(aabb: Aabb) -> f32 {
 /// `t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t`, or `None` on a miss.
 #[inline]
 pub fn raycast_aabb_distance(ray: &Ray, aabb: &Aabb, max_t: f32) -> Option<f32> {
-    if ray.dir.length_squared() < 1e-12 {
+    let dir_a = Vec3A::from(ray.dir);
+    if dir_a.length_squared() < 1e-12 {
         return None;
+    }
+    if !dir_a.abs().cmplt(Vec3A::splat(1e-12)).any() {
+        let origin_a = Vec3A::from(ray.origin);
+        let inv_dir_a = Vec3A::ONE / dir_a;
+        let t0 = (Vec3A::from(aabb.min) - origin_a) * inv_dir_a;
+        let t1 = (Vec3A::from(aabb.max) - origin_a) * inv_dir_a;
+        let t_enter = t0.min(t1).max_element();
+        let t_exit = t0.max(t1).min_element();
+        return if t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t {
+            Some(t_enter.max(0.0))
+        } else {
+            None
+        };
     }
     RaySlabPrecomp::new(ray)
         .intersect_raw(aabb, max_t, 0.0)
         .map(|t| t.max(0.0))
-}
-
-#[derive(Clone, Copy)]
-struct RaySlabPrecomp {
-    origin_v: Vec3,
-    inv_dir_v: Vec3,
-    origin: [f32; 3],
-    inv_dir: [f32; 3],
-    parallel: [bool; 3],
-    has_parallel: bool,
-}
-
-impl RaySlabPrecomp {
-    #[inline]
-    fn new(ray: &Ray) -> Self {
-        let origin = ray.origin.to_array();
-        let dir = ray.dir.to_array();
-        let mut inv_dir = [0.0_f32; 3];
-        let mut parallel = [false; 3];
-        let mut has_parallel = false;
-        for axis in 0..3 {
-            if dir[axis].abs() < 1e-12 {
-                parallel[axis] = true;
-                has_parallel = true;
-            } else {
-                inv_dir[axis] = 1.0 / dir[axis];
-            }
-        }
-        Self {
-            origin_v: ray.origin,
-            inv_dir_v: Vec3::from_array(inv_dir),
-            origin,
-            inv_dir,
-            parallel,
-            has_parallel,
-        }
-    }
-
-    /// Returns raw unclamped `t_enter` when `t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t`.
-    #[inline]
-    fn intersect_raw(&self, aabb: &Aabb, max_t: f32, pad: f32) -> Option<f32> {
-        if !self.has_parallel {
-            let pad_v = Vec3::splat(pad);
-            let t0 = (aabb.min - pad_v - self.origin_v) * self.inv_dir_v;
-            let t1 = (aabb.max + pad_v - self.origin_v) * self.inv_dir_v;
-            let near = t0.min(t1);
-            let far = t0.max(t1);
-            let t_enter = near.max_element();
-            let t_exit = far.min_element();
-            return if t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t {
-                Some(t_enter)
-            } else {
-                None
-            };
-        }
-
-        let mut t_enter = f32::NEG_INFINITY;
-        let mut t_exit = f32::INFINITY;
-        for axis in 0..3 {
-            let lo = aabb.min[axis] - pad;
-            let hi = aabb.max[axis] + pad;
-            let o = self.origin[axis];
-            if self.parallel[axis] {
-                if o < lo || o > hi {
-                    return None;
-                }
-            } else {
-                let inv = self.inv_dir[axis];
-                let t0 = (lo - o) * inv;
-                let t1 = (hi - o) * inv;
-                let (near_t, far_t) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-                if near_t > t_enter {
-                    t_enter = near_t;
-                }
-                if far_t < t_exit {
-                    t_exit = far_t;
-                }
-                if t_enter > t_exit {
-                    return None;
-                }
-            }
-        }
-        if t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t {
-            Some(t_enter)
-        } else {
-            None
-        }
-    }
-}
-
-#[inline]
-fn raycast_precomp_edges(
-    origin: Vec3,
-    dir: Vec3,
-    a: Vec3,
-    edge1: Vec3,
-    edge2: Vec3,
-    cull_backfaces: bool,
-) -> Option<(f32, f32, f32)> {
-    // Every rejection test is evaluated and combined into one branch. Which test a ray fails
-    // varies from triangle to triangle, but most triangles in a visited leaf are missed, so the
-    // single combined branch predicts well where a chain of early returns would not.
-    let pvec = dir.cross(edge2);
-    let det = edge1.dot(pvec);
-    let facing = if cull_backfaces {
-        det > DET_EPS
-    } else {
-        det.abs() > DET_EPS
-    };
-    let inv_det = 1.0 / det;
-    let tvec = origin - a;
-    let raw_u = tvec.dot(pvec) * inv_det;
-    let qvec = tvec.cross(edge1);
-    let raw_v = dir.dot(qvec) * inv_det;
-    let t = edge2.dot(qvec) * inv_det;
-    let inside = (-BARY_EPS..=1.0 + BARY_EPS).contains(&raw_u)
-        & (raw_v >= -BARY_EPS)
-        & (raw_u + raw_v <= 1.0 + BARY_EPS);
-    if !(facing & inside & (t >= 0.0)) {
-        return None;
-    }
-
-    let (u, v) = clamp_barycentrics(raw_u, raw_v);
-    Some((t, u, v))
 }
 
 /// Determinants at or below this are treated as a ray parallel to the triangle.
@@ -272,102 +121,16 @@ fn clamp_barycentrics(raw_u: f32, raw_v: f32) -> (f32, f32) {
     (u, v)
 }
 
-/// The closest triangle found so far for one ray, and how to test a leaf against it. Shared by
-/// the binary and the four-wide traversal so both apply the same closest-hit and tie-break rule.
-struct LeafTester<'a> {
-    bvh: &'a Bvh,
-    vertices: &'a [Vertex],
-    indices: &'a [u16],
-    ray: &'a Ray,
-    cull_backfaces: bool,
-    flip_winding: bool,
-    use_cached_leaf_tris: bool,
-    best_t: f32,
-    /// `(u, v, face_index)` of the closest hit.
-    best_hit: Option<(f32, f32, usize)>,
-    triangles_tested: u32,
-}
-
-impl LeafTester<'_> {
-    /// Tests the `count` leaf triangles starting at `first` in the tree's triangle order.
-    #[inline]
-    fn test_leaf(&mut self, first: usize, count: usize) {
-        let end = first.saturating_add(count);
-        let flipped = self.flip_winding && self.cull_backfaces;
-        if self.use_cached_leaf_tris {
-            let Some(leaf) = self.bvh.leaf_tris.get(first..end) else {
-                return;
-            };
-            for lt in leaf {
-                self.triangles_tested += 1;
-                let (origin, dir) = (self.ray.origin, self.ray.dir);
-                let hit = if flipped {
-                    raycast_precomp_edges(origin, dir, lt.a, lt.e2, lt.e1, true)
-                        .map(|(t, u_ac, v_ab)| (t, v_ab, u_ac))
-                } else {
-                    raycast_precomp_edges(origin, dir, lt.a, lt.e1, lt.e2, self.cull_backfaces)
-                };
-                if let Some((t, u, v)) = hit {
-                    self.consider(t, u, v, lt.face_index as usize);
-                }
-            }
-            return;
-        }
-
-        let Some(leaf_faces) = self.bvh.tri_order.get(first..end) else {
-            return;
-        };
-        for &face_u32 in leaf_faces {
-            let face_index = face_u32 as usize;
-            let base = face_index.saturating_mul(3);
-            let Some(tri) = self.indices.get(base..base + 3) else {
-                continue;
-            };
-            let (Some(va), Some(vb), Some(vc)) = (
-                self.vertices.get(tri[0] as usize),
-                self.vertices.get(tri[1] as usize),
-                self.vertices.get(tri[2] as usize),
-            ) else {
-                continue;
-            };
-            self.triangles_tested += 1;
-            let a = Vec3::from(va.pos);
-            let b = Vec3::from(vb.pos);
-            let c = Vec3::from(vc.pos);
-            let hit = if flipped {
-                raycast_triangle(self.ray, a, c, b, true).map(|(t, u_ac, v_ab)| (t, v_ab, u_ac))
-            } else {
-                raycast_triangle(self.ray, a, b, c, self.cull_backfaces)
-            };
-            if let Some((t, u, v)) = hit {
-                self.consider(t, u, v, face_index);
-            }
-        }
-    }
-
-    /// Keeps a hit that is closer than the best so far, or equally close with a lower face index.
-    #[inline]
-    fn consider(&mut self, t: f32, u: f32, v: f32, face_index: usize) {
-        let wins = match self.best_hit {
-            None => true,
-            Some((_, _, best_face)) => {
-                t < self.best_t || (t <= self.best_t && face_index < best_face)
-            }
-        };
-        if wins {
-            self.best_t = t;
-            self.best_hit = Some((u, v, face_index));
-        }
-    }
-}
-
 /// Flat contiguous Bounding Volume Hierarchy built with 12-bin Surface Area Heuristic (SAH)
-/// partitioning for allocation-free front-to-back triangle raycasting.
+/// partitioning and collapsed into a 4-wide SoA QBVH for allocation-free SIMD triangle raycasting.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bvh {
     nodes: Vec<BvhNode>,
-    /// Four-wide collapse of `nodes` used by raycasts; empty when the tree is too deep for it.
+    /// Four-wide SoA collapse of `nodes` used by raycasts; empty when the tree is too deep for it.
     wide: wide::WideTree,
+    root_bounds: Option<Aabb>,
+    root_min_pad: Vec3A,
+    root_max_pad: Vec3A,
     tri_order: Vec<u32>,
     leaf_tris: Vec<LeafTri>,
     source_triangle_count: usize,
@@ -403,7 +166,8 @@ fn sample_index_stamp(indices: &[u16]) -> [u16; 3] {
 }
 
 impl Bvh {
-    /// Builds a 12-bin SAH [`Bvh`] over indexed counter-clockwise triangles `(vertices, indices)`.
+    /// Builds a 12-bin SAH [`Bvh`] (plus its 4-wide SoA QBVH collapse) over indexed
+    /// counter-clockwise triangles `(vertices, indices)`.
     pub fn build(vertices: &[Vertex], indices: &[u16]) -> Self {
         let source_triangle_count = indices.len() / 3;
         let source_vertex_count = vertices.len();
@@ -411,64 +175,31 @@ impl Bvh {
         let index_stamp = sample_index_stamp(indices);
         if vertices.is_empty() || source_triangle_count == 0 {
             return Self {
-                nodes: Vec::new(),
-                wide: wide::WideTree::default(),
-                tri_order: Vec::new(),
-                leaf_tris: Vec::new(),
                 source_triangle_count,
                 source_vertex_count,
                 vertex_stamp,
                 index_stamp,
-                leaf_count: 0,
-                max_depth: 0,
+                ..Self::default()
             };
         }
 
-        let mut build_tris = Vec::with_capacity(source_triangle_count);
-        for (face_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
-            let (Some(va), Some(vb), Some(vc)) = (
-                vertices.get(tri[0] as usize),
-                vertices.get(tri[1] as usize),
-                vertices.get(tri[2] as usize),
-            ) else {
-                continue;
-            };
-            let a = Vec3::from(va.pos);
-            let b = Vec3::from(vb.pos);
-            let c = Vec3::from(vc.pos);
-            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
-                continue;
-            }
-            let lo = a.min(b).min(c);
-            let hi = a.max(b).max(c);
-            build_tris.push(TriBuildInfo {
-                face_index: face_idx as u32,
-                a,
-                e1: b - a,
-                e2: c - a,
-                aabb: Aabb { min: lo, max: hi },
-                centroid: (a + b + c) * (1.0 / 3.0),
-            });
-        }
-
+        let mut build_tris = sah::extract_build_tris(vertices, indices);
         if build_tris.is_empty() {
             return Self {
-                nodes: Vec::new(),
-                wide: wide::WideTree::default(),
-                tri_order: Vec::new(),
-                leaf_tris: Vec::new(),
                 source_triangle_count,
                 source_vertex_count,
                 vertex_stamp,
                 index_stamp,
-                leaf_count: 0,
-                max_depth: 0,
+                ..Self::default()
             };
         }
 
         let mut bvh = Self {
             nodes: Vec::with_capacity(build_tris.len() * 2),
             wide: wide::WideTree::default(),
+            root_bounds: None,
+            root_min_pad: Vec3A::ZERO,
+            root_max_pad: Vec3A::ZERO,
             tri_order: Vec::with_capacity(build_tris.len()),
             leaf_tris: Vec::with_capacity(build_tris.len()),
             source_triangle_count,
@@ -479,6 +210,12 @@ impl Bvh {
             max_depth: 0,
         };
         bvh.build_recursive(&mut build_tris, 1);
+        if let Some(root) = bvh.nodes.first() {
+            bvh.root_bounds = Some(root.aabb);
+            let pad = Vec3A::splat(SLAB_PAD_EPS);
+            bvh.root_min_pad = Vec3A::from(root.aabb.min) - pad;
+            bvh.root_max_pad = Vec3A::from(root.aabb.max) + pad;
+        }
         if bvh.max_depth <= wide::MAX_COLLAPSE_DEPTH {
             bvh.wide = wide::collapse(&bvh.nodes, &bvh.leaf_tris);
         }
@@ -493,7 +230,7 @@ impl Bvh {
     /// Returns `true` when the hierarchy contains zero triangles.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.root_bounds.is_none()
     }
 
     /// Number of source triangles (`indices.len() / 3`) this BVH was built over.
@@ -513,7 +250,7 @@ impl Bvh {
     /// Root bounding box enclosing all valid triangles, or `None` if empty.
     #[inline]
     pub fn root_aabb(&self) -> Option<Aabb> {
-        self.nodes.first().map(|n| n.aabb)
+        self.root_bounds
     }
 
     /// Structural node, leaf, and depth statistics for this hierarchy.
@@ -540,10 +277,8 @@ impl Bvh {
             };
             out.push((depth, node.aabb));
             if node.tri_count == 0 && depth < max_depth {
-                let left_idx = node_idx + 1;
-                let right_idx = node.right_or_first;
-                stack.push((right_idx, depth + 1));
-                stack.push((left_idx, depth + 1));
+                stack.push((node.right_or_first, depth + 1));
+                stack.push((node_idx + 1, depth + 1));
             }
         }
     }
@@ -586,15 +321,13 @@ impl Bvh {
                     out_faces.extend_from_slice(leaf_tris);
                 }
             } else {
-                let left_idx = node_idx + 1;
-                let right_idx = node.right_or_first;
-                stack.push(right_idx);
-                stack.push(left_idx);
+                stack.push(node.right_or_first);
+                stack.push(node_idx + 1);
             }
         }
     }
 
-    /// Exact Möller–Trumbore raycast accelerated by front-to-back BVH traversal.
+    /// Exact Möller–Trumbore raycast accelerated by front-to-back 4-wide SIMD QBVH traversal.
     #[inline]
     pub fn raycast(
         &self,
@@ -603,8 +336,51 @@ impl Bvh {
         ray: &Ray,
         double_sided: bool,
     ) -> Option<TriangleHit> {
-        self.raycast_inner(vertices, indices, ray, double_sided, false)
+        self.raycast_inner_tracked::<false>(vertices, indices, ray, double_sided, false)
             .0
+    }
+
+    /// Fast early-exit occlusion test returning `true` when `ray` hits any triangle at distance
+    /// `0.0 <= t < max_t`.
+    pub fn raycast_any(
+        &self,
+        vertices: &[Vertex],
+        indices: &[u16],
+        ray: &Ray,
+        max_t: f32,
+        double_sided: bool,
+    ) -> bool {
+        if self.root_bounds.is_none() || max_t <= 0.0 || max_t.is_nan() {
+            return false;
+        }
+        let dir_a = Vec3A::from(ray.dir);
+        if dir_a.length_squared() < 1e-12 {
+            return false;
+        }
+        let use_cached = self.matches_source(vertices, indices);
+        if !self.wide.is_empty() && use_cached && !dir_a.abs().cmplt(Vec3A::splat(1e-12)).any() {
+            let origin_a = Vec3A::from(ray.origin);
+            let inv_dir_a = Vec3A::ONE / dir_a;
+            let neg_o_inv_a = -origin_a * inv_dir_a;
+            if neg_o_inv_a.is_finite() {
+                let t0 = (self.root_min_pad - origin_a) * inv_dir_a;
+                let t1 = (self.root_max_pad - origin_a) * inv_dir_a;
+                let t_enter = t0.min(t1).max_element();
+                let t_exit = t0.max(t1).min_element();
+                if !(t_enter <= t_exit && t_exit >= 0.0 && t_enter < max_t) {
+                    return false;
+                }
+                return wide::traverse_any(
+                    &self.wide,
+                    ray,
+                    Vec3::from(inv_dir_a),
+                    Vec3::from(neg_o_inv_a),
+                    max_t,
+                    !double_sided,
+                );
+            }
+        }
+        self.raycast_bounded_binary(vertices, indices, ray, max_t, double_sided, use_cached)
     }
 
     /// Exact Möller–Trumbore raycast returning both the winning [`TriangleHit`] and [`BvhTraverseStats`].
@@ -616,9 +392,10 @@ impl Bvh {
         ray: &Ray,
         double_sided: bool,
     ) -> (Option<TriangleHit>, BvhTraverseStats) {
-        self.raycast_inner(vertices, indices, ray, double_sided, false)
+        self.raycast_inner_tracked::<true>(vertices, indices, ray, double_sided, false)
     }
 
+    #[inline]
     pub(crate) fn raycast_inner(
         &self,
         vertices: &[Vertex],
@@ -627,17 +404,60 @@ impl Bvh {
         double_sided: bool,
         flip_winding: bool,
     ) -> (Option<TriangleHit>, BvhTraverseStats) {
+        self.raycast_inner_tracked::<false>(vertices, indices, ray, double_sided, flip_winding)
+    }
+
+    pub(crate) fn raycast_inner_tracked<const TRACK_STATS: bool>(
+        &self,
+        vertices: &[Vertex],
+        indices: &[u16],
+        ray: &Ray,
+        double_sided: bool,
+        flip_winding: bool,
+    ) -> (Option<TriangleHit>, BvhTraverseStats) {
         let mut stats = BvhTraverseStats::default();
-        if self.nodes.is_empty() || ray.dir.length_squared() < 1e-12 {
+        let Some(root_aabb) = &self.root_bounds else {
+            return (None, stats);
+        };
+        let dir_a = Vec3A::from(ray.dir);
+        if dir_a.length_squared() < 1e-12 {
             return (None, stats);
         }
 
+        let use_cached = self.matches_source(vertices, indices);
+        // Fast SIMD path: non-axis-parallel ray on an unmutated mesh with a 4-wide SoA QBVH.
+        if !self.wide.is_empty() && use_cached && !dir_a.abs().cmplt(Vec3A::splat(1e-12)).any() {
+            let origin_a = Vec3A::from(ray.origin);
+            let inv_dir_a = Vec3A::ONE / dir_a;
+            let neg_o_inv_a = -origin_a * inv_dir_a;
+            if neg_o_inv_a.is_finite() {
+                if TRACK_STATS {
+                    stats.nodes_visited += 1;
+                }
+                let t0 = (self.root_min_pad - origin_a) * inv_dir_a;
+                let t1 = (self.root_max_pad - origin_a) * inv_dir_a;
+                let t_enter = t0.min(t1).max_element();
+                let t_exit = t0.max(t1).min_element();
+                if !(t_enter <= t_exit && t_exit >= 0.0) {
+                    return (None, stats);
+                }
+                let hit = wide::traverse::<TRACK_STATS>(
+                    &self.wide,
+                    ray,
+                    Vec3::from(inv_dir_a),
+                    Vec3::from(neg_o_inv_a),
+                    f32::INFINITY,
+                    !double_sided,
+                    flip_winding,
+                    &mut stats,
+                );
+                return (hit, stats);
+            }
+        }
+
         let pre = RaySlabPrecomp::new(ray);
-        let Some(root) = self.nodes.first() else {
-            return (None, stats);
-        };
         stats.nodes_visited += 1;
-        let Some(root_t) = pre.intersect_raw(&root.aabb, f32::INFINITY, SLAB_PAD_EPS) else {
+        let Some(root_t) = pre.intersect_raw(root_aabb, f32::INFINITY, SLAB_PAD_EPS) else {
             return (None, stats);
         };
 
@@ -646,35 +466,23 @@ impl Bvh {
             vertices,
             indices,
             ray,
+            origin_a: pre.origin_v,
+            dir_a,
             cull_backfaces: !double_sided,
             flip_winding,
-            use_cached_leaf_tris: self.matches_source(vertices, indices),
+            use_cached_leaf_tris: use_cached,
             best_t: f32::INFINITY,
             best_hit: None,
             triangles_tested: 0,
         };
-
-        // The wide tree carries its own copy of the triangles, so it only stands in for the
-        // source mesh while that mesh is unchanged.
-        if !pre.has_parallel && !self.wide.is_empty() && tester.use_cached_leaf_tris {
-            wide::traverse(
-                &self.wide,
-                pre.origin_v,
-                pre.inv_dir_v,
-                root_t,
-                &mut tester,
-                &mut stats,
-            );
-        } else {
-            self.traverse_binary(&pre, root_t, &mut tester, &mut stats);
-        }
+        self.traverse_binary(&pre, root_t, &mut tester, &mut stats);
         stats.triangles_tested = tester.triangles_tested;
-        let best_t = tester.best_t;
-        let best_hit = tester.best_hit;
 
-        let Some((u, v, face_index)) = best_hit else {
+        let Some((u, v, face_index)) = tester.best_hit else {
             return (None, stats);
         };
+        let distance = tester.best_t;
+        let w = (1.0 - u - v).max(0.0);
         let base = face_index.saturating_mul(3);
         let Some(tri) = indices.get(base..base + 3) else {
             return (None, stats);
@@ -686,8 +494,6 @@ impl Bvh {
         ) else {
             return (None, stats);
         };
-        let distance = best_t;
-        let w = (1.0 - u - v).max(0.0);
         let a = Vec3::from(va.pos);
         let b = Vec3::from(vb.pos);
         let c = Vec3::from(vc.pos);
@@ -708,233 +514,6 @@ impl Bvh {
             stats,
         )
     }
-
-    /// Nearest-first traversal of the binary tree; handles every ray, including ones parallel
-    /// to an axis.
-    fn traverse_binary(
-        &self,
-        pre: &RaySlabPrecomp,
-        root_t: f32,
-        tester: &mut LeafTester<'_>,
-        stats: &mut BvhTraverseStats,
-    ) {
-        let mut stack = [(0_u32, 0.0_f32); TRAVERSAL_STACK_CAP];
-        stack[0] = (0, root_t);
-        let mut sp = 1_usize;
-
-        while sp > 0 {
-            sp -= 1;
-            let (mut node_idx, mut node_t_enter) = stack[sp];
-            loop {
-                if node_t_enter >= tester.best_t {
-                    break;
-                }
-                let Some(node) = self.nodes.get(node_idx as usize) else {
-                    break;
-                };
-
-                if node.tri_count > 0 {
-                    tester.test_leaf(node.right_or_first as usize, node.tri_count as usize);
-                    break;
-                }
-
-                let left_idx = node_idx + 1;
-                let right_idx = node.right_or_first;
-                let left_t = self.nodes.get(left_idx as usize).and_then(|left| {
-                    stats.nodes_visited += 1;
-                    pre.intersect_raw(&left.aabb, tester.best_t, SLAB_PAD_EPS)
-                });
-                let right_t = self.nodes.get(right_idx as usize).and_then(|right| {
-                    stats.nodes_visited += 1;
-                    pre.intersect_raw(&right.aabb, tester.best_t, SLAB_PAD_EPS)
-                });
-                match (left_t, right_t) {
-                    (Some(lt), Some(rt)) => {
-                        let ((near_idx, near_t), (far_idx, far_t)) = if lt <= rt {
-                            ((left_idx, lt), (right_idx, rt))
-                        } else {
-                            ((right_idx, rt), (left_idx, lt))
-                        };
-                        if sp < stack.len() {
-                            stack[sp] = (far_idx, far_t);
-                            sp += 1;
-                        }
-                        node_idx = near_idx;
-                        node_t_enter = near_t;
-                    }
-                    (Some(lt), None) => {
-                        node_idx = left_idx;
-                        node_t_enter = lt;
-                    }
-                    (None, Some(rt)) => {
-                        node_idx = right_idx;
-                        node_t_enter = rt;
-                    }
-                    (None, None) => break,
-                }
-            }
-        }
-    }
-
-    fn build_recursive(&mut self, tris: &mut [TriBuildInfo], depth: u32) -> u32 {
-        if depth > self.max_depth {
-            self.max_depth = depth;
-        }
-
-        let mut bounds_min = Vec3::splat(f32::INFINITY);
-        let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
-        let mut centroid_min = Vec3::splat(f32::INFINITY);
-        let mut centroid_max = Vec3::splat(f32::NEG_INFINITY);
-        for t in tris.iter() {
-            bounds_min = bounds_min.min(t.aabb.min);
-            bounds_max = bounds_max.max(t.aabb.max);
-            centroid_min = centroid_min.min(t.centroid);
-            centroid_max = centroid_max.max(t.centroid);
-        }
-        let node_aabb = Aabb {
-            min: bounds_min,
-            max: bounds_max,
-        };
-
-        let node_idx = self.nodes.len() as u32;
-        self.nodes.push(BvhNode {
-            aabb: node_aabb,
-            right_or_first: 0,
-            tri_count: 0,
-        });
-
-        if tris.len() <= MAX_LEAF_TRIS || depth >= MAX_TREE_DEPTH {
-            return self.make_leaf(node_idx, node_aabb, tris);
-        }
-
-        let mid = self
-            .partition_sah_12(tris, centroid_min, centroid_max)
-            .unwrap_or_else(|| partition_median_fallback(tris, bounds_max - bounds_min));
-
-        if mid == 0 || mid >= tris.len() {
-            return self.make_leaf(node_idx, node_aabb, tris);
-        }
-
-        let (left_tris, right_tris) = tris.split_at_mut(mid);
-        let _left_idx = self.build_recursive(left_tris, depth + 1);
-        let right_idx = self.build_recursive(right_tris, depth + 1);
-        if let Some(slot) = self.nodes.get_mut(node_idx as usize) {
-            slot.right_or_first = right_idx;
-            slot.tri_count = 0;
-        }
-        node_idx
-    }
-
-    fn make_leaf(&mut self, node_idx: u32, aabb: Aabb, tris: &[TriBuildInfo]) -> u32 {
-        let first = self.tri_order.len() as u32;
-        for t in tris {
-            self.tri_order.push(t.face_index);
-            self.leaf_tris.push(LeafTri {
-                a: t.a,
-                e1: t.e1,
-                e2: t.e2,
-                face_index: t.face_index,
-            });
-        }
-        if let Some(slot) = self.nodes.get_mut(node_idx as usize) {
-            slot.aabb = aabb;
-            slot.right_or_first = first;
-            slot.tri_count = tris.len() as u32;
-        }
-        self.leaf_count += 1;
-        node_idx
-    }
-
-    fn partition_sah_12(
-        &self,
-        tris: &mut [TriBuildInfo],
-        centroid_min: Vec3,
-        centroid_max: Vec3,
-    ) -> Option<usize> {
-        let centroid_span = centroid_max - centroid_min;
-        let mut best_cost = f32::INFINITY;
-        let mut best_split: Option<(usize, usize, f32, f32)> = None;
-
-        for axis in 0..3 {
-            let extent = centroid_span[axis];
-            if extent <= 1e-7 {
-                continue;
-            }
-            let c_lo = centroid_min[axis];
-            let scale = NUM_SAH_BINS as f32 / extent;
-            let mut bins = [SahBin::EMPTY; NUM_SAH_BINS];
-            for t in tris.iter() {
-                let b = (((t.centroid[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
-                bins[b].include(t.aabb);
-            }
-
-            let mut left_area = [0.0_f32; NUM_SAH_BINS - 1];
-            let mut left_count = [0_u32; NUM_SAH_BINS - 1];
-            let mut acc_left = SahBin::EMPTY;
-            for i in 0..(NUM_SAH_BINS - 1) {
-                acc_left = acc_left.merge(bins[i]);
-                left_count[i] = acc_left.count;
-                left_area[i] = if acc_left.count > 0 {
-                    aabb_half_area(acc_left.aabb)
-                } else {
-                    0.0
-                };
-            }
-
-            let mut acc_right = SahBin::EMPTY;
-            for i in (0..(NUM_SAH_BINS - 1)).rev() {
-                acc_right = acc_right.merge(bins[i + 1]);
-                let rc = acc_right.count;
-                let lc = left_count[i];
-                if lc == 0 || rc == 0 {
-                    continue;
-                }
-                let ra = aabb_half_area(acc_right.aabb);
-                let cost = left_area[i] * (lc as f32) + ra * (rc as f32);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_split = Some((axis, i, c_lo, scale));
-                }
-            }
-        }
-
-        let (axis, split_bin, c_lo, scale) = best_split?;
-        let mid = partition_in_place(tris, |t| {
-            let b = (((t.centroid[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
-            b <= split_bin
-        });
-        (mid > 0 && mid < tris.len()).then_some(mid)
-    }
-}
-
-fn partition_in_place<T>(slice: &mut [T], mut pred: impl FnMut(&T) -> bool) -> usize {
-    let mut left = 0_usize;
-    let mut right = slice.len();
-    while left < right {
-        if pred(&slice[left]) {
-            left += 1;
-        } else {
-            right -= 1;
-            slice.swap(left, right);
-        }
-    }
-    left
-}
-
-fn partition_median_fallback(tris: &mut [TriBuildInfo], bounds_extent: Vec3) -> usize {
-    let axis = if bounds_extent.x >= bounds_extent.y && bounds_extent.x >= bounds_extent.z {
-        0
-    } else if bounds_extent.y >= bounds_extent.z {
-        1
-    } else {
-        2
-    };
-    tris.sort_by(|a, b| {
-        a.centroid[axis]
-            .total_cmp(&b.centroid[axis])
-            .then_with(|| a.face_index.cmp(&b.face_index))
-    });
-    tris.len() / 2
 }
 
 #[cfg(test)]
@@ -944,6 +523,7 @@ mod tests {
     use super::*;
     use crate::geometry::TorusGeometry;
     use crate::math::hash;
+    use crate::raycast::raycast_triangle;
 
     fn brute_force_raycast(mesh: &MeshData, ray: &Ray, double_sided: bool) -> Option<TriangleHit> {
         let cull_backfaces = !double_sided;
@@ -1057,7 +637,7 @@ mod tests {
                     let x = if i % 2 == 0 { 1.95 + eps } else { 1.05 + eps };
                     Ray::new(Vec3::new(x, 0.0, 4.0), Vec3::NEG_Z)
                 }
-                //Rays originating inside the torus tube (testing backface culling vs double_sided!).
+                // Rays originating inside the torus tube (testing backface culling vs double_sided!).
                 56..=79 => {
                     let theta = (i as f32) * 0.35;
                     let origin = Vec3::new(1.5 * theta.cos(), 1.5 * theta.sin(), 0.0);
@@ -1098,10 +678,33 @@ mod tests {
                 let mesh_hit = mesh.raycast_sided(&ray, double_sided);
                 assert_hits_match(mesh_hit, brute_hit, i as usize);
 
-                if bvh_hit.is_some() {
+                if let Some(hit) = bvh_hit {
                     hit_count += 1;
+                    assert!(bvh.raycast_any(
+                        &mesh.vertices,
+                        &mesh.indices,
+                        &ray,
+                        hit.distance + 1e-3,
+                        double_sided
+                    ));
+                    if hit.distance > 1e-3 {
+                        assert!(!bvh.raycast_any(
+                            &mesh.vertices,
+                            &mesh.indices,
+                            &ray,
+                            hit.distance - 1e-3,
+                            double_sided
+                        ));
+                    }
                 } else {
                     miss_count += 1;
+                    assert!(!bvh.raycast_any(
+                        &mesh.vertices,
+                        &mesh.indices,
+                        &ray,
+                        f32::INFINITY,
+                        double_sided
+                    ));
                 }
             }
         }
@@ -1122,7 +725,6 @@ mod tests {
             vertices.push(Vertex::new([-1.0, -0.5, z], [0.0, 0.0, 1.0], [0.0, 0.0]));
             vertices.push(Vertex::new([1.0, -0.5, z], [0.0, 0.0, 1.0], [1.0, 0.0]));
             vertices.push(Vertex::new([0.0, 1.0, z], [0.0, 0.0, 1.0], [0.5, 1.0]));
-            // Offset a symmetric counterweight wouldn't keep centroid=0 on Z, so keep z=0 on all!
             vertices[base as usize].pos[2] = 0.0;
             vertices[(base + 1) as usize].pos[2] = 0.0;
             vertices[(base + 2) as usize].pos[2] = 0.0;

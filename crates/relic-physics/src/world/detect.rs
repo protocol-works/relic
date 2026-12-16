@@ -106,7 +106,11 @@ impl PhysicsWorld {
             });
         }
 
-        sweep_and_prune(&mut self.scratch.proxies, &mut self.scratch.candidate_pairs);
+        sweep_and_prune(
+            &mut self.scratch.proxies,
+            &mut self.scratch.broadphase_soa,
+            &mut self.scratch.candidate_pairs,
+        );
 
         self.scratch.disabled_joint_pairs.clear();
         self.scratch.joint_pairs.clear();
@@ -241,7 +245,7 @@ impl PhysicsWorld {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
+    use glam::{Mat3A, Vec3, Vec3A};
 
     use super::super::{ContactRefresh, PhysicsWorld, SlotArena};
     use crate::body::{PhysicsShape, RigidBody, RigidBodyId};
@@ -499,10 +503,10 @@ mod tests {
                 .iter()
                 .filter_map(|entry| entry.slot.as_ref())
                 .map(|slot| SolverVelBody {
-                    lin_vel: slot.body.linear_velocity,
-                    ang_vel: slot.body.angular_velocity,
+                    lin_vel: Vec3A::from(slot.body.linear_velocity),
+                    ang_vel: Vec3A::from(slot.body.angular_velocity),
                     inv_mass: slot.body.solver_inv_mass(),
-                    inv_inertia: slot.body.solver_world_inv_inertia(),
+                    inv_inertia: Mat3A::from(slot.body.solver_world_inv_inertia()),
                 })
                 .collect();
             let mut prepared = PreparedContacts::default();
@@ -516,7 +520,7 @@ mod tests {
                 &mut prepared,
             );
             solve_contacts_velocity_iteration(&mut prepared, &mut vel_bodies, false);
-            vel_bodies[cube.index()].ang_vel
+            Vec3::from(vel_bodies[cube.index()].ang_vel)
         };
 
         let reused = solve(detected_earlier, false);

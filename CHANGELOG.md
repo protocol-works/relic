@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Portable SIMD (QBVH, Frustum Culling, Physics Broad-Phase & WASM `simd128`)
+
+- Upgraded `Bvh` to a 4-wide SoA QBVH (`WideNode` + 4-triangle SoA `TriPacket` + pre-packed `Vec3A`
+  leaves) with `Bvh::raycast_any` early-exit occlusion and hardware-aware `Vec4` slab traversal
+  (-20% / `1.25×` faster `ns/ray` on Apple M5, `#![forbid(unsafe_code)]`).
+- Added 4-wide `glam::Vec4` (`Frustum::intersects_spheres_x4[_mask]`, `intersects_aabbs_x4[_mask]`)
+  and runtime-dispatched `pulp` batch SIMD (`Frustum::intersects_spheres_batch`) for 8/16-wide
+  AVX2/AVX-512 on x86_64 and 4-wide NEON/WASM across `InstancedMesh` culling, `InstancedMesh` LOD
+  bucketing (-34% to -38% moving 50k instances), and `relic-physics` broad-phase/solver (-11% to
+  -26% `PhysicsWorld::step`).
+- Enabled `-C target-feature=+simd128` for browser `wasm32-unknown-unknown` builds in
+  `scripts/web-build.sh`.
+
 ### Added — Multi-Scattering GGX, Khronos PBR Neutral Tone Mapping, Stochastic Glints & Hex-Tiling
 
 - `Scene::multi_scattering_ggx` (`Scene::with_multi_scattering_ggx`, `Scene::set_multi_scattering_ggx`,
