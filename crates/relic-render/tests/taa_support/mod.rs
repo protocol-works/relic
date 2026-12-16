@@ -1,7 +1,10 @@
 //! Shared harness of the temporal anti-aliasing GPU tests: a renderer and composer drawing into
 //! an offscreen target, frames read back as linear RGB, and the scenes the tests share.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared TAA test harness helpers are each used by a subset of integration test binaries"
+)]
 
 use relic_core::glam::{Quat, Vec3};
 use relic_core::{BoxGeometry, Camera, Mesh, PerspectiveCamera, Scene, StandardMaterial};

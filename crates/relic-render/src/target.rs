@@ -481,7 +481,10 @@ impl OffscreenTarget {
 
         let (tx, rx) = mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            // The receiver outlives the poll below; a send error cannot be acted on here.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "receiver outlives poll; send error cannot be acted on inside callback"
+            )]
             let _ = tx.send(result);
         });
         device

@@ -99,7 +99,7 @@ pub(crate) fn install_font(path: Option<&Path>) {
         },
         None => default_font(),
     };
-    let _ = FONT.set(font);
+    let _ = FONT.get_or_init(|| font);
 }
 
 /// The font used when `--font` names none: the first common system font found.
@@ -185,7 +185,7 @@ pub(crate) fn install_settings(settings: Vec<String>, scene: Option<SceneKind>) 
         eprintln!("rune-embed: {error}");
         std::process::exit(2);
     }
-    let _ = SETTINGS.set(settings);
+    let _ = SETTINGS.get_or_init(|| settings);
 }
 
 /// Applies one `CONTROL=VALUE` setting to `scene`, as if the user had operated that control:
@@ -411,7 +411,6 @@ impl FeatureSplats {
     /// Uploads the active feature scene's splat layer if it is new, then depth-sorts it for
     /// `camera`. A scene whose cloud cannot be uploaded is told to fall back to what the plain
     /// renderer can show.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -643,6 +642,10 @@ mod tests {
         apply_setting(deck.get_mut(id), &format!("export={path}")).expect("export");
         apply_setting(deck.get_mut(id), &format!("import={path}")).expect("import");
         let status = deck.get(id).status();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of temp test file"
+        )]
         let _ = std::fs::remove_file(&file);
         assert!(status.is_some_and(|status| status.starts_with("Showing ")));
     }

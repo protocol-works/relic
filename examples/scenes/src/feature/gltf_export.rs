@@ -630,6 +630,10 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             if let Some(dir) = self.0.parent() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of temp scratch directory on Drop"
+                )]
                 let _ = std::fs::remove_dir_all(dir);
             }
         }

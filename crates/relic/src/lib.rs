@@ -277,6 +277,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![warn(clippy::expect_used, clippy::panic)]
 
 pub use relic_core as core;
 /// PNG / JPEG decoding into [`core::Texture2D`] (the `relic-image` crate; requires the `image`

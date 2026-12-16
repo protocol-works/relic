@@ -335,7 +335,6 @@ fn fill(
 }
 
 /// Nearest-first 4-wide SIMD traversal of `tree` for a ray with finite `origin * inv_dir`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn traverse<const TRACK_STATS: bool>(
     tree: &WideTree,
     ray: &Ray,
@@ -626,7 +625,10 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot SIMD triangle packet intersection passes broadcast ray lanes directly"
+)]
 fn test_packet<const CULL_BACKFACES: bool>(
     packet: &TriPacket,
     packet_idx: usize,

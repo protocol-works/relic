@@ -53,10 +53,10 @@ pub struct MeshData {
 
 impl Clone for MeshData {
     fn clone(&self) -> Self {
-        let bvh_cache = OnceLock::new();
-        if let Some(cached) = self.bvh_cache.get() {
-            let _ = bvh_cache.set(Arc::clone(cached));
-        }
+        let bvh_cache = self
+            .bvh_cache
+            .get()
+            .map_or_else(OnceLock::new, |cached| OnceLock::from(Arc::clone(cached)));
         Self {
             vertices: self.vertices.clone(),
             indices: self.indices.clone(),

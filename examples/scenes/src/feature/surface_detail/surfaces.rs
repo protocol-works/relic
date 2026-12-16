@@ -5,8 +5,10 @@
 //! The textures are procedural and tile: a `4 × 4` block of stone tiles and a block of bricks,
 //! each with its height in the normal map's alpha, and one packed grain detail map.
 
-// Each includer uses a different part of this module.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "module is included by multiple scenes and examples that each use a subset of its items"
+)]
 
 use std::f32::consts::FRAC_PI_2;
 

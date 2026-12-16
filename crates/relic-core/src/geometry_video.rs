@@ -1397,7 +1397,7 @@ mod tests {
             rgv::RGV_HEADER_BYTES,
             bytes.len() - 1,
         ] {
-            assert!(GeometryVideo::from_bytes(&bytes[..cut]).is_err());
+            let _err = GeometryVideo::from_bytes(&bytes[..cut]).unwrap_err();
         }
 
         // Trailing byte rejection.
@@ -1425,11 +1425,11 @@ mod tests {
         // Frame 0 P-frame rejection & crafted huge frame_count OOM guard.
         let mut p_first = bytes.clone();
         p_first[rgv::RGV_HEADER_BYTES] = 1;
-        assert!(GeometryVideo::from_bytes(&p_first).is_err());
+        let _err = GeometryVideo::from_bytes(&p_first).unwrap_err();
 
         let mut huge_frames = bytes.clone();
         huge_frames[10..14].copy_from_slice(&50_000_u32.to_le_bytes());
-        assert!(GeometryVideo::from_bytes(&huge_frames).is_err());
+        let _err = GeometryVideo::from_bytes(&huge_frames).unwrap_err();
     }
 
     #[test]

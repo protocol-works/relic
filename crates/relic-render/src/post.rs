@@ -523,7 +523,6 @@ impl EffectComposer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_composite_bg(
         device: &wgpu::Device,
         composite_bgl: &wgpu::BindGroupLayout,

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tooling — Landmines-Inspired Clippy Guardrails
+
+- Expanded `[workspace.lints.clippy]` (mirrored in `crates/relic-rune`, `examples/scenes`, and
+  `examples/rune-embed`) and `clippy.toml` to keep code and tests honest: denies silent error
+  swallowing (`let_underscore_must_use`, `unused_result_ok`), test-only production bypasses
+  (`cfg_not_test`), unreasoned `#[ignore]` (`ignore_without_reason`), leaks/panics (`mem_forget`,
+  `get_unwrap`, library-root `expect_used` / `panic`), and fixed-duration sleeps/parks/aborts via
+  `disallowed-methods`.
+- Enforced ratcheted `#[expect(..., reason = "...")]` over `#[allow(...)]`
+  (`allow_attributes`, `allow_attributes_without_reason`), real assertion signals
+  (`assertions_on_result_states`), and exact float literals (`lossy_float_literal`), removing 7
+  stale `#[allow(clippy::too_many_arguments)]` attributes and fixing a lossy `f32` test literal.
+
 ### Performance — Portable SIMD (QBVH, Frustum Culling, Physics Broad-Phase & WASM `simd128`)
 
 - Upgraded `Bvh` to a 4-wide SoA QBVH (`WideNode` + 4-triangle SoA `TriPacket` + pre-packed `Vec3A`

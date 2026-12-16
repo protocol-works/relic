@@ -165,7 +165,10 @@ impl Renderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "LOD tier draw submission takes explicit device, transform, and draw-list targets"
+    )]
     fn push_lod_tier(
         &mut self,
         device: &wgpu::Device,

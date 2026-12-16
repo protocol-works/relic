@@ -73,7 +73,7 @@ fn pcg_hash(input: u32) -> u32 {
 #[inline]
 fn pcg_f32(seed: &mut u32) -> f32 {
     *seed = pcg_hash(*seed);
-    (*seed as f32) * (1.0 / 4_294_967_296.0)
+    (*seed as f32) * (1.0 / (1u64 << 32) as f32)
 }
 
 #[inline]

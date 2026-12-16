@@ -49,8 +49,11 @@ Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).
 
 ## Architecture & code rules
 
-1. **No `unsafe`.** Every crate enforces `#![forbid(unsafe_code)]`; avoid `unwrap`/`expect` in
-   library code (`clippy::unwrap_used` warns — return errors or fall back explicitly).
+1. **No `unsafe`, no panic shortcuts, no silent suppression.** Every crate enforces
+   `#![forbid(unsafe_code)]`; library crates warn on `clippy::unwrap_used`, `clippy::expect_used`,
+   and `clippy::panic` (return errors or fall back explicitly). Suppress a lint only with
+   `#[expect(..., reason = "...")]` (`clippy::allow_attributes` and
+   `clippy::allow_attributes_without_reason` are enforced), never `#[allow(...)]`.
 2. **Core-fundamentals purity.** Fix and optimize general 3D, physics, and rendering primitives in
    `crates/**`. Never leak demo-scene heuristics, showcase magic numbers, or scene-specific
    workarounds into library crates.
@@ -89,6 +92,11 @@ Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).
   `[patch.crates-io]` entry in `crates/relic-rune/Cargo.toml` and `examples/rune-embed/Cargo.toml`
   must share one identical `(git URL, rev)` matching `examples/rune-embed/Cargo.lock` with zero
   unused-patch warnings.
+- **Clippy honesty guardrails (`Cargo.toml` + `clippy.toml`):** denies `let_underscore_must_use`,
+  `unused_result_ok`, `cfg_not_test`, `ignore_without_reason`, `mem_forget`, `get_unwrap`, and
+  fixed-duration sleeps / thread parks / `process::abort` via `disallowed_methods`; warns on
+  `assertions_on_result_states`, `allow_attributes[_without_reason]`, `lossy_float_literal`,
+  `fn_params_excessive_bools`, and `large_stack_arrays` across both workspaces.
 - **Public-repo hygiene (`scripts/check-hygiene.sh`):** this repository is public. Keep secrets,
   local home or OS temp paths, tailnet hostnames (use `host.example.ts.net` in tests), private
   session IDs, and internal handoff notes out of tracked files and diffs.

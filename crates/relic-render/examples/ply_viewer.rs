@@ -96,22 +96,32 @@ fn blob_ply_text(stacks: u32, slices: u32) -> String {
     let last = 1 + (stacks - 1) * slices;
 
     let mut vertices = format!("0 {} 0\n", radius(0.0, 0.0));
-    for stack in 1..stacks {
-        let theta = PI * stack as f32 / stacks as f32;
-        for slice in 0..slices {
-            let phi = TAU * slice as f32 / slices as f32;
-            let p = Vec3::new(
-                theta.sin() * phi.cos(),
-                theta.cos(),
-                theta.sin() * phi.sin(),
-            ) * radius(theta, phi);
-            let _ = writeln!(vertices, "{} {} {}", p.x, p.y, p.z);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write on String is infallible"
+    )]
+    {
+        for stack in 1..stacks {
+            let theta = PI * stack as f32 / stacks as f32;
+            for slice in 0..slices {
+                let phi = TAU * slice as f32 / slices as f32;
+                let p = Vec3::new(
+                    theta.sin() * phi.cos(),
+                    theta.cos(),
+                    theta.sin() * phi.sin(),
+                ) * radius(theta, phi);
+                let _ = writeln!(vertices, "{} {} {}", p.x, p.y, p.z);
+            }
         }
+        let _ = writeln!(vertices, "0 {} 0", -radius(PI, 0.0));
     }
-    let _ = writeln!(vertices, "0 {} 0", -radius(PI, 0.0));
 
     let mut faces = String::new();
     let mut face_count = 0;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write on String is infallible"
+    )]
     for slice in 0..slices {
         let (top_a, top_b) = (ring_vertex(1, slice), ring_vertex(1, slice + 1));
         let _ = writeln!(faces, "3 0 {top_b} {top_a}");

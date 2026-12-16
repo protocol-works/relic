@@ -51,6 +51,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![warn(clippy::expect_used, clippy::panic)]
 
 pub mod animation;
 pub mod area_light;

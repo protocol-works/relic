@@ -425,6 +425,10 @@ impl PlyAsset {
         );
         let mut declare = |ty: &str, names: &[&str]| {
             for name in names {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write on String is infallible"
+                )]
                 let _ = writeln!(head, "property {ty} {name}");
             }
         };
@@ -439,6 +443,10 @@ impl PlyAsset {
             declare("float", &["s", "t"]);
         }
         if !triangles.is_empty() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write on String is infallible"
+            )]
             let _ = writeln!(head, "element face {}", triangles.len());
             head.push_str("property list uchar uint vertex_indices\n");
         }
