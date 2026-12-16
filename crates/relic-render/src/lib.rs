@@ -57,6 +57,7 @@ pub mod blit;
 #[cfg(feature = "compute")]
 pub mod compute;
 pub mod context;
+pub mod decal;
 pub mod ibl;
 mod irradiance_volume;
 mod light_clusters;
@@ -90,6 +91,7 @@ pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
     GpuContextOptions, RenderError, SceneUniforms, TargetFormats,
 };
+pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 pub use ibl::{
     DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
     IblCache, IblEnvironment, SkyboxParams, SkyboxPass, TRANSMISSION_GRAB_MIPS,

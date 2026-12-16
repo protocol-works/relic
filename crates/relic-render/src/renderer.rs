@@ -245,6 +245,7 @@ pub struct Renderer {
     lines: Option<LinePass>,
     points: Option<PointsPass>,
     ribbons: Option<RibbonPass>,
+    decals: decals::DecalState,
     opaque_draws: Vec<MeshDraw>,
     opaque_bundle: bundles::OpaqueBundleCache,
     opaque_shader_count: usize,
@@ -348,6 +349,7 @@ impl Renderer {
             lines: None,
             points: None,
             ribbons: None,
+            decals: decals::DecalState::default(),
             opaque_draws: Vec::new(),
             opaque_bundle: bundles::OpaqueBundleCache::default(),
             opaque_shader_count: 0,
@@ -459,6 +461,7 @@ impl Renderer {
             self.points_bgs.clear();
         }
         self.ribbons = None;
+        self.decals.ensure_formats(device, formats);
     }
 
     /// Evaluates `scene` from `camera` and uploads every uniform, instance, vertex, texture, and
@@ -1109,6 +1112,7 @@ impl Renderer {
         // Water in view shows the opaque scene too. Collected whether or not a mesh transmits.
         let water_captures =
             self.collect_water(device, queue, scene, camera, target_size.is_some());
+        self.collect_decals(device, queue, scene, camera, target_size);
         self.scene_capture = SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
@@ -1395,6 +1399,16 @@ impl Renderer {
         };
         let main_view = self.offscreen.pass.is_none();
         (self.offscreen.water).upload(device, queue, scene, camera, main_view, water_frame);
+        self.decals.upload(
+            device,
+            queue,
+            scene,
+            camera,
+            &self.textures,
+            &self.mesh_shared.resources().defaults,
+            hdr_output,
+            frame,
+        );
 
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
@@ -1644,6 +1658,7 @@ impl Renderer {
         self.outline_skinned_draws.clear();
         self.backdrop = ActiveBackdrop::None;
         self.scene_capture = SceneCapture::None;
+        self.decals.clear_draws();
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
         self.points_draws.clear();
@@ -1921,6 +1936,7 @@ impl Renderer {
         });
         self.textures.evict(fresh);
         self.offscreen.evict(fresh, &mut self.textures);
+        self.decals.evict(fresh);
         self.evict_vat_caches(frame);
         let before_mat_bgs = self.material_bgs.len();
         self.material_bgs.retain(|_, b| fresh(b.last_used));
@@ -2041,7 +2057,7 @@ impl Renderer {
         };
         let keep_depth = store_depth(self);
         let prepass_ran = self.encode_depth_prepass(encoder, target);
-        if self.scene_capture.any() {
+        if self.scene_capture.any() || self.decals.has_draws() {
             {
                 let ts = self.pass_timestamps("scene opaque");
                 let mut pass = if prepass_ran {
@@ -2051,14 +2067,18 @@ impl Renderer {
                 };
                 self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
             }
-            if let Some(grab) = &mut self.transmission_grab {
+            if self.scene_capture.any()
+                && let Some(grab) = &mut self.transmission_grab
+            {
                 let mips = self.scene_capture.needs_mips();
                 grab.capture_target_levels(device, queue, encoder, target, mips);
             }
             self.offscreen.water.capture_depth(device, encoder, target);
+            self.decals.capture_depth(device, encoder, target);
             {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = target.begin_load_pass(encoder, keep_depth, ts);
+                self.decals.draw(&mut pass);
                 self.draw_transmissive_and_transparent_phase(&mut pass);
                 custom_draws(self, &mut pass);
             }
@@ -2109,6 +2129,7 @@ impl Renderer {
 
 mod atmosphere;
 mod bundles;
+mod decals;
 mod draw;
 mod draw_lists;
 mod edge_cache;

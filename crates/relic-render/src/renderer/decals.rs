@@ -1,0 +1,212 @@
+//! Projected [`relic_core::Decal`] state and collection inside [`Renderer`].
+//!
+//! Lazily compiles [`DecalPass`] and [`SceneDepthCopy`] only when at least one visible decal
+//! intersects the camera frustum, keeping `scene.decals().is_empty()` at zero GPU cost.
+
+use std::collections::HashMap;
+
+use glam::Vec3;
+use relic_core::{Aabb, Camera, Frustum, NodeId, Scene, transform_aabb};
+
+use super::Renderer;
+use super::texture_cache::TextureCache;
+use crate::context::TargetFormats;
+use crate::decal::{DecalGpu, DecalPass, DecalUniforms};
+use crate::target::OffscreenTarget;
+use crate::texture::DefaultTextures;
+use crate::water::SceneDepthCopy;
+
+#[derive(Debug)]
+struct DecalSlot {
+    gpu: DecalGpu,
+    last_used: u64,
+}
+
+/// Projected decal pass state owned by [`Renderer`].
+#[derive(Debug, Default)]
+pub(super) struct DecalState {
+    pass: Option<DecalPass>,
+    depth: Option<SceneDepthCopy>,
+    slots: HashMap<NodeId, DecalSlot>,
+    draws: Vec<(NodeId, Option<u64>)>,
+    last_used: u64,
+}
+
+impl DecalState {
+    /// Whether the prepared view has any visible decals to draw.
+    #[inline]
+    pub(super) fn has_draws(&self) -> bool {
+        !self.draws.is_empty()
+    }
+
+    /// Rebuilds the decal pipeline only if it has already been lazily initialized and `formats`
+    /// changed.
+    pub(super) fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
+        if self.pass.as_ref().is_some_and(|p| p.formats() != formats) {
+            self.pass = Some(DecalPass::new(device, formats));
+        }
+        if self
+            .depth
+            .as_ref()
+            .is_some_and(|d| !d.reads(formats.samples))
+        {
+            self.depth = Some(SceneDepthCopy::new(device, formats.samples));
+        }
+    }
+
+    /// Evicts per-decal GPU buffers and the depth-copy texture after the idle frame horizon.
+    pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
+        self.slots.retain(|_, slot| fresh(slot.last_used));
+        if !fresh(self.last_used)
+            && let Some(depth) = &mut self.depth
+        {
+            depth.release_texture();
+        }
+    }
+
+    /// Records the single-sample copy of `target`'s depth (handling `1×` and `4×` MSAA) when
+    /// decals are active this frame.
+    pub(super) fn capture_depth(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenTarget,
+    ) {
+        if !self.draws.is_empty()
+            && let Some(depth) = &mut self.depth
+        {
+            depth.capture(device, encoder, target);
+        }
+    }
+
+    /// Records all prepared decals into `pass`.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(decal_pass) = &self.pass else {
+            return;
+        };
+        for (node, _) in &self.draws {
+            if let Some(slot) = self.slots.get(node) {
+                decal_pass.draw(pass, &slot.gpu);
+            }
+        }
+    }
+
+    /// Clears prepared draw list for a fresh frame.
+    pub(super) fn clear_draws(&mut self) {
+        self.draws.clear();
+    }
+
+    /// Uploads uniforms and bind groups for all collected decals in the current view.
+    pub(super) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        textures: &TextureCache,
+        defaults: &DefaultTextures,
+        hdr_output: bool,
+        frame: u64,
+    ) {
+        let (Some(pass), Some(depth_view)) = (
+            &self.pass,
+            self.depth.as_ref().and_then(SceneDepthCopy::view),
+        ) else {
+            return;
+        };
+        if self.draws.is_empty() {
+            return;
+        }
+        for &(node, tex_key) in &self.draws {
+            let Some(entry) = scene.decals().iter().find(|d| d.node == node) else {
+                continue;
+            };
+            let world = scene.world_matrix(node);
+            let uniforms = DecalUniforms::new(entry, world, scene, camera, hdr_output);
+            let (albedo_view, albedo_sampler) = match textures.get(tex_key) {
+                Some(gpu_tex) => (gpu_tex.view(), gpu_tex.sampler()),
+                None => (defaults.white_srgb.view(), defaults.white_srgb.sampler()),
+            };
+            let slot = self.slots.entry(node).or_insert_with(|| DecalSlot {
+                gpu: pass.create_decal(device),
+                last_used: frame,
+            });
+            slot.last_used = frame;
+            slot.gpu.upload(
+                device,
+                queue,
+                pass,
+                &uniforms,
+                depth_view,
+                albedo_view,
+                albedo_sampler,
+            );
+        }
+    }
+}
+
+impl Renderer {
+    /// Collects visible, frustum-culled decals for the current view, lazily initializing
+    /// [`DecalPass`] and [`SceneDepthCopy`] only when at least one decal is drawn.
+    pub(super) fn collect_decals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &Camera,
+        target_size: Option<[u32; 2]>,
+    ) {
+        self.decals.draws.clear();
+        if scene.decals().is_empty() {
+            return;
+        }
+        let Some([width, height]) = target_size else {
+            return;
+        };
+
+        let frustum = Frustum::from_camera(camera);
+        let frame = self.frame;
+        let half = Vec3::splat(0.5);
+
+        for entry in scene.decals() {
+            if entry.opacity <= 0.001 || !scene.graph().world_visible(entry.node) {
+                continue;
+            }
+            let world = scene.world_matrix(entry.node);
+            if world.determinant().abs() <= 1e-12 {
+                continue;
+            }
+            let world_aabb = transform_aabb(Aabb::new(-half, half), world);
+            if !frustum.intersects_aabb(&world_aabb) {
+                continue;
+            }
+            let tex_key =
+                self.textures
+                    .resolve(device, queue, scene, Some(entry.albedo_map), frame);
+            self.decals.draws.push((entry.node, tex_key));
+        }
+
+        if self.decals.draws.is_empty() {
+            return;
+        }
+
+        self.decals.last_used = frame;
+        let formats = self.formats;
+        if self
+            .decals
+            .pass
+            .as_ref()
+            .is_none_or(|p| p.formats() != formats)
+        {
+            self.decals.pass = Some(DecalPass::new(device, formats));
+        }
+        let depth = match self.decals.depth.take() {
+            Some(existing) if existing.reads(formats.samples) => existing,
+            _ => SceneDepthCopy::new(device, formats.samples),
+        };
+        self.decals
+            .depth
+            .insert(depth)
+            .ensure_size(device, width, height);
+    }
+}

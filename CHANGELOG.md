@@ -27,6 +27,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `InstancedMesh::refit_matrices`) so animating all instances without changing instance count updates
   bounds in `O(N)` without re-sorting or changing `InstanceBvh::id`.
 
+### Added — Kinematic `CharacterController` & Projected `Decal` Primitive
+
+- **`relic-physics`: First-class kinematic `CharacterController`** (`CharacterController`,
+  `CharacterControllerConfig`, `CharacterMoveInput`, extended `CharacterMoveResult` with
+  `eye_position` and `stepped`, re-exported in `relic::prelude`): deterministic `dt`-driven
+  capsule controller with exact-distance step-up (zero horizontal teleport lunge, flat-tread &
+  walkable-slope support check), strictly vertical grounded settle and `step_height` step-down
+  snap (zero lateral drift on sharp stair edges), and an analytic critically-damped vertical
+  eye-height spring (zero horizontal lag, zero overshoot).
+- **`relic-core` + `relic-render`: Projected `Decal` primitive & `DecalPass`** (`Decal`,
+  `DecalEntry`, `Scene::add_decal` / `add_decal_to` / `decals` / `decal_mut`, `DecalPass` /
+  `DecalUniforms` / `DecalGpu`, re-exported in `relic::prelude`): oriented `[-0.5, 0.5]^3`
+  screen-space projected decal volumes with depth-buffer world reconstruction, box-edge and
+  grazing-angle (`normal_fade`) falloffs, wetness sheen, `1×` and `4×` MSAA + HDR `EffectComposer`
+  support (`Features::empty()`, `Limits::downlevel_defaults()`), TAA signature tracking, and lazy
+  pipeline initialization (zero cost when `scene.decals().is_empty()`).
+
 ### Performance — Opaque Depth Pre-Pass & Z-Binned Clustered Forward+ Light Culling
 
 - Added a fragment-free camera opaque depth pre-pass (`Renderer::set_depth_prepass` /

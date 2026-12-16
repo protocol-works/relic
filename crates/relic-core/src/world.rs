@@ -27,6 +27,7 @@ use crate::view::Key3d;
 pub type Group = NodeId;
 
 mod bounds;
+mod decal;
 mod instanced;
 mod keyed;
 mod lights;
@@ -70,6 +71,7 @@ pub struct Scene {
     lines: Vec<LineEntry>,
     points: Vec<PointsEntry>,
     ribbons: Vec<RibbonCurve>,
+    decals: Vec<crate::decal::DecalEntry>,
     textures: Vec<Texture2D>,
     extra_directional_lights: Vec<DirectionalLight>,
     point_lights: Vec<PointLight>,
@@ -136,6 +138,7 @@ impl Scene {
             lines: Vec::new(),
             points: Vec::new(),
             ribbons: Vec::new(),
+            decals: Vec::new(),
             textures: Vec::new(),
             extra_directional_lights: Vec::new(),
             point_lights: Vec::new(),
