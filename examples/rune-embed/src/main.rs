@@ -1561,20 +1561,29 @@ fn postfx_toggle_row(
         .child(
             col()
                 .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .gap(0.5)
-                .child(text(label).font(font_style(10.8, 600.0)).color(if on {
-                    ui_color(0xffe8a3, 1.0)
-                } else {
-                    ui_color(0xedf0f5, 0.94)
-                }))
+                .child(
+                    text(label)
+                        .wrap()
+                        .font(font_style(10.8, 600.0))
+                        .color(if on {
+                            ui_color(0xffe8a3, 1.0)
+                        } else {
+                            ui_color(0xedf0f5, 0.94)
+                        }),
+                )
                 .child(
                     text(detail)
+                        .wrap()
                         .font(font_style(9.0, 440.0))
                         .color(ui_color(0x98a1b2, 0.90)),
                 ),
         )
         .child(
             el().w(30.0)
+                .min_w(30.0)
                 .h(16.0)
                 .radius(8.0)
                 .fill(if on {
