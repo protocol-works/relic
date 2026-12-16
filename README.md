@@ -127,6 +127,16 @@ and keyboard controls.
 | ![Modern PBR Papers](demo/feature-pbr-papers.jpg)<br/>**Modern PBR Papers** — Multi-scattering GGX, PBR Neutral, glints & hex-tiling | ![VBGI, Procedural Sky & LOD](demo/feature-vbgi-atmosphere.jpg)<br/>**VBGI, Sky & LOD** — Visibility-bitmask SSGI, Rayleigh/Mie sky, froxel fog & LOD | ![Volumetric Light Shafts](demo/feature-light-shafts.jpg)<br/>**Volumetric Light Shafts** — Shadow-marched beams through a colonnade |
 | ![3D Gaussian Splats](demo/feature-splats.jpg)<br/>**3D Gaussian Splats** — Depth-sorted anisotropic splats via `.ply` / `.splat` | ![Area Lights & Reflections](demo/feature-area-lights.jpg)<br/>**Area Lights & Materials** — LTC rect lights, anisotropy, iridescence & glass | ![GPU Instancing](demo/feature-instancing.jpg)<br/>**GPU Instancing** — 50k–100k instances with BVH chunk culling & picking |
 
+## Built with Relic
+
+<p align="center">
+  <a href="SHOWCASE.md">
+    <img src="demo/showcase-slidepark-greenhouse.jpg" alt="Slidepark's flooded Victorian greenhouse built with Relic" width="100%">
+  </a>
+</p>
+
+**[Slidepark](https://github.com/protocol-works/slidepark)** ([play in the browser](https://protocol-works.github.io/slidepark/)) — a first-person walkthrough of a defunct 1930s water park across four abandoned hillside buildings, running on Relic + Rune + WebGPU. See the [Showcase](SHOWCASE.md) to browse projects or add your own.
+
 ## Add it
 
 Relic is pre-release (`0.1.0-dev`). Depend on Git:
@@ -157,7 +167,8 @@ own work: an interaction test that needs no GPU, and PNG snapshots at two timest
 
 [Architecture](ARCHITECTURE.md) · [`relic` guide](crates/relic/README.md) ·
 [`relic-rune` guide](crates/relic-rune/README.md) · [Examples](examples/README.md) ·
-[Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Showcase](SHOWCASE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) ·
+[Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## Contributing
 
