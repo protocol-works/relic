@@ -120,6 +120,10 @@ pub(super) fn read_gpu_pod_slice<T: Pod>(
 
     let (tx, rx) = mpsc::channel();
     staging.map_async(wgpu::MapMode::Read, .., move |res| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "receiver outlives poll; send error cannot be acted on inside callback"
+        )]
         let _ = tx.send(res);
     });
     device

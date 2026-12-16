@@ -475,6 +475,10 @@ fn palette_and_transparency_chunks_of_unexpected_length_decode_without_panicking
     ]))
     .expect("interlaced palette png");
     assert_eq!(pixels(interlaced), [[10, 20, 30, 255], [0, 0, 0, 255]]);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fuzz matrix checks decode never panics on mismatched palette/alpha lengths"
+    )]
     for palette_len in [0, 1, 2, 5, 767, 768, 769, 771, 1024] {
         for alpha_len in [0, 1, 255, 256, 257, 600] {
             let _ = decode(&vec![9; palette_len], Some(&vec![5; alpha_len]));
@@ -682,7 +686,7 @@ fn decode_limits_reject_oversized_images_before_decoding() {
             max_pixels: 31
         })
     );
-    assert!(decode_png_with_limits(&png, tight.with_max_pixels(32)).is_ok());
+    let _tex = decode_png_with_limits(&png, tight.with_max_pixels(32)).unwrap();
     assert!(matches!(
         decode_jpeg_with_limits(jpeg, tight),
         Err(ImageError::TooLarge {

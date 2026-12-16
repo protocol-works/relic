@@ -689,6 +689,10 @@ mod tests {
         assert!(rt.find(&reset).is_none());
         assert!(rt.state.features.get(id).status().is_none());
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of temp test directory"
+        )]
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -721,6 +725,10 @@ mod tests {
             .expect("answer");
         rt.frame(1.0 / 60.0);
         let notice = status(&rt).expect("the save is reported");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of temp test directory"
+        )]
         let _ = std::fs::remove_dir_all(&dir);
         assert!(notice.starts_with("Saved out.gltf"), "{notice}");
 

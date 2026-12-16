@@ -427,9 +427,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         frame,
     } = view;
     if let Some(cfg) = scene.environment() {
-        if ibl_cache.get().is_none() {
-            let _ = ibl_cache.set(IblCache::new(device));
-        }
+        let _ = ibl_cache.get_or_init(|| IblCache::new(device));
         let Some(cache) = ibl_cache.get_mut() else {
             unreachable!();
         };
@@ -473,9 +471,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         };
         (Some(env), backdrop)
     } else if let Some(atmo) = scene.atmosphere() {
-        if ibl_cache.get().is_none() {
-            let _ = ibl_cache.set(IblCache::new(device));
-        }
+        let _ = ibl_cache.get_or_init(|| IblCache::new(device));
         let Some(cache) = ibl_cache.get_mut() else {
             unreachable!();
         };

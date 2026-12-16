@@ -48,6 +48,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![warn(clippy::expect_used, clippy::panic)]
 
 mod compositor;
 mod elements;
@@ -895,7 +896,7 @@ mod tests {
 
     #[test]
     fn compositor_prewarm_hook_and_texture_budget_config_are_opt_in_and_idle_safe() {
-        let mut comp = RelicCompositor::<TestApp>::new();
+        let comp = RelicCompositor::<TestApp>::new();
         assert!(!comp.has_prewarm_hook());
         assert_eq!(comp.pool().texture_budget(), TextureBudget::unlimited());
 

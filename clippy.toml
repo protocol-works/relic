@@ -1,5 +1,19 @@
 # Pipelines and passes take explicit device/format/sample parameters by design.
 too-many-arguments-threshold = 9
+
+# Test code may use unwrap/expect/panic/print for crisp assertion failures;
+# production code must return errors or handle missing values explicitly.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+allow-panic-in-tests = true
 allow-print-in-tests = true
+
+# Landmines-inspired guardrails: no fixed sleeps, arbitrary delays, or abrupt aborts.
+# Wait on real signals, channels, or deterministic explicit-dt steps instead.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "No fixed sleeps: wait on a real signal, channel, or step deterministically with explicit dt." },
+    { path = "std::thread::sleep_ms", reason = "No fixed sleeps: wait on a real signal, channel, or step deterministically with explicit dt." },
+    { path = "std::thread::park_timeout", reason = "No fixed-duration thread parks to mask races: synchronize on an explicit signal." },
+    { path = "std::thread::park_timeout_ms", reason = "No fixed-duration thread parks to mask races: synchronize on an explicit signal." },
+    { path = "std::process::abort", reason = "Do not abort the process abruptly; return an explicit error." },
+]

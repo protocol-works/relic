@@ -532,7 +532,7 @@ fn glyphs_beyond_the_per_glyph_limits_decode_empty() {
     assert_eq!(decoded(12), (contours, contours * 3));
     assert_eq!(decoded(13), (0, 0));
     // A rejected glyph can be told from a blank one, and costs only itself.
-    assert!(font.try_outline(GlyphId(9)).is_err());
+    let _err = font.try_outline(GlyphId(9)).unwrap_err();
     assert_eq!(
         font.try_outline(font.glyph_id(' ')),
         Ok(GlyphOutline::default())

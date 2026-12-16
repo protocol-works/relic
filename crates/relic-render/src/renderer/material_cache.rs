@@ -340,7 +340,6 @@ impl Renderer {
 
     /// The draw uniforms and material bind group key of the skinned mesh `entry`, uploaded as
     /// `mesh_id`. A lightmapped entry also gets its lightmap UV stream.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn skinned_surface(
         &mut self,
         device: &wgpu::Device,

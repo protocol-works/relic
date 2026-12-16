@@ -440,12 +440,8 @@ impl GpuSpringCloth {
             OnceLock::new(),
         ];
         let init_subdiv = params.render_subdivision.clamp(1, 4);
-        let _ = index_bufs[(init_subdiv - 1) as usize].set(create_subdivided_index_buffer(
-            device,
-            cols,
-            rows,
-            init_subdiv,
-        ));
+        let _ = index_bufs[(init_subdiv - 1) as usize]
+            .get_or_init(|| create_subdivided_index_buffer(device, cols, rows, init_subdiv));
 
         let geom_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-compute-cloth-geom-staging"),
@@ -1489,6 +1485,10 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         staging.map_async(wgpu::MapMode::Read, .., move |res| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "receiver outlives poll; send error cannot be acted on inside callback"
+            )]
             let _ = tx.send(res);
         });
         device
