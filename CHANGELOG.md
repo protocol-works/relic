@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Screen-Space Coverage LOD, IGN Dithered Cross-Fade & Per-Instance InstancedMesh LOD
+
+- `Lod` and `LodEntry` support opt-in FOV- and resolution-independent screen-space coverage
+  selection (`LodThreshold::ScreenHeight`, `Lod::add_screen_height_level`,
+  `Lod::add_level_threshold`, `projected_screen_height`, `LodSelection`) alongside existing
+  `LodThreshold::Distance` tiers, plus optional `Lod::with_cross_fade(f32)` (`0.0..=1.0`, default
+  `0.0` = hard switch). Inside a transition band, `Renderer` draws both adjacent tiers with
+  complementary interleaved-gradient-noise (IGN) screen-space dither fade factors
+  (`InstanceData::with_lod_fade`) with zero extra passes, zero extra vertex attributes, and
+  `Features::empty()`.
+- `InstancedMesh` supports per-instance distance and screen-space coverage LOD tiers
+  (`InstancedMesh::with_lod_level`, `InstancedMesh::with_screen_height_lod`,
+  `InstancedMesh::lod_levels`, `InstancedMesh::clear_lod_levels`, default empty). When extra tiers
+  are present, `Renderer` buckets visible BVH instances into per-tier GPU batches using persistent
+  scratch buffers (zero per-frame allocations after warmup) while preserving shadow casting and
+  offscreen views.
+
+### Added — Multi-Bounce Colored SSAO, Coverage-Preserving Cutouts & Procedural Rayleigh/Mie Sky + IBL
+
+- `SsaoConfig::multi_bounce` (`SsaoConfig::with_multi_bounce`, default `true`) applies Jiménez
+  2016's cubic multi-bounce ambient occlusion polynomial during both direct tone-map compositing
+  and HDR occlusion folding (`ContactShadowConfig` / `SsrConfig` / `TaaConfig`) so occluded
+  crevices retain warm surface chroma instead of darkening to neutral grey, with zero extra passes.
+- `StandardMaterial::alpha_mip_scale` (`StandardMaterial::with_alpha_mip_scale`,
+  `StandardMaterial::with_cutout_mip_coverage`, `DEFAULT_ALPHA_MIP_SCALE`,
+  `InstanceData::with_alpha_cutoff_and_mip_scale`,
+  `SkinnedDrawUniforms::with_alpha_cutoff_and_mip_scale`, default `0.0`) preserves distant
+  `AlphaMode::Mask` foliage and lattice silhouette density across mip levels with `fwidth`
+  derivative sharpening across `1×`, MSAA, shadow-caster, SSR, VAT, and skinned passes.
+- `AtmosphereConfig` (`AtmosphereConfig::daylight`, `AtmosphereConfig::golden_hour`,
+  `Scene::atmosphere`, `Scene::with_atmosphere`, `Scene::set_atmosphere`,
+  `Renderer::atmosphere_bake_count`) renders an analytical Rayleigh + Mie procedural sky dome
+  driven by `Scene::directional_light.direction` (when no explicit HDRI skybox overrides it),
+  synthesizes a matching GPU PMREM/IBL cubemap cached by quantized sun direction and configuration
+  hash with zero stationary frame-loop churn, and feeds CPU lightmap/probe baking.
+
+### Performance — Shadow Frustum Culling, Half-Res Bilateral SSAO & Fast Raycast/Key Lookup
+
+- Directional and CSM shadow-slot frustum culling now uses `Frustum::without_near_plane()` (culling
+  against the 4 side planes + far plane so upstream casters behind the near plane still cast shadows
+  into the view), while spot- and point-light shadow slots cull against all 6 planes.
+- `SsaoConfig::half_res` (`SsaoConfig::with_half_res(bool)`, default `false`) opts into half-res
+  SSAO hemisphere sampling and separable `5+5` bilateral blur with a depth-aware `2×2` bilateral
+  upsample during the tone-mapping composite.
+- `Scene::pick_within(&ray, max_distance)` prunes meshes, LODs, skinned/VAT meshes, sprites,
+  instanced meshes, and batched meshes beyond `max_distance` and tightens `best_t` as hits are
+  found; `Scene::node_to_key` now uses dense `Vec<Option<Key3d>>` storage indexed by `NodeId`.
+
 ### Added — Projected Spotlight Gobos, Decoupled Studio Fill & Material Wetness
 
 - `SpotLight::gobo` (`SpotLight::with_gobo`, `SpotLight::without_gobo`, `SpotLight::projection_matrix`,

@@ -1,7 +1,7 @@
 //! [`InstancedMesh`] attachments of a [`Scene`]: storage, keyed upserts, and picking through the
 //! per-instance [`crate::InstanceBvh`]. [`crate::BatchedMesh`] attachments live in `batched`.
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::Mat4;
 
 use crate::camera::Ray;
 use crate::geometry::Geometry;
@@ -12,7 +12,7 @@ use crate::scene::{NodeId, Transform};
 use crate::view::Key3d;
 
 use super::keyed::NodeAttachment;
-use super::query::{is_node_or_descendant, raycast_geometry_entry};
+use super::query::{is_node_or_descendant, raycast_geometry_entry_within};
 use super::{Group, NodeMut, Scene};
 
 mod batched;
@@ -51,18 +51,9 @@ fn raycast_instances(
         inverse.transform_vector3(ray.dir),
         max_distance,
         |instance, nearest| {
-            let limit = RayHit {
-                tag: node,
-                distance: nearest,
-                point: Vec3::ZERO,
-                normal: Vec3::ZERO,
-                uv: Vec2::ZERO,
-                face_index: None,
-                instance_id: None,
-            };
             let matrix = world * mesh.matrices()[instance as usize];
             let (distance, normal, uv, face_index) =
-                raycast_geometry_entry(geometry, matrix, double_sided, ray, Some(&limit))?;
+                raycast_geometry_entry_within(geometry, matrix, double_sided, ray, nearest)?;
             (distance < nearest).then(|| {
                 surface = Some((normal, uv, face_index));
                 distance
@@ -217,8 +208,13 @@ impl Scene {
         )
     }
 
-    /// Replaces `best` with the nearest instance `ray` hits, if one is closer.
-    pub(super) fn pick_instanced(&self, ray: &Ray, best: &mut Option<RayHit<NodeId>>) {
+    /// Replaces `best` with the nearest instance `ray` hits within `max_distance`, if one is closer.
+    pub(super) fn pick_instanced(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+        best: &mut Option<RayHit<NodeId>>,
+    ) {
         let worlds = self.graph.world_matrices_slice();
         for entry in &self.instanced_meshes {
             if !entry.mesh.pickable || !self.graph.world_visible(entry.node) {
@@ -228,8 +224,11 @@ impl Scene {
                 .get(entry.node.index())
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
-            let nearest = best.map_or(f32::INFINITY, |hit| hit.distance);
-            if let Some(hit) = entry.raycast(ray, world, nearest) {
+            let nearest = best.map_or(max_distance, |hit| hit.distance.min(max_distance));
+            if let Some(hit) = entry.raycast(ray, world, nearest)
+                && hit.distance <= max_distance
+                && best.is_none_or(|bh| hit.distance < bh.distance)
+            {
                 *best = Some(hit);
             }
         }

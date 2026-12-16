@@ -1,23 +1,37 @@
-//! Uniform block of [`super::EffectComposer`]'s tone-mapping composite pass.
+//! Uniform block and MSAA-aware pipelines of [`super::EffectComposer`]'s tone-mapping composite pass.
+
+use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
 
 use super::config::PostProcessConfig;
+use super::film::FILM_WGSL;
+use super::shaders::{
+    COMPOSITE_DEPTH_1X_DECL, COMPOSITE_DEPTH_MSAA_DECL, COMPOSITE_WGSL, MULTI_BOUNCE_AO_WGSL,
+};
+use super::{FXAA_INTERMEDIATE_FORMAT, create_fullscreen_pipeline};
+use crate::context::uniform_entry;
+use crate::texture::sampled_texture_entry;
 
-/// Uniform block of the tone-mapping composite pass.
+/// Uniform block of the tone-mapping composite pass (112 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct CompositeUniforms {
     /// `[exposure, bloom_intensity, ssao_enabled, bloom_enabled]`.
     params: [f32; 4],
-    /// `[tone_mapping_code, write_luma_to_alpha, 0.0, 0.0]`.
+    /// `[tone_mapping_code, write_luma_to_alpha, bilateral_ao_upsample, inv_depth_sigma]`.
     mode: [f32; 4],
     /// `[intensity, radius, softness, 0.0]`; an `intensity` of `0.0` skips the vignette.
     vignette: [f32; 4],
     /// `[intensity, size_px, 0.0, 0.0]`; an `intensity` of `0.0` skips the grain.
     grain: [f32; 4],
-    /// `[grain_seed, 0, 0, 0]`.
+    /// `[grain_seed, multi_bounce_ao, 0, 0]`.
     seed: [u32; 4],
+    /// `[inv_proj[2].z, inv_proj[3].z, inv_proj[2].w, inv_proj[3].w]` for view-space Z reconstruction.
+    depth_proj: [f32; 4],
+    /// `[hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h]`.
+    viewport: [f32; 4],
 }
 
 impl CompositeUniforms {
@@ -54,7 +68,14 @@ impl CompositeUniforms {
             } else {
                 [0.0; 4]
             },
-            seed: [grain.seed, 0, 0, 0],
+            seed: [
+                grain.seed,
+                u32::from(apply_ao && config.ssao.multi_bounce),
+                0,
+                0,
+            ],
+            depth_proj: [0.0; 4],
+            viewport: [1.0, 1.0, 1.0, 1.0],
         }
     }
 
@@ -63,6 +84,130 @@ impl CompositeUniforms {
     pub(super) fn with_bloom_gain(mut self, gain: f32) -> Self {
         self.params[1] *= gain;
         self
+    }
+
+    /// Enables the depth-aware `2×2` bilateral upsample for half-resolution SSAO.
+    pub(super) fn with_bilateral_ao(
+        mut self,
+        enabled: bool,
+        inv_proj: Mat4,
+        ao_radius: f32,
+        hdr_w: f32,
+        hdr_h: f32,
+    ) -> Self {
+        if enabled {
+            self.mode[2] = 1.0;
+            self.mode[3] = 1.0 / (ao_radius.max(0.01) * 0.15).max(0.025);
+            self.depth_proj = [
+                inv_proj.z_axis.z,
+                inv_proj.w_axis.z,
+                inv_proj.z_axis.w,
+                inv_proj.w_axis.w,
+            ];
+            let w = hdr_w.max(1.0);
+            let h = hdr_h.max(1.0);
+            self.viewport = [w, h, 1.0 / w, 1.0 / h];
+        }
+        self
+    }
+}
+
+/// Shader module, bind-group layout, pipeline layout, and per-output-format pipeline cache for
+/// one MSAA variant (`1×` or multisampled) of the tone-mapping composite pass.
+#[derive(Debug)]
+pub(super) struct CompositePipelines {
+    shader: wgpu::ShaderModule,
+    pub(super) bgl: wgpu::BindGroupLayout,
+    pl: wgpu::PipelineLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+}
+
+impl CompositePipelines {
+    pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+        let depth_decl = if multisampled {
+            COMPOSITE_DEPTH_MSAA_DECL
+        } else {
+            COMPOSITE_DEPTH_1X_DECL
+        };
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-composite-shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{FILM_WGSL}\n{MULTI_BOUNCE_AO_WGSL}\n{depth_decl}\n{COMPOSITE_WGSL}")
+                    .into(),
+            ),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-composite-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                sampled_texture_entry(2),
+                sampled_texture_entry(3),
+                sampled_texture_entry(4),
+                sampled_texture_entry(5),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-composite-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let mut pipelines = HashMap::new();
+        pipelines.insert(
+            FXAA_INTERMEDIATE_FORMAT,
+            create_fullscreen_pipeline(
+                device,
+                "relic-composite-pipeline",
+                &pl,
+                &shader,
+                "fs_composite",
+                FXAA_INTERMEDIATE_FORMAT,
+                None,
+            ),
+        );
+        Self {
+            shader,
+            bgl,
+            pl,
+            pipelines,
+        }
+    }
+
+    pub(super) fn get(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+        self.pipelines.get(&format)
+    }
+
+    pub(super) fn pipeline_for(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
+        self.pipelines.entry(format).or_insert_with(|| {
+            create_fullscreen_pipeline(
+                device,
+                "relic-composite-pipeline",
+                &self.pl,
+                &self.shader,
+                "fs_composite",
+                format,
+                None,
+            )
+        })
     }
 }
 
@@ -73,7 +218,7 @@ mod tests {
 
     #[test]
     fn composite_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 112);
         assert_eq!(std::mem::size_of::<CompositeUniforms>() % 16, 0);
     }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Vec2, Vec3};
 
 use crate::area_light::RectAreaLight;
+use crate::atmosphere::AtmosphereConfig;
 use crate::bvh::raycast_aabb_distance;
 use crate::camera::Ray;
 use crate::color::srgb_channel_to_linear;
@@ -222,6 +223,8 @@ pub(super) struct BakeWorld {
     hemisphere: Option<(Vec3, Vec3, Vec3)>,
     /// `(map, intensity, cos yaw, sin yaw)` of the environment.
     environment: Option<(Arc<EnvironmentMap>, f32, f32, f32)>,
+    /// `(config, sun_dir, intensity)` of the procedural atmosphere when no HDRI environment is set.
+    atmosphere: Option<(AtmosphereConfig, Vec3, f32)>,
     /// Distance rays start away from a surface, scaled to the scene.
     pub(super) ray_offset: f32,
 }
@@ -310,6 +313,16 @@ impl BakeWorld {
             let (sin, cos) = config.rotation_yaw.sin_cos();
             (intensity > 0.0).then(|| (Arc::clone(&config.map), intensity, cos, sin))
         });
+        let atmosphere = scene
+            .atmosphere()
+            .filter(|_| scene.environment().is_none() && scene.environment_intensity > 0.0)
+            .map(|cfg| {
+                (
+                    *cfg,
+                    scene.directional_light.direction,
+                    scene.environment_intensity,
+                )
+            });
         let extent = bounds.map_or(1.0, |b| b.size().max_element());
         Self {
             occluders,
@@ -338,6 +351,7 @@ impl BakeWorld {
             ambient,
             hemisphere,
             environment,
+            atmosphere,
             ray_offset: (extent * 1e-4).max(1e-5),
         }
     }
@@ -380,6 +394,8 @@ impl BakeWorld {
                 -direction.x * sin + direction.z * cos,
             );
             sky += Vec3::from(map.sample_direction(rotated)) * *intensity;
+        } else if let Some((atmo, sun_dir, intensity)) = &self.atmosphere {
+            sky += Vec3::from(atmo.sample_sky_without_sun_disc(direction, *sun_dir)) * *intensity;
         }
         sky
     }

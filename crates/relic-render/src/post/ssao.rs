@@ -1,5 +1,5 @@
-//! Half-resolution depth-reconstructed SSAO stage and 2-pass separable (`5 + 5`-tap) bilateral
-//! blur for [`super::EffectComposer`].
+//! Depth-reconstructed SSAO stage (native or half-resolution) and 2-pass separable (`5 + 5`-tap)
+//! bilateral blur for [`super::EffectComposer`].
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
@@ -16,6 +16,47 @@ use crate::texture::sampled_texture_entry;
 /// horizontal blur intermediate (`1` B), and `R8Unorm` vertical blur output (`1` B).
 pub(super) const SSAO_BYTES_PER_TEXEL: u64 = 6;
 
+/// Estimates diffuse surface albedo `[0.0..=0.85]` from linear HDR scene radiance for
+/// [`multi_bounce_ao`], mirroring `estimate_hdr_albedo` in WGSL.
+#[cfg(test)]
+#[inline]
+pub(crate) fn estimate_hdr_albedo(hdr: [f32; 3]) -> [f32; 3] {
+    let r = hdr[0].max(0.0);
+    let g = hdr[1].max(0.0);
+    let b = hdr[2].max(0.0);
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let scale = 0.5 / (lum + 0.35).max(1e-4);
+    [
+        (r * scale).clamp(0.0, 0.85),
+        (g * scale).clamp(0.0, 0.85),
+        (b * scale).clamp(0.0, 0.85),
+    ]
+}
+
+/// Jiménez et al. 2016 cubic multi-bounce ambient occlusion polynomial, returning per-channel
+/// colored visibility `[0.0..=1.0]` from scalar `visibility` and estimated linear `albedo`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn multi_bounce_ao(visibility: f32, albedo: [f32; 3]) -> [f32; 3] {
+    let v = if visibility.is_finite() {
+        visibility.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    albedo.map(|alb| {
+        let alb = if alb.is_finite() {
+            alb.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = 2.0404 * alb - 0.3324;
+        let b = -4.7951 * alb + 0.6417;
+        let c = 2.7552 * alb + 0.6903;
+        let bounced = ((v * a + b) * v + c) * v;
+        bounced.max(v).clamp(0.0, 1.0)
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct SsaoUniforms {
@@ -23,7 +64,7 @@ pub(super) struct SsaoUniforms {
     pub(super) inv_proj: [[f32; 4]; 4],
     /// `[width, height, 1.0 / width, 1.0 / height]`.
     pub(super) viewport: [f32; 4],
-    /// `[radius, bias, intensity, 0.0]`.
+    /// `[radius, bias, intensity, half_res_flag]`.
     pub(super) params: [f32; 4],
 }
 
@@ -132,6 +173,7 @@ impl SsaoPipelines {
 pub(super) struct SsaoAttachments {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) half_res: bool,
     pub(super) _ao_raw_tex: wgpu::Texture,
     pub(super) ao_raw_view: wgpu::TextureView,
     pub(super) _ao_temp_tex: wgpu::Texture,
@@ -156,11 +198,21 @@ impl EffectComposer {
     }
 
     pub(super) fn ensure_ssao_attachments(&mut self, device: &wgpu::Device) {
-        if self.attachments.ssao.is_some() {
+        let half_res = self.config.ssao.half_res;
+        if self
+            .attachments
+            .ssao
+            .as_ref()
+            .is_some_and(|s| s.half_res == half_res)
+        {
             return;
         }
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
-        let (ao_w, ao_h) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+        let (ao_w, ao_h) = if half_res {
+            (w.div_ceil(2).max(1), h.div_ceil(2).max(1))
+        } else {
+            (w.max(1), h.max(1))
+        };
         let hdr_depth = self
             .hdr_target
             .depth_view()
@@ -225,6 +277,7 @@ impl EffectComposer {
         self.attachments.ssao = Some(SsaoAttachments {
             width: ao_w,
             height: ao_h,
+            half_res,
             _ao_raw_tex: ao_raw_tex,
             ao_raw_view,
             _ao_temp_tex: ao_temp_tex,
@@ -260,7 +313,7 @@ impl EffectComposer {
                 self.config.ssao.radius.max(0.01),
                 self.config.ssao.bias.max(0.0),
                 self.config.ssao.intensity.max(0.0),
-                0.0,
+                if ssao_att.half_res { 1.0 } else { 0.0 },
             ],
         };
         queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&ssao_u));
@@ -306,5 +359,25 @@ impl EffectComposer {
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{estimate_hdr_albedo, multi_bounce_ao};
+
+    #[test]
+    fn multi_bounce_ao_preserves_endpoints_and_boosts_warm_chroma_over_greyscale() {
+        let terracotta = estimate_hdr_albedo([0.75, 0.16, 0.05]);
+        assert!(terracotta[0] > terracotta[1] && terracotta[1] > terracotta[2]);
+        assert_eq!(multi_bounce_ao(0.0, terracotta), [0.0, 0.0, 0.0]);
+        assert_eq!(multi_bounce_ao(1.0, terracotta), [1.0, 1.0, 1.0]);
+        assert_eq!(multi_bounce_ao(0.4, [0.0, 0.0, 0.0]), [0.4, 0.4, 0.4]);
+
+        let bounced = multi_bounce_ao(0.4, terracotta);
+        assert!(
+            bounced[0] > 0.52 && bounced[0] > bounced[1] && bounced[1] >= bounced[2],
+            "warm surface must bounce more red than green/blue in crevices: {bounced:?}"
+        );
     }
 }

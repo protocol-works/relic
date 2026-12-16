@@ -168,14 +168,22 @@ impl Scene {
             .unwrap_or(Mat4::IDENTITY)
     }
 
-    /// Replaces `best` with the nearest batched instance `ray` hits, if one is closer.
-    pub(in super::super) fn pick_batched(&self, ray: &Ray, best: &mut Option<RayHit<NodeId>>) {
+    /// Replaces `best` with the nearest batched instance `ray` hits within `max_distance`, if one is closer.
+    pub(in super::super) fn pick_batched(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+        best: &mut Option<RayHit<NodeId>>,
+    ) {
         for entry in &self.batched_meshes {
             if !entry.mesh.pickable || !self.graph.world_visible(entry.node) {
                 continue;
             }
-            let nearest = best.map_or(f32::INFINITY, |hit| hit.distance);
-            if let Some(hit) = entry.raycast(ray, self.batched_world(entry), nearest) {
+            let nearest = best.map_or(max_distance, |hit| hit.distance.min(max_distance));
+            if let Some(hit) = entry.raycast(ray, self.batched_world(entry), nearest)
+                && hit.distance <= max_distance
+                && best.is_none_or(|bh| hit.distance < bh.distance)
+            {
                 *best = Some(hit);
             }
         }

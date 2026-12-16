@@ -6,6 +6,47 @@ use relic_core::StandardMaterial;
 
 use super::InstanceData;
 
+/// Packs an alpha-cutout `cutoff` (`0.0..=1.0`) and screen-space `mip_scale` (`0.0..=2.0`) into a
+/// single `f32` for [`InstanceData::shadow_flags`]`[2]` and [`crate::SkinnedDrawUniforms`].
+///
+/// When `mip_scale == 0.0` (or `cutoff <= 0.0`), returns `cutoff` unchanged (`>= 0.0`) for full
+/// backwards compatibility. When `mip_scale > 0.0` and `cutoff > 0.0`, quantizes `mip_scale` in
+/// `1/512` steps (`1..=1024`) and encodes `-(q * 2.0 + cutoff)`.
+pub(crate) fn pack_alpha_cutoff(cutoff: f32, mip_scale: f32) -> f32 {
+    let c = if cutoff.is_finite() {
+        cutoff.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if c <= 0.0 {
+        return 0.0;
+    }
+    let s = if mip_scale.is_finite() {
+        mip_scale.clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+    let q = (s * 512.0).round() as u32;
+    if q == 0 {
+        c
+    } else {
+        -((q as f32) * 2.0 + c.max(1e-4))
+    }
+}
+
+/// Unpacks `(alpha_cutoff, alpha_mip_scale)` encoded by [`pack_alpha_cutoff`], mirroring
+/// `unpack_alpha_cutoff` in WGSL.
+#[cfg(test)]
+pub(crate) fn unpack_alpha_cutoff(packed: f32) -> (f32, f32) {
+    if packed >= 0.0 {
+        return (packed, 0.0);
+    }
+    let raw = -packed;
+    let q = ((raw - 1e-5) * 0.5).floor();
+    let cutoff = (raw - q * 2.0).clamp(0.0, 1.0);
+    let mip_scale = q * (1.0 / 512.0);
+    (cutoff, mip_scale)
+}
 /// Per-channel Beer–Lambert coefficients as the shaders expect them: finite and non-negative.
 pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
     absorption.map(|sigma| {
@@ -55,6 +96,44 @@ pub(crate) fn volume_scale(node_scale: Vec3) -> f32 {
     if mean.is_finite() { mean } else { 1.0 }
 }
 
+/// Offset added to `shadow_flags[0]` when an instance carries an IGN LOD cross-fade factor.
+pub(crate) const LOD_FADE_OFFSET: f32 = 4.0;
+
+/// Unpacks the shadow mode (`0.0`, `1.0`, or `2.0`) from `shadow_flags[0]`.
+#[inline]
+pub(crate) fn decode_shadow_mode(raw: f32) -> f32 {
+    if raw.abs() >= 3.5 {
+        (raw.abs() - LOD_FADE_OFFSET).floor().clamp(0.0, 2.0)
+    } else {
+        raw
+    }
+}
+
+/// Unpacks the signed LOD dither fade factor (`0.0` = disabled, `+cov` = incoming, `-cov` =
+/// outgoing) from `shadow_flags[0]`.
+#[inline]
+pub(crate) fn decode_lod_fade(raw: f32) -> f32 {
+    if raw.abs() >= 3.5 {
+        let mag = raw.abs() - LOD_FADE_OFFSET;
+        let cov = (mag - mag.floor()).clamp(0.0, 1.0);
+        if raw < 0.0 { -cov } else { cov }
+    } else {
+        0.0
+    }
+}
+
+/// Packs `shadow_mode` (`0.0`, `1.0`, or `2.0`) and a signed LOD dither fade factor into
+/// `shadow_flags[0]`. When `lod_fade == 0.0`, returns `shadow_mode` verbatim.
+#[inline]
+pub(crate) fn pack_shadow_mode_and_lod_fade(shadow_mode: f32, lod_fade: f32) -> f32 {
+    if !lod_fade.is_finite() || lod_fade.abs() < 1e-4 {
+        return shadow_mode;
+    }
+    let cov = lod_fade.abs().clamp(0.001, 0.999);
+    let packed = shadow_mode.clamp(0.0, 2.0).round() + LOD_FADE_OFFSET + cov;
+    if lod_fade < 0.0 { -packed } else { packed }
+}
+
 impl InstanceData {
     /// The instance the renderer draws for a mesh with material `m` at the given world
     /// transform: every material parameter the lit shader reads.
@@ -84,7 +163,7 @@ impl InstanceData {
             .with_transmission(m.transmission, m.ior, thickness)
             .with_sheen(m.sheen, m.sheen_roughness, m.sheen_color)
             .with_ao_intensity(m.ao_intensity)
-            .with_alpha_cutoff(m.alpha_cutoff)
+            .with_alpha_cutoff_and_mip_scale(m.alpha_cutoff, m.effective_alpha_mip_scale())
             .with_volume_absorption(m.attenuation_coefficient())
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
             .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
@@ -107,7 +186,36 @@ impl InstanceData {
     #[inline]
     #[must_use]
     pub fn with_shadow_catcher(mut self) -> Self {
-        self.shadow_flags[0] = 2.0;
+        let fade = decode_lod_fade(self.shadow_flags[0]);
+        self.shadow_flags[0] = pack_shadow_mode_and_lod_fade(2.0, fade);
+        self
+    }
+
+    /// Applies an interleaved-gradient-noise (IGN) screen-space dither cross-fade to this
+    /// instance without extra passes or vertex attributes.
+    ///
+    /// - `0.0` disables dithering (100% opaque, default).
+    /// - Positive `cov` in `(0.0, 1.0)` marks an **incoming** LOD tier keeping pixels where
+    ///   `ign >= 1.0 - cov`.
+    /// - Negative `-cov` in `(-1.0, 0.0)` marks an **outgoing** LOD tier keeping pixels where
+    ///   `ign < cov`.
+    ///
+    /// Pairing outgoing `-(1.0 - blend)` with incoming `+blend` partitions every screen pixel
+    /// cleanly between the two tiers with zero holes or double-shaded pixels.
+    #[inline]
+    #[must_use]
+    pub fn with_lod_fade(mut self, signed_fade: f32) -> Self {
+        let mode = decode_shadow_mode(self.shadow_flags[0]);
+        self.shadow_flags[0] = pack_shadow_mode_and_lod_fade(mode, signed_fade);
+        self
+    }
+
+    /// Sets the alpha-mask cutout threshold (`0.0..=1.0`) paired with a screen-space mip-coverage
+    /// boost factor (`0.0..=2.0`; see [`relic_core::StandardMaterial::with_alpha_mip_scale`]).
+    #[inline]
+    #[must_use]
+    pub fn with_alpha_cutoff_and_mip_scale(mut self, cutoff: f32, mip_scale: f32) -> Self {
+        self.shadow_flags[2] = pack_alpha_cutoff(cutoff, mip_scale);
         self
     }
 
@@ -324,5 +432,61 @@ mod tests {
             .with_volume_absorption([0.5, f32::NAN, -1.0]);
         assert_eq!(both.volume_iridescence, [0.5, 0.0, 0.0, 0.75]);
         assert_eq!(&both.aniso_film[2..], &[1.5, 320.0]);
+    }
+
+    #[test]
+    fn lod_fade_packing_preserves_shadow_modes_and_roundtrips() {
+        let base = instance();
+        assert_eq!(base.with_lod_fade(0.0).shadow_flags[0], 1.0);
+        assert_eq!(
+            base.with_receive_shadow(false)
+                .with_lod_fade(0.0)
+                .shadow_flags[0],
+            0.0
+        );
+        assert_eq!(
+            base.with_shadow_catcher().with_lod_fade(0.0).shadow_flags[0],
+            2.0
+        );
+
+        for (mode, build) in [
+            (0.0_f32, base.with_receive_shadow(false)),
+            (1.0_f32, base.with_receive_shadow(true)),
+            (2.0_f32, base.with_shadow_catcher()),
+        ] {
+            for fade in [-0.75_f32, -0.25, 0.25, 0.75] {
+                let packed = build.with_lod_fade(fade);
+                assert!((decode_shadow_mode(packed.shadow_flags[0]) - mode).abs() < 1e-6);
+                assert!((decode_lod_fade(packed.shadow_flags[0]) - fade).abs() < 1e-4);
+            }
+        }
+
+        // Calling with_receive_shadow after with_lod_fade preserves the fade factor.
+        let faded_then_shadow = base.with_lod_fade(-0.6).with_receive_shadow(false);
+        assert!((decode_shadow_mode(faded_then_shadow.shadow_flags[0]) - 0.0).abs() < 1e-6);
+        assert!((decode_lod_fade(faded_then_shadow.shadow_flags[0]) - (-0.6)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn alpha_cutoff_and_mip_scale_pack_losslessly_and_preserve_plain_cutoffs() {
+        assert_eq!(pack_alpha_cutoff(0.45, 0.0), 0.45);
+        assert_eq!(unpack_alpha_cutoff(0.45), (0.45, 0.0));
+        assert_eq!(pack_alpha_cutoff(0.0, 0.5), 0.0);
+
+        for cutoff in [1e-4_f32, 0.25, 0.5, 0.85, 1.0] {
+            for mip_scale in [0.125_f32, 0.25, 0.5, 1.0, 2.0] {
+                let packed = pack_alpha_cutoff(cutoff, mip_scale);
+                assert!(packed < 0.0, "packed={packed}");
+                let (got_c, got_s) = unpack_alpha_cutoff(packed);
+                assert!(
+                    (got_c - cutoff).abs() < 5e-4,
+                    "cutoff {cutoff} unpacked as {got_c} (mip_scale={mip_scale})"
+                );
+                assert!(
+                    (got_s - mip_scale).abs() < 1e-6,
+                    "mip_scale {mip_scale} unpacked as {got_s}"
+                );
+            }
+        }
     }
 }

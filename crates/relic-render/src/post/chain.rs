@@ -417,6 +417,7 @@ impl EffectComposer {
                 &self.config.contact_shadows,
                 self.lazy.light_dir,
                 self.lazy.ao_folded,
+                self.config.ssao.multi_bounce,
             );
         }
         if mask & SSR_BIT != 0

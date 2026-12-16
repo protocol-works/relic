@@ -245,6 +245,19 @@ impl Renderer {
                 frame,
                 &mut tracker,
             );
+            if !entry.mesh.lod_levels().is_empty() {
+                for tier in 0..entry.mesh.lod_tier_count() {
+                    let lod_key = GeoKey::InstancedLod(entry.node, tier as u32);
+                    self.warm_geometry_batch(
+                        device,
+                        lod_key,
+                        entry.mesh.lod_geometry(tier),
+                        Some(count.min(64)),
+                        frame,
+                        &mut tracker,
+                    );
+                }
+            }
             self.warm_mesh_pipeline(mesh_pipeline_key(&entry.mesh.material), &mut tracker);
         }
 
@@ -467,8 +480,10 @@ impl Renderer {
             });
             let mesh = base_mesh(geometry);
             let bevel = key == GeoKey::Box
-                || (matches!(key, GeoKey::Instanced(_) | GeoKey::Batched(_, _))
-                    && GeoKey::of(geometry) == GeoKey::Box);
+                || (matches!(
+                    key,
+                    GeoKey::Instanced(_) | GeoKey::InstancedLod(_, _) | GeoKey::Batched(_, _)
+                ) && GeoKey::of(geometry) == GeoKey::Box);
             let pass = InstancedMeshPass::with_shared(
                 device,
                 Arc::clone(&self.mesh_shared),

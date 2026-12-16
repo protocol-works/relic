@@ -3,7 +3,7 @@
 
 use relic_core::{NodeId, Scene};
 
-use super::{LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
+use super::{ActiveBackdrop, LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
 use crate::mesh::ActiveMeshDrawState;
 
 /// Whether `node` or one of its ancestors is marked for the selection outline.
@@ -168,10 +168,16 @@ impl Renderer {
         }
         self.draw_lines(pass, &self.opaque_line_draws);
         self.offscreen.draw_mirrors(pass);
-        if self.skybox_active
-            && let Some(skybox) = &self.skybox
-        {
-            skybox.draw(pass);
+        match self.backdrop {
+            ActiveBackdrop::None => {}
+            ActiveBackdrop::Cubemap => {
+                if let Some(skybox) = &self.skybox {
+                    skybox.draw(pass);
+                }
+            }
+            ActiveBackdrop::Atmosphere => {
+                self.atmosphere.draw_sky(pass);
+            }
         }
     }
 

@@ -19,6 +19,7 @@ pub use surface_detail::{
     DETAIL_NEUTRAL, DetailMap, MAX_PARALLAX_STEPS, PARALLAX_MIN_COS, Parallax, blend_detail_normal,
     decode_detail_normal, detail_albedo_factor,
 };
+pub use thin_ext::DEFAULT_ALPHA_MIP_SCALE;
 
 /// Surface blending mode for materials, sprites, lines, and point clouds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -95,6 +96,11 @@ pub struct StandardMaterial {
     /// Smooths the edges of an alpha cutout with multisample coverage instead of a hard discard
     /// (default `false`; see [`Self::with_alpha_to_coverage`]).
     pub alpha_to_coverage: bool,
+    /// Mip-level coverage boost factor (`0.0..=2.0`, default `0.0`) scaling sampled alpha by
+    /// `1.0 + alpha_mip_scale * mip_level` during `AlphaMode::Mask` cutout evaluation so distant
+    /// foliage, leaves, and lattices do not thin out or disappear across mip levels (see
+    /// [`Self::with_alpha_mip_scale`] and [`Self::with_cutout_mip_coverage`]).
+    pub alpha_mip_scale: f32,
     /// **Linear** RGB colour white light takes on after travelling [`Self::attenuation_distance`]
     /// through a transmissive volume (default `[1.0, 1.0, 1.0]` = no absorption).
     pub attenuation_color: [f32; 3],
@@ -182,6 +188,7 @@ impl StandardMaterial {
             ao_intensity: 1.0,
             alpha_cutoff: 0.0,
             alpha_to_coverage: false,
+            alpha_mip_scale: 0.0,
             attenuation_color: [1.0, 1.0, 1.0],
             attenuation_distance: f32::INFINITY,
             anisotropy: 0.0,

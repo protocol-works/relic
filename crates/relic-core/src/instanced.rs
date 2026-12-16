@@ -13,6 +13,7 @@ use glam::{Mat4, Vec3};
 
 use crate::cull::{Frustum, transform_aabb};
 use crate::geometry::Geometry;
+use crate::lod::LodLevel;
 use crate::material::StandardMaterial;
 use crate::raycast::Aabb;
 use crate::scene::Transform;
@@ -55,6 +56,7 @@ pub struct InstancedMesh {
     /// (default `true`).
     pub reflect_in_mirrors: bool,
     geometry: Geometry,
+    lod_levels: Vec<LodLevel>,
     geometry_aabb: Aabb,
     matrices: Vec<Mat4>,
     colors: Vec<[f32; 3]>,
@@ -79,6 +81,7 @@ impl Clone for InstancedMesh {
             frustum_culled: self.frustum_culled,
             reflect_in_mirrors: self.reflect_in_mirrors,
             geometry: self.geometry.clone(),
+            lod_levels: self.lod_levels.clone(),
             geometry_aabb: self.geometry_aabb,
             matrices: self.matrices.clone(),
             colors: self.colors.clone(),
@@ -109,6 +112,7 @@ impl InstancedMesh {
             reflect_in_mirrors: true,
             geometry_aabb: geometry.local_aabb().unwrap_or(ZERO_AABB),
             geometry,
+            lod_levels: Vec::new(),
             matrices: vec![Mat4::IDENTITY; count],
             colors: Vec::new(),
             version: 0,
@@ -198,8 +202,8 @@ impl InstancedMesh {
         if geometry == self.geometry {
             return;
         }
-        self.geometry_aabb = geometry.local_aabb().unwrap_or(ZERO_AABB);
         self.geometry = geometry;
+        self.recompute_geometry_aabb();
         self.pick_geometry.take();
         self.version += 1;
         self.drop_index();
@@ -788,6 +792,7 @@ impl InstanceBvh {
 }
 
 mod draw;
+mod lod;
 pub use draw::InstanceDraw;
 
 #[cfg(test)]

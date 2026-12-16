@@ -161,41 +161,80 @@ fn vs_main(v: VertIn) -> VertOut {
 }
 "#;
 
-/// The alpha test of the lit fragment stage: fragments below the cutoff are discarded whole.
+/// The alpha test of the lit fragment stage: fragments below the cutoff are discarded whole,
+/// applying per-material screen-space derivative mip-coverage preservation and `fwidth` sharpening
+/// when configured so distant cutouts do not thin out or vanish across mip levels.
 const CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let alpha_cutoff = in.cutoff_thickness.x;
-    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
+    if cutout_discard_test(alpha, in.cutoff_thickness.x, duv1, duv2, u.irr_fog.y) {
         discard;
     }"#;
 
 /// The alpha test of a pipeline with alpha-to-coverage (see
-/// [`super::MeshPipelineKey::with_alpha_to_coverage`]): the alpha is sharpened to one pixel
-/// around the cutoff and returned, so the pipeline covers that share of the pixel's samples.
-const CUTOUT_COVERAGE_WGSL: &str = r#"    let alpha_cutoff = in.cutoff_thickness.x;
+/// [`super::MeshPipelineKey::with_alpha_to_coverage`]): the alpha is boosted by mip level,
+/// sharpened to one pixel around the cutoff via `fwidth`, and returned as multisample coverage.
+const CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
     let alpha = coverage_alpha(
-        clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0), alpha_cutoff, duv1, duv2,
+        raw_cutout_alpha, in.cutoff_thickness.x, duv1, duv2, u.irr_fog.y,
     );
-    if alpha_cutoff > 0.0 && alpha <= 0.0 {
+    if unpack_alpha_cutoff(in.cutoff_thickness.x).x > 0.0 && alpha <= 0.0 {
         discard;
     }"#;
 
-/// Helper of [`CUTOUT_COVERAGE_WGSL`].
-const COVERAGE_ALPHA_WGSL: &str = r#"
+/// Shared helpers for [`CUTOUT_DISCARD_WGSL`] and [`CUTOUT_COVERAGE_WGSL`].
+const CUTOUT_HELPERS_WGSL: &str = r#"
+// Unpacks `(alpha_cutoff, alpha_mip_scale)` encoded by `pack_alpha_cutoff`.
+fn unpack_alpha_cutoff(packed: f32) -> vec2<f32> {
+    if packed >= 0.0 {
+        return vec2<f32>(packed, 0.0);
+    }
+    let raw = -packed;
+    let q = floor((raw - 1e-5) * 0.5);
+    return vec2<f32>(clamp(raw - q * 2.0, 0.0, 1.0), q * (1.0 / 512.0));
+}
+
+// Effective mip level of `albedo_tex` from screen-space UV derivatives and TAA upscale `lod_bias`.
+fn cutout_mip_level(duv1: vec2<f32>, duv2: vec2<f32>, lod_bias: f32) -> f32 {
+    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
+    return max(0.5 * log2(max(texels, 1e-8)) + lod_bias, 0.0);
+}
+
 // Alpha `a` of a cutout as the share of the pixel inside its edge.
 //
 // A mip level averages alpha, so less of a small-featured texture stays above the cutoff the
 // further away it is drawn; the alpha is raised with the level sampled to keep its coverage.
-// It is then rescaled so that it crosses the cutoff over the width of one pixel.
+// It is then rescaled with `fwidth` so that it crosses the cutoff over the width of one pixel.
 //
-// The cutoff varies per instance, so `fwidth` is taken before it is looked at and the result
-// is picked with `select`: a derivative in control flow that depends on it is not uniform.
-fn coverage_alpha(a: f32, cutoff: f32, duv1: vec2<f32>, duv2: vec2<f32>) -> f32 {
-    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
-    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
-    let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
-    let kept = a * (1.0 + 0.25 * mip);
+// The cutoff varies per instance, so `fwidth` is taken unconditionally in uniform control flow
+// and gated with `select`.
+fn coverage_alpha(
+    a: f32,
+    packed_cutoff: f32,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    lod_bias: f32,
+) -> f32 {
+    let cp = unpack_alpha_cutoff(packed_cutoff);
+    let cutoff = cp.x;
+    let mip = cutout_mip_level(duv1, duv2, lod_bias);
+    let kept = a * (1.0 + cp.y * mip);
     let sharpened = clamp((kept - cutoff) / max(fwidth(kept), 1e-4) + 0.5, 0.0, 1.0);
     return select(sharpened, a, cutoff <= 0.0);
+}
+
+fn cutout_discard_test(
+    a: f32,
+    packed_cutoff: f32,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    lod_bias: f32,
+) -> bool {
+    let cp = unpack_alpha_cutoff(packed_cutoff);
+    let cutoff = cp.x;
+    let mip = cutout_mip_level(duv1, duv2, lod_bias);
+    let kept = a * (1.0 + cp.y * mip);
+    let sharpened = clamp((kept - cutoff) / max(fwidth(kept), 1e-4) + 0.5, 0.0, 1.0);
+    return cutoff > 0.0 && sharpened < 0.5;
 }
 "#;
 
@@ -441,6 +480,23 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 /*ALBEDO*/
 /*CUTOUT*/
 
+    let raw_shadow_fade = in.emissive_fog_shadow_ao.z;
+    var shadow_mode = raw_shadow_fade;
+    if abs(raw_shadow_fade) >= 3.5 {
+        let mag = abs(raw_shadow_fade) - 4.0;
+        shadow_mode = floor(mag);
+        let cov = mag - shadow_mode;
+        let px = floor(in.clip_pos.xy);
+        let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
+        if raw_shadow_fade > 0.0 {
+            if ign < (1.0 - cov) {
+                discard;
+            }
+        } else if ign >= cov {
+            discard;
+        }
+    }
+
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
     // Light left after every shadow that falls here; a shadow catcher draws its complement.
@@ -451,7 +507,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let base_raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
-        let receive_shadow = in.emissive_fog_shadow_ao.z >= 0.5;
+        let receive_shadow = shadow_mode >= 0.5;
         let ao_intensity = clamp(in.emissive_fog_shadow_ao.w, 0.0, 1.0);
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
@@ -831,7 +887,7 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         rgb = mix(shaded, fog_color_at(in.world_pos), fog);
     }
-    if in.emissive_fog_shadow_ao.z >= 1.5 {
+    if shadow_mode >= 1.5 {
         // Shadow catcher: its colour where light is blocked, fading out with the fog.
         return vec4<f32>(in.color_metallic.rgb, (1.0 - shadow_mask) * alpha * (1.0 - fog));
     }
@@ -849,11 +905,12 @@ pub(crate) fn mesh_fragment_wgsl(coverage: bool) -> String {
 /// [`mesh_fragment_wgsl`], with `detail` the surface-detail variant that also reads the
 /// material's detail map and parallax height (see [`super::surface_detail_wgsl`]).
 pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String {
-    let (cutout, helpers) = if coverage {
-        (CUTOUT_COVERAGE_WGSL, COVERAGE_ALPHA_WGSL)
+    let cutout = if coverage {
+        CUTOUT_COVERAGE_WGSL
     } else {
-        (CUTOUT_DISCARD_WGSL, "")
+        CUTOUT_DISCARD_WGSL
     };
+    let helpers = CUTOUT_HELPERS_WGSL;
     let (samples, albedo, normal, detail_helpers) = if detail {
         (
             DETAIL_SAMPLES_WGSL,

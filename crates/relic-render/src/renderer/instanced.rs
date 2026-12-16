@@ -53,6 +53,12 @@ pub(super) struct InstancedCache {
     culled_ranges: Vec<Range<u32>>,
     /// Shadow casters of the frame being prepared.
     casters: Vec<InstancedCaster>,
+    /// Persistent per-tier instance buckets reused across multi-LOD `InstancedMesh` nodes.
+    pub(super) lod_buckets: Vec<Vec<InstanceData>>,
+    /// Persistent per-tier `base_scale` cache reused across multi-LOD `InstancedMesh` nodes.
+    pub(super) lod_tier_scales: Vec<Vec3>,
+    /// Last authored geometry key uploaded for each [`GeoKey::InstancedLod`] batch.
+    pub(super) lod_geo_keys: HashMap<GeoKey, GeoKey>,
 }
 
 /// What a frame writes to a retained instance buffer.
@@ -138,14 +144,15 @@ impl<'a> From<BatchPart<'a>> for Instances<'a> {
 
 /// Instances retained in one batch: an [`InstancedMesh`], or the instances of one geometry of
 /// a [`relic_core::BatchedMesh`] under the material and flags of the batch.
-struct Part<'a> {
-    key: GeoKey,
-    node: NodeId,
+pub(super) struct Part<'a> {
+    pub(super) key: GeoKey,
+    pub(super) node: NodeId,
     instances: Instances<'a>,
-    material: &'a StandardMaterial,
-    cast_shadow: bool,
-    receive_shadow: bool,
-    frustum_culled: bool,
+    instanced_lod: Option<&'a InstancedMesh>,
+    pub(super) material: &'a StandardMaterial,
+    pub(super) cast_shadow: bool,
+    pub(super) receive_shadow: bool,
+    pub(super) frustum_culled: bool,
     reflect_in_mirrors: bool,
 }
 
@@ -155,6 +162,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
         key: GeoKey::Instanced(entry.node),
         node: entry.node,
         instances: Instances::from(&entry.mesh),
+        instanced_lod: (!entry.mesh.lod_levels().is_empty()).then_some(&entry.mesh),
         material: &entry.mesh.material,
         cast_shadow: entry.mesh.cast_shadow,
         receive_shadow: entry.mesh.receive_shadow,
@@ -168,6 +176,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
                 key: GeoKey::Batched(entry.node, geometry),
                 node: entry.node,
                 instances: batch.part(geometry)?.into(),
+                instanced_lod: None,
                 material: &batch.material,
                 cast_shadow: batch.cast_shadow,
                 receive_shadow: batch.receive_shadow,
@@ -200,6 +209,12 @@ pub(super) struct InstancedCaster {
     node: NodeId,
     key: GeoKey,
     cutout: Option<(MatTexKey, bool)>,
+}
+
+impl InstancedCaster {
+    pub(super) fn new(node: NodeId, key: GeoKey, cutout: Option<(MatTexKey, bool)>) -> Self {
+        Self { node, key, cutout }
+    }
 }
 
 /// Turns local instance matrices into the GPU instances of one mesh.
@@ -326,6 +341,9 @@ impl Renderer {
         self.instanced
             .states
             .retain(|key, _| batches.contains_key(key));
+        self.instanced
+            .lod_geo_keys
+            .retain(|key, _| batches.contains_key(key));
         let mut casters = std::mem::take(&mut self.instanced.casters);
         casters.clear();
         let frame = self.frame;
@@ -351,6 +369,21 @@ impl Renderer {
                 .get(part.node.index())
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
+            if let Some(lod_mesh) = part.instanced_lod {
+                self.collect_instanced_lod(
+                    (device, queue),
+                    (scene, camera, &frustum),
+                    &part,
+                    lod_mesh,
+                    world,
+                    main_view,
+                    &mut ranges,
+                    &mut casters,
+                    (caster_bounds, plane_bounds),
+                    (sorted, transmissive),
+                );
+                continue;
+            }
             let world_aabb = self.sync_instanced(device, queue, &part, world, frame);
 
             let index = mesh.index;
@@ -446,7 +479,7 @@ impl Renderer {
     /// Uploads what changed in `part` since its instance buffer was last written: nothing,
     /// the chunks holding rewritten instances, or (after a new spatial index, material, node
     /// transform or buffer) every instance. Returns the world-space bounds of the instances.
-    fn sync_instanced(
+    pub(super) fn sync_instanced(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

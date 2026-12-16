@@ -42,6 +42,7 @@ pub(super) struct LitFrameState {
 struct ShadowAssignment {
     view_proj: Mat4,
     bias: f32,
+    is_directional: bool,
 }
 
 impl Renderer {
@@ -105,10 +106,13 @@ impl Renderer {
                 (cfg.intensity * scene.environment_intensity).max(0.0),
                 cfg.rotation_yaw,
             );
+        } else if scene.atmosphere.is_some() {
+            lighting = lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
         }
         let mut assignments = [ShadowAssignment {
             view_proj: Mat4::IDENTITY,
             bias: 0.0,
+            is_directional: false,
         }; MAX_SHADOW_MAPS];
         let mut assignment_count = 0usize;
 
@@ -146,6 +150,7 @@ impl Renderer {
                         assignments[assignment_count] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
+                            is_directional: true,
                         };
                         assignment_count += 1;
                     }
@@ -159,6 +164,7 @@ impl Renderer {
                     assignments[assignment_count] = ShadowAssignment {
                         view_proj: directional_shadow_matrix(light.direction, center, radius),
                         bias: light.shadow_bias,
+                        is_directional: true,
                     };
                     assignment_count += 1;
                     gpu_light = gpu_light.with_shadow_slot(first_slot);
@@ -198,6 +204,7 @@ impl Renderer {
                 assignments[assignment_count] = ShadowAssignment {
                     view_proj: vp,
                     bias: light.shadow_bias,
+                    is_directional: false,
                 };
                 assignment_count += 1;
                 gpu_light = gpu_light.with_shadow_slot(slot);
@@ -275,6 +282,7 @@ impl Renderer {
                         assignments[assignment_count] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
+                            is_directional: false,
                         };
                         assignment_count += 1;
                     }
@@ -313,7 +321,12 @@ impl Renderer {
                 if let Some(vat_pass) = &self.vat_pass {
                     vat_pass.upload_shadow_slot(queue, slot, a.view_proj);
                 }
-                shadow_frustums[slot] = Frustum::from_view_proj(a.view_proj);
+                let frustum = Frustum::from_view_proj(a.view_proj);
+                shadow_frustums[slot] = if a.is_directional {
+                    frustum.without_near_plane()
+                } else {
+                    frustum
+                };
             }
         }
         lighting.shadow_count = count as u32;

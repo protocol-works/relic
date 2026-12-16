@@ -123,8 +123,19 @@ fn fs_surface(in: VertOut, @builtin(front_facing) front_facing: bool) -> Surface
     let dn2 = dpdy(unit_world_n);
 
     let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let alpha_cutoff = in.emissive_cutoff.y;
-    if alpha_cutoff > 0.0 && alpha < alpha_cutoff {
+    let raw_cutoff = in.emissive_cutoff.y;
+    var alpha_cutoff = raw_cutoff;
+    var mip_scale = 0.0;
+    if raw_cutoff < 0.0 {
+        let packed = -raw_cutoff;
+        let q = floor((packed - 1e-5) * 0.5);
+        alpha_cutoff = clamp(packed - q * 2.0, 0.0, 1.0);
+        mip_scale = q * (1.0 / 512.0);
+    }
+    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
+    let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
+    if alpha_cutoff > 0.0 && alpha * (1.0 + mip_scale * mip) < alpha_cutoff {
         discard;
     }
 
