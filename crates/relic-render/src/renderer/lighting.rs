@@ -341,8 +341,11 @@ impl Renderer {
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
         let count = assignment_count;
         if count > 0 {
-            let mut uploader =
-                crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
+            let mut uploader = crate::upload::BufferUploader::new(
+                &mut self.staging_belt,
+                encoder.as_deref_mut(),
+                queue,
+            );
             let shadow_pass = self
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));

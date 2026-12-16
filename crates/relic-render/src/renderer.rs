@@ -1450,7 +1450,7 @@ impl Renderer {
             &mut self.atmosphere,
         );
         self.backdrop = backdrop;
-        if let Some(enc) = encoder {
+        if let Some(enc) = encoder.as_deref_mut() {
             self.mesh_shared
                 .resources()
                 .encode_fallback_init(queue, enc, ibl_env.is_none());
