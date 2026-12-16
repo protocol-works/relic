@@ -98,8 +98,9 @@ fn main() {
 ## API
 
 - **`App::with_relic()`** attaches the compositor with 4× MSAA and HDR post-processing on.
-  `App::with_relic_config(RelicConfig::new()...)` adds `on_tick`, `is_animating` and `on_frame`
-  hooks for simulations and custom GPU passes.
+  `App::with_relic_config(RelicConfig::new()...)` adds `on_tick`, `is_animating`, `on_frame`,
+  `on_prewarm` (staged pipeline/asset pre-warming ahead of frame 0), and `texture_budget`
+  (`TextureBudget` VRAM cap).
 - **`.with_scene3d(key, |v| ...)`** / **`canvas3d(key)`** mounts a viewport in any Rune layout, as
   many as you like. `.init` runs once on mount; `.sync` updates nodes in place and is skipped on
   pure camera frames. `.on_click`, `.on_background_click`, `.on_hover` and `.on_hover_change`
@@ -107,18 +108,14 @@ fn main() {
 - **`.orbit(target, distance)`** adds a damped orbit camera: left-drag orbits, right-, middle- or
   Shift-drag pans, the wheel zooms. Changing `target` or `distance` from state flies there.
 - **`cx.set_environment_preset(EnvPreset)`** sets image-based lighting and an optional skybox;
-  `cx.environment_with` loads a custom `.hdr`.
-- **`cx.time()`** returns the slot's elapsed seconds and marks it animating. A scene that never
-  calls it stops drawing once the camera settles. With temporal anti-aliasing on
-  (`.post_processing(Some(config.with_taa(TaaConfig::new())))`), a slot also draws until the
-  jitter sequence has accumulated, then rests; a redraw for the UI alone does not restart it,
-  while a scene edit does. An `on_frame` hook whose custom draws change calls
-  `RelicFrame::note_taa_content_changed(slot)`, or marks moving ones (GPU particles, cloth)
-  through `RelicFrame::present_scene_with_reactive_draws` so TAA leaves no trails behind them.
-  With `TaaConfig::with_upscaling(true)`, a pool render scale below `1`
-  (`ViewportPool::set_render_scale`) renders the scene smaller and TAA reconstructs the slot's
-  full size instead of stretching it. Custom draws then take
-  `RelicFrame::taa_jittered_camera(slot, &camera, postfx)` so they land where the scene does.
+  `cx.environment_with` loads a custom `.hdr`, and `scene.with_atmosphere(AtmosphereConfig::...)`
+  enables a procedural Rayleigh/Mie sky with cached IBL.
+- **`cx.time()`** returns the slot's elapsed seconds and marks it animating; a scene that never
+  calls it rests once the camera settles. With TAA on (`.post_processing(Some(config.with_taa(...)))`,
+  and optional `with_upscaling(true)`), a slot draws until settled and then rests. Mark moving
+  custom draws through `RelicFrame::present_scene_with_reactive_draws` (or
+  `note_taa_content_changed`) and pass `RelicFrame::taa_jittered_camera` when upscaling
+  ([details](../../ARCHITECTURE.md#temporal-anti-aliasing)).
 - **`anchor_pin(scene_anchor(viewport, node, offset), [dx, dy], |proj| ...)`** pins a 2D element to
   a 3D point, with `proj.occluded` telling you when the point is hidden. Use `scene_window_anchor`
   for viewports offset inside split panes.
@@ -140,7 +137,7 @@ fn main() {
 | `useMemo(() => buildGeometry(), [])` | `Geometry::from_shared(cx.mesh_with("terrain", \|\| build_mesh_data()))` |
 | `useLoader(TextureLoader, ...)` / procedural texture | `cx.texture_with("albedo", \|\| Texture2D::from_rgba8(w, h, bytes))` |
 | `<Html position={[0, 1, 0]}>` | `anchor_pin(scene_anchor("main", "node", Vec3::Y), [dx, dy], \|proj\| ...)` |
-| `<EffectComposer><Bloom /><SSAO /></EffectComposer>` | Enabled by default (`4×` MSAA + HDR Bloom/SSAO/ACES/FXAA); override via `.post_processing(...)` |
+| `<EffectComposer><Bloom /><SSAO /></EffectComposer>` | Enabled by default (`4×` MSAA + HDR Bloom/SSAO/ACES/FXAA); override via `.post_processing(...)` (`ToneMapping::PbrNeutral`, `SsaoConfig::with_vbgi` / `with_half_res`, `FroxelFogConfig`) |
 
 Conventions (right-handed, `+Y` up, radians, linear RGB with sRGB-decoding `*_hex` constructors)
 are in [ARCHITECTURE.md](../../ARCHITECTURE.md#conventions); for 2D Rune colors use
