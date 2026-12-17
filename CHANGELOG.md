@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated `examples/rune-embed` (`relic_config.rs`, `quality.rs`) to start from `RelicConfig::web()`
   and `1×` single-sample HDR + `FXAA` on `wasm32` `QualityPreset::High` (keeping `4×` MSAA on native
   desktop and preserving the quality pane's manual MSAA switch).
+- Fixed a cross-scene `GeoBatch` collision where `Renderer::warm_scene` pre-warmed
+  `GeoKey::Instanced(NodeId)` batches (including unused base batches for LOD-enabled instanced
+  meshes) without recording `instanced.states`, allowing a subsequent scene sharing the same
+  `NodeId` to reuse the previous scene's vertex/index buffer: `GeoBatch` now stores its backing
+  `geo_key` so `sync_instanced`, `sync_instanced_gpu`, `upload_instanced_lod_tier`, and
+  `warm_geometry_batch` evict mismatched geometry, and `warm_scene` warms only `InstancedLod` tiers
+  for LOD-enabled instanced meshes.
 
 ### Bug Fixes — Chrome/Dawn WebGPU Validation (`HiZPyramid` / `SpdMipGenerator` Aliasing & `RenderBundle` `StencilReadOnly`)
 

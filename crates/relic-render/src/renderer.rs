@@ -85,6 +85,8 @@ const NO_SHADER_TEXTURES: ShaderTexKey = [None; 4];
 #[derive(Debug)]
 pub(crate) struct GeoBatch {
     pub(crate) pass: InstancedMeshPass,
+    /// Geometry identity backing `pass`; prevents stale reuse across scenes that share a `NodeId`.
+    pub(crate) geo_key: GeoKey,
     mesh: Arc<MeshData>,
     instances: Vec<InstanceData>,
     /// Bevel highlight applied to this batch (box batches only).
@@ -1834,6 +1836,7 @@ impl Renderer {
             GeoKey::Plane => 128,
             _ => 64,
         };
+        let geo_key = GeoKey::of(geometry);
         let mesh_shared = &self.mesh_shared;
         let batch = self.batches.entry(key).or_insert_with(|| {
             let mesh = base_mesh(geometry);
@@ -1844,6 +1847,7 @@ impl Renderer {
                     &mesh,
                     initial_cap,
                 ),
+                geo_key,
                 mesh,
                 instances: Vec::new(),
                 bevel: key == GeoKey::Box,
@@ -1889,6 +1893,7 @@ impl Renderer {
                 );
                 self.batches.entry(key).or_insert(GeoBatch {
                     pass,
+                    geo_key: key,
                     mesh: Arc::clone(morphed_mesh),
                     instances: Vec::new(),
                     bevel: false,

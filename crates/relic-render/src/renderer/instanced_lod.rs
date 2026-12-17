@@ -348,6 +348,10 @@ impl Renderer {
             .lod_geo_keys
             .get(&batch_key)
             .is_some_and(|&prev| prev != geo_key)
+            || self
+                .batches
+                .get(&batch_key)
+                .is_some_and(|b| b.geo_key != geo_key)
         {
             self.batches.remove(&batch_key);
         }
@@ -363,6 +367,7 @@ impl Renderer {
                     &base,
                     instances.len().max(1),
                 ),
+                geo_key,
                 mesh: base,
                 instances: Vec::new(),
                 bevel: geo_key == GeoKey::Box,

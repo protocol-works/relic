@@ -194,7 +194,9 @@ impl Renderer {
         let index = mesh.index;
         let count = mesh.count();
         let previous = self.instanced.states.get(&key);
-        if previous.is_some_and(|s| s.geometry != geo) {
+        if previous.is_some_and(|s| s.geometry != geo)
+            || self.batches.get(&key).is_some_and(|b| b.geo_key != geo)
+        {
             self.batches.remove(&key);
         }
 
@@ -203,6 +205,7 @@ impl Renderer {
             let base = base_mesh(geometry);
             GeoBatch {
                 pass: InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &base, count),
+                geo_key: geo,
                 mesh: base,
                 instances: Vec::new(),
                 bevel: geo == GeoKey::Box,
