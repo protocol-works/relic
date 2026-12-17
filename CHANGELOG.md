@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Bug Fixes — Chrome/Dawn WebGPU Validation (`HiZPyramid` / `SpdMipGenerator` Aliasing & `RenderBundle` `StencilReadOnly`)
+
+- Allocated a distinct 1×1 dummy tail texture per destination slot (`[wgpu::TextureView; 4]`) in
+  `HiZPyramid` (`relic-hiz-dst-bg`) and `SpdMipGenerator` (`relic-spd-bg`) so partial tail passes
+  (`num_mips < 4`) no longer bind the same texture subresource to multiple `WriteOnly` storage
+  bindings.
+- Set `stencil_read_only: !self.formats.depth.has_stencil_aspect()` on
+  `relic-opaque-render-bundle` (`crates/relic-render/src/renderer/bundles.rs`) so depth-only
+  targets (`Depth32Float`) match Chrome/Dawn's `StencilReadOnly (1)` render-pass state in
+  `ExecuteBundles`. Both fixes resolve Chrome WebGPU `GPUValidationError`s that invalidated the
+  frame's command buffer and rendered a black screen.
+
 ### Performance — Restore `opt-level=s` SIMD Vectorization in `scripts/web-build.sh`
 
 - Stopped forcing Rune's `--size` (`opt-level=z`) by default in `scripts/web-build.sh`, which

@@ -199,7 +199,9 @@ fn main(
 struct FormatPipeline {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    dummy_view: wgpu::TextureView,
+    /// Distinct 1×1 dummy storage texture per destination slot so partial tail dispatches
+    /// (`num_mips < 4`) never alias two `WriteOnly` storage bindings to the same subresource.
+    dummy_views: [wgpu::TextureView; 4],
 }
 
 impl FormatPipeline {
@@ -251,26 +253,28 @@ impl FormatPipeline {
             compilation_options: Default::default(),
             cache: None,
         });
-        let dummy_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("relic-spd-dummy"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let dummy_views: [wgpu::TextureView; 4] = std::array::from_fn(|_| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("relic-spd-dummy"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
         Self {
             layout,
             pipeline,
-            dummy_view,
+            dummy_views,
         }
     }
 }
@@ -351,7 +355,7 @@ impl SpdMipGenerator {
         let dst_views: [Option<wgpu::TextureView>; 4] = std::array::from_fn(|i| {
             ((i as u32) < num_mips).then(|| level_view(src_level + 1 + i as u32))
         });
-        let dst_ref = |idx: usize| dst_views[idx].as_ref().unwrap_or(&fp.dummy_view);
+        let dst_ref = |idx: usize| dst_views[idx].as_ref().unwrap_or(&fp.dummy_views[idx]);
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-spd-bg"),
