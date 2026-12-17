@@ -284,6 +284,9 @@ pub use relic_core as core;
 /// cargo feature).
 #[cfg(feature = "image")]
 pub use relic_image as image;
+/// Deterministic physics, springs, and camera rigs (the `relic-physics` crate; enabled by the
+/// default `physics` cargo feature).
+#[cfg(feature = "physics")]
 pub use relic_physics as physics;
 pub use relic_render as render;
 
@@ -360,6 +363,7 @@ pub mod prelude {
     pub use relic_image::{
         DecodeLimits, ImageError, ImageFormat, Texture2DImageExt, decode_image, image_decoder,
     };
+    #[cfg(feature = "physics")]
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,

@@ -13,8 +13,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = []
-compute = ["relic-render/compute"]
+default = ["physics"]
+# Rigid-body physics, springs, and camera rigs (`relic::physics` / `relic-physics`). Enabled by
+# default; disable with `default-features = false` for non-physics apps (e.g. slim `wasm32` builds).
+physics = ["dep:relic-physics"]
+compute = ["physics", "relic-render/compute"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.
@@ -25,7 +28,7 @@ webp = ["image", "relic-image/webp"]
 [dependencies]
 relic-core.workspace = true
 relic-image = { workspace = true, optional = true }
-relic-physics.workspace = true
+relic-physics = { workspace = true, optional = true }
 relic-render.workspace = true
 
 [lints]

@@ -14,14 +14,14 @@ categories.workspace = true
 
 [features]
 default = []
-compute = []
+compute = ["dep:relic-physics"]
 
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
 pollster.workspace = true
 relic-core.workspace = true
-relic-physics.workspace = true
+relic-physics = { workspace = true, optional = true }
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 
 [dev-dependencies]

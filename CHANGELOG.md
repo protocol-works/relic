@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Optional `relic-physics` Feature Gate
+
+- Made `relic-physics` an optional `compute`-only dependency in `relic-render` and gated
+  `relic::physics` behind a default-on `physics` feature in `relic` (`default = ["physics"]`), so
+  non-physics applications (such as slim `wasm32` builds using `default-features = false`) skip
+  compiling and linking `relic-physics` completely.
+
 ### Performance — `TargetFormats::single_sample()` & `RelicConfig::web()` Fast-Cold-Start Preset
 
 - Added `TargetFormats::single_sample()` (`1×` MSAA) in `relic-render` and `RelicConfig::web()`
