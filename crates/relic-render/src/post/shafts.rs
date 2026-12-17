@@ -226,7 +226,10 @@ impl LightShaftLights {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     not(feature = "postfx-extended"),
-    expect(dead_code, reason = "fields are read by the postfx-extended light-shaft stage")
+    expect(
+        dead_code,
+        reason = "fields are read by the postfx-extended light-shaft stage"
+    )
 )]
 pub struct LightShaftSources {
     atlas: wgpu::TextureView,
