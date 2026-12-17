@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — `relic-rune` Minimal `rune` Dependency Features
+
+- Disabled `rune` default features on `relic-rune` (`default-features = false`) so downstream
+  applications — especially size-sensitive `wasm32` builds — are no longer forced via Cargo feature
+  unification to link Rune's optional codecs, SVG rasterizer (`resvg`), Hunspell spellchecker,
+  media/video pipeline, or embedded fonts unless they opt in on their own `rune` dependency.
+
 ### Performance — GPU `TextureBudget` Downsampling, Single-Encoder Bakes & `StagingBelt` Uploads
 
 - Replaced render-thread CPU texture downsampling for `TextureBudget::with_max_texture_dim` with
