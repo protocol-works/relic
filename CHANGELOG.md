@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — `TargetFormats::single_sample()` & `RelicConfig::web()` Fast-Cold-Start Preset
+
+- Added `TargetFormats::single_sample()` (`1×` MSAA) in `relic-render` and `RelicConfig::web()`
+  in `relic-rune` (`1×` MSAA + HDR Bloom + `FXAA`, with `SSAO` and selection outlines disabled by
+  default) to reduce WebGPU Frame-1 pipeline compilation and multisampled HDR target overhead.
+
 ### Performance — Web Cold Start (`--size` Release Builds & Parallel `index.html` Boot)
 
 - Defaulted release builds in `scripts/web-build.sh` to Rune's `--size` preset (`opt-level=z`,

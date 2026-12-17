@@ -81,6 +81,27 @@ impl<S: 'static> RelicConfig<S> {
         }
     }
 
+    /// Creates a fast-cold-start web preset with `1×` MSAA ([`TargetFormats::single_sample`]),
+    /// HDR Bloom + `FXAA` (with `SSAO` and selection outlines disabled by default to avoid
+    /// compiling their WGSL pipelines on Frame 1), and `wgpu::Features::empty()`.
+    pub fn web() -> Self {
+        let mut post = PostProcessConfig::default();
+        post.ssao.enabled = false;
+        post.fxaa = true;
+        post.outline = OutlineConfig::default();
+        Self {
+            formats: TargetFormats::single_sample(),
+            default_post_processing: Some(post),
+            texture_budget: TextureBudget::unlimited(),
+            features: wgpu::Features::empty(),
+            on_tick: None,
+            is_animating: None,
+            on_frame: None,
+            on_prewarm: None,
+            on_release_gpu: None,
+        }
+    }
+
     /// Overrides the default HDR [`PostProcessConfig`] inherited by all 3D viewport slots (`None`
     /// disables HDR post-processing by default).
     #[must_use]

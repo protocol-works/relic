@@ -977,4 +977,17 @@ mod tests {
             "3D-only animation must not trigger Rune UI tree rebuilds"
         );
     }
+
+    #[test]
+    fn web_config_preset_uses_single_sample_and_lightweight_postfx() {
+        let cfg = RelicConfig::<TestApp>::web();
+        assert_eq!(cfg.formats, TargetFormats::single_sample());
+        let post = cfg
+            .default_post_processing
+            .expect("web preset enables HDR bloom + FXAA");
+        assert!(!post.ssao.enabled);
+        assert!(post.bloom.enabled);
+        assert!(post.fxaa);
+        assert!(!post.outline.enabled);
+    }
 }
