@@ -198,7 +198,10 @@ impl Renderer {
                     depth_stencil: Some(wgpu::RenderBundleDepthStencil {
                         format: self.formats.depth,
                         depth_read_only: false,
-                        stencil_read_only: false,
+                        // WebGPU/Dawn treats depth-only formats (e.g. `Depth32Float`, `stencil_ops:
+                        // None`) as `stencilReadOnly = true` on the render pass; matching it here
+                        // avoids `StencilReadOnly` validation errors in `ExecuteBundles`.
+                        stencil_read_only: !self.formats.depth.has_stencil_aspect(),
                     }),
                     sample_count: self.formats.samples,
                     multiview: None,
