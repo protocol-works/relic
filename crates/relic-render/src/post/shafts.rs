@@ -5,19 +5,26 @@
 //! The march runs at half resolution with a dithered start offset per pixel, is smoothed by a
 //! depth-aware separable blur, and is added to the HDR color through a depth-aware upsample.
 
-use bytemuck::{Pod, Zeroable};
+#[cfg(feature = "postfx-extended")]
+use bytemuck::Pod;
+use bytemuck::Zeroable;
 
+#[cfg(feature = "postfx-extended")]
 use super::HDR_COLOR_FORMAT;
+#[cfg(feature = "postfx-extended")]
 use super::shafts_wgsl::{
     SHAFT_BLUR_WGSL, SHAFT_COMMON_WGSL, SHAFT_COMPOSITE_WGSL, SHAFT_MARCH_WGSL,
 };
+#[cfg(feature = "postfx-extended")]
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
     fullscreen_shader, sampler_bind, uniform_buffer, view_entry,
 };
+#[cfg(feature = "postfx-extended")]
 use crate::context::uniform_entry;
 use crate::mesh::{GpuLight, SceneLighting};
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS};
+#[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
 
 /// Maximum march steps per view ray of the light-shaft pass.
@@ -200,6 +207,7 @@ impl LightShaftLights {
     }
 
     /// Lights that form shafts, leaving out spot lights unless `spot_lights` is set.
+    #[cfg(feature = "postfx-extended")]
     fn selected(&self, spot_lights: bool) -> impl Iterator<Item = &GpuLight> {
         self.lights[..self.count]
             .iter()
@@ -207,6 +215,7 @@ impl LightShaftLights {
     }
 
     /// Whether any light would form shafts.
+    #[cfg(feature = "postfx-extended")]
     pub(super) fn any(&self, spot_lights: bool) -> bool {
         self.selected(spot_lights).next().is_some()
     }
@@ -215,6 +224,13 @@ impl LightShaftLights {
 /// Everything the light-shaft pass reads besides the scene depth: the shadow atlas, its
 /// comparison sampler, and the lights casting into it.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(feature = "postfx-extended"),
+    expect(
+        dead_code,
+        reason = "fields are read by the postfx-extended light-shaft stage"
+    )
+)]
 pub struct LightShaftSources {
     atlas: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -233,11 +249,13 @@ impl LightShaftSources {
         }
     }
 
+    #[cfg(feature = "postfx-extended")]
     pub(super) fn lights(&self) -> &LightShaftLights {
         &self.lights
     }
 }
 
+#[cfg(feature = "postfx-extended")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct ShaftUniforms {
@@ -256,6 +274,7 @@ pub(super) struct ShaftUniforms {
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct ShaftPipelines {
     msaa: bool,
@@ -268,6 +287,7 @@ struct ShaftPipelines {
     composite: wgpu::RenderPipeline,
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct ShaftTargets {
     /// Half-resolution march output, and the destination of the vertical blur.
@@ -278,6 +298,7 @@ struct ShaftTargets {
     out: Attachment,
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct ShaftBindGroups {
     /// The shadow atlas view the march bind group was built with.
@@ -289,6 +310,7 @@ struct ShaftBindGroups {
 }
 
 /// Lazy light-shaft stage writing a full-resolution HDR color target.
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 pub(super) struct ShaftStage {
     ubo: wgpu::Buffer,
@@ -297,6 +319,7 @@ pub(super) struct ShaftStage {
     bind_groups: Option<ShaftBindGroups>,
 }
 
+#[cfg(feature = "postfx-extended")]
 impl ShaftStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -575,6 +598,7 @@ impl ShaftStage {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "postfx-extended")]
     #[test]
     fn shaft_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<ShaftUniforms>(), 1680);
@@ -598,6 +622,7 @@ mod tests {
         assert!(!LightShaftConfig::new().with_max_distance(0.0).active());
     }
 
+    #[cfg(feature = "postfx-extended")]
     #[test]
     fn only_shadowed_directional_and_spot_lights_form_shafts() {
         let sun = GpuLight::directional(glam::Vec3::Y, [1.0; 3], 2.0);

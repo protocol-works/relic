@@ -5,6 +5,7 @@
 //! Froxel Fog, SSR, Contact Shadows, Light Shafts, Bokeh, SMAA, FXAA, or Selection Outlines does
 //! not hitch mid-frame.
 
+#[cfg(feature = "postfx-extended")]
 use super::bokeh::BokehStage;
 use super::composite::CompositePipelines;
 use super::contact::OcclusionStage;
@@ -14,9 +15,12 @@ use super::outline::OutlineOverlayPipelines;
 use super::outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
+#[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
+#[cfg(feature = "postfx-extended")]
 use super::smaa::SmaaStage;
 use super::ssao::SsaoPipelines;
+#[cfg(feature = "postfx-extended")]
 use super::ssr::SsrStage;
 use super::taa_stage::TaaStage;
 use super::vbgi::VbgiPipelines;
@@ -219,6 +223,7 @@ impl EffectComposer {
                 remaining += 1;
             }
         }
+        #[cfg(feature = "postfx-extended")]
         if cfg.ssr.active() && self.lazy.ssr.is_none() {
             if compiled < max_pipelines {
                 self.lazy.ssr = Some(Box::new(SsrStage::new(device)));
@@ -227,6 +232,7 @@ impl EffectComposer {
                 remaining += 1;
             }
         }
+        #[cfg(feature = "postfx-extended")]
         if cfg.light_shafts.active() && self.lazy.shafts.is_none() {
             if compiled < max_pipelines {
                 self.lazy.shafts = Some(Box::new(ShaftStage::new(device)));
@@ -247,6 +253,7 @@ impl EffectComposer {
                 remaining += 1;
             }
         }
+        #[cfg(feature = "postfx-extended")]
         if cfg.bokeh.active() && self.lazy.bokeh.is_none() {
             if compiled < max_pipelines {
                 self.lazy.bokeh = Some(Box::new(BokehStage::new(device)));
@@ -263,6 +270,7 @@ impl EffectComposer {
                 remaining += 1;
             }
         }
+        #[cfg(feature = "postfx-extended")]
         if cfg.smaa.enabled && self.lazy.smaa.is_none() {
             if compiled < max_pipelines {
                 self.lazy.smaa = Some(Box::new(SmaaStage::new(device)));
