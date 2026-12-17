@@ -63,23 +63,24 @@ fi
 
 # Rune's script resolves the package from the current workspace, and `rune-embed` is its own.
 # Enable WebAssembly 128-bit SIMD across `glam`, `relic-core`, `relic-physics`, and `relic-image`
-# (supported by every browser shipping WebGPU). Default release builds to Rune's `--size` preset
-# (`opt-level=z`, fat LTO, single CGU, `panic=abort`, plus `wasm-opt -Oz` when installed) unless
-# `--dev` or `--size` is already passed.
-extra_flags=()
-has_dev_or_size=0
+# (supported by every browser shipping WebGPU). Keep Rune's default `opt-level=s` (rather than
+# forcing `--size` / `opt-level=z`, which disables LLVM loop vectorization and hurts per-frame 3D
+# performance) while enabling fat LTO and `panic=abort` for smaller release bundles.
+is_dev=0
 for arg in "$@"; do
-  case "$arg" in
-    --dev|--size) has_dev_or_size=1 ;;
-  esac
+  if [ "$arg" = "--dev" ]; then
+    is_dev=1
+    break
+  fi
 done
-if [ "$has_dev_or_size" -eq 0 ]; then
-  extra_flags+=(--size)
-fi
 (
   cd examples/rune-embed
   export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128"
-  bash "$rune_build" "$package" --out "$out" --no-html "${extra_flags[@]}" "$@"
+  if [ "$is_dev" -eq 0 ]; then
+    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}"
+    export CARGO_PROFILE_RELEASE_PANIC="${CARGO_PROFILE_RELEASE_PANIC:-abort}"
+  fi
+  bash "$rune_build" "$package" --out "$out" --no-html "$@"
 )
 
 # The page is ours: it checks for WebGPU before fetching the wasm and explains a missing GPU.
