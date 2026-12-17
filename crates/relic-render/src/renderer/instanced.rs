@@ -25,7 +25,8 @@ use super::shadow_cache::DeterministicHasher;
 use super::{
     Bounds, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw, SortedItem,
     SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale, draw::is_node_outlined,
-    is_solid_opaque, mesh_pipeline_key, pipeline_key::quantized_front_to_back_depth,
+    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile,
+    pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -502,6 +503,7 @@ impl Renderer {
             }
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
             let pipeline = mesh_pipeline_key(material);
+            let profile = mesh_shading_profile(material, pipeline, tex);
             let opaque = !material.is_transparent() && !material.is_transmissive();
             let solid = is_solid_opaque(material, pipeline, 0.0);
             let part_gpu_cull = use_gpu_cull && opaque;
@@ -587,6 +589,7 @@ impl Renderer {
                         key,
                         range: 0..visible,
                         pipeline,
+                        profile,
                         tex,
                         depth_bucket,
                         solid,
@@ -618,6 +621,7 @@ impl Renderer {
                     key,
                     range: range.clone(),
                     pipeline,
+                    profile,
                     tex,
                     depth_bucket,
                     solid,

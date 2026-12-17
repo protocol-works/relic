@@ -37,8 +37,8 @@ use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{
-    GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, SharedLitScene,
-    SharedMeshPipelines,
+    GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, MeshShadingProfile,
+    SharedLitScene, SharedMeshPipelines,
 };
 use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
@@ -55,8 +55,8 @@ use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexKey, NO_TEXTURES};
 use pipeline_key::{
-    is_solid_opaque, line_blend, mesh_pipeline_key, pipeline_bucket, quantized_front_to_back_depth,
-    shader_pipeline_key,
+    is_solid_opaque, line_blend, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
+    quantized_front_to_back_depth, shader_pipeline_key,
 };
 use scratch::{
     AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SkinnedItem,
@@ -127,6 +127,7 @@ struct MeshDraw {
     key: GeoKey,
     range: Range<u32>,
     pipeline: MeshPipelineKey,
+    profile: MeshShadingProfile,
     tex: MatTexKey,
     depth_bucket: u16,
     solid: bool,
@@ -723,12 +724,14 @@ impl Renderer {
             let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
             let depth = view_depth(center);
             let pipeline = mesh_pipeline_key(material);
+            let profile = mesh_shading_profile(material, pipeline, tex);
             let item = MeshItem {
                 node: entry.node,
                 key,
                 batch_order,
                 instance,
                 pipeline,
+                profile,
                 tex,
                 depth_bucket: quantized_front_to_back_depth(depth),
                 solid: is_solid_opaque(material, pipeline, 0.0),
@@ -1022,7 +1025,7 @@ impl Renderer {
         let samples = self.formats.samples;
         scratch.opaque.sort_unstable_by_key(|item| {
             (
-                pipeline_bucket(item.pipeline, samples),
+                pipeline_bucket(item.pipeline, item.profile, samples),
                 item.tex,
                 item.depth_bucket,
                 item.batch_order,
@@ -1055,6 +1058,7 @@ impl Renderer {
                 key: item.key,
                 range: start..start + 1,
                 pipeline: item.pipeline,
+                profile: item.profile,
                 tex: item.tex,
                 depth_bucket: item.depth_bucket,
                 solid: item.solid,
@@ -1064,7 +1068,7 @@ impl Renderer {
         }
         self.opaque_draws.sort_unstable_by_key(|draw| {
             (
-                pipeline_bucket(draw.pipeline, samples),
+                pipeline_bucket(draw.pipeline, draw.profile, samples),
                 draw.tex,
                 draw.depth_bucket,
                 draw.range.start,
@@ -1102,6 +1106,7 @@ impl Renderer {
                         key: mesh.key,
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
+                        profile: mesh.profile,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
@@ -1112,6 +1117,7 @@ impl Renderer {
                             if !last.gpu_indirect
                                 && last.key == draw.key
                                 && last.pipeline == draw.pipeline
+                                && last.profile == draw.profile
                                 && last.tex == draw.tex
                                 && last.range.end == start =>
                         {
@@ -1195,6 +1201,7 @@ impl Renderer {
                         key: mesh.key,
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
+                        profile: mesh.profile,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
@@ -1205,6 +1212,7 @@ impl Renderer {
                             if !last.gpu_indirect
                                 && last.key == draw.key
                                 && last.pipeline == draw.pipeline
+                                && last.profile == draw.profile
                                 && last.tex == draw.tex
                                 && last.range.end == start =>
                         {

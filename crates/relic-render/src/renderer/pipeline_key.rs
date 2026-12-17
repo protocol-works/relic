@@ -2,8 +2,9 @@
 
 use relic_core::{BlendMode, ShaderMaterial, StandardMaterial};
 
+use super::material_cache::{MatTexKey, NO_TEXTURES};
 use crate::line::LineBlend;
-use crate::mesh::{GpuBlendMode, MeshPipelineKey};
+use crate::mesh::{GpuBlendMode, MeshPipelineKey, MeshShadingProfile};
 
 /// The lit pipeline of `material`: its blend, depth writing and culling, with coverage edges
 /// when it is a cutout that asked for them, and the surface-detail shader when it has a detail
@@ -53,14 +54,61 @@ pub(super) fn line_blend(mode: BlendMode) -> LineBlend {
     }
 }
 
-/// Compact sort bucket identifying the exact [`wgpu::RenderPipeline`] permutation used for `key`
-/// at `samples`, ordering standard depth-writing opaque pipelines before surface-detail and
-/// alpha-to-coverage cutout variants.
+/// Whether `material` uses pure standard metallic-roughness PBR shading without extended physical
+/// lobes, shadow-catcher compositing, or `@group(2)` surface detail.
 #[inline]
-pub(super) const fn pipeline_bucket(key: MeshPipelineKey, samples: u32) -> u8 {
+pub(super) fn is_lean_standard_material(material: &StandardMaterial) -> bool {
+    !material.has_surface_detail()
+        && !material.shadow_catcher
+        && !material.is_translucent()
+        && material.translucency <= 0.0
+        && material.clearcoat <= 0.0
+        && material.transmission <= 0.0
+        && material.ior.to_bits() == 1.5_f32.to_bits()
+        && material.sheen <= 0.0
+        && material.anisotropy <= 0.0
+        && material.iridescence <= 0.0
+        && material.wetness <= 0.0
+        && material.glint_strength <= 0.0
+}
+
+/// Selects the internal PBR shader permutation for `material` and its resolved `tex` key.
+#[inline]
+pub(super) fn mesh_shading_profile(
+    material: &StandardMaterial,
+    pipeline: MeshPipelineKey,
+    tex: MatTexKey,
+) -> MeshShadingProfile {
+    if !is_lean_standard_material(material) {
+        MeshShadingProfile::Physical
+    } else if tex == NO_TEXTURES
+        && material.normal_map.is_none()
+        && !pipeline.alpha_to_coverage
+        && !material.is_alpha_masked()
+    {
+        MeshShadingProfile::LeanUntextured
+    } else {
+        MeshShadingProfile::LeanTextured
+    }
+}
+
+/// Compact sort bucket identifying the exact [`wgpu::RenderPipeline`] permutation used for
+/// `(key, profile)` at `samples`, ordering lean untextured draws first, then lean textured draws,
+/// then full physical / surface-detail / alpha-to-coverage variants.
+#[inline]
+pub(super) const fn pipeline_bucket(
+    key: MeshPipelineKey,
+    profile: MeshShadingProfile,
+    samples: u32,
+) -> u8 {
+    let prof = match profile {
+        MeshShadingProfile::LeanUntextured => 0_u8,
+        MeshShadingProfile::LeanTextured => 1_u8,
+        MeshShadingProfile::Physical => 2_u8,
+    };
     let coverage = if key.covers(samples) { 1_u8 } else { 0_u8 };
     let detail = if key.surface_detail { 1_u8 } else { 0_u8 };
-    (coverage << 5) | (detail << 4) | (key.index() as u8)
+    (prof << 6) | (coverage << 5) | (detail << 4) | (key.index() as u8)
 }
 
 /// Quantizes view-space front-to-back `depth` into a monotonic `u16` bucket so nearby opaque

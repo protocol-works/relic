@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Lean `StandardMaterial` PBR Shader Permutations, On-Demand `HiZPyramid` & `1×` Web Studio Default
+
+- Added automatic lean `StandardMaterial` WGSL shader permutations (`MeshShadingProfile::LeanUntextured`
+  and `MeshShadingProfile::LeanTextured` in `crates/relic-render/src/mesh/lean_wgsl.rs`) selected
+  per draw by `Renderer` with zero public API changes whenever extended `PhysicalMaterial` lobes
+  (`clearcoat`, `sheen`, `transmission`, custom `ior != 1.5`, `translucency`, `anisotropy`,
+  `iridescence`, `wetness`, `glints`, `shadow_catcher`, and `surface_detail`) are inactive — shrinking
+  `VertOut` from `12` locations (`44` floats) to `6` (`19` floats) / `8` (`26` floats), cutting the
+  per-fragment BRDF surface from `34` to `17` floats, and eliminating `@group(1)` `1×1` fallback
+  texture fetches and lightmap UV stream binds on untextured meshes (`2.4×` faster `scene` pass on
+  `RelicSculpture` and `31–39%` faster `128-Light PBR Grid` / `scene opaque` on Apple M5 Metal).
+- Skipped `HiZPyramid` allocation and full-screen compute reduction in `Renderer` (`gpu_cull.rs`)
+  when no GPU-culled `InstancedMesh` / `BatchedMesh` batches are drawn in the camera view (saving
+  `~1.0–2.1 ms/frame` on regular `Mesh`-only scenes at `4×` MSAA Retina resolutions).
+- Updated `examples/rune-embed` (`relic_config.rs`, `quality.rs`) to start from `RelicConfig::web()`
+  and `1×` single-sample HDR + `FXAA` on `wasm32` `QualityPreset::High` (keeping `4×` MSAA on native
+  desktop and preserving the quality pane's manual MSAA switch).
+
 ### Bug Fixes — Chrome/Dawn WebGPU Validation (`HiZPyramid` / `SpdMipGenerator` Aliasing & `RenderBundle` `StencilReadOnly`)
 
 - Allocated a distinct 1×1 dummy tail texture per destination slot (`[wgpu::TextureView; 4]`) in

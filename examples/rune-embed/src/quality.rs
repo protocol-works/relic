@@ -64,7 +64,10 @@ impl QualityPreset {
             },
             Self::High => QualitySettings {
                 render_scale: 1.0,
-                msaa: true,
+                // Browser WebGPU viewports already run FXAA (and optional TAA) at high-DPI CSS
+                // backing sizes, where 4× MSAA adds ~40% GPU frame time; the quality pane's MSAA
+                // switch remains available when requested explicitly.
+                msaa: !cfg!(target_arch = "wasm32"),
                 postfx: true,
                 bloom: true,
                 ssao: true,
@@ -647,7 +650,8 @@ mod tests {
         assert!(
             low.particle_cap < balanced.particle_cap && balanced.particle_cap < high.particle_cap
         );
-        assert!(high.msaa && !low.msaa);
+        assert_eq!(high.msaa, !cfg!(target_arch = "wasm32"));
+        assert!(!low.msaa);
         assert_eq!(QualityPreset::Low.lower(), None);
     }
 

@@ -11,9 +11,12 @@ use std::sync::Arc;
 use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId};
 
 use super::geo_key::{GeoKey, base_mesh};
-use super::pipeline_key::{is_solid_opaque, mesh_pipeline_key};
+use super::pipeline_key::{is_lean_standard_material, is_solid_opaque, mesh_pipeline_key};
 use super::{GeoBatch, Renderer};
-use crate::mesh::{InstancedMeshPass, MeshPipelineKey, OpaqueColorMode, SharedMeshPipelines};
+use crate::mesh::{
+    InstancedMeshPass, MeshColorMode, MeshPipelineKey, MeshShadingProfile, OpaqueColorMode,
+    SharedMeshPipelines,
+};
 
 /// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
 ///
@@ -200,7 +203,7 @@ impl Renderer {
             );
             let key = GeoKey::of(&entry.geometry);
             self.warm_geometry_batch(device, key, &entry.geometry, None, frame, &mut tracker);
-            self.warm_material_pipeline(&entry.material, &mut tracker);
+            self.warm_material_pipeline(&entry.material, entry.lightmap.is_some(), &mut tracker);
         }
 
         // 2. LODs (all level geometries + shared material).
@@ -221,11 +224,11 @@ impl Renderer {
                 let key = GeoKey::of(&level.geometry);
                 self.warm_geometry_batch(device, key, &level.geometry, None, frame, &mut tracker);
             }
-            self.warm_material_pipeline(&lod.material, &mut tracker);
+            let profile = self.warm_material_pipeline(&lod.material, false, &mut tracker);
             if lod.cross_fade > 0.0 {
                 self.warm_mesh_pipeline_mode(
                     mesh_pipeline_key(&lod.material),
-                    OpaqueColorMode::Standard,
+                    MeshColorMode::new(OpaqueColorMode::Standard, profile),
                     &mut tracker,
                 );
             }
@@ -268,7 +271,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_material_pipeline(&entry.mesh.material, &mut tracker);
+            self.warm_material_pipeline(&entry.mesh.material, false, &mut tracker);
         }
 
         // 4. Batched meshes.
@@ -301,7 +304,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_material_pipeline(&batch.material, &mut tracker);
+            self.warm_material_pipeline(&batch.material, false, &mut tracker);
         }
 
         // 5. Skinned meshes.
@@ -541,18 +544,49 @@ impl Renderer {
         }
     }
 
-    fn warm_material_pipeline(&self, material: &StandardMaterial, tracker: &mut WarmTracker) {
+    fn warm_material_pipeline(
+        &self,
+        material: &StandardMaterial,
+        has_lightmap: bool,
+        tracker: &mut WarmTracker,
+    ) -> MeshShadingProfile {
         let key = mesh_pipeline_key(material);
+        let any_map = has_lightmap
+            || material.albedo_map.is_some()
+            || material.normal_map.is_some()
+            || material.roughness_map.is_some()
+            || material.emissive_map.is_some()
+            || material.ao_map.is_some();
+        let profile = if !is_lean_standard_material(material) {
+            MeshShadingProfile::Physical
+        } else if !any_map && !key.alpha_to_coverage && !material.is_alpha_masked() {
+            MeshShadingProfile::LeanUntextured
+        } else {
+            MeshShadingProfile::LeanTextured
+        };
         if is_solid_opaque(material, key, 0.0) {
             if self.depth_prepass {
                 self.warm_depth_pipeline(key.double_sided, tracker);
-                self.warm_mesh_pipeline_mode(key, OpaqueColorMode::SolidAfterPrepass, tracker);
+                self.warm_mesh_pipeline_mode(
+                    key,
+                    MeshColorMode::new(OpaqueColorMode::SolidAfterPrepass, profile),
+                    tracker,
+                );
             } else {
-                self.warm_mesh_pipeline_mode(key, OpaqueColorMode::Solid, tracker);
+                self.warm_mesh_pipeline_mode(
+                    key,
+                    MeshColorMode::new(OpaqueColorMode::Solid, profile),
+                    tracker,
+                );
             }
         } else {
-            self.warm_mesh_pipeline_mode(key, OpaqueColorMode::Standard, tracker);
+            self.warm_mesh_pipeline_mode(
+                key,
+                MeshColorMode::new(OpaqueColorMode::Standard, profile),
+                tracker,
+            );
         }
+        profile
     }
 
     fn warm_depth_pipeline(&self, double_sided: bool, tracker: &mut WarmTracker) {
@@ -572,7 +606,7 @@ impl Renderer {
     fn warm_mesh_pipeline_mode(
         &self,
         key: MeshPipelineKey,
-        mode: OpaqueColorMode,
+        mode: MeshColorMode,
         tracker: &mut WarmTracker,
     ) {
         if self.mesh_shared.has_pipeline_for_mode(key, mode) {
@@ -774,7 +808,13 @@ mod tests {
         let keys: Vec<_> = renderer
             .opaque_draws
             .iter()
-            .map(|d| (pipeline_bucket(d.pipeline, samples), d.tex, d.depth_bucket))
+            .map(|d| {
+                (
+                    pipeline_bucket(d.pipeline, d.profile, samples),
+                    d.tex,
+                    d.depth_bucket,
+                )
+            })
             .collect();
         for pair in keys.windows(2) {
             assert!(

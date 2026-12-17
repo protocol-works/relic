@@ -20,7 +20,7 @@ use super::instanced::{InstancedCaster, Part};
 use super::{
     Bounds, GeoBatch, GeoKey, MeshDraw, Renderer, SortedItem, SortedKind, TransmissiveItem,
     TransmissiveKind, base_mesh, base_scale, is_solid_opaque, mesh_pipeline_key,
-    pipeline_key::quantized_front_to_back_depth,
+    mesh_shading_profile, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -62,6 +62,7 @@ impl Renderer {
 
         let tex = self.resolve_material_textures(device, queue, scene, material, frame);
         let pipeline = mesh_pipeline_key(material);
+        let profile = mesh_shading_profile(material, pipeline, tex);
 
         if opaque && part.cast_shadow {
             match world_aabb {
@@ -303,6 +304,7 @@ impl Renderer {
                 key: batch_key,
                 range,
                 pipeline,
+                profile,
                 tex,
                 depth_bucket,
                 solid,

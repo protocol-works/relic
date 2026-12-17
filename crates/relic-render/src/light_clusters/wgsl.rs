@@ -63,14 +63,31 @@ pub(crate) fn light_prefix_loop_wgsl(general_body: &str) -> String {
     )
 }
 
-/// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count`, taking an
-/// isotropic standard-PBR fast path (`plain_body`, freeing all anisotropic/clearcoat/sheen/
-/// translucency registers across the loop) when those per-instance `@interpolate(flat)` lobes are
-/// inactive and falling back to `full_body` when any extended physical lobe is active.
-pub(crate) fn light_point_tail_loop_wgsl(plain_body: &str, full_body: &str) -> String {
-    let build_branch = |body: &str| {
-        format!(
-            r"                if !culled_lights {{
+/// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count` for the
+/// lean isotropic `StandardMaterial` shader permutations (emitting only the isotropic loop with no
+/// extended-physical fallback branch).
+pub(crate) fn lean_light_point_tail_loop_wgsl(plain_body: &str) -> String {
+    let plain_loop = build_point_tail_branch(plain_body);
+    format!(
+        r"        if pt_start < light_count {{
+            let p_n = surf.n;
+            let p_v = surf.v;
+            let p_diff = surf.albedo_diff;
+            let p_f0 = surf.f0;
+            let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+            let p_a2 = surf.a2;
+            let p_k = surf.k_direct;
+            let p_gv = surf.gv;
+            let p_4nv = 4.0 * surf.ndotv;
+{plain_loop}
+        }}
+"
+    )
+}
+
+fn build_point_tail_branch(body: &str) -> String {
+    format!(
+        r"                if !culled_lights {{
                     for (var i: u32 = pt_start; i < light_count; i = i + 1u) {{
 {body}                    }}
                 }} else {{
@@ -94,10 +111,16 @@ pub(crate) fn light_point_tail_loop_wgsl(plain_body: &str, full_body: &str) -> S
 {body}                        }}
                     }}
                 }}"
-        )
-    };
-    let plain_loop = build_branch(plain_body);
-    let full_loop = build_branch(full_body);
+    )
+}
+
+/// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count`, taking an
+/// isotropic standard-PBR fast path (`plain_body`, freeing all anisotropic/clearcoat/sheen/
+/// translucency registers across the loop) when those per-instance `@interpolate(flat)` lobes are
+/// inactive and falling back to `full_body` when any extended physical lobe is active.
+pub(crate) fn light_point_tail_loop_wgsl(plain_body: &str, full_body: &str) -> String {
+    let plain_loop = build_point_tail_branch(plain_body);
+    let full_loop = build_point_tail_branch(full_body);
     format!(
         r"        if pt_start < light_count {{
             let plain_pbr = !transl_on

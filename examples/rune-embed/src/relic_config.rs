@@ -21,7 +21,12 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
     // The scene last drawn, so switching scenes drops the TAA history.
     let drawn_scene = Cell::new(None);
 
-    RelicConfig::<AppState>::new()
+    #[cfg(target_arch = "wasm32")]
+    let base = RelicConfig::<AppState>::web();
+    #[cfg(not(target_arch = "wasm32"))]
+    let base = RelicConfig::<AppState>::new();
+
+    base
         // Optional: timestamp queries time each pass for the performance overlay (`F3`).
         .features(GPU_TIMING_FEATURES)
         .on_release_gpu(move || {

@@ -407,24 +407,14 @@ impl Renderer {
             .as_ref()
             .is_some_and(GpuInstanceCuller::has_camera_drawn_batches);
 
-        // No GPU-culled instanced batches in view: run standard depth prepass and still keep Hi-Z
-        // warm when depth was written so next frame has occluder history ready.
+        // No GPU-culled instanced batches in view: run standard depth prepass without allocating
+        // or dispatching a full-screen Hi-Z pyramid (when a GPU-culled batch later enters view,
+        // Frame-0 Hi-Z seeds from regular solid occluders on demand).
         if !has_gpu_batches {
-            let prepass_ran = self.encode_depth_prepass(encoder, target);
-            if prepass_ran
-                && let (Some(depth_view), Some(culler)) =
-                    (target.depth_view(), self.gpu_cull.ensure_culler(device))
-            {
-                let ts = Self::compute_pass_timestamps_with(
-                    self.gpu_timer.as_ref(),
-                    self.offscreen.pass.is_some(),
-                    "hiz pyramid",
-                );
-                culler.build_hiz_from_depth(
-                    device, queue, encoder, depth_view, w, h, samples, camera, ts,
-                );
+            if let Some(culler) = self.gpu_cull.culler.as_mut() {
+                culler.reset_history();
             }
-            return prepass_ran;
+            return self.encode_depth_prepass(encoder, target);
         }
 
         // Depth prepass off or color-only target: run 1-phase GPU frustum culling.
@@ -744,7 +734,7 @@ impl Renderer {
         &'a self,
         pass: &mut E,
         draw: &MeshDraw,
-        mode: crate::mesh::OpaqueColorMode,
+        mode: crate::mesh::MeshColorMode,
         state: &mut crate::mesh::ActiveMeshDrawState,
     ) {
         let (Some(batch), Some(cull_batch)) = (

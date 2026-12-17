@@ -4,7 +4,7 @@
 use relic_core::{NodeId, Scene};
 
 use super::{ActiveBackdrop, LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
-use crate::mesh::{ActiveMeshDrawState, MeshDrawEncoder, OpaqueColorMode};
+use crate::mesh::{ActiveMeshDrawState, MeshColorMode, MeshDrawEncoder, OpaqueColorMode};
 use crate::target::OffscreenTarget;
 
 /// Whether `node` or one of its ancestors is marked for the selection outline.
@@ -198,9 +198,10 @@ impl Renderer {
         mode: OpaqueColorMode,
         state: &mut ActiveMeshDrawState,
     ) {
+        let color_mode = MeshColorMode::new(mode, draw.profile);
         #[cfg(feature = "compute")]
         if draw.gpu_indirect {
-            self.draw_gpu_indirect_mesh_with_state(pass, draw, mode, state);
+            self.draw_gpu_indirect_mesh_with_state(pass, draw, color_mode, state);
             return;
         }
         let Some(batch) = self.batches.get(&draw.key) else {
@@ -215,7 +216,7 @@ impl Renderer {
         batch.pass.draw_detailed_with_state(
             pass,
             draw.pipeline,
-            mode,
+            color_mode,
             scene_bg,
             material_bg,
             detail_bg,
