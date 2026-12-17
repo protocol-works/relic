@@ -307,6 +307,23 @@ impl Default for TargetFormats {
 }
 
 impl TargetFormats {
+    /// Single-sample (`1×` MSAA) offscreen formats using [`DEFAULT_COLOR_FORMAT`] and
+    /// [`DEPTH_FORMAT`].
+    ///
+    /// Prefer this over [`Self::default`] (`4×` MSAA) when pairing with post-process
+    /// anti-aliasing (`FXAA` / `TAA`) or targeting fast WebGPU cold start, as it avoids
+    /// allocating multisampled HDR/depth attachments, MSAA resolve passes, and multisampled
+    /// shader variants on Frame 1.
+    #[inline]
+    #[must_use]
+    pub const fn single_sample() -> Self {
+        Self {
+            color: DEFAULT_COLOR_FORMAT,
+            depth: DEPTH_FORMAT,
+            samples: 1,
+        }
+    }
+
     pub(crate) fn multisample(&self) -> wgpu::MultisampleState {
         wgpu::MultisampleState {
             count: self.samples,
@@ -446,7 +463,15 @@ pub(crate) fn color_target(
 
 #[cfg(test)]
 mod tests {
-    use super::GpuContextOptions;
+    use super::{DEFAULT_COLOR_FORMAT, DEPTH_FORMAT, GpuContextOptions, TargetFormats};
+
+    #[test]
+    fn single_sample_target_formats_uses_one_sample() {
+        let fmt = TargetFormats::single_sample();
+        assert_eq!(fmt.color, DEFAULT_COLOR_FORMAT);
+        assert_eq!(fmt.depth, DEPTH_FORMAT);
+        assert_eq!(fmt.samples, 1);
+    }
 
     #[test]
     fn each_option_is_set_and_cleared_on_its_own() {
