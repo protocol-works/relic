@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Restore `opt-level=s` SIMD Vectorization in `scripts/web-build.sh`
+
+- Stopped forcing Rune's `--size` (`opt-level=z`) by default in `scripts/web-build.sh`, which
+  disabled LLVM loop vectorization (`+simd128`) and hurt per-frame 3D studio throughput on the
+  web. Release web builds now keep Rune's default `opt-level=s` alongside `lto=fat` and
+  `panic=abort` (callers can still pass `--size` explicitly).
+
 ### Performance — `postfx-extended` Feature Gate for Heavy Post-FX Stages
 
 - Gated the extended lazy post-processing GPU stages (`BokehStage`, `ShaftStage`, `SmaaStage`,
