@@ -54,20 +54,31 @@ function describeDevice(adapter) {
 // Rune reports a GPU it could not start, or lost for good, on its canvas; the event bubbles.
 addEventListener('runegpufallback', () => explain('The GPU is unavailable', needsWebGpu, true));
 
-// Ask for an adapter before fetching several megabytes of wasm that could not draw anyway.
-const adapter = navigator.gpu ? await navigator.gpu.requestAdapter().catch(() => null) : null;
-if (!adapter) {
+// Bail immediately if the browser has no WebGPU API at all; otherwise start downloading JS, WASM,
+// and the lettering font in parallel with `requestAdapter()` so cold start does not stall serially.
+if (!navigator.gpu) {
     explain('WebGPU is not available', needsWebGpu);
 } else {
     try {
+        const adapterPromise = navigator.gpu.requestAdapter().catch(() => null);
         // The Text and glTF Export scenes extrude lettering from a TrueType font, and a browser has
         // no font files to read: hand the app Rune's Inter, which the build puts beside this page.
-        const font = fetch('./Inter-SemiBold.ttf').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-        const [{ default: init }, fontBytes] = await Promise.all([import('./app.js'), font]);
-        if (fontBytes) globalThis.RELIC_STUDIO_FONT = new Uint8Array(fontBytes);
-        globalThis.RELIC_STUDIO_DEVICE = describeDevice(adapter);
-        await init();
-        if (!status.classList.contains('over')) status.remove();
+        const fontPromise = fetch('./Inter-SemiBold.ttf').then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+        const wasmPromise = fetch('./app_bg.wasm');
+        const modPromise = import('./app.js');
+        wasmPromise.catch(() => {});
+        modPromise.catch(() => {});
+
+        const adapter = await adapterPromise;
+        if (!adapter) {
+            explain('WebGPU is not available', needsWebGpu);
+        } else {
+            const [{ default: init }, fontBytes] = await Promise.all([modPromise, fontPromise]);
+            if (fontBytes) globalThis.RELIC_STUDIO_FONT = new Uint8Array(fontBytes);
+            globalThis.RELIC_STUDIO_DEVICE = describeDevice(adapter);
+            await init({ module_or_path: wasmPromise });
+            if (!status.classList.contains('over')) status.remove();
+        }
     } catch (error) {
         console.error(error);
         explain('The studio failed to start', String(error));

@@ -63,11 +63,23 @@ fi
 
 # Rune's script resolves the package from the current workspace, and `rune-embed` is its own.
 # Enable WebAssembly 128-bit SIMD across `glam`, `relic-core`, `relic-physics`, and `relic-image`
-# (supported by every browser shipping WebGPU).
+# (supported by every browser shipping WebGPU). Default release builds to Rune's `--size` preset
+# (`opt-level=z`, fat LTO, single CGU, `panic=abort`, plus `wasm-opt -Oz` when installed) unless
+# `--dev` or `--size` is already passed.
+extra_flags=()
+has_dev_or_size=0
+for arg in "$@"; do
+  case "$arg" in
+    --dev|--size) has_dev_or_size=1 ;;
+  esac
+done
+if [ "$has_dev_or_size" -eq 0 ]; then
+  extra_flags+=(--size)
+fi
 (
   cd examples/rune-embed
   export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128"
-  bash "$rune_build" "$package" --out "$out" --no-html "$@"
+  bash "$rune_build" "$package" --out "$out" --no-html "${extra_flags[@]}" "$@"
 )
 
 # The page is ours: it checks for WebGPU before fetching the wasm and explains a missing GPU.

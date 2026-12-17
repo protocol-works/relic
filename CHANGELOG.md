@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Web Cold Start (`--size` Release Builds & Parallel `index.html` Boot)
+
+- Defaulted release builds in `scripts/web-build.sh` to Rune's `--size` preset (`opt-level=z`,
+  fat LTO, single CGU, `panic=abort`, plus `wasm-opt -Oz` when installed) unless `--dev` or
+  `--size` is already specified, shrinking the shipped `wasm32` bundle and browser compile time.
+- Parallelized `examples/rune-embed/web/index.html` boot so `import('./app.js')`,
+  `fetch('./app_bg.wasm')`, and `fetch('./Inter-SemiBold.ttf')` start immediately alongside
+  `navigator.gpu.requestAdapter()` and stream-compile via `init({ module_or_path: wasmPromise })`.
+
 ### Performance — `relic-rune` Minimal `rune` Dependency Features
 
 - Disabled `rune` default features on `relic-rune` (`default-features = false`) so downstream
