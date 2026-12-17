@@ -13,11 +13,14 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["physics"]
+default = ["physics", "postfx-extended"]
 # Rigid-body physics, springs, and camera rigs (`relic::physics` / `relic-physics`). Enabled by
 # default; disable with `default-features = false` for non-physics apps (e.g. slim `wasm32` builds).
 physics = ["dep:relic-physics"]
 compute = ["physics", "relic-render/compute"]
+# Extended lazy post-processing stages in `relic-render` (Bokeh DoF, Light Shafts, SSR, SMAA 1×).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+postfx-extended = ["relic-render/postfx-extended"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.
@@ -29,7 +32,7 @@ webp = ["image", "relic-image/webp"]
 relic-core.workspace = true
 relic-image = { workspace = true, optional = true }
 relic-physics = { workspace = true, optional = true }
-relic-render.workspace = true
+relic-render = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

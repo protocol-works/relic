@@ -140,17 +140,21 @@ impl EffectComposer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "postfx-extended")]
     use glam::Vec3;
+    #[cfg(feature = "postfx-extended")]
     use relic_core::{
         BoxGeometry, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry, Scene,
         StandardMaterial,
     };
 
     use super::scaled_extent;
+    #[cfg(feature = "postfx-extended")]
     use crate::post::{
         BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer, LightShaftConfig,
         PostProcessConfig, SsrConfig, TaaConfig,
     };
+    #[cfg(feature = "postfx-extended")]
     use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
     #[test]
@@ -163,6 +167,7 @@ mod tests {
 
     /// Bytes of every post target but the TAA resolve's, after one frame of `scene` with
     /// every stage on, into a `width × height` output rendered at `scale` of it.
+    #[cfg(feature = "postfx-extended")]
     fn post_bytes_beside_taa(
         gpu: &GpuContext,
         (width, height): (u32, u32),
@@ -213,6 +218,7 @@ mod tests {
         (composer.estimated_post_attachment_bytes() - taa, composer)
     }
 
+    #[cfg(feature = "postfx-extended")]
     #[test]
     fn every_post_target_but_the_resolve_is_internal_sized_while_upscaling() {
         let Ok(gpu) = GpuContext::headless() else {

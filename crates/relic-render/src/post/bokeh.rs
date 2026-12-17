@@ -2,14 +2,19 @@
 //! resolution golden-angle gather that keeps blurred backgrounds from bleeding onto in-focus
 //! foreground surfaces, then recombines with the sharp full-resolution image.
 
+#[cfg(feature = "postfx-extended")]
 use bytemuck::{Pod, Zeroable};
 
+#[cfg(feature = "postfx-extended")]
 use super::HDR_COLOR_FORMAT;
+#[cfg(feature = "postfx-extended")]
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
     fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
+#[cfg(feature = "postfx-extended")]
 use crate::context::uniform_entry;
+#[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
 
 /// Sensor height in meters used to convert the thin-lens circle of confusion to pixels
@@ -141,6 +146,7 @@ impl BokehConfig {
 /// Upper bound on the blur radius in full-resolution pixels (bounds the gather tap count).
 const MAX_BLUR_RADIUS_PX: f32 = 32.0;
 
+#[cfg(feature = "postfx-extended")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct BokehUniforms {
@@ -151,6 +157,7 @@ pub(super) struct BokehUniforms {
     params: [f32; 4],
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct BokehPipelines {
     msaa: bool,
@@ -162,6 +169,7 @@ struct BokehPipelines {
     combine: wgpu::RenderPipeline,
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct BokehTargets {
     /// Half-resolution color with the signed circle of confusion in `.a`.
@@ -172,6 +180,7 @@ struct BokehTargets {
     out: Attachment,
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct BokehBindGroups {
     prefilter: wgpu::BindGroup,
@@ -180,6 +189,7 @@ struct BokehBindGroups {
 }
 
 /// Lazy depth-of-field stage.
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 pub(super) struct BokehStage {
     ubo: wgpu::Buffer,
@@ -188,6 +198,7 @@ pub(super) struct BokehStage {
     bind_groups: Option<BokehBindGroups>,
 }
 
+#[cfg(feature = "postfx-extended")]
 impl BokehStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -423,6 +434,7 @@ impl BokehStage {
     }
 }
 
+#[cfg(feature = "postfx-extended")]
 const BOKEH_DEPTH_1X_WGSL: &str = r#"
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
 
@@ -433,6 +445,7 @@ fn load_depth(px: vec2<i32>) -> f32 {
 
 /// With MSAA the resolved color of an edge pixel mixes two surfaces: the closest sample decides
 /// which one it belongs to, so a sharp silhouette is never treated as blurred background.
+#[cfg(feature = "postfx-extended")]
 const BOKEH_DEPTH_MSAA_WGSL: &str = r#"
 @group(0) @binding(1) var depth_tex: texture_depth_multisampled_2d;
 
@@ -446,6 +459,7 @@ fn load_depth(px: vec2<i32>) -> f32 {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const BOKEH_COMMON_WGSL: &str = r#"
 struct BokehUniforms {
     inv_proj: mat4x4<f32>,
@@ -469,6 +483,7 @@ fn coc_from_depth(depth: f32) -> f32 {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const BOKEH_PREFILTER_WGSL: &str = r#"
 @group(0) @binding(2) var color_tex: texture_2d<f32>;
 
@@ -492,6 +507,7 @@ fn fs_bokeh_prefilter(in: FsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const BOKEH_GATHER_WGSL: &str = r#"
 @group(0) @binding(2) var src_tex: texture_2d<f32>;
 
@@ -541,6 +557,7 @@ fn fs_bokeh_gather(in: FsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const BOKEH_COMBINE_WGSL: &str = r#"
 @group(0) @binding(2) var color_tex: texture_2d<f32>;
 @group(0) @binding(3) var bokeh_tex: texture_2d<f32>;
@@ -588,6 +605,7 @@ fn fs_bokeh_combine(in: FsOut) -> @location(0) vec4<f32> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "postfx-extended")]
     #[test]
     fn bokeh_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<BokehUniforms>(), 96);

@@ -8,28 +8,38 @@
 //! vertex-animated, and custom-shader geometry still appears *in* reflections but does not receive
 //! them.
 
+#[cfg(feature = "postfx-extended")]
 use bytemuck::{Pod, Zeroable};
 
+#[cfg(feature = "postfx-extended")]
 use super::HDR_COLOR_FORMAT;
+#[cfg(feature = "postfx-extended")]
 use super::ssr_surface::{SURFACE_NORMAL_FORMAT, SURFACE_SPECULAR_FORMAT, SsrSurfacePipeline};
+#[cfg(feature = "postfx-extended")]
 use super::ssr_wgsl::{
     SSR_HIZ_COPY_WGSL, SSR_HIZ_DOWN_WGSL, SSR_PYRAMID_DOWN_WGSL, SSR_RESOLVE_WGSL,
 };
+#[cfg(feature = "postfx-extended")]
 use super::stage::{
     Attachment, StageCx, buffer_entry, camera_near, depth_entry, fullscreen_pass,
     fullscreen_pipeline, fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer,
     view_entry,
 };
+#[cfg(feature = "postfx-extended")]
 use crate::context::{DEPTH_FORMAT, uniform_entry};
+#[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
+#[cfg(feature = "postfx-extended")]
 use crate::timing::{PassTimer, pass_writes};
 
 /// Upper bound on [`SsrConfig::max_steps`].
 pub const MAX_SSR_STEPS: u32 = 128;
 
 /// Most Hi-Z levels built (the coarsest cell spans `64` pixels).
+#[cfg(feature = "postfx-extended")]
 const MAX_HIZ_LEVELS: u32 = 7;
 /// Most HDR color pyramid levels built for rough reflections.
+#[cfg(feature = "postfx-extended")]
 const MAX_PYRAMID_LEVELS: u32 = 5;
 
 /// Screen-space reflection settings for [`super::EffectComposer`].
@@ -146,6 +156,7 @@ impl SsrConfig {
     }
 }
 
+#[cfg(feature = "postfx-extended")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct SsrUniforms {
@@ -162,6 +173,7 @@ pub(super) struct SsrUniforms {
 }
 
 /// Surface prepass render targets.
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct SurfaceTargets {
     normal_roughness: Attachment,
@@ -169,6 +181,7 @@ struct SurfaceTargets {
     depth: Attachment,
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct SsrPipelines {
     msaa: bool,
@@ -183,6 +196,7 @@ struct SsrPipelines {
 }
 
 /// A mip chain rendered one level at a time and sampled as a whole.
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct MipChain {
     width: u32,
@@ -193,6 +207,7 @@ struct MipChain {
     _texture: wgpu::Texture,
 }
 
+#[cfg(feature = "postfx-extended")]
 impl MipChain {
     fn new(
         device: &wgpu::Device,
@@ -252,6 +267,7 @@ impl MipChain {
     }
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct SsrTargets {
     hiz: MipChain,
@@ -259,6 +275,7 @@ struct SsrTargets {
     out: Attachment,
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct SsrBindGroups {
     hiz_copy: wgpu::BindGroup,
@@ -270,6 +287,7 @@ struct SsrBindGroups {
 }
 
 /// Lazy screen-space reflection stage.
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 pub(super) struct SsrStage {
     surface_pipeline: SsrSurfacePipeline,
@@ -281,6 +299,7 @@ pub(super) struct SsrStage {
     bind_groups: Option<SsrBindGroups>,
 }
 
+#[cfg(feature = "postfx-extended")]
 impl SsrStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -670,6 +689,7 @@ impl SsrStage {
 }
 
 /// Fullscreen pipeline writing only `frag_depth` into a `Depth32Float` attachment.
+#[cfg(feature = "postfx-extended")]
 fn depth_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -716,6 +736,7 @@ fn depth_pipeline(
 }
 
 /// Records one fullscreen triangle into the depth-only attachment `view`, writing `timestamps`.
+#[cfg(feature = "postfx-extended")]
 fn depth_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
@@ -748,6 +769,7 @@ fn depth_pass(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "postfx-extended")]
     #[test]
     fn ssr_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<SsrUniforms>(), 192);

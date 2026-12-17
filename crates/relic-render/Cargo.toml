@@ -13,8 +13,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = []
+default = ["postfx-extended"]
 compute = ["dep:relic-physics"]
+# Extended lazy post-processing stages (Depth-of-Field Bokeh, Volumetric Light Shafts,
+# Screen-Space Reflections, and SMAA 1×). Enabled by default; disable with
+# `default-features = false` for slim `wasm32` builds that only need Bloom, Tone Mapping, FXAA,
+# SSAO/VBGI, and Outlines.
+postfx-extended = []
 
 [dependencies]
 bytemuck.workspace = true

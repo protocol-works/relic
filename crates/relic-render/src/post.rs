@@ -41,6 +41,7 @@ mod pass_timer;
 mod radiance_cascades;
 mod shaders;
 mod shafts;
+#[cfg(feature = "postfx-extended")]
 mod shafts_wgsl;
 mod smaa;
 mod ssao;

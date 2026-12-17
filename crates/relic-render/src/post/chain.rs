@@ -9,6 +9,7 @@ use glam::Vec3;
 use relic_core::Camera;
 
 use super::EffectComposer;
+#[cfg(feature = "postfx-extended")]
 use super::bokeh::BokehStage;
 use super::contact::OcclusionStage;
 use super::froxel::FroxelFogSources;
@@ -16,16 +17,23 @@ use super::froxel::FroxelFogSources;
 use super::froxel::{FroxelStage, supports_froxel_compute};
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
-use super::shafts::{LightShaftSources, ShaftStage};
+use super::shafts::LightShaftSources;
+#[cfg(feature = "postfx-extended")]
+use super::shafts::ShaftStage;
+#[cfg(feature = "postfx-extended")]
 use super::smaa::SmaaStage;
+#[cfg(feature = "postfx-extended")]
 use super::ssr::SsrStage;
 use super::ssr_surface::SsrSurfacePipeline;
 use super::stage::StageCx;
 use super::taa_stage::TaaStage;
 
 const OCCLUSION_BIT: u8 = 1;
+#[cfg(feature = "postfx-extended")]
 const SSR_BIT: u8 = 1 << 1;
+#[cfg(feature = "postfx-extended")]
 const BOKEH_BIT: u8 = 1 << 2;
+#[cfg(feature = "postfx-extended")]
 const SHAFT_BIT: u8 = 1 << 3;
 const TAA_BIT: u8 = 1 << 4;
 #[cfg(feature = "compute")]
@@ -39,11 +47,15 @@ pub(super) struct LazyStages {
     pub(super) occlusion: Option<Box<OcclusionStage>>,
     #[cfg(feature = "compute")]
     pub(super) radiance_cascades: Option<Box<RadianceCascadesStage>>,
+    #[cfg(feature = "postfx-extended")]
     pub(super) ssr: Option<Box<SsrStage>>,
+    #[cfg(feature = "postfx-extended")]
     pub(super) shafts: Option<Box<ShaftStage>>,
     #[cfg(feature = "compute")]
     pub(super) froxel: Option<Box<FroxelStage>>,
+    #[cfg(feature = "postfx-extended")]
     pub(super) bokeh: Option<Box<BokehStage>>,
+    #[cfg(feature = "postfx-extended")]
     pub(super) smaa: Option<Box<SmaaStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
@@ -74,9 +86,11 @@ impl LazyStages {
         if let Some(stage) = &mut self.radiance_cascades {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if let Some(stage) = &mut self.ssr {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if let Some(stage) = &mut self.shafts {
             stage.release();
         }
@@ -84,9 +98,11 @@ impl LazyStages {
         if let Some(stage) = &mut self.froxel {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if let Some(stage) = &mut self.bokeh {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if let Some(stage) = &mut self.smaa {
             stage.release();
         }
@@ -102,11 +118,14 @@ impl LazyStages {
     /// Estimated GPU bytes of every allocated lazy target.
     pub(super) fn bytes(&self) -> u64 {
         let base = self.occlusion.as_ref().map_or(0, |s| s.bytes())
-            + self.ssr.as_ref().map_or(0, |s| s.bytes())
+            + self.taa.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(feature = "postfx-extended")]
+        let extended = self.ssr.as_ref().map_or(0, |s| s.bytes())
             + self.shafts.as_ref().map_or(0, |s| s.bytes())
             + self.bokeh.as_ref().map_or(0, |s| s.bytes())
-            + self.smaa.as_ref().map_or(0, |s| s.bytes())
-            + self.taa.as_ref().map_or(0, |s| s.bytes());
+            + self.smaa.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "postfx-extended"))]
+        let extended = 0;
         #[cfg(feature = "compute")]
         let froxel = self.froxel.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "compute"))]
@@ -115,7 +134,7 @@ impl LazyStages {
         let rc = self.radiance_cascades.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "compute"))]
         let rc = 0;
-        base + froxel + rc
+        base + extended + froxel + rc
     }
 }
 
@@ -195,21 +214,36 @@ impl EffectComposer {
     /// Call once per frame before [`Self::begin_ssr_surface`]; reflections are skipped on frames
     /// where the prepass was not prepared.
     pub fn prepare_ssr_surface(&mut self, device: &wgpu::Device) -> bool {
-        if !self.config.ssr.active() {
-            return false;
+        #[cfg(feature = "postfx-extended")]
+        {
+            if !self.config.ssr.active() {
+                return false;
+            }
+            let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+            self.lazy
+                .ssr
+                .get_or_insert_with(|| Box::new(SsrStage::new(device)))
+                .prepare_surface(device, w, h);
+            self.lazy.ssr_surface_stamped = true;
+            true
         }
-        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
-        self.lazy
-            .ssr
-            .get_or_insert_with(|| Box::new(SsrStage::new(device)))
-            .prepare_surface(device, w, h);
-        self.lazy.ssr_surface_stamped = true;
-        true
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            let _ = device;
+            false
+        }
     }
 
     /// The compiled [`SsrSurfacePipeline`], or `None` before [`Self::prepare_ssr_surface`].
     pub fn ssr_surface_pipeline(&self) -> Option<&SsrSurfacePipeline> {
-        self.lazy.ssr.as_ref().map(|s| s.surface_pipeline())
+        #[cfg(feature = "postfx-extended")]
+        {
+            self.lazy.ssr.as_ref().map(|s| s.surface_pipeline())
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            None
+        }
     }
 
     /// Begins the SSR surface prepass (view-space normal + roughness, specular color, depth),
@@ -219,8 +253,16 @@ impl EffectComposer {
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<wgpu::RenderPass<'e>> {
-        let timer = self.pass_timer.as_ref();
-        self.lazy.ssr.as_ref()?.begin_surface(encoder, timer)
+        #[cfg(feature = "postfx-extended")]
+        {
+            let timer = self.pass_timer.as_ref();
+            self.lazy.ssr.as_ref()?.begin_surface(encoder, timer)
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            let _ = encoder;
+            None
+        }
     }
 
     /// Returns `true` if the contact-shadow / occlusion-fold output target is allocated.
@@ -234,15 +276,29 @@ impl EffectComposer {
     /// Returns `true` if any screen-space reflection target (surface prepass, Hi-Z, color
     /// pyramid, output) is allocated.
     pub fn has_ssr_attachments(&self) -> bool {
-        self.lazy.ssr.as_ref().is_some_and(|s| s.has_attachments())
+        #[cfg(feature = "postfx-extended")]
+        {
+            self.lazy.ssr.as_ref().is_some_and(|s| s.has_attachments())
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` if the light-shaft march, blur, and output targets are allocated.
     pub fn has_light_shaft_attachments(&self) -> bool {
-        self.lazy
-            .shafts
-            .as_ref()
-            .is_some_and(|s| s.has_attachments())
+        #[cfg(feature = "postfx-extended")]
+        {
+            self.lazy
+                .shafts
+                .as_ref()
+                .is_some_and(|s| s.has_attachments())
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` if the 3D froxel volumetric fog volumes and composite target are allocated.
@@ -278,27 +334,43 @@ impl EffectComposer {
 
     /// Returns `true` if the depth-of-field targets are allocated.
     pub fn has_bokeh_attachments(&self) -> bool {
-        self.lazy
-            .bokeh
-            .as_ref()
-            .is_some_and(|s| s.has_attachments())
+        #[cfg(feature = "postfx-extended")]
+        {
+            self.lazy
+                .bokeh
+                .as_ref()
+                .is_some_and(|s| s.has_attachments())
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` if the SMAA edge and weight targets are allocated.
     pub fn has_smaa_attachments(&self) -> bool {
-        self.lazy.smaa.as_ref().is_some_and(|s| s.has_attachments())
+        #[cfg(feature = "postfx-extended")]
+        {
+            self.lazy.smaa.as_ref().is_some_and(|s| s.has_attachments())
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` once any lazy stage (contact shadows, SSR, light shafts, froxel fog,
     /// bokeh, SMAA, TAA) has been created and compiled its pipelines. A composer whose config
     /// never enabled one returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
-        let base = self.lazy.occlusion.is_some()
-            || self.lazy.ssr.is_some()
+        let base = self.lazy.occlusion.is_some() || self.lazy.taa.is_some();
+        #[cfg(feature = "postfx-extended")]
+        let extended = self.lazy.ssr.is_some()
             || self.lazy.shafts.is_some()
             || self.lazy.bokeh.is_some()
-            || self.lazy.smaa.is_some()
-            || self.lazy.taa.is_some();
+            || self.lazy.smaa.is_some();
+        #[cfg(not(feature = "postfx-extended"))]
+        let extended = false;
         #[cfg(feature = "compute")]
         let froxel = self.lazy.froxel.is_some();
         #[cfg(not(feature = "compute"))]
@@ -307,7 +379,7 @@ impl EffectComposer {
         let rc = self.lazy.radiance_cascades.is_some();
         #[cfg(not(feature = "compute"))]
         let rc = false;
-        base || froxel || rc
+        base || extended || froxel || rc
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -334,12 +406,14 @@ impl EffectComposer {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !cfg.ssr.active()
             && let Some(stage) = &mut self.lazy.ssr
         {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !cfg.light_shafts.active()
             && let Some(stage) = &mut self.lazy.shafts
         {
@@ -351,12 +425,14 @@ impl EffectComposer {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !cfg.bokeh.active()
             && let Some(stage) = &mut self.lazy.bokeh
         {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !cfg.smaa_active()
             && let Some(stage) = &mut self.lazy.smaa
         {
@@ -386,17 +462,30 @@ impl EffectComposer {
         let cfg = self.config;
         let stamped = std::mem::take(&mut self.lazy.ssr_surface_stamped);
         let contact = cfg.contact_shadows.active() && self.lazy.light_dir.is_some();
+        #[cfg(feature = "postfx-extended")]
         let ssr =
             cfg.ssr.active() && stamped && self.lazy.ssr.as_ref().is_some_and(|s| s.has_surface());
+        #[cfg(not(feature = "postfx-extended"))]
+        let ssr = {
+            let _ = stamped;
+            false
+        };
         // Shafts need a light with a shadow map: a light that casts no shadow forms none.
+        #[cfg(feature = "postfx-extended")]
         let shaft_sources =
             self.lazy.shaft_sources.clone().filter(|s| {
                 cfg.light_shafts.active() && s.lights().any(cfg.light_shafts.spot_lights)
             });
+        #[cfg(feature = "postfx-extended")]
         let shafts = shaft_sources.is_some();
+        #[cfg(not(feature = "postfx-extended"))]
+        let shafts = false;
         let froxel = self.froxel_fog_active();
         let rc = self.radiance_cascades_active();
+        #[cfg(feature = "postfx-extended")]
         let bokeh = cfg.bokeh.active();
+        #[cfg(not(feature = "postfx-extended"))]
+        let bokeh = false;
         let taa = cfg.taa.enabled;
         // Ambient occlusion is folded into the HDR color before a stage that reads it, so it is
         // bounced, reflected, defocused and accumulated together with the surfaces it darkens.
@@ -409,12 +498,16 @@ impl EffectComposer {
         let rc_bit = u8::from(rc) * RADIANCE_CASCADES_BIT;
         #[cfg(not(feature = "compute"))]
         let rc_bit = 0;
+        #[cfg(feature = "postfx-extended")]
+        let extended_bits = (u8::from(ssr) * SSR_BIT)
+            | (u8::from(shafts) * SHAFT_BIT)
+            | (u8::from(bokeh) * BOKEH_BIT);
+        #[cfg(not(feature = "postfx-extended"))]
+        let extended_bits = 0;
         let mask = (u8::from(occlusion) * OCCLUSION_BIT)
             | rc_bit
-            | (u8::from(ssr) * SSR_BIT)
-            | (u8::from(shafts) * SHAFT_BIT)
+            | extended_bits
             | froxel_bit
-            | (u8::from(bokeh) * BOKEH_BIT)
             | (u8::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
@@ -424,9 +517,11 @@ impl EffectComposer {
         if !rc && let Some(stage) = &mut self.lazy.radiance_cascades {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !ssr && let Some(stage) = &mut self.lazy.ssr {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !shafts && let Some(stage) = &mut self.lazy.shafts {
             stage.release();
         }
@@ -434,6 +529,7 @@ impl EffectComposer {
         if !froxel && let Some(stage) = &mut self.lazy.froxel {
             stage.release();
         }
+        #[cfg(feature = "postfx-extended")]
         if !bokeh && let Some(stage) = &mut self.lazy.bokeh {
             stage.release();
         }
@@ -498,12 +594,14 @@ impl EffectComposer {
                 .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
                 .prepare(&cx, &color, rc_cfg);
         }
+        #[cfg(feature = "postfx-extended")]
         if ssr
             && let Some(stage) = &mut self.lazy.ssr
             && let Some(out) = stage.prepare(&cx, &color)
         {
             color = out;
         }
+        #[cfg(feature = "postfx-extended")]
         if let Some(sources) = &shaft_sources {
             color = self
                 .lazy
@@ -520,6 +618,7 @@ impl EffectComposer {
                 .get_or_insert_with(|| Box::new(FroxelStage::new(device)))
                 .prepare(&cx, &color, froxel_sources);
         }
+        #[cfg(feature = "postfx-extended")]
         if bokeh {
             color = self
                 .lazy
@@ -562,6 +661,8 @@ impl EffectComposer {
         // The sources belong to this frame only: dropping them here keeps a composer that is no
         // longer fed from holding the shadow atlas or marching another frame's lights.
         let shaft_sources = self.lazy.shaft_sources.take();
+        #[cfg(not(feature = "postfx-extended"))]
+        let _ = shaft_sources;
         let froxel_sources = self.lazy.froxel_sources.take();
         #[cfg(not(feature = "compute"))]
         let _ = froxel_sources;
@@ -603,11 +704,13 @@ impl EffectComposer {
         {
             stage.encode(&cx, encoder, belt.as_deref_mut(), cfg);
         }
+        #[cfg(feature = "postfx-extended")]
         if mask & SSR_BIT != 0
             && let Some(stage) = &self.lazy.ssr
         {
             stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.ssr);
         }
+        #[cfg(feature = "postfx-extended")]
         if mask & SHAFT_BIT != 0
             && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
         {
@@ -631,6 +734,7 @@ impl EffectComposer {
                 froxel_sources.as_ref(),
             );
         }
+        #[cfg(feature = "postfx-extended")]
         if mask & BOKEH_BIT != 0
             && let Some(stage) = &self.lazy.bokeh
         {
@@ -651,29 +755,36 @@ impl EffectComposer {
         dst_format: wgpu::TextureFormat,
         ldr_replaced: bool,
     ) {
-        let ldr = self
-            .attachments
-            .fxaa
-            .as_ref()
-            .filter(|_| self.config.smaa_active());
-        let Some(ldr) = ldr else {
-            if let Some(stage) = &mut self.lazy.smaa {
-                stage.release();
-            }
-            return;
-        };
-        self.lazy
-            .smaa
-            .get_or_insert_with(|| Box::new(SmaaStage::new(device)))
-            .prepare(
-                device,
-                &self.linear_sampler,
-                &ldr.fxaa_ldr_view,
-                ldr.width,
-                ldr.height,
-                dst_format,
-                ldr_replaced,
-            );
+        #[cfg(feature = "postfx-extended")]
+        {
+            let ldr = self
+                .attachments
+                .fxaa
+                .as_ref()
+                .filter(|_| self.config.smaa_active());
+            let Some(ldr) = ldr else {
+                if let Some(stage) = &mut self.lazy.smaa {
+                    stage.release();
+                }
+                return;
+            };
+            self.lazy
+                .smaa
+                .get_or_insert_with(|| Box::new(SmaaStage::new(device)))
+                .prepare(
+                    device,
+                    &self.linear_sampler,
+                    &ldr.fxaa_ldr_view,
+                    ldr.width,
+                    ldr.height,
+                    dst_format,
+                    ldr_replaced,
+                );
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            let _ = (device, dst_format, ldr_replaced);
+        }
     }
 
     /// Records the three SMAA passes from the LDR intermediate into `dst_view`.
@@ -685,6 +796,7 @@ impl EffectComposer {
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
     ) {
+        #[cfg(feature = "postfx-extended")]
         if let Some(stage) = &self.lazy.smaa {
             let timer = self.pass_timer.as_ref();
             stage.encode(
@@ -696,6 +808,10 @@ impl EffectComposer {
                 dst_format,
                 timer,
             );
+        }
+        #[cfg(not(feature = "postfx-extended"))]
+        {
+            let _ = (queue, encoder, belt, dst_view, dst_format);
         }
     }
 }

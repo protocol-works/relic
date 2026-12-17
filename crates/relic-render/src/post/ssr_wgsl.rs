@@ -190,6 +190,7 @@ fn fs_surface(in: VertOut, @builtin(front_facing) front_facing: bool) -> Surface
 
 /// Copies scene depth (sample `0` when multisampled) into Hi-Z level `0`. Expects the shared
 /// fullscreen vertex stage and `load_depth` declaration.
+#[cfg(feature = "postfx-extended")]
 pub(super) const SSR_HIZ_COPY_WGSL: &str = r#"
 @fragment
 fn fs_hiz_copy(in: FsOut) -> @builtin(frag_depth) f32 {
@@ -199,6 +200,7 @@ fn fs_hiz_copy(in: FsOut) -> @builtin(frag_depth) f32 {
 
 /// Reduces one Hi-Z level to the next, keeping the closest (minimum) depth. Odd source sizes
 /// fold their extra row / column into the last texel so no depth sample is ever dropped.
+#[cfg(feature = "postfx-extended")]
 pub(super) const SSR_HIZ_DOWN_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_depth_2d;
 
@@ -220,6 +222,7 @@ fn fs_hiz_down(in: FsOut) -> @builtin(frag_depth) f32 {
 "#;
 
 /// 4-tap bilinear tent downsample building the HDR color pyramid for rough reflections.
+#[cfg(feature = "postfx-extended")]
 pub(super) const SSR_PYRAMID_DOWN_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var lin_sampler: sampler;
@@ -237,6 +240,7 @@ fn fs_pyramid_down(in: FsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Hi-Z raymarched reflection resolve blended over the scene color.
+#[cfg(feature = "postfx-extended")]
 pub(super) const SSR_RESOLVE_WGSL: &str = r#"
 struct SsrUniforms {
     proj: mat4x4<f32>,

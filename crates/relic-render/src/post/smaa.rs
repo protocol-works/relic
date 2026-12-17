@@ -5,22 +5,30 @@
 //! Coverage is integrated analytically, so the stage needs no precomputed area or search lookup
 //! textures. Diagonal and corner pattern refinement is not implemented.
 
+#[cfg(feature = "postfx-extended")]
 use std::collections::HashMap;
 
+#[cfg(feature = "postfx-extended")]
 use bytemuck::{Pod, Zeroable};
 
+#[cfg(feature = "postfx-extended")]
 use super::stage::{
     Attachment, buffer_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
     sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
+#[cfg(feature = "postfx-extended")]
 use crate::context::uniform_entry;
+#[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
+#[cfg(feature = "postfx-extended")]
 use crate::timing::{PassTimer, pass_writes};
 
 /// Upper bound on [`SmaaConfig::max_search_steps`].
 pub const MAX_SMAA_SEARCH_STEPS: u32 = 32;
 
+#[cfg(feature = "postfx-extended")]
 const EDGES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+#[cfg(feature = "postfx-extended")]
 const WEIGHTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// SMAA 1× settings for [`super::EffectComposer`]. While enabled, SMAA replaces FXAA.
@@ -85,6 +93,7 @@ impl SmaaConfig {
     }
 }
 
+#[cfg(feature = "postfx-extended")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct SmaaUniforms {
@@ -92,6 +101,7 @@ pub(super) struct SmaaUniforms {
     params: [f32; 4],
 }
 
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct SmaaTargets {
     edges: Attachment,
@@ -102,6 +112,7 @@ struct SmaaTargets {
 }
 
 /// Lazy SMAA stage reading the tone-mapped LDR intermediate (perceptual luma in `.a`).
+#[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 pub(super) struct SmaaStage {
     ubo: wgpu::Buffer,
@@ -114,6 +125,7 @@ pub(super) struct SmaaStage {
     targets: Option<SmaaTargets>,
 }
 
+#[cfg(feature = "postfx-extended")]
 impl SmaaStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let frag = wgpu::ShaderStages::FRAGMENT;
@@ -296,6 +308,7 @@ impl SmaaStage {
     }
 }
 
+#[cfg(feature = "postfx-extended")]
 const SMAA_COMMON_WGSL: &str = r#"
 struct SmaaUniforms {
     params: vec4<f32>,
@@ -309,6 +322,7 @@ fn in_bounds(px: vec2<i32>) -> bool {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const SMAA_EDGES_WGSL: &str = r#"
 @group(0) @binding(1) var ldr_tex: texture_2d<f32>;
 
@@ -345,6 +359,7 @@ fn fs_smaa_edges(in: FsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const SMAA_WEIGHTS_WGSL: &str = r#"
 @group(0) @binding(1) var edges_tex: texture_2d<f32>;
 
@@ -478,6 +493,7 @@ fn fs_smaa_weights(in: FsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[cfg(feature = "postfx-extended")]
 const SMAA_BLEND_WGSL: &str = r#"
 @group(0) @binding(1) var ldr_tex: texture_2d<f32>;
 @group(0) @binding(2) var weights_tex: texture_2d<f32>;
@@ -528,6 +544,7 @@ fn fs_smaa_blend(in: FsOut) -> @location(0) vec4<f32> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "postfx-extended")]
     #[test]
     fn smaa_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<SmaaUniforms>(), 16);

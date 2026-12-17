@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — `postfx-extended` Feature Gate for Heavy Post-FX Stages
+
+- Gated the extended lazy post-processing GPU stages (`BokehStage`, `ShaftStage`, `SmaaStage`,
+  `SsrStage`) and their embedded WGSL shaders behind a default-on `postfx-extended` Cargo feature
+  in `relic-render` (forwarded by `relic`). All public `*Config` types and `EffectComposer` methods
+  remain unchanged; disabling `postfx-extended` via `default-features = false` omits those stages
+  and WGSL strings from slim `wasm32` builds.
+
 ### Performance — Optional `relic-physics` Feature Gate
 
 - Made `relic-physics` an optional `compute`-only dependency in `relic-render` and gated
