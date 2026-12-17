@@ -74,8 +74,8 @@ pub struct HiZPyramid {
     uniform_buf: wgpu::Buffer,
     uniform_stride: u64,
     uniform_cursor: AtomicU32,
-    _dummy_storage_tex: wgpu::Texture,
-    dummy_storage_view: wgpu::TextureView,
+    _dummy_storage_tex: [wgpu::Texture; MIPS_PER_PASS],
+    dummy_storage_views: [wgpu::TextureView; MIPS_PER_PASS],
     alloc: Option<HiZPyramidAllocation>,
 }
 
@@ -227,22 +227,28 @@ impl HiZPyramid {
             mapped_at_creation: false,
         });
 
-        let dummy_storage_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("relic-hiz-dummy-tail"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: HIZ_FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        // Allocate a distinct 1×1 dummy tail texture per destination slot so partial tail passes
+        // never alias the same subresource across multiple `WriteOnly` storage texture bindings
+        // (a hard WebGPU validation error in Chrome/Dawn).
+        let dummy_storage_tex: [wgpu::Texture; MIPS_PER_PASS] = std::array::from_fn(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("relic-hiz-dummy-tail"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HIZ_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         });
-        let dummy_storage_view =
-            dummy_storage_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_storage_views: [wgpu::TextureView; MIPS_PER_PASS] = std::array::from_fn(|i| {
+            dummy_storage_tex[i].create_view(&wgpu::TextureViewDescriptor::default())
+        });
 
         Some(Self {
             src_single_bgl,
@@ -256,7 +262,7 @@ impl HiZPyramid {
             uniform_stride,
             uniform_cursor: AtomicU32::new(0),
             _dummy_storage_tex: dummy_storage_tex,
-            dummy_storage_view,
+            dummy_storage_views,
             alloc: None,
         })
     }
@@ -477,7 +483,7 @@ impl HiZPyramid {
             let view_at = |offset: usize| -> &wgpu::TextureView {
                 mip_views
                     .get(first_mip + offset)
-                    .unwrap_or(&self.dummy_storage_view)
+                    .unwrap_or(&self.dummy_storage_views[offset])
             };
             pass_storage_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-hiz-dst-bg"),

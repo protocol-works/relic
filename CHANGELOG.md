@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Bug Fixes — WebGPU Writable Storage Texture Aliasing in `HiZPyramid` & `SpdMipGenerator`
+
+- Allocated a distinct 1×1 dummy tail texture per destination slot (`[wgpu::TextureView; 4]`) in
+  `HiZPyramid` (`relic-hiz-dst-bg`) and `SpdMipGenerator` (`relic-spd-bg`) so partial tail passes
+  (`num_mips < 4`) no longer bind the same texture subresource to multiple `WriteOnly` storage
+  bindings — fixing a Chrome/Dawn WebGPU `GPUValidationError` that invalidated the frame's command
+  buffer and rendered a black screen.
+
 ### Performance — Restore `opt-level=s` SIMD Vectorization in `scripts/web-build.sh`
 
 - Stopped forcing Rune's `--size` (`opt-level=z`) by default in `scripts/web-build.sh`, which
