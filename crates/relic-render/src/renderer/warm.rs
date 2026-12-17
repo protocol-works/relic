@@ -11,9 +11,12 @@ use std::sync::Arc;
 use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId};
 
 use super::geo_key::{GeoKey, base_mesh};
-use super::pipeline_key::{is_solid_opaque, mesh_pipeline_key};
+use super::pipeline_key::{is_lean_standard_material, is_solid_opaque, mesh_pipeline_key};
 use super::{GeoBatch, Renderer};
-use crate::mesh::{InstancedMeshPass, MeshPipelineKey, OpaqueColorMode, SharedMeshPipelines};
+use crate::mesh::{
+    InstancedMeshPass, MeshColorMode, MeshPipelineKey, MeshShadingProfile, OpaqueColorMode,
+    SharedMeshPipelines,
+};
 
 /// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
 ///
@@ -200,7 +203,7 @@ impl Renderer {
             );
             let key = GeoKey::of(&entry.geometry);
             self.warm_geometry_batch(device, key, &entry.geometry, None, frame, &mut tracker);
-            self.warm_material_pipeline(&entry.material, &mut tracker);
+            self.warm_material_pipeline(&entry.material, entry.lightmap.is_some(), &mut tracker);
         }
 
         // 2. LODs (all level geometries + shared material).
@@ -221,11 +224,11 @@ impl Renderer {
                 let key = GeoKey::of(&level.geometry);
                 self.warm_geometry_batch(device, key, &level.geometry, None, frame, &mut tracker);
             }
-            self.warm_material_pipeline(&lod.material, &mut tracker);
+            let profile = self.warm_material_pipeline(&lod.material, false, &mut tracker);
             if lod.cross_fade > 0.0 {
                 self.warm_mesh_pipeline_mode(
                     mesh_pipeline_key(&lod.material),
-                    OpaqueColorMode::Standard,
+                    MeshColorMode::new(OpaqueColorMode::Standard, profile),
                     &mut tracker,
                 );
             }
@@ -246,16 +249,17 @@ impl Renderer {
                 frame,
                 &mut tracker,
             );
-            let key = GeoKey::Instanced(entry.node);
-            self.warm_geometry_batch(
-                device,
-                key,
-                entry.mesh.geometry(),
-                Some(count),
-                frame,
-                &mut tracker,
-            );
-            if !entry.mesh.lod_levels().is_empty() {
+            if entry.mesh.lod_levels().is_empty() {
+                let key = GeoKey::Instanced(entry.node);
+                self.warm_geometry_batch(
+                    device,
+                    key,
+                    entry.mesh.geometry(),
+                    Some(count),
+                    frame,
+                    &mut tracker,
+                );
+            } else {
                 for tier in 0..entry.mesh.lod_tier_count() {
                     let lod_key = GeoKey::InstancedLod(entry.node, tier as u32);
                     self.warm_geometry_batch(
@@ -268,7 +272,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_material_pipeline(&entry.mesh.material, &mut tracker);
+            self.warm_material_pipeline(&entry.mesh.material, false, &mut tracker);
         }
 
         // 4. Batched meshes.
@@ -301,7 +305,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_material_pipeline(&batch.material, &mut tracker);
+            self.warm_material_pipeline(&batch.material, false, &mut tracker);
         }
 
         // 5. Skinned meshes.
@@ -499,9 +503,13 @@ impl Renderer {
         frame: u64,
         tracker: &mut WarmTracker,
     ) {
+        let geo_key = GeoKey::of(geometry);
         if let Some(batch) = self.batches.get_mut(&key) {
-            batch.last_used = frame;
-            return;
+            if batch.geo_key == geo_key {
+                batch.last_used = frame;
+                return;
+            }
+            self.batches.remove(&key);
         }
         if tracker.uploaded_meshes < tracker.budget.max_meshes {
             let initial_cap = capacity.unwrap_or(match key {
@@ -515,7 +523,7 @@ impl Renderer {
                 || (matches!(
                     key,
                     GeoKey::Instanced(_) | GeoKey::InstancedLod(_, _) | GeoKey::Batched(_, _)
-                ) && GeoKey::of(geometry) == GeoKey::Box);
+                ) && geo_key == GeoKey::Box);
             let pass = InstancedMeshPass::with_shared(
                 device,
                 Arc::clone(&self.mesh_shared),
@@ -526,6 +534,7 @@ impl Renderer {
                 key,
                 GeoBatch {
                     pass,
+                    geo_key,
                     mesh,
                     instances: Vec::new(),
                     bevel,
@@ -541,18 +550,49 @@ impl Renderer {
         }
     }
 
-    fn warm_material_pipeline(&self, material: &StandardMaterial, tracker: &mut WarmTracker) {
+    fn warm_material_pipeline(
+        &self,
+        material: &StandardMaterial,
+        has_lightmap: bool,
+        tracker: &mut WarmTracker,
+    ) -> MeshShadingProfile {
         let key = mesh_pipeline_key(material);
+        let any_map = has_lightmap
+            || material.albedo_map.is_some()
+            || material.normal_map.is_some()
+            || material.roughness_map.is_some()
+            || material.emissive_map.is_some()
+            || material.ao_map.is_some();
+        let profile = if !is_lean_standard_material(material) {
+            MeshShadingProfile::Physical
+        } else if !any_map && !key.alpha_to_coverage && !material.is_alpha_masked() {
+            MeshShadingProfile::LeanUntextured
+        } else {
+            MeshShadingProfile::LeanTextured
+        };
         if is_solid_opaque(material, key, 0.0) {
             if self.depth_prepass {
                 self.warm_depth_pipeline(key.double_sided, tracker);
-                self.warm_mesh_pipeline_mode(key, OpaqueColorMode::SolidAfterPrepass, tracker);
+                self.warm_mesh_pipeline_mode(
+                    key,
+                    MeshColorMode::new(OpaqueColorMode::SolidAfterPrepass, profile),
+                    tracker,
+                );
             } else {
-                self.warm_mesh_pipeline_mode(key, OpaqueColorMode::Solid, tracker);
+                self.warm_mesh_pipeline_mode(
+                    key,
+                    MeshColorMode::new(OpaqueColorMode::Solid, profile),
+                    tracker,
+                );
             }
         } else {
-            self.warm_mesh_pipeline_mode(key, OpaqueColorMode::Standard, tracker);
+            self.warm_mesh_pipeline_mode(
+                key,
+                MeshColorMode::new(OpaqueColorMode::Standard, profile),
+                tracker,
+            );
         }
+        profile
     }
 
     fn warm_depth_pipeline(&self, double_sided: bool, tracker: &mut WarmTracker) {
@@ -572,7 +612,7 @@ impl Renderer {
     fn warm_mesh_pipeline_mode(
         &self,
         key: MeshPipelineKey,
-        mode: OpaqueColorMode,
+        mode: MeshColorMode,
         tracker: &mut WarmTracker,
     ) {
         if self.mesh_shared.has_pipeline_for_mode(key, mode) {
@@ -774,7 +814,13 @@ mod tests {
         let keys: Vec<_> = renderer
             .opaque_draws
             .iter()
-            .map(|d| (pipeline_bucket(d.pipeline, samples), d.tex, d.depth_bucket))
+            .map(|d| {
+                (
+                    pipeline_bucket(d.pipeline, d.profile, samples),
+                    d.tex,
+                    d.depth_bucket,
+                )
+            })
             .collect();
         for pair in keys.windows(2) {
             assert!(
@@ -789,5 +835,90 @@ mod tests {
         assert_eq!(quantized_front_to_back_depth(f32::NAN), 0);
         assert!(quantized_front_to_back_depth(2.0) < quantized_front_to_back_depth(10.0));
         assert!(quantized_front_to_back_depth(10.0) < quantized_front_to_back_depth(50.0));
+    }
+
+    #[test]
+    fn warm_scene_and_instanced_sync_evict_stale_geometry_across_scenes_sharing_node_id() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        let camera = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO)
+            .into_camera();
+
+        // 1. LOD instanced mesh warmed in Scene A must only populate InstancedLod keys,
+        //    never an unused GeoKey::Instanced(node) entry.
+        let mut scene_lod = Scene::new();
+        let lod_mesh =
+            InstancedMesh::new(SphereGeometry::new(0.5, 16), StandardMaterial::default(), 1)
+                .with_lod_level(15.0, BoxGeometry::cube(0.5));
+        let lod_node = scene_lod.add_instanced_mesh(lod_mesh);
+
+        let prog =
+            renderer.warm_scene(&gpu.device, &gpu.queue, &scene_lod, WarmBudget::unlimited());
+        assert!(prog.complete);
+        assert!(
+            !renderer.batches.contains_key(&GeoKey::Instanced(lod_node)),
+            "LOD instanced mesh must not warm an unused GeoKey::Instanced batch"
+        );
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::InstancedLod(lod_node, 0))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Sphere)
+        );
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::InstancedLod(lod_node, 1))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Box)
+        );
+
+        // 2. Plain instanced mesh warmed in Scene A (never rendered, so `instanced.states` is empty),
+        //    then Scene B renders a different geometry at the exact same NodeId.
+        let mut scene_a = Scene::new();
+        let inst_a =
+            InstancedMesh::new(SphereGeometry::new(0.5, 16), StandardMaterial::default(), 1);
+        let node_a = scene_a.add_instanced_mesh(inst_a);
+        let prog_a =
+            renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
+        assert!(prog_a.complete);
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::Instanced(node_a))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Sphere)
+        );
+
+        let mut scene_b = Scene::new();
+        let inst_b = InstancedMesh::new(BoxGeometry::cube(1.0), StandardMaterial::default(), 1);
+        let node_b = scene_b.add_instanced_mesh(inst_b);
+        assert_eq!(node_a, node_b, "fresh scenes start with the same NodeId");
+
+        renderer.prepare(&gpu.device, &gpu.queue, &scene_b, &camera);
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::Instanced(node_b))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Box),
+            "Scene B must replace Scene A's pre-warmed geometry batch instead of reusing Sphere"
+        );
+
+        // 3. Re-warming Scene A after Scene B must replace the batch back to Sphere.
+        let prog_a2 =
+            renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
+        assert!(prog_a2.complete);
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::Instanced(node_a))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Sphere)
+        );
     }
 }

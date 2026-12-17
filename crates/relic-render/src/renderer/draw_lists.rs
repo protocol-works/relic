@@ -45,6 +45,7 @@ impl Renderer {
                     && !draw.gpu_indirect
                     && last.key == draw.key
                     && last.pipeline == draw.pipeline
+                    && last.profile == draw.profile
                     && last.tex == draw.tex
                     && last.solid == draw.solid
                     && last.range.end == draw.range.start =>

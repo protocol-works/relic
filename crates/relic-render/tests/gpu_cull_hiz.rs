@@ -225,10 +225,26 @@ fn hiz_pyramid_max_z_is_conservative_on_odd_viewports_and_msaa() {
             .with_transform(Transform::from_xyz(-1.1, 0.7, 3.0)),
         );
 
+        // Without any GPU-culled InstancedMesh/BatchedMesh in view, the renderer must not pay to
+        // allocate or dispatch the Hi-Z depth pyramid.
+        renderer.render(&ctx.device, &ctx.queue, &full_wall_scene, &cam, &target);
+        assert!(
+            renderer.hiz_pyramid().is_none(),
+            "samples={samples}: non-instanced scenes must skip HiZPyramid construction"
+        );
+
+        // Add an occluded GPU-culled InstancedMesh behind the z=0 wall so Hi-Z builds from the
+        // regular solid occluders without altering any frontmost depth texel.
+        full_wall_scene.add_instanced_mesh(InstancedMesh::from_transforms(
+            BoxGeometry::cube(0.5),
+            StandardMaterial::dielectric_hex(0x4ea8de, 0.5),
+            [Transform::from_xyz(0.0, 0.0, -4.0)],
+        ));
+
         renderer.render(&ctx.device, &ctx.queue, &full_wall_scene, &cam, &target);
         let hiz = renderer
             .hiz_pyramid()
-            .expect("HiZPyramid active after solid depth prepass");
+            .expect("HiZPyramid active when GPU-culled instanced batches are drawn");
         assert_eq!(hiz.source_dimensions(), Some((w, h)));
         assert_eq!(hiz.mip_dimensions(0), Some((68, 44)));
         let mip_count = hiz.mip_count();

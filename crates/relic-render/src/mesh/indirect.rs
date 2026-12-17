@@ -3,7 +3,8 @@
 
 #[cfg(feature = "compute")]
 use super::{
-    ActiveMeshDrawState, InstancedMeshPass, MeshDrawEncoder, MeshPipelineKey, OpaqueColorMode,
+    ActiveMeshDrawState, InstancedMeshPass, LitPipelineLayoutKind, MeshColorMode, MeshDrawEncoder,
+    MeshPipelineKey, OpaqueColorMode, lit_layout_kind,
 };
 
 pub(super) fn instance_buffer_usages(device: &wgpu::Device) -> wgpu::BufferUsages {
@@ -27,7 +28,7 @@ impl InstancedMeshPass {
         &'a self,
         pass: &mut E,
         key: MeshPipelineKey,
-        mode: OpaqueColorMode,
+        mode: MeshColorMode,
         scene_bg_override: Option<&'a wgpu::BindGroup>,
         material_bg: Option<&'a wgpu::BindGroup>,
         detail_bg: Option<&'a wgpu::BindGroup>,
@@ -51,13 +52,13 @@ impl InstancedMeshPass {
             }
         });
         let resources = self.shared.resources();
-        let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
+        let next_layout = lit_layout_kind(key, mode.profile);
 
         if state.pipeline != Some((key, mode)) {
-            if state
+            let prev_layout = state
                 .pipeline
-                .is_none_or(|(prev, _)| prev.surface_detail != key.surface_detail)
-            {
+                .map(|(prev_k, prev_m)| lit_layout_kind(prev_k, prev_m.profile));
+            if prev_layout != Some(next_layout) {
                 state.bg0_ptr = 0;
                 state.bg1_ptr = 0;
                 state.bg2_ptr = 0;
@@ -70,25 +71,30 @@ impl InstancedMeshPass {
             pass.set_mesh_bind_group(0, scene_bg);
             state.bg0_ptr = bg0_ptr;
         }
-        let bg1_ptr = std::ptr::from_ref(mat_bg) as usize;
-        if state.bg1_ptr != bg1_ptr {
-            pass.set_mesh_bind_group(1, mat_bg);
-            state.bg1_ptr = bg1_ptr;
-        }
-        if key.surface_detail {
-            let det_bg = detail_bg.unwrap_or_else(|| resources.no_detail_bind_group());
-            let bg2_ptr = std::ptr::from_ref(det_bg) as usize;
-            if state.bg2_ptr != bg2_ptr {
-                pass.set_mesh_bind_group(2, det_bg);
-                state.bg2_ptr = bg2_ptr;
+        if next_layout != LitPipelineLayoutKind::LeanUntextured {
+            let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
+            let bg1_ptr = std::ptr::from_ref(mat_bg) as usize;
+            if state.bg1_ptr != bg1_ptr {
+                pass.set_mesh_bind_group(1, mat_bg);
+                state.bg1_ptr = bg1_ptr;
+            }
+            if next_layout == LitPipelineLayoutKind::Detail {
+                let det_bg = detail_bg.unwrap_or_else(|| resources.no_detail_bind_group());
+                let bg2_ptr = std::ptr::from_ref(det_bg) as usize;
+                if state.bg2_ptr != bg2_ptr {
+                    pass.set_mesh_bind_group(2, det_bg);
+                    state.bg2_ptr = bg2_ptr;
+                }
             }
         }
         pass.set_mesh_vertex_buffer(0, self.vertex_buf.slice(..));
-        let lightmap_uvs = self
-            .lightmap_uv_buf
-            .as_ref()
-            .unwrap_or_else(|| resources.no_lightmap_uvs());
-        pass.set_mesh_vertex_buffer(2, lightmap_uvs.slice(..));
+        if next_layout != LitPipelineLayoutKind::LeanUntextured {
+            let lightmap_uvs = self
+                .lightmap_uv_buf
+                .as_ref()
+                .unwrap_or_else(|| resources.no_lightmap_uvs());
+            pass.set_mesh_vertex_buffer(2, lightmap_uvs.slice(..));
+        }
         pass.set_mesh_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
         pass.set_mesh_vertex_buffer(1, early_instances.slice(..));
         pass.draw_mesh_indexed_indirect(indirect_args, early_offset);
@@ -96,9 +102,11 @@ impl InstancedMeshPass {
             // Phase-2 disoccluded survivors were not in the early depth pre-pass: shade and write
             // their depth directly in tile SRAM with `OpaqueColorMode::Solid` (`Less`, depth-write
             // on), avoiding an entire second full-screen MSAA depth pre-pass load/store.
-            let late_mode = match mode {
-                OpaqueColorMode::SolidAfterPrepass => OpaqueColorMode::Solid,
-                other => other,
+            let late_mode = match mode.opaque {
+                OpaqueColorMode::SolidAfterPrepass => {
+                    MeshColorMode::new(OpaqueColorMode::Solid, mode.profile)
+                }
+                _ => mode,
             };
             if late_mode != mode {
                 pass.set_mesh_pipeline(self.shared.pipeline_for_mode(key, late_mode));

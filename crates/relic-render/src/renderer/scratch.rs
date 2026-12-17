@@ -8,7 +8,7 @@ use super::geo_key::GeoKey;
 use super::material_cache::MatTexKey;
 use super::vat_encode::{AssignedVatCaster, VatItem};
 use super::{MeshDraw, ShaderTexKey};
-use crate::mesh::{GpuLight, InstanceData, MeshPipelineKey};
+use crate::mesh::{GpuLight, InstanceData, MeshPipelineKey, MeshShadingProfile};
 use crate::skinned::SkinnedDrawUniforms;
 use crate::sprite::SpriteInstance;
 
@@ -20,6 +20,7 @@ pub(super) struct MeshItem {
     pub(super) batch_order: usize,
     pub(super) instance: InstanceData,
     pub(super) pipeline: MeshPipelineKey,
+    pub(super) profile: MeshShadingProfile,
     pub(super) tex: MatTexKey,
     pub(super) depth_bucket: u16,
     pub(super) solid: bool,

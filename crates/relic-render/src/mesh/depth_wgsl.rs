@@ -10,6 +10,7 @@
 use std::ops::Range;
 
 use super::InstancedMeshPass;
+use super::lean_wgsl::MeshShadingProfile;
 
 /// Color-pass depth and shader mode for [`InstancedMeshPass`] draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -24,6 +25,25 @@ pub(crate) enum OpaqueColorMode {
     /// Purely solid opaque draw shaded after the vertex-only depth pre-pass
     /// (`CompareFunction::Equal`, `depth_write: false`, zero `discard`).
     SolidAfterPrepass,
+}
+
+/// Combined color-pass depth mode and internal PBR shader profile for [`InstancedMeshPass`] draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct MeshColorMode {
+    pub(crate) opaque: OpaqueColorMode,
+    pub(crate) profile: MeshShadingProfile,
+}
+
+impl MeshColorMode {
+    pub(crate) const STANDARD: Self = Self {
+        opaque: OpaqueColorMode::Standard,
+        profile: MeshShadingProfile::Physical,
+    };
+
+    #[inline]
+    pub(crate) const fn new(opaque: OpaqueColorMode, profile: MeshShadingProfile) -> Self {
+        Self { opaque, profile }
+    }
 }
 
 /// Vertex attributes read by [`DEPTH_PREPASS_WGSL`]: position only (`12` B of `20` B stride).

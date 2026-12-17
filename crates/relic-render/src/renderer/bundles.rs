@@ -123,6 +123,7 @@ impl Renderer {
         for draw in &self.opaque_draws {
             draw.key.hash(&mut h);
             draw.pipeline.hash(&mut h);
+            draw.profile.hash(&mut h);
             draw.tex.hash(&mut h);
             h.write_bool(draw.solid);
             h.write_bool(draw.gpu_indirect);

@@ -718,6 +718,7 @@ impl MeshUniforms {
 pub(crate) mod depth_wgsl;
 pub(crate) mod glint_wgsl;
 pub(crate) mod instance_ext;
+pub(crate) mod lean_wgsl;
 pub(crate) mod lighting_ext_wgsl;
 pub(crate) mod lightmap_uv;
 pub(crate) mod lightmap_wgsl;
@@ -730,10 +731,12 @@ mod surface_detail_wgsl;
 pub(crate) mod translucency_wgsl;
 pub(crate) mod wgsl;
 
-pub(crate) use depth_wgsl::OpaqueColorMode;
+pub(crate) use depth_wgsl::{MeshColorMode, OpaqueColorMode};
+pub(crate) use lean_wgsl::MeshShadingProfile;
 pub use pipeline_key::{GpuBlendMode, MeshPipelineKey};
 pub(crate) use shared::{
-    ActiveMeshDrawState, MeshDrawEncoder, SharedLitScene, SharedMeshPipelines, SharedMeshResources,
+    ActiveMeshDrawState, LitPipelineLayoutKind, MeshDrawEncoder, SharedLitScene,
+    SharedMeshPipelines, SharedMeshResources, lit_layout_kind,
 };
 
 /// Second vertex stream of the lit mesh pipelines: one lightmap UV per vertex.
@@ -1296,7 +1299,7 @@ impl InstancedMeshPass {
         self.draw_detailed_with_state(
             pass,
             key,
-            OpaqueColorMode::Standard,
+            MeshColorMode::STANDARD,
             None,
             material_bg,
             detail_bg,
@@ -1309,7 +1312,7 @@ impl InstancedMeshPass {
         &'a self,
         pass: &mut E,
         key: MeshPipelineKey,
-        mode: OpaqueColorMode,
+        mode: MeshColorMode,
         scene_bg_override: Option<&'a wgpu::BindGroup>,
         material_bg: Option<&'a wgpu::BindGroup>,
         detail_bg: Option<&'a wgpu::BindGroup>,
@@ -1331,16 +1334,19 @@ impl InstancedMeshPass {
             }
         });
         let resources = self.shared.resources();
-        let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
+        let next_layout = lit_layout_kind(key, mode.profile);
 
         if state.pipeline != Some((key, mode)) {
-            if state
+            let prev_layout = state
                 .pipeline
-                .is_none_or(|(prev, _)| prev.surface_detail != key.surface_detail)
-            {
+                .map(|(prev_k, prev_m)| lit_layout_kind(prev_k, prev_m.profile));
+            if prev_layout != Some(next_layout) {
                 state.bg0_ptr = 0;
                 state.bg1_ptr = 0;
                 state.bg2_ptr = 0;
+                if prev_layout == Some(LitPipelineLayoutKind::LeanUntextured) {
+                    state.batch_ptr = 0;
+                }
             }
             pass.set_mesh_pipeline(self.shared.pipeline_for_mode(key, mode));
             state.pipeline = Some((key, mode));
@@ -1350,28 +1356,33 @@ impl InstancedMeshPass {
             pass.set_mesh_bind_group(0, scene_bg);
             state.bg0_ptr = bg0_ptr;
         }
-        let bg1_ptr = std::ptr::from_ref(mat_bg) as usize;
-        if state.bg1_ptr != bg1_ptr {
-            pass.set_mesh_bind_group(1, mat_bg);
-            state.bg1_ptr = bg1_ptr;
-        }
-        if key.surface_detail {
-            let det_bg = detail_bg.unwrap_or_else(|| resources.no_detail_bind_group());
-            let bg2_ptr = std::ptr::from_ref(det_bg) as usize;
-            if state.bg2_ptr != bg2_ptr {
-                pass.set_mesh_bind_group(2, det_bg);
-                state.bg2_ptr = bg2_ptr;
+        if next_layout != LitPipelineLayoutKind::LeanUntextured {
+            let mat_bg = material_bg.unwrap_or_else(|| resources.defaults.bind_group());
+            let bg1_ptr = std::ptr::from_ref(mat_bg) as usize;
+            if state.bg1_ptr != bg1_ptr {
+                pass.set_mesh_bind_group(1, mat_bg);
+                state.bg1_ptr = bg1_ptr;
+            }
+            if next_layout == LitPipelineLayoutKind::Detail {
+                let det_bg = detail_bg.unwrap_or_else(|| resources.no_detail_bind_group());
+                let bg2_ptr = std::ptr::from_ref(det_bg) as usize;
+                if state.bg2_ptr != bg2_ptr {
+                    pass.set_mesh_bind_group(2, det_bg);
+                    state.bg2_ptr = bg2_ptr;
+                }
             }
         }
         let batch_ptr = std::ptr::from_ref(self) as usize;
         if state.batch_ptr != batch_ptr {
             pass.set_mesh_vertex_buffer(0, self.vertex_buf.slice(..));
             pass.set_mesh_vertex_buffer(1, self.instance_buf.slice(..));
-            let lightmap_uvs = self
-                .lightmap_uv_buf
-                .as_ref()
-                .unwrap_or_else(|| resources.no_lightmap_uvs());
-            pass.set_mesh_vertex_buffer(2, lightmap_uvs.slice(..));
+            if next_layout != LitPipelineLayoutKind::LeanUntextured {
+                let lightmap_uvs = self
+                    .lightmap_uv_buf
+                    .as_ref()
+                    .unwrap_or_else(|| resources.no_lightmap_uvs());
+                pass.set_mesh_vertex_buffer(2, lightmap_uvs.slice(..));
+            }
             pass.set_mesh_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
             state.batch_ptr = batch_ptr;
         }

@@ -2,6 +2,68 @@
 //! [`crate::SkinnedMeshPass`] for projected spotlight gobo / cookie sampling and height-modulated
 //! physical material wetness.
 
+/// Projected spotlight gobo / cookie sampling (`@group(0) @binding(9)` + `@binding(11)`).
+pub(crate) const SPOT_GOBO_WGSL: &str = r#"
+@group(0) @binding(9) var spot_gobo_atlas: texture_2d<f32>;
+@group(0) @binding(11) var spot_gobo_sampler: sampler;
+
+fn get_light_gobo_slot(light_idx: u32) -> i32 {
+    let v = u.light_gobo_slots[min(light_idx >> 2u, 31u)];
+    switch light_idx & 3u {
+        case 0u: { return v.x; }
+        case 1u: { return v.y; }
+        case 2u: { return v.z; }
+        default: { return v.w; }
+    }
+}
+
+fn sample_spot_gobo(
+    slot_idx: u32,
+    world_pos: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+) -> vec3<f32> {
+    let slot = u.gobos[min(slot_idx, 7u)];
+    let tile_size = slot.atlas_rect.z;
+    if slot.atlas_rect.w < 0.5 || tile_size <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let clip = slot.light_view_proj * vec4<f32>(world_pos, 1.0);
+    if clip.w <= 1e-5 {
+        return vec3<f32>(0.0);
+    }
+    let inv_w = 1.0 / clip.w;
+    let ndc = clip.xy * inv_w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 {
+        return vec3<f32>(0.0);
+    }
+    let tile_min = slot.atlas_rect.xy;
+    let base_uv = tile_min + local_uv * tile_size;
+    let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
+    if tile_size >= 0.999 {
+        let dclip_dx = slot.light_view_proj * vec4<f32>(dp1, 0.0);
+        let dclip_dy = slot.light_view_proj * vec4<f32>(dp2, 0.0);
+        let dndc_dx = (dclip_dx.xy - ndc * dclip_dx.w) * inv_w;
+        let dndc_dy = (dclip_dy.xy - ndc * dclip_dy.w) * inv_w;
+        let px_dx = vec2<f32>(dndc_dx.x * 0.5, -dndc_dx.y * 0.5) * dims;
+        let px_dy = vec2<f32>(dndc_dy.x * 0.5, -dndc_dy.y * 0.5) * dims;
+        let max_len2 = max(dot(px_dx, px_dx), dot(px_dy, px_dy));
+        let mip = max(0.5 * log2(max(max_len2, 1.0)), 0.0);
+        let texel = textureSampleLevel(spot_gobo_atlas, spot_gobo_sampler, base_uv, mip);
+        return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
+    }
+    let half_texel = vec2<f32>(0.5) / dims;
+    let clamped_uv = clamp(
+        base_uv,
+        tile_min + half_texel,
+        tile_min + vec2<f32>(tile_size) - half_texel,
+    );
+    let texel = textureSampleLevel(spot_gobo_atlas, spot_gobo_sampler, clamped_uv, 0.0);
+    return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
+}
+"#;
+
 /// Projected spotlight gobo / cookie sampling (`@group(0) @binding(9)` + `@binding(11)`) and
 /// height/cavity-modulated surface wetness helpers.
 pub(crate) const LIGHTING_EXT_WGSL: &str = r#"
