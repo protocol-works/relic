@@ -12,9 +12,9 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 [workspace]
 
 [dependencies]
-relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "xr", "volumetric-clouds", "audio-reactive"] }
-relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "xr", "volumetric-clouds", "audio-reactive"] }
-relic-rune = { path = "../../crates/relic-rune", features = ["tooling", "xr", "volumetric-clouds", "audio-reactive"] }
+relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps"] }
+relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps"] }
+relic-rune = { path = "../../crates/relic-rune", features = ["tooling", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf", features = ["tooling"] }
 
 # Native Open / Save panels are desktop-only: Rune rejects `native-file-dialog` on wasm32, where the

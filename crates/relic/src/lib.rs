@@ -433,6 +433,12 @@ pub mod prelude {
     };
     #[cfg(feature = "vat")]
     pub use relic_render::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+    #[cfg(feature = "terrain-clipmaps")]
+    pub use relic_render::{
+        HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
+        MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
+        TerrainPalette, TerrainPass, TerrainUniforms,
+    };
     #[cfg(feature = "volumetric-clouds")]
     pub use relic_render::{
         MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,

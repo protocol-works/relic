@@ -14,6 +14,7 @@ water-caustics = ["relic-core/water-caustics"]
 xr = ["relic-core/xr"]
 volumetric-clouds = ["relic-core/volumetric-clouds"]
 audio-reactive = ["relic-core/audio-reactive"]
+terrain-clipmaps = ["relic-core/terrain-clipmaps"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

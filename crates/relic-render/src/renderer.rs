@@ -286,6 +286,8 @@ pub struct Renderer {
     transparent_line_draws: Vec<LineDraw>,
     #[cfg(feature = "wide-lines")]
     wide_lines: crate::wide_lines::WideLinesState,
+    #[cfg(feature = "terrain-clipmaps")]
+    terrain: Option<crate::terrain::TerrainPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -411,6 +413,8 @@ impl Renderer {
             transparent_line_draws: Vec::new(),
             #[cfg(feature = "wide-lines")]
             wide_lines: crate::wide_lines::WideLinesState::default(),
+            #[cfg(feature = "terrain-clipmaps")]
+            terrain: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -564,6 +568,10 @@ impl Renderer {
         self.lines = None;
         #[cfg(feature = "wide-lines")]
         self.wide_lines.reset_pass();
+        #[cfg(feature = "terrain-clipmaps")]
+        if let Some(terrain) = &mut self.terrain {
+            terrain.ensure_formats(device, formats);
+        }
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -1561,6 +1569,8 @@ impl Renderer {
         }
 
         // 9. Finalize exact RenderStats across shadow + main passes.
+        #[cfg(feature = "terrain-clipmaps")]
+        self.prepare_terrain(device, queue, scene, camera, &lighting);
         let upload_us = t_upload.elapsed_us();
         self.finalize_stats(
             &lighting,
@@ -1601,6 +1611,10 @@ impl Renderer {
         self.transparent_line_draws.clear();
         #[cfg(feature = "wide-lines")]
         self.wide_lines.clear_frame();
+        #[cfg(feature = "terrain-clipmaps")]
+        if let Some(terrain) = &mut self.terrain {
+            terrain.clear_frame();
+        }
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();

@@ -82,6 +82,8 @@ pub mod skinned;
 pub mod splat;
 pub mod sprite;
 pub mod target;
+#[cfg(feature = "terrain-clipmaps")]
+pub mod terrain;
 pub mod texture;
 pub mod timing;
 mod upload;
@@ -147,6 +149,12 @@ pub use post::{
 };
 #[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
+#[cfg(feature = "terrain-clipmaps")]
+pub use relic_core::{
+    HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
+    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
+    TerrainPalette,
+};
 pub use renderer::{
     CpuFrameTimings, EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget,
     ViewportPool, WarmBudget, WarmProgress,
@@ -172,6 +180,8 @@ pub use splat::{
 };
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
+#[cfg(feature = "terrain-clipmaps")]
+pub use terrain::{TerrainPass, TerrainUniforms};
 pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, LightmapBinding,
     LightmapParams, MaterialBindGroup, MipGenerator, TEXTURE_COMPRESSION_FEATURES,

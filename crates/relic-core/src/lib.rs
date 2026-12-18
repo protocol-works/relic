@@ -99,6 +99,8 @@ pub mod shape;
 pub mod skin;
 pub mod splat;
 pub mod sweep;
+#[cfg(feature = "terrain-clipmaps")]
+pub mod terrain;
 pub mod text;
 pub mod texture;
 pub mod view;
@@ -213,6 +215,12 @@ pub use splat::{
     SplatTransparencyMode, load_splats_from_path, parse_ply_splats, parse_splat,
 };
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
+#[cfg(feature = "terrain-clipmaps")]
+pub use terrain::{
+    HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
+    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
+    TerrainPalette,
+};
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
     SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,

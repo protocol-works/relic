@@ -48,8 +48,8 @@ pub use feature::{
     FeatureInfo, FeatureScene, FeatureSsr, FeatureStereo, FeatureStereoMode, FeatureToneMapping,
     FeatureVbgi, FileExport, FineDetail, GaussianSplats, Gesture, GltfRoundTrip, HostSetup,
     LightShaftHall, LightShafts, LivingWater, NeonCrt, PbrPapers, Primitives, ProceduralGeometry,
-    Readout, RigKind, SkyClouds, SplatLayer, StereoXr, SurfaceDetail, SynthPattern, Typography,
-    VbgiAtmosphere, WetReflections, find_system_font,
+    Readout, RigKind, SkyClouds, SplatLayer, StereoXr, SurfaceDetail, SynthPattern, TerrainCdlod,
+    Typography, VbgiAtmosphere, WetReflections, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

@@ -26,6 +26,7 @@ mod splats;
 mod stage;
 mod stereo_xr;
 mod surface_detail;
+mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
 mod wet_reflections;
@@ -56,6 +57,7 @@ pub use sky_clouds::SkyClouds;
 pub use splats::GaussianSplats;
 pub use stereo_xr::StereoXr;
 pub use surface_detail::SurfaceDetail;
+pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use wet_reflections::WetReflections;
@@ -173,6 +175,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: AudioPulse::INFO,
         build: || Box::new(AudioPulse::new()),
+    },
+    FeatureEntry {
+        info: TerrainCdlod::INFO,
+        build: || Box::new(TerrainCdlod::new()),
     },
 ];
 
