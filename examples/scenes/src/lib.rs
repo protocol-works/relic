@@ -47,9 +47,8 @@ pub use feature::{
     FeatureCinematic, FeatureDeck, FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo,
     FeatureScene, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, GaussianSplats, Gesture,
     GltfRoundTrip, HostSetup, LightShaftHall, LightShafts, LivingWater, NeonCrt, PbrPapers,
-    Primitives,
-    ProceduralGeometry, Readout, RigKind, SplatLayer, SurfaceDetail, Typography, VbgiAtmosphere,
-    find_system_font,
+    Primitives, ProceduralGeometry, Readout, RigKind, SplatLayer, SurfaceDetail, Typography,
+    VbgiAtmosphere, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
