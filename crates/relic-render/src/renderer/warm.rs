@@ -309,6 +309,7 @@ impl Renderer {
         }
 
         // 5. Skinned meshes.
+        #[cfg(feature = "skinned")]
         for entry in scene.skinned_meshes() {
             if entry.base_mesh.is_empty() || entry.material.wireframe {
                 continue;

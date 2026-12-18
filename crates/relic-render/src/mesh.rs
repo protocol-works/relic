@@ -737,6 +737,7 @@ pub(crate) mod shadow_wgsl;
 mod shared;
 mod surface_detail_wgsl;
 pub(crate) mod translucency_wgsl;
+#[cfg_attr(not(feature = "vat"), expect(dead_code, reason = "used by vat"))]
 pub(crate) mod wgsl;
 
 pub(crate) use depth_wgsl::{MeshColorMode, OpaqueColorMode};

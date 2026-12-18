@@ -173,6 +173,7 @@ impl Renderer {
                             }
                         }
                     }
+                    #[cfg(feature = "skinned")]
                     if let Some(skinned_pass) = &self.skinned_pass {
                         for range in &self.skinned_shadow_draws[slot] {
                             skinned_pass.draw_octa_shadow_range(
@@ -183,6 +184,7 @@ impl Renderer {
                             );
                         }
                     }
+                    #[cfg(feature = "vat")]
                     if let Some(vat_pass) = &self.vat_pass {
                         for d in &self.vat_state.shadow_draws[slot] {
                             vat_pass.draw_octa_shadow(
@@ -243,11 +245,13 @@ impl Renderer {
                     }
                 }
             }
+            #[cfg(feature = "skinned")]
             if let Some(skinned_pass) = &self.skinned_pass {
                 for range in &self.skinned_shadow_draws[slot] {
                     skinned_pass.draw_shadow_range(&mut pass, slot, range.clone());
                 }
             }
+            #[cfg(feature = "vat")]
             if let Some(vat_pass) = &self.vat_pass {
                 for d in &self.vat_state.shadow_draws[slot] {
                     vat_pass.draw_shadow(
@@ -345,9 +349,11 @@ impl Renderer {
                 }
             }
         }
+        #[cfg(feature = "vat")]
         for draw in &self.vat_state.opaque_draws {
             self.draw_vat(pass, draw);
         }
+        #[cfg(feature = "skinned")]
         if self.opaque_skinned_count > 0
             && let Some(skinned_pass) = &self.skinned_pass
         {
@@ -369,6 +375,7 @@ impl Renderer {
                     skybox.draw(pass);
                 }
             }
+            #[cfg(feature = "atmosphere")]
             ActiveBackdrop::Atmosphere => {
                 self.atmosphere.draw_sky(pass);
             }
@@ -389,10 +396,12 @@ impl Renderer {
                         &mut mesh_state,
                     );
                 }
+                #[cfg(feature = "vat")]
                 TransmissiveDraw::Vat(vat) => {
                     mesh_state = ActiveMeshDrawState::default();
                     self.draw_vat(pass, vat);
                 }
+                #[cfg(feature = "skinned")]
                 TransmissiveDraw::Skinned(range) => {
                     if let Some(skinned_pass) = &self.skinned_pass {
                         mesh_state = ActiveMeshDrawState::default();
@@ -412,10 +421,12 @@ impl Renderer {
                         &mut mesh_state,
                     );
                 }
+                #[cfg(feature = "vat")]
                 SortedDraw::Vat(vat) => {
                     mesh_state = ActiveMeshDrawState::default();
                     self.draw_vat(pass, vat);
                 }
+                #[cfg(feature = "skinned")]
                 SortedDraw::Skinned(range) => {
                     if let Some(skinned_pass) = &self.skinned_pass {
                         mesh_state = ActiveMeshDrawState::default();

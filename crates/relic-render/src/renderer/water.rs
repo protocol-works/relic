@@ -2,31 +2,42 @@
 //! some of them reflect, and the copy of the scene behind them. Which views show the scene
 //! through the water is described on [`relic_core::Water`].
 
+#[cfg(feature = "water")]
 use std::collections::HashMap;
 
+#[cfg(feature = "water")]
 use glam::{Mat4, Vec3};
-use relic_core::{Aabb, Camera, Frustum, NodeId, Scene, WaterEntry, mirror_camera, transform_aabb};
+#[cfg(feature = "water")]
+use relic_core::{Aabb, Frustum, NodeId, WaterEntry, mirror_camera, transform_aabb};
+use relic_core::{Camera, Scene};
 
 use super::Renderer;
+#[cfg(feature = "water")]
 use super::offscreen::ViewPass;
 use super::texture_cache::TextureCache;
+#[cfg(feature = "water")]
 use crate::context::TargetFormats;
+#[cfg(feature = "water")]
+use crate::depth_copy::SceneDepthCopy;
 use crate::ibl::{IblEnvironment, TransmissionGrabChain};
 use crate::target::OffscreenTarget;
+#[cfg(feature = "water")]
 use crate::texture::GpuTexture2D;
-use crate::water::{
-    MAX_WATER_REFLECTIONS, SceneDepthCopy, WaterInputs, WaterPass, WaterSurfaceGpu, WaterUniforms,
-};
+#[cfg(feature = "water")]
+use crate::water::{MAX_WATER_REFLECTIONS, WaterInputs, WaterPass, WaterSurfaceGpu, WaterUniforms};
 
 /// Texels along each side of the built-in ripple normal map.
+#[cfg(feature = "water")]
 const RIPPLE_MAP_SIZE: u32 = 256;
 
+#[cfg(feature = "water")]
 #[derive(Debug)]
 struct SurfaceSlot {
     gpu: WaterSurfaceGpu,
     last_used: u64,
 }
 
+#[cfg(feature = "water")]
 #[derive(Debug)]
 struct ReflectionSlot {
     target: OffscreenTarget,
@@ -72,6 +83,7 @@ impl SceneCapture {
 /// The pipelines and the built-in ripple map outlive the waters: they are built once and kept
 /// when the views are released, while each surface's buffers, the mirrored views and the depth
 /// copy's texture go with the water.
+#[cfg(feature = "water")]
 #[derive(Debug, Default)]
 pub(super) struct WaterState {
     /// Rebuilt when the target formats change.
@@ -92,7 +104,19 @@ pub(super) struct WaterState {
     last_used: u64,
 }
 
+/// Zero-sized stub when the `water` feature is disabled.
+#[cfg(not(feature = "water"))]
+#[derive(Debug, Default)]
+pub(super) struct WaterState {}
+
 /// What the frame offers the water of the view being uploaded.
+#[cfg_attr(
+    not(feature = "water"),
+    expect(
+        dead_code,
+        reason = "fields are read only when the `water` feature is enabled"
+    )
+)]
 pub(super) struct WaterFrame<'a> {
     pub(super) environment: Option<&'a IblEnvironment>,
     pub(super) grab: Option<&'a TransmissionGrabChain>,
@@ -102,6 +126,7 @@ pub(super) struct WaterFrame<'a> {
 }
 
 /// World matrix of `entry` if it is shown and inside `frustum`.
+#[cfg(feature = "water")]
 fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4> {
     if !scene.graph().world_visible(entry.node) {
         return None;
@@ -113,6 +138,7 @@ fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4>
         .then_some(world)
 }
 
+#[cfg(feature = "water")]
 impl WaterState {
     /// Number of mirrored views currently holding GPU targets.
     pub(super) fn live_views(&self) -> usize {
@@ -240,6 +266,43 @@ impl WaterState {
     }
 }
 
+#[cfg(not(feature = "water"))]
+impl WaterState {
+    pub(super) fn live_views(&self) -> usize {
+        0
+    }
+
+    pub(super) fn draw_count(&self) -> u32 {
+        0
+    }
+
+    pub(super) fn evict(&mut self, _fresh: impl Fn(u64) -> bool) {}
+
+    pub(super) fn release_views(&mut self) {}
+
+    pub(super) fn upload(
+        &mut self,
+        _device: &wgpu::Device,
+        _uploader: &mut crate::upload::BufferUploader<'_>,
+        _scene: &Scene,
+        _camera: &Camera,
+        _main_view: bool,
+        _frame: WaterFrame<'_>,
+    ) {
+    }
+
+    pub(super) fn capture_depth(
+        &mut self,
+        _device: &wgpu::Device,
+        _encoder: &mut wgpu::CommandEncoder,
+        _target: &OffscreenTarget,
+    ) {
+    }
+
+    pub(super) fn draw(&self, _pass: &mut wgpu::RenderPass<'_>) {}
+}
+
+#[cfg(feature = "water")]
 impl Renderer {
     /// Draws the mirrored view of each water in view that reflects the scene itself.
     pub(super) fn render_water_reflections(
@@ -376,6 +439,30 @@ impl Renderer {
             water.captures = true;
         }
         water.captures
+    }
+}
+
+#[cfg(not(feature = "water"))]
+impl Renderer {
+    pub(super) fn render_water_reflections(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _scene: &Scene,
+        _camera: &Camera,
+        _frame: u64,
+    ) {
+    }
+
+    pub(super) fn collect_water(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _scene: &Scene,
+        _camera: &Camera,
+        _capture: bool,
+    ) -> bool {
+        false
     }
 }
 

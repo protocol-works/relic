@@ -28,42 +28,52 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3};
+#[cfg(feature = "skinned")]
+use relic_core::Vertex;
 use relic_core::{
     BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
-    SkinnedMeshEntry, Vertex, transform_aabb,
+    transform_aabb,
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
+#[cfg(feature = "skinned")]
+use crate::mesh::GpuBlendMode;
 use crate::mesh::{
-    GpuBlendMode, InstanceData, InstancedMeshPass, MeshPipelineKey, MeshShadingProfile,
-    SharedLitScene, SharedMeshPipelines,
+    InstanceData, InstancedMeshPass, MeshPipelineKey, MeshShadingProfile, SharedLitScene,
+    SharedMeshPipelines,
 };
 use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
 use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass};
-use crate::skinned::{GpuSkinVertex, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass};
+#[cfg(feature = "skinned")]
+use crate::skinned::{SkinnedDrawCall, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
+#[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
 use atmosphere::{ActiveBackdrop, AtmosphereState, BackdropView, prepare_backdrop_and_ibl};
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
-use material_cache::{MatTexKey, NO_TEXTURES};
+use material_cache::MatTexKey;
 use pipeline_key::{
     is_solid_opaque, line_blend, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
     quantized_front_to_back_depth, shader_pipeline_key,
 };
+#[cfg(feature = "skinned")]
+use scratch::SkinnedItem;
 use scratch::{
-    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SkinnedItem,
-    SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
+    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SortedItem,
+    SortedKind, TransmissiveItem, TransmissiveKind,
 };
-use skin_cache::{SkinCache, SkinUpload};
+#[cfg(feature = "skinned")]
+use skin_cache::SkinCache;
 use texture_cache::TextureCache;
+#[cfg(feature = "vat")]
 use vat_encode::{DecodedVideoVatCache, VatDraw, VatFrameState, push_outline_vat_draw};
 use water::SceneCapture;
 
@@ -166,7 +176,9 @@ struct PrimDraw {
 #[derive(Clone, Debug, PartialEq)]
 enum TransmissiveDraw {
     Mesh(MeshDraw),
+    #[cfg(feature = "vat")]
     Vat(VatDraw),
+    #[cfg(feature = "skinned")]
     Skinned(Range<usize>),
 }
 
@@ -174,7 +186,9 @@ enum TransmissiveDraw {
 #[derive(Clone, Debug, PartialEq)]
 enum SortedDraw {
     Mesh(MeshDraw),
+    #[cfg(feature = "vat")]
     Vat(VatDraw),
+    #[cfg(feature = "skinned")]
     Skinned(Range<usize>),
     Shader(Range<usize>),
     Sprite(PrimDraw),
@@ -211,7 +225,9 @@ pub struct Renderer {
     scratch: PrepareScratch,
     instanced: instanced::InstancedCache,
     morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
+    #[cfg(feature = "skinned")]
     skinned_meshes: SkinCache,
+    #[cfg(feature = "skinned")]
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
     material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
@@ -231,6 +247,7 @@ pub struct Renderer {
     shadow_is_octa: [bool; MAX_SHADOW_MAPS],
     shaft_lights: LightShaftLights,
     shadow_draws: [Vec<ShadowBatchDraw>; MAX_SHADOW_MAPS],
+    #[cfg(feature = "skinned")]
     skinned_shadow_draws: [Vec<Range<usize>>; MAX_SHADOW_MAPS],
     ibl_cache: OnceLock<IblCache>,
     skybox: Option<SkyboxPass>,
@@ -239,11 +256,17 @@ pub struct Renderer {
     transmission_grab: Option<TransmissionGrabChain>,
     transmission_last_used_frame: u64,
     scene_capture: SceneCapture,
+    #[cfg(feature = "skinned")]
     skinned_pass: Option<SkinnedMeshPass>,
+    #[cfg(feature = "skinned")]
     opaque_skinned_count: usize,
+    #[cfg(feature = "vat")]
     vat_pass: Option<VatMeshPass>,
+    #[cfg(feature = "vat")]
     video_vat_cache: DecodedVideoVatCache,
+    #[cfg(feature = "vat")]
     vat_lightmap_uvs: vat_encode::VatLightmapUvs,
+    #[cfg(feature = "vat")]
     vat_state: VatFrameState,
     shader_pass: Option<ShaderPass>,
     sprites: Option<SpritePass>,
@@ -257,6 +280,7 @@ pub struct Renderer {
     transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
     outline_mesh_draws: Vec<(GeoKey, Range<u32>)>,
+    #[cfg(feature = "skinned")]
     outline_skinned_draws: Vec<Range<usize>>,
     opaque_line_draws: Vec<LineDraw>,
     transparent_line_draws: Vec<LineDraw>,
@@ -321,7 +345,9 @@ impl Renderer {
             scratch: PrepareScratch::default(),
             instanced: instanced::InstancedCache::default(),
             morphed_meshes: HashMap::new(),
+            #[cfg(feature = "skinned")]
             skinned_meshes: SkinCache::default(),
+            #[cfg(feature = "skinned")]
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
             material_bgs: HashMap::new(),
@@ -341,6 +367,7 @@ impl Renderer {
             shadow_is_octa: [false; MAX_SHADOW_MAPS],
             shaft_lights: LightShaftLights::default(),
             shadow_draws: std::array::from_fn(|_| Vec::new()),
+            #[cfg(feature = "skinned")]
             skinned_shadow_draws: std::array::from_fn(|_| Vec::new()),
             ibl_cache: OnceLock::new(),
             skybox: None,
@@ -349,11 +376,17 @@ impl Renderer {
             transmission_grab: None,
             transmission_last_used_frame: 0,
             scene_capture: SceneCapture::None,
+            #[cfg(feature = "skinned")]
             skinned_pass: None,
+            #[cfg(feature = "skinned")]
             opaque_skinned_count: 0,
+            #[cfg(feature = "vat")]
             vat_pass: None,
+            #[cfg(feature = "vat")]
             video_vat_cache: DecodedVideoVatCache::default(),
+            #[cfg(feature = "vat")]
             vat_lightmap_uvs: vat_encode::VatLightmapUvs::default(),
+            #[cfg(feature = "vat")]
             vat_state: VatFrameState::default(),
             shader_pass: None,
             sprites: None,
@@ -367,6 +400,7 @@ impl Renderer {
             transmissive_draws: Vec::new(),
             sorted_draws: Vec::new(),
             outline_mesh_draws: Vec::new(),
+            #[cfg(feature = "skinned")]
             outline_skinned_draws: Vec::new(),
             opaque_line_draws: Vec::new(),
             transparent_line_draws: Vec::new(),
@@ -464,9 +498,20 @@ impl Renderer {
 
     #[inline]
     fn has_outlined_draws(&self) -> bool {
-        !self.outline_mesh_draws.is_empty()
-            || !self.outline_skinned_draws.is_empty()
-            || !self.vat_state.outline_draws.is_empty()
+        #[cfg_attr(
+            not(any(feature = "skinned", feature = "vat")),
+            expect(unused_mut, reason = "mutated when `skinned` or `vat` is enabled")
+        )]
+        let mut any = !self.outline_mesh_draws.is_empty();
+        #[cfg(feature = "skinned")]
+        {
+            any |= !self.outline_skinned_draws.is_empty();
+        }
+        #[cfg(feature = "vat")]
+        {
+            any |= !self.vat_state.outline_draws.is_empty();
+        }
+        any
     }
 
     /// Rebuilds internal render pipelines in place when `formats` differs from [`Self::formats`]
@@ -492,10 +537,14 @@ impl Renderer {
             skybox.ensure_formats(device, formats);
         }
         self.atmosphere.ensure_formats(device, formats);
+        #[cfg(feature = "skinned")]
         if self.skinned_pass.take().is_some() {
             self.skinned_meshes.clear();
         }
-        self.vat_pass = None;
+        #[cfg(feature = "vat")]
+        {
+            self.vat_pass = None;
+        }
         if self.shader_pass.take().is_some() {
             self.shader_meshes.clear();
         }
@@ -796,117 +845,25 @@ impl Renderer {
         );
 
         // 1c. GPU-skinned meshes (with bind-space morph target caching and shadow casting).
-        for entry in scene.skinned_meshes() {
-            if (mirror_pass && !entry.reflect_in_mirrors)
-                || !scene.graph().world_visible(entry.node)
-                || entry.base_mesh.is_empty()
-            {
-                continue;
-            }
-            let world_aabb = entry.world_aabb(worlds);
-            if !offscreen::within_draw_distance(
-                eye,
-                world_aabb,
-                world_of(entry.node).w_axis.truncate(),
-                max_draw_distance,
-            ) {
-                self.stats.culled_meshes += 1;
-                continue;
-            }
-            let in_camera = !entry.frustum_culled
-                || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
-
-            if !in_camera {
-                self.stats.culled_meshes += 1;
-                if !entry.material.wireframe
-                    && !entry.material.is_transparent()
-                    && !entry.material.is_transmissive()
-                    && entry.cast_shadow
-                {
-                    if let Some(wb) = world_aabb {
-                        caster_bounds.add_aabb(wb);
-                    }
-                    let (mesh_id, tri_count) =
-                        self.ensure_skinned_mesh(device, queue, entry, frame);
-                    let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
-                    let uniforms = SkinnedDrawUniforms::from_standard_material(
-                        &joint_matrices,
-                        &entry.material,
-                    )
-                    .with_receive_shadow(entry.receive_shadow);
-                    scratch.offscreen_skinned_casters.push(SkinnedItem {
-                        mesh_id,
-                        tri_count,
-                        uniforms,
-                        pipeline: mesh_pipeline_key(&entry.material),
-                        tex: NO_TEXTURES,
-                        cast_shadow: true,
-                        frustum_culled: entry.frustum_culled,
-                        world_aabb,
-                        outlined: false,
-                    });
-                }
-                continue;
-            }
-
-            if entry.material.wireframe {
-                let deformed = entry.deformed_world_mesh(worlds);
-                self.push_mesh_data_wireframe(
-                    &deformed,
-                    &entry.material,
-                    Mat4::IDENTITY,
-                    Vec3::ONE,
-                );
-                continue;
-            }
-
-            self.stats.instances += 1;
-            let (mesh_id, tri_count) = self.ensure_skinned_mesh(device, queue, entry, frame);
-            let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
-            let (uniforms, tex) =
-                self.skinned_surface(device, queue, scene, entry, &joint_matrices, mesh_id, frame);
-            let item = SkinnedItem {
-                mesh_id,
-                tri_count,
-                uniforms,
-                pipeline: mesh_pipeline_key(&entry.material),
-                tex,
-                cast_shadow: entry.cast_shadow,
-                frustum_culled: entry.frustum_culled,
-                world_aabb,
-                outlined: is_node_outlined(entry.node),
-            };
-            if entry.material.is_transmissive() {
-                let center = world_aabb.map_or_else(
-                    || world_of(entry.node).w_axis.truncate(),
-                    |b| (b.min + b.max) * 0.5,
-                );
-                scratch.transmissive.push(TransmissiveItem {
-                    depth: view_depth(center),
-                    order: scratch.transmissive.len(),
-                    kind: TransmissiveKind::Skinned(Box::new(item)),
-                });
-            } else if entry.material.is_transparent() {
-                let center = world_aabb.map_or_else(
-                    || world_of(entry.node).w_axis.truncate(),
-                    |b| (b.min + b.max) * 0.5,
-                );
-                scratch.sorted.push(SortedItem {
-                    depth: view_depth(center),
-                    order: scratch.sorted.len(),
-                    kind: SortedKind::Skinned(Box::new(item)),
-                });
-            } else {
-                if entry.cast_shadow
-                    && let Some(wb) = world_aabb
-                {
-                    caster_bounds.add_aabb(wb);
-                }
-                scratch.skinned_items.push(item);
-            }
-        }
+        #[cfg(feature = "skinned")]
+        self.collect_skinned_meshes(
+            device,
+            queue,
+            scene,
+            worlds,
+            &camera_frustum,
+            eye,
+            forward,
+            mirror_pass,
+            max_draw_distance,
+            is_node_outlined,
+            frame,
+            &mut scratch,
+            &mut caster_bounds,
+        );
 
         // 1d. Zero-compute hardware-instanced bicubic VatMesh surfaces.
+        #[cfg(feature = "vat")]
         self.collect_vat_meshes(
             device,
             queue,
@@ -1109,6 +1066,7 @@ impl Renderer {
                 draw.range.start,
             )
         });
+        #[cfg(feature = "vat")]
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 
         // 6a. Back-to-front screen-space refractive transmission sub-phase (Pass 2, before translucent).
@@ -1116,10 +1074,13 @@ impl Renderer {
             .transmissive
             .sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
         self.opaque_shader_count = scratch.shader_items.len();
-        self.opaque_skinned_count = scratch.skinned_items.len();
-        for (idx, item) in scratch.skinned_items.iter().enumerate() {
-            if item.outlined {
-                Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, idx);
+        #[cfg(feature = "skinned")]
+        {
+            self.opaque_skinned_count = scratch.skinned_items.len();
+            for (idx, item) in scratch.skinned_items.iter().enumerate() {
+                if item.outlined {
+                    Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, idx);
+                }
             }
         }
 
@@ -1161,6 +1122,7 @@ impl Renderer {
                         _ => self.transmissive_draws.push(TransmissiveDraw::Mesh(draw)),
                     }
                 }
+                #[cfg(feature = "vat")]
                 TransmissiveKind::Vat(vat) => {
                     let start = self.vat_state.instances.len() as u32;
                     self.vat_state.instances.push(vat.instance);
@@ -1192,6 +1154,7 @@ impl Renderer {
                         _ => self.transmissive_draws.push(TransmissiveDraw::Vat(draw)),
                     }
                 }
+                #[cfg(feature = "skinned")]
                 TransmissiveKind::Skinned(skinned) => {
                     let index = scratch.skinned_items.len();
                     if skinned.outlined {
@@ -1256,6 +1219,7 @@ impl Renderer {
                         _ => self.sorted_draws.push(SortedDraw::Mesh(draw)),
                     }
                 }
+                #[cfg(feature = "vat")]
                 SortedKind::Vat(vat) => {
                     let start = self.vat_state.instances.len() as u32;
                     self.vat_state.instances.push(vat.instance);
@@ -1287,6 +1251,7 @@ impl Renderer {
                         _ => self.sorted_draws.push(SortedDraw::Vat(draw)),
                     }
                 }
+                #[cfg(feature = "skinned")]
                 SortedKind::Skinned(skinned) => {
                     let index = scratch.skinned_items.len();
                     if skinned.outlined {
@@ -1412,54 +1377,64 @@ impl Renderer {
 
             // Append off-camera skinned casters after all camera-visible skinned draws so camera
             // passes never draw them, while shadow passes draw any slot they intersect.
-            for off_skin in scratch.offscreen_skinned_casters.drain(..) {
-                let any_slot = (0..self.shadow_count).any(|slot| {
-                    !off_skin.frustum_culled
-                        || off_skin
-                            .world_aabb
-                            .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
-                });
-                if any_slot {
-                    scratch.skinned_items.push(off_skin);
+            #[cfg(feature = "skinned")]
+            {
+                for off_skin in scratch.offscreen_skinned_casters.drain(..) {
+                    let any_slot = (0..self.shadow_count).any(|slot| {
+                        !off_skin.frustum_culled
+                            || off_skin
+                                .world_aabb
+                                .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
+                    });
+                    if any_slot {
+                        scratch.skinned_items.push(off_skin);
+                    }
                 }
-            }
 
-            for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
-                let slot_list = &mut self.skinned_shadow_draws[slot];
-                for (idx, item) in scratch.skinned_items.iter().enumerate() {
-                    if !item.cast_shadow {
-                        continue;
-                    }
-                    // Transparent skinned items sit in `opaque_skinned_count..` before offscreen
-                    // opaque casters; their `cast_shadow` is gated to opaque items here.
-                    if item.pipeline.blend != GpuBlendMode::Opaque {
-                        continue;
-                    }
-                    let visible_in_slot = !item.frustum_culled
-                        || item
-                            .world_aabb
-                            .is_none_or(|b| slot_frustum.intersects_aabb(&b));
-                    if !visible_in_slot {
-                        continue;
-                    }
-                    match slot_list.last_mut() {
-                        Some(last) if last.end == idx => {
-                            last.end = idx + 1;
+                for (slot, slot_frustum) in
+                    shadow_frustums.iter().enumerate().take(self.shadow_count)
+                {
+                    let slot_list = &mut self.skinned_shadow_draws[slot];
+                    for (idx, item) in scratch.skinned_items.iter().enumerate() {
+                        if !item.cast_shadow {
+                            continue;
                         }
-                        _ => slot_list.push(idx..idx + 1),
+                        // Transparent skinned items sit in `opaque_skinned_count..` before offscreen
+                        // opaque casters; their `cast_shadow` is gated to opaque items here.
+                        if item.pipeline.blend != GpuBlendMode::Opaque {
+                            continue;
+                        }
+                        let visible_in_slot = !item.frustum_culled
+                            || item
+                                .world_aabb
+                                .is_none_or(|b| slot_frustum.intersects_aabb(&b));
+                        if !visible_in_slot {
+                            continue;
+                        }
+                        match slot_list.last_mut() {
+                            Some(last) if last.end == idx => {
+                                last.end = idx + 1;
+                            }
+                            _ => slot_list.push(idx..idx + 1),
+                        }
                     }
                 }
             }
         }
         self.assign_instanced_shadow_draws(scene, &shadow_frustums);
+        #[cfg(feature = "vat")]
         self.assign_vat_shadow_draws(
             &mut scratch.offscreen_vat_casters,
             &mut scratch.assigned_vat_casters,
             &shadow_frustums,
         );
-        self.evaluate_shadow_cache(&scratch.skinned_items);
+        self.evaluate_shadow_cache(
+            #[cfg(feature = "skinned")]
+            &scratch.skinned_items,
+        );
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
+        #[cfg(feature = "vat")]
         self.bind_active_vat_source_slots(device, queue, encoder.as_deref_mut());
         if self.scene_capture.any() {
             let gw = (self.viewport[0].round() as u32).max(1);
@@ -1594,6 +1569,7 @@ impl Renderer {
                     );
                 }
             }
+            #[cfg(feature = "vat")]
             if !self.vat_state.instances.is_empty() {
                 let shared = Arc::clone(self.mesh_shared.resources());
                 let vat_pass = self.vat_pass.get_or_insert_with(|| {
@@ -1614,6 +1590,7 @@ impl Renderer {
             }
 
             // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
+            #[cfg(feature = "skinned")]
             if !scratch.skinned_items.is_empty() {
                 let skin_calls: Vec<SkinnedDrawCall<'_>> = scratch
                     .skinned_items
@@ -1780,6 +1757,7 @@ impl Renderer {
         // 9. Finalize exact RenderStats across shadow + main passes.
         self.finalize_stats(
             &lighting,
+            #[cfg(feature = "skinned")]
             &scratch.skinned_items,
             &scratch.shader_tri_counts,
         );
@@ -1798,11 +1776,15 @@ impl Renderer {
         self.lightmaps.begin_view();
         self.surface_details.begin_view();
         self.opaque_draws.clear();
-        self.opaque_skinned_count = 0;
+        #[cfg(feature = "skinned")]
+        {
+            self.opaque_skinned_count = 0;
+        }
         self.opaque_shader_count = 0;
         self.transmissive_draws.clear();
         self.sorted_draws.clear();
         self.outline_mesh_draws.clear();
+        #[cfg(feature = "skinned")]
         self.outline_skinned_draws.clear();
         self.backdrop = ActiveBackdrop::None;
         self.scene_capture = SceneCapture::None;
@@ -1821,9 +1803,11 @@ impl Renderer {
         for s in &mut self.shadow_draws {
             s.clear();
         }
+        #[cfg(feature = "skinned")]
         for s in &mut self.skinned_shadow_draws {
             s.clear();
         }
+        #[cfg(feature = "vat")]
         self.vat_state.reset();
         self.stats = RenderStats::default();
     }
@@ -1945,55 +1929,6 @@ impl Renderer {
         batch.order
     }
 
-    fn collect_morphed_skin_verts(
-        morph_scratch: &[Vertex],
-        entry: &SkinnedMeshEntry,
-    ) -> Vec<GpuSkinVertex> {
-        morph_scratch
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let j = entry.joints.get(i).copied().unwrap_or([0; 4]);
-                let w = entry
-                    .weights
-                    .get(i)
-                    .copied()
-                    .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-                GpuSkinVertex::new(v.pos, v.normal, v.uv, j, w)
-            })
-            .collect()
-    }
-
-    fn ensure_skinned_mesh(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        entry: &SkinnedMeshEntry,
-        frame: u64,
-    ) -> (u64, u64) {
-        let slot = self.skinned_meshes.sync(entry, frame);
-        if slot.upload != SkinUpload::None {
-            let formats = self.formats;
-            let shared = Arc::clone(self.mesh_shared.resources());
-            let pass = self.skinned_pass.get_or_insert_with(|| {
-                SkinnedMeshPass::with_shared_resources(device, formats, shared)
-            });
-            let mesh = &entry.base_mesh;
-            if slot.upload == SkinUpload::Mesh && !entry.has_active_morphs() {
-                pass.upload_mesh_data(device, slot.mesh_id, mesh, &entry.joints, &entry.weights);
-            } else {
-                entry.evaluate_morphed_vertices(&mut self.morph_scratch);
-                let verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
-                if slot.upload == SkinUpload::Mesh {
-                    pass.upload_mesh(device, slot.mesh_id, &verts, &mesh.indices);
-                } else {
-                    pass.update_mesh_vertices(device, queue, slot.mesh_id, &verts);
-                }
-            }
-        }
-        (slot.mesh_id, slot.tri_count)
-    }
-
     fn ensure_shader_mesh(&mut self, key: GeoKey, geometry: &Geometry, frame: u64) {
         let next_id = &mut self.next_shader_mesh_id;
         let entry = self.shader_meshes.entry(key).or_insert_with(|| {
@@ -2081,15 +2016,19 @@ impl Renderer {
         self.batches
             .retain(|key, b| key.is_persistent() || fresh(b.last_used));
         self.morphed_meshes.retain(|_, m| fresh(m.last_used));
-        let skinned_pass = &mut self.skinned_pass;
-        self.skinned_meshes.retain_fresh(fresh, |mesh_id| {
-            if let Some(sp) = skinned_pass.as_mut() {
-                sp.remove_mesh(mesh_id);
-            }
-        });
+        #[cfg(feature = "skinned")]
+        {
+            let skinned_pass = &mut self.skinned_pass;
+            self.skinned_meshes.retain_fresh(fresh, |mesh_id| {
+                if let Some(sp) = skinned_pass.as_mut() {
+                    sp.remove_mesh(mesh_id);
+                }
+            });
+        }
         self.textures.evict(fresh);
         self.offscreen.evict(fresh, &mut self.textures);
         self.decals.evict(fresh);
+        #[cfg(feature = "vat")]
         self.evict_vat_caches(frame);
         let before_mat_bgs = self.material_bgs.len();
         self.material_bgs.retain(|_, b| fresh(b.last_used));
@@ -2128,6 +2067,7 @@ impl Renderer {
         if let Some(shader_pass) = &mut self.shader_pass {
             shader_pass.evict_stale(frame, EVICT_AFTER_FRAMES);
         }
+        #[cfg(feature = "vat")]
         if let Some(vat_pass) = &mut self.vat_pass {
             vat_pass.evict_stale(frame, EVICT_AFTER_FRAMES, self.vat_state.sources.len());
         }
@@ -2305,10 +2245,12 @@ mod postfx;
 mod prims;
 mod scratch;
 mod shadow_cache;
+#[cfg(feature = "skinned")]
 mod skin_cache;
 mod stats;
 mod taa_signature;
 mod texture_cache;
+#[cfg(feature = "vat")]
 mod vat_encode;
 mod viewport;
 mod warm;

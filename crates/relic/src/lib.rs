@@ -378,15 +378,14 @@ pub mod prelude {
     pub use relic_render::{
         BOKEH_SENSOR_HEIGHT_M, BlitPass, BlitSource, BloomConfig, BokehConfig, CameraBinding,
         ContactShadowConfig, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEFAULT_SHADOW_BIAS,
-        DEPTH_FORMAT, DecalGpu, DecalPass, DecalUniforms, DefaultTextures, DummyIbl,
-        EffectComposer, EmbeddedViewport, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
-        FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, GPU_TIMING_FEATURES,
-        GpuBlendMode, GpuContext, GpuContextOptions, GpuFilterMode, GpuLight, GpuShadowSlot,
-        GpuSkinVertex, GpuSpotGobo, GpuTexture2D, GpuTextureDesc, GpuTimings, GpuVatCarrierVertex,
-        GpuWrapMode, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
-        IblCache, IblEnvironment, InstanceData, InstancedMeshPass, LightShaftConfig,
-        LightShaftLights, LightShaftSources, Lighting, LineBlend, LinePass, LineUniforms,
-        LineVertex, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_GPU_JOINTS,
+        DEPTH_FORMAT, DefaultTextures, DummyIbl, EffectComposer, EmbeddedViewport, FROXEL_GRID_X,
+        FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
+        FroxelFogSources, GPU_TIMING_FEATURES, GpuBlendMode, GpuContext, GpuContextOptions,
+        GpuFilterMode, GpuLight, GpuShadowSlot, GpuSpotGobo, GpuTexture2D, GpuTextureDesc,
+        GpuTimings, GpuWrapMode, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS,
+        IBL_SPECULAR_SIZE, IblCache, IblEnvironment, InstanceData, InstancedMeshPass,
+        LightShaftConfig, LightShaftLights, LightShaftSources, Lighting, LineBlend, LinePass,
+        LineUniforms, LineVertex, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS,
         MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_LIGHTS, MAX_RADIANCE_CASCADES,
         MAX_SHADOW_MAPS, MAX_SMAA_SEARCH_STEPS, MAX_SPOT_GOBOS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
         MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, MaterialBindGroup, MeshPipelineKey,
@@ -395,16 +394,14 @@ pub mod prelude {
         RadianceCascadesConfig, RelicModel, RelicScene, RenderError, RenderStats, Renderer,
         RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, SHADOW_ATLAS_SIZE,
         SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas,
-        ShadowPass, ShadowTile, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
-        SkyboxParams, SkyboxPass, SmaaConfig, SplatFootprint, SplatMesh, SplatOitTargets,
-        SplatPass, SplatSort, SplatSortMode, SplatUniforms, SpriteInstance, SpritePass,
+        ShadowPass, ShadowTile, SkyboxParams, SkyboxPass, SmaaConfig, SpriteInstance, SpritePass,
         SpriteUniforms, SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT,
         TEXTURE_COMPRESSION_FEATURES, TRANSMISSION_GRAB_MIPS, TaaConfig, TargetFormats,
-        TextureBudget, ToneMapping, TransmissionGrabChain, VatCarrierKey, VatMeshPass, VatUniforms,
-        ViewportPool, VignetteConfig, WarmBudget, WarmProgress, csm_directional_matrices,
-        directional_shadow_matrix, point_light_shadow_matrices, push_polyline_ribbon, push_ribbon,
-        push_transformed_segments, spot_shadow_matrix, supported_gpu_timing_features,
-        supported_texture_compression, supports_compressed_format, supports_gpu_timings,
+        TextureBudget, ToneMapping, TransmissionGrabChain, ViewportPool, VignetteConfig,
+        WarmBudget, WarmProgress, csm_directional_matrices, directional_shadow_matrix,
+        point_light_shadow_matrices, push_polyline_ribbon, push_ribbon, push_transformed_segments,
+        spot_shadow_matrix, supported_gpu_timing_features, supported_texture_compression,
+        supports_compressed_format, supports_gpu_timings,
     };
     #[cfg(feature = "postfx-cinematic")]
     pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
@@ -413,6 +410,19 @@ pub mod prelude {
         ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
+    };
+    #[cfg(feature = "decals")]
+    pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};
+    #[cfg(feature = "skinned")]
+    pub use relic_render::{
+        GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
+    };
+    #[cfg(feature = "vat")]
+    pub use relic_render::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+    #[cfg(feature = "splats")]
+    pub use relic_render::{
+        SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,
+        SplatUniforms,
     };
     #[cfg(feature = "wide-lines")]
     pub use relic_render::{

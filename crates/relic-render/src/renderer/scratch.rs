@@ -6,9 +6,11 @@ use relic_core::{Aabb, NodeId};
 
 use super::geo_key::GeoKey;
 use super::material_cache::MatTexKey;
+#[cfg(feature = "vat")]
 use super::vat_encode::{AssignedVatCaster, VatItem};
 use super::{MeshDraw, ShaderTexKey};
 use crate::mesh::{GpuLight, InstanceData, MeshPipelineKey, MeshShadingProfile};
+#[cfg(feature = "skinned")]
 use crate::skinned::SkinnedDrawUniforms;
 use crate::sprite::SpriteInstance;
 
@@ -54,6 +56,7 @@ pub(super) struct AssignedCaster {
 }
 
 /// Per-frame GPU-skinned mesh record before [`crate::SkinnedMeshPass`] upload.
+#[cfg(feature = "skinned")]
 #[derive(Clone, Debug)]
 pub(super) struct SkinnedItem {
     pub(super) mesh_id: u64,
@@ -82,7 +85,9 @@ pub(super) enum TransmissiveKind {
     Mesh(Box<MeshItem>),
     /// A draw of instances already in their batch's buffer.
     Batch(MeshDraw),
+    #[cfg(feature = "vat")]
     Vat(Box<VatItem>),
+    #[cfg(feature = "skinned")]
     Skinned(Box<SkinnedItem>),
 }
 
@@ -94,12 +99,21 @@ pub(super) struct TransmissiveItem {
     pub(super) kind: TransmissiveKind,
 }
 
+#[cfg_attr(
+    not(feature = "vat"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "MeshItem stays unboxed to avoid per-transparent-mesh heap allocations"
+    )
+)]
 #[derive(Clone, Debug)]
 pub(super) enum SortedKind {
     Mesh(MeshItem),
     /// A draw of instances already in their batch's buffer.
     Batch(MeshDraw),
+    #[cfg(feature = "vat")]
     Vat(VatItem),
+    #[cfg(feature = "skinned")]
     Skinned(Box<SkinnedItem>),
     Shader(ShaderItem),
     Sprite(SpriteInstance, Option<u64>, [bool; 3]),
@@ -159,10 +173,15 @@ pub(super) struct PrepareScratch {
     pub(super) opaque: Vec<MeshItem>,
     pub(super) offscreen_casters: Vec<OffscreenCaster>,
     pub(super) assigned_casters: Vec<AssignedCaster>,
+    #[cfg(feature = "skinned")]
     pub(super) skinned_items: Vec<SkinnedItem>,
+    #[cfg(feature = "skinned")]
     pub(super) offscreen_skinned_casters: Vec<SkinnedItem>,
+    #[cfg(feature = "vat")]
     pub(super) opaque_vat: Vec<VatItem>,
+    #[cfg(feature = "vat")]
     pub(super) offscreen_vat_casters: Vec<VatItem>,
+    #[cfg(feature = "vat")]
     pub(super) assigned_vat_casters: Vec<AssignedVatCaster>,
     pub(super) shader_items: Vec<ShaderItem>,
     pub(super) shader_tri_counts: Vec<u64>,
@@ -176,11 +195,17 @@ impl PrepareScratch {
         self.opaque.clear();
         self.offscreen_casters.clear();
         self.assigned_casters.clear();
-        self.skinned_items.clear();
-        self.offscreen_skinned_casters.clear();
-        self.opaque_vat.clear();
-        self.offscreen_vat_casters.clear();
-        self.assigned_vat_casters.clear();
+        #[cfg(feature = "skinned")]
+        {
+            self.skinned_items.clear();
+            self.offscreen_skinned_casters.clear();
+        }
+        #[cfg(feature = "vat")]
+        {
+            self.opaque_vat.clear();
+            self.offscreen_vat_casters.clear();
+            self.assigned_vat_casters.clear();
+        }
         self.shader_items.clear();
         self.shader_tri_counts.clear();
         self.transmissive.clear();

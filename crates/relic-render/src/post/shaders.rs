@@ -62,6 +62,7 @@ fn fs_mask() -> @location(0) vec4<f32> {
 }
 "#;
 
+#[cfg(feature = "skinned")]
 pub(super) const OUTLINE_MASK_SKINNED_WGSL: &str = r#"
 struct CameraUniforms {
     view_proj: mat4x4<f32>,

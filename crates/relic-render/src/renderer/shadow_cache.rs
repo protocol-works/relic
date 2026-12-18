@@ -13,6 +13,7 @@ use glam::{Mat4, Vec3};
 
 use super::Renderer;
 use super::geo_key::GeoKey;
+#[cfg(feature = "skinned")]
 use super::scratch::SkinnedItem;
 use crate::shadow::MAX_SHADOW_MAPS;
 
@@ -290,7 +291,10 @@ impl Renderer {
 
     /// Computes deterministic per-slot shadow signatures for the prepared frame and marks each
     /// active tile clean or dirty against the atlas's committed state.
-    pub(super) fn evaluate_shadow_cache(&mut self, skinned_items: &[SkinnedItem]) {
+    pub(super) fn evaluate_shadow_cache(
+        &mut self,
+        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
+    ) {
         let count = self.shadow_count.min(MAX_SHADOW_MAPS);
         let atlas_gen = self.shadow_atlas.atlas_generation();
         let atlas_size = self.shadow_atlas.size();
@@ -353,32 +357,38 @@ impl Renderer {
             }
 
             // 2. Skinned mesh shadow draws.
-            h.mix_u64(self.skinned_shadow_draws[slot].len() as u64);
-            for range in &self.skinned_shadow_draws[slot] {
-                h.mix_u64(range.start as u64);
-                h.mix_u64(range.end as u64);
-                if let Some(items) = skinned_items.get(range.clone()) {
-                    for item in items {
-                        h.mix_u64(item.mesh_id);
-                        h.mix_u64(item.tri_count);
-                        h.write(bytemuck::bytes_of(&item.uniforms.joints));
+            #[cfg(feature = "skinned")]
+            {
+                h.mix_u64(self.skinned_shadow_draws[slot].len() as u64);
+                for range in &self.skinned_shadow_draws[slot] {
+                    h.mix_u64(range.start as u64);
+                    h.mix_u64(range.end as u64);
+                    if let Some(items) = skinned_items.get(range.clone()) {
+                        for item in items {
+                            h.mix_u64(item.mesh_id);
+                            h.mix_u64(item.tri_count);
+                            h.write(bytemuck::bytes_of(&item.uniforms.joints));
+                        }
                     }
                 }
             }
 
             // 3. VAT mesh shadow draws.
-            h.mix_u64(self.vat_state.shadow_draws[slot].len() as u64);
-            for d in &self.vat_state.shadow_draws[slot] {
-                h.mix_u64(d.source_slot as u64);
-                h.mix_u64(u64::from(d.carrier.sub_cols));
-                h.mix_u64(u64::from(d.carrier.sub_rows));
-                h.write_bool(d.double_sided);
-                h.mix_u64(u64::from(d.range.start));
-                h.mix_u64(u64::from(d.range.end));
-                let start = (d.range.start as usize).min(self.vat_state.instances.len());
-                let end = (d.range.end as usize).min(self.vat_state.instances.len());
-                for inst in &self.vat_state.instances[start..end] {
-                    h.write(bytemuck::bytes_of(inst));
+            #[cfg(feature = "vat")]
+            {
+                h.mix_u64(self.vat_state.shadow_draws[slot].len() as u64);
+                for d in &self.vat_state.shadow_draws[slot] {
+                    h.mix_u64(d.source_slot as u64);
+                    h.mix_u64(u64::from(d.carrier.sub_cols));
+                    h.mix_u64(u64::from(d.carrier.sub_rows));
+                    h.write_bool(d.double_sided);
+                    h.mix_u64(u64::from(d.range.start));
+                    h.mix_u64(u64::from(d.range.end));
+                    let start = (d.range.start as usize).min(self.vat_state.instances.len());
+                    let end = (d.range.end as usize).min(self.vat_state.instances.len());
+                    for inst in &self.vat_state.instances[start..end] {
+                        h.write(bytemuck::bytes_of(inst));
+                    }
                 }
             }
 

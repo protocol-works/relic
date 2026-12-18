@@ -394,9 +394,11 @@ impl Renderer {
                     self.shadow_cache
                         .set_slot_view_proj(slot, octahedral_point_slot_matrix(pos, far));
                     shadow_pass.upload_octa_slot_with(&mut uploader, slot, pos, far);
+                    #[cfg(feature = "skinned")]
                     if let Some(skinned_pass) = &self.skinned_pass {
                         skinned_pass.upload_octa_shadow_slot_with(&mut uploader, slot, pos, far);
                     }
+                    #[cfg(feature = "vat")]
                     if let Some(vat_pass) = &self.vat_pass {
                         vat_pass.upload_octa_shadow_slot_with(&mut uploader, slot, pos, far);
                     }
@@ -408,9 +410,11 @@ impl Renderer {
                             .slot_descriptor(slot, count, a.view_proj, a.bias);
                     self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
                     shadow_pass.upload_slot_with(&mut uploader, slot, a.view_proj);
+                    #[cfg(feature = "skinned")]
                     if let Some(skinned_pass) = &self.skinned_pass {
                         skinned_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
                     }
+                    #[cfg(feature = "vat")]
                     if let Some(vat_pass) = &self.vat_pass {
                         vat_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
                     }

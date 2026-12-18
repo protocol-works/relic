@@ -13,9 +13,10 @@ use std::sync::{Arc, Weak};
 
 use glam::Vec3;
 use relic_core::{
-    Aabb, Camera, CubeCamera, CubeCameraId, Frustum, MeshEntry, NodeId, RefreshPolicy,
-    RenderTarget, Scene, mirror_camera, transform_aabb,
+    Aabb, Camera, CubeCamera, CubeCameraId, MeshEntry, NodeId, RefreshPolicy, RenderTarget, Scene,
 };
+#[cfg(feature = "reflector")]
+use relic_core::{Frustum, mirror_camera, transform_aabb};
 
 use super::texture_cache::TextureCache;
 use super::water::WaterState;
@@ -23,6 +24,7 @@ use super::{GeoKey, RenderStats, Renderer};
 use crate::context::TargetFormats;
 use crate::ibl::{CubeProbe, IblEnvironment, ProbeBaker, TransmissionGrabChain};
 use crate::irradiance_volume::LitFrameBindings;
+#[cfg(feature = "reflector")]
 use crate::reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
@@ -110,6 +112,7 @@ struct TargetSlot {
     last_used: u64,
 }
 
+#[cfg(feature = "reflector")]
 #[derive(Debug)]
 struct MirrorSlot {
     target: OffscreenTarget,
@@ -141,10 +144,13 @@ pub(super) struct OffscreenViews {
     /// Registry identity of the scene being drawn.
     scene: u64,
     targets: HashMap<ViewKey, TargetSlot>,
+    #[cfg(feature = "reflector")]
     mirrors: HashMap<NodeId, MirrorSlot>,
     probes: HashMap<ViewKey, ProbeSlot>,
+    #[cfg(feature = "reflector")]
     mirror_pass: Option<ReflectorPass>,
     /// Mirrors to draw in the main view of the current frame.
+    #[cfg(feature = "reflector")]
     mirror_draws: Vec<NodeId>,
     /// Water surfaces, some of which reflect a mirrored view of their own.
     pub(super) water: WaterState,
@@ -215,21 +221,29 @@ impl OffscreenViews {
         uploader: &mut crate::upload::BufferUploader<'_>,
         lit: &LitFrameBindings,
     ) {
+        #[cfg(feature = "reflector")]
         if let Some(mirror_pass) = &mut self.mirror_pass {
             mirror_pass.set_probe_light(device, uploader, lit.irradiance.as_ref(), lit.tints_fog());
         }
+        #[cfg(not(feature = "reflector"))]
+        let _ = (device, uploader, lit);
     }
 
     /// Records the mirrors of the main view into `pass`.
     pub(super) fn draw_mirrors(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(mirror_pass) = &self.mirror_pass else {
-            return;
-        };
-        for node in &self.mirror_draws {
-            if let Some(slot) = self.mirrors.get(node) {
-                mirror_pass.draw(pass, &slot.surface);
+        #[cfg(feature = "reflector")]
+        {
+            let Some(mirror_pass) = &self.mirror_pass else {
+                return;
+            };
+            for node in &self.mirror_draws {
+                if let Some(slot) = self.mirrors.get(node) {
+                    mirror_pass.draw(pass, &slot.surface);
+                }
             }
         }
+        #[cfg(not(feature = "reflector"))]
+        let _ = pass;
     }
 
     /// Adds the offscreen views of this frame, and the mirrors drawn in the main view, to the
@@ -238,11 +252,14 @@ impl OffscreenViews {
         if self.pass.is_some() {
             return;
         }
+        #[cfg(feature = "reflector")]
         let mirrors = if self.mirror_pass.is_some() {
             self.mirror_draws.len() as u32
         } else {
             0
         };
+        #[cfg(not(feature = "reflector"))]
+        let mirrors = 0u32;
         // Like a mirror, a water surface is one quad.
         let mirrors = mirrors + self.water.draw_count();
         stats.offscreen_views = self.views;
@@ -269,6 +286,7 @@ impl OffscreenViews {
             }
             keep
         });
+        #[cfg(feature = "reflector")]
         self.mirrors.retain(|_, slot| fresh(slot.last_used));
         self.water.evict(&fresh);
         self.probes.retain(|_, slot| fresh(slot.last_used));
@@ -288,17 +306,26 @@ impl OffscreenViews {
         }
         textures.unbind_targets();
         self.targets.clear();
+        #[cfg(feature = "reflector")]
         self.mirrors.clear();
         self.probes.clear();
+        #[cfg(feature = "reflector")]
         self.mirror_draws.clear();
         self.probed_geometry.clear();
-        self.mirror_pass = None;
+        #[cfg(feature = "reflector")]
+        {
+            self.mirror_pass = None;
+        }
         self.water.release_views();
     }
 
     /// Number of offscreen views currently holding GPU targets.
     pub(super) fn live_views(&self) -> usize {
-        self.targets.len() + self.mirrors.len() + self.probes.len() + self.water.live_views()
+        #[cfg(feature = "reflector")]
+        let mirrors = self.mirrors.len();
+        #[cfg(not(feature = "reflector"))]
+        let mirrors = 0;
+        self.targets.len() + mirrors + self.probes.len() + self.water.live_views()
     }
 }
 
@@ -374,6 +401,7 @@ impl Renderer {
         if self.offscreen.pass.is_some() {
             return;
         }
+        #[cfg(feature = "reflector")]
         self.offscreen.mirror_draws.clear();
         self.offscreen.views = 0;
         self.offscreen.draw_calls = 0;
@@ -711,6 +739,7 @@ impl Renderer {
         self.offscreen.probe_used = used;
     }
 
+    #[cfg(feature = "reflector")]
     fn render_mirrors(
         &mut self,
         device: &wgpu::Device,
@@ -807,5 +836,16 @@ impl Renderer {
             self.offscreen.mirrors.insert(entry.node, slot);
         }
         self.offscreen.mirror_pass = Some(mirror_pass);
+    }
+
+    #[cfg(not(feature = "reflector"))]
+    fn render_mirrors(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _scene: &Scene,
+        _camera: &Camera,
+        _frame: u64,
+    ) {
     }
 }

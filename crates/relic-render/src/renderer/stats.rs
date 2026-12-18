@@ -3,10 +3,14 @@
 use std::collections::HashMap;
 
 use crate::mesh::{MAX_LIGHTS, SceneLighting};
+#[cfg(feature = "skinned")]
 use crate::skinned::SkinnedMeshPass;
+#[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
 
-use super::{GeoBatch, GeoKey, Renderer, SkinnedItem, SortedDraw, TransmissiveDraw};
+#[cfg(feature = "skinned")]
+use super::SkinnedItem;
+use super::{GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
 
 /// Exact per-frame GPU draw, culling, LOD, triangle, lighting, and cache telemetry recorded by
 /// [`Renderer`] and exposed via [`Renderer::stats`] and [`crate::EmbeddedViewport::stats`].
@@ -121,26 +125,50 @@ impl Renderer {
         self.transmission_grab.is_some()
     }
 
-    /// Number of lazily-compiled pipelines in the internal [`SkinnedMeshPass`].
+    /// Number of lazily-compiled pipelines in the internal `SkinnedMeshPass` (`0` when the
+    /// `skinned` feature is disabled).
     #[inline]
     pub fn compiled_skinned_pipeline_count(&self) -> usize {
-        self.skinned_pass
-            .as_ref()
-            .map_or(0, SkinnedMeshPass::compiled_pipeline_count)
+        #[cfg(feature = "skinned")]
+        {
+            self.skinned_pass
+                .as_ref()
+                .map_or(0, SkinnedMeshPass::compiled_pipeline_count)
+        }
+        #[cfg(not(feature = "skinned"))]
+        {
+            0
+        }
     }
 
-    /// Number of lazily-compiled pipelines in the internal [`VatMeshPass`].
+    /// Number of lazily-compiled pipelines in the internal `VatMeshPass` (`0` when the `vat`
+    /// feature is disabled).
     #[inline]
     pub fn compiled_vat_pipeline_count(&self) -> usize {
-        self.vat_pass
-            .as_ref()
-            .map_or(0, VatMeshPass::compiled_pipeline_count)
+        #[cfg(feature = "vat")]
+        {
+            self.vat_pass
+                .as_ref()
+                .map_or(0, VatMeshPass::compiled_pipeline_count)
+        }
+        #[cfg(not(feature = "vat"))]
+        {
+            0
+        }
+    }
+
+    /// Number of currently cached decoded [`relic_core::GeometryVideo`] VAT frames (`0` when the
+    /// `vat` feature is disabled).
+    #[cfg(not(feature = "vat"))]
+    #[inline]
+    pub fn cached_video_vat_count(&self) -> usize {
+        0
     }
 
     pub(super) fn finalize_stats(
         &mut self,
         lighting: &SceneLighting,
-        skinned_items: &[SkinnedItem],
+        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
         shader_tri_counts: &[u64],
     ) {
         let mut draw_calls = 0_u32;
@@ -162,6 +190,7 @@ impl Renderer {
                     triangles = triangles.saturating_add(tris * count);
                 }
             }
+            #[cfg(feature = "skinned")]
             for range in &self.skinned_shadow_draws[slot] {
                 for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
                     if item.tri_count > 0 {
@@ -170,6 +199,7 @@ impl Renderer {
                     }
                 }
             }
+            #[cfg(feature = "vat")]
             for d in &self.vat_state.shadow_draws[slot] {
                 let count = d.range.len() as u64;
                 let tris = d.carrier.triangle_count();
@@ -189,6 +219,7 @@ impl Renderer {
                 triangles = triangles.saturating_add(tris * count);
             }
         }
+        #[cfg(feature = "vat")]
         for d in &self.vat_state.opaque_draws {
             let count = d.range.len() as u64;
             let tris = d.carrier.triangle_count();
@@ -197,6 +228,7 @@ impl Renderer {
                 triangles = triangles.saturating_add(tris * count);
             }
         }
+        #[cfg(feature = "skinned")]
         for item in skinned_items.iter().take(self.opaque_skinned_count) {
             if item.tri_count > 0 {
                 draw_calls = draw_calls.saturating_add(1);
@@ -230,6 +262,7 @@ impl Renderer {
                         triangles = triangles.saturating_add(tris * count);
                     }
                 }
+                #[cfg(feature = "vat")]
                 TransmissiveDraw::Vat(d) => {
                     let count = d.range.len() as u64;
                     let tris = d.carrier.triangle_count();
@@ -238,6 +271,7 @@ impl Renderer {
                         triangles = triangles.saturating_add(tris * count);
                     }
                 }
+                #[cfg(feature = "skinned")]
                 TransmissiveDraw::Skinned(range) => {
                     for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
                         if item.tri_count > 0 {
@@ -260,6 +294,7 @@ impl Renderer {
                         triangles = triangles.saturating_add(tris * count);
                     }
                 }
+                #[cfg(feature = "vat")]
                 SortedDraw::Vat(d) => {
                     let count = d.range.len() as u64;
                     let tris = d.carrier.triangle_count();
@@ -268,6 +303,7 @@ impl Renderer {
                         triangles = triangles.saturating_add(tris * count);
                     }
                 }
+                #[cfg(feature = "skinned")]
                 SortedDraw::Skinned(range) => {
                     for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
                         if item.tri_count > 0 {

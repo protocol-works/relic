@@ -427,7 +427,7 @@ impl Renderer {
                         carrier,
                         instance,
                         pipeline,
-                        tex: super::NO_TEXTURES,
+                        tex: super::material_cache::NO_TEXTURES,
                         double_sided,
                         cast_shadow: true,
                         frustum_culled: entry.frustum_culled,

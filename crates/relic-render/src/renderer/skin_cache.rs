@@ -3,7 +3,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use relic_core::{MeshData, NodeId, SkinnedMeshEntry};
+use glam::{Mat4, Vec3};
+use relic_core::{Frustum, MeshData, NodeId, Scene, SkinnedMeshEntry, Vertex};
+
+use super::Renderer;
+use super::material_cache::NO_TEXTURES;
+use super::offscreen;
+use super::pipeline_key::mesh_pipeline_key;
+use super::scratch::{
+    Bounds, PrepareScratch, SkinnedItem, SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
+};
+use crate::skinned::{GpuSkinVertex, SkinnedDrawUniforms, SkinnedMeshPass};
 
 /// GPU work a [`SkinnedMeshEntry`] needs before it can be drawn this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +138,190 @@ impl SkinCache {
     /// Forgets every entry without reporting it (the skinned pass itself was dropped).
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+    }
+}
+
+impl Renderer {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors collect_vat_meshes view-collection inputs"
+    )]
+    pub(super) fn collect_skinned_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        worlds: &[Mat4],
+        camera_frustum: &Frustum,
+        eye: Vec3,
+        forward: Vec3,
+        mirror_pass: bool,
+        max_draw_distance: Option<f32>,
+        is_node_outlined: impl Fn(NodeId) -> bool,
+        frame: u64,
+        scratch: &mut PrepareScratch,
+        caster_bounds: &mut Bounds,
+    ) {
+        let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
+        let view_depth = |pos: Vec3| (pos - eye).dot(forward);
+        for entry in scene.skinned_meshes() {
+            if (mirror_pass && !entry.reflect_in_mirrors)
+                || !scene.graph().world_visible(entry.node)
+                || entry.base_mesh.is_empty()
+            {
+                continue;
+            }
+            let world_aabb = entry.world_aabb(worlds);
+            if !offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world_of(entry.node).w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
+            let in_camera = !entry.frustum_culled
+                || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
+
+            if !in_camera {
+                self.stats.culled_meshes += 1;
+                if !entry.material.wireframe
+                    && !entry.material.is_transparent()
+                    && !entry.material.is_transmissive()
+                    && entry.cast_shadow
+                {
+                    if let Some(wb) = world_aabb {
+                        caster_bounds.add_aabb(wb);
+                    }
+                    let (mesh_id, tri_count) =
+                        self.ensure_skinned_mesh(device, queue, entry, frame);
+                    let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
+                    let uniforms = SkinnedDrawUniforms::from_standard_material(
+                        &joint_matrices,
+                        &entry.material,
+                    )
+                    .with_receive_shadow(entry.receive_shadow);
+                    scratch.offscreen_skinned_casters.push(SkinnedItem {
+                        mesh_id,
+                        tri_count,
+                        uniforms,
+                        pipeline: mesh_pipeline_key(&entry.material),
+                        tex: NO_TEXTURES,
+                        cast_shadow: true,
+                        frustum_culled: entry.frustum_culled,
+                        world_aabb,
+                        outlined: false,
+                    });
+                }
+                continue;
+            }
+
+            if entry.material.wireframe {
+                let deformed = entry.deformed_world_mesh(worlds);
+                self.push_mesh_data_wireframe(
+                    &deformed,
+                    &entry.material,
+                    Mat4::IDENTITY,
+                    Vec3::ONE,
+                );
+                continue;
+            }
+
+            self.stats.instances += 1;
+            let (mesh_id, tri_count) = self.ensure_skinned_mesh(device, queue, entry, frame);
+            let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
+            let (uniforms, tex) =
+                self.skinned_surface(device, queue, scene, entry, &joint_matrices, mesh_id, frame);
+            let item = SkinnedItem {
+                mesh_id,
+                tri_count,
+                uniforms,
+                pipeline: mesh_pipeline_key(&entry.material),
+                tex,
+                cast_shadow: entry.cast_shadow,
+                frustum_culled: entry.frustum_culled,
+                world_aabb,
+                outlined: is_node_outlined(entry.node),
+            };
+            if entry.material.is_transmissive() {
+                let center = world_aabb.map_or_else(
+                    || world_of(entry.node).w_axis.truncate(),
+                    |b| (b.min + b.max) * 0.5,
+                );
+                scratch.transmissive.push(TransmissiveItem {
+                    depth: view_depth(center),
+                    order: scratch.transmissive.len(),
+                    kind: TransmissiveKind::Skinned(Box::new(item)),
+                });
+            } else if entry.material.is_transparent() {
+                let center = world_aabb.map_or_else(
+                    || world_of(entry.node).w_axis.truncate(),
+                    |b| (b.min + b.max) * 0.5,
+                );
+                scratch.sorted.push(SortedItem {
+                    depth: view_depth(center),
+                    order: scratch.sorted.len(),
+                    kind: SortedKind::Skinned(Box::new(item)),
+                });
+            } else {
+                if entry.cast_shadow
+                    && let Some(wb) = world_aabb
+                {
+                    caster_bounds.add_aabb(wb);
+                }
+                scratch.skinned_items.push(item);
+            }
+        }
+    }
+
+    fn collect_morphed_skin_verts(
+        morph_scratch: &[Vertex],
+        entry: &SkinnedMeshEntry,
+    ) -> Vec<GpuSkinVertex> {
+        morph_scratch
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let j = entry.joints.get(i).copied().unwrap_or([0; 4]);
+                let w = entry
+                    .weights
+                    .get(i)
+                    .copied()
+                    .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                GpuSkinVertex::new(v.pos, v.normal, v.uv, j, w)
+            })
+            .collect()
+    }
+
+    pub(super) fn ensure_skinned_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entry: &SkinnedMeshEntry,
+        frame: u64,
+    ) -> (u64, u64) {
+        let slot = self.skinned_meshes.sync(entry, frame);
+        if slot.upload != SkinUpload::None {
+            let formats = self.formats;
+            let shared = Arc::clone(self.mesh_shared.resources());
+            let pass = self.skinned_pass.get_or_insert_with(|| {
+                SkinnedMeshPass::with_shared_resources(device, formats, shared)
+            });
+            let mesh = &entry.base_mesh;
+            if slot.upload == SkinUpload::Mesh && !entry.has_active_morphs() {
+                pass.upload_mesh_data(device, slot.mesh_id, mesh, &entry.joints, &entry.weights);
+            } else {
+                entry.evaluate_morphed_vertices(&mut self.morph_scratch);
+                let verts = Self::collect_morphed_skin_verts(&self.morph_scratch, entry);
+                if slot.upload == SkinUpload::Mesh {
+                    pass.upload_mesh(device, slot.mesh_id, &verts, &mesh.indices);
+                } else {
+                    pass.update_mesh_vertices(device, queue, slot.mesh_id, &verts);
+                }
+            }
+        }
+        (slot.mesh_id, slot.tri_count)
     }
 }
 

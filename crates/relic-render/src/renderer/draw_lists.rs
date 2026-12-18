@@ -70,6 +70,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(feature = "skinned")]
     pub(super) fn push_outline_skinned_draw(list: &mut Vec<Range<usize>>, idx: usize) {
         match list.last_mut() {
             Some(last) if last.end == idx => {
