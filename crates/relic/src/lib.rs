@@ -295,6 +295,8 @@ pub use relic_render::wgpu;
 
 /// The most commonly used Relic types in one import.
 pub mod prelude {
+    #[cfg(feature = "foliage-wind")]
+    pub use relic_core::WindConfig;
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
     pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
     pub use relic_core::{

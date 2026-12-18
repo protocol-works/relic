@@ -58,6 +58,12 @@ wide-lines = ["relic-core/wide-lines"]
 # and Camera Motion Blur via `CinematicPostConfig`). Default OFF so slim default/WASM builds pay
 # zero code size when unused.
 postfx-cinematic = []
+# Opt-in GPU vertex-shader foliage wind animation (trunk sway, leaf flutter, travelling gusts).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+foliage-wind = ["relic-core/foliage-wind"]
+# Opt-in dual-layer underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam
+# in `WaterPass`. Default OFF so slim default/WASM builds pay zero code size when unused.
+water-caustics = ["water", "relic-core/water-caustics"]
 
 [dependencies]
 bytemuck.workspace = true

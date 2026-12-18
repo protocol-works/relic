@@ -50,6 +50,10 @@ wide-lines = ["relic-core/wide-lines", "relic-render/wide-lines"]
 # Opt-in cinematic post-processing stage (Chromatic Aberration, CRT Scanlines / Phosphor Grid,
 # and Camera Motion Blur via `CinematicPostConfig`).
 postfx-cinematic = ["relic-render/postfx-cinematic"]
+# Opt-in GPU vertex-shader foliage wind animation (`WindConfig`, `StandardMaterial::wind_sway`).
+foliage-wind = ["relic-core/foliage-wind", "relic-render/foliage-wind"]
+# Opt-in underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam on `WaterSurface`.
+water-caustics = ["relic-core/water-caustics", "relic-render/water-caustics"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

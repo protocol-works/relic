@@ -9,6 +9,8 @@ publish = false
 
 [features]
 wide-lines = ["relic-core/wide-lines"]
+foliage-wind = ["relic-core/foliage-wind"]
+water-caustics = ["relic-core/water-caustics"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

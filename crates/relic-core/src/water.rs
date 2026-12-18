@@ -121,6 +121,14 @@ pub struct WaterSurface {
     /// Optional maximum distance from the mirrored camera beyond which meshes are culled from the
     /// planar reflection pass (`None` = unlimited, default `None`).
     pub max_draw_distance: Option<f32>,
+    /// Intensity of animated dual-layer underwater Voronoi/wave caustics (`0.0` = disabled,
+    /// default `0.0`; see [`Self::with_caustics`]).
+    #[cfg(feature = "water-caustics")]
+    pub caustics: f32,
+    /// Intensity of animated shoreline contact foam where shallow water meets submerged geometry
+    /// (`0.0` = disabled, default `0.0`; see [`Self::with_shoreline_foam`]).
+    #[cfg(feature = "water-caustics")]
+    pub shoreline_foam: f32,
 }
 
 impl Default for WaterSurface {
@@ -151,6 +159,10 @@ impl WaterSurface {
             resolution_scale: 0.5,
             clip_bias: 0.003,
             max_draw_distance: None,
+            #[cfg(feature = "water-caustics")]
+            caustics: 0.0,
+            #[cfg(feature = "water-caustics")]
+            shoreline_foam: 0.0,
         }
     }
 
@@ -266,6 +278,30 @@ impl WaterSurface {
     #[must_use]
     pub fn with_max_draw_distance(mut self, distance: f32) -> Self {
         self.max_draw_distance = (distance.is_finite() && distance > 0.0).then_some(distance);
+        self
+    }
+
+    /// Sets the intensity of animated underwater Voronoi/wave caustics (`>= 0.0`, default `0.0`).
+    #[cfg(feature = "water-caustics")]
+    #[must_use]
+    pub fn with_caustics(mut self, intensity: f32) -> Self {
+        self.caustics = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Sets the intensity of animated depth-based shoreline contact foam (`>= 0.0`, default `0.0`).
+    #[cfg(feature = "water-caustics")]
+    #[must_use]
+    pub fn with_shoreline_foam(mut self, intensity: f32) -> Self {
+        self.shoreline_foam = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 }

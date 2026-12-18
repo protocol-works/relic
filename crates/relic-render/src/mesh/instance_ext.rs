@@ -96,6 +96,45 @@ pub(crate) fn unpack_alpha_cutoff(packed: f32) -> (f32, f32) {
     let mip_scale = q * (1.0 / 512.0);
     (cutoff, mip_scale)
 }
+
+/// Packs `rim` (`0.0..=2.0`) and `wind_sway` (`0.0..=8.0`) into a single `f32` for
+/// [`InstanceData::material_params`]`[1]`.
+///
+/// When `wind_sway <= 0.0`, returns `rim` unchanged (`>= 0.0`) for full backwards compatibility.
+/// When `wind_sway > 0.0`, encodes a 22-bit exact integer `(sway_q << 10) | rim_q` as a negative
+/// `f32`, matching `unpack_rim_wind` in WGSL.
+#[cfg(feature = "foliage-wind")]
+pub(crate) fn pack_rim_and_wind(rim: f32, wind_sway: f32) -> f32 {
+    let r = if rim.is_finite() {
+        rim.clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+    let sway = if wind_sway.is_finite() {
+        wind_sway.clamp(0.0, 8.0)
+    } else {
+        0.0
+    };
+    if sway <= 0.0 {
+        return r;
+    }
+    let rim_q = ((r / 2.0) * 1023.0).round().clamp(0.0, 1023.0) as u32;
+    let sway_q = ((sway / 8.0) * 4095.0).round().clamp(1.0, 4095.0) as u32;
+    let bits = (sway_q << 10) | rim_q;
+    -(bits as f32)
+}
+
+/// Unpacks `(rim, wind_sway)` encoded by [`pack_rim_and_wind`], mirroring `unpack_rim_wind` in WGSL.
+#[cfg(all(feature = "foliage-wind", test))]
+pub(crate) fn unpack_rim_and_wind(packed: f32) -> (f32, f32) {
+    if packed >= 0.0 {
+        return (packed.clamp(0.0, 2.0), 0.0);
+    }
+    let bits = (-packed + 0.5).floor() as u32;
+    let rim = (bits & 1023) as f32 * (2.0 / 1023.0);
+    let sway = ((bits >> 10) & 4095) as f32 * (8.0 / 4095.0);
+    (rim, sway)
+}
 /// Per-channel Beer–Lambert coefficients as the shaders expect them: finite and non-negative.
 pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
     absorption.map(|sigma| {
@@ -218,6 +257,8 @@ impl InstanceData {
             .with_anisotropy(m.anisotropy, m.anisotropy_rotation)
             .with_iridescence(m.iridescence, m.iridescence_ior, m.iridescence_thickness())
             .with_wetness(m.wetness);
+        #[cfg(feature = "foliage-wind")]
+        let instance = instance.with_wind_sway(m.wind_sway);
         let instance = if m.is_translucent() {
             instance.with_translucency(m.translucency_through())
         } else {
@@ -266,6 +307,22 @@ impl InstanceData {
     #[must_use]
     pub fn with_alpha_cutoff_and_mip_scale(mut self, cutoff: f32, mip_scale: f32) -> Self {
         self.shadow_flags[2] = pack_alpha_cutoff(cutoff, mip_scale);
+        self
+    }
+
+    /// Packs the per-instance GPU vertex-shader foliage wind sway multiplier (`0.0..=8.0`)
+    /// alongside the instance's existing grazing rim intensity.
+    #[cfg(feature = "foliage-wind")]
+    #[inline]
+    #[must_use]
+    pub fn with_wind_sway(mut self, wind_sway: f32) -> Self {
+        let rim = if self.material_params[1] >= 0.0 {
+            self.material_params[1]
+        } else {
+            let bits = (-self.material_params[1] + 0.5).floor() as u32;
+            (bits & 1023) as f32 * (2.0 / 1023.0)
+        };
+        self.material_params[1] = pack_rim_and_wind(rim, wind_sway);
         self
     }
 
@@ -547,6 +604,22 @@ mod tests {
                     (got_s - mip_scale).abs() < 1e-6,
                     "mip_scale {mip_scale} unpacked as {got_s}"
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "foliage-wind")]
+    #[test]
+    fn rim_and_wind_sway_pack_losslessly_and_preserve_plain_rim() {
+        assert_eq!(pack_rim_and_wind(0.25, 0.0), 0.25);
+        assert_eq!(unpack_rim_and_wind(0.25), (0.25, 0.0));
+        for rim in [0.0_f32, 0.25, 0.75, 1.5, 2.0] {
+            for sway in [0.05_f32, 0.5, 1.0, 3.25, 8.0] {
+                let packed = pack_rim_and_wind(rim, sway);
+                assert!(packed < 0.0, "packed={packed}");
+                let (got_r, got_s) = unpack_rim_and_wind(packed);
+                assert!((got_r - rim).abs() < 3e-3, "rim {rim} -> {got_r}");
+                assert!((got_s - sway).abs() < 3e-3, "sway {sway} -> {got_s}");
             }
         }
     }

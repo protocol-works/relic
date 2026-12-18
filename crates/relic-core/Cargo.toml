@@ -15,6 +15,10 @@ categories.workspace = true
 [features]
 # Opt-in screen-space / world-space wide emissive polyline fields on `LineSegments` & `LineEntry`.
 wide-lines = []
+# Opt-in GPU vertex-shader foliage wind animation (`WindConfig`, `StandardMaterial::wind_sway`).
+foliage-wind = []
+# Opt-in underwater caustics & shoreline foam fields on `WaterSurface`.
+water-caustics = []
 
 [dependencies]
 glam.workspace = true

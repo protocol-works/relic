@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### `relic-rune` — Lean WASM Dependencies, Pinch-to-Zoom Parity, Zero-Rebuild Occlusion & Config Ergonomics
 
-- Switched `crates/relic-rune/Cargo.toml` to `relic = { ..., default-features = false, features = ["physics"] }` with opt-in `postfx-extended`, `postfx-cinematic`, and `wide-lines` feature pass-throughs so slim `wasm32` apps depending on `relic-rune` no longer pull `relic-render/postfx-extended` unconditionally via Cargo feature unification.
+- Switched `crates/relic-rune/Cargo.toml` to `relic = { ..., default-features = false, features = ["physics"] }` with opt-in `postfx-extended`, `postfx-cinematic`, `wide-lines`, `foliage-wind`, and `water-caustics` feature pass-throughs so slim `wasm32` apps depending on `relic-rune` no longer pull `relic-render/postfx-extended` unconditionally via Cargo feature unification.
 - Added trackpad/touchscreen pinch-to-zoom (`on_magnify_handler`) to retained `Scene3d` / `canvas3d` viewports (`live_only`, zero UI rebuilds), added `on_magnify_handler` absorption to `occlude_orbit` and `occlude_orbit_and_hover`, and fixed missing `tx.live_only()` on `occlude_orbit_and_hover` drag/wheel handlers so floating HUD panels never trigger spurious Rune UI tree rebuilds.
 - Added `RelicConfig::with_hdr_compact(bool)`, `RelicConfig::render_scale(f32)`, and `RelicFrame::{layer_format, supports_hdr_compact, reset_taa_history}` helpers, coalesced consecutive `Orbit`/`Pan`/`Zoom` mailbox events to `O(1)` per frame, and reused a scratch buffer for hovered-key snapshot publishing.
 
@@ -17,6 +17,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Gated seven optional GPU render passes and their embedded WGSL shaders in `relic-render` (forwarded by `relic`) behind **default-ON** Cargo features: `water`, `decals`, `splats`, `skinned`, `vat`, `atmosphere`, and `reflector` (extracting the shared `SceneDepthCopy` helper into `depth_copy.rs` so `water` and `decals` remain independent).
 - Existing callers using default features experience zero API or behavior change, while lean WebGPU/WASM embedders using `default-features = false` drop unused render passes and WGSL shaders (`-1.84 MiB` / `-20.5%` on `librelic_render.rlib`, `-248.5 KB` raw / `-74.7 KB` gzipped on a linked WebGPU `wasm32` binary beyond `postfx-extended`, for `-327.8 KB` raw / `-100.2 KB` gzipped total vs default).
+
+### Features — Opt-In GPU Foliage Wind (`foliage-wind`) & Underwater Caustics / Shoreline Foam (`water-caustics`)
+
+- Added the opt-in `foliage-wind` Cargo feature (default OFF, zero default WASM size impact) across
+  `relic-core`, `relic-render`, and `relic`, introducing `WindConfig` (`Scene::with_wind`) and
+  `StandardMaterial::with_wind_sway(f32)` to animate both `Mesh` and `InstancedMesh` foliage
+  directly in the vertex shader (root-anchored multi-frequency trunk sway, travelling world-space
+  gust waves, and high-frequency leaf flutter at 0% CPU cost).
+- Added the opt-in `water-caustics` Cargo feature (default OFF, zero default WASM size impact;
+  implies `water`) across `relic-core`, `relic-render`, and `relic`, introducing
+  `WaterSurface::with_caustics(f32)` and `WaterSurface::with_shoreline_foam(f32)` with dual-layer
+  animated Voronoi/wave underwater caustics, spectral Beer-Lambert depth absorption, and depth-based
+  shoreline contact foam in `WaterPass`.
+- Added the `living-water` ("Wind & Water") showcase scene in `examples/scenes` and
+  `examples/rune-embed` featuring instanced swaying foliage around a sunlit stone pool with live
+  Rune UI sliders for wind strength, gust speed, caustics intensity, and shoreline foam.
 
 ### Performance — Specialized Tone-Mapping Composite & 4-Mip Linear-Depth Pyramid SSAO
 

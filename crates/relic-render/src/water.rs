@@ -133,6 +133,26 @@ impl WaterUniforms {
         }
 
         let rgb = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
+        #[cfg(feature = "water-caustics")]
+        let (caustics_time, caustics_intensity, foam_intensity) = (
+            if scene.time.is_finite() {
+                scene.time.rem_euclid(1000.0)
+            } else {
+                0.0
+            },
+            if surface.caustics.is_finite() {
+                surface.caustics.max(0.0)
+            } else {
+                0.0
+            },
+            if surface.shoreline_foam.is_finite() {
+                surface.shoreline_foam.max(0.0)
+            } else {
+                0.0
+            },
+        );
+        #[cfg(not(feature = "water-caustics"))]
+        let (caustics_time, caustics_intensity, foam_intensity) = (0.0, 0.0, 0.0);
         Self {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -155,7 +175,7 @@ impl WaterUniforms {
             layers: [layer(0), layer(1)],
             shallow_clarity: rgb(surface.shallow_color, 1.0 / surface.clarity.max(1e-3)),
             deep_shore: rgb(surface.deep_color, surface.shore_softness.max(0.0)),
-            body_light: rgb(body_light.to_array(), 0.0),
+            body_light: rgb(body_light.to_array(), caustics_time),
             sun_dir_f0: [
                 sun.direction.x,
                 sun.direction.y,
@@ -163,8 +183,8 @@ impl WaterUniforms {
                 surface.reflectivity.clamp(0.0, 1.0),
             ],
             sun_flags: rgb(sun_radiance.to_array(), flags as f32),
-            env: [env_intensity, yaw.cos(), yaw.sin(), 0.0],
-            background: rgb(scene.background, 0.0),
+            env: [env_intensity, yaw.cos(), yaw.sin(), caustics_intensity],
+            background: rgb(scene.background, foam_intensity),
         }
     }
 }

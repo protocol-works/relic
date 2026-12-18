@@ -105,6 +105,10 @@ impl Renderer {
             lights: lights_buf,
             shadow_atlas_size: self.shadow_atlas.size() as f32,
             hdr_output: self.hdr_output,
+            #[cfg(feature = "foliage-wind")]
+            wind: scene.wind,
+            #[cfg(feature = "foliage-wind")]
+            wind_time: scene.time,
             ..SceneLighting::default()
         };
         if let Some(cfg) = scene.environment() {

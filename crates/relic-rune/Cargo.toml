@@ -17,6 +17,8 @@ compute = ["relic/compute"]
 postfx-extended = ["relic/postfx-extended"]
 postfx-cinematic = ["relic/postfx-cinematic"]
 wide-lines = ["relic/wide-lines"]
+foliage-wind = ["relic/foliage-wind"]
+water-caustics = ["relic/water-caustics"]
 tooling = ["rune/tooling"]
 
 [dependencies]
