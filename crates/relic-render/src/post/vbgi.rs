@@ -1,28 +1,32 @@
 //! Visibility-Bitmask Screen-Space Indirect Lighting (VBGI — Therrien, Lévesque, Gilet 2023,
 //! arXiv:2301.11376) stage for [`super::EffectComposer`]:
 //!
-//! 1. View-space normal reconstruction prepass (`Rgba8Unorm`),
-//! 2. 32-bit visibility-bitmask raymarch (`Rgba16Float` `rgb = 1-bounce GI`, `a = thin-geometry AO`)
+//! 1. View-space normal + mip-0 linear view-Z MRT prepass (`Rgba16Float` + `R32Float`),
+//! 2. Fused half-AO-resolution MRT pass (`depth_pyr` mip 1 `R32Float` + firefly-clamped HDR GI
+//!    radiance `Rgba16Float` + compact emitter normal `Rgba8Unorm`) and mips `2..4` of `depth_pyr`,
+//! 3. 32-bit visibility-bitmask raymarch (`Rgba16Float` `rgb = 1-bounce GI`, `a = thin-geometry AO`)
 //!    with 4-octant popcount bent-normal alignment,
-//! 3. Separable 2-pass (`7 + 7`-tap) depth- and normal-aware cross-bilateral denoiser.
+//! 4. Separable 2-pass (`7 + 7`-tap) depth- and normal-aware cross-bilateral denoiser.
 //!
 //! Requires only [`wgpu::Features::empty()`] and [`wgpu::Limits::downlevel_defaults()`], runs at
-//! native or half resolution ([`super::SsaoConfig::half_res`]), and allocates zero per-frame GPU
-//! resources.
+//! native, half, or quarter resolution, and allocates zero per-frame GPU resources.
 
 use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 
 use super::shaders::{
-    FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL, VBGI_GI_FORMAT, VBGI_NORM_FORMAT,
-    VBGI_NORMALS_BODY_WGSL, vbgi_blur_wgsl, vbgi_raymarch_wgsl, vbgi_temporal_wgsl,
+    FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL, SSAO_DEPTH_PYR_FORMAT,
+    VBGI_DEPTH_DOWN_BODY_WGSL, VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORM_HALF_FORMAT,
+    VBGI_NORMALS_BODY_WGSL, vbgi_blur_wgsl, vbgi_mip1_gi_wgsl, vbgi_raymarch_wgsl,
+    vbgi_temporal_wgsl,
 };
 use super::stage::{
-    buffer_entry, depth_entry, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    buffer_entry, depth_entry, fullscreen_pass, sampler_bind, sampler_entry, uniform_buffer,
+    view_entry,
 };
 use super::taa::is_camera_cut;
 use super::{EffectComposer, create_2d_attachment, create_fullscreen_pipeline};
-use crate::context::uniform_entry;
+use crate::context::{color_target, uniform_entry};
 use crate::texture::sampled_texture_entry;
 
 /// Bytes per VBGI texel: `Rgba16Float` view-space normal + linear view-space depth (`8` B),
@@ -33,6 +37,39 @@ pub(super) const VBGI_BYTES_PER_TEXEL: u64 = 24;
 /// Additional bytes per VBGI texel when temporal accumulation is enabled: `Rgba16Float` history
 /// GI (`8` B) and `Rgba16Float` history normal + depth metadata (`8` B).
 pub(super) const VBGI_TEMPORAL_EXTRA_BYTES_PER_TEXEL: u64 = 16;
+
+/// Maximum mip count of VBGI's `R32Float` linear view-Z pyramid (`mip 0 = ao_w × ao_h`).
+const VBGI_MAX_DEPTH_MIPS: u32 = 4;
+
+/// Total mip count (`1..=4`) of VBGI's `(ao_w, ao_h)` `R32Float` linear view-Z pyramid and
+/// dimensions `(gi_w, gi_h)` of its half-AO-resolution GI radiance and emitter-normal mips
+/// (`gi_w = (ao_w >> 1).max(1)` so `gi_w × gi_h` matches `depth_pyr` mip 1 identically).
+#[inline]
+pub(super) fn vbgi_aux_dims(ao_w: u32, ao_h: u32) -> (u32, u32, u32) {
+    let w0 = ao_w.max(1);
+    let h0 = ao_h.max(1);
+    let mips = (1 + w0.max(h0).ilog2()).min(VBGI_MAX_DEPTH_MIPS);
+    let gi_w = (w0 >> 1).max(1);
+    let gi_h = (h0 >> 1).max(1);
+    (mips, gi_w, gi_h)
+}
+
+/// Exact GPU byte footprint of VBGI's `R32Float` linear view-Z pyramid, half-AO-resolution
+/// `Rgba16Float` prefiltered GI radiance texture (`8` B/px), and `Rgba8Unorm` compact emitter-normal
+/// mip (`4` B/px) paired with `(ao_w, ao_h)`.
+#[inline]
+pub(super) fn vbgi_aux_bytes(ao_w: u32, ao_h: u32) -> u64 {
+    let w0 = ao_w.max(1);
+    let h0 = ao_h.max(1);
+    let (mips, gi_w, gi_h) = vbgi_aux_dims(w0, h0);
+    let mut bytes = u64::from(gi_w) * u64::from(gi_h) * (8 + 4);
+    for level in 0..mips {
+        let mw = (w0 >> level).max(1);
+        let mh = (h0 >> level).max(1);
+        bytes += u64::from(mw) * u64::from(mh) * 4;
+    }
+    bytes
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -47,10 +84,10 @@ pub(super) struct VbgiUniforms {
     pub(super) params: [f32; 4],
     /// `[gi_intensity, gi_thickness, ao_w, ao_h]`.
     pub(super) params2: [f32; 4],
-    /// `[frame_index_f, reset_flag, blend_alpha, 0.0]`.
+    /// `[frame_index_f, reset_flag, blend_alpha, max_pyr_mip_f]`.
     pub(super) temporal: [f32; 4],
-    /// `[prev_inv_proj[2].z, prev_inv_proj[3].z, prev_inv_proj[2].w, prev_inv_proj[3].w]`.
-    pub(super) prev_depth_proj: [f32; 4],
+    /// `[1.0 / ao_w, 1.0 / ao_h, 1.0 / gi_w, 1.0 / gi_h]`.
+    pub(super) inv_dims: [f32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<VbgiUniforms>() == 336);
@@ -59,10 +96,14 @@ const _: () = assert!(std::mem::size_of::<VbgiUniforms>().is_multiple_of(16));
 #[derive(Debug)]
 pub(super) struct VbgiPipelines {
     pub(super) normals_bgl: wgpu::BindGroupLayout,
+    pub(super) mip1_gi_bgl: wgpu::BindGroupLayout,
+    pub(super) depth_down_bgl: wgpu::BindGroupLayout,
     pub(super) raymarch_bgl: wgpu::BindGroupLayout,
     pub(super) blur_bgl: wgpu::BindGroupLayout,
     pub(super) temporal_bgl: wgpu::BindGroupLayout,
     pub(super) normals_pipeline: wgpu::RenderPipeline,
+    pub(super) mip1_gi_pipeline: wgpu::RenderPipeline,
+    pub(super) depth_down_pipeline: wgpu::RenderPipeline,
     pub(super) raymarch_pipeline: wgpu::RenderPipeline,
     pub(super) blur_h_pipeline: wgpu::RenderPipeline,
     pub(super) blur_v_pipeline: wgpu::RenderPipeline,
@@ -77,19 +118,23 @@ impl VbgiPipelines {
             SSAO_DEPTH_1X_DECL
         };
         let normals_src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{VBGI_NORMALS_BODY_WGSL}");
-        let raymarch_src = format!(
-            "{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{}",
-            vbgi_raymarch_wgsl()
-        );
+        let mip1_gi_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_mip1_gi_wgsl());
+        let depth_down_src = format!("{FULLSCREEN_VS_WGSL}\n{VBGI_DEPTH_DOWN_BODY_WGSL}");
+        let raymarch_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_raymarch_wgsl());
         let blur_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_blur_wgsl());
-        let temporal_src = format!(
-            "{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{}",
-            vbgi_temporal_wgsl()
-        );
+        let temporal_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_temporal_wgsl());
 
         let normals_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-vbgi-normals-shader"),
             source: wgpu::ShaderSource::Wgsl(normals_src.into()),
+        });
+        let mip1_gi_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-vbgi-mip1-gi-shader"),
+            source: wgpu::ShaderSource::Wgsl(mip1_gi_src.into()),
+        });
+        let depth_down_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-vbgi-depth-down-shader"),
+            source: wgpu::ShaderSource::Wgsl(depth_down_src.into()),
         });
         let raymarch_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-vbgi-raymarch-shader"),
@@ -104,6 +149,17 @@ impl VbgiPipelines {
             source: wgpu::ShaderSource::Wgsl(temporal_src.into()),
         });
 
+        let unfilterable_float_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+
         let normals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-vbgi-normals-bgl"),
             entries: &[
@@ -111,14 +167,29 @@ impl VbgiPipelines {
                 depth_entry(1, multisampled),
             ],
         });
+        let mip1_gi_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-vbgi-mip1-gi-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                unfilterable_float_entry(1),
+                sampled_texture_entry(2),
+                sampled_texture_entry(3),
+                sampler_entry(4),
+            ],
+        });
+        let depth_down_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-vbgi-depth-down-bgl"),
+            entries: &[unfilterable_float_entry(0)],
+        });
         let raymarch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-vbgi-raymarch-bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                depth_entry(1, multisampled),
+                unfilterable_float_entry(1),
                 sampled_texture_entry(2),
                 sampled_texture_entry(3),
                 sampler_entry(4),
+                sampled_texture_entry(5),
             ],
         });
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -133,7 +204,7 @@ impl VbgiPipelines {
             label: Some("relic-vbgi-temporal-bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                depth_entry(1, multisampled),
+                unfilterable_float_entry(1),
                 sampled_texture_entry(2),
                 sampled_texture_entry(3),
                 sampled_texture_entry(4),
@@ -145,6 +216,16 @@ impl VbgiPipelines {
         let normals_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-vbgi-normals-pl"),
             bind_group_layouts: &[Some(&normals_bgl)],
+            immediate_size: 0,
+        });
+        let mip1_gi_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-vbgi-mip1-gi-pl"),
+            bind_group_layouts: &[Some(&mip1_gi_bgl)],
+            immediate_size: 0,
+        });
+        let depth_down_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-vbgi-depth-down-pl"),
+            bind_group_layouts: &[Some(&depth_down_bgl)],
             immediate_size: 0,
         });
         let raymarch_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -163,13 +244,72 @@ impl VbgiPipelines {
             immediate_size: 0,
         });
 
-        let normals_pipeline = create_fullscreen_pipeline(
+        let normals_targets = [
+            color_target(VBGI_NORM_FORMAT, None)[0].clone(),
+            color_target(SSAO_DEPTH_PYR_FORMAT, None)[0].clone(),
+        ];
+        let normals_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-vbgi-normals-pipeline"),
+            layout: Some(&normals_pl),
+            vertex: wgpu::VertexState {
+                module: &normals_shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &normals_shader,
+                entry_point: Some("fs_vbgi_normals"),
+                compilation_options: Default::default(),
+                targets: &normals_targets,
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mip1_gi_targets = [
+            color_target(SSAO_DEPTH_PYR_FORMAT, None)[0].clone(),
+            color_target(VBGI_GI_FORMAT, None)[0].clone(),
+            color_target(VBGI_NORM_HALF_FORMAT, None)[0].clone(),
+        ];
+        let mip1_gi_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-vbgi-mip1-gi-pipeline"),
+            layout: Some(&mip1_gi_pl),
+            vertex: wgpu::VertexState {
+                module: &mip1_gi_shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mip1_gi_shader,
+                entry_point: Some("fs_vbgi_mip1_gi"),
+                compilation_options: Default::default(),
+                targets: &mip1_gi_targets,
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let depth_down_pipeline = create_fullscreen_pipeline(
             device,
-            "relic-vbgi-normals-pipeline",
-            &normals_pl,
-            &normals_shader,
-            "fs_vbgi_normals",
-            VBGI_NORM_FORMAT,
+            "relic-vbgi-depth-down-pipeline",
+            &depth_down_pl,
+            &depth_down_shader,
+            "fs_vbgi_depth_down",
+            SSAO_DEPTH_PYR_FORMAT,
             None,
         );
         let raymarch_pipeline = create_fullscreen_pipeline(
@@ -211,10 +351,14 @@ impl VbgiPipelines {
 
         Self {
             normals_bgl,
+            mip1_gi_bgl,
+            depth_down_bgl,
             raymarch_bgl,
             blur_bgl,
             temporal_bgl,
             normals_pipeline,
+            mip1_gi_pipeline,
+            depth_down_pipeline,
             raymarch_pipeline,
             blur_h_pipeline,
             blur_v_pipeline,
@@ -267,10 +411,21 @@ pub(super) struct VbgiTemporalState {
 pub(super) struct VbgiAttachments {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) gi_width: u32,
+    pub(super) gi_height: u32,
     pub(super) res_divisor: u32,
+    pub(super) pyr_mips: u32,
     pub(super) ubo: wgpu::Buffer,
     pub(super) norm_tex: wgpu::Texture,
     pub(super) norm_view: wgpu::TextureView,
+    pub(super) _depth_pyr_tex: wgpu::Texture,
+    pub(super) depth_pyr_mip_views: Vec<wgpu::TextureView>,
+    pub(super) mip1_gi_bg: wgpu::BindGroup,
+    pub(super) depth_down_bgs: Vec<wgpu::BindGroup>,
+    pub(super) _gi_rad_tex: wgpu::Texture,
+    pub(super) gi_rad_view: wgpu::TextureView,
+    pub(super) _norm_half_tex: wgpu::Texture,
+    pub(super) norm_half_view: wgpu::TextureView,
     pub(super) gi_tex: wgpu::Texture,
     pub(super) gi_view: wgpu::TextureView,
     pub(super) _temp_tex: wgpu::Texture,
@@ -305,7 +460,6 @@ impl EffectComposer {
         {
             return;
         }
-        // Release classic SSAO attachments when switching to VBGI so only one set is resident.
         self.attachments.ssao = None;
 
         let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
@@ -313,6 +467,7 @@ impl EffectComposer {
             w.div_ceil(res_divisor).max(1),
             h.div_ceil(res_divisor).max(1),
         );
+        let (pyr_mips, gi_w, gi_h) = vbgi_aux_dims(ao_w, ao_h);
         let hdr_depth = self
             .hdr_target
             .depth_view()
@@ -333,6 +488,44 @@ impl EffectComposer {
             VBGI_NORM_FORMAT,
             copy_src,
         );
+        let depth_pyr_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-vbgi-depth-pyr"),
+            size: wgpu::Extent3d {
+                width: ao_w,
+                height: ao_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: pyr_mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SSAO_DEPTH_PYR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_pyr_full_view = depth_pyr_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-vbgi-depth-pyr-full"),
+            ..Default::default()
+        });
+        let depth_pyr_mip_views: Vec<wgpu::TextureView> = (0..pyr_mips)
+            .map(|level| {
+                depth_pyr_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("relic-vbgi-depth-pyr-mip"),
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        let (gi_rad_tex, gi_rad_view) =
+            create_2d_attachment(device, "relic-vbgi-gi-rad", gi_w, gi_h, VBGI_GI_FORMAT);
+        let (norm_half_tex, norm_half_view) = create_2d_attachment(
+            device,
+            "relic-vbgi-norm-half",
+            gi_w,
+            gi_h,
+            VBGI_NORM_HALF_FORMAT,
+        );
         let (gi_tex, gi_view) = create_vbgi_attachment(
             device,
             "relic-vbgi-gi",
@@ -350,19 +543,39 @@ impl EffectComposer {
             layout: &pipes.normals_bgl,
             entries: &[buffer_entry(0, &ubo), view_entry(1, hdr_depth)],
         });
-        let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-vbgi-raymarch-bg"),
-            layout: &pipes.raymarch_bgl,
+        let mip1_gi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-vbgi-mip1-gi-bg"),
+            layout: &pipes.mip1_gi_bgl,
             entries: &[
                 buffer_entry(0, &ubo),
-                view_entry(1, hdr_depth),
+                view_entry(1, &depth_pyr_mip_views[0]),
                 view_entry(2, &norm_view),
                 view_entry(3, hdr_resolve),
                 sampler_bind(4, &self.linear_sampler),
             ],
         });
-        // When temporal is enabled: raymarch -> temp_view, blur_h(temp_view) -> gi_view,
-        // blur_v(gi_view) -> temp_view, temporal(temp_view) -> gi_view.
+        // Mip 1 is written by `mip1_gi_pipeline`; `depth_down_bgs` builds mips `2..pyr_mips`.
+        let depth_down_bgs: Vec<wgpu::BindGroup> = (1..pyr_mips.saturating_sub(1) as usize)
+            .map(|src_level| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-vbgi-depth-down-bg"),
+                    layout: &pipes.depth_down_bgl,
+                    entries: &[view_entry(0, &depth_pyr_mip_views[src_level])],
+                })
+            })
+            .collect();
+        let raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-vbgi-raymarch-bg"),
+            layout: &pipes.raymarch_bgl,
+            entries: &[
+                buffer_entry(0, &ubo),
+                view_entry(1, &depth_pyr_full_view),
+                view_entry(2, &norm_view),
+                view_entry(3, &gi_rad_view),
+                sampler_bind(4, &self.linear_sampler),
+                view_entry(5, &norm_half_view),
+            ],
+        });
         let (blur_h_src, blur_v_src) = if temporal {
             (&temp_view, &gi_view)
         } else {
@@ -408,7 +621,7 @@ impl EffectComposer {
                 layout: &pipes.temporal_bgl,
                 entries: &[
                     buffer_entry(0, &ubo),
-                    view_entry(1, hdr_depth),
+                    view_entry(1, &depth_pyr_full_view),
                     view_entry(2, &norm_view),
                     view_entry(3, &temp_view),
                     view_entry(4, &history_gi_view),
@@ -430,10 +643,21 @@ impl EffectComposer {
         self.attachments.vbgi = Some(VbgiAttachments {
             width: ao_w,
             height: ao_h,
+            gi_width: gi_w,
+            gi_height: gi_h,
             res_divisor,
+            pyr_mips,
             ubo,
             norm_tex,
             norm_view,
+            _depth_pyr_tex: depth_pyr_tex,
+            depth_pyr_mip_views,
+            mip1_gi_bg,
+            depth_down_bgs,
+            _gi_rad_tex: gi_rad_tex,
+            gi_rad_view,
+            _norm_half_tex: norm_half_tex,
+            norm_half_view,
             gi_tex,
             gi_view,
             _temp_tex: temp_tex,
@@ -462,30 +686,34 @@ impl EffectComposer {
         };
         let proj = camera.proj_matrix();
         let inv_proj = proj.inverse();
-        let (prev_proj, prev_inv_proj, cur_to_prev_view, frame_f, reset) =
-            if let Some(t) = &mut vbgi_att.temporal {
-                let reset = t
-                    .prev_camera
-                    .as_ref()
-                    .is_none_or(|prev| is_camera_cut(prev, camera));
-                let (pp, pip, c2p) = if let Some(prev) = t.prev_camera.as_ref().filter(|_| !reset) {
-                    let pp = prev.proj_matrix();
-                    let pip = pp.inverse();
-                    let cur_v = camera.view_matrix().as_dmat4();
-                    let prev_v = prev.view_matrix().as_dmat4();
-                    (pp, pip, (prev_v * cur_v.inverse()).as_mat4())
-                } else {
-                    (proj, inv_proj, glam::Mat4::IDENTITY)
-                };
-                let frame_f = (t.frame_index & 63) as f32;
-                t.frame_index = t.frame_index.wrapping_add(1);
-                t.prev_camera = Some(*camera);
-                (pp, pip, c2p, frame_f, reset)
+        let (prev_proj, cur_to_prev_view, frame_f, reset) = if let Some(t) = &mut vbgi_att.temporal
+        {
+            let reset = t
+                .prev_camera
+                .as_ref()
+                .is_none_or(|prev| is_camera_cut(prev, camera));
+            let (pp, c2p) = if let Some(prev) = t.prev_camera.as_ref().filter(|_| !reset) {
+                let pp = prev.proj_matrix();
+                let cur_v = camera.view_matrix().as_dmat4();
+                let prev_v = prev.view_matrix().as_dmat4();
+                (pp, (prev_v * cur_v.inverse()).as_mat4())
             } else {
-                (proj, inv_proj, glam::Mat4::IDENTITY, 0.0, true)
+                (proj, glam::Mat4::IDENTITY)
             };
+            let frame_f = (t.frame_index & 63) as f32;
+            t.frame_index = t.frame_index.wrapping_add(1);
+            t.prev_camera = Some(*camera);
+            (pp, c2p, frame_f, reset)
+        } else {
+            (proj, glam::Mat4::IDENTITY, 0.0, true)
+        };
 
         let ssao = &self.config.ssao;
+        let gi_intensity = ssao.gi_intensity.max(0.0);
+        let ao_w_f = vbgi_att.width.max(1) as f32;
+        let ao_h_f = vbgi_att.height.max(1) as f32;
+        let gi_w_f = vbgi_att.gi_width.max(1) as f32;
+        let gi_h_f = vbgi_att.gi_height.max(1) as f32;
         let vbgi_u = VbgiUniforms {
             proj: proj.to_cols_array_2d(),
             inv_proj: inv_proj.to_cols_array_2d(),
@@ -498,19 +726,14 @@ impl EffectComposer {
                 ssao.intensity.max(0.0),
                 vbgi_att.res_divisor as f32,
             ],
-            params2: [
-                ssao.gi_intensity.max(0.0),
-                ssao.gi_thickness.max(0.005),
-                vbgi_att.width as f32,
-                vbgi_att.height as f32,
+            params2: [gi_intensity, ssao.gi_thickness.max(0.005), ao_w_f, ao_h_f],
+            temporal: [
+                frame_f,
+                if reset { 1.0 } else { 0.0 },
+                0.15,
+                vbgi_att.pyr_mips.saturating_sub(1) as f32,
             ],
-            temporal: [frame_f, if reset { 1.0 } else { 0.0 }, 0.15, 0.0],
-            prev_depth_proj: [
-                prev_inv_proj.z_axis.z,
-                prev_inv_proj.w_axis.z,
-                prev_inv_proj.z_axis.w,
-                prev_inv_proj.w_axis.w,
-            ],
+            inv_dims: [1.0 / ao_w_f, 1.0 / ao_h_f, 1.0 / gi_w_f, 1.0 / gi_h_f],
         };
         crate::upload::write_buffer_maybe_belt(
             queue,
@@ -533,38 +756,117 @@ impl EffectComposer {
             b: 0.0,
             a: 1.0,
         };
+
+        // Pass 1: MRT view-space normal (`norm_view`) + exact `f32` linear `view_z` (`depth_pyr` mip 0).
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-vbgi-normals-pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &vbgi_att.norm_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &vbgi_att.depth_pyr_mip_views[0],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timestamps("vbgi"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipes.normals_pipeline);
+            pass.set_bind_group(0, &vbgi_att.normals_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // Pass 2: Fused half-AO MRT (`depth_pyr` mip 1 + firefly-clamped `gi_rad` + `norm_half`),
+        // followed by mips `2..pyr_mips` of `depth_pyr`.
+        if vbgi_att.pyr_mips >= 2 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-vbgi-mip1-gi-pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &vbgi_att.depth_pyr_mip_views[1],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &vbgi_att.gi_rad_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &vbgi_att.norm_half_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timestamps("vbgi"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipes.mip1_gi_pipeline);
+            pass.set_bind_group(0, &vbgi_att.mip1_gi_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        for (idx, bg) in vbgi_att.depth_down_bgs.iter().enumerate() {
+            fullscreen_pass(
+                encoder,
+                "relic-vbgi-depth-down-pass",
+                &vbgi_att.depth_pyr_mip_views[idx + 2],
+                &pipes.depth_down_pipeline,
+                bg,
+                self.timestamps("vbgi"),
+            );
+        }
+
         let temporal_on = vbgi_att.temporal.is_some();
         let (ray_dst, blur_h_dst, blur_v_dst) = if temporal_on {
             (&vbgi_att.temp_view, &vbgi_att.gi_view, &vbgi_att.temp_view)
         } else {
             (&vbgi_att.gi_view, &vbgi_att.temp_view, &vbgi_att.gi_view)
         };
-        for (label, view, clear, pipeline, bg) in [
-            (
-                "relic-vbgi-normals-pass",
-                &vbgi_att.norm_view,
-                wgpu::Color::TRANSPARENT,
-                &pipes.normals_pipeline,
-                &vbgi_att.normals_bg,
-            ),
+        for (label, view, pipeline, bg) in [
             (
                 "relic-vbgi-raymarch-pass",
                 ray_dst,
-                clear_gi,
                 &pipes.raymarch_pipeline,
                 &vbgi_att.raymarch_bg,
             ),
             (
                 "relic-vbgi-blur-h-pass",
                 blur_h_dst,
-                clear_gi,
                 &pipes.blur_h_pipeline,
                 &vbgi_att.blur_h_bg,
             ),
             (
                 "relic-vbgi-blur-v-pass",
                 blur_v_dst,
-                clear_gi,
                 &pipes.blur_v_pipeline,
                 &vbgi_att.blur_v_bg,
             ),
@@ -576,7 +878,7 @@ impl EffectComposer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(clear_gi),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -695,16 +997,12 @@ mod tests {
 
     #[test]
     fn thin_thickness_occludes_far_fewer_bits_than_thick_occluder_and_allows_bounce_behind() {
-        // Receiver at origin facing camera (+Y = proj_n, +X = S_tangent); view_dir = +Y.
-        // Thin railing at (dx = 0.35, dy = 0.90) in front of receiver.
         let (dx_f, dy_f) = (0.35_f32, 0.90_f32);
         let u_f = hemisphere_u(dx_f, dy_f, true);
 
-        // Thin `gi_thickness = 0.25` keeps back of railing at `dy_b = 0.65` above receiver plane.
         let u_b_thin = hemisphere_u(dx_f, dy_f - 0.25, true);
         let mask_thin = u_sector_bitmask(u_b_thin.min(u_f), u_b_thin.max(u_f));
 
-        // Thick `gi_thickness = 2.0` extends below receiver horizon (`dy_b = -1.10 <= 0 -> u = 0`).
         let u_b_thick = hemisphere_u(dx_f, dy_f - 2.0, true);
         let mask_thick = u_sector_bitmask(u_b_thick.min(u_f), u_b_thick.max(u_f));
 
@@ -715,7 +1013,6 @@ mod tests {
             mask_thick.count_ones()
         );
 
-        // A lit wall behind the thin railing (`u in [0.0, 0.20]`) remains unoccluded (`new_bits > 0`).
         let wall_behind = u_sector_bitmask(0.0, 0.20);
         assert!(
             (wall_behind & !mask_thin).count_ones() >= 5,
@@ -733,14 +1030,12 @@ mod tests {
         let open = bent_normal_2d(0);
         assert!(open[0].abs() < 1e-6 && open[1] > 0.75);
 
-        // Occlude the `-S_tangent` half (bits 16..31): bent normal must tilt toward `+S_tangent`.
         let blocked_neg = bent_normal_2d(0xffff_0000);
         assert!(
             blocked_neg[0] > 0.20 && blocked_neg[1] > 0.30,
             "bent normal must tilt away from -S_tangent wall: {blocked_neg:?}"
         );
 
-        // Occlude the `+S_tangent` half (bits 0..15): bent normal must tilt toward `-S_tangent`.
         let blocked_pos = bent_normal_2d(0x0000_ffff);
         assert!(
             blocked_pos[0] < -0.20 && (blocked_pos[0] + blocked_neg[0]).abs() < 1e-6,
@@ -750,9 +1045,6 @@ mod tests {
 
     #[test]
     fn bitmask_gi_integrator_bounces_red_wall_onto_neutral_floor_and_shadows_hidden_emitters() {
-        // Slice along `+Z` (`S_tangent = +X` toward wall at `x = +0.5`, `proj_n = +Y` floor normal).
-        // Step 1: bright red wall (`[2.0, 0.04, 0.04]`) spanning `dx = 0.5`, `dy = 0.0..0.9`.
-        // Step 2: bright blue wall (`[0.02, 0.1, 3.0]`) hidden directly behind the red wall.
         let mut gi_bitmask = 0_u32;
         let mut gi_rgb = [0.0_f32; 3];
 
@@ -771,8 +1063,6 @@ mod tests {
             gi_bitmask |= mask;
         }
 
-        // Red wall occupies 8/32 = 0.25 of the projected hemisphere (`0.25 * [2.0, 0.04, 0.04] =
-        // [0.50, 0.01, 0.01]`), and completely shadows the hidden blue wall (`0` blue leakage!).
         assert!(
             (gi_rgb[0] - 0.50).abs() < 1e-5
                 && (gi_rgb[1] - 0.01).abs() < 1e-5

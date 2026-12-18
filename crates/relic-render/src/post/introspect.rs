@@ -79,7 +79,8 @@ impl EffectComposer {
                 } else {
                     0
                 };
-            total += u64::from(v.width) * u64::from(v.height) * bpt;
+            total += u64::from(v.width) * u64::from(v.height) * bpt
+                + super::vbgi::vbgi_aux_bytes(v.width, v.height);
         }
         if let Some(b) = &self.attachments.bloom {
             for m in &b.bloom_mips {

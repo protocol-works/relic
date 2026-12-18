@@ -89,6 +89,7 @@ pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, 
 pub(crate) use taa_velocity::TaaPrevInstance;
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
+use bloom::{BloomAttachments, BloomPassUniforms};
 use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{BLOOM_WGSL, CompositeKey, FXAA_WGSL};
@@ -111,36 +112,9 @@ fn sanitize_samples(samples: u32) -> u32 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct BloomPassUniforms {
-    /// `[src_inv_w, src_inv_h, threshold, knee]`.
-    texel_threshold: [f32; 4],
-    /// `[tent_radius, upsample_weight, 0.0, 0.0]`.
-    params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct FxaaUniforms {
     /// `[1.0 / width, 1.0 / height, width, height]`.
     texel_size: [f32; 4],
-}
-
-#[derive(Debug)]
-struct BloomMip {
-    width: u32,
-    height: u32,
-    _texture: wgpu::Texture,
-    view: wgpu::TextureView,
-}
-
-#[derive(Debug)]
-struct BloomAttachments {
-    bloom_mips: Vec<BloomMip>,
-    /// Finest levels of the full pyramid left out because they exceed half the scene's size
-    /// (`post/bloom.rs`); `0` unless TAA upscales.
-    skipped: u32,
-    bloom_down_bgs: Vec<wgpu::BindGroup>,
-    bloom_up_bgs: Vec<wgpu::BindGroup>,
 }
 
 #[derive(Debug)]
@@ -594,88 +568,6 @@ impl EffectComposer {
                 },
             ],
         })
-    }
-
-    fn ensure_bloom_attachments(&mut self, device: &wgpu::Device) {
-        if self.attachments.bloom.is_some() {
-            return;
-        }
-        let scene = (self.hdr_target.width(), self.hdr_target.height());
-        let (levels, skipped) = bloom::bloom_levels(self.scene_color_size(), scene);
-        let hdr_format = self.hdr_format();
-        if skipped > 0 {
-            self.bloom_wide_prefilter_pipeline.get_or_init(|| {
-                bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format)
-            });
-        }
-        let mut bloom_mips = Vec::with_capacity(levels.len());
-        for (level, (mw, mh)) in levels.into_iter().enumerate() {
-            let label = format!("relic-bloom-mip-{level}");
-            let (tex, view) = create_2d_attachment(device, &label, mw, mh, hdr_format);
-            bloom_mips.push(BloomMip {
-                width: mw,
-                height: mh,
-                _texture: tex,
-                view,
-            });
-        }
-
-        let mut bloom_down_bgs = Vec::with_capacity(bloom_mips.len());
-        for level in 0..bloom_mips.len() {
-            let src_view = if level == 0 {
-                self.scene_color_view()
-            } else {
-                &bloom_mips[level - 1].view
-            };
-            bloom_down_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-bloom-down-bg"),
-                layout: &self.bloom_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.bloom_down_ubos[level].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(src_view),
-                    },
-                ],
-            }));
-        }
-
-        let mut bloom_up_bgs = Vec::with_capacity(bloom_mips.len());
-        for (level, mip) in bloom_mips.iter().enumerate() {
-            bloom_up_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-bloom-up-bg"),
-                layout: &self.bloom_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.bloom_up_ubos[level].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&mip.view),
-                    },
-                ],
-            }));
-        }
-
-        self.attachments.bloom = Some(BloomAttachments {
-            bloom_mips,
-            skipped,
-            bloom_down_bgs,
-            bloom_up_bgs,
-        });
-        self.attachments.composite_bg_dirty = true;
     }
 
     fn ensure_fxaa_attachments(&mut self, device: &wgpu::Device) {
@@ -1195,118 +1087,9 @@ impl EffectComposer {
         // Lazy HDR chain: contact shadows, screen-space reflections, depth of field.
         self.encode_hdr_chain(device, queue, encoder, belt.as_deref_mut(), camera);
 
-        // Stage 2: Jimenez 13-tap dual-filter HDR bloom mip pyramid + 9-tap tent additive upsample.
-        if run_bloom && let Some(bloom_att) = &self.attachments.bloom {
-            let mip_count = bloom_att.bloom_mips.len();
-            let threshold = self.config.bloom.threshold.max(0.0);
-            let knee = self.config.bloom.knee.max(1e-4);
-            let tent_radius = self.config.bloom.radius.clamp(0.1, 3.0);
-            let upsample_weight = self.config.bloom.radius.clamp(0.05, 1.5);
-            let skipped = bloom_att.skipped;
-            let (last_upsample_weight, _) = bloom::skipped_level_weights(upsample_weight, skipped);
-            let wide_prefilter = self
-                .bloom_wide_prefilter_pipeline
-                .get()
-                .filter(|_| skipped > 0);
-
-            for level in 0..mip_count {
-                let (src_w, src_h) = if level == 0 {
-                    let (w, h) = self.scene_color_size();
-                    (w as f32, h as f32)
-                } else {
-                    let prev = &bloom_att.bloom_mips[level - 1];
-                    (prev.width as f32, prev.height as f32)
-                };
-                let mut down_u = BloomPassUniforms {
-                    texel_threshold: [1.0 / src_w, 1.0 / src_h, threshold, knee],
-                    params: [tent_radius, 1.0, 0.0, 0.0],
-                };
-                if level == 0 && wide_prefilter.is_some() {
-                    down_u.params[2] = bloom::wide_prefilter_steps(skipped) as f32;
-                }
-                crate::upload::write_buffer_maybe_belt(
-                    queue,
-                    encoder,
-                    belt.as_deref_mut(),
-                    &self.bloom_down_ubos[level],
-                    0,
-                    bytemuck::bytes_of(&down_u),
-                );
-
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-bloom-downsample-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &bloom_att.bloom_mips[level].view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("bloom"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                if level == 0 {
-                    pass.set_pipeline(wide_prefilter.unwrap_or(&self.bloom_prefilter_pipeline));
-                } else {
-                    pass.set_pipeline(&self.bloom_downsample_pipeline);
-                }
-                pass.set_bind_group(0, &bloom_att.bloom_down_bgs[level], &[]);
-                pass.draw(0..3, 0..1);
-            }
-
-            for level in (1..mip_count).rev() {
-                let src_mip = &bloom_att.bloom_mips[level];
-                let up_u = BloomPassUniforms {
-                    texel_threshold: [
-                        1.0 / (src_mip.width as f32),
-                        1.0 / (src_mip.height as f32),
-                        0.0,
-                        0.0,
-                    ],
-                    params: [
-                        tent_radius,
-                        if level == 1 {
-                            last_upsample_weight
-                        } else {
-                            upsample_weight
-                        },
-                        0.0,
-                        0.0,
-                    ],
-                };
-                crate::upload::write_buffer_maybe_belt(
-                    queue,
-                    encoder,
-                    belt.as_deref_mut(),
-                    &self.bloom_up_ubos[level],
-                    0,
-                    bytemuck::bytes_of(&up_u),
-                );
-
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-bloom-upsample-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &bloom_att.bloom_mips[level - 1].view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("bloom"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.bloom_upsample_pipeline);
-                pass.set_bind_group(0, &bloom_att.bloom_up_bgs[level], &[]);
-                pass.draw(0..3, 0..1);
-            }
+        // Stage 2: Dual-Kawase HDR bloom mip pyramid + additive tent upsample (`post/bloom.rs`).
+        if run_bloom {
+            self.encode_bloom(queue, encoder, belt.as_deref_mut());
         }
 
         // Stage 3: HDR + AO + Bloom composite + display Tone Mapping (`None`, `Reinhard`, `Aces`, `AgX`).

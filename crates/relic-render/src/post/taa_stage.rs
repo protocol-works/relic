@@ -48,7 +48,7 @@ struct TaaUniforms {
     /// frame, history weight kept at rest]` (see `fs_taa_upscale`).
     upscale: [f32; 4],
     /// `[read the reactive mask, read last frame's reactive mask, something moved or changed
-    /// this frame, unused]`.
+    /// this frame, camera reprojection active]`.
     flags: [f32; 4],
 }
 
@@ -450,6 +450,7 @@ impl TaaStage {
             (false, true) => TaaChange::Motion,
             (false, false) => TaaChange::None,
         };
+        let camera_reprojects = self.prev_camera.is_some_and(|prev| prev != camera);
         let blend = self.history.advance(samples, change);
         let stamped = std::mem::take(&mut self.stamped);
         self.prev_camera = Some(camera);
@@ -490,7 +491,7 @@ impl TaaStage {
                 if reactive { 1.0 } else { 0.0 },
                 if reactive_last { 1.0 } else { 0.0 },
                 if change == TaaChange::None { 0.0 } else { 1.0 },
-                0.0,
+                if camera_reprojects { 1.0 } else { 0.0 },
             ],
         };
         crate::upload::write_buffer_maybe_belt(
