@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`light-shafts` showcase scene (`examples/scenes/src/feature/light_shafts.rs`, `examples/rune-embed`):**
   - Added live **Stained-glass gobo** (procedural `256 × 256` Gothic cathedral rose window projecting separated ruby, sapphire, emerald, gold, and amethyst beams through the colonnade) and **Room bounds clip** toggles.
 
+### Features — Analytic Snell Water Refraction & Underwater Snell's-Window TIR
+
+- **Analytic Snell's-law water refraction (`crates/relic-render/src/water.rs`, `water/wgsl.rs`, `water/wgsl_caustics.rs`, `depth_copy.rs`):**
+  - Upgraded `WaterSurface` refraction from UV-offset perturbation to physically grounded air-to-water Snell's-law refraction (`refract(-view, normal, 1.0 / 1.333)`) projected through the water column depth with 1-step depth refinement and bilinear-footprint depth/height validation (`SceneDepthCopy` resolves the minimum depth across all MSAA samples so foreground reeds, pillars, and above-water rims never halo or bleed into refracted water).
+- **Underwater viewing & Snell's-window Total Internal Reflection (TIR):**
+  - Enabled double-sided water rendering (`cull_mode: None`) with `@builtin(front_facing)` underwater shading: inside the `48.6°` critical angle (`sin(theta_c) = 1 / 1.333`), rays refract cleanly out into the sky and above-water world (**Snell's window**); outside the critical angle, exact critical-angle Fresnel transitions smoothly into **Total Internal Reflection** reflecting the underwater floor and caustics with Beer-Lambert depth absorption.
+- **`living-water` showcase (`examples/scenes/src/feature/living_water.rs`):**
+  - Added a **Camera** (`Poolside` / `Underwater`) view selector and **Refraction** (`0.0..=1.0`) slider to inspect both above-water analytic mosaic floor refraction and underwater Snell's window + TIR.
+
 ### Fixes — Temporal & Spatial Stability Across Volumetric Clouds, SSAO, VBGI, SSR, Light Shafts & Terrain
 
 - **SSAO & VBGI distant-slope diagonal hatching & bilateral depth scaling (`crates/relic-render/src/post/shaders/{ssao,ssao_f16,vbgi,vbgi_f16,composite}.rs`, `post/contact.rs`):**

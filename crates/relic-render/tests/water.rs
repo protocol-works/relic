@@ -466,3 +466,137 @@ fn mirrored_views_are_capped_per_frame_and_released_with_the_water() {
         "water draws the same after its views were released"
     );
 }
+
+#[test]
+fn analytic_snell_refraction_blocks_foreground_pillar_bleed() {
+    let Some(gpu) = gpu() else { return };
+    let camera = PerspectiveCamera::new(0.85, 1.0, 0.1, 50.0)
+        .look_at(Vec3::new(0.0, 2.2, 4.5), Vec3::new(0.0, -0.3, 0.0))
+        .into_camera();
+
+    let build = |with_water: bool, distortion: f32| {
+        let mut scene = dark_scene().with_ambient_light(AmbientLight::new(0xffffff, 0.2));
+        // Emissive blue submerged floor so refracted water reads clearly blue.
+        scene.add(
+            Mesh::new(
+                BoxGeometry::new(16.0, 0.2, 16.0),
+                StandardMaterial::dielectric_hex(0x0066ff, 1.0)
+                    .with_rim(0.0)
+                    .with_emissive(1.0),
+            )
+            .with_xyz(0.0, -1.6, 0.0),
+        );
+        // Bright red foreground pillar standing strictly above the water surface (y = 0.1..3.1)
+        // in front of the pool center.
+        scene.add(
+            Mesh::new(
+                BoxGeometry::new(0.65, 3.0, 0.65),
+                StandardMaterial::dielectric_hex(0xff0000, 1.0)
+                    .with_rim(0.0)
+                    .with_emissive(1.0),
+            )
+            .with_xyz(0.0, 1.6, 1.4),
+        );
+        if with_water {
+            scene.add_water(
+                Water::new(16.0, 16.0).with_surface(
+                    WaterSurface::lake()
+                        .with_distortion(distortion)
+                        .with_reflectivity(0.0)
+                        .with_clarity(40.0)
+                        .with_shore_softness(0.0)
+                        .with_colors_hex(0xffffff, 0x001028),
+                ),
+            );
+        }
+        scene
+    };
+
+    let dry = Frame::render(&gpu, &build(false, 0.0), &camera);
+    let unrefracted = Frame::render(&gpu, &build(true, 0.0), &camera);
+    let refracted = Frame::render(&gpu, &build(true, 1.0), &camera);
+
+    let is_red_pillar = |c: [f32; 3]| c[0] > 120.0 && c[2] < 60.0;
+    let mut adjacent_water = 0_usize;
+    let mut red_bleed = 0_usize;
+    for y in (SIZE / 3)..(SIZE - 2) {
+        for x in 2..(SIZE - 2) {
+            let dry_c = dry.pixel(x, y);
+            // Skip the pillar itself and its 1px MSAA edge in the opaque render.
+            if dry_c[0] > 15.0 {
+                continue;
+            }
+            // Check water pixels in a 4px band adjacent to the foreground red pillar.
+            let near_pillar = (-4_i32..=4).any(|dx| {
+                (-4_i32..=4).any(|dy| {
+                    let nx = (x as i32 + dx).clamp(0, SIZE as i32 - 1) as u32;
+                    let ny = (y as i32 + dy).clamp(0, SIZE as i32 - 1) as u32;
+                    is_red_pillar(dry.pixel(nx, ny))
+                })
+            });
+            if near_pillar {
+                let c = refracted.pixel(x, y);
+                let base = unrefracted.pixel(x, y);
+                adjacent_water += 1;
+                if c[0] > base[0] + 15.0 {
+                    red_bleed += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        adjacent_water > 20,
+        "test must sample water adjacent to the foreground pillar: {adjacent_water} px"
+    );
+    assert_eq!(
+        red_bleed, 0,
+        "foreground red pillar must never bleed/halo into refracted water ({red_bleed}/{adjacent_water} px)"
+    );
+}
+
+#[test]
+fn underwater_view_renders_snells_window_and_total_internal_reflection() {
+    let Some(gpu) = gpu() else { return };
+    // Submerged camera at y = -1.0 looking upward at the y = 0.0 water sheet.
+    // Top of frame is steep (< 35 deg from vertical, inside 48.6 deg Snell's window);
+    // lower-middle water is grazing (> 58 deg from vertical, outside critical angle -> TIR).
+    let camera = PerspectiveCamera::new(1.1, 1.0, 0.05, 80.0)
+        .look_at(Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, -1.6))
+        .into_camera();
+
+    let mut scene = dark_scene()
+        .with_background(0x38b4ff)
+        .with_ambient_light(AmbientLight::new(0x90d0c8, 0.35))
+        .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 0.95, 0.1), 2.0));
+    scene.add(
+        Mesh::new(
+            BoxGeometry::new(30.0, 0.2, 30.0),
+            StandardMaterial::dielectric_hex(0x0a2e28, 0.9),
+        )
+        .with_xyz(0.0, -2.2, 0.0),
+    );
+    scene.add_water(
+        Water::new(30.0, 30.0).with_surface(
+            still()
+                .with_distortion(1.0)
+                .with_reflectivity(0.02)
+                .with_clarity(5.0)
+                .with_colors_hex(0x4ac8b8, 0x062420),
+        ),
+    );
+
+    let frame = Frame::render(&gpu, &scene, &camera);
+    // Inside Snell's window (top center: steep look-up angle < 48.6 deg).
+    let window_px = frame.pixel(SIZE / 2, SIZE / 6);
+    // Outside critical angle (middle-lower center: grazing look-up angle > 48.6 deg -> TIR).
+    let tir_px = frame.pixel(SIZE / 2, SIZE * 2 / 3);
+
+    assert!(
+        window_px[2] > 120.0,
+        "Snell's window must transmit bright blue sky from underwater: {window_px:?}"
+    );
+    assert!(
+        window_px[2] > tir_px[2] + 35.0,
+        "TIR outside critical angle must be darker/greener than Snell's window: window={window_px:?} tir={tir_px:?}"
+    );
+}
