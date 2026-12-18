@@ -13,6 +13,7 @@ foliage-wind = ["relic-core/foliage-wind"]
 water-caustics = ["relic-core/water-caustics"]
 xr = ["relic-core/xr"]
 volumetric-clouds = ["relic-core/volumetric-clouds"]
+audio-reactive = ["relic-core/audio-reactive"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

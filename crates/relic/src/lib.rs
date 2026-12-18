@@ -299,6 +299,8 @@ pub mod prelude {
     pub use relic_core::WindConfig;
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
     pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
+    #[cfg(feature = "audio-reactive")]
+    pub use relic_core::{AUDIO_FFT_SIZE, AUDIO_SPECTRUM_BINS, AudioSpectrum};
     pub use relic_core::{
         Aabb, AabbHit, ActionId, AmbientCube, AmbientLight, AnchorProjection, AnimationAction,
         AnimationClip, AnimationMixer, ArcLengthTable, AssetError, AtmosphereConfig,
@@ -423,6 +425,8 @@ pub mod prelude {
         EyeTarget, StereoComposer, StereoCompositePass, StereoDisplayMode, StereoOffscreenTargets,
         StereoSwapchainAttachments, StereoTarget,
     };
+    #[cfg(feature = "audio-reactive")]
+    pub use relic_render::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
     #[cfg(feature = "skinned")]
     pub use relic_render::{
         GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,

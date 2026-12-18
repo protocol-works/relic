@@ -8,6 +8,8 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::area_light::RectAreaLight;
 use crate::atmosphere::AtmosphereConfig;
+#[cfg(feature = "audio-reactive")]
+use crate::audio_spectrum::AudioSpectrum;
 use crate::camera::{Camera, Projection, Ray};
 #[cfg(feature = "volumetric-clouds")]
 use crate::clouds::VolumetricCloudConfig;
@@ -125,6 +127,9 @@ pub struct Scene {
     /// Optional procedural volumetric sky cloud layer (`--features volumetric-clouds`).
     #[cfg(feature = "volumetric-clouds")]
     pub volumetric_clouds: Option<VolumetricCloudConfig>,
+    /// Optional 64-bin audio spectrum and energy bands (`--features audio-reactive`).
+    #[cfg(feature = "audio-reactive")]
+    pub audio_spectrum: Option<AudioSpectrum>,
 }
 
 impl Default for Scene {
@@ -178,6 +183,8 @@ impl Scene {
             wind: WindConfig::default(),
             #[cfg(feature = "volumetric-clouds")]
             volumetric_clouds: None,
+            #[cfg(feature = "audio-reactive")]
+            audio_spectrum: None,
         }
     }
 
@@ -1208,47 +1215,6 @@ impl Scene {
         height: f32,
     ) -> Option<RayHit<NodeId>> {
         self.pick(&camera.screen_ray(sx, sy, width, height))
-    }
-
-    /// Replaces the set of selected [`NodeId`]s highlighted by post-processing selection outlines,
-    /// preserving insertion order and deduplicating repeated handles.
-    pub fn set_outlined_nodes(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
-        self.outlined_nodes.clear();
-        for node in nodes {
-            self.add_outlined_node(node);
-        }
-    }
-
-    /// Marks `node` for post-processing selection outline rendering (no-op if already present).
-    pub fn add_outlined_node(&mut self, node: NodeId) {
-        if !self.outlined_nodes.contains(&node) {
-            self.outlined_nodes.push(node);
-        }
-    }
-
-    /// Removes `node` from the selection outline list; returns `true` if it was present.
-    pub fn remove_outlined_node(&mut self, node: NodeId) -> bool {
-        if let Some(pos) = self.outlined_nodes.iter().position(|&n| n == node) {
-            self.outlined_nodes.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Clears all nodes from the selection outline list.
-    pub fn clear_outlined_nodes(&mut self) {
-        self.outlined_nodes.clear();
-    }
-
-    /// Ordered slice of [`NodeId`]s currently marked for selection outline rendering.
-    pub fn outlined_nodes(&self) -> &[NodeId] {
-        &self.outlined_nodes
-    }
-
-    /// Returns `true` if `node` is currently marked for selection outline rendering.
-    pub fn is_outlined(&self, node: NodeId) -> bool {
-        self.outlined_nodes.contains(&node)
     }
 
     /// Projects a 3D `world_point` into a `(width, height)` logical pixel viewport through `camera`,

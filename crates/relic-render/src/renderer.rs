@@ -1491,9 +1491,12 @@ impl Renderer {
                 encoder.as_deref_mut(),
                 queue,
             );
-            self.shader_pass
-                .get_or_insert_with(|| ShaderPass::new(device, formats))
-                .prepare_lit_with(device, &mut uploader, &relic_scene, &calls, frame, &lit);
+            let shader_pass = self
+                .shader_pass
+                .get_or_insert_with(|| ShaderPass::new(device, formats));
+            #[cfg(feature = "audio-reactive")]
+            shader_pass.update_audio_spectrum_with(&mut uploader, scene.audio_spectrum());
+            shader_pass.prepare_lit_with(device, &mut uploader, &relic_scene, &calls, frame, &lit);
         }
 
         // Ribbons.

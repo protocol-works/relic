@@ -397,6 +397,8 @@ struct PreparedDraw {
 pub struct ShaderPass {
     formats: TargetFormats,
     scene_buffer: wgpu::Buffer,
+    #[cfg(feature = "audio-reactive")]
+    audio_spectrum: crate::audio_spectrum::GpuAudioSpectrum,
     scene_bg: wgpu::BindGroup,
     probe_light: ProbeLightGroup,
     model_bgl: wgpu::BindGroupLayout,
@@ -421,10 +423,38 @@ impl ShaderPass {
             contents: bytemuck::bytes_of(&RelicScene::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        #[cfg(feature = "audio-reactive")]
+        let audio_spectrum = crate::audio_spectrum::GpuAudioSpectrum::new(device);
+        #[cfg(not(feature = "audio-reactive"))]
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-shader-pass-scene-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
+        #[cfg(feature = "audio-reactive")]
+        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-shader-pass-scene-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        #[cfg(not(feature = "audio-reactive"))]
         let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-shader-pass-scene-bg"),
             layout: &scene_bgl,
@@ -432,6 +462,29 @@ impl ShaderPass {
                 binding: 0,
                 resource: scene_buffer.as_entire_binding(),
             }],
+        });
+        #[cfg(feature = "audio-reactive")]
+        let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-shader-pass-scene-bg"),
+            layout: &scene_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: audio_spectrum.uniform_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(audio_spectrum.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(audio_spectrum.sampler()),
+                },
+            ],
         });
 
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -468,6 +521,8 @@ impl ShaderPass {
         Self {
             formats,
             scene_buffer,
+            #[cfg(feature = "audio-reactive")]
+            audio_spectrum,
             scene_bg,
             probe_light,
             model_bgl,
@@ -658,10 +713,18 @@ impl ShaderPass {
             let id = self.next_module_id;
             self.next_module_id = self.next_module_id.wrapping_add(1).max(1);
             let full_wgsl = if is_fragment_only {
-                format!(
+                #[cfg(feature = "audio-reactive")]
+                let prelude = format!(
+                    "{SHADER_PRELUDE_WGSL}\n{}\n{}\n{SHADER_PROBE_LIGHT_WGSL}\n{wgsl}",
+                    crate::audio_spectrum::SHADER_AUDIO_WGSL,
+                    probe_light_wgsl(PROBE_GROUP)
+                );
+                #[cfg(not(feature = "audio-reactive"))]
+                let prelude = format!(
                     "{SHADER_PRELUDE_WGSL}\n{}\n{SHADER_PROBE_LIGHT_WGSL}\n{wgsl}",
                     probe_light_wgsl(PROBE_GROUP)
-                )
+                );
+                prelude
             } else {
                 wgsl.to_owned()
             };
@@ -742,6 +805,27 @@ impl ShaderPass {
             },
         );
         cache_key
+    }
+
+    /// Uploads the scene's optional [`relic_core::AudioSpectrum`] into the pass's `64 × 1`
+    /// spectrum texture and uniform buffer when dirty.
+    #[cfg(feature = "audio-reactive")]
+    pub fn update_audio_spectrum(
+        &mut self,
+        queue: &wgpu::Queue,
+        spectrum: Option<&relic_core::AudioSpectrum>,
+    ) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.update_audio_spectrum_with(&mut uploader, spectrum);
+    }
+
+    #[cfg(feature = "audio-reactive")]
+    pub(crate) fn update_audio_spectrum_with(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        spectrum: Option<&relic_core::AudioSpectrum>,
+    ) {
+        self.audio_spectrum.upload_if_dirty(uploader, spectrum);
     }
 
     /// [`Self::prepare_stamped`], then points the pass at the probe volume of `lit` for this

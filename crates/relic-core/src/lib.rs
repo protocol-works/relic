@@ -57,6 +57,8 @@ pub mod animation;
 pub mod area_light;
 pub mod assets;
 pub mod atmosphere;
+#[cfg(feature = "audio-reactive")]
+pub mod audio_spectrum;
 pub mod bake;
 pub mod batched;
 pub mod bvh;
@@ -125,6 +127,8 @@ pub use atmosphere::{
     ATMOSPHERE_MIE_PER_TURBIDITY, ATMOSPHERE_MIE_ZENITH_LENGTH, ATMOSPHERE_RADIANCE_SCALE,
     ATMOSPHERE_RAYLEIGH_ZENITH_LENGTH, ATMOSPHERE_TOTAL_RAYLEIGH, AtmosphereConfig,
 };
+#[cfg(feature = "audio-reactive")]
+pub use audio_spectrum::{AUDIO_FFT_SIZE, AUDIO_SPECTRUM_BINS, AudioSpectrum};
 pub use bake::{
     BakeSettings, LightmapBake, LightmapPlacement, LightmapUnwrap, MAX_BAKE_BOUNCES, UnwrapOptions,
     bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, generate_lightmap_uvs,

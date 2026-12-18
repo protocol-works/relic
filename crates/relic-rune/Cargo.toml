@@ -21,6 +21,7 @@ foliage-wind = ["relic/foliage-wind"]
 water-caustics = ["relic/water-caustics"]
 xr = ["relic/xr"]
 volumetric-clouds = ["relic/volumetric-clouds"]
+audio-reactive = ["relic/audio-reactive"]
 tooling = ["rune/tooling"]
 
 [dependencies]

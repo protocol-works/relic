@@ -53,6 +53,8 @@
 #![warn(clippy::expect_used, clippy::panic)]
 
 mod area_light;
+#[cfg(feature = "audio-reactive")]
+pub mod audio_spectrum;
 pub mod blit;
 #[cfg(feature = "compute")]
 pub mod compute;
@@ -92,6 +94,8 @@ pub mod wide_lines;
 #[cfg(feature = "xr")]
 pub mod xr;
 
+#[cfg(feature = "audio-reactive")]
+pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
 pub use compute::{

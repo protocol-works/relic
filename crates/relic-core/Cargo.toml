@@ -23,6 +23,8 @@ water-caustics = []
 xr = []
 # Opt-in procedural volumetric sky cloud configuration (`VolumetricCloudConfig` on `Scene`).
 volumetric-clouds = []
+# Opt-in CPU audio spectrum analyzer and smoothing (`AudioSpectrum` on `Scene`).
+audio-reactive = []
 
 [dependencies]
 glam.workspace = true

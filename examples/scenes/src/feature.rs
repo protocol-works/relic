@@ -7,6 +7,7 @@
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
 mod area_lights;
+mod audio_pulse;
 mod baked_light;
 mod batching;
 mod camera_rigs;
@@ -37,6 +38,7 @@ use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene, XrStereoViews};
 use crate::perf::CameraPreset;
 
 pub use area_lights::AreaLights;
+pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
@@ -167,6 +169,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SkyClouds::INFO,
         build: || Box::new(SkyClouds::new()),
+    },
+    FeatureEntry {
+        info: AudioPulse::INFO,
+        build: || Box::new(AudioPulse::new()),
     },
 ];
 

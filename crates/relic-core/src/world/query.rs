@@ -11,7 +11,50 @@ use crate::geometry::{Geometry, MeshData};
 use crate::raycast::{Aabb, Collider, ColliderShape, Raycaster, raycast_aabb};
 use crate::scene::{NodeId, SceneGraph};
 
-use super::MeshEntry;
+use super::{MeshEntry, Scene};
+
+impl Scene {
+    /// Replaces the set of selected [`NodeId`]s highlighted by post-processing selection outlines,
+    /// preserving insertion order and deduplicating repeated handles.
+    pub fn set_outlined_nodes(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.outlined_nodes.clear();
+        for node in nodes {
+            self.add_outlined_node(node);
+        }
+    }
+
+    /// Marks `node` for post-processing selection outline rendering (no-op if already present).
+    pub fn add_outlined_node(&mut self, node: NodeId) {
+        if !self.outlined_nodes.contains(&node) {
+            self.outlined_nodes.push(node);
+        }
+    }
+
+    /// Removes `node` from the selection outline list; returns `true` if it was present.
+    pub fn remove_outlined_node(&mut self, node: NodeId) -> bool {
+        if let Some(pos) = self.outlined_nodes.iter().position(|&n| n == node) {
+            self.outlined_nodes.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all nodes from the selection outline list.
+    pub fn clear_outlined_nodes(&mut self) {
+        self.outlined_nodes.clear();
+    }
+
+    /// Ordered slice of [`NodeId`]s currently marked for selection outline rendering.
+    pub fn outlined_nodes(&self) -> &[NodeId] {
+        &self.outlined_nodes
+    }
+
+    /// Returns `true` if `node` is currently marked for selection outline rendering.
+    pub fn is_outlined(&self, node: NodeId) -> bool {
+        self.outlined_nodes.contains(&node)
+    }
+}
 
 /// Result of projecting a 3D world-space anchor into a 2D logical pixel viewport via
 /// [`super::Scene::project_anchor`] or [`super::Scene::project_node_anchor`].
