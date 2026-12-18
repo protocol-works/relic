@@ -24,6 +24,8 @@ use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
 #[cfg(feature = "foliage-wind")]
 use crate::wind::WindConfig;
+#[cfg(feature = "volumetric-clouds")]
+use crate::clouds::VolumetricCloudConfig;
 
 /// Handle to a transform group node in a [`Scene`] (alias for [`NodeId`]).
 pub type Group = NodeId;
@@ -120,6 +122,9 @@ pub struct Scene {
     /// Global wind field for GPU vertex-shader foliage sway (default calm: `strength == 0.0`).
     #[cfg(feature = "foliage-wind")]
     pub wind: WindConfig,
+    /// Optional procedural volumetric sky cloud layer (`--features volumetric-clouds`).
+    #[cfg(feature = "volumetric-clouds")]
+    pub volumetric_clouds: Option<VolumetricCloudConfig>,
 }
 
 impl Default for Scene {
@@ -171,6 +176,8 @@ impl Scene {
             time: 0.0,
             #[cfg(feature = "foliage-wind")]
             wind: WindConfig::default(),
+            #[cfg(feature = "volumetric-clouds")]
+            volumetric_clouds: None,
         }
     }
 
@@ -206,14 +213,6 @@ impl Scene {
     #[must_use]
     pub fn with_fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
-        self
-    }
-
-    /// Configures the global wind field driving GPU vertex-shader foliage sway.
-    #[cfg(feature = "foliage-wind")]
-    #[must_use]
-    pub fn with_wind(mut self, wind: WindConfig) -> Self {
-        self.wind = wind;
         self
     }
 

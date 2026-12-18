@@ -20,6 +20,7 @@ mod neon_crt;
 mod pbr_papers;
 mod primitives;
 mod reflections;
+mod sky_clouds;
 mod splats;
 mod stage;
 mod stereo_xr;
@@ -49,6 +50,7 @@ pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
+pub use sky_clouds::SkyClouds;
 pub use splats::GaussianSplats;
 pub use stereo_xr::StereoXr;
 pub use surface_detail::SurfaceDetail;
@@ -161,6 +163,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: StereoXr::INFO,
         build: || Box::new(StereoXr::new()),
+    },
+    FeatureEntry {
+        info: SkyClouds::INFO,
+        build: || Box::new(SkyClouds::new()),
     },
 ];
 

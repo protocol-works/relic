@@ -12,6 +12,7 @@ wide-lines = ["relic-core/wide-lines"]
 foliage-wind = ["relic-core/foliage-wind"]
 water-caustics = ["relic-core/water-caustics"]
 xr = ["relic-core/xr"]
+volumetric-clouds = ["relic-core/volumetric-clouds"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

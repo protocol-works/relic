@@ -13,6 +13,8 @@ use super::EffectComposer;
 use super::bokeh::BokehStage;
 #[cfg(feature = "postfx-cinematic")]
 use super::cinematic::{CinematicEncodeArgs, CinematicStage};
+#[cfg(feature = "volumetric-clouds")]
+use super::clouds::{CloudStage, VolumetricCloudSources};
 use super::contact::OcclusionStage;
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
@@ -42,6 +44,8 @@ const TAA_BIT: u8 = 1 << 4;
 const FROXEL_BIT: u8 = 1 << 5;
 #[cfg(feature = "compute")]
 const RADIANCE_CASCADES_BIT: u8 = 1 << 6;
+#[cfg(feature = "volumetric-clouds")]
+const CLOUDS_BIT: u8 = 1 << 7;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -61,6 +65,8 @@ pub(super) struct LazyStages {
     pub(super) smaa: Option<Box<SmaaStage>>,
     #[cfg(feature = "postfx-cinematic")]
     pub(super) cinematic: Option<Box<CinematicStage>>,
+    #[cfg(feature = "volumetric-clouds")]
+    pub(super) clouds: Option<Box<CloudStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
@@ -68,6 +74,9 @@ pub(super) struct LazyStages {
     shaft_sources: Option<LightShaftSources>,
     /// Shadow atlas and scene lights for froxel volumetric fog.
     froxel_sources: Option<FroxelFogSources>,
+    /// Sky, sun, and wind parameters for procedural volumetric clouds.
+    #[cfg(feature = "volumetric-clouds")]
+    cloud_sources: Option<VolumetricCloudSources>,
     /// Whether the SSR surface prepass was prepared since the last [`EffectComposer::encode_post`].
     ssr_surface_stamped: bool,
     /// HDR chain stages that ran last frame.
@@ -114,6 +123,10 @@ impl LazyStages {
         if let Some(stage) = &mut self.cinematic {
             stage.release();
         }
+        #[cfg(feature = "volumetric-clouds")]
+        if let Some(stage) = &mut self.clouds {
+            stage.release();
+        }
         if let Some(stage) = &mut self.taa {
             stage.release();
         }
@@ -146,7 +159,11 @@ impl LazyStages {
         let cinematic = self.cinematic.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "postfx-cinematic"))]
         let cinematic = 0;
-        base + extended + froxel + rc + cinematic
+        #[cfg(feature = "volumetric-clouds")]
+        let clouds = self.clouds.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "volumetric-clouds"))]
+        let clouds = 0;
+        base + extended + froxel + rc + cinematic + clouds
     }
 }
 
@@ -178,6 +195,16 @@ impl EffectComposer {
     /// consumes and drops the sources, so standalone callers should set them each frame.
     pub fn set_froxel_fog_sources(&mut self, sources: Option<FroxelFogSources>) {
         self.lazy.froxel_sources = sources;
+    }
+
+    /// Sets the sky, sun, and config inputs for procedural volumetric sky clouds
+    /// ([`VolumetricCloudSources`]), or `None` to disable clouds for this frame.
+    ///
+    /// [`crate::Renderer`] calls this automatically from [`relic_core::Scene::volumetric_clouds`].
+    /// Standalone callers should set it each frame before [`Self::encode_post`].
+    #[cfg(feature = "volumetric-clouds")]
+    pub fn set_volumetric_clouds(&mut self, sources: Option<VolumetricCloudSources>) {
+        self.lazy.cloud_sources = sources.filter(VolumetricCloudSources::active);
     }
 
     /// Returns `true` when froxel volumetric fog is configured, active, and supported on this
@@ -215,6 +242,10 @@ impl EffectComposer {
         let cin_depth = self.config.cinematic.motion_blur > 0.0;
         #[cfg(not(feature = "postfx-cinematic"))]
         let cin_depth = false;
+        #[cfg(feature = "volumetric-clouds")]
+        let clouds_depth = self.lazy.cloud_sources.is_some();
+        #[cfg(not(feature = "volumetric-clouds"))]
+        let clouds_depth = false;
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
             || self.radiance_cascades_active()
             || self.config.ssr.active()
@@ -223,6 +254,7 @@ impl EffectComposer {
             || self.config.bokeh.active()
             || self.config.taa.enabled
             || cin_depth
+            || clouds_depth
     }
 
     /// Lazily allocates the screen-space reflection surface prepass targets and compiles
@@ -400,7 +432,11 @@ impl EffectComposer {
         let cinematic = self.lazy.cinematic.is_some();
         #[cfg(not(feature = "postfx-cinematic"))]
         let cinematic = false;
-        base || extended || froxel || rc || cinematic
+        #[cfg(feature = "volumetric-clouds")]
+        let clouds = self.lazy.clouds.is_some();
+        #[cfg(not(feature = "volumetric-clouds"))]
+        let clouds = false;
+        base || extended || froxel || rc || cinematic || clouds
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -409,12 +445,17 @@ impl EffectComposer {
         let ssao = cfg.ssao.active();
         let froxel_active = self.froxel_fog_active();
         let rc_active = self.radiance_cascades_active();
+        #[cfg(feature = "volumetric-clouds")]
+        let clouds_active = self.lazy.cloud_sources.is_some();
+        #[cfg(not(feature = "volumetric-clouds"))]
+        let clouds_active = false;
         let hdr_reader = rc_active
             || cfg.ssr.active()
             || cfg.light_shafts.active()
             || froxel_active
             || cfg.bokeh.active()
-            || cfg.taa.enabled;
+            || cfg.taa.enabled
+            || clouds_active;
         let mut chain_freed = false;
         if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
@@ -463,6 +504,13 @@ impl EffectComposer {
         if !cfg.cinematic_active()
             && let Some(stage) = &mut self.lazy.cinematic
         {
+            stage.release();
+        }
+        #[cfg(feature = "volumetric-clouds")]
+        if !clouds_active
+            && let Some(stage) = &mut self.lazy.clouds
+        {
+            chain_freed |= stage.has_attachments();
             stage.release();
         }
         if !cfg.taa.enabled
@@ -514,9 +562,14 @@ impl EffectComposer {
         #[cfg(not(feature = "postfx-extended"))]
         let bokeh = false;
         let taa = cfg.taa.enabled;
+        #[cfg(feature = "volumetric-clouds")]
+        let clouds = self.lazy.cloud_sources.is_some();
+        #[cfg(not(feature = "volumetric-clouds"))]
+        let clouds = false;
         // Ambient occlusion is folded into the HDR color before a stage that reads it, so it is
         // bounced, reflected, defocused and accumulated together with the surfaces it darkens.
-        let occlusion = contact || (run_ssao && (rc || ssr || shafts || froxel || bokeh || taa));
+        let occlusion =
+            contact || (run_ssao && (clouds || rc || ssr || shafts || froxel || bokeh || taa));
         #[cfg(feature = "compute")]
         let froxel_bit = u8::from(froxel) * FROXEL_BIT;
         #[cfg(not(feature = "compute"))]
@@ -525,6 +578,10 @@ impl EffectComposer {
         let rc_bit = u8::from(rc) * RADIANCE_CASCADES_BIT;
         #[cfg(not(feature = "compute"))]
         let rc_bit = 0;
+        #[cfg(feature = "volumetric-clouds")]
+        let clouds_bit = u8::from(clouds) * CLOUDS_BIT;
+        #[cfg(not(feature = "volumetric-clouds"))]
+        let clouds_bit = 0;
         #[cfg(feature = "postfx-extended")]
         let extended_bits = (u8::from(ssr) * SSR_BIT)
             | (u8::from(shafts) * SHAFT_BIT)
@@ -532,12 +589,17 @@ impl EffectComposer {
         #[cfg(not(feature = "postfx-extended"))]
         let extended_bits = 0;
         let mask = (u8::from(occlusion) * OCCLUSION_BIT)
+            | clouds_bit
             | rc_bit
             | extended_bits
             | froxel_bit
             | (u8::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
+            stage.release();
+        }
+        #[cfg(feature = "volumetric-clouds")]
+        if !clouds && let Some(stage) = &mut self.lazy.clouds {
             stage.release();
         }
         #[cfg(feature = "compute")]
@@ -613,6 +675,14 @@ impl EffectComposer {
                 .occlusion
                 .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
                 .prepare(&cx, &color, ao, ao_norm);
+        }
+        #[cfg(feature = "volumetric-clouds")]
+        if clouds {
+            color = self
+                .lazy
+                .clouds
+                .get_or_insert_with(|| Box::new(CloudStage::new(device)))
+                .prepare(&cx, &color);
         }
         #[cfg(feature = "compute")]
         if rc && let Some(rc_cfg) = &cfg.radiance_cascades {
@@ -701,6 +771,8 @@ impl EffectComposer {
         let froxel_sources = self.lazy.froxel_sources.take();
         #[cfg(not(feature = "compute"))]
         let _ = froxel_sources;
+        #[cfg(feature = "volumetric-clouds")]
+        let cloud_sources = self.lazy.cloud_sources.take();
         let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
             return;
         };
@@ -730,6 +802,12 @@ impl EffectComposer {
                 self.lazy.ao_folded,
                 &self.config.ssao,
             );
+        }
+        #[cfg(feature = "volumetric-clouds")]
+        if mask & CLOUDS_BIT != 0
+            && let (Some(stage), Some(sources)) = (&mut self.lazy.clouds, &cloud_sources)
+        {
+            stage.encode(&cx, encoder, belt.as_deref_mut(), sources);
         }
         #[cfg(feature = "compute")]
         if mask & RADIANCE_CASCADES_BIT != 0
@@ -869,6 +947,16 @@ impl EffectComposer {
     pub fn has_cinematic_attachments(&self) -> bool {
         self.lazy
             .cinematic
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` if the opt-in volumetric sky cloud stage has allocated GPU targets
+    /// (`--features volumetric-clouds`).
+    #[cfg(feature = "volumetric-clouds")]
+    pub fn has_volumetric_cloud_attachments(&self) -> bool {
+        self.lazy
+            .clouds
             .as_ref()
             .is_some_and(|s| s.has_attachments())
     }

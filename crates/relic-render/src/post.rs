@@ -31,6 +31,10 @@ mod bokeh;
 mod chain;
 #[cfg(feature = "postfx-cinematic")]
 mod cinematic;
+#[cfg(feature = "volumetric-clouds")]
+mod clouds;
+#[cfg(feature = "volumetric-clouds")]
+mod clouds_wgsl;
 mod composite;
 mod config;
 mod contact;
@@ -64,6 +68,12 @@ mod warm;
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 #[cfg(feature = "postfx-cinematic")]
 pub use cinematic::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+#[cfg(feature = "volumetric-clouds")]
+pub use clouds::VolumetricCloudSources;
+#[cfg(feature = "volumetric-clouds")]
+pub use relic_core::{
+    MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
+};
 pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,

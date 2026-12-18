@@ -21,6 +21,8 @@ foliage-wind = []
 water-caustics = []
 # Stereo & XR feature marker forwarded from `relic-render/xr` and `relic/xr`.
 xr = []
+# Opt-in procedural volumetric sky cloud configuration (`VolumetricCloudConfig` on `Scene`).
+volumetric-clouds = []
 
 [dependencies]
 glam.workspace = true
