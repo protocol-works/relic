@@ -49,7 +49,11 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
                 ));
             }
             let dt = frame.dt();
+            let ui_was_animating = state.ui_is_animating();
             state.step(dt);
+            if ui_was_animating || state.ui_is_animating() {
+                frame.invalidate_ui();
+            }
             // After the step, which may have stepped the automatic preset down.
             if state.quality.settings().apply_to(frame.pool_mut()) {
                 compute.borrow_mut().reset();
