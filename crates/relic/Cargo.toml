@@ -13,7 +13,17 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["physics", "postfx-extended"]
+default = [
+    "physics",
+    "postfx-extended",
+    "water",
+    "decals",
+    "splats",
+    "skinned",
+    "vat",
+    "atmosphere",
+    "reflector",
+]
 # Rigid-body physics, springs, and camera rigs (`relic::physics` / `relic-physics`). Enabled by
 # default; disable with `default-features = false` for non-physics apps (e.g. slim `wasm32` builds).
 physics = ["dep:relic-physics"]
@@ -21,11 +31,29 @@ compute = ["physics", "relic-render/compute"]
 # Extended lazy post-processing stages in `relic-render` (Bokeh DoF, Light Shafts, SSR, SMAA 1×).
 # Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
 postfx-extended = ["relic-render/postfx-extended"]
+# Planar water surfaces (`relic_core::Water`). Enabled by default.
+water = ["relic-render/water"]
+# Screen-space projected decals (`DecalPass`). Enabled by default.
+decals = ["relic-render/decals"]
+# Anisotropic 3D Gaussian splats (`SplatPass`). Enabled by default.
+splats = ["relic-render/splats"]
+# 4-bone GPU skeletal skinning (`SkinnedMeshPass`). Enabled by default.
+skinned = ["relic-render/skinned"]
+# Zero-compute Vertex Animation Textures (`VatMeshPass`). Enabled by default.
+vat = ["relic-render/vat"]
+# Analytical Rayleigh + Mie procedural sky dome and GPU IBL baker. Enabled by default.
+atmosphere = ["relic-render/atmosphere"]
+# Planar mirror surfaces (`ReflectorPass`). Enabled by default.
+reflector = ["relic-render/reflector"]
 # Opt-in GPU screen-space anti-aliased wide emissive polylines (`WideLinePass`, `WideLineSegment`).
 wide-lines = ["relic-core/wide-lines", "relic-render/wide-lines"]
 # Opt-in cinematic post-processing stage (Chromatic Aberration, CRT Scanlines / Phosphor Grid,
 # and Camera Motion Blur via `CinematicPostConfig`).
 postfx-cinematic = ["relic-render/postfx-cinematic"]
+# Opt-in GPU vertex-shader foliage wind animation (`WindConfig`, `StandardMaterial::wind_sway`).
+foliage-wind = ["relic-core/foliage-wind", "relic-render/foliage-wind"]
+# Opt-in underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam on `WaterSurface`.
+water-caustics = ["relic-core/water-caustics", "relic-render/water-caustics"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

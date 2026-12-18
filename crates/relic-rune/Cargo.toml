@@ -14,10 +14,19 @@ categories = ["graphics", "gui", "rendering"]
 [features]
 default = []
 compute = ["relic/compute"]
+postfx-extended = ["relic/postfx-extended"]
+postfx-cinematic = ["relic/postfx-cinematic"]
+wide-lines = ["relic/wide-lines"]
+foliage-wind = ["relic/foliage-wind"]
+water-caustics = ["relic/water-caustics"]
 tooling = ["rune/tooling"]
 
 [dependencies]
-relic = { path = "../relic", version = "0.1.0-dev" }
+# Keep Relic's heavy optional render stages (`postfx-extended`, `postfx-cinematic`, `wide-lines`,
+# `compute`, image codecs) opt-in so downstream apps — especially size-sensitive `wasm32` builds —
+# can choose their own `relic` feature set without Cargo feature unification pulling them all in
+# unconditionally. `physics` is required for `Scene3d`'s damped `SpringCamera` orbit rig.
+relic = { path = "../relic", version = "0.1.0-dev", default-features = false, features = ["physics"] }
 # Keep Rune's optional features (SVG, Hunspell, media/video, image codecs, embedded fonts, etc.)
 # opt-in so downstream apps — especially size-sensitive `wasm32` builds — can choose their own
 # `rune` feature set without Cargo feature unification pulling them all in unconditionally.

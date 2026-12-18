@@ -331,6 +331,7 @@ impl TextureCache {
     }
 
     /// Uploads `texture` as a GPU texture the caller keeps, with its mip chain.
+    #[cfg(feature = "water")]
     pub(super) fn upload(
         &self,
         device: &wgpu::Device,
@@ -389,6 +390,7 @@ impl TextureCache {
     }
 }
 
+#[cfg(feature = "water")]
 fn upload_with_budget(
     mips: &MipGenerator,
     device: &wgpu::Device,

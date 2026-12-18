@@ -148,6 +148,20 @@ impl StandardMaterial {
         self
     }
 
+    /// Sets the per-material GPU vertex-shader foliage wind sway multiplier (`0.0` = rigid,
+    /// `0.0..=8.0`; see [`crate::WindConfig`]).
+    #[cfg(feature = "foliage-wind")]
+    #[inline]
+    #[must_use]
+    pub const fn with_wind_sway(mut self, sway: f32) -> Self {
+        self.wind_sway = if sway.is_finite() {
+            sway.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
     /// Beer–Lambert absorption coefficient `σₐ = -ln(attenuation_color) / attenuation_distance`
     /// per world unit and colour channel, so light that travels a distance `d` through the volume
     /// keeps `exp(-σₐ · d)` of its energy. All zero when the volume does not absorb.

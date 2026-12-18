@@ -244,6 +244,7 @@ impl Renderer {
             let mut uploader =
                 crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
             outline_pipe.upload_camera_with(&mut uploader, camera);
+            #[cfg(feature = "vat")]
             if !self.vat_state.outline_draws.is_empty()
                 && let Some(vat_pass) = &self.vat_pass
             {
@@ -258,11 +259,13 @@ impl Renderer {
                 outline_pipe.draw_instanced(&mut mask_pass, &batch.pass, range.clone());
             }
         }
+        #[cfg(feature = "skinned")]
         if let Some(skinned_pass) = &self.skinned_pass {
             for range in &self.outline_skinned_draws {
                 skinned_pass.draw_outline_mask_range(outline_pipe, &mut mask_pass, range.clone());
             }
         }
+        #[cfg(feature = "vat")]
         if let Some(vat_pass) = &self.vat_pass {
             for d in &self.vat_state.outline_draws {
                 vat_pass.draw_outline_mask(

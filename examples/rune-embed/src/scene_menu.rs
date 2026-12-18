@@ -53,7 +53,7 @@ fn menu_item(scene: SceneKind, active: bool, layout: HudLayout, mac: bool) -> El
         })
         .w_full()
         .px(if compact { 12.0 } else { 8.0 })
-        .py(if compact { 10.0 } else { 4.6 })
+        .py(if compact { 10.0 } else { 3.5 })
         .gap(if compact { 5.0 } else { 10.0 })
         .center_y()
         .radius(8.0)
@@ -111,8 +111,8 @@ fn scene_menu(s: &AppState, layout: HudLayout, mac: bool) -> El {
         HudLayout::Compact => menu.w(COMPACT_MENU_W),
     }
     .px(5.5)
-    .py(7.0)
-    .gap(1.5)
+    .py(6.0)
+    .gap(1.0)
     .radius(15.0)
     .fill(ui_color(0x0a0c10, 0.78))
     .border(1.0, ui_color(0xffe8af, 0.16))

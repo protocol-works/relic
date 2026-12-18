@@ -144,6 +144,10 @@ pub struct StandardMaterial {
     /// texture tiling repetition without lookup textures (default `false`; see
     /// [`Self::with_hex_tiling`]).
     pub hex_tiling: bool,
+    /// Per-material GPU vertex-shader foliage wind sway multiplier (`0.0` = rigid/static,
+    /// default `0.0`; see [`Self::with_wind_sway`]).
+    #[cfg(feature = "foliage-wind")]
+    pub wind_sway: f32,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -215,6 +219,8 @@ impl StandardMaterial {
             glint_strength: 0.0,
             glint_density: 64.0,
             hex_tiling: false,
+            #[cfg(feature = "foliage-wind")]
+            wind_sway: 0.0,
         }
     }
 

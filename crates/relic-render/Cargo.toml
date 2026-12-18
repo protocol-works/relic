@@ -13,13 +13,44 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["postfx-extended"]
+default = [
+    "postfx-extended",
+    "water",
+    "decals",
+    "splats",
+    "skinned",
+    "vat",
+    "atmosphere",
+    "reflector",
+]
 compute = ["dep:relic-physics"]
 # Extended lazy post-processing stages (Depth-of-Field Bokeh, Volumetric Light Shafts,
 # Screen-Space Reflections, and SMAA 1×). Enabled by default; disable with
 # `default-features = false` for slim `wasm32` builds that only need Bloom, Tone Mapping, FXAA,
 # SSAO/VBGI, and Outlines.
 postfx-extended = []
+# Planar water surfaces (`relic_core::Water`), Gerstner ripples, refraction, and reflections.
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+water = []
+# Screen-space projected decals (`DecalPass`, `relic_core::Decal`).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+decals = []
+# Anisotropic 3D Gaussian splats (`SplatPass`, `SplatMesh`, OIT / hybrid sorting).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+splats = []
+# 4-bone GPU skeletal skinning (`SkinnedMeshPass`, `relic_core::SkinnedMesh`).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+skinned = []
+# Zero-compute hardware-instanced Vertex Animation Textures (`VatMeshPass`, `relic_core::VatMesh`).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+vat = []
+# Analytical Rayleigh + Mie procedural sky dome and GPU PMREM/IBL baker (`AtmosphereConfig`).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds (HDRI
+# cubemap skyboxes and IBL remain available).
+atmosphere = []
+# Planar mirror surfaces (`ReflectorPass`, `relic_core::Reflector`).
+# Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
+reflector = []
 # Opt-in GPU screen-space anti-aliased wide emissive polylines (`WideLinePass`, `WideLineSegment`).
 # Default OFF so slim default/WASM builds pay zero code size when unused.
 wide-lines = ["relic-core/wide-lines"]
@@ -27,6 +58,12 @@ wide-lines = ["relic-core/wide-lines"]
 # and Camera Motion Blur via `CinematicPostConfig`). Default OFF so slim default/WASM builds pay
 # zero code size when unused.
 postfx-cinematic = []
+# Opt-in GPU vertex-shader foliage wind animation (trunk sway, leaf flutter, travelling gusts).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+foliage-wind = ["relic-core/foliage-wind"]
+# Opt-in dual-layer underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam
+# in `WaterPass`. Default OFF so slim default/WASM builds pay zero code size when unused.
+water-caustics = ["water", "relic-core/water-caustics"]
 
 [dependencies]
 bytemuck.workspace = true

@@ -589,8 +589,32 @@ pub(crate) fn build_lean_untextured_mesh_wgsl(solid: bool) -> String {
     } else {
         LEAN_DITHER_SHADOW_FADE_WGSL
     };
+    #[cfg(not(feature = "foliage-wind"))]
+    let (header, helpers, vertex) = (LEAN_SCENE_HEADER_WGSL, "", LEAN_UNTEXTURED_VERTEX_WGSL);
+    #[cfg(feature = "foliage-wind")]
+    let (header, helpers, vertex) = {
+        use super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
+        (
+            LEAN_SCENE_HEADER_WGSL.replace(
+                "    shadow_pcss_radii: array<vec4<f32>, 4>,\n};",
+                &format!(
+                    "    shadow_pcss_radii: array<vec4<f32>, 4>,\n{WIND_UNIFORM_FIELDS_WGSL}}};"
+                ),
+            ),
+            WIND_HELPERS_WGSL,
+            LEAN_UNTEXTURED_VERTEX_WGSL
+                .replace(
+                    "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
+                    "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",
+                )
+                .replace(
+                    "    out.mat_params = v.inst_material.xyz;",
+                    "    out.mat_params = vec3<f32>(v.inst_material.x, rw.x, v.inst_material.z);",
+                ),
+        )
+    };
     format!(
-        "{LEAN_SCENE_HEADER_WGSL}\n{LEAN_UNTEXTURED_VERTEX_WGSL}\n{LEAN_BRDF_CORE_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{LEAN_FRAGMENT_MID_WGSL}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{header}\n{helpers}\n{vertex}\n{LEAN_BRDF_CORE_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{LEAN_FRAGMENT_MID_WGSL}{}{LEAN_FRAGMENT_TAIL_WGSL}",
         lit_irradiance_volume_wgsl(),
         LEAN_UNTEXTURED_FRAGMENT_HEAD_WGSL.replace("/*SHADOW_FADE*/", shadow_fade),
         light_prefix_loop_wgsl(LEAN_LIGHT_BODY_WGSL),
@@ -619,8 +643,32 @@ pub(crate) fn build_lean_textured_mesh_wgsl(solid: bool, coverage: bool) -> Stri
             LEAN_CUTOUT_HELPERS_WGSL,
         )
     };
+    #[cfg(not(feature = "foliage-wind"))]
+    let (header, wind_helpers, vertex) = (LEAN_SCENE_HEADER_WGSL, "", LEAN_TEXTURED_VERTEX_WGSL);
+    #[cfg(feature = "foliage-wind")]
+    let (header, wind_helpers, vertex) = {
+        use super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
+        (
+            LEAN_SCENE_HEADER_WGSL.replace(
+                "    shadow_pcss_radii: array<vec4<f32>, 4>,\n};",
+                &format!(
+                    "    shadow_pcss_radii: array<vec4<f32>, 4>,\n{WIND_UNIFORM_FIELDS_WGSL}}};"
+                ),
+            ),
+            WIND_HELPERS_WGSL,
+            LEAN_TEXTURED_VERTEX_WGSL
+                .replace(
+                    "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
+                    "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",
+                )
+                .replace(
+                    "    out.mat_params = v.inst_material;",
+                    "    out.mat_params = vec4<f32>(v.inst_material.x, rw.x, v.inst_material.z, v.inst_material.w);",
+                ),
+        )
+    };
     format!(
-        "{LEAN_SCENE_HEADER_WGSL}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{LEAN_TEXTURED_VERTEX_WGSL}\n{LEAN_BRDF_CORE_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{LEAN_FRAGMENT_MID_WGSL}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{LEAN_BRDF_CORE_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{LEAN_FRAGMENT_MID_WGSL}{}{LEAN_FRAGMENT_TAIL_WGSL}",
         lit_irradiance_volume_wgsl(),
         LEAN_TEXTURED_FRAGMENT_HEAD_WGSL
             .replace("/*MATERIAL_SAMPLES*/", BASE_SAMPLES_WGSL)

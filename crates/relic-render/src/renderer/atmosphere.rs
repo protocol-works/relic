@@ -3,19 +3,30 @@
 
 use std::sync::OnceLock;
 
+#[cfg(feature = "atmosphere")]
 use bytemuck::{Pod, Zeroable};
+#[cfg(feature = "atmosphere")]
 use glam::{Mat4, Vec3};
-use relic_core::{AtmosphereConfig, Camera, Scene};
+#[cfg(feature = "atmosphere")]
+use relic_core::AtmosphereConfig;
+use relic_core::{Camera, Scene};
+#[cfg(feature = "atmosphere")]
 use wgpu::util::DeviceExt;
 
-use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::context::TargetFormats;
+#[cfg(feature = "atmosphere")]
+use crate::context::{color_target, uniform_entry};
 use crate::ibl::{IblCache, IblEnvironment, SkyboxParams, SkyboxPass};
 
 use super::Renderer;
 
+#[cfg(feature = "atmosphere")]
 const ATMOSPHERE_EQUIRECT_WIDTH: u32 = 256;
+#[cfg(feature = "atmosphere")]
 const ATMOSPHERE_EQUIRECT_HEIGHT: u32 = 128;
+#[cfg(feature = "atmosphere")]
 const MAX_CACHED_ATMOSPHERE_IBLS: usize = 4;
+#[cfg(feature = "atmosphere")]
 const EQUIRECT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Active far-plane sky backdrop selected for the prepared view.
@@ -27,6 +38,7 @@ pub(super) enum ActiveBackdrop {
     /// Explicit HDRI cubemap [`SkyboxPass`].
     Cubemap,
     /// Analytical per-pixel Rayleigh + Mie procedural sky dome.
+    #[cfg(feature = "atmosphere")]
     Atmosphere,
 }
 
@@ -37,6 +49,7 @@ impl ActiveBackdrop {
     }
 }
 
+#[cfg(feature = "atmosphere")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct AtmosphereUniforms {
@@ -51,6 +64,7 @@ struct AtmosphereUniforms {
     mode: [f32; 4],
 }
 
+#[cfg(feature = "atmosphere")]
 impl AtmosphereUniforms {
     fn from_config(
         inv_view_proj: Mat4,
@@ -81,6 +95,7 @@ impl AtmosphereUniforms {
     }
 }
 
+#[cfg(feature = "atmosphere")]
 #[derive(Debug)]
 struct AtmosphereSkyPass {
     formats: TargetFormats,
@@ -89,6 +104,7 @@ struct AtmosphereSkyPass {
     bind_group: wgpu::BindGroup,
 }
 
+#[cfg(feature = "atmosphere")]
 impl AtmosphereSkyPass {
     fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -176,6 +192,7 @@ impl AtmosphereSkyPass {
     }
 }
 
+#[cfg(feature = "atmosphere")]
 #[derive(Debug)]
 struct AtmosphereIblBaker {
     pipeline: wgpu::RenderPipeline,
@@ -186,6 +203,7 @@ struct AtmosphereIblBaker {
     equirect_bg: wgpu::BindGroup,
 }
 
+#[cfg(feature = "atmosphere")]
 impl AtmosphereIblBaker {
     fn new(device: &wgpu::Device, ibl_cache: &IblCache) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -269,6 +287,7 @@ impl AtmosphereIblBaker {
     }
 }
 
+#[cfg(feature = "atmosphere")]
 #[derive(Debug)]
 struct CachedAtmosphereIbl {
     key: u64,
@@ -277,6 +296,7 @@ struct CachedAtmosphereIbl {
 }
 
 /// Persistent GPU state for procedural [`AtmosphereConfig`] sky rendering and cached IBL cubemaps.
+#[cfg(feature = "atmosphere")]
 #[derive(Debug, Default)]
 pub(super) struct AtmosphereState {
     sky_pass: Option<AtmosphereSkyPass>,
@@ -285,6 +305,12 @@ pub(super) struct AtmosphereState {
     bake_count: u64,
 }
 
+/// Zero-sized stub when the `atmosphere` feature is disabled.
+#[cfg(not(feature = "atmosphere"))]
+#[derive(Debug, Default)]
+pub(super) struct AtmosphereState {}
+
+#[cfg(feature = "atmosphere")]
 impl AtmosphereState {
     pub(super) fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if let Some(sky) = &mut self.sky_pass {
@@ -434,6 +460,30 @@ impl AtmosphereState {
     }
 }
 
+#[cfg(not(feature = "atmosphere"))]
+impl AtmosphereState {
+    pub(super) fn ensure_formats(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
+
+    pub(super) fn is_sky_warm(&self, _formats: TargetFormats) -> bool {
+        true
+    }
+
+    pub(super) fn warm_sky(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
+
+    pub(super) fn is_ibl_baker_warm(&self) -> bool {
+        true
+    }
+
+    pub(super) fn warm_ibl_baker(&mut self, _device: &wgpu::Device, _ibl_cache: &IblCache) {}
+
+    pub(super) fn evict_stale(&mut self, _frame: u64, _max_idle_frames: u64) {}
+
+    #[inline]
+    pub(super) const fn bake_count(&self) -> u64 {
+        0
+    }
+}
+
 pub(super) struct BackdropView {
     pub(super) formats: TargetFormats,
     pub(super) hdr_output: bool,
@@ -497,31 +547,44 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
                     .with_hdr_output(hdr_output),
             );
             ActiveBackdrop::Cubemap
-        } else if let Some(atmo) = scene.atmosphere() {
-            atmosphere.prepare_sky(
-                device,
-                queue,
-                formats,
-                camera,
-                atmo,
-                scene.directional_light.direction,
-                hdr_output,
-            );
-            ActiveBackdrop::Atmosphere
         } else {
-            ActiveBackdrop::None
+            #[cfg(feature = "atmosphere")]
+            if let Some(atmo) = scene.atmosphere() {
+                atmosphere.prepare_sky(
+                    device,
+                    queue,
+                    formats,
+                    camera,
+                    atmo,
+                    scene.directional_light.direction,
+                    hdr_output,
+                );
+                ActiveBackdrop::Atmosphere
+            } else {
+                ActiveBackdrop::None
+            }
+            #[cfg(not(feature = "atmosphere"))]
+            {
+                let _ = atmosphere;
+                ActiveBackdrop::None
+            }
         };
         (Some(env), backdrop)
-    } else if let Some(atmo) = scene.atmosphere() {
-        let _ = ibl_cache.get_or_init(|| IblCache::new(device));
-        let Some(cache) = ibl_cache.get_mut() else {
-            unreachable!();
-        };
-        let sun_dir = scene.directional_light.direction;
-        atmosphere.prepare_sky(device, queue, formats, camera, atmo, sun_dir, hdr_output);
-        let env = atmosphere.get_or_bake_ibl(device, queue, encoder, cache, atmo, sun_dir, frame);
-        (Some(env), ActiveBackdrop::Atmosphere)
     } else {
+        #[cfg(feature = "atmosphere")]
+        if let Some(atmo) = scene.atmosphere() {
+            let _ = ibl_cache.get_or_init(|| IblCache::new(device));
+            let Some(cache) = ibl_cache.get_mut() else {
+                unreachable!();
+            };
+            let sun_dir = scene.directional_light.direction;
+            atmosphere.prepare_sky(device, queue, formats, camera, atmo, sun_dir, hdr_output);
+            let env =
+                atmosphere.get_or_bake_ibl(device, queue, encoder, cache, atmo, sun_dir, frame);
+            return (Some(env), ActiveBackdrop::Atmosphere);
+        }
+        #[cfg(not(feature = "atmosphere"))]
+        let _ = atmosphere;
         (None, ActiveBackdrop::None)
     }
 }
@@ -538,6 +601,7 @@ impl Renderer {
     }
 }
 
+#[cfg(feature = "atmosphere")]
 const ATMOSPHERE_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -711,7 +775,7 @@ fn fs_equirect(in: EquirectOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "atmosphere"))]
 mod tests {
     use relic_core::{
         BoxGeometry, EnvironmentConfig, EnvironmentMap, Mesh, PerspectiveCamera, StandardMaterial,

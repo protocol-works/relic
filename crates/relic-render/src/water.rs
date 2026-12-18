@@ -8,6 +8,8 @@
 
 mod wgsl;
 
+pub(crate) const DEPTH_COPY_WGSL: &str = wgsl::DEPTH_COPY_WGSL;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, Scene, WaterEntry};
@@ -15,7 +17,6 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
-use crate::target::OffscreenTarget;
 use crate::texture::sampled_texture_entry;
 
 /// Most water surfaces that reflect the scene itself in one frame; further ones reflect the
@@ -132,6 +133,26 @@ impl WaterUniforms {
         }
 
         let rgb = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
+        #[cfg(feature = "water-caustics")]
+        let (caustics_time, caustics_intensity, foam_intensity) = (
+            if scene.time.is_finite() {
+                scene.time.rem_euclid(1000.0)
+            } else {
+                0.0
+            },
+            if surface.caustics.is_finite() {
+                surface.caustics.max(0.0)
+            } else {
+                0.0
+            },
+            if surface.shoreline_foam.is_finite() {
+                surface.shoreline_foam.max(0.0)
+            } else {
+                0.0
+            },
+        );
+        #[cfg(not(feature = "water-caustics"))]
+        let (caustics_time, caustics_intensity, foam_intensity) = (0.0, 0.0, 0.0);
         Self {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -154,7 +175,7 @@ impl WaterUniforms {
             layers: [layer(0), layer(1)],
             shallow_clarity: rgb(surface.shallow_color, 1.0 / surface.clarity.max(1e-3)),
             deep_shore: rgb(surface.deep_color, surface.shore_softness.max(0.0)),
-            body_light: rgb(body_light.to_array(), 0.0),
+            body_light: rgb(body_light.to_array(), caustics_time),
             sun_dir_f0: [
                 sun.direction.x,
                 sun.direction.y,
@@ -162,8 +183,8 @@ impl WaterUniforms {
                 surface.reflectivity.clamp(0.0, 1.0),
             ],
             sun_flags: rgb(sun_radiance.to_array(), flags as f32),
-            env: [env_intensity, yaw.cos(), yaw.sin(), 0.0],
-            background: rgb(scene.background, 0.0),
+            env: [env_intensity, yaw.cos(), yaw.sin(), caustics_intensity],
+            background: rgb(scene.background, foam_intensity),
         }
     }
 }
@@ -455,186 +476,6 @@ impl WaterSurfaceGpu {
         self.bound[self.current]
             .as_ref()
             .map(|binding| &binding.bind_group)
-    }
-}
-
-/// A single-sample copy of the opaque scene's depth, taken between the opaque and the
-/// transparent phase so that water can read it while the depth attachment is in use.
-///
-/// The pipeline stays compiled while the copy's texture comes and goes with the water in view
-/// (see [`Self::release_texture`]).
-#[derive(Debug)]
-pub(crate) struct SceneDepthCopy {
-    pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
-    samples: u32,
-    /// The copy and its size, while it is allocated.
-    texture: Option<((u32, u32), wgpu::TextureView)>,
-    source: Option<(wgpu::TextureView, wgpu::BindGroup)>,
-}
-
-impl SceneDepthCopy {
-    /// Compiles the copy for depth targets of `samples` samples. Its texture is allocated by
-    /// [`Self::ensure_size`].
-    pub(crate) fn new(device: &wgpu::Device, samples: u32) -> Self {
-        let multisampled = samples > 1;
-        let source_type = if multisampled {
-            "texture_depth_multisampled_2d"
-        } else {
-            "texture_depth_2d"
-        };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-water-depth-copy-shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                wgsl::DEPTH_COPY_WGSL
-                    .replace("/*DEPTH*/", source_type)
-                    .into(),
-            ),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-water-depth-copy-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled,
-                },
-                count: None,
-            }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-water-depth-copy-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-water-depth-copy-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self {
-            pipeline,
-            bgl,
-            samples,
-            texture: None,
-            source: None,
-        }
-    }
-
-    fn allocate(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("relic-water-scene-depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default())
-    }
-
-    /// Whether this copy reads depth targets of `samples` samples.
-    pub(crate) fn reads(&self, samples: u32) -> bool {
-        self.samples == samples
-    }
-
-    /// Allocates the copy at `width × height`, or resizes it.
-    pub(crate) fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let size = (width.max(1), height.max(1));
-        if self.texture.as_ref().is_none_or(|(had, _)| *had != size) {
-            self.texture = Some((size, Self::allocate(device, size)));
-        }
-    }
-
-    /// Frees the copy's texture and keeps the pipeline.
-    pub(crate) fn release_texture(&mut self) {
-        self.texture = None;
-        self.source = None;
-    }
-
-    /// The copied depth, while the copy is allocated.
-    pub(crate) fn view(&self) -> Option<&wgpu::TextureView> {
-        self.texture.as_ref().map(|(_, view)| view)
-    }
-
-    /// Records the copy of `target`'s depth. A target without depth, or of another size or
-    /// sample count than the copy, is left alone.
-    pub(crate) fn capture(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &OffscreenTarget,
-    ) {
-        let (Some(depth), Some((size, copy))) = (target.depth_view(), &self.texture) else {
-            return;
-        };
-        if (target.width(), target.height()) != *size || target.samples() != self.samples {
-            return;
-        }
-        if !self.source.as_ref().is_some_and(|(view, _)| view == depth) {
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-water-depth-copy-bg"),
-                layout: &self.bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                }],
-            });
-            self.source = Some((depth.clone(), bind_group));
-        }
-        let Some((_, bind_group)) = &self.source else {
-            return;
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("relic-water-depth-copy"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: copy,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..3, 0..1);
     }
 }
 

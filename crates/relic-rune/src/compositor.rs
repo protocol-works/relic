@@ -9,6 +9,7 @@ use relic::prelude::{
     SceneHost, SpringCamera, TargetFormats, TextureBudget, Vec2, Vec3, ViewportPool, WarmBudget,
     WarmProgress, wgpu,
 };
+use relic::render::{HDR_COMPACT_FEATURES, supports_hdr_compact};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::{App, Env, Runtime};
 
@@ -37,6 +38,7 @@ pub struct RelicConfig<S: 'static> {
     pub(crate) formats: TargetFormats,
     pub(crate) default_post_processing: Option<PostProcessConfig>,
     pub(crate) texture_budget: TextureBudget,
+    pub(crate) render_scale: f32,
     pub(crate) features: wgpu::Features,
     pub(crate) on_tick: Option<TickCallback<S>>,
     pub(crate) is_animating: Option<AnimatingPred<S>>,
@@ -50,6 +52,7 @@ impl<S: 'static> fmt::Debug for RelicConfig<S> {
         f.debug_struct("RelicConfig")
             .field("formats", &self.formats)
             .field("default_post_processing", &self.default_post_processing)
+            .field("render_scale", &self.render_scale)
             .field("features", &self.features)
             .finish_non_exhaustive()
     }
@@ -72,6 +75,7 @@ impl<S: 'static> RelicConfig<S> {
             formats: TargetFormats::default(),
             default_post_processing: Some(post),
             texture_budget: TextureBudget::unlimited(),
+            render_scale: 1.0,
             features: wgpu::Features::empty(),
             on_tick: None,
             is_animating: None,
@@ -93,6 +97,7 @@ impl<S: 'static> RelicConfig<S> {
             formats: TargetFormats::single_sample(),
             default_post_processing: Some(post),
             texture_budget: TextureBudget::unlimited(),
+            render_scale: 1.0,
             features: wgpu::Features::empty(),
             on_tick: None,
             is_animating: None,
@@ -121,6 +126,39 @@ impl<S: 'static> RelicConfig<S> {
     #[must_use]
     pub fn texture_budget(mut self, budget: TextureBudget) -> Self {
         self.texture_budget = budget;
+        self
+    }
+
+    /// Sets the initial [`ViewportPool::render_scale`] (`0.25..=1.0`, default `1.0`) applied to
+    /// all 3D viewport slots created by the compositor.
+    #[must_use]
+    pub fn render_scale(mut self, scale: f32) -> Self {
+        self.render_scale = if scale.is_finite() {
+            scale.clamp(ViewportPool::MIN_RENDER_SCALE, 1.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`) compact 32-bit `Rg11b10Ufloat` HDR rendering
+    /// ([`HDR_COMPACT_FEATURES`]), halving HDR color/bloom/post-FX memory bandwidth on adapters
+    /// that support `RG11B10UFLOAT_RENDERABLE` while falling back cleanly to `Rgba16Float`
+    /// otherwise.
+    ///
+    /// Updates both the requested [`wgpu::Features`] mask (preserving any other features already
+    /// configured) and [`PostProcessConfig::hdr_compact`] on the default post-processing config
+    /// when enabled.
+    #[must_use]
+    pub fn with_hdr_compact(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.features |= HDR_COMPACT_FEATURES;
+        } else {
+            self.features.remove(HDR_COMPACT_FEATURES);
+        }
+        if let Some(post) = &mut self.default_post_processing {
+            post.hdr_compact = enabled;
+        }
         self
     }
 
@@ -305,6 +343,20 @@ impl<'a> RelicFrame<'a> {
         self.surface_format
     }
 
+    /// Offscreen UI layer `wgpu::TextureFormat` used when Rune composites subtrees (e.g. opacity
+    /// layers) before blitting to [`Self::surface_format`].
+    #[inline]
+    pub fn layer_format(&self) -> wgpu::TextureFormat {
+        self.layer_format
+    }
+
+    /// Returns `true` when the active `wgpu::Device` supports compact 32-bit `Rg11b10Ufloat` HDR
+    /// render targets ([`HDR_COMPACT_FEATURES`]).
+    #[inline]
+    pub fn supports_hdr_compact(&self) -> bool {
+        supports_hdr_compact(self.device)
+    }
+
     /// Mutable access to the underlying multi-slot [`ViewportPool`].
     #[inline]
     pub fn pool_mut(&mut self) -> &mut ViewportPool {
@@ -334,6 +386,12 @@ impl<'a> RelicFrame<'a> {
     /// ([`relic::prelude::EffectComposer::note_taa_content_changed`]).
     pub fn note_taa_content_changed(&mut self, slot: u32) {
         self.pool.note_slot_taa_content_changed(slot);
+    }
+
+    /// Drops `slot`'s temporal anti-aliasing history so the next frame accumulates from scratch
+    /// (for example on a scene switch or camera cut).
+    pub fn reset_taa_history(&mut self, slot: u32) {
+        self.pool.reset_slot_taa_history(slot);
     }
 
     /// Laid-out `[x, y, width, height]` rectangle in logical points for `rune::effect(slot)`, if
@@ -595,6 +653,7 @@ pub struct RelicCompositor<S: 'static> {
     pool: ViewportPool,
     slots: HashMap<u32, RetainedSlotState<S>>,
     mounted_scratch: Vec<MountedSlotInfo>,
+    hovered_chain_scratch: Vec<Key3d>,
     epoch: u64,
     active: bool,
 }
@@ -642,12 +701,14 @@ impl<S: 'static> RelicCompositor<S> {
         let mut pool = ViewportPool::with_formats(config.formats);
         pool.set_default_post_processing(config.default_post_processing);
         pool.set_texture_budget(config.texture_budget);
+        pool.set_render_scale(config.render_scale);
         Self {
             config,
             device_key: None,
             pool,
             slots: HashMap::new(),
             mounted_scratch: Vec::new(),
+            hovered_chain_scratch: Vec::new(),
             epoch: 0,
             active: false,
         }
@@ -1043,7 +1104,9 @@ impl<S: 'static> RelicCompositor<S> {
 
             let hovered_any = slot_state.host.hovered_node().is_some();
             let host_observes_hover = slot_state.host.observes_hover();
-            let hovered_chain = slot_state.host.hovered_chain().to_vec();
+            self.hovered_chain_scratch.clear();
+            self.hovered_chain_scratch
+                .extend_from_slice(slot_state.host.hovered_chain());
             publish_slot_snapshot(
                 info.mark,
                 slot_state.host.scene_mut(),
@@ -1052,7 +1115,7 @@ impl<S: 'static> RelicCompositor<S> {
                 Vec2::new(lw, lh),
                 hovered_any,
                 host_observes_hover,
-                &hovered_chain,
+                &self.hovered_chain_scratch,
                 recorded_stats,
             );
         }

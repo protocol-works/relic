@@ -3,19 +3,26 @@
 //! Lazily compiles [`DecalPass`] and [`SceneDepthCopy`] only when at least one visible decal
 //! intersects the camera frustum, keeping `scene.decals().is_empty()` at zero GPU cost.
 
+#[cfg(feature = "decals")]
 use std::collections::HashMap;
 
+#[cfg(feature = "decals")]
 use glam::Vec3;
-use relic_core::{Aabb, Camera, Frustum, NodeId, Scene, transform_aabb};
+#[cfg(feature = "decals")]
+use relic_core::{Aabb, Frustum, NodeId, transform_aabb};
+use relic_core::{Camera, Scene};
 
 use super::Renderer;
 use super::texture_cache::TextureCache;
 use crate::context::TargetFormats;
+#[cfg(feature = "decals")]
 use crate::decal::{DecalGpu, DecalPass, DecalUniforms};
+#[cfg(feature = "decals")]
+use crate::depth_copy::SceneDepthCopy;
 use crate::target::OffscreenTarget;
 use crate::texture::DefaultTextures;
-use crate::water::SceneDepthCopy;
 
+#[cfg(feature = "decals")]
 #[derive(Debug)]
 struct DecalSlot {
     gpu: DecalGpu,
@@ -23,6 +30,7 @@ struct DecalSlot {
 }
 
 /// Projected decal pass state owned by [`Renderer`].
+#[cfg(feature = "decals")]
 #[derive(Debug, Default)]
 pub(super) struct DecalState {
     pass: Option<DecalPass>,
@@ -32,6 +40,12 @@ pub(super) struct DecalState {
     last_used: u64,
 }
 
+/// Zero-sized stub when the `decals` feature is disabled.
+#[cfg(not(feature = "decals"))]
+#[derive(Debug, Default)]
+pub(super) struct DecalState {}
+
+#[cfg(feature = "decals")]
 impl DecalState {
     /// Whether the prepared view has any visible decals to draw.
     #[inline]
@@ -145,6 +159,44 @@ impl DecalState {
     }
 }
 
+#[cfg(not(feature = "decals"))]
+impl DecalState {
+    #[inline]
+    pub(super) fn has_draws(&self) -> bool {
+        false
+    }
+
+    pub(super) fn ensure_formats(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
+
+    pub(super) fn evict(&mut self, _fresh: impl Fn(u64) -> bool) {}
+
+    pub(super) fn capture_depth(
+        &mut self,
+        _device: &wgpu::Device,
+        _encoder: &mut wgpu::CommandEncoder,
+        _target: &OffscreenTarget,
+    ) {
+    }
+
+    pub(super) fn draw(&self, _pass: &mut wgpu::RenderPass<'_>) {}
+
+    pub(super) fn clear_draws(&mut self) {}
+
+    pub(super) fn upload(
+        &mut self,
+        _device: &wgpu::Device,
+        _uploader: &mut crate::upload::BufferUploader<'_>,
+        _scene: &Scene,
+        _camera: &Camera,
+        _textures: &TextureCache,
+        _defaults: &DefaultTextures,
+        _hdr_output: bool,
+        _frame: u64,
+    ) {
+    }
+}
+
+#[cfg(feature = "decals")]
 impl Renderer {
     /// Collects visible, frustum-culled decals for the current view, lazily initializing
     /// [`DecalPass`] and [`SceneDepthCopy`] only when at least one decal is drawn.
@@ -208,5 +260,18 @@ impl Renderer {
             .depth
             .insert(depth)
             .ensure_size(device, width, height);
+    }
+}
+
+#[cfg(not(feature = "decals"))]
+impl Renderer {
+    pub(super) fn collect_decals(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _scene: &Scene,
+        _camera: &Camera,
+        _target_size: Option<[u32; 2]>,
+    ) {
     }
 }

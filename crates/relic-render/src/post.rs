@@ -1474,9 +1474,10 @@ mod tests {
     use relic_core::{OrthographicCamera, PerspectiveCamera};
 
     use super::*;
+    #[cfg(feature = "skinned")]
+    use crate::GpuSkinVertex;
     use crate::{
-        GpuContext, GpuSkinVertex, InstanceData, InstancedMeshPass, Lighting, SceneLighting,
-        ShadowAtlas,
+        GpuContext, InstanceData, InstancedMeshPass, Lighting, SceneLighting, ShadowAtlas,
     };
 
     #[test]
@@ -2137,75 +2138,78 @@ mod tests {
         );
 
         // 5) Skinned `GpuSkinVertex` silhouette outline check via `SkinnedMeshPass::draw_outline_mask_one`.
-        let mut skinned = crate::SkinnedMeshPass::new(&gpu.device, composer.hdr_formats());
-        let skin_quad = [
-            GpuSkinVertex::new(
-                [-0.4, -0.4, 0.0],
-                [0.0, 0.0, 1.0],
-                [0.0, 1.0],
-                [0; 4],
-                [1.0, 0.0, 0.0, 0.0],
-            ),
-            GpuSkinVertex::new(
-                [0.4, -0.4, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 1.0],
-                [0; 4],
-                [1.0, 0.0, 0.0, 0.0],
-            ),
-            GpuSkinVertex::new(
-                [0.4, 0.4, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0],
-                [0; 4],
-                [1.0, 0.0, 0.0, 0.0],
-            ),
-            GpuSkinVertex::new(
-                [-0.4, 0.4, 0.0],
-                [0.0, 0.0, 1.0],
-                [0.0, 0.0],
-                [0; 4],
-                [1.0, 0.0, 0.0, 0.0],
-            ),
-        ];
-        skinned.upload_mesh(&gpu.device, 7, &skin_quad, &[0, 1, 2, 0, 2, 3]);
-        let skin_u = crate::SkinnedDrawUniforms::new(&[glam::Mat4::IDENTITY], [0.1, 0.5, 0.9])
-            .emissive()
-            .unfogged();
-        skinned.prepare(
-            &gpu.device,
-            &gpu.queue,
-            &cam,
-            &Lighting::default(),
-            &[crate::SkinnedDrawCall::new(7, skin_u)],
-        );
-        let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+        #[cfg(feature = "skinned")]
         {
-            let mut hdr_pass = composer.begin_hdr(&mut enc3, wgpu::Color::BLACK);
-            skinned.draw(&mut hdr_pass);
-        }
-        {
-            let mut mask_pass = composer
-                .begin_outline_mask(&mut enc3)
-                .expect("prepared outline mask pass");
-            skinned.draw_outline_mask_one(
-                composer.outline_pipeline(&gpu.device),
-                &mut mask_pass,
-                0,
+            let mut skinned = crate::SkinnedMeshPass::new(&gpu.device, composer.hdr_formats());
+            let skin_quad = [
+                GpuSkinVertex::new(
+                    [-0.4, -0.4, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 1.0],
+                    [0; 4],
+                    [1.0, 0.0, 0.0, 0.0],
+                ),
+                GpuSkinVertex::new(
+                    [0.4, -0.4, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 1.0],
+                    [0; 4],
+                    [1.0, 0.0, 0.0, 0.0],
+                ),
+                GpuSkinVertex::new(
+                    [0.4, 0.4, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0],
+                    [0; 4],
+                    [1.0, 0.0, 0.0, 0.0],
+                ),
+                GpuSkinVertex::new(
+                    [-0.4, 0.4, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0],
+                    [0; 4],
+                    [1.0, 0.0, 0.0, 0.0],
+                ),
+            ];
+            skinned.upload_mesh(&gpu.device, 7, &skin_quad, &[0, 1, 2, 0, 2, 3]);
+            let skin_u = crate::SkinnedDrawUniforms::new(&[glam::Mat4::IDENTITY], [0.1, 0.5, 0.9])
+                .emissive()
+                .unfogged();
+            skinned.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &cam,
+                &Lighting::default(),
+                &[crate::SkinnedDrawCall::new(7, skin_u)],
+            );
+            let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut hdr_pass = composer.begin_hdr(&mut enc3, wgpu::Color::BLACK);
+                skinned.draw(&mut hdr_pass);
+            }
+            {
+                let mut mask_pass = composer
+                    .begin_outline_mask(&mut enc3)
+                    .expect("prepared outline mask pass");
+                skinned.draw_outline_mask_one(
+                    composer.outline_pipeline(&gpu.device),
+                    &mut mask_pass,
+                    0,
+                );
+            }
+            composer.encode_post(&gpu.device, &gpu.queue, &mut enc3, &cam, &out_target);
+            gpu.queue.submit([enc3.finish()]);
+            let skin_rgba = out_target
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("readback");
+            // Quad half-extent `0.4` covers `0.4 * 32 = 12.8 px` around `64` (`51.2..76.8`, last inside pixel `76`),
+            // so `x = 78` (`2 px` outside) must carry the bright Relic gold outline!
+            let skin_ring_idx = ((64 * w + 78) * 4) as usize;
+            assert!(
+                skin_rgba[skin_ring_idx] > 200 && skin_rgba[skin_ring_idx + 1] > 150,
+                "skinned GpuSkinVertex draw_outline_mask_one must produce Relic gold outline ring"
             );
         }
-        composer.encode_post(&gpu.device, &gpu.queue, &mut enc3, &cam, &out_target);
-        gpu.queue.submit([enc3.finish()]);
-        let skin_rgba = out_target
-            .read_rgba(&gpu.device, &gpu.queue)
-            .expect("readback");
-        // Quad half-extent `0.4` covers `0.4 * 32 = 12.8 px` around `64` (`51.2..76.8`, last inside pixel `76`),
-        // so `x = 78` (`2 px` outside) must carry the bright Relic gold outline!
-        let skin_ring_idx = ((64 * w + 78) * 4) as usize;
-        assert!(
-            skin_rgba[skin_ring_idx] > 200 && skin_rgba[skin_ring_idx + 1] > 150,
-            "skinned GpuSkinVertex draw_outline_mask_one must produce Relic gold outline ring"
-        );
     }
 
     #[test]

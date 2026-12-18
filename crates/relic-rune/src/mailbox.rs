@@ -170,17 +170,48 @@ pub(crate) fn push_slot_input(slot: u32, input: SlotInput) {
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         let entry = mb.entries.entry(slot).or_default();
-        // Coalesce consecutive PointerLeave or PointerMove events to keep queues bounded.
-        if matches!(input, SlotInput::PointerLeave)
-            && matches!(entry.inputs.last(), Some(SlotInput::PointerLeave))
-        {
-            return;
-        }
-        if matches!(input, SlotInput::PointerMove { .. })
-            && let Some(last @ SlotInput::PointerMove { .. }) = entry.inputs.last_mut()
-        {
-            *last = input;
-            return;
+        // Coalesce consecutive identical-kind motion/camera events to keep queues bounded O(1)
+        // under high-polling-rate mice and trackpad momentum scrolling.
+        match (entry.inputs.last_mut(), input) {
+            (Some(SlotInput::PointerLeave), SlotInput::PointerLeave) => return,
+            (Some(last @ SlotInput::PointerMove { .. }), SlotInput::PointerMove { .. }) => {
+                *last = input;
+                return;
+            }
+            (
+                Some(SlotInput::Orbit { dx, dy }),
+                SlotInput::Orbit {
+                    dx: add_dx,
+                    dy: add_dy,
+                },
+            ) => {
+                *dx += add_dx;
+                *dy += add_dy;
+                return;
+            }
+            (
+                Some(SlotInput::Pan { dx, dy, viewport_h }),
+                SlotInput::Pan {
+                    dx: add_dx,
+                    dy: add_dy,
+                    viewport_h: next_h,
+                },
+            ) => {
+                *dx += add_dx;
+                *dy += add_dy;
+                *viewport_h = (*viewport_h).max(next_h);
+                return;
+            }
+            (Some(SlotInput::Zoom { factor }), SlotInput::Zoom { factor: next })
+                if next.is_finite() && next > 0.0 =>
+            {
+                let combined = *factor * next;
+                if combined.is_finite() && combined > 0.0 {
+                    *factor = combined;
+                }
+                return;
+            }
+            _ => {}
         }
         entry.inputs.push(input);
     });

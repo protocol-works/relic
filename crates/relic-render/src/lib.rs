@@ -57,7 +57,10 @@ pub mod blit;
 #[cfg(feature = "compute")]
 pub mod compute;
 pub mod context;
+#[cfg(feature = "decals")]
 pub mod decal;
+#[cfg(any(feature = "water", feature = "decals"))]
+mod depth_copy;
 pub mod ibl;
 mod irradiance_volume;
 mod light_clusters;
@@ -65,19 +68,24 @@ pub mod line;
 pub mod mesh;
 pub mod points;
 pub mod post;
+#[cfg(feature = "reflector")]
 pub mod reflector;
 pub mod renderer;
 pub mod ribbon;
 pub mod shader_pass;
 pub mod shadow;
+#[cfg(feature = "skinned")]
 pub mod skinned;
+#[cfg(feature = "splats")]
 pub mod splat;
 pub mod sprite;
 pub mod target;
 pub mod texture;
 pub mod timing;
 mod upload;
+#[cfg(feature = "vat")]
 pub mod vat;
+#[cfg(feature = "water")]
 mod water;
 #[cfg(feature = "wide-lines")]
 pub mod wide_lines;
@@ -96,6 +104,7 @@ pub use context::{
     GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SceneUniforms, TargetFormats,
     supported_hdr_compact_features, supports_hdr_compact,
 };
+#[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 pub use ibl::{
     DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
@@ -124,6 +133,7 @@ pub use post::{
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+#[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{
     EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool,
@@ -139,9 +149,11 @@ pub use shadow::{
     ShadowPass, ShadowTile, csm_directional_matrices, directional_shadow_matrix,
     point_light_shadow_bounds_matrix, point_light_shadow_matrices, spot_shadow_matrix,
 };
+#[cfg(feature = "skinned")]
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
 };
+#[cfg(feature = "splats")]
 pub use splat::{
     SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,
     SplatTransparencyMode, SplatUniforms,
@@ -157,8 +169,14 @@ pub use timing::{
     GPU_TIMING_FEATURES, GpuTimings, supported_gpu_timing_features, supports_gpu_timings,
 };
 pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
+#[cfg(feature = "vat")]
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+#[cfg(feature = "water")]
 pub use water::MAX_WATER_REFLECTIONS;
+/// Most water surfaces that reflect the scene itself in one frame; further ones reflect the
+/// environment instead.
+#[cfg(not(feature = "water"))]
+pub const MAX_WATER_REFLECTIONS: usize = 2;
 #[cfg(feature = "wide-lines")]
 pub use wide_lines::{
     WideLinePass, WideLineSegment, WideLineUniforms, push_wide_polyline, push_wide_polyline_world,

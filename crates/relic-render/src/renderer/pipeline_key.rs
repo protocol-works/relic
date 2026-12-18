@@ -30,6 +30,10 @@ pub(super) fn is_solid_opaque(
     pipeline: MeshPipelineKey,
     lod_fade: f32,
 ) -> bool {
+    #[cfg(feature = "foliage-wind")]
+    if material.wind_sway > 0.0 {
+        return false;
+    }
     pipeline.blend == GpuBlendMode::Opaque
         && pipeline.depth_write
         && !pipeline.alpha_to_coverage

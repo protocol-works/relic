@@ -46,9 +46,9 @@ pub use feature::{
     AntiAliasing, AreaLights, CameraRigs, Control, ControlInput, ControlKind, Detail, FEATURES,
     FeatureCinematic, FeatureDeck, FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo,
     FeatureScene, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, GaussianSplats, Gesture,
-    GltfRoundTrip, HostSetup, LightShaftHall, LightShafts, NeonCrt, PbrPapers, Primitives,
-    ProceduralGeometry, Readout, RigKind, SplatLayer, SurfaceDetail, Typography, VbgiAtmosphere,
-    find_system_font,
+    GltfRoundTrip, HostSetup, LightShaftHall, LightShafts, LivingWater, NeonCrt, PbrPapers,
+    Primitives, ProceduralGeometry, Readout, RigKind, SplatLayer, SurfaceDetail, Typography,
+    VbgiAtmosphere, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

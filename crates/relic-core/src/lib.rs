@@ -99,6 +99,8 @@ pub mod text;
 pub mod texture;
 pub mod view;
 pub mod water;
+#[cfg(feature = "foliage-wind")]
+pub mod wind;
 pub mod world;
 
 pub use animation::{
@@ -216,6 +218,8 @@ pub use view::{
     OrbitSpec, PointerOutcome, SceneHost,
 };
 pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};
+#[cfg(feature = "foliage-wind")]
+pub use wind::WindConfig;
 pub use world::{
     AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
     LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,

@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "skinned")]
 use glam::Mat4;
-use relic_core::{
-    Lightmap, LightmapFilter, Scene, SkinnedMeshEntry, StandardMaterial, TextureFilter,
-};
+#[cfg(feature = "skinned")]
+use relic_core::SkinnedMeshEntry;
+use relic_core::{Lightmap, LightmapFilter, Scene, StandardMaterial, TextureFilter};
 
 use super::{Cached, GeoKey, Renderer};
 use crate::mesh::InstanceData;
+#[cfg(feature = "skinned")]
 use crate::skinned::SkinnedDrawUniforms;
 use crate::texture::{
     GpuTexture2D, LightmapBinding, LightmapParams, SurfaceDetailBinding, SurfaceDetailParams,
@@ -165,6 +167,7 @@ impl LightmapCache {
 
 impl MatTexKey {
     /// Whether the bind group samples a lightmap texture, and so needs lightmap UVs.
+    #[cfg(any(feature = "skinned", feature = "vat"))]
     pub(super) fn is_lightmapped(&self) -> bool {
         self.lightmap.is_some()
     }
@@ -361,6 +364,7 @@ impl Renderer {
 
     /// The draw uniforms and material bind group key of the skinned mesh `entry`, uploaded as
     /// `mesh_id`. A lightmapped entry also gets its lightmap UV stream.
+    #[cfg(feature = "skinned")]
     pub(super) fn skinned_surface(
         &mut self,
         device: &wgpu::Device,
@@ -387,7 +391,7 @@ impl Renderer {
 }
 
 /// Headless drawing shared by the GPU tests of this module and its siblings.
-#[cfg(test)]
+#[cfg(all(test, any(feature = "skinned", feature = "vat")))]
 pub(super) mod test_support {
     use relic_core::glam::Vec3;
     use relic_core::{OrthographicCamera, Scene};
@@ -414,7 +418,7 @@ pub(super) mod test_support {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "skinned"))]
 mod tests {
     use relic_core::{Lightmap, Scene, Skeleton, SkinnedMesh, Texture2D, plane_mesh};
 

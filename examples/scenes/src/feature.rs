@@ -15,6 +15,7 @@ mod geometry;
 mod gltf_export;
 mod instancing;
 mod light_shafts;
+mod living_water;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
@@ -41,6 +42,7 @@ pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
+pub use living_water::LivingWater;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
@@ -143,6 +145,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: NeonCrt::INFO,
         build: || Box::new(NeonCrt::new()),
+    },
+    FeatureEntry {
+        info: LivingWater::INFO,
+        build: || Box::new(LivingWater::new()),
     },
 ];
 

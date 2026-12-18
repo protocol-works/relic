@@ -10,9 +10,12 @@ use wgpu::util::DeviceExt;
 #[cfg(doc)]
 use super::EffectComposer;
 use super::OUTLINE_MASK_FORMAT;
-use super::shaders::{OUTLINE_MASK_INSTANCED_WGSL, OUTLINE_MASK_SKINNED_WGSL};
+use super::shaders::OUTLINE_MASK_INSTANCED_WGSL;
+#[cfg(feature = "skinned")]
+use super::shaders::OUTLINE_MASK_SKINNED_WGSL;
 use crate::context::{DEPTH_FORMAT, color_target, uniform_entry};
 use crate::mesh::{GpuVertex, InstanceData, InstancedMeshPass};
+#[cfg(feature = "skinned")]
 use crate::skinned::{GpuSkinVertex, SKIN_VERTEX_ATTRS};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -34,7 +37,9 @@ const OUTLINE_MASK_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_att
 #[derive(Debug)]
 pub struct OutlineMaskPipeline {
     instanced_pipeline: wgpu::RenderPipeline,
+    #[cfg(feature = "skinned")]
     skinned_pipeline: wgpu::RenderPipeline,
+    #[cfg(feature = "skinned")]
     skin_bgl: wgpu::BindGroupLayout,
     camera_buf: wgpu::Buffer,
     camera_bg: wgpu::BindGroup,
@@ -47,6 +52,7 @@ impl OutlineMaskPipeline {
             label: Some("relic-outline-mask-instanced-shader"),
             source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_INSTANCED_WGSL.into()),
         });
+        #[cfg(feature = "skinned")]
         let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-outline-mask-skinned-shader"),
             source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_SKINNED_WGSL.into()),
@@ -56,6 +62,7 @@ impl OutlineMaskPipeline {
             label: Some("relic-outline-mask-cam-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
         });
+        #[cfg(feature = "skinned")]
         let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-outline-mask-skin-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
@@ -66,6 +73,7 @@ impl OutlineMaskPipeline {
             bind_group_layouts: &[Some(&cam_bgl)],
             immediate_size: 0,
         });
+        #[cfg(feature = "skinned")]
         let skin_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-outline-mask-skin-pl"),
             bind_group_layouts: &[Some(&cam_bgl), Some(&skin_bgl)],
@@ -119,37 +127,40 @@ impl OutlineMaskPipeline {
             cache: None,
         });
 
-        let skin_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuSkinVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &SKIN_VERTEX_ATTRS,
-        })];
-        let skinned_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-outline-mask-skinned-pipeline"),
-            layout: Some(&skin_pl),
-            vertex: wgpu::VertexState {
-                module: &skin_shader,
-                entry_point: Some("vs_skin_mask"),
-                compilation_options: Default::default(),
-                buffers: &skin_buffers,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &skin_shader,
-                entry_point: Some("fs_skin_mask"),
-                compilation_options: Default::default(),
-                targets: &color_target(OUTLINE_MASK_FORMAT, None),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        #[cfg(feature = "skinned")]
+        let skinned_pipeline = {
+            let skin_buffers = [Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuSkinVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &SKIN_VERTEX_ATTRS,
+            })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("relic-outline-mask-skinned-pipeline"),
+                layout: Some(&skin_pl),
+                vertex: wgpu::VertexState {
+                    module: &skin_shader,
+                    entry_point: Some("vs_skin_mask"),
+                    compilation_options: Default::default(),
+                    buffers: &skin_buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &skin_shader,
+                    entry_point: Some("fs_skin_mask"),
+                    compilation_options: Default::default(),
+                    targets: &color_target(OUTLINE_MASK_FORMAT, None),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-outline-mask-cam-ub"),
@@ -167,7 +178,9 @@ impl OutlineMaskPipeline {
 
         Self {
             instanced_pipeline,
+            #[cfg(feature = "skinned")]
             skinned_pipeline,
+            #[cfg(feature = "skinned")]
             skin_bgl,
             camera_buf,
             camera_bg,
@@ -193,12 +206,14 @@ impl OutlineMaskPipeline {
     }
 
     /// `@group(1)` [`crate::SkinnedDrawUniforms`] bind-group layout for skinned mask draws.
+    #[cfg(feature = "skinned")]
     #[inline]
     pub fn skin_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
         &self.skin_bgl
     }
 
     /// Creates a `@group(1)` skinned-draw bind group over a [`crate::SkinnedDrawUniforms`] buffer.
+    #[cfg(feature = "skinned")]
     pub fn create_skin_bind_group(
         &self,
         device: &wgpu::Device,
@@ -256,6 +271,7 @@ impl OutlineMaskPipeline {
     }
 
     /// Stamps a [`GpuSkinVertex`] mesh using `skin_bind_group` into an active outline mask pass.
+    #[cfg(feature = "skinned")]
     pub fn draw_skinned_buffers(
         &self,
         pass: &mut wgpu::RenderPass<'_>,

@@ -22,6 +22,8 @@ use crate::scene::{NodeId, SceneGraph, Transform};
 use crate::skin::{SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas};
 use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
+#[cfg(feature = "foliage-wind")]
+use crate::wind::WindConfig;
 
 /// Handle to a transform group node in a [`Scene`] (alias for [`NodeId`]).
 pub type Group = NodeId;
@@ -115,6 +117,9 @@ pub struct Scene {
     pub box_bevel: f32,
     /// Animation time in seconds passed to animated shaders (such as ribbon pulses and custom WGSL).
     pub time: f32,
+    /// Global wind field for GPU vertex-shader foliage sway (default calm: `strength == 0.0`).
+    #[cfg(feature = "foliage-wind")]
+    pub wind: WindConfig,
 }
 
 impl Default for Scene {
@@ -164,6 +169,8 @@ impl Scene {
             multi_scattering_ggx: true,
             box_bevel: 0.14,
             time: 0.0,
+            #[cfg(feature = "foliage-wind")]
+            wind: WindConfig::default(),
         }
     }
 
@@ -199,6 +206,14 @@ impl Scene {
     #[must_use]
     pub fn with_fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
+        self
+    }
+
+    /// Configures the global wind field driving GPU vertex-shader foliage sway.
+    #[cfg(feature = "foliage-wind")]
+    #[must_use]
+    pub fn with_wind(mut self, wind: WindConfig) -> Self {
+        self.wind = wind;
         self
     }
 

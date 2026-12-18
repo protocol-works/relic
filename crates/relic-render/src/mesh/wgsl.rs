@@ -1080,10 +1080,34 @@ pub(crate) fn build_mesh_wgsl_variant(coverage: bool, detail: bool) -> String {
 
 /// [`build_mesh_wgsl`], with `solid` omitting `discard` and `detail` reading surface detail.
 pub(crate) fn build_mesh_wgsl_mode(solid: bool, coverage: bool, detail: bool) -> String {
-    format!(
-        "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
-        mesh_fragment_wgsl_mode(solid, coverage, detail)
-    )
+    #[cfg(not(feature = "foliage-wind"))]
+    {
+        format!(
+            "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
+            mesh_fragment_wgsl_mode(solid, coverage, detail)
+        )
+    }
+    #[cfg(feature = "foliage-wind")]
+    {
+        use super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
+        let header = MESH_COMMON_HEADER_WGSL.replace(
+            "    shadow_pcss_radii: array<vec4<f32>, 4>,\n};",
+            &format!("    shadow_pcss_radii: array<vec4<f32>, 4>,\n{WIND_UNIFORM_FIELDS_WGSL}}};"),
+        );
+        let vertex = MESH_VERTEX_WGSL
+            .replace(
+                "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
+                "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",
+            )
+            .replace(
+                "    out.mat_params = v.inst_material;",
+                "    out.mat_params = vec4<f32>(v.inst_material.x, rw.x, v.inst_material.z, v.inst_material.w);",
+            );
+        format!(
+            "{header}\n{WIND_HELPERS_WGSL}\n{vertex}\n{}",
+            mesh_fragment_wgsl_mode(solid, coverage, detail)
+        )
+    }
 }
 
 #[cfg(test)]
