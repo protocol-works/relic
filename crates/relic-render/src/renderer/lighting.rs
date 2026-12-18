@@ -9,7 +9,7 @@ use crate::mesh::{GpuLight, MAX_LIGHTS, MAX_SPOT_GOBOS, SceneLighting};
 use crate::post::{FroxelFogLights, LightShaftLights};
 use crate::shadow::{
     MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
-    point_light_shadow_matrices, spot_shadow_matrix,
+    octahedral_point_slot_matrix, point_light_shadow_bounds_matrix, spot_shadow_matrix,
 };
 
 #[path = "gobo.rs"]
@@ -44,7 +44,9 @@ pub(super) struct LitFrameState {
 struct ShadowAssignment {
     view_proj: Mat4,
     bias: f32,
+    pcss_uv_radius: f32,
     is_directional: bool,
+    octa_point: Option<(Vec3, f32)>,
 }
 
 impl Renderer {
@@ -116,7 +118,9 @@ impl Renderer {
         let mut assignments = [ShadowAssignment {
             view_proj: Mat4::IDENTITY,
             bias: 0.0,
+            pcss_uv_radius: 0.0,
             is_directional: false,
+            octa_point: None,
         }; MAX_SHADOW_MAPS];
         let mut assignment_count = 0usize;
 
@@ -169,10 +173,18 @@ impl Renderer {
                         } else {
                             fresh_vp
                         };
+                        let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                            (light.shadow_light_radius * 0.5 * vp.col(0).truncate().length())
+                                .clamp(0.0, 0.08)
+                        } else {
+                            0.0
+                        };
                         assignments[slot] = ShadowAssignment {
                             view_proj: vp,
                             bias: light.shadow_bias,
+                            pcss_uv_radius,
                             is_directional: true,
+                            octa_point: None,
                         };
                         assignment_count += 1;
                     }
@@ -183,10 +195,18 @@ impl Renderer {
                     } else {
                         radius.max(MIN_SHADOW_RADIUS)
                     };
+                    let vp = directional_shadow_matrix(light.direction, center, radius);
+                    let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                        (light.shadow_light_radius / (2.0 * radius.max(0.5))).clamp(0.0, 0.08)
+                    } else {
+                        0.0
+                    };
                     assignments[assignment_count] = ShadowAssignment {
-                        view_proj: directional_shadow_matrix(light.direction, center, radius),
+                        view_proj: vp,
                         bias: light.shadow_bias,
+                        pcss_uv_radius,
                         is_directional: true,
+                        octa_point: None,
                     };
                     assignment_count += 1;
                     gpu_light = gpu_light.with_shadow_slot(first_slot);
@@ -215,18 +235,27 @@ impl Renderer {
             let mut spot_vp = None;
             if fit.is_some() && light.cast_shadow && assignment_count < MAX_SHADOW_MAPS {
                 let slot = assignment_count;
+                let far = light.range.max(1.0);
                 let vp = spot_shadow_matrix(
                     light.position,
                     light.direction,
                     light.outer_angle,
                     SPOT_SHADOW_NEAR,
-                    light.range.max(1.0),
+                    far,
                 );
                 spot_vp = Some(vp);
+                let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                    let span = (far * light.outer_angle.tan().max(0.1)).max(0.5);
+                    (light.shadow_light_radius / span).clamp(0.0, 0.08)
+                } else {
+                    0.0
+                };
                 assignments[assignment_count] = ShadowAssignment {
                     view_proj: vp,
                     bias: light.shadow_bias,
+                    pcss_uv_radius,
                     is_directional: false,
+                    octa_point: None,
                 };
                 assignment_count += 1;
                 gpu_light = gpu_light.with_shadow_slot(slot);
@@ -305,22 +334,27 @@ impl Renderer {
                 }
                 let mut gpu_light =
                     GpuLight::point(light.position, light.color, light.intensity, light.range);
-                if want_shadow && fit.is_some() && assignment_count + 6 <= MAX_SHADOW_MAPS {
-                    let first_slot = assignment_count;
+                if want_shadow && fit.is_some() && assignment_count < MAX_SHADOW_MAPS {
+                    let slot = assignment_count;
                     let far = if light.range > 0.0 {
                         light.range.max(1.0)
                     } else {
                         32.0
                     };
-                    for vp in point_light_shadow_matrices(light.position, 0.12, far) {
-                        assignments[assignment_count] = ShadowAssignment {
-                            view_proj: vp,
-                            bias: light.shadow_bias,
-                            is_directional: false,
-                        };
-                        assignment_count += 1;
-                    }
-                    gpu_light = gpu_light.with_point_shadow_slots(first_slot);
+                    let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                        (light.shadow_light_radius / far).clamp(0.0, 0.08)
+                    } else {
+                        0.0
+                    };
+                    assignments[slot] = ShadowAssignment {
+                        view_proj: Mat4::IDENTITY,
+                        bias: light.shadow_bias,
+                        pcss_uv_radius,
+                        is_directional: false,
+                        octa_point: Some((light.position, far)),
+                    };
+                    assignment_count += 1;
+                    gpu_light = gpu_light.with_point_shadow_slots(slot);
                 }
                 lighting.lights.push(gpu_light);
             }
@@ -339,6 +373,7 @@ impl Renderer {
         }
 
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
+        self.shadow_is_octa = [false; MAX_SHADOW_MAPS];
         let count = assignment_count;
         if count > 0 {
             let mut uploader = crate::upload::BufferUploader::new(
@@ -350,23 +385,42 @@ impl Renderer {
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));
             for (slot, a) in assignments[..count].iter().enumerate() {
-                lighting.shadows[slot] =
-                    self.shadow_atlas
-                        .slot_descriptor(slot, count, a.view_proj, a.bias);
-                self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
-                shadow_pass.upload_slot_with(&mut uploader, slot, a.view_proj);
-                if let Some(skinned_pass) = &self.skinned_pass {
-                    skinned_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
-                }
-                if let Some(vat_pass) = &self.vat_pass {
-                    vat_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
-                }
-                let frustum = Frustum::from_view_proj(a.view_proj);
-                shadow_frustums[slot] = if a.is_directional {
-                    frustum.without_near_plane()
+                lighting.shadow_light_radii[slot] = a.pcss_uv_radius;
+                if let Some((pos, far)) = a.octa_point {
+                    self.shadow_is_octa[slot] = true;
+                    lighting.shadows[slot] = self
+                        .shadow_atlas
+                        .octahedral_point_slot_descriptor(slot, count, pos, far, a.bias);
+                    self.shadow_cache
+                        .set_slot_view_proj(slot, octahedral_point_slot_matrix(pos, far));
+                    shadow_pass.upload_octa_slot_with(&mut uploader, slot, pos, far);
+                    if let Some(skinned_pass) = &self.skinned_pass {
+                        skinned_pass.upload_octa_shadow_slot_with(&mut uploader, slot, pos, far);
+                    }
+                    if let Some(vat_pass) = &self.vat_pass {
+                        vat_pass.upload_octa_shadow_slot_with(&mut uploader, slot, pos, far);
+                    }
+                    shadow_frustums[slot] =
+                        Frustum::from_view_proj(point_light_shadow_bounds_matrix(pos, far));
                 } else {
-                    frustum
-                };
+                    lighting.shadows[slot] =
+                        self.shadow_atlas
+                            .slot_descriptor(slot, count, a.view_proj, a.bias);
+                    self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
+                    shadow_pass.upload_slot_with(&mut uploader, slot, a.view_proj);
+                    if let Some(skinned_pass) = &self.skinned_pass {
+                        skinned_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
+                    }
+                    if let Some(vat_pass) = &self.vat_pass {
+                        vat_pass.upload_shadow_slot_with(&mut uploader, slot, a.view_proj);
+                    }
+                    let frustum = Frustum::from_view_proj(a.view_proj);
+                    shadow_frustums[slot] = if a.is_directional {
+                        frustum.without_near_plane()
+                    } else {
+                        frustum
+                    };
+                }
             }
         }
         lighting.shadow_count = count as u32;

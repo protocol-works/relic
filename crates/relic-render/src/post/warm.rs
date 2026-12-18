@@ -15,6 +15,7 @@ use super::outline::OutlineOverlayPipelines;
 use super::outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
+use super::shaders::CompositeKey;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
 #[cfg(feature = "postfx-extended")]
@@ -71,7 +72,18 @@ impl EffectComposer {
         let mut compiled = 0_usize;
         let mut remaining = 0_usize;
 
-        // 1. Tone-mapping composite pipeline for the active output format.
+        // 1. Tone-mapping composite pipeline for the active output format and config key.
+        #[cfg(feature = "compute")]
+        let froxel_on =
+            cfg.froxel_fog.is_some_and(|c| c.active()) && supports_froxel_compute(device);
+        #[cfg(not(feature = "compute"))]
+        let froxel_on = false;
+        #[cfg(feature = "compute")]
+        let rc_on = cfg.radiance_cascades.is_some_and(|c| c.active())
+            && supports_radiance_cascades_compute(device);
+        #[cfg(not(feature = "compute"))]
+        let rc_on = false;
+        let comp_key = CompositeKey::predicted(cfg, froxel_on, rc_on);
         let use_aa_intermediate = cfg.smaa.enabled || cfg.fxaa;
         let composite_format = if use_aa_intermediate {
             FXAA_INTERMEDIATE_FORMAT
@@ -81,11 +93,11 @@ impl EffectComposer {
         let composite_warm = if multisampled {
             self.composite_msaa
                 .as_ref()
-                .is_some_and(|c| c.get(composite_format).is_some())
+                .is_some_and(|c| c.get(composite_format, comp_key).is_some())
         } else {
             self.composite_1x
                 .as_ref()
-                .is_some_and(|c| c.get(composite_format).is_some())
+                .is_some_and(|c| c.get(composite_format, comp_key).is_some())
         };
         if !composite_warm {
             if compiled < max_pipelines {
@@ -96,7 +108,7 @@ impl EffectComposer {
                     self.composite_1x
                         .get_or_insert_with(|| CompositePipelines::new(device, false))
                 };
-                let _ = comp.pipeline_for(device, composite_format);
+                let _ = comp.pipeline_for(device, composite_format, comp_key);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -154,9 +166,10 @@ impl EffectComposer {
             && self.bloom_wide_prefilter_pipeline.get().is_none()
         {
             if compiled < max_pipelines {
-                let _ = self
-                    .bloom_wide_prefilter_pipeline
-                    .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl));
+                let hdr_format = self.hdr_format();
+                let _ = self.bloom_wide_prefilter_pipeline.get_or_init(|| {
+                    bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format)
+                });
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -214,10 +227,11 @@ impl EffectComposer {
                 .is_some_and(|s| s.has_pipelines_for(multisampled))
         {
             if compiled < max_pipelines {
+                let hdr_format = self.hdr_format();
                 self.lazy
                     .radiance_cascades
                     .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
-                    .ensure_pipelines(device, multisampled);
+                    .ensure_pipelines(device, multisampled, hdr_format);
                 compiled += 1;
             } else {
                 remaining += 1;

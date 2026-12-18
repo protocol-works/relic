@@ -62,6 +62,7 @@ struct Uniforms {
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
     gobos: array<SpotGoboSlot, 8>,
+    shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;

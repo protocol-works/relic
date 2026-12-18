@@ -171,6 +171,9 @@ pub struct Reflector {
     /// Animation speed multiplier applied to [`crate::Scene::time`] for surface ripples (default
     /// `1.0`).
     pub ripple_speed: f32,
+    /// Optional maximum distance from the mirrored camera beyond which meshes are culled from the
+    /// reflection pass (`None` = unlimited, default `None`).
+    pub max_draw_distance: Option<f32>,
 }
 
 impl Reflector {
@@ -188,6 +191,7 @@ impl Reflector {
             ripple_strength: 0.0,
             ripple_scale: 4.0,
             ripple_speed: 1.0,
+            max_draw_distance: None,
         }
     }
 
@@ -275,6 +279,15 @@ impl Reflector {
         };
         self
     }
+
+    /// Limits the reflection pass to geometry whose bounding box lies within `distance` world
+    /// units of the mirrored camera, culling distant detail to cut reflection draw and triangle
+    /// counts. Non-positive or non-finite values disable distance culling (`None`).
+    #[must_use]
+    pub fn with_max_draw_distance(mut self, distance: f32) -> Self {
+        self.max_draw_distance = (distance.is_finite() && distance > 0.0).then_some(distance);
+        self
+    }
 }
 
 /// A [`Reflector`] registered in a [`Scene`], attached to `node`.
@@ -300,6 +313,9 @@ pub struct ReflectorEntry {
     pub ripple_scale: f32,
     /// Procedural ripple animation speed multiplier on [`crate::Scene::time`].
     pub ripple_speed: f32,
+    /// Optional maximum distance from the mirrored camera for culling distant geometry in the
+    /// reflection pass (`None` = unlimited).
+    pub max_draw_distance: Option<f32>,
 }
 
 /// The camera that sees what a mirror on the plane through `point` with unit `normal` shows to
@@ -569,6 +585,25 @@ mod tests {
         // The eye is on the kept side, so the plane cannot stand in for the near plane.
         let clipped = camera.with_clip_plane(Some(Vec4::new(0.0, 1.0, 0.0, 0.0)));
         assert_eq!(clipped.proj_matrix(), camera.proj_matrix());
+    }
+
+    #[test]
+    fn reflector_max_draw_distance_defaults_none_and_sanitizes() {
+        let r = Reflector::new(4.0, 4.0);
+        assert_eq!(r.max_draw_distance, None);
+        assert_eq!(
+            r.clone().with_max_draw_distance(25.0).max_draw_distance,
+            Some(25.0)
+        );
+        assert_eq!(
+            r.clone().with_max_draw_distance(0.0).max_draw_distance,
+            None
+        );
+        assert_eq!(
+            r.clone().with_max_draw_distance(-5.0).max_draw_distance,
+            None
+        );
+        assert_eq!(r.with_max_draw_distance(f32::NAN).max_draw_distance, None);
     }
 
     #[test]

@@ -52,6 +52,9 @@ impl UpstreamConfig {
             vignette: _,
             froxel_fog,
             radiance_cascades,
+            hdr_compact: _,
+            #[cfg(feature = "postfx-cinematic")]
+                cinematic: _,
         } = *config;
         Self {
             ssao,

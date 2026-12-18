@@ -125,6 +125,80 @@ impl Renderer {
             if partial_update && !self.shadow_cache.is_dirty(slot) {
                 continue;
             }
+            if self.shadow_is_octa[slot] {
+                if partial_update {
+                    self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
+                    shadow_pass.clear_tile(&mut pass);
+                }
+                for hemi in 0..2 {
+                    self.shadow_atlas
+                        .set_tile_hemisphere_viewport(&mut pass, slot, count, hemi);
+                    if !self.shadow_draws[slot].is_empty() {
+                        let slot_bg = shadow_pass.octa_slot_bind_group(slot, hemi);
+                        let mut active_pipe = ActiveShadowPipe::None;
+                        let mut active_batch_ptr = 0usize;
+                        let mut active_mat_ptr = 0usize;
+                        for draw in &self.shadow_draws[slot] {
+                            let Some(batch) = self.batches.get(&draw.key) else {
+                                continue;
+                            };
+                            if let Some((tex, double_sided)) = draw.cutout {
+                                if active_pipe != ActiveShadowPipe::Cutout(double_sided) {
+                                    shadow_pass.bind_octa_cutout_pipeline(&mut pass, double_sided);
+                                    pass.set_bind_group(0, slot_bg, &[]);
+                                    active_pipe = ActiveShadowPipe::Cutout(double_sided);
+                                    active_batch_ptr = 0;
+                                    active_mat_ptr = 0;
+                                }
+                                let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
+                                batch.pass.draw_shadow_cutout_tracked(
+                                    &mut pass,
+                                    mat_bg,
+                                    draw.range.clone(),
+                                    &mut active_batch_ptr,
+                                    &mut active_mat_ptr,
+                                );
+                            } else {
+                                if active_pipe != ActiveShadowPipe::DepthOnly {
+                                    shadow_pass.bind_octa_pipeline(&mut pass);
+                                    pass.set_bind_group(0, slot_bg, &[]);
+                                    active_pipe = ActiveShadowPipe::DepthOnly;
+                                    active_batch_ptr = 0;
+                                }
+                                batch.pass.draw_shadow_tracked(
+                                    &mut pass,
+                                    draw.range.clone(),
+                                    &mut active_batch_ptr,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(skinned_pass) = &self.skinned_pass {
+                        for range in &self.skinned_shadow_draws[slot] {
+                            skinned_pass.draw_octa_shadow_range(
+                                &mut pass,
+                                slot,
+                                hemi,
+                                range.clone(),
+                            );
+                        }
+                    }
+                    if let Some(vat_pass) = &self.vat_pass {
+                        for d in &self.vat_state.shadow_draws[slot] {
+                            vat_pass.draw_octa_shadow(
+                                &mut pass,
+                                slot,
+                                hemi,
+                                d.double_sided,
+                                d.carrier,
+                                d.source_slot,
+                                d.range.clone(),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
             if partial_update {
                 shadow_pass.clear_tile(&mut pass);
@@ -285,6 +359,8 @@ impl Renderer {
             shader_pass.draw_range(pass, 0..self.opaque_shader_count);
         }
         self.draw_lines(pass, &self.opaque_line_draws);
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.draw_opaque(pass);
         self.offscreen.draw_mirrors(pass);
         match self.backdrop {
             ActiveBackdrop::None => {}
@@ -373,6 +449,8 @@ impl Renderer {
         }
 
         self.draw_lines(pass, &self.transparent_line_draws);
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.draw_transparent(pass);
         if let Some(points) = &self.points {
             for draw in &self.points_draws {
                 let bg = draw

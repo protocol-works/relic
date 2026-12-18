@@ -7,7 +7,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-use super::HDR_COLOR_FORMAT;
 use super::config::SsaoConfig;
 use super::shaders::{MULTI_BOUNCE_AO_WGSL, VBGI_RECEIVER_WGSL};
 use super::stage::{
@@ -136,6 +135,7 @@ pub(super) struct OcclusionUniforms {
 #[derive(Debug)]
 struct OcclusionPipeline {
     msaa: bool,
+    hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
 }
@@ -167,8 +167,12 @@ impl OcclusionStage {
         ao: &wgpu::TextureView,
         ao_norm: &wgpu::TextureView,
     ) -> wgpu::TextureView {
-        if self.pipeline.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
-            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa));
+        if self
+            .pipeline
+            .as_ref()
+            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
+        {
+            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa, cx.hdr_format));
             self.bind_group = None;
         }
         if cx.rebuild {
@@ -180,7 +184,7 @@ impl OcclusionStage {
                 "relic-occlusion-color",
                 cx.width,
                 cx.height,
-                HDR_COLOR_FORMAT,
+                cx.hdr_format,
             )
         });
         if self.bind_group.is_none()
@@ -304,7 +308,11 @@ impl OcclusionStage {
         self.out.as_ref().map_or(0, Attachment::bytes)
     }
 
-    fn build_pipeline(device: &wgpu::Device, msaa: bool) -> OcclusionPipeline {
+    fn build_pipeline(
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+    ) -> OcclusionPipeline {
         let body = format!("{MULTI_BOUNCE_AO_WGSL}\n{VBGI_RECEIVER_WGSL}\n{OCCLUSION_BODY_WGSL}");
         let shader = fullscreen_shader(device, "relic-occlusion-shader", Some(msaa), &body);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -324,10 +332,11 @@ impl OcclusionStage {
             &bgl,
             &shader,
             "fs_occlusion",
-            HDR_COLOR_FORMAT,
+            hdr_format,
         );
         OcclusionPipeline {
             msaa,
+            hdr_format,
             bgl,
             pipeline,
         }
@@ -367,6 +376,14 @@ fn view_pos(px: vec2<i32>, depth: f32) -> vec3<f32> {
     return v.xyz / max(v.w, 1e-6);
 }
 
+fn view_z_occ(px: vec2<i32>, depth: f32) -> f32 {
+    let uv = px_to_uv(px);
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
+    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
+    return vz / max(vw, 1e-6);
+}
+
 // Fraction of key light blocked by nearby screen-space occluders along the ray toward the light.
 fn contact_shadow(px: vec2<i32>, d_c: f32) -> f32 {
     let p_c = view_pos(px, d_c);
@@ -380,12 +397,12 @@ fn contact_shadow(px: vec2<i32>, d_c: f32) -> f32 {
     let d_r = load_depth(px_r);
     let d_u = load_depth(px_u);
     let d_d = load_depth(px_d);
-    let p_l = view_pos(px_l, d_l);
-    let p_r = view_pos(px_r, d_r);
-    let p_u = view_pos(px_u, d_u);
-    let p_d = view_pos(px_d, d_d);
-    let dp_dx = select(p_c - p_l, p_r - p_c, abs(d_r - d_c) < abs(d_c - d_l));
-    let dp_dy = select(p_c - p_d, p_u - p_c, abs(d_u - d_c) < abs(d_c - d_d));
+    let use_r = abs(d_r - d_c) < abs(d_c - d_l);
+    let use_u = abs(d_u - d_c) < abs(d_c - d_d);
+    let p_x = view_pos(select(px_l, px_r, use_r), select(d_l, d_r, use_r));
+    let p_y = view_pos(select(px_d, px_u, use_u), select(d_d, d_u, use_u));
+    let dp_dx = select(p_c - p_x, p_x - p_c, use_r);
+    let dp_dy = select(p_c - p_y, p_y - p_c, use_u);
     let raw_n = cross(dp_dx, dp_dy);
     let n_len2 = dot(raw_n, raw_n);
     if n_len2 <= 1e-14 {
@@ -431,7 +448,7 @@ fn contact_shadow(px: vec2<i32>, d_c: f32) -> f32 {
             continue;
         }
         // View-space z is negative in front of the camera: a larger z is closer to the viewer.
-        let delta = view_pos(s_px, s_depth).z - s.z;
+        let delta = view_z_occ(s_px, s_depth) - s.z;
         if delta > min_delta && delta < thickness {
             let reach = t / max_dist;
             return (1.0 - reach * reach) * smoothstep(0.0, 0.15, ndl);
@@ -445,8 +462,8 @@ fn unpack_ao_depth_occ(texel: vec4<f32>) -> f32 {
     return f32((channels.x << 16u) | (channels.y << 8u) | channels.z) / 16777216.0;
 }
 
-fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback_ao: f32) -> f32 {
-    let z_full = view_pos(px, d_full).z;
+fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> f32 {
+    let z_full = view_z_occ(px, d_full);
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
     let max_ao = ao_dims - vec2<i32>(1);
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
@@ -463,18 +480,21 @@ fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback
             let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
             let d_ao = unpack_ao_depth_occ(textureLoad(ao_norm_tex, p, 0));
             if d_ao < 0.99999 {
-                let z_ao = view_pos(px, d_ao).z;
+                let z_ao = view_z_occ(px, d_ao);
                 let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma);
                 sum_ao += textureLoad(ao_tex, p, 0).r * w;
                 sum_w += w;
             }
         }
     }
-    return select(fallback_ao, sum_ao / sum_w, sum_w > 1e-5);
+    if sum_w > 1e-5 {
+        return sum_ao / sum_w;
+    }
+    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0).r;
 }
 
-fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallback: vec4<f32>) -> vec4<f32> {
-    let z_full = view_pos(px, d_full).z;
+fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> vec4<f32> {
+    let z_full = view_z_occ(px, d_full);
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
     let max_ao = ao_dims - vec2<i32>(1);
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
@@ -525,49 +545,55 @@ fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32, fallba
             }
         }
     }
-    return select(fallback, sum_val / sum_w, sum_w > 1e-5);
+    if sum_w > 1e-5 {
+        return sum_val / sum_w;
+    }
+    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0);
 }
 
 @fragment
 fn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {
     let px = clamp_px(vec2<i32>(in.position.xy));
     let color = textureLoad(color_tex, px, 0);
-    let ao_texel = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0);
     let rgb = max(color.rgb, vec3<f32>(0.0));
 
     var visibility = vec3<f32>(1.0);
     var gi_bounce = vec3<f32>(0.0);
     let d_c = load_depth(px);
-    if u.params.w > 0.5 {
-        if u.params2.z > 0.5 {
-            if d_c < 0.99999 {
-                var vbgi_val = ao_texel;
+    if d_c < 0.99999 {
+        if u.params.w > 0.5 {
+            if u.params2.z > 0.5 {
+                var vbgi_val: vec4<f32>;
                 if u.params3.x > 0.5 {
-                    vbgi_val = bilateral_upsample_vbgi_occ(in.uv, px, d_c, ao_texel);
+                    vbgi_val = bilateral_upsample_vbgi_occ(in.uv, px, d_c);
+                } else {
+                    vbgi_val = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0);
                 }
                 let ao_val = clamp(vbgi_val.a, 0.0, 1.0);
                 let gi_rgb = max(vbgi_val.rgb, vec3<f32>(0.0));
-                visibility = select(
-                    vec3<f32>(ao_val),
-                    multi_bounce_ao(ao_val, estimate_hdr_albedo(rgb)),
-                    u.params2.y > 0.5,
-                );
+                if u.params2.y > 0.5 {
+                    visibility = multi_bounce_ao(ao_val, estimate_hdr_albedo(rgb));
+                } else {
+                    visibility = vec3<f32>(ao_val);
+                }
                 gi_bounce = vbgi_receiver_albedo(rgb) * gi_rgb * max(u.params2.w, 0.0);
+            } else {
+                var ao: f32;
+                if u.params3.x > 0.5 {
+                    ao = bilateral_upsample_ao_occ(in.uv, px, d_c);
+                } else {
+                    ao = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0).r;
+                }
+                if u.params2.y > 0.5 {
+                    visibility = multi_bounce_ao(ao, estimate_hdr_albedo(rgb));
+                } else {
+                    visibility = vec3<f32>(ao);
+                }
             }
-        } else {
-            var ao = ao_texel.r;
-            if u.params3.x > 0.5 && d_c < 0.99999 {
-                ao = bilateral_upsample_ao_occ(in.uv, px, d_c, ao);
-            }
-            visibility = select(
-                vec3<f32>(ao),
-                multi_bounce_ao(ao, estimate_hdr_albedo(rgb)),
-                u.params2.y > 0.5,
-            );
         }
-    }
-    if u.light_dir.w > 0.5 && d_c < 0.99999 {
-        visibility = visibility * (1.0 - u.params.z * contact_shadow(px, d_c));
+        if u.light_dir.w > 0.5 {
+            visibility = visibility * (1.0 - u.params.z * contact_shadow(px, d_c));
+        }
     }
 
     // Shield self-luminous HDR emissive pixels from occlusion darkening.

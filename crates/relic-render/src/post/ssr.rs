@@ -12,8 +12,6 @@
 use bytemuck::{Pod, Zeroable};
 
 #[cfg(feature = "postfx-extended")]
-use super::HDR_COLOR_FORMAT;
-#[cfg(feature = "postfx-extended")]
 use super::ssr_surface::{SURFACE_NORMAL_FORMAT, SURFACE_SPECULAR_FORMAT, SsrSurfacePipeline};
 #[cfg(feature = "postfx-extended")]
 use super::ssr_wgsl::{
@@ -185,6 +183,7 @@ struct SurfaceTargets {
 #[derive(Debug)]
 struct SsrPipelines {
     msaa: bool,
+    hdr_format: wgpu::TextureFormat,
     hiz_copy_bgl: wgpu::BindGroupLayout,
     hiz_copy: wgpu::RenderPipeline,
     hiz_down_bgl: wgpu::BindGroupLayout,
@@ -413,8 +412,12 @@ impl SsrStage {
         color: &wgpu::TextureView,
     ) -> Option<wgpu::TextureView> {
         let surface = self.surface.as_ref()?;
-        if self.pipelines.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
-            self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa));
+        if self
+            .pipelines
+            .as_ref()
+            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
+        {
+            self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa, cx.hdr_format));
             self.bind_groups = None;
         }
         if cx.rebuild {
@@ -434,7 +437,7 @@ impl SsrStage {
                 "relic-ssr-color-pyramid",
                 cx.width.div_ceil(2),
                 cx.height.div_ceil(2),
-                HDR_COLOR_FORMAT,
+                cx.hdr_format,
                 MAX_PYRAMID_LEVELS,
             ),
             out: Attachment::new(
@@ -442,7 +445,7 @@ impl SsrStage {
                 "relic-ssr-color",
                 cx.width,
                 cx.height,
-                HDR_COLOR_FORMAT,
+                cx.hdr_format,
             ),
         });
         if self.bind_groups.is_none()
@@ -604,7 +607,11 @@ impl SsrStage {
         surface + targets
     }
 
-    fn build_pipelines(device: &wgpu::Device, msaa: bool) -> SsrPipelines {
+    fn build_pipelines(
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+    ) -> SsrPipelines {
         let frag = wgpu::ShaderStages::FRAGMENT;
         let hiz_copy_shader = fullscreen_shader(
             device,
@@ -650,6 +657,7 @@ impl SsrStage {
         });
         SsrPipelines {
             msaa,
+            hdr_format,
             hiz_copy: depth_pipeline(
                 device,
                 "relic-ssr-hiz-copy-pipeline",
@@ -670,7 +678,7 @@ impl SsrStage {
                 &pyramid_bgl,
                 &pyramid_shader,
                 "fs_pyramid_down",
-                HDR_COLOR_FORMAT,
+                hdr_format,
             ),
             resolve: fullscreen_pipeline(
                 device,
@@ -678,7 +686,7 @@ impl SsrStage {
                 &resolve_bgl,
                 &resolve_shader,
                 "fs_ssr",
-                HDR_COLOR_FORMAT,
+                hdr_format,
             ),
             hiz_copy_bgl,
             hiz_down_bgl,

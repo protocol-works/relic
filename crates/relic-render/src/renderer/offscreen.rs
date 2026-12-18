@@ -39,6 +39,31 @@ pub(super) struct ViewPass {
     /// Whether this view is a planar mirror or water reflection pass, which skips objects with
     /// `reflect_in_mirrors = false`.
     pub(super) mirror: bool,
+    /// Optional maximum distance from the view's camera beyond which geometry is culled (`None` =
+    /// unlimited). Used by planar mirror and water reflection passes.
+    pub(super) max_draw_distance: Option<f32>,
+}
+
+/// Returns `true` when an object (with optional `world_aabb` and fallback `world_pos`) lies
+/// within `max_draw_distance` of `eye` (or when `max_draw_distance` is `None`).
+///
+/// Uses the closest point on `world_aabb` to `eye` so large architectural meshes whose center is
+/// far away are never popped out prematurely while distant props are culled cleanly.
+#[inline]
+pub(super) fn within_draw_distance(
+    eye: Vec3,
+    world_aabb: Option<Aabb>,
+    world_pos: Vec3,
+    max_draw_distance: Option<f32>,
+) -> bool {
+    let Some(max_d) = max_draw_distance else {
+        return true;
+    };
+    let closest = match world_aabb {
+        Some(b) => eye.clamp(b.min, b.max),
+        None => world_pos,
+    };
+    closest.distance_squared(eye) <= max_d * max_d
 }
 
 /// A view slot: the identity of the scene's registry ([`Scene::offscreen_views_id`]) and the
@@ -165,6 +190,12 @@ impl OffscreenViews {
     #[inline]
     pub(super) fn is_mirror_pass(&self) -> bool {
         self.pass.is_some_and(|p| p.mirror)
+    }
+
+    /// Optional maximum draw distance for the active offscreen pass (`None` on the main view).
+    #[inline]
+    pub(super) fn max_draw_distance(&self) -> Option<f32> {
+        self.pass.and_then(|p| p.max_draw_distance)
     }
 
     /// The probe environment that lights the batch `key`, if it is a probed mesh.
@@ -649,6 +680,7 @@ impl Renderer {
                         ViewPass {
                             hide_probe: Some(id.index()),
                             mirror: false,
+                            max_draw_distance: None,
                         },
                         None,
                         true,
@@ -752,6 +784,7 @@ impl Renderer {
                 ViewPass {
                     hide_probe: None,
                     mirror: true,
+                    max_draw_distance: entry.max_draw_distance,
                 },
                 None,
                 false,

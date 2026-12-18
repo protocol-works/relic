@@ -228,6 +228,7 @@ pub struct Renderer {
     shadow_last_used_frame: u64,
     shadow_pass: Option<ShadowPass>,
     shadow_count: usize,
+    shadow_is_octa: [bool; MAX_SHADOW_MAPS],
     shaft_lights: LightShaftLights,
     shadow_draws: [Vec<ShadowBatchDraw>; MAX_SHADOW_MAPS],
     skinned_shadow_draws: [Vec<Range<usize>>; MAX_SHADOW_MAPS],
@@ -259,6 +260,8 @@ pub struct Renderer {
     outline_skinned_draws: Vec<Range<usize>>,
     opaque_line_draws: Vec<LineDraw>,
     transparent_line_draws: Vec<LineDraw>,
+    #[cfg(feature = "wide-lines")]
+    wide_lines: crate::wide_lines::WideLinesState,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -335,6 +338,7 @@ impl Renderer {
             shadow_last_used_frame: 0,
             shadow_pass: None,
             shadow_count: 0,
+            shadow_is_octa: [false; MAX_SHADOW_MAPS],
             shaft_lights: LightShaftLights::default(),
             shadow_draws: std::array::from_fn(|_| Vec::new()),
             skinned_shadow_draws: std::array::from_fn(|_| Vec::new()),
@@ -366,6 +370,8 @@ impl Renderer {
             outline_skinned_draws: Vec::new(),
             opaque_line_draws: Vec::new(),
             transparent_line_draws: Vec::new(),
+            #[cfg(feature = "wide-lines")]
+            wide_lines: crate::wide_lines::WideLinesState::default(),
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -497,6 +503,8 @@ impl Renderer {
             self.sprite_bgs.clear();
         }
         self.lines = None;
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.reset_pass();
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -581,6 +589,7 @@ impl Renderer {
 
         let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
         let mirror_pass = self.offscreen.is_mirror_pass();
+        let max_draw_distance = self.offscreen.max_draw_distance();
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
@@ -608,6 +617,15 @@ impl Renderer {
             let plain = entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
             let key = self.probed_key(entry.node, probe, key, plain);
             let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
+            if !offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world.w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
 
@@ -786,6 +804,15 @@ impl Renderer {
                 continue;
             }
             let world_aabb = entry.world_aabb(worlds);
+            if !offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world_of(entry.node).w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
 
@@ -938,6 +965,12 @@ impl Renderer {
                 continue;
             }
             let world = world_of(entry.node);
+            #[cfg(feature = "wide-lines")]
+            if entry.width > 0.0 {
+                self.wide_lines
+                    .push_entry(world, entry, line_blend(entry.blend_mode));
+                continue;
+            }
             let start = self.line_verts.len() as u32;
             self.line_verts.extend(
                 entry
@@ -1776,6 +1809,8 @@ impl Renderer {
         self.decals.clear_draws();
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.clear_frame();
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();

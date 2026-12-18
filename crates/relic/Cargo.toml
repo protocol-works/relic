@@ -21,6 +21,11 @@ compute = ["physics", "relic-render/compute"]
 # Extended lazy post-processing stages in `relic-render` (Bokeh DoF, Light Shafts, SSR, SMAA 1×).
 # Enabled by default; disable with `default-features = false` for slim `wasm32` builds.
 postfx-extended = ["relic-render/postfx-extended"]
+# Opt-in GPU screen-space anti-aliased wide emissive polylines (`WideLinePass`, `WideLineSegment`).
+wide-lines = ["relic-core/wide-lines", "relic-render/wide-lines"]
+# Opt-in cinematic post-processing stage (Chromatic Aberration, CRT Scanlines / Phosphor Grid,
+# and Camera Motion Blur via `CinematicPostConfig`).
+postfx-cinematic = ["relic-render/postfx-cinematic"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

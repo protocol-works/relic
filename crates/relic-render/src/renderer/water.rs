@@ -300,6 +300,7 @@ impl Renderer {
                 ViewPass {
                     hide_probe: None,
                     mirror: true,
+                    max_draw_distance: entry.surface.max_draw_distance,
                 },
                 None,
                 false,

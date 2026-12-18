@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use relic_core::{Aabb, Camera};
 use wgpu::util::DeviceExt;
 
@@ -29,7 +29,7 @@ use crate::mesh::{
     SceneBindGroupKey, SceneLighting, SharedMeshResources,
 };
 use crate::post::OUTLINE_MASK_FORMAT;
-use crate::shadow::MAX_SHADOW_MAPS;
+use crate::shadow::{MAX_SHADOW_MAPS, OctaShadowSlotUniforms};
 
 /// Static carrier vertex storing normalized `[0.0..=1.0]` `(u, v)` surface coordinates (8 bytes).
 #[repr(C)]
@@ -137,11 +137,14 @@ pub struct VatMeshPass {
     formats: TargetFormats,
     pbr_layout: wgpu::PipelineLayout,
     aux_layout: wgpu::PipelineLayout,
+    octa_layout: wgpu::PipelineLayout,
     pbr_shader: OnceLock<wgpu::ShaderModule>,
     aux_shader: OnceLock<wgpu::ShaderModule>,
+    octa_shader: OnceLock<wgpu::ShaderModule>,
     pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
     shadow_cull_pipeline: OnceLock<wgpu::RenderPipeline>,
     shadow_double_sided_pipeline: OnceLock<wgpu::RenderPipeline>,
+    octa_shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
     outline_mask_pipeline: OnceLock<wgpu::RenderPipeline>,
     shared: Arc<SharedMeshResources>,
     vat_bgl: wgpu::BindGroupLayout,
@@ -152,6 +155,8 @@ pub struct VatMeshPass {
     frame: LitFrameBindings,
     shadow_slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
     shadow_slot_bgs: [wgpu::BindGroup; MAX_SHADOW_MAPS],
+    octa_shadow_slot_buffers: [[wgpu::Buffer; 2]; MAX_SHADOW_MAPS],
+    octa_shadow_slot_bgs: [[wgpu::BindGroup; 2]; MAX_SHADOW_MAPS],
     outline_cam_buf: wgpu::Buffer,
     outline_cam_bg: wgpu::BindGroup,
     carriers: HashMap<VatCarrierKey, CachedCarrierGpu>,
@@ -212,6 +217,15 @@ impl VatMeshPass {
             bind_group_layouts: &[Some(&proj_bgl), Some(&vat_bgl)],
             immediate_size: 0,
         });
+        let octa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-vat-octa-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        });
+        let octa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-vat-octa-pl"),
+            bind_group_layouts: &[Some(&octa_bgl), Some(&vat_bgl)],
+            immediate_size: 0,
+        });
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-vat-scene-ub"),
@@ -261,16 +275,45 @@ impl VatMeshPass {
             mapped_at_creation: false,
         });
 
+        let octa_shadow_slot_buffers: [[wgpu::Buffer; 2]; MAX_SHADOW_MAPS] =
+            std::array::from_fn(|i| {
+                std::array::from_fn(|h| {
+                    let label = format!("relic-vat-octa-shadow-slot-ub-{i}-{h}");
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(&label),
+                        contents: bytemuck::bytes_of(&OctaShadowSlotUniforms::zeroed()),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    })
+                })
+            });
+        let octa_shadow_slot_bgs: [[wgpu::BindGroup; 2]; MAX_SHADOW_MAPS] =
+            std::array::from_fn(|i| {
+                std::array::from_fn(|h| {
+                    let label = format!("relic-vat-octa-shadow-slot-bg-{i}-{h}");
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(&label),
+                        layout: &octa_bgl,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: octa_shadow_slot_buffers[i][h].as_entire_binding(),
+                        }],
+                    })
+                })
+            });
+
         Self {
             device: device.clone(),
             formats,
             pbr_layout,
             aux_layout,
+            octa_layout,
             pbr_shader: OnceLock::new(),
             aux_shader: OnceLock::new(),
+            octa_shader: OnceLock::new(),
             pipelines: std::array::from_fn(|_| OnceLock::new()),
             shadow_cull_pipeline: OnceLock::new(),
             shadow_double_sided_pipeline: OnceLock::new(),
+            octa_shadow_pipelines: [OnceLock::new(), OnceLock::new()],
             outline_mask_pipeline: OnceLock::new(),
             shared,
             vat_bgl,
@@ -281,6 +324,8 @@ impl VatMeshPass {
             frame: LitFrameBindings::default(),
             shadow_slot_buffers,
             shadow_slot_bgs,
+            octa_shadow_slot_buffers,
+            octa_shadow_slot_bgs,
             outline_cam_buf,
             outline_cam_bg,
             carriers: HashMap::new(),
@@ -433,6 +478,68 @@ impl VatMeshPass {
                         buffers: &aux_buffers,
                     },
                     fragment: None,
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        },
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
+    }
+
+    fn octa_shadow_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
+        let idx = usize::from(double_sided);
+        let cull_mode = if double_sided {
+            None
+        } else {
+            Some(wgpu::Face::Back)
+        };
+        let label = if double_sided {
+            "relic-vat-octa-shadow-ds-pipeline"
+        } else {
+            "relic-vat-octa-shadow-cull-pipeline"
+        };
+        self.octa_shadow_pipelines[idx].get_or_init(|| {
+            let shader = self.octa_shader.get_or_init(|| {
+                let src = wgsl::build_vat_octa_wgsl();
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("relic-vat-octa-shader"),
+                        source: wgpu::ShaderSource::Wgsl(src.into()),
+                    })
+            });
+            let aux_buffers = Self::aux_buffers();
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.octa_layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_octa"),
+                        compilation_options: Default::default(),
+                        buffers: &aux_buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_octa"),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    }),
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
                         front_face: wgpu::FrontFace::Ccw,
@@ -806,6 +913,23 @@ impl VatMeshPass {
         }
     }
 
+    /// Uploads a dual-hemisphere octahedral point-light shadow slot into `slot`.
+    pub(crate) fn upload_octa_shadow_slot_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        position: Vec3,
+        far: f32,
+    ) {
+        let Some(bufs) = self.octa_shadow_slot_buffers.get(slot) else {
+            return;
+        };
+        for (hemi, buf) in bufs.iter().enumerate() {
+            let u = OctaShadowSlotUniforms::new(position, far, hemi);
+            uploader.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+        }
+    }
+
     /// Uploads `camera.view_proj()` for silhouette selection-outline mask draws.
     pub fn upload_outline_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
@@ -909,6 +1033,51 @@ impl VatMeshPass {
         let pipe = self.shadow_pipeline(double_sided);
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, &self.shadow_slot_bgs[shadow_slot], &[]);
+        pass.set_bind_group(1, vat_bg, &[]);
+        pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..grid.index_count, 0, start..end);
+    }
+
+    /// Records a hardware-instanced octahedral point-light shadow draw for `(shadow_slot,
+    /// hemisphere)` into an active [`crate::ShadowAtlas`] pass.
+    pub(crate) fn draw_octa_shadow(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        shadow_slot: usize,
+        hemisphere: usize,
+        double_sided: bool,
+        carrier: VatCarrierKey,
+        source_slot: usize,
+        instance_range: Range<u32>,
+    ) {
+        let start = instance_range.start.min(self.instance_count);
+        let end = instance_range.end.min(self.instance_count);
+        if start >= end || shadow_slot >= MAX_SHADOW_MAPS {
+            return;
+        }
+        let Some(grid) = self.carriers.get(&carrier.grid()) else {
+            return;
+        };
+        let Some((_, vat_bg)) = self
+            .source_pool
+            .get(source_slot)
+            .and_then(|s| s.cached_bg.as_ref())
+        else {
+            return;
+        };
+        if grid.index_count == 0 {
+            return;
+        }
+
+        let pipe = self.octa_shadow_pipeline(double_sided);
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(
+            0,
+            &self.octa_shadow_slot_bgs[shadow_slot][hemisphere.min(1)],
+            &[],
+        );
         pass.set_bind_group(1, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));

@@ -759,6 +759,12 @@ impl Scene {
             vertices: lines.vertices,
             blend_mode: lines.blend_mode,
             depth_write: lines.depth_write,
+            #[cfg(feature = "wide-lines")]
+            width: lines.width,
+            #[cfg(feature = "wide-lines")]
+            width_world: lines.width_world,
+            #[cfg(feature = "wide-lines")]
+            emissive: lines.emissive,
         };
         if !is_new {
             if let Some(t) = self.graph.transform_mut(id) {

@@ -29,6 +29,8 @@ use crate::texture::sampled_texture_entry;
 mod bloom;
 mod bokeh;
 mod chain;
+#[cfg(feature = "postfx-cinematic")]
+mod cinematic;
 mod composite;
 mod config;
 mod contact;
@@ -59,6 +61,8 @@ mod vbgi;
 mod warm;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
+#[cfg(feature = "postfx-cinematic")]
+pub use cinematic::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
@@ -85,7 +89,7 @@ pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
-use shaders::{BLOOM_WGSL, FXAA_WGSL};
+use shaders::{BLOOM_WGSL, CompositeKey, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 use vbgi::{VbgiAttachments, VbgiPipelines};
 
@@ -291,8 +295,13 @@ impl EffectComposer {
         config: PostProcessConfig,
     ) -> Self {
         let samples = sanitize_samples(samples);
+        let hdr_format = if config.hdr_compact {
+            TargetFormats::hdr_compact(device.features(), samples).color
+        } else {
+            HDR_COLOR_FORMAT
+        };
         let hdr_formats = TargetFormats {
-            color: HDR_COLOR_FORMAT,
+            color: hdr_format,
             depth: DEPTH_FORMAT,
             samples,
         };
@@ -342,7 +351,7 @@ impl EffectComposer {
             &bloom_pl,
             &bloom_shader,
             "fs_bloom_prefilter",
-            HDR_COLOR_FORMAT,
+            hdr_format,
             None,
         );
         let bloom_downsample_pipeline = create_fullscreen_pipeline(
@@ -351,7 +360,7 @@ impl EffectComposer {
             &bloom_pl,
             &bloom_shader,
             "fs_bloom_downsample",
-            HDR_COLOR_FORMAT,
+            hdr_format,
             None,
         );
         let additive_blend = wgpu::BlendState {
@@ -372,7 +381,7 @@ impl EffectComposer {
             &bloom_pl,
             &bloom_shader,
             "fs_bloom_upsample",
-            HDR_COLOR_FORMAT,
+            hdr_format,
             Some(additive_blend),
         );
 
@@ -399,10 +408,19 @@ impl EffectComposer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let multisampled = hdr_target.samples() > 1;
+        let initial_comp_key = CompositeKey::predicted(&config, false, false);
         let (composite_1x, composite_msaa) = if multisampled {
-            (None, Some(CompositePipelines::new(device, true)))
+            let mut comp = CompositePipelines::new(device, true);
+            if config.fxaa_active() || config.smaa_active() {
+                let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
+            }
+            (None, Some(comp))
         } else {
-            (Some(CompositePipelines::new(device, false)), None)
+            let mut comp = CompositePipelines::new(device, false);
+            if config.fxaa_active() || config.smaa_active() {
+                let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
+            }
+            (Some(comp), None)
         };
         let initial_composite_bgl = if multisampled {
             &composite_msaa
@@ -464,7 +482,7 @@ impl EffectComposer {
         let (dummy_ao_tex, dummy_ao_view) =
             create_2d_attachment(device, "relic-post-dummy-ao", 1, 1, AO_COLOR_FORMAT);
         let (dummy_bloom_tex, dummy_bloom_view) =
-            create_2d_attachment(device, "relic-post-dummy-bloom", 1, 1, HDR_COLOR_FORMAT);
+            create_2d_attachment(device, "relic-post-dummy-bloom", 1, 1, hdr_format);
         let hdr_depth = hdr_target.depth_view().unwrap_or_else(|| unreachable!());
         let composite_bg = Self::build_composite_bg(
             device,
@@ -582,14 +600,16 @@ impl EffectComposer {
         }
         let scene = (self.hdr_target.width(), self.hdr_target.height());
         let (levels, skipped) = bloom::bloom_levels(self.scene_color_size(), scene);
+        let hdr_format = self.hdr_format();
         if skipped > 0 {
-            self.bloom_wide_prefilter_pipeline
-                .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl));
+            self.bloom_wide_prefilter_pipeline.get_or_init(|| {
+                bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format)
+            });
         }
         let mut bloom_mips = Vec::with_capacity(levels.len());
         for (level, (mw, mh)) in levels.into_iter().enumerate() {
             let label = format!("relic-bloom-mip-{level}");
-            let (tex, view) = create_2d_attachment(device, &label, mw, mh, HDR_COLOR_FORMAT);
+            let (tex, view) = create_2d_attachment(device, &label, mw, mh, hdr_format);
             bloom_mips.push(BloomMip {
                 width: mw,
                 height: mh,
@@ -837,11 +857,18 @@ impl EffectComposer {
         &self.hdr_target
     }
 
-    /// [`TargetFormats`] (`Rgba16Float`, `Depth32Float`, `samples`) that 3D passes must be
-    /// compiled against when drawing into [`Self::hdr_target`].
+    /// [`TargetFormats`] (`Rgba16Float` or opt-in `Rg11b10Ufloat`, `Depth32Float`, `samples`) that
+    /// 3D passes must be compiled against when drawing into [`Self::hdr_target`].
     #[inline]
     pub fn hdr_formats(&self) -> TargetFormats {
         self.hdr_target.formats()
+    }
+
+    /// Active HDR color texture format (`Rg11b10Ufloat` when [`PostProcessConfig::hdr_compact`] is
+    /// enabled on a supported device, or `Rgba16Float` otherwise).
+    #[inline]
+    pub fn hdr_format(&self) -> wgpu::TextureFormat {
+        self.hdr_target.formats().color
     }
 
     /// Active [`PostProcessConfig`].
@@ -871,7 +898,11 @@ impl EffectComposer {
         {
             self.attachments.composite_bg_dirty = true;
         }
-        if !(config.fxaa_active() || config.smaa_active()) {
+        #[cfg(feature = "postfx-cinematic")]
+        let keep_ldr = config.fxaa_active() || config.smaa_active() || config.cinematic_active();
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let keep_ldr = config.fxaa_active() || config.smaa_active();
+        if !keep_ldr {
             self.attachments.fxaa = None;
         }
         if !(config.outline.enabled && config.outline.thickness_px > 0.0) {
@@ -1088,8 +1119,12 @@ impl EffectComposer {
         let run_bloom = self.config.bloom.enabled && self.config.bloom.intensity > 0.0;
         let run_smaa = self.config.smaa_active();
         let run_fxaa = self.config.fxaa_active();
-        // FXAA and SMAA both read a tone-mapped LDR intermediate carrying perceptual luma.
-        let run_ldr = run_fxaa || run_smaa;
+        #[cfg(feature = "postfx-cinematic")]
+        let run_cinematic = self.config.cinematic_active();
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let run_cinematic = false;
+        // FXAA, SMAA, and Cinematic all read a tone-mapped LDR intermediate.
+        let run_ldr = run_fxaa || run_smaa || run_cinematic;
         let run_outline = self.config.outline.enabled
             && self.config.outline.thickness_px > 0.0
             && self.attachments.outline.is_some();
@@ -1119,7 +1154,14 @@ impl EffectComposer {
         } else {
             self.attachments.fxaa = None;
         }
-        self.prepare_smaa(device, dst_format, ldr_replaced);
+        let aa_dst_format = if run_cinematic {
+            FXAA_INTERMEDIATE_FORMAT
+        } else {
+            dst_format
+        };
+        #[cfg(feature = "postfx-cinematic")]
+        self.prepare_cinematic(device, run_fxaa || run_smaa);
+        self.prepare_smaa(device, aa_dst_format, ldr_replaced);
         if !(self.config.outline.enabled && self.config.outline.thickness_px > 0.0) {
             self.attachments.outline = None;
         }
@@ -1294,17 +1336,20 @@ impl EffectComposer {
             bytemuck::bytes_of(&comp_u),
         );
 
-        let _ = self
-            .active_composite_pipelines_mut(device)
-            .pipeline_for(device, composite_dst_format);
+        let comp_key = CompositeKey::new(&self.config, apply_ao, run_bloom, run_ldr);
+        let _ = self.active_composite_pipelines_mut(device).pipeline_for(
+            device,
+            composite_dst_format,
+            comp_key,
+        );
         let comp_pipeline = if self.hdr_target.samples() > 1 {
             self.composite_msaa
                 .as_ref()
-                .and_then(|c| c.get(composite_dst_format))
+                .and_then(|c| c.get(composite_dst_format, comp_key))
         } else {
             self.composite_1x
                 .as_ref()
-                .and_then(|c| c.get(composite_dst_format))
+                .and_then(|c| c.get(composite_dst_format, comp_key))
         };
         if let Some(comp_pipeline) = comp_pipeline {
             let stage3_view = if run_ldr && let Some(fxaa_att) = &self.attachments.fxaa {
@@ -1333,9 +1378,10 @@ impl EffectComposer {
             pass.draw(0..3, 0..1);
         }
 
-        // Stage 4: FXAA 3.11 perceptual-luma anti-aliasing pass into `dst_view`.
+        // Stage 4: FXAA 3.11 perceptual-luma anti-aliasing pass into `dst_view` (or the cinematic
+        // intermediate when cinematic post-FX follows).
         if run_fxaa {
-            self.ensure_fxaa_pipeline(device, dst_format);
+            self.ensure_fxaa_pipeline(device, aa_dst_format);
             let fxaa_u = FxaaUniforms {
                 texel_size: [1.0 / hdr_w, 1.0 / hdr_h, hdr_w, hdr_h],
             };
@@ -1347,34 +1393,70 @@ impl EffectComposer {
                 0,
                 bytemuck::bytes_of(&fxaa_u),
             );
-
-            if let (Some(fxaa_pipeline), Some(fxaa_att)) =
-                (self.fxaa_pipelines.get(&dst_format), &self.attachments.fxaa)
+        }
+        let aa_dst_view = {
+            #[cfg(feature = "postfx-cinematic")]
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-fxaa-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: dst_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("fxaa"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(fxaa_pipeline);
-                pass.set_bind_group(0, &fxaa_att.fxaa_bg, &[]);
-                pass.draw(0..3, 0..1);
+                if run_cinematic {
+                    self.cinematic_aa_target_view().unwrap_or(dst_view)
+                } else {
+                    dst_view
+                }
             }
+            #[cfg(not(feature = "postfx-cinematic"))]
+            {
+                dst_view
+            }
+        };
+        if run_fxaa
+            && let (Some(fxaa_pipeline), Some(fxaa_att)) = (
+                self.fxaa_pipelines.get(&aa_dst_format),
+                &self.attachments.fxaa,
+            )
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-fxaa-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: aa_dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timestamps("fxaa"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(fxaa_pipeline);
+            pass.set_bind_group(0, &fxaa_att.fxaa_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         if run_smaa {
-            self.encode_smaa(queue, encoder, belt.as_deref_mut(), dst_view, dst_format);
+            self.encode_smaa(
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                aa_dst_view,
+                aa_dst_format,
+            );
+        }
+
+        #[cfg(feature = "postfx-cinematic")]
+        if run_cinematic {
+            self.encode_cinematic(
+                device,
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                camera,
+                run_fxaa || run_smaa,
+                dst_view,
+                dst_format,
+            );
         }
 
         // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.

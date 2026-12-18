@@ -161,6 +161,7 @@ pub(super) struct BokehUniforms {
 #[derive(Debug)]
 struct BokehPipelines {
     msaa: bool,
+    hdr_format: wgpu::TextureFormat,
     prefilter_bgl: wgpu::BindGroupLayout,
     prefilter: wgpu::RenderPipeline,
     gather_bgl: wgpu::BindGroupLayout,
@@ -215,8 +216,12 @@ impl BokehStage {
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
     ) -> wgpu::TextureView {
-        if self.pipelines.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
-            self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa));
+        if self
+            .pipelines
+            .as_ref()
+            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
+        {
+            self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa, cx.hdr_format));
             self.bind_groups = None;
         }
         if cx.rebuild {
@@ -238,7 +243,7 @@ impl BokehStage {
                     "relic-bokeh-color",
                     cx.width,
                     cx.height,
-                    HDR_COLOR_FORMAT,
+                    cx.hdr_format,
                 ),
             }
         });
@@ -361,7 +366,11 @@ impl BokehStage {
         })
     }
 
-    fn build_pipelines(device: &wgpu::Device, msaa: bool) -> BokehPipelines {
+    fn build_pipelines(
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+    ) -> BokehPipelines {
         let frag = wgpu::ShaderStages::FRAGMENT;
         let depth_shader = |label, body: &str| {
             let depth_decl = if msaa {
@@ -404,28 +413,32 @@ impl BokehStage {
                 sampled_texture_entry(5),
             ],
         });
-        let pipeline = |label, bgl, shader, entry| {
-            fullscreen_pipeline(device, label, bgl, shader, entry, HDR_COLOR_FORMAT)
+        let pipeline = |label, bgl, shader, entry, format| {
+            fullscreen_pipeline(device, label, bgl, shader, entry, format)
         };
         BokehPipelines {
             msaa,
+            hdr_format,
             prefilter: pipeline(
                 "relic-bokeh-prefilter-pipeline",
                 &prefilter_bgl,
                 &prefilter_shader,
                 "fs_bokeh_prefilter",
+                HDR_COLOR_FORMAT,
             ),
             gather: pipeline(
                 "relic-bokeh-gather-pipeline",
                 &gather_bgl,
                 &gather_shader,
                 "fs_bokeh_gather",
+                HDR_COLOR_FORMAT,
             ),
             combine: pipeline(
                 "relic-bokeh-combine-pipeline",
                 &combine_bgl,
                 &combine_shader,
                 "fs_bokeh_combine",
+                hdr_format,
             ),
             prefilter_bgl,
             gather_bgl,

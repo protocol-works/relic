@@ -79,6 +79,8 @@ pub mod timing;
 mod upload;
 pub mod vat;
 mod water;
+#[cfg(feature = "wide-lines")]
+pub mod wide_lines;
 
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
@@ -91,7 +93,8 @@ pub use compute::{
 pub use context::supports_compute;
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
-    GpuContextOptions, RenderError, SceneUniforms, TargetFormats,
+    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SceneUniforms, TargetFormats,
+    supported_hdr_compact_features, supports_hdr_compact,
 };
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 pub use ibl::{
@@ -119,6 +122,8 @@ pub use post::{
     SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
     VignetteConfig,
 };
+#[cfg(feature = "postfx-cinematic")]
+pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{
     EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool,
@@ -132,7 +137,7 @@ pub use shader_pass::{
 pub use shadow::{
     DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
     ShadowPass, ShadowTile, csm_directional_matrices, directional_shadow_matrix,
-    point_light_shadow_matrices, spot_shadow_matrix,
+    point_light_shadow_bounds_matrix, point_light_shadow_matrices, spot_shadow_matrix,
 };
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
@@ -154,6 +159,10 @@ pub use timing::{
 pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
 pub use water::MAX_WATER_REFLECTIONS;
+#[cfg(feature = "wide-lines")]
+pub use wide_lines::{
+    WideLinePass, WideLineSegment, WideLineUniforms, push_wide_polyline, push_wide_polyline_world,
+};
 
 /// Re-export of the `wgpu` version Relic is built against.
 pub use wgpu;

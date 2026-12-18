@@ -9,6 +9,12 @@
 //! **one** depth render pass using viewport and scissor rectangles — requiring only
 //! [`wgpu::Features::empty()`] and zero texture arrays.
 
+mod octa;
+pub use octa::point_light_shadow_bounds_matrix;
+pub(crate) use octa::{
+    OctaShadowSlotUniforms, create_octa_shadow_resources, octahedral_point_slot_matrix,
+};
+
 use std::f32::consts::FRAC_PI_2;
 
 use bytemuck::{Pod, Zeroable};
@@ -58,6 +64,25 @@ impl GpuShadowSlot {
             light_view_proj: light_view_proj.to_cols_array_2d(),
             atlas_rect_bias: [uv_offset[0], uv_offset[1], uv_scale, depth_bias.max(0.0)],
         }
+    }
+
+    /// Packs a single-tile dual-hemisphere octahedral point-light shadow slot into a GPU record.
+    ///
+    /// Column 0 of `light_view_proj` holds `[light_pos.x, light_pos.y, light_pos.z, 1.0 / far]`.
+    #[inline]
+    pub fn octahedral_point(
+        light_pos: Vec3,
+        far: f32,
+        uv_offset: [f32; 2],
+        uv_scale: f32,
+        depth_bias: f32,
+    ) -> Self {
+        Self::new(
+            octahedral_point_slot_matrix(light_pos, far),
+            uv_offset,
+            uv_scale,
+            depth_bias,
+        )
     }
 }
 
@@ -509,6 +534,20 @@ impl ShadowAtlas {
         GpuShadowSlot::new(light_view_proj, tile.uv_offset, tile.uv_scale, depth_bias)
     }
 
+    /// Builds a single-tile dual-hemisphere octahedral [`GpuShadowSlot`] descriptor for an
+    /// omnidirectional point light at `light_pos` with shadow range `far`.
+    pub fn octahedral_point_slot_descriptor(
+        &self,
+        slot: usize,
+        active_count: usize,
+        light_pos: Vec3,
+        far: f32,
+        depth_bias: f32,
+    ) -> GpuShadowSlot {
+        let tile = self.tile(slot, active_count);
+        GpuShadowSlot::octahedral_point(light_pos, far, tile.uv_offset, tile.uv_scale, depth_bias)
+    }
+
     /// Begins a single depth-only render pass clearing the entire atlas to `1.0`.
     ///
     /// Record each active shadow caster into its tile inside this pass by calling
@@ -571,6 +610,37 @@ impl ShadowAtlas {
         let ex = ((vx + vw).floor() as u32).clamp(sx + 1, self.size);
         let ey = ((vy + vw).floor() as u32).clamp(sy + 1, self.size);
         pass.set_scissor_rect(sx, sy, ex - sx, ey - sy);
+    }
+
+    /// Sets viewport and scissor rectangle on `pass` to one hemisphere half (`0` = `+Z` left half,
+    /// `1` = `-Z` right half) of the single tile `(slot, active_count)` for octahedral point-light
+    /// shadows.
+    pub fn set_tile_hemisphere_viewport(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        slot: usize,
+        active_count: usize,
+        hemisphere: usize,
+    ) {
+        let tile = self.tile(slot, active_count);
+        let s = self.size as f32;
+        let vx = tile.uv_offset[0] * s;
+        let vy = tile.uv_offset[1] * s;
+        let vw = (tile.uv_scale * s).max(2.0);
+        let tile_sx = (vx.round() as u32).min(self.size.saturating_sub(2));
+        let tile_sy = (vy.round() as u32).min(self.size.saturating_sub(1));
+        let tile_ex = ((vx + vw).round() as u32).clamp(tile_sx + 2, self.size);
+        let tile_ey = ((vy + vw).round() as u32).clamp(tile_sy + 1, self.size);
+        let mid_x = tile_sx + (tile_ex - tile_sx) / 2;
+        let (sx, ex) = if hemisphere == 0 {
+            (tile_sx, mid_x.max(tile_sx + 1))
+        } else {
+            (mid_x, tile_ex.max(mid_x + 1))
+        };
+        let w = (ex - sx) as f32;
+        let h = (tile_ey - tile_sy) as f32;
+        pass.set_viewport(sx as f32, tile_sy as f32, w, h, 0.0, 1.0);
+        pass.set_scissor_rect(sx, tile_sy, ex - sx, tile_ey - tile_sy);
     }
 }
 
@@ -744,9 +814,13 @@ fn vs_clear(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
 pub struct ShadowPass {
     pipeline: wgpu::RenderPipeline,
     cutout_pipelines: [wgpu::RenderPipeline; 2],
+    octa_pipeline: wgpu::RenderPipeline,
+    octa_cutout_pipelines: [wgpu::RenderPipeline; 2],
     clear_pipeline: wgpu::RenderPipeline,
     slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
     slot_bind_groups: [wgpu::BindGroup; MAX_SHADOW_MAPS],
+    octa_slot_buffers: [[wgpu::Buffer; 2]; MAX_SHADOW_MAPS],
+    octa_slot_bind_groups: [[wgpu::BindGroup; 2]; MAX_SHADOW_MAPS],
 }
 
 impl ShadowPass {
@@ -941,12 +1015,24 @@ impl ShadowPass {
             cache: None,
         });
 
+        let octa = create_octa_shadow_resources(
+            device,
+            &mat_bgl,
+            &buffers,
+            &cutout_buffers,
+            depth_stencil,
+        );
+
         Self {
             pipeline,
             cutout_pipelines,
+            octa_pipeline: octa.pipeline,
+            octa_cutout_pipelines: octa.cutout_pipelines,
             clear_pipeline,
             slot_buffers,
             slot_bind_groups,
+            octa_slot_buffers: octa.slot_buffers,
+            octa_slot_bind_groups: octa.slot_bind_groups,
         }
     }
 
@@ -956,6 +1042,50 @@ impl ShadowPass {
     pub fn upload_slot(&self, queue: &wgpu::Queue, slot: usize, light_view_proj: Mat4) {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
         self.upload_slot_with(&mut uploader, slot, light_view_proj);
+    }
+
+    /// Uploads a dual-hemisphere octahedral point-light shadow slot at `position` with shadow
+    /// range `far` into `slot` (`0..MAX_SHADOW_MAPS`).
+    pub fn upload_octa_slot(&self, queue: &wgpu::Queue, slot: usize, position: Vec3, far: f32) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload_octa_slot_with(&mut uploader, slot, position, far);
+    }
+
+    /// Like [`Self::upload_octa_slot`], writing through `uploader`.
+    pub(crate) fn upload_octa_slot_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        position: Vec3,
+        far: f32,
+    ) {
+        let Some(bufs) = self.octa_slot_buffers.get(slot) else {
+            return;
+        };
+        for (hemi, buf) in bufs.iter().enumerate() {
+            let uniforms = OctaShadowSlotUniforms::new(position, far, hemi);
+            uploader.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
+        }
+    }
+
+    /// Returns the `@group(0)` octahedral uniform [`wgpu::BindGroup`] for `(slot, hemisphere)`
+    /// (`hemisphere = 0` for `+Z`, `1` for `-Z`).
+    #[inline]
+    pub fn octa_slot_bind_group(&self, slot: usize, hemisphere: usize) -> &wgpu::BindGroup {
+        &self.octa_slot_bind_groups[slot.min(MAX_SHADOW_MAPS - 1)][hemisphere.min(1)]
+    }
+
+    /// Sets the depth-only octahedral point-light shadow pipeline on `pass`.
+    #[inline]
+    pub fn bind_octa_pipeline(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.octa_pipeline);
+    }
+
+    /// Sets the alpha-cutout octahedral point-light shadow pipeline (`double_sided = false` or
+    /// `true`) on `pass`.
+    #[inline]
+    pub fn bind_octa_cutout_pipeline(&self, pass: &mut wgpu::RenderPass<'_>, double_sided: bool) {
+        pass.set_pipeline(&self.octa_cutout_pipelines[usize::from(double_sided)]);
     }
 
     /// Like [`Self::upload_slot`], writing through `uploader`.

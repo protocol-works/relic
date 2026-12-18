@@ -67,6 +67,9 @@ pub struct SceneLighting {
     pub lights: Vec<GpuLight>,
     /// Shadow-atlas tile transforms and receiver biases for up to [`MAX_SHADOW_MAPS`] casters.
     pub shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
+    /// Per-slot PCSS blocker-search / penumbra UV radii (`0.0` = standard 9-tap PCF with zero
+    /// extra shader cost).
+    pub shadow_light_radii: [f32; MAX_SHADOW_MAPS],
     /// Number of active shadow slots in [`Self::shadows`] (`0..=MAX_SHADOW_MAPS as u32`).
     pub shadow_count: u32,
     /// Pixel side length of the bound [`crate::ShadowAtlas`] (used for 3×3 PCF texel pitch).
@@ -116,6 +119,7 @@ impl SceneLighting {
                 lighting.diffuse,
             )],
             shadows: [GpuShadowSlot::zeroed(); MAX_SHADOW_MAPS],
+            shadow_light_radii: [0.0; MAX_SHADOW_MAPS],
             shadow_count: 0,
             shadow_atlas_size: SHADOW_ATLAS_SIZE as f32,
             hdr_output: false,
@@ -593,6 +597,8 @@ pub(crate) struct MeshUniforms {
     lights: [GpuLight; MAX_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
     gobos: [GpuSpotGobo; MAX_SPOT_GOBOS],
+    /// Per-slot PCSS UV radius (`0.0` = disabled), packed 4 per `vec4<f32>`.
+    shadow_pcss_radii: [[f32; 4]; MAX_SHADOW_MAPS / 4],
 }
 
 impl MeshUniforms {
@@ -634,6 +640,7 @@ impl MeshUniforms {
         for (idx, &slot) in scene.light_gobo_slots.iter().enumerate() {
             light_gobo_slots[idx / 4][idx % 4] = slot;
         }
+        let shadow_pcss_radii = light::pack_shadow_pcss_radii(&scene.shadow_light_radii);
         let studio_fill = if scene.studio_fill_intensity.is_finite() {
             scene.studio_fill_intensity.max(0.0)
         } else {
@@ -695,6 +702,7 @@ impl MeshUniforms {
             lights,
             shadows: scene.shadows,
             gobos: scene.gobos,
+            shadow_pcss_radii,
         }
     }
 
@@ -1503,7 +1511,7 @@ mod tests {
         assert!(std::mem::size_of::<GpuLight>() <= 16_384);
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 10_912);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 10_976);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 
@@ -2528,7 +2536,7 @@ mod tests {
 
         use crate::{
             DEFAULT_SHADOW_BIAS, GpuContext, OffscreenTarget, ShadowAtlas, ShadowPass,
-            csm_directional_matrices, point_light_shadow_matrices,
+            csm_directional_matrices,
         };
 
         let Ok(gpu) = GpuContext::headless() else {
@@ -2543,8 +2551,8 @@ mod tests {
         let atlas = ShadowAtlas::with_size(&gpu.device, 2048);
         let shadow_pass = ShadowPass::new(&gpu.device);
 
-        // 1) 6-Face Omnidirectional PointLight at (0, 1.5, 0) surrounded by 4 boxes at
-        //    (+1.6, 1.0, 0), (-1.6, 1.0, 0), (0, 1.0, +1.6), (0, 1.0, -1.6).
+        // 1) Single-tile Dual-Hemisphere Octahedral PointLight at (0, 1.5, 0) surrounded by 4 boxes
+        //    at (+1.6, 1.0, 0), (-1.6, 1.0, 0), (0, 1.0, +1.6), (0, 1.0, -1.6).
         //    Top-down camera observes the floor: all 4 cardinal outward floor positions (±3.0)
         //    must be shadowed simultaneously while the 4 diagonal floor positions (±2.1, ±2.1)
         //    remain brightly illuminated!
@@ -2554,12 +2562,10 @@ mod tests {
             Vec3::NEG_Z,
         );
         let light_pos = Vec3::new(0.0, 1.5, 0.0);
-        let pt_mats = point_light_shadow_matrices(light_pos, 0.15, 18.0);
+        let light_far = 18.0;
         let mut pt_shadows = [GpuShadowSlot::zeroed(); MAX_SHADOW_MAPS];
-        for (face, mat) in pt_mats.into_iter().enumerate() {
-            shadow_pass.upload_slot(&gpu.queue, face, mat);
-            pt_shadows[face] = atlas.slot_descriptor(face, 6, mat, 0.003);
-        }
+        shadow_pass.upload_octa_slot(&gpu.queue, 0, light_pos, light_far);
+        pt_shadows[0] = atlas.octahedral_point_slot_descriptor(0, 1, light_pos, light_far, 0.003);
 
         let pt_lighting = SceneLighting {
             ambient_intensity: 0.02,
@@ -2569,7 +2575,7 @@ mod tests {
                 GpuLight::point(light_pos, [1.0, 1.0, 1.0], 14.0, 16.0).with_point_shadow_slots(0),
             ],
             shadows: pt_shadows,
-            shadow_count: 6,
+            shadow_count: 1,
             shadow_atlas_size: atlas.size() as f32,
             ..SceneLighting::default()
         };
@@ -2638,11 +2644,11 @@ mod tests {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut spass = atlas.begin_pass(&mut enc);
-            shadow_pass.bind_pipeline(&mut spass);
-            for slot in 0..6 {
-                atlas.set_tile_viewport(&mut spass, slot, 6);
-                floor_pass.draw_shadow(&mut spass, shadow_pass.slot_bind_group(slot), 0..1);
-                box_pass.draw_shadow(&mut spass, shadow_pass.slot_bind_group(slot), 0..4);
+            shadow_pass.bind_octa_pipeline(&mut spass);
+            for hemi in 0..2 {
+                atlas.set_tile_hemisphere_viewport(&mut spass, 0, 1, hemi);
+                floor_pass.draw_shadow(&mut spass, shadow_pass.octa_slot_bind_group(0, hemi), 0..1);
+                box_pass.draw_shadow(&mut spass, shadow_pass.octa_slot_bind_group(0, hemi), 0..4);
             }
         }
         {

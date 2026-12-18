@@ -11,6 +11,8 @@ use relic_core::Camera;
 use super::EffectComposer;
 #[cfg(feature = "postfx-extended")]
 use super::bokeh::BokehStage;
+#[cfg(feature = "postfx-cinematic")]
+use super::cinematic::{CinematicEncodeArgs, CinematicStage};
 use super::contact::OcclusionStage;
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
@@ -57,6 +59,8 @@ pub(super) struct LazyStages {
     pub(super) bokeh: Option<Box<BokehStage>>,
     #[cfg(feature = "postfx-extended")]
     pub(super) smaa: Option<Box<SmaaStage>>,
+    #[cfg(feature = "postfx-cinematic")]
+    pub(super) cinematic: Option<Box<CinematicStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
@@ -106,6 +110,10 @@ impl LazyStages {
         if let Some(stage) = &mut self.smaa {
             stage.release();
         }
+        #[cfg(feature = "postfx-cinematic")]
+        if let Some(stage) = &mut self.cinematic {
+            stage.release();
+        }
         if let Some(stage) = &mut self.taa {
             stage.release();
         }
@@ -134,7 +142,11 @@ impl LazyStages {
         let rc = self.radiance_cascades.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "compute"))]
         let rc = 0;
-        base + extended + froxel + rc
+        #[cfg(feature = "postfx-cinematic")]
+        let cinematic = self.cinematic.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let cinematic = 0;
+        base + extended + froxel + rc + cinematic
     }
 }
 
@@ -199,6 +211,10 @@ impl EffectComposer {
     /// Returns `true` when an enabled stage reads the scene depth buffer after the scene pass, so
     /// the renderer must store depth instead of discarding it.
     pub fn needs_scene_depth(&self) -> bool {
+        #[cfg(feature = "postfx-cinematic")]
+        let cin_depth = self.config.cinematic.motion_blur > 0.0;
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let cin_depth = false;
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
             || self.radiance_cascades_active()
             || self.config.ssr.active()
@@ -206,6 +222,7 @@ impl EffectComposer {
             || self.froxel_fog_active()
             || self.config.bokeh.active()
             || self.config.taa.enabled
+            || cin_depth
     }
 
     /// Lazily allocates the screen-space reflection surface prepass targets and compiles
@@ -379,7 +396,11 @@ impl EffectComposer {
         let rc = self.lazy.radiance_cascades.is_some();
         #[cfg(not(feature = "compute"))]
         let rc = false;
-        base || extended || froxel || rc
+        #[cfg(feature = "postfx-cinematic")]
+        let cinematic = self.lazy.cinematic.is_some();
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let cinematic = false;
+        base || extended || froxel || rc || cinematic
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -435,6 +456,12 @@ impl EffectComposer {
         #[cfg(feature = "postfx-extended")]
         if !cfg.smaa_active()
             && let Some(stage) = &mut self.lazy.smaa
+        {
+            stage.release();
+        }
+        #[cfg(feature = "postfx-cinematic")]
+        if !cfg.cinematic_active()
+            && let Some(stage) = &mut self.lazy.cinematic
         {
             stage.release();
         }
@@ -563,6 +590,7 @@ impl EffectComposer {
             height: self.hdr_target.height(),
             taa_output: self.taa_output_size(),
             msaa: self.hdr_target.samples() > 1,
+            hdr_format: self.hdr_format(),
             depth: &depth,
             sampler: &sampler,
             rebuild,
@@ -607,7 +635,7 @@ impl EffectComposer {
                 .lazy
                 .shafts
                 .get_or_insert_with(|| Box::new(ShaftStage::new(device)))
-                .prepare(&cx, &color, sources);
+                .prepare(&cx, &color, sources, cfg.light_shafts.temporal);
         }
         #[cfg(feature = "compute")]
         if froxel {
@@ -677,6 +705,7 @@ impl EffectComposer {
             height: self.hdr_target.height(),
             taa_output: self.taa_output_size(),
             msaa: self.hdr_target.samples() > 1,
+            hdr_format: self.hdr_format(),
             depth,
             sampler: &self.linear_sampler,
             rebuild: false,
@@ -712,7 +741,7 @@ impl EffectComposer {
         }
         #[cfg(feature = "postfx-extended")]
         if mask & SHAFT_BIT != 0
-            && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
+            && let (Some(stage), Some(sources)) = (&mut self.lazy.shafts, &shaft_sources)
         {
             stage.encode(
                 &cx,
@@ -812,6 +841,101 @@ impl EffectComposer {
         #[cfg(not(feature = "postfx-extended"))]
         {
             let _ = (queue, encoder, belt, dst_view, dst_format);
+        }
+    }
+
+    /// Returns `true` if the opt-in cinematic post-processing stage has an allocated intermediate
+    /// target (`--features postfx-cinematic`).
+    #[cfg(feature = "postfx-cinematic")]
+    pub fn has_cinematic_attachments(&self) -> bool {
+        self.lazy
+            .cinematic
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
+    /// Prepares the opt-in cinematic stage, allocating an AA intermediate target only when both
+    /// FXAA/SMAA and cinematic post-FX run in the same frame.
+    #[cfg(feature = "postfx-cinematic")]
+    pub(super) fn prepare_cinematic(&mut self, device: &wgpu::Device, aa_active: bool) {
+        if !self.config.cinematic_active() {
+            if let Some(stage) = &mut self.lazy.cinematic {
+                stage.release();
+            }
+            return;
+        }
+        let (w, h) = self.output_size;
+        self.lazy
+            .cinematic
+            .get_or_insert_with(|| Box::new(CinematicStage::new(device)))
+            .prepare_aa_intermediate(device, aa_active, w, h);
+    }
+
+    /// Target view for FXAA / SMAA when cinematic post-FX follows them.
+    #[cfg(feature = "postfx-cinematic")]
+    pub(super) fn cinematic_aa_target_view(&self) -> Option<&wgpu::TextureView> {
+        self.lazy
+            .cinematic
+            .as_ref()
+            .and_then(|s| s.aa_intermediate_view())
+    }
+
+    /// Records the opt-in cinematic post-processing pass into `dst_view`.
+    #[cfg(feature = "postfx-cinematic")]
+    pub(super) fn encode_cinematic(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
+        camera: &Camera,
+        aa_active: bool,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+    ) {
+        let Some(depth_view) = self.hdr_target.depth_view().cloned() else {
+            return;
+        };
+        let src_view = if aa_active {
+            self.lazy
+                .cinematic
+                .as_ref()
+                .and_then(|s| s.aa_intermediate_view().cloned())
+        } else {
+            self.attachments
+                .fxaa
+                .as_ref()
+                .map(|f| f.fxaa_ldr_view.clone())
+        };
+        let Some(src_view) = src_view else {
+            return;
+        };
+        let velocity_view = self
+            .lazy
+            .taa
+            .as_ref()
+            .and_then(|t| t.velocity_view().cloned());
+        let (width, height) = self.output_size;
+        let depth_msaa = self.hdr_target.samples() > 1;
+        let cfg = self.config.cinematic;
+        let sampler = self.linear_sampler.clone();
+        let timer = self.pass_timer.as_ref();
+        if let Some(stage) = &mut self.lazy.cinematic {
+            let args = CinematicEncodeArgs {
+                camera,
+                cfg: &cfg,
+                src_view: &src_view,
+                depth_view: &depth_view,
+                depth_msaa,
+                velocity_view: velocity_view.as_ref(),
+                sampler: &sampler,
+                dst_view,
+                dst_format,
+                width,
+                height,
+                timer,
+            };
+            stage.encode(device, queue, encoder, belt, &args);
         }
     }
 }

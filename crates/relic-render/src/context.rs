@@ -13,6 +13,25 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Default MSAA sample count.
 pub const DEFAULT_SAMPLES: u32 = 4;
 
+/// Optional [`wgpu::Features`] flag enabling rendering into 32-bit packed `Rg11b10Ufloat` HDR
+/// attachments (halving HDR color/bloom/post-FX memory bandwidth compared to 64-bit
+/// `Rgba16Float`).
+pub const HDR_COMPACT_FEATURES: wgpu::Features = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+
+/// Returns [`HDR_COMPACT_FEATURES`] if `adapter` supports rendering into `Rg11b10Ufloat`, or
+/// [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_hdr_compact_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & HDR_COMPACT_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`HDR_COMPACT_FEATURES`] enabled, allowing
+/// `Rg11b10Ufloat` render targets.
+#[inline]
+pub fn supports_hdr_compact(device: &wgpu::Device) -> bool {
+    device.features().contains(HDR_COMPACT_FEATURES)
+}
+
 /// Errors raised by `relic-render`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderError {
@@ -70,6 +89,7 @@ pub struct GpuContextOptions {
     compute: bool,
     texture_compression: bool,
     gpu_timings: bool,
+    hdr_compact: bool,
 }
 
 impl GpuContextOptions {
@@ -125,6 +145,24 @@ impl GpuContextOptions {
         self.gpu_timings
     }
 
+    /// Enables 32-bit packed `Rg11b10Ufloat` HDR rendering ([`HDR_COMPACT_FEATURES`]) when the
+    /// adapter offers it, halving HDR color/bloom/TAA memory bandwidth relative to `Rgba16Float`.
+    ///
+    /// Nothing is required of the adapter: one without `RG11B10UFLOAT_RENDERABLE` yields a device
+    /// without the feature and [`TargetFormats::hdr_compact`] falls back cleanly to `Rgba16Float`.
+    #[inline]
+    #[must_use]
+    pub fn with_hdr_compact(mut self, hdr_compact: bool) -> Self {
+        self.hdr_compact = hdr_compact;
+        self
+    }
+
+    /// Whether compact `Rg11b10Ufloat` HDR rendering is requested ([`Self::with_hdr_compact`]).
+    #[inline]
+    pub fn hdr_compact(&self) -> bool {
+        self.hdr_compact
+    }
+
     /// The optional features these options ask of `adapter`, masked to what it offers.
     fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let mut features = wgpu::Features::empty();
@@ -133,6 +171,9 @@ impl GpuContextOptions {
         }
         if self.gpu_timings {
             features |= crate::supported_gpu_timing_features(adapter);
+        }
+        if self.hdr_compact {
+            features |= supported_hdr_compact_features(adapter);
         }
         features
     }
@@ -324,6 +365,24 @@ impl TargetFormats {
         }
     }
 
+    /// HDR offscreen formats using 32-bit packed `Rg11b10Ufloat` when
+    /// [`wgpu::Features::RG11B10UFLOAT_RENDERABLE`] is present in `adapter_features`, falling back
+    /// gracefully to 64-bit `Rgba16Float` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn hdr_compact(adapter_features: wgpu::Features, samples: u32) -> Self {
+        let color = if adapter_features.contains(HDR_COMPACT_FEATURES) {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+        Self {
+            color,
+            depth: DEPTH_FORMAT,
+            samples: samples.max(1),
+        }
+    }
+
     pub(crate) fn multisample(&self) -> wgpu::MultisampleState {
         wgpu::MultisampleState {
             count: self.samples,
@@ -474,13 +533,35 @@ mod tests {
     }
 
     #[test]
+    fn hdr_compact_target_formats_picks_rg11b10_when_supported_else_rgba16f() {
+        let compact = TargetFormats::hdr_compact(super::HDR_COMPACT_FEATURES, 4);
+        assert_eq!(compact.color, wgpu::TextureFormat::Rg11b10Ufloat);
+        assert_eq!(compact.depth, DEPTH_FORMAT);
+        assert_eq!(compact.samples, 4);
+
+        let fallback = TargetFormats::hdr_compact(wgpu::Features::empty(), 0);
+        assert_eq!(fallback.color, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(fallback.depth, DEPTH_FORMAT);
+        assert_eq!(fallback.samples, 1);
+    }
+
+    #[test]
     fn each_option_is_set_and_cleared_on_its_own() {
         let none = GpuContextOptions::new();
         assert_eq!(none, GpuContextOptions::default());
-        assert!(!none.compute() && !none.texture_compression() && !none.gpu_timings());
+        assert!(
+            !none.compute()
+                && !none.texture_compression()
+                && !none.gpu_timings()
+                && !none.hdr_compact()
+        );
         let timed = none.with_gpu_timings(true);
         assert!(timed.gpu_timings() && !timed.compute() && !timed.texture_compression());
         assert_eq!(timed.with_gpu_timings(false), none);
+
+        let compact = none.with_hdr_compact(true);
+        assert!(compact.hdr_compact() && !compact.compute() && !compact.gpu_timings());
+        assert_eq!(compact.with_hdr_compact(false), none);
 
         let compute = none.with_compute(true);
         assert!(compute.compute() && !compute.texture_compression());

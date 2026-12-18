@@ -406,11 +406,18 @@ pub mod prelude {
         push_transformed_segments, spot_shadow_matrix, supported_gpu_timing_features,
         supported_texture_compression, supports_compressed_format, supports_gpu_timings,
     };
+    #[cfg(feature = "postfx-cinematic")]
+    pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
     #[cfg(feature = "compute")]
     pub use relic_render::{
         ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
+    };
+    #[cfg(feature = "wide-lines")]
+    pub use relic_render::{
+        WideLinePass, WideLineSegment, WideLineUniforms, push_wide_polyline,
+        push_wide_polyline_world,
     };
 }
 

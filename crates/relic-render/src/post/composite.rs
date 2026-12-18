@@ -6,12 +6,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 
 use super::config::PostProcessConfig;
-use super::film::FILM_WGSL;
-use super::shaders::{
-    COMPOSITE_DEPTH_1X_DECL, COMPOSITE_DEPTH_MSAA_DECL, COMPOSITE_WGSL, MULTI_BOUNCE_AO_WGSL,
-    VBGI_RECEIVER_WGSL,
-};
-use super::{FXAA_INTERMEDIATE_FORMAT, create_fullscreen_pipeline};
+use super::create_fullscreen_pipeline;
+use super::shaders::{CompositeKey, build_composite_wgsl};
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
 
@@ -120,32 +116,19 @@ impl CompositeUniforms {
     }
 }
 
-/// Shader module, bind-group layout, pipeline layout, and per-output-format pipeline cache for
-/// one MSAA variant (`1×` or multisampled) of the tone-mapping composite pass.
+/// Shared bind-group layout, pipeline layout, and specialized `(format, CompositeKey)` pipeline
+/// cache for one MSAA variant (`1×` or multisampled) of the tone-mapping composite pass.
 #[derive(Debug)]
 pub(super) struct CompositePipelines {
-    shader: wgpu::ShaderModule,
+    multisampled: bool,
     pub(super) bgl: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
-    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    shaders: HashMap<CompositeKey, wgpu::ShaderModule>,
+    pipelines: HashMap<(wgpu::TextureFormat, CompositeKey), wgpu::RenderPipeline>,
 }
 
 impl CompositePipelines {
     pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
-        let depth_decl = if multisampled {
-            COMPOSITE_DEPTH_MSAA_DECL
-        } else {
-            COMPOSITE_DEPTH_1X_DECL
-        };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-composite-shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{FILM_WGSL}\n{MULTI_BOUNCE_AO_WGSL}\n{VBGI_RECEIVER_WGSL}\n{depth_decl}\n{COMPOSITE_WGSL}"
-                )
-                .into(),
-            ),
-        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-composite-bgl"),
             entries: &[
@@ -177,42 +160,45 @@ impl CompositePipelines {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let mut pipelines = HashMap::new();
-        pipelines.insert(
-            FXAA_INTERMEDIATE_FORMAT,
-            create_fullscreen_pipeline(
-                device,
-                "relic-composite-pipeline",
-                &pl,
-                &shader,
-                "fs_composite",
-                FXAA_INTERMEDIATE_FORMAT,
-                None,
-            ),
-        );
         Self {
-            shader,
+            multisampled,
             bgl,
             pl,
-            pipelines,
+            shaders: HashMap::new(),
+            pipelines: HashMap::new(),
         }
     }
 
-    pub(super) fn get(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        self.pipelines.get(&format)
+    pub(super) fn get(
+        &self,
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+    ) -> Option<&wgpu::RenderPipeline> {
+        self.pipelines.get(&(format, key))
     }
 
     pub(super) fn pipeline_for(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        key: CompositeKey,
     ) -> &wgpu::RenderPipeline {
-        self.pipelines.entry(format).or_insert_with(|| {
+        let multisampled = self.multisampled;
+        let pl = &self.pl;
+        let shaders = &mut self.shaders;
+        self.pipelines.entry((format, key)).or_insert_with(|| {
+            let shader = shaders.entry(key).or_insert_with(|| {
+                let wgsl = build_composite_wgsl(key, multisampled);
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-composite-shader"),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                })
+            });
             create_fullscreen_pipeline(
                 device,
                 "relic-composite-pipeline",
-                &self.pl,
-                &self.shader,
+                pl,
+                shader,
                 "fs_composite",
                 format,
                 None,
@@ -278,5 +264,72 @@ mod tests {
             PostProcessConfig::new().with_tone_mapping(crate::post::ToneMapping::PbrNeutral);
         let u = CompositeUniforms::new(&config, false, false, false);
         assert_eq!(u.mode[0], 4.0);
+    }
+
+    #[test]
+    fn specialized_composite_variants_omit_unused_fetches_and_compile_under_empty_features() {
+        use crate::GpuContext;
+        use crate::post::FXAA_INTERMEDIATE_FORMAT;
+        use crate::post::config::{SsaoConfig, ToneMapping};
+
+        // Full-res SSAO variant must never reference `depth_tex`, `ao_depth_tex`, or bilateral upsampling.
+        let full_cfg = PostProcessConfig::new().with_tone_mapping(ToneMapping::Aces);
+        let full_key = CompositeKey::new(&full_cfg, true, true, true);
+        let full_wgsl = build_composite_wgsl(full_key, true);
+        assert!(!full_wgsl.contains("depth_tex"));
+        assert!(!full_wgsl.contains("ao_depth_tex"));
+        assert!(!full_wgsl.contains("bilateral_upsample"));
+        assert!(!full_wgsl.contains("tonemap_agx"));
+
+        // AO-off + bloom-off variant samples only `hdr_tex`.
+        let bare_key = CompositeKey::new(&full_cfg, false, false, false);
+        let bare_wgsl = build_composite_wgsl(bare_key, false);
+        assert!(!bare_wgsl.contains("ao_tex"));
+        assert!(!bare_wgsl.contains("bloom_tex"));
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let ao_configs = [
+            (false, SsaoConfig::disabled()),
+            (true, SsaoConfig::default().with_multi_bounce(true)),
+            (true, SsaoConfig::default().with_multi_bounce(false)),
+            (
+                true,
+                SsaoConfig::default()
+                    .with_half_res(true)
+                    .with_multi_bounce(true),
+            ),
+            (
+                true,
+                SsaoConfig::default().with_vbgi(true).with_half_res(false),
+            ),
+            (
+                true,
+                SsaoConfig::default().with_vbgi(true).with_half_res(true),
+            ),
+        ];
+        let tonemappers = [
+            ToneMapping::None,
+            ToneMapping::Reinhard,
+            ToneMapping::Aces,
+            ToneMapping::AgX,
+            ToneMapping::PbrNeutral,
+        ];
+        for msaa in [false, true] {
+            let mut pipes = CompositePipelines::new(&gpu.device, msaa);
+            for (apply_ao, ssao) in ao_configs {
+                for tm in tonemappers {
+                    let cfg = PostProcessConfig::new()
+                        .with_ssao(ssao)
+                        .with_tone_mapping(tm)
+                        .with_vignette(VignetteConfig::new())
+                        .with_film_grain(FilmGrainConfig::new());
+                    let key = CompositeKey::new(&cfg, apply_ao, apply_ao, !msaa);
+                    let _ = pipes.pipeline_for(&gpu.device, FXAA_INTERMEDIATE_FORMAT, key);
+                    assert!(pipes.get(FXAA_INTERMEDIATE_FORMAT, key).is_some());
+                }
+            }
+        }
     }
 }

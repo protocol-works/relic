@@ -69,7 +69,8 @@ impl EffectComposer {
                 } else {
                     0
                 };
-            total += u64::from(s.width) * u64::from(s.height) * bpt;
+            total += u64::from(s.width) * u64::from(s.height) * bpt
+                + super::ssao::ssao_depth_pyramid_bytes(s.width, s.height);
         }
         if let Some(v) = &self.attachments.vbgi {
             let bpt = super::vbgi::VBGI_BYTES_PER_TEXEL

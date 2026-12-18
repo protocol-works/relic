@@ -18,11 +18,14 @@ struct ShaftShadowSlot {
 
 struct ShaftUniforms {
     inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     viewport: vec4<f32>,
     half: vec4<f32>,
     params: vec4<f32>,
     // [intensity, light_count, sky_mask, 0.0]
     params2: vec4<f32>,
+    // [frame_phase, temporal_blend, history_valid, 0.0]
+    temporal: vec4<f32>,
     depth_lin: vec4<f32>,
     lights: array<ShaftLight, 4>,
     shadows: array<ShaftShadowSlot, 16>,
@@ -56,6 +59,11 @@ fn half_distance(half_px: vec2<i32>) -> f32 {
 fn depth_weight(center: f32, other: f32) -> f32 {
     return max(0.0, 1.0 - abs(other - center) / (0.08 * center + 0.02));
 }
+
+fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let w = u.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    return w.xyz / select(w.w, 1e-6, abs(w.w) < 1e-6);
+}
 "#;
 
 /// Half-resolution volumetric raymarch with per-pixel IGN start-offset jitter and optional sky
@@ -63,11 +71,6 @@ fn depth_weight(center: f32, other: f32) -> f32 {
 pub(super) const SHAFT_MARCH_WGSL: &str = r#"
 @group(0) @binding(2) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
-
-fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let w = u.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    return w.xyz / select(w.w, 1e-6, abs(w.w) < 1e-6);
-}
 
 // `x` = fraction of light reaching `p` through shadow slot `idx`; `y` = 1.0 when `p` lies inside
 // the slot's frustum by `margin`, 0.5 when it lies past the far side but inside it sideways, and
@@ -186,7 +189,9 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
     let step_len = min(span_len, u.params.y) / f32(steps);
 
     // Interleaved gradient noise shifts each pixel's samples so banding turns into fine grain.
-    let ign = fract(52.9829189 * fract(0.06711056 * f32(half_px.x) + 0.00583715 * f32(half_px.y)));
+    // When temporal accumulation is active, `u.temporal.x` advances the IGN phase each frame.
+    let jitter_px = vec2<f32>(half_px) + vec2<f32>(5.588238 * u.temporal.x);
+    let ign = fract(52.9829189 * fract(0.06711056 * jitter_px.x + 0.00583715 * jitter_px.y));
     var sum = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < steps; i = i + 1u) {
         let t = (f32(i) + ign) * step_len;
@@ -224,6 +229,66 @@ fn fs_blur_h(in: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blur_v(in: FsOut) -> @location(0) vec4<f32> {
     return blur(clamp_half(vec2<i32>(in.position.xy)), vec2<i32>(0, 1));
+}
+"#;
+
+/// Fused vertical bilateral blur + reprojected temporal accumulation with 3×3 neighborhood clamp.
+pub(super) const SHAFT_BLUR_TEMPORAL_WGSL: &str = r#"
+@group(0) @binding(2) var src_tex: texture_2d<f32>;
+@group(0) @binding(3) var history_tex: texture_2d<f32>;
+@group(0) @binding(4) var history_sampler: sampler;
+
+@fragment
+fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
+    let half_px = clamp_half(vec2<i32>(in.position.xy));
+    let center_dist = half_distance(half_px);
+    var sum = textureLoad(src_tex, half_px, 0).rgb;
+    var weight = 1.0;
+    for (var i: i32 = 1; i <= 3; i = i + 1) {
+        let falloff = exp(-0.22 * f32(i * i));
+        for (var side: i32 = -1; side <= 1; side = side + 2) {
+            let tap = clamp_half(half_px + vec2<i32>(0, i * side));
+            let w = falloff * depth_weight(center_dist, half_distance(tap));
+            sum += textureLoad(src_tex, tap, 0).rgb * w;
+            weight += w;
+        }
+    }
+    let current = sum / weight;
+    if u.temporal.z < 0.5 || u.temporal.y <= 0.0 {
+        return vec4<f32>(current, 1.0);
+    }
+
+    let full = full_px(half_px);
+    let depth = load_depth(full);
+    let uv = (vec2<f32>(full) + vec2<f32>(0.5)) * u.viewport.zw;
+    let world_pos = world_at(uv, depth);
+    let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
+    if prev_clip.w <= 1e-6 {
+        return vec4<f32>(current, 1.0);
+    }
+    let prev_ndc = prev_clip.xy / prev_clip.w;
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    if prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 {
+        return vec4<f32>(current, 1.0);
+    }
+
+    // 3x3 spatial neighborhood clamp around `current` to prevent disocclusion ghosting.
+    var nb_min = current;
+    var nb_max = current;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let s = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(dx, dy)), 0).rgb;
+            nb_min = min(nb_min, s);
+            nb_max = max(nb_max, s);
+        }
+    }
+    let hist = clamp(
+        textureSampleLevel(history_tex, history_sampler, prev_uv, 0.0).rgb,
+        nb_min,
+        nb_max,
+    );
+    let blended = mix(current, hist, u.temporal.y);
+    return vec4<f32>(blended, 1.0);
 }
 "#;
 

@@ -5,12 +5,15 @@ use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 
 use super::shaders::{
-    AO_RAW_FORMAT, FULLSCREEN_VS_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
-    SSAO_DEPTH_MSAA_DECL, SSAO_TEMPORAL_BODY_WGSL,
+    AO_RAW_FORMAT, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_DOWN_BODY_WGSL,
+    SSAO_DEPTH_MIP0_BODY_WGSL, SSAO_DEPTH_PYR_FORMAT, SSAO_TEMPORAL_BODY_WGSL,
 };
-use super::stage::{sampler_bind, sampler_entry};
+use super::stage::{
+    buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
+    sampler_bind, sampler_entry, view_entry,
+};
 use super::taa::is_camera_cut;
-use super::{AO_COLOR_FORMAT, EffectComposer, create_2d_attachment, create_fullscreen_pipeline};
+use super::{AO_COLOR_FORMAT, EffectComposer, create_2d_attachment};
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
 
@@ -21,6 +24,32 @@ pub(super) const SSAO_BYTES_PER_TEXEL: u64 = 6;
 /// Additional bytes per SSAO texel when temporal accumulation is enabled: `R8Unorm` history AO
 /// (`1` B) and `Rgba8Unorm` history depth (`4` B).
 pub(super) const SSAO_TEMPORAL_EXTRA_BYTES_PER_TEXEL: u64 = 5;
+
+/// Maximum mip count of the half-resolution linear view-Z pyramid read by wide SSAO taps.
+const SSAO_MAX_DEPTH_MIPS: u32 = 4;
+
+/// Mip-0 dimensions and total mip count (`1..=4`) of the half-resolution linear view-Z pyramid
+/// paired with an `(ao_w, ao_h)` SSAO attachment set.
+#[inline]
+pub(crate) fn ssao_depth_pyramid_mips(ao_w: u32, ao_h: u32) -> (u32, u32, u32) {
+    let w0 = ao_w.div_ceil(2).max(1);
+    let h0 = ao_h.div_ceil(2).max(1);
+    let mips = (1 + w0.max(h0).ilog2()).min(SSAO_MAX_DEPTH_MIPS);
+    (w0, h0, mips)
+}
+
+/// Exact GPU byte footprint of the `R32Float` linear view-Z mip pyramid paired with `(ao_w, ao_h)`.
+#[inline]
+pub(crate) fn ssao_depth_pyramid_bytes(ao_w: u32, ao_h: u32) -> u64 {
+    let (w0, h0, mips) = ssao_depth_pyramid_mips(ao_w, ao_h);
+    let mut bytes = 0_u64;
+    for level in 0..mips {
+        let mw = (w0 >> level).max(1);
+        let mh = (h0 >> level).max(1);
+        bytes += u64::from(mw) * u64::from(mh) * 4;
+    }
+    bytes
+}
 
 /// Estimates diffuse surface albedo `[0.0..=0.85]` from linear HDR scene radiance for
 /// [`multi_bounce_ao`], mirroring `estimate_hdr_albedo` in WGSL.
@@ -87,9 +116,13 @@ const _: () = assert!(std::mem::size_of::<SsaoUniforms>().is_multiple_of(16));
 
 #[derive(Debug)]
 pub(super) struct SsaoPipelines {
+    pub(super) depth_mip0_bgl: wgpu::BindGroupLayout,
+    pub(super) depth_down_bgl: wgpu::BindGroupLayout,
     pub(super) ssao_bgl: wgpu::BindGroupLayout,
     pub(super) blur_bgl: wgpu::BindGroupLayout,
     pub(super) temporal_bgl: wgpu::BindGroupLayout,
+    pub(super) depth_mip0_pipeline: wgpu::RenderPipeline,
+    pub(super) depth_down_pipeline: wgpu::RenderPipeline,
     pub(super) ssao_pipeline: wgpu::RenderPipeline,
     pub(super) blur_h_pipeline: wgpu::RenderPipeline,
     pub(super) blur_v_pipeline: wgpu::RenderPipeline,
@@ -98,42 +131,60 @@ pub(super) struct SsaoPipelines {
 
 impl SsaoPipelines {
     pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
-        let depth_decl = if multisampled {
-            SSAO_DEPTH_MSAA_DECL
-        } else {
-            SSAO_DEPTH_1X_DECL
-        };
-        let ssao_src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SSAO_BODY_WGSL}");
-        let blur_src = format!("{FULLSCREEN_VS_WGSL}\n{SSAO_BLUR_BODY_WGSL}");
-        let temporal_src = format!("{FULLSCREEN_VS_WGSL}\n{SSAO_TEMPORAL_BODY_WGSL}");
+        let mip0_shader = fullscreen_shader(
+            device,
+            "relic-ssao-depth-mip0-shader",
+            Some(multisampled),
+            SSAO_DEPTH_MIP0_BODY_WGSL,
+        );
+        let down_shader = fullscreen_shader(
+            device,
+            "relic-ssao-depth-down-shader",
+            None,
+            SSAO_DEPTH_DOWN_BODY_WGSL,
+        );
+        let ssao_shader = fullscreen_shader(
+            device,
+            "relic-ssao-shader",
+            Some(multisampled),
+            SSAO_BODY_WGSL,
+        );
+        let blur_shader =
+            fullscreen_shader(device, "relic-ssao-blur-shader", None, SSAO_BLUR_BODY_WGSL);
+        let temporal_shader = fullscreen_shader(
+            device,
+            "relic-ssao-temporal-shader",
+            None,
+            SSAO_TEMPORAL_BODY_WGSL,
+        );
 
-        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ssao-shader"),
-            source: wgpu::ShaderSource::Wgsl(ssao_src.into()),
-        });
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ssao-blur-shader"),
-            source: wgpu::ShaderSource::Wgsl(blur_src.into()),
-        });
-        let temporal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ssao-temporal-shader"),
-            source: wgpu::ShaderSource::Wgsl(temporal_src.into()),
-        });
-
-        let depth_entry = wgpu::BindGroupLayoutEntry {
-            binding: 1,
+        let scene_depth = depth_entry(1, multisampled);
+        let unfilterable_float_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Depth,
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled,
+                multisampled: false,
             },
             count: None,
         };
 
+        let depth_mip0_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-ssao-depth-mip0-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT), scene_depth],
+        });
+        let depth_down_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-ssao-depth-down-bgl"),
+            entries: &[unfilterable_float_entry(0)],
+        });
         let ssao_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-ssao-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT), depth_entry],
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                scene_depth,
+                unfilterable_float_entry(2),
+            ],
         });
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-ssao-blur-bgl"),
@@ -155,67 +206,60 @@ impl SsaoPipelines {
             ],
         });
 
-        let ssao_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-ssao-pl"),
-            bind_group_layouts: &[Some(&ssao_bgl)],
-            immediate_size: 0,
-        });
-        let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-ssao-blur-pl"),
-            bind_group_layouts: &[Some(&blur_bgl)],
-            immediate_size: 0,
-        });
-        let temporal_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-ssao-temporal-pl"),
-            bind_group_layouts: &[Some(&temporal_bgl)],
-            immediate_size: 0,
-        });
-
-        let ssao_pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-ssao-pipeline",
-            &ssao_pl,
-            &ssao_shader,
-            "fs_ssao",
-            AO_RAW_FORMAT,
-            None,
-        );
-        let blur_h_pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-ssao-blur-h-pipeline",
-            &blur_pl,
-            &blur_shader,
-            "fs_ssao_blur_h",
-            AO_COLOR_FORMAT,
-            None,
-        );
-        let blur_v_pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-ssao-blur-v-pipeline",
-            &blur_pl,
-            &blur_shader,
-            "fs_ssao_blur_v",
-            AO_COLOR_FORMAT,
-            None,
-        );
-        let temporal_pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-ssao-temporal-pipeline",
-            &temporal_pl,
-            &temporal_shader,
-            "fs_ssao_temporal",
-            AO_COLOR_FORMAT,
-            None,
-        );
-
         Self {
+            depth_mip0_pipeline: fullscreen_pipeline(
+                device,
+                "relic-ssao-depth-mip0-pipeline",
+                &depth_mip0_bgl,
+                &mip0_shader,
+                "fs_ssao_depth_mip0",
+                SSAO_DEPTH_PYR_FORMAT,
+            ),
+            depth_down_pipeline: fullscreen_pipeline(
+                device,
+                "relic-ssao-depth-down-pipeline",
+                &depth_down_bgl,
+                &down_shader,
+                "fs_ssao_depth_down",
+                SSAO_DEPTH_PYR_FORMAT,
+            ),
+            ssao_pipeline: fullscreen_pipeline(
+                device,
+                "relic-ssao-pipeline",
+                &ssao_bgl,
+                &ssao_shader,
+                "fs_ssao",
+                AO_RAW_FORMAT,
+            ),
+            blur_h_pipeline: fullscreen_pipeline(
+                device,
+                "relic-ssao-blur-h-pipeline",
+                &blur_bgl,
+                &blur_shader,
+                "fs_ssao_blur_h",
+                AO_COLOR_FORMAT,
+            ),
+            blur_v_pipeline: fullscreen_pipeline(
+                device,
+                "relic-ssao-blur-v-pipeline",
+                &blur_bgl,
+                &blur_shader,
+                "fs_ssao_blur_v",
+                AO_COLOR_FORMAT,
+            ),
+            temporal_pipeline: fullscreen_pipeline(
+                device,
+                "relic-ssao-temporal-pipeline",
+                &temporal_bgl,
+                &temporal_shader,
+                "fs_ssao_temporal",
+                AO_COLOR_FORMAT,
+            ),
+            depth_mip0_bgl,
+            depth_down_bgl,
             ssao_bgl,
             blur_bgl,
             temporal_bgl,
-            ssao_pipeline,
-            blur_h_pipeline,
-            blur_v_pipeline,
-            temporal_pipeline,
         }
     }
 }
@@ -265,6 +309,11 @@ pub(super) struct SsaoAttachments {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) res_divisor: u32,
+    pub(super) pyr_mips: u32,
+    pub(super) _depth_pyr_tex: wgpu::Texture,
+    pub(super) depth_pyr_mip_views: Vec<wgpu::TextureView>,
+    pub(super) depth_mip0_bg: wgpu::BindGroup,
+    pub(super) depth_down_bgs: Vec<wgpu::BindGroup>,
     pub(super) ao_raw_tex: wgpu::Texture,
     pub(super) ao_raw_view: wgpu::TextureView,
     pub(super) _ao_temp_tex: wgpu::Texture,
@@ -334,37 +383,70 @@ impl EffectComposer {
             AO_COLOR_FORMAT,
             copy_src,
         );
+        let (pyr0_w, pyr0_h, pyr_mips) = ssao_depth_pyramid_mips(ao_w, ao_h);
+        let depth_pyr_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-ssao-depth-pyr"),
+            size: wgpu::Extent3d {
+                width: pyr0_w,
+                height: pyr0_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: pyr_mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SSAO_DEPTH_PYR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_pyr_full_view = depth_pyr_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-ssao-depth-pyr-full"),
+            ..Default::default()
+        });
+        let depth_pyr_mip_views: Vec<wgpu::TextureView> = (0..pyr_mips)
+            .map(|level| {
+                depth_pyr_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("relic-ssao-depth-pyr-mip"),
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
         let ssao_pipes = self.active_ssao_pipelines(device);
+        let depth_mip0_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-ssao-depth-mip0-bg"),
+            layout: &ssao_pipes.depth_mip0_bgl,
+            entries: &[
+                buffer_entry(0, &self.ssao_uniform_buf),
+                view_entry(1, hdr_depth),
+            ],
+        });
+        let depth_down_bgs: Vec<wgpu::BindGroup> = (0..pyr_mips.saturating_sub(1) as usize)
+            .map(|src_level| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-ssao-depth-down-bg"),
+                    layout: &ssao_pipes.depth_down_bgl,
+                    entries: &[view_entry(0, &depth_pyr_mip_views[src_level])],
+                })
+            })
+            .collect();
         let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-ssao-bg"),
             layout: &ssao_pipes.ssao_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.ssao_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(hdr_depth),
-                },
+                buffer_entry(0, &self.ssao_uniform_buf),
+                view_entry(1, hdr_depth),
+                view_entry(2, &depth_pyr_full_view),
             ],
         });
         let ssao_blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-ssao-blur-h-bg"),
             layout: &ssao_pipes.blur_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.ssao_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&ao_raw_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ao_raw_view),
-                },
+                buffer_entry(0, &self.ssao_uniform_buf),
+                view_entry(1, &ao_raw_view),
+                view_entry(2, &ao_raw_view),
             ],
         });
         // When temporal is active, blur_h writes `ao_blur_view`, blur_v reads `ao_blur_view` ->
@@ -378,18 +460,9 @@ impl EffectComposer {
             label: Some("relic-ssao-blur-v-bg"),
             layout: &ssao_pipes.blur_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.ssao_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&ao_raw_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(blur_v_src),
-                },
+                buffer_entry(0, &self.ssao_uniform_buf),
+                view_entry(1, &ao_raw_view),
+                view_entry(2, blur_v_src),
             ],
         });
         let temporal_state = if temporal {
@@ -450,6 +523,11 @@ impl EffectComposer {
             width: ao_w,
             height: ao_h,
             res_divisor,
+            pyr_mips,
+            _depth_pyr_tex: depth_pyr_tex,
+            depth_pyr_mip_views,
+            depth_mip0_bg,
+            depth_down_bgs,
             ao_raw_tex,
             ao_raw_view,
             _ao_temp_tex: ao_temp_tex,
@@ -494,6 +572,9 @@ impl EffectComposer {
                 } else {
                     (proj, inv_proj, glam::Mat4::IDENTITY)
                 };
+                if reset {
+                    t.frame_index = 0;
+                }
                 let frame_f = (t.frame_index & 63) as f32;
                 t.frame_index = t.frame_index.wrapping_add(1);
                 t.prev_camera = Some(*camera);
@@ -517,7 +598,12 @@ impl EffectComposer {
                 ssao_att.res_divisor as f32,
             ],
             ao_dims: [ao_w, ao_h, 1.0 / ao_w, 1.0 / ao_h],
-            temporal: [frame_f, if reset { 1.0 } else { 0.0 }, 0.15, 0.0],
+            temporal: [
+                frame_f,
+                if reset { 1.0 } else { 0.0 },
+                0.15,
+                ssao_att.pyr_mips.saturating_sub(1) as f32,
+            ],
             prev_depth_proj: [
                 prev_inv_proj.z_axis.z,
                 prev_inv_proj.w_axis.z,
@@ -540,6 +626,24 @@ impl EffectComposer {
             .as_ref()
             .unwrap_or_else(|| unreachable!());
         let ssao_pipes = self.active_ssao_pipelines(device);
+        fullscreen_pass(
+            encoder,
+            "relic-ssao-depth-mip0-pass",
+            &ssao_att.depth_pyr_mip_views[0],
+            &ssao_pipes.depth_mip0_pipeline,
+            &ssao_att.depth_mip0_bg,
+            self.timestamps("ssao"),
+        );
+        for (idx, bg) in ssao_att.depth_down_bgs.iter().enumerate() {
+            fullscreen_pass(
+                encoder,
+                "relic-ssao-depth-down-pass",
+                &ssao_att.depth_pyr_mip_views[idx + 1],
+                &ssao_pipes.depth_down_pipeline,
+                bg,
+                self.timestamps("ssao"),
+            );
+        }
         let temporal_on = ssao_att.temporal.is_some();
         let (blur_h_dst, blur_v_dst) = if temporal_on {
             (&ssao_att.ao_blur_view, &ssao_att.ao_temp_view)
@@ -566,49 +670,18 @@ impl EffectComposer {
                 &ssao_att.ssao_blur_v_bg,
             ),
         ] {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("ssao"),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.draw(0..3, 0..1);
+            fullscreen_pass(encoder, label, view, pipeline, bg, self.timestamps("ssao"));
         }
 
         if let Some(t) = &ssao_att.temporal {
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-ssao-temporal-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &ssao_att.ao_blur_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("ssao"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&ssao_pipes.temporal_pipeline);
-                pass.set_bind_group(0, &t.temporal_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
+            fullscreen_pass(
+                encoder,
+                "relic-ssao-temporal-pass",
+                &ssao_att.ao_blur_view,
+                &ssao_pipes.temporal_pipeline,
+                &t.temporal_bg,
+                self.timestamps("ssao"),
+            );
             let copy_size = wgpu::Extent3d {
                 width: ssao_att.width.max(1),
                 height: ssao_att.height.max(1),

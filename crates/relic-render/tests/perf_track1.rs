@@ -293,15 +293,24 @@ fn half_res_ssao_with_bilateral_upsample_darkens_creases_and_uses_quarter_memory
                 .with_half_res(true),
         );
 
+        let pyr_bytes = |aw: u32, ah: u32| -> u64 {
+            let w0 = aw.div_ceil(2).max(1);
+            let h0 = ah.div_ceil(2).max(1);
+            let mips = (1 + w0.max(h0).ilog2()).min(4);
+            (0..mips)
+                .map(|m| u64::from((w0 >> m).max(1)) * u64::from((h0 >> m).max(1)) * 4)
+                .sum()
+        };
         assert_eq!(off_bytes, 0);
         assert_eq!(
             full_bytes,
-            u64::from(w * h) * 6,
+            u64::from(w * h) * 6 + pyr_bytes(w, h),
             "{samples}x full-res bytes"
         );
+        let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
         assert_eq!(
             half_bytes,
-            u64::from(w.div_ceil(2) * h.div_ceil(2)) * 6,
+            u64::from(hw * hh) * 6 + pyr_bytes(hw, hh),
             "{samples}x half-res bytes"
         );
 

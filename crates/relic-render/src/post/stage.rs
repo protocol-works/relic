@@ -23,6 +23,8 @@ pub(super) struct StageCx<'a> {
     pub(super) taa_output: (u32, u32),
     /// Whether [`Self::depth`] is a `4×` multisampled depth view.
     pub(super) msaa: bool,
+    /// HDR color attachment format (`Rgba16Float` or opt-in `Rg11b10Ufloat`).
+    pub(super) hdr_format: wgpu::TextureFormat,
     /// Scene `Depth32Float` view (`1×` or multisampled).
     pub(super) depth: &'a wgpu::TextureView,
     /// Clamp-to-edge bilinear sampler.

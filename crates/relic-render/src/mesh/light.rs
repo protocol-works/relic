@@ -74,8 +74,8 @@ pub struct GpuLight {
     /// Shadow and cone encoding by light kind:
     /// * Directional (`kind == 0.0`): `x` = CSM cascade count (`1.0..=4.0`), `z` = first shadow
     ///   slot (`-1.0` = unshadowed), `w` = world-space normal offset (default `0.015`).
-    /// * Point (`kind == 1.0`): `z` = first of 6 contiguous cube-face shadow slots (`-1.0` =
-    ///   unshadowed, `base..base + 5` = `+X, -X, +Y, -Y, +Z, -Z`), `w` = normal offset.
+    /// * Point (`kind == 1.0`): `z` = single-tile octahedral shadow slot (`-1.0` = unshadowed),
+    ///   `w` = normal offset.
     /// * Spot (`kind == 2.0`): `x` = `cos_inner`, `y` = `cos_outer`, `z` = shadow slot, `w` =
     ///   normal offset.
     /// * Hemisphere (`kind == 3.0`): `xyz` = **linear** RGB ground color, `w` = `0.0`.
@@ -213,12 +213,12 @@ impl GpuLight {
         self
     }
 
-    /// Associates a point light with 6 contiguous omnidirectional cube-face shadow-atlas slots
-    /// (`+X, -X, +Y, -Y, +Z, -Z`) starting at `first_slot` (`first_slot + 6 <= MAX_SHADOW_MAPS`).
+    /// Associates a point light with an octahedral single-tile omnidirectional shadow-atlas slot
+    /// (`first_slot < MAX_SHADOW_MAPS`).
     #[inline]
     #[must_use]
     pub fn with_point_shadow_slots(mut self, first_slot: usize) -> Self {
-        if (self.pos_kind[3] - 1.0).abs() < 0.25 && first_slot + 6 <= MAX_SHADOW_MAPS {
+        if (self.pos_kind[3] - 1.0).abs() < 0.25 && first_slot < MAX_SHADOW_MAPS {
             self.spot_shadow[2] = first_slot as f32;
         }
         self
@@ -234,4 +234,17 @@ impl GpuLight {
         }
         self
     }
+}
+
+/// Packs per-slot PCSS UV radii into 4 `vec4<f32>` uniform lanes (`0.0` for non-finite/negative).
+#[inline]
+pub(crate) fn pack_shadow_pcss_radii(
+    radii: &[f32; MAX_SHADOW_MAPS],
+) -> [[f32; 4]; MAX_SHADOW_MAPS / 4] {
+    std::array::from_fn(|g| {
+        std::array::from_fn(|k| {
+            let r = radii[g * 4 + k];
+            if r.is_finite() { r.max(0.0) } else { 0.0 }
+        })
+    })
 }

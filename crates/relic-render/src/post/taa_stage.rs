@@ -60,6 +60,7 @@ const UPSCALE_KERNEL_AREA: f32 = std::f32::consts::PI / 3.0;
 #[derive(Debug)]
 struct ResolvePipeline {
     msaa: bool,
+    format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     /// The upscaling resolve, on the same layout, compiled the first time TAA upscales.
@@ -110,6 +111,8 @@ struct TaaTargets {
     /// Size of the output, history and backdrop.
     width: u32,
     height: u32,
+    /// Texture format of `out`, `history`, and `backdrop`.
+    format: wgpu::TextureFormat,
     /// Size of the scene the resolve reads, and of the velocity prepass: the output size
     /// unless upscaling.
     input: (u32, u32),
@@ -133,34 +136,36 @@ struct TaaTargets {
 }
 
 impl TaaTargets {
-    /// Bytes per output pixel: two `Rgba16Float` colors.
-    const OUTPUT_BYTES_PER_PIXEL: u64 = 8 + 8;
     /// Bytes per input pixel: `Rg16Float` velocity, `Depth32Float` and two `R8Unorm` reactive
     /// masks.
     const INPUT_BYTES_PER_PIXEL: u64 = 4 + 4 + 1 + 1;
-    /// Bytes per pixel of the `Rgba16Float` backdrop, once allocated.
-    const BACKDROP_BYTES_PER_PIXEL: u64 = 8;
 
-    fn new(device: &wgpu::Device, input: (u32, u32), output: (u32, u32)) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        input: (u32, u32),
+        output: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> Self {
         let size = (output.0.max(1), output.1.max(1));
         let input = (input.0.max(1), input.1.max(1));
         let none = wgpu::TextureUsages::empty();
         Self {
             width: size.0,
             height: size.1,
+            format,
             input,
             out: Target::new(
                 device,
                 "relic-taa-out",
                 size,
-                HDR_COLOR_FORMAT,
+                format,
                 wgpu::TextureUsages::COPY_SRC,
             ),
             history: Target::new(
                 device,
                 "relic-taa-history",
                 size,
-                HDR_COLOR_FORMAT,
+                format,
                 wgpu::TextureUsages::COPY_DST,
             ),
             backdrop: None,
@@ -191,11 +196,8 @@ impl TaaTargets {
 
     fn bytes(&self) -> u64 {
         let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-        let output = Self::OUTPUT_BYTES_PER_PIXEL
-            + self
-                .backdrop
-                .as_ref()
-                .map_or(0, |_| Self::BACKDROP_BYTES_PER_PIXEL);
+        let color_bpp = super::stage::bytes_per_pixel(self.format);
+        let output = 2 * color_bpp + self.backdrop.as_ref().map_or(0, |_| color_bpp);
         pixels((self.width, self.height)) * output
             + pixels(self.input) * Self::INPUT_BYTES_PER_PIXEL
     }
@@ -259,6 +261,15 @@ impl TaaStage {
         }
     }
 
+    /// Velocity target written by the TAA velocity prepass (`Rg16Float`, UV motion), if stamped
+    /// this frame.
+    #[cfg(feature = "postfx-cinematic")]
+    pub(super) fn velocity_view(&self) -> Option<&wgpu::TextureView> {
+        self.stamped
+            .then(|| self.targets.as_ref().map(|t| &t.velocity.view))
+            .flatten()
+    }
+
     /// Drops the history when it cannot be reprojected into `camera` (unjittered): first frame,
     /// released targets, a changed sequence length, or a camera cut.
     fn check_continuity(&mut self, camera: &Camera, samples: u32) {
@@ -273,18 +284,31 @@ impl TaaStage {
     }
 
     /// Allocates the targets for resolving an `input`-sized scene into an `output`-sized image,
-    /// dropping the history when either size changed.
-    fn ensure_targets(&mut self, device: &wgpu::Device, input: (u32, u32), output: (u32, u32)) {
+    /// dropping the history when either size or format changed.
+    ///
+    /// Upscaling stores the accumulated sample weight in `history.a`, so it requires `Rgba16Float`
+    /// even when compact `Rg11b10Ufloat` HDR is enabled for the scene/bloom/native-TAA targets.
+    fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        input: (u32, u32),
+        output: (u32, u32),
+        hdr_format: wgpu::TextureFormat,
+    ) {
         let (input, output) = (
             (input.0.max(1), input.1.max(1)),
             (output.0.max(1), output.1.max(1)),
         );
-        let fits = self
-            .targets
-            .as_ref()
-            .is_some_and(|t| t.input == input && (t.width, t.height) == output);
+        let format = if input != output {
+            HDR_COLOR_FORMAT
+        } else {
+            hdr_format
+        };
+        let fits = self.targets.as_ref().is_some_and(|t| {
+            t.input == input && (t.width, t.height) == output && t.format == format
+        });
         if !fits {
-            self.targets = Some(TaaTargets::new(device, input, output));
+            self.targets = Some(TaaTargets::new(device, input, output, format));
             self.bind_group = None;
             self.present_bind_group = None;
             self.history.reset();
@@ -298,8 +322,19 @@ impl TaaStage {
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
     ) -> wgpu::TextureView {
-        if self.pipeline.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
-            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa));
+        let input = (cx.width.max(1), cx.height.max(1));
+        let output = (cx.taa_output.0.max(1), cx.taa_output.1.max(1));
+        let format = if input != output {
+            HDR_COLOR_FORMAT
+        } else {
+            cx.hdr_format
+        };
+        if self
+            .pipeline
+            .as_ref()
+            .is_none_or(|p| p.msaa != cx.msaa || p.format != format)
+        {
+            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa, format));
             self.bind_group = None;
             self.present_bind_group = None;
         }
@@ -307,7 +342,12 @@ impl TaaStage {
             self.bind_group = None;
             self.present_bind_group = None;
         }
-        self.ensure_targets(cx.device, (cx.width, cx.height), cx.taa_output);
+        self.ensure_targets(
+            cx.device,
+            (cx.width, cx.height),
+            cx.taa_output,
+            cx.hdr_format,
+        );
         if let (Some(pipe), Some(t)) = (&mut self.pipeline, &self.targets)
             && t.upscaled()
             && pipe.upscale.is_none()
@@ -349,7 +389,7 @@ impl TaaStage {
                 device,
                 "relic-taa-backdrop",
                 (t.width, t.height),
-                HDR_COLOR_FORMAT,
+                t.format,
                 wgpu::TextureUsages::COPY_DST,
             )
         });
@@ -532,7 +572,11 @@ impl TaaStage {
         self.targets.as_ref().map_or(0, TaaTargets::bytes)
     }
 
-    fn build_pipeline(device: &wgpu::Device, msaa: bool) -> ResolvePipeline {
+    fn build_pipeline(
+        device: &wgpu::Device,
+        msaa: bool,
+        format: wgpu::TextureFormat,
+    ) -> ResolvePipeline {
         let shader = fullscreen_shader(device, "relic-taa-shader", Some(msaa), TAA_RESOLVE_WGSL);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-taa-bgl"),
@@ -554,7 +598,7 @@ impl TaaStage {
             &bgl,
             &shader,
             "fs_taa",
-            HDR_COLOR_FORMAT,
+            format,
         );
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-taa-present-bgl"),
@@ -570,10 +614,11 @@ impl TaaStage {
             &present_bgl,
             &shader,
             "fs_taa_present",
-            HDR_COLOR_FORMAT,
+            format,
         );
         ResolvePipeline {
             msaa,
+            format,
             bgl,
             pipeline,
             upscale: None,

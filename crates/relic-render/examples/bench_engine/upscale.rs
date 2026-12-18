@@ -40,8 +40,18 @@ pub(crate) fn bench_temporal_upscaling(
         .with_vbgi(true);
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
+    let heavy_48 =
+        |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new().with_steps(48));
+    let heavy_24_temporal = |post: PostProcessConfig| {
+        post.with_light_shafts(LightShaftConfig::new().with_steps(24).with_temporal(true))
+    };
     for (label, post, scale) in [
         ("native 2560x1440 TAA            ", taa, 1.0),
+        (
+            "native 2560x1440 TAA (Rg11b10)  ",
+            taa.with_hdr_compact(true),
+            1.0,
+        ),
         ("native 2560x1440 TAA (half SSAO)", taa_half_ssao, 1.0),
         ("native 2560x1440 TAA (qtr SSAO) ", taa_qtr_ssao, 1.0),
         ("native 2560x1440 TAA (half VBGI)", taa_half_vbgi, 1.0),
@@ -50,7 +60,29 @@ pub(crate) fn bench_temporal_upscaling(
         ("50% TAA upscaling (1280x720)    ", upscaled, 0.5),
         ("50% TAA + bilinear stretch      ", taa, 0.5),
         ("+ shafts, native TAA            ", heavy(taa), 1.0),
+        ("+ shafts 48s, native TAA        ", heavy_48(taa), 1.0),
+        (
+            "+ shafts 24s temp, native TAA   ",
+            heavy_24_temporal(taa),
+            1.0,
+        ),
+        (
+            "+ shafts 24s temp+Rg11b10, TAA  ",
+            heavy_24_temporal(taa).with_hdr_compact(true),
+            1.0,
+        ),
         ("+ shafts, 50% TAA upscaling     ", heavy(upscaled), 0.5),
+        ("+ shafts 48s, 50% TAA upscaling ", heavy_48(upscaled), 0.5),
+        (
+            "+ shafts 24s temp, 50% TAA upsc ",
+            heavy_24_temporal(upscaled),
+            0.5,
+        ),
+        (
+            "+ shafts 24s temp+Rg11b10, 50%  ",
+            heavy_24_temporal(upscaled).with_hdr_compact(true),
+            0.5,
+        ),
     ] {
         let (ms, passes) = bench_pool_frame(gpu, post, scale, gpu_timings)?;
         println!(
