@@ -22,6 +22,7 @@ const BLADE_HEIGHT_RANGE: (f32, f32) = (0.20, 1.20);
 const DEFAULT_BLADE_COUNT: u32 = 75_000;
 const DEFAULT_WIND_STRENGTH: f32 = 0.85;
 const DEFAULT_BLADE_HEIGHT: f32 = 0.62;
+#[cfg(feature = "grass-blades")]
 const MEADOW_AREA: [f32; 2] = [36.0, 36.0];
 const SPHERE_RADIUS: f32 = 1.10;
 const ORBIT_RX: f32 = 5.2;
@@ -176,13 +177,13 @@ impl GrassMeadow {
         let post_positions = [(-9.5, -8.5), (-4.5, -9.2), (1.0, -9.4), (6.5, -8.8)];
         for (idx, (px, pz)) in post_positions.iter().enumerate() {
             scene.add_mesh(
-                Mesh::new(BoxGeometry::new(0.18, 1.35, 0.18), timber.clone())
+                Mesh::new(BoxGeometry::new(0.18, 1.35, 0.18), timber)
                     .with_name(format!("FencePost{idx}"))
                     .with_xyz(*px, 0.675, *pz),
             );
         }
         scene.add_mesh(
-            Mesh::new(BoxGeometry::new(16.4, 0.10, 0.07), timber.clone())
+            Mesh::new(BoxGeometry::new(16.4, 0.10, 0.07), timber)
                 .with_name("FenceRailTop")
                 .with_xyz(-1.5, 1.05, -9.0),
         );
@@ -192,7 +193,7 @@ impl GrassMeadow {
                 .with_xyz(-1.5, 0.62, -9.0),
         );
         scene.add_mesh(
-            Mesh::new(SphereGeometry::new(0.85, 18), stone.clone())
+            Mesh::new(SphereGeometry::new(0.85, 18), stone)
                 .with_name("MeadowBoulderA")
                 .with_xyz(-7.4, 0.35, 4.2)
                 .with_scale(Vec3::new(1.35, 0.68, 1.05)),
