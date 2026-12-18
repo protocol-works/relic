@@ -174,7 +174,7 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let inv_r_ao_fade = 1.0 / r_ao_fade;
     let r_gi = r_ao * 2.6;
     let r_gi2 = r_gi * r_gi;
-    let bias = max(u.params.y, 0.0);
+    let bias = max(u.params.y, 0.0) + 5e-4 * abs(z_c);
     let ao_intensity_h = f16(clamp(u.params.z, 0.0, 64.0));
     let gi_enabled = u.params2.x > 1e-5;
     let thickness_h = f16(clamp(u.params2.y, 0.005, 64.0));
@@ -200,7 +200,7 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let ign_phi_h = f16(fract(52.9829189 * fract(0.06711056 * px_t.x + 0.00583715 * px_t.y)));
     let ign_step = fract(0.754877666 * px_f.x + 0.569840291 * px_f.y + 0.618033989 * frame_f);
 
-    let base_j = 0.25 + 0.75 * ign_step;
+    let base_j = 0.35 + 0.50 * ign_step;
     let t0 = base_j * 0.25;
     let t1 = (1.0 + base_j) * 0.25;
     let t2 = (2.0 + base_j) * 0.25;
@@ -396,10 +396,15 @@ pub(in crate::post) fn vbgi_blur_f16_wgsl() -> String {
 @group(0) @binding(1) var norm_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_tex: texture_2d<f32>;
 
-const SPATIAL_1_H: f16 = 0.800737h;
-const SPATIAL_2_H: f16 = 0.411112h;
-const SPATIAL_3_H: f16 = 0.135335h;
+const SPATIAL_1_H: f16 = 0.882497h;
+const SPATIAL_2_H: f16 = 0.606531h;
+const SPATIAL_3_H: f16 = 0.324652h;
 const LOG2_E: f32 = 1.442695;
+
+fn gi_karis_weight_h(rgb: vec3<f16>) -> f16 {
+    let luma = dot(max(rgb, vec3<f16>(0.0h)), vec3<f16>(0.2126h, 0.7152h, 0.0722h));
+    return 1.0h / (1.0h + luma * 3.5h);
+}
 
 fn accum_blur_tap_h(
     tap_ao_px: vec2<i32>,
@@ -407,21 +412,25 @@ fn accum_blur_tap_h(
     z_c: f32,
     neg_inv_sigma_log2: f32,
     spatial_w: f16,
-    sum_val: ptr<function, vec4<f16>>,
-    sum_w: ptr<function, f16>,
+    sum_gi: ptr<function, vec3<f16>>,
+    sum_w_gi: ptr<function, f16>,
+    sum_ao: ptr<function, f16>,
+    sum_w_ao: ptr<function, f16>,
 ) {
     let tap_norm_packed = textureLoad(norm_tex, tap_ao_px, 0);
     if tap_norm_packed.w < -1e-4 {
         let n_dot = clamp(dot(vec3<f16>(tap_norm_packed.xyz), n_c), 0.0h, 1.0h);
         let n2 = n_dot * n_dot;
-        let n4 = n2 * n2;
-        let w_norm = n4 * n4;
+        let w_norm = n2 * n2;
         let dz_log2 = max(abs(tap_norm_packed.w - z_c) * neg_inv_sigma_log2, -16.0);
         let w_depth = exp2(f16(dz_log2));
         let w = spatial_w * w_depth * w_norm;
         let src_h = max(vec4<f16>(textureLoad(src_tex, tap_ao_px, 0)), vec4<f16>(0.0h));
-        *sum_val = *sum_val + src_h * w;
-        *sum_w = *sum_w + w;
+        let w_gi = w * gi_karis_weight_h(src_h.rgb);
+        *sum_gi = *sum_gi + src_h.rgb * w_gi;
+        *sum_w_gi = *sum_w_gi + w_gi;
+        *sum_ao = *sum_ao + src_h.a * w;
+        *sum_w_ao = *sum_w_ao + w;
     }
 }
 
@@ -434,19 +443,23 @@ fn blur_vbgi_1d_h(in_pos: vec2<f32>, step_dir: vec2<i32>) -> vec4<f32> {
 
     let n_c = vec3<f16>(c_norm_packed.xyz);
     let z_c = c_norm_packed.w;
-    let neg_inv_sigma_log2 = -LOG2_E / max(u.params.x * 0.14, 0.025);
+    let neg_inv_sigma_log2 = -LOG2_E / max(max(u.params.x * 0.14, 0.025), 0.025 * abs(z_c));
 
-    var sum_val = max(vec4<f16>(textureLoad(src_tex, ao_px, 0)), vec4<f16>(0.0h));
-    var sum_w: f16 = 1.0h;
+    let c_val = max(vec4<f16>(textureLoad(src_tex, ao_px, 0)), vec4<f16>(0.0h));
+    let c_w_gi = gi_karis_weight_h(c_val.rgb);
+    var sum_gi = c_val.rgb * c_w_gi;
+    var sum_w_gi = c_w_gi;
+    var sum_ao = c_val.a;
+    var sum_w_ao: f16 = 1.0h;
 
-    accum_blur_tap_h(clamp_ao_px(ao_px - step_dir), n_c, z_c, neg_inv_sigma_log2, SPATIAL_1_H, &sum_val, &sum_w);
-    accum_blur_tap_h(clamp_ao_px(ao_px + step_dir), n_c, z_c, neg_inv_sigma_log2, SPATIAL_1_H, &sum_val, &sum_w);
-    accum_blur_tap_h(clamp_ao_px(ao_px - step_dir * 2), n_c, z_c, neg_inv_sigma_log2, SPATIAL_2_H, &sum_val, &sum_w);
-    accum_blur_tap_h(clamp_ao_px(ao_px + step_dir * 2), n_c, z_c, neg_inv_sigma_log2, SPATIAL_2_H, &sum_val, &sum_w);
-    accum_blur_tap_h(clamp_ao_px(ao_px - step_dir * 3), n_c, z_c, neg_inv_sigma_log2, SPATIAL_3_H, &sum_val, &sum_w);
-    accum_blur_tap_h(clamp_ao_px(ao_px + step_dir * 3), n_c, z_c, neg_inv_sigma_log2, SPATIAL_3_H, &sum_val, &sum_w);
+    accum_blur_tap_h(clamp_ao_px(ao_px - step_dir), n_c, z_c, neg_inv_sigma_log2, SPATIAL_1_H, &sum_gi, &sum_w_gi, &sum_ao, &sum_w_ao);
+    accum_blur_tap_h(clamp_ao_px(ao_px + step_dir), n_c, z_c, neg_inv_sigma_log2, SPATIAL_1_H, &sum_gi, &sum_w_gi, &sum_ao, &sum_w_ao);
+    accum_blur_tap_h(clamp_ao_px(ao_px - step_dir * 2), n_c, z_c, neg_inv_sigma_log2, SPATIAL_2_H, &sum_gi, &sum_w_gi, &sum_ao, &sum_w_ao);
+    accum_blur_tap_h(clamp_ao_px(ao_px + step_dir * 2), n_c, z_c, neg_inv_sigma_log2, SPATIAL_2_H, &sum_gi, &sum_w_gi, &sum_ao, &sum_w_ao);
+    accum_blur_tap_h(clamp_ao_px(ao_px - step_dir * 3), n_c, z_c, neg_inv_sigma_log2, SPATIAL_3_H, &sum_gi, &sum_w_gi, &sum_ao, &sum_w_ao);
+    accum_blur_tap_h(clamp_ao_px(ao_px + step_dir * 3), n_c, z_c, neg_inv_sigma_log2, SPATIAL_3_H, &sum_gi, &sum_w_gi, &sum_ao, &sum_w_ao);
 
-    return vec4<f32>(sum_val / sum_w);
+    return vec4<f32>(vec3<f32>(sum_gi) / max(f32(sum_w_gi), 1e-5), f32(sum_ao) / f32(sum_w_ao));
 }
 
 @fragment

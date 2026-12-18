@@ -143,28 +143,19 @@ fn evaluate_sun_shadow(world_pos: vec3<f32>, normal: vec3<f32>, sun_dir: vec3<f3
     return 1.0;
 }
 
-fn sample_height_nearest(world_xz: vec2<f32>) -> f32 {
-    let uv = (world_xz - u.terrain_params.xy) * u.terrain_params.z + vec2<f32>(0.5, 0.5);
-    let uv_c = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let max_f = u.heightmap_dims.xy - vec2<f32>(1.0, 1.0);
-    let max_i = vec2<i32>(max_f);
-    let p = vec2<i32>(uv_c * max_f + vec2<f32>(0.5, 0.5));
-    return decode_height_texel(p, max_i);
-}
-
 fn evaluate_terrain_self_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>, max_h: f32) -> f32 {
     if (sun_dir.y <= 0.02 || max_h <= 0.01) {
-        return 0.0;
+        return 1.0;
     }
     let xz_len = max(length(sun_dir.xz), 1e-4);
     let step_dir = sun_dir.xz / xz_len;
     let tan_elev = sun_dir.y / xz_len;
-    // 2 single-tap horizon checks along the sun ray (2 textureLoads, sunlit pixels only).
+    // 2 bilinear horizon checks along the sun ray eliminate 4m texel stair-stepping on ridge shadows.
     let d0 = 32.0;
-    let h0 = sample_height_nearest(world_pos.xz + step_dir * d0) * max_h;
+    let h0 = sample_height_norm(world_pos.xz + step_dir * d0) * max_h;
     let v0 = clamp(1.0 - (h0 - (world_pos.y + d0 * tan_elev)) * 0.075, 0.0, 1.0);
     let d1 = 165.0;
-    let h1 = sample_height_nearest(world_pos.xz + step_dir * d1) * max_h;
+    let h1 = sample_height_norm(world_pos.xz + step_dir * d1) * max_h;
     let v1 = clamp(1.0 - (h1 - (world_pos.y + d1 * tan_elev)) * 0.032, 0.0, 1.0);
     return min(v0, v1);
 }
@@ -187,10 +178,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let view_dist = length(view_vec);
     let v = view_vec / max(view_dist, 1e-4);
 
-    // Ultra-fast procedural macro/micro variation (0 hash lookups).
-    let macro_n = 0.5 + 0.28 * sin(xz.x * 0.023 + xz.y * 0.011) * cos(xz.y * 0.019 - xz.x * 0.013)
-        + 0.16 * sin(xz.x * 0.061 - xz.y * 0.047);
-    let micro_n = 0.5 + 0.35 * sin(xz.x * 0.17 + xz.y * 0.13) * cos(xz.y * 0.19 - xz.x * 0.11);
+    // Aperiodic 3-wave rotated macro/micro variation (0 hash lookups, no orthogonal waffle grid).
+    let w_macro = sin(xz.x * 0.017 + xz.y * 0.011)
+        + 0.65 * sin(xz.y * 0.029 - xz.x * 0.019 + 1.7)
+        + 0.42 * sin(xz.x * 0.043 + xz.y * 0.037 + 3.1);
+    let macro_n = clamp(0.5 + 0.22 * w_macro, 0.0, 1.0);
+    let w_micro = sin(xz.x * 0.13 + xz.y * 0.09)
+        + 0.72 * sin(xz.y * 0.21 - xz.x * 0.14 + 2.3)
+        + 0.48 * sin(xz.x * 0.31 + xz.y * 0.23 + 0.9);
+    let micro_n = clamp(0.5 + 0.20 * w_micro, 0.0, 1.0);
     let strata = 0.5 + 0.5 * sin(in.world_pos.y * 0.42 + macro_n * 4.0);
 
     // Altitude / slope biome splatting: sand -> grass -> rock -> snow.

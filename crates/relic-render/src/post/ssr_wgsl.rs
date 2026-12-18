@@ -157,7 +157,7 @@ fn build_onb(n: vec3<f32>) -> mat3x3<f32> {
 }
 
 fn sample_ggx_vndf(v_eye: vec3<f32>, n: vec3<f32>, alpha: f32, xi: vec2<f32>) -> vec3<f32> {
-    if alpha <= 0.0032 {
+    if alpha <= 0.0045 {
         return n;
     }
     let onb = build_onb(n);
@@ -175,7 +175,8 @@ fn sample_ggx_vndf(v_eye: vec3<f32>, n: vec3<f32>, alpha: f32, xi: vec2<f32>) ->
     );
     let t2 = cross(vh, t1);
 
-    let r = sqrt(clamp(xi.x, 0.0, 1.0) * 0.78);
+    let cone_fade = smoothstep(0.0045, 0.012, alpha);
+    let r = sqrt(clamp(xi.x, 0.0, 1.0) * 0.78) * cone_fade;
     let phi = TAU * xi.y;
     let p1 = r * cos(phi);
     var p2 = r * sin(phi);
@@ -300,12 +301,14 @@ fn fs_ssr_trace(in: FsOut) -> @location(0) vec4<f32> {
     let base_px = half_px * 2;
     let max_roughness = u.params.w;
 
-    let frame_idx = u32(u.temporal.x);
-    var px = clamp(base_px + quad_subpixel(frame_idx), vec2<i32>(0), full_max);
+    // Temporally stationary, spatially dithered 2x2 sub-pixel selection prevents half-res texels
+    // on normal-mapped / grout-lined floors from jumping between glossy tile and dry grout at 60 Hz.
+    let sub_seed = u32(half_px.x) ^ (u32(half_px.y) * 3u);
+    var px = clamp(base_px + quad_subpixel(sub_seed), vec2<i32>(0), full_max);
     if !is_valid_receiver(px, max_roughness) {
         var found = false;
         for (var alt: u32 = 1u; alt < 4u; alt = alt + 1u) {
-            let cand = clamp(base_px + quad_subpixel(frame_idx + alt), vec2<i32>(0), full_max);
+            let cand = clamp(base_px + quad_subpixel(sub_seed + alt), vec2<i32>(0), full_max);
             if is_valid_receiver(cand, max_roughness) {
                 px = cand;
                 found = true;
@@ -469,12 +472,14 @@ fn fs_ssr_filter(in: FsOut) -> @location(0) vec4<f32> {
     let base_px = half_px * 2;
     let max_roughness = u.params.w;
 
-    let frame_idx = u32(u.temporal.x);
-    var px = clamp(base_px + quad_subpixel(frame_idx), vec2<i32>(0), full_max);
+    // Temporally stationary, spatially dithered 2x2 sub-pixel selection prevents half-res texels
+    // on normal-mapped / grout-lined floors from jumping between glossy tile and dry grout at 60 Hz.
+    let sub_seed = u32(half_px.x) ^ (u32(half_px.y) * 3u);
+    var px = clamp(base_px + quad_subpixel(sub_seed), vec2<i32>(0), full_max);
     if !is_valid_receiver(px, max_roughness) {
         var found = false;
         for (var alt: u32 = 1u; alt < 4u; alt = alt + 1u) {
-            let cand = clamp(base_px + quad_subpixel(frame_idx + alt), vec2<i32>(0), full_max);
+            let cand = clamp(base_px + quad_subpixel(sub_seed + alt), vec2<i32>(0), full_max);
             if is_valid_receiver(cand, max_roughness) {
                 px = cand;
                 found = true;
@@ -514,7 +519,7 @@ fn fs_ssr_filter(in: FsOut) -> @location(0) vec4<f32> {
     var conf_hi = 0.0;
     var hit_count: i32 = 0;
 
-    let diag = (((u32(half_px.x) + u32(half_px.y) + frame_idx) & 1u) != 0u);
+    let diag = (((u32(half_px.x) + u32(half_px.y)) & 1u) != 0u);
     for (var k: i32 = 0; k < 5; k = k + 1) {
         var off = vec2<i32>(0, 0);
         if k == 1 {
@@ -715,7 +720,7 @@ fn fs_ssr_composite(in: FsOut) -> @location(0) vec4<f32> {
     var ray_conf = 0.0;
 
     // Rough / glossy bilateral upsample (`2x2` half-res taps weighted by full-res normal & depth).
-    if roughness > 0.06 {
+    if roughness > 0.03 {
         let pos = (vec2<f32>(px) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
         let base_h = vec2<i32>(floor(pos));
         let f = pos - floor(pos);
@@ -755,8 +760,8 @@ fn fs_ssr_composite(in: FsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Native full-resolution normal-steered mirror lookup (`roughness < 0.14`).
-    let mirror_blend = 1.0 - smoothstep(0.06, 0.14, roughness);
+    // Native full-resolution normal-steered mirror lookup only where VNDF cone jitter is zero/minimal.
+    let mirror_blend = 1.0 - smoothstep(0.03, 0.075, roughness);
     if mirror_blend > 0.0 {
         let base_h = clamp((px - vec2<i32>(1)) / 2, vec2<i32>(0), half_max);
         var best_hit = vec4<f32>(0.0);
@@ -793,7 +798,7 @@ fn fs_ssr_composite(in: FsOut) -> @location(0) vec4<f32> {
             );
             reflected = mix(reflected, mirror_rgb, mirror_blend);
             ray_conf = mix(ray_conf, best_hit.w, mirror_blend);
-        } else if roughness <= 0.06 {
+        } else if roughness <= 0.03 {
             ray_conf = 0.0;
         }
     }

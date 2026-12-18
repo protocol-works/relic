@@ -178,6 +178,7 @@ pub(super) struct CloudStage {
     prev_camera: Option<Camera>,
     prev_view_proj: Mat4,
     prev_config: Option<VolumetricCloudConfig>,
+    prev_sun_dir: Option<Vec3>,
     frame_index: u32,
     history_idx: usize,
     history_valid: bool,
@@ -193,6 +194,7 @@ impl CloudStage {
             prev_camera: None,
             prev_view_proj: Mat4::IDENTITY,
             prev_config: None,
+            prev_sun_dir: None,
             frame_index: 0,
             history_idx: 0,
             history_valid: false,
@@ -315,13 +317,17 @@ impl CloudStage {
             .prev_camera
             .as_ref()
             .is_none_or(|prev| is_camera_cut(prev, cx.camera));
-        // Reset history immediately when major cloud sliders change so UI edits feel instant.
+        // Reset history immediately when major cloud or sun sliders change so UI edits feel instant.
         let cfg_changed = self.prev_config.is_none_or(|prev| {
             (prev.coverage - cfg.coverage).abs() > 1e-4
                 || (prev.density - cfg.density).abs() > 1e-4
                 || (prev.altitude_bottom - cfg.altitude_bottom).abs() > 1e-2
                 || (prev.altitude_top - cfg.altitude_top).abs() > 1e-2
-        });
+                || (prev.silver_lining - cfg.silver_lining).abs() > 1e-3
+                || (prev.ambient_scale - cfg.ambient_scale).abs() > 1e-3
+        }) || self
+            .prev_sun_dir
+            .is_none_or(|prev_sun| prev_sun.dot(sources.sun_dir) < 0.9998);
         let history_valid = self.history_valid && !cut && !cfg_changed;
         let prev_vp = if history_valid {
             self.prev_view_proj
@@ -423,6 +429,7 @@ impl CloudStage {
         self.prev_camera = Some(*cx.camera);
         self.prev_view_proj = curr_vp;
         self.prev_config = Some(cfg);
+        self.prev_sun_dir = Some(sources.sun_dir);
         self.history_valid = true;
         self.history_idx = 1 - idx;
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -433,6 +440,7 @@ impl CloudStage {
         self.bind_groups = None;
         self.prev_camera = None;
         self.prev_config = None;
+        self.prev_sun_dir = None;
         self.history_valid = false;
         self.history_idx = 0;
     }
@@ -709,5 +717,88 @@ mod tests {
                 samples.len()
             );
         }
+    }
+
+    #[test]
+    fn clouds_stationary_frames_converge_without_temporal_boiling() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let (w, h) = (320, 180);
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        let mut composer = EffectComposer::new(&gpu.device, w, h, 1);
+        composer.set_config(PostProcessConfig::default());
+        let out_a = OffscreenTarget::new(&gpu.device, w, h, formats);
+        let out_b = OffscreenTarget::new(&gpu.device, w, h, formats);
+
+        let scene = Scene::new()
+            .with_atmosphere(AtmosphereConfig::golden_hour())
+            .with_directional_light(
+                DirectionalLight::new(glam::Vec3::new(0.62, 0.22, -0.78).normalize(), 2.2)
+                    .with_color_hex(0xffbe74),
+            )
+            .with_volumetric_clouds(
+                VolumetricCloudConfig::new()
+                    .with_coverage(0.62)
+                    .with_density(1.1)
+                    .with_wind_speed(0.0),
+            );
+        let camera = PerspectiveCamera::new(0.72, w as f32 / h as f32, 0.1, 200.0).look_at(
+            glam::Vec3::new(0.0, 1.5, 5.0),
+            glam::Vec3::new(0.0, 3.0, -6.0),
+        );
+
+        for _ in 0..24 {
+            renderer.render_with_composer(
+                &mut composer,
+                &gpu.device,
+                &gpu.queue,
+                &scene,
+                &camera,
+                &out_a,
+            );
+        }
+        renderer.render_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &camera,
+            &out_a,
+        );
+        renderer.render_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &camera,
+            &out_b,
+        );
+
+        let px_a = out_a.read_rgba(&gpu.device, &gpu.queue).expect("read a");
+        let px_b = out_b.read_rgba(&gpu.device, &gpu.queue).expect("read b");
+        let mut total_abs = 0_u64;
+        let mut max_abs = 0_u8;
+        for (a, b) in px_a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_b.as_chunks::<4>().0.iter())
+        {
+            for ch in 0..3 {
+                let d = a[ch].abs_diff(b[ch]);
+                total_abs += u64::from(d);
+                max_abs = max_abs.max(d);
+            }
+        }
+        let mean_abs = total_abs as f64 / (f64::from(w) * f64::from(h) * 3.0);
+        assert!(
+            mean_abs < 0.75 && max_abs <= 4,
+            "stationary volumetric clouds must not boil across consecutive frames (mean_abs={mean_abs:.3}, max_abs={max_abs})"
+        );
     }
 }

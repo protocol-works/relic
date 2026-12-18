@@ -272,16 +272,21 @@ fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(current, 1.0);
     }
 
-    // 3x3 spatial neighborhood clamp around `current` to prevent disocclusion ghosting.
-    var nb_min = current;
-    var nb_max = current;
+    // Variance-guided 3x3 spatial neighborhood clamp around `current` prevents disocclusion
+    // ghosting without passing vertical IGN step variance through tight min/max bounds.
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
         for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
             let s = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(dx, dy)), 0).rgb;
-            nb_min = min(nb_min, s);
-            nb_max = max(nb_max, s);
+            m1 += s;
+            m2 += s * s;
         }
     }
+    let mean = m1 * (1.0 / 9.0);
+    let stddev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
+    let nb_min = max(min(current, mean - stddev * 1.5), vec3<f32>(0.0));
+    let nb_max = max(current, mean + stddev * 1.5);
     let hist = clamp(
         textureSampleLevel(history_tex, history_sampler, prev_uv, 0.0).rgb,
         nb_min,

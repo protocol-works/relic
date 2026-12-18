@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixes — Temporal & Spatial Stability Across Volumetric Clouds, SSAO, VBGI, SSR, Light Shafts & Terrain
+
+- **SSAO & VBGI distant-slope diagonal hatching & bilateral depth scaling (`crates/relic-render/src/post/shaders/{ssao,ssao_f16,vbgi,vbgi_f16,composite}.rs`, `post/contact.rs`):**
+  - Switched `ssao` depth-pyramid generation (`mip 0` and `mips 1..3`) from rotated-grid `min(d_a, d_b)` subsampling to exact `(0, 0)` sub-texel linear `view_z` (halving `mip 0` depth fetches) and evaluated occlusion in `fs_ssao` against each pyramid texel's exact unprojected 3D point `dot(p_s - p_c, n)` with self-texel skipping and distance-proportional bias (`bias + 5e-4 * |view_z|`), eliminating 45° diagonal checkerboard hatching and false self-occlusion on tilted distant terrain/slopes across both `f32` and `shader-f16` paths.
+  - Scaled cross-bilateral depth `sigma` proportionally with view distance (`max(..., 0.025 * |view_z|)`) across `ssao:blur`, `vbgi:blur`, and half/quarter-res bilateral upsampling (`composite`, `contact`), and added energy-preserving Karis inverse-luminance firefly weighting on indirect diffuse radiance in `vbgi:blur`.
+- **Volumetric clouds temporal & spatial stabilization (`crates/relic-render/src/post/{clouds,clouds_wgsl}.rs`):**
+  - Replaced uncorrelated white-noise ray jitter, `80%` active-Bayer overwrites, and tight 5-tap `min/max` clamping with a temporally invariant per-subpixel stratified `4×4` Bayer blue-noise dither, de-biased Bayer `quarter_tex` UVs + 4-tap Gaussian tent prefiltering, variance-guided `mean ± 1.65 * stddev` neighborhood clamping, exponential active-subpixel blending (`0.22` active, variance-clamped history retention on inactive subpixels, resetting on camera cuts and lighting/cloud slider changes), and a 2-tap rotated bilinear post-temporal composite filter.
+  - Bandlimited cumulus billow ridges against low-elevation ray step length, blended detail erosion continuously toward identity as `detail_weight -> 0`, and widened low-horizon shell traversal (`22 km` with smooth far-span fade and `4×4` silhouette-safe march depth masking), eliminating speckles, temporal boiling, archway silhouette halos, and mid-sky cutoff seams while staying well under `1.0 ms` at `2560×1440`.
+- **SSR, light shafts & CDLOD terrain ridge shimmer (`crates/relic-render/src/post/{ssr_wgsl,shafts_wgsl}.rs`, `terrain/wgsl.rs`):**
+  - Anchored half-res SSR receiver sub-pixel selection and 5-tap spatial filter parity deterministically in space, smoothly attenuated stochastic VNDF cone jitter to zero in the near-mirror regime, and restricted full-res mirror bypass to smooth surfaces (`roughness < 0.075`) so normal-mapped glossy floors never shimmer at 60 Hz.
+  - Upgraded volumetric light-shaft temporal reprojection from raw 1D-unblurred `min/max` clamping to a `mean ± 1.5 * stddev` variance clamp, switched CDLOD terrain horizon self-shadow marching from nearest-texel to bilinear height sampling, and replaced axis-aligned `sin * cos` terrain macro/micro detail waves with aperiodic 3-wave rotated harmonics.
+
 ### Performance — Opt-In Adapter-Masked `SHADER_F16` (`enable f16;`) Fast Path & `ssao:blur` / `bloom:prefilter` Tuning
 
 - Added opt-in adapter-masked `SHADER_F16_FEATURES` (`wgpu::Features::SHADER_F16`), `supported_shader_f16_features`, `supports_shader_f16`, `GpuContextOptions::with_shader_f16(bool)`, `RelicConfig::with_shader_f16(bool)`, `RelicFrame::supports_shader_f16`, and `bench_engine --shader-f16` while keeping `wgpu::Features::empty()` as the library default across `GpuContext::headless()`, `GpuContextOptions::default()`, and `RelicConfig::new()`.
