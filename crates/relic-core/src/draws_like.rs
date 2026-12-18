@@ -297,12 +297,24 @@ impl LineEntry {
             vertices: _,
             blend_mode,
             depth_write,
+            #[cfg(feature = "wide-lines")]
+            width,
+            #[cfg(feature = "wide-lines")]
+            width_world,
+            #[cfg(feature = "wide-lines")]
+            emissive,
         } = self;
         Self {
             node: *node,
             vertices: Vec::new(),
             blend_mode: *blend_mode,
             depth_write: *depth_write,
+            #[cfg(feature = "wide-lines")]
+            width: *width,
+            #[cfg(feature = "wide-lines")]
+            width_world: *width_world,
+            #[cfg(feature = "wide-lines")]
+            emissive: *emissive,
         }
     }
 }

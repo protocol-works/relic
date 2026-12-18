@@ -210,6 +210,10 @@ impl Renderer {
             }
         }
         draw_calls = draw_calls.saturating_add(self.opaque_line_draws.len() as u32);
+        #[cfg(feature = "wide-lines")]
+        {
+            draw_calls = draw_calls.saturating_add(self.wide_lines.opaque_draw_count());
+        }
         if self.backdrop.is_active() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add(1);
@@ -291,6 +295,10 @@ impl Renderer {
         }
 
         draw_calls = draw_calls.saturating_add(self.transparent_line_draws.len() as u32);
+        #[cfg(feature = "wide-lines")]
+        {
+            draw_calls = draw_calls.saturating_add(self.wide_lines.transparent_draw_count());
+        }
         for d in &self.points_draws {
             let count = d.range.len() as u64;
             if count > 0 {
@@ -312,6 +320,13 @@ impl Renderer {
         self.stats.particles = self.point_instances.len() as u32;
         self.stats.sprites = self.sprite_instances.len() as u32;
         self.stats.lines = (self.line_verts.len() / 2) as u32;
+        #[cfg(feature = "wide-lines")]
+        {
+            self.stats.lines = self
+                .stats
+                .lines
+                .saturating_add(self.wide_lines.segment_count());
+        }
         self.stats.cached_batches = self.batches.len() as u32;
         self.stats.cached_textures = self.textures.map.len() as u32;
         let (mut compressed, mut bytes) = (0_u32, 0_u64);

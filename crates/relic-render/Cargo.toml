@@ -20,6 +20,13 @@ compute = ["dep:relic-physics"]
 # `default-features = false` for slim `wasm32` builds that only need Bloom, Tone Mapping, FXAA,
 # SSAO/VBGI, and Outlines.
 postfx-extended = []
+# Opt-in GPU screen-space anti-aliased wide emissive polylines (`WideLinePass`, `WideLineSegment`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+wide-lines = ["relic-core/wide-lines"]
+# Opt-in cinematic post-processing stage (Chromatic Aberration, CRT Scanlines / Phosphor Grid,
+# and Camera Motion Blur via `CinematicPostConfig`). Default OFF so slim default/WASM builds pay
+# zero code size when unused.
+postfx-cinematic = []
 
 [dependencies]
 bytemuck.workspace = true

@@ -12,6 +12,10 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Opt-in screen-space / world-space wide emissive polyline fields on `LineSegments` & `LineEntry`.
+wide-lines = []
+
 [dependencies]
 glam.workspace = true
 pulp.workspace = true

@@ -29,6 +29,8 @@ use crate::texture::sampled_texture_entry;
 mod bloom;
 mod bokeh;
 mod chain;
+#[cfg(feature = "postfx-cinematic")]
+mod cinematic;
 mod composite;
 mod config;
 mod contact;
@@ -59,6 +61,8 @@ mod vbgi;
 mod warm;
 
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
+#[cfg(feature = "postfx-cinematic")]
+pub use cinematic::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
@@ -893,7 +897,12 @@ impl EffectComposer {
         {
             self.attachments.composite_bg_dirty = true;
         }
-        if !(config.fxaa_active() || config.smaa_active()) {
+        #[cfg(feature = "postfx-cinematic")]
+        let keep_ldr =
+            config.fxaa_active() || config.smaa_active() || config.cinematic_active();
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let keep_ldr = config.fxaa_active() || config.smaa_active();
+        if !keep_ldr {
             self.attachments.fxaa = None;
         }
         if !(config.outline.enabled && config.outline.thickness_px > 0.0) {
@@ -1110,8 +1119,12 @@ impl EffectComposer {
         let run_bloom = self.config.bloom.enabled && self.config.bloom.intensity > 0.0;
         let run_smaa = self.config.smaa_active();
         let run_fxaa = self.config.fxaa_active();
-        // FXAA and SMAA both read a tone-mapped LDR intermediate carrying perceptual luma.
-        let run_ldr = run_fxaa || run_smaa;
+        #[cfg(feature = "postfx-cinematic")]
+        let run_cinematic = self.config.cinematic_active();
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let run_cinematic = false;
+        // FXAA, SMAA, and Cinematic all read a tone-mapped LDR intermediate.
+        let run_ldr = run_fxaa || run_smaa || run_cinematic;
         let run_outline = self.config.outline.enabled
             && self.config.outline.thickness_px > 0.0
             && self.attachments.outline.is_some();
@@ -1141,7 +1154,14 @@ impl EffectComposer {
         } else {
             self.attachments.fxaa = None;
         }
-        self.prepare_smaa(device, dst_format, ldr_replaced);
+        let aa_dst_format = if run_cinematic {
+            FXAA_INTERMEDIATE_FORMAT
+        } else {
+            dst_format
+        };
+        #[cfg(feature = "postfx-cinematic")]
+        self.prepare_cinematic(device, run_fxaa || run_smaa);
+        self.prepare_smaa(device, aa_dst_format, ldr_replaced);
         if !(self.config.outline.enabled && self.config.outline.thickness_px > 0.0) {
             self.attachments.outline = None;
         }
@@ -1358,9 +1378,10 @@ impl EffectComposer {
             pass.draw(0..3, 0..1);
         }
 
-        // Stage 4: FXAA 3.11 perceptual-luma anti-aliasing pass into `dst_view`.
+        // Stage 4: FXAA 3.11 perceptual-luma anti-aliasing pass into `dst_view` (or the cinematic
+        // intermediate when cinematic post-FX follows).
         if run_fxaa {
-            self.ensure_fxaa_pipeline(device, dst_format);
+            self.ensure_fxaa_pipeline(device, aa_dst_format);
             let fxaa_u = FxaaUniforms {
                 texel_size: [1.0 / hdr_w, 1.0 / hdr_h, hdr_w, hdr_h],
             };
@@ -1372,34 +1393,70 @@ impl EffectComposer {
                 0,
                 bytemuck::bytes_of(&fxaa_u),
             );
-
-            if let (Some(fxaa_pipeline), Some(fxaa_att)) =
-                (self.fxaa_pipelines.get(&dst_format), &self.attachments.fxaa)
+        }
+        let aa_dst_view = {
+            #[cfg(feature = "postfx-cinematic")]
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-fxaa-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: dst_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("fxaa"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(fxaa_pipeline);
-                pass.set_bind_group(0, &fxaa_att.fxaa_bg, &[]);
-                pass.draw(0..3, 0..1);
+                if run_cinematic {
+                    self.cinematic_aa_target_view().unwrap_or(dst_view)
+                } else {
+                    dst_view
+                }
             }
+            #[cfg(not(feature = "postfx-cinematic"))]
+            {
+                dst_view
+            }
+        };
+        if run_fxaa
+            && let (Some(fxaa_pipeline), Some(fxaa_att)) = (
+                self.fxaa_pipelines.get(&aa_dst_format),
+                &self.attachments.fxaa,
+            )
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-fxaa-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: aa_dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timestamps("fxaa"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(fxaa_pipeline);
+            pass.set_bind_group(0, &fxaa_att.fxaa_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         if run_smaa {
-            self.encode_smaa(queue, encoder, belt.as_deref_mut(), dst_view, dst_format);
+            self.encode_smaa(
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                aa_dst_view,
+                aa_dst_format,
+            );
+        }
+
+        #[cfg(feature = "postfx-cinematic")]
+        if run_cinematic {
+            self.encode_cinematic(
+                device,
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                camera,
+                run_fxaa || run_smaa,
+                dst_view,
+                dst_format,
+            );
         }
 
         // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.

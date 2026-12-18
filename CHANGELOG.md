@@ -26,6 +26,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an 8-tap IGN-rotated `textureLoad` blocker search in `mesh/shadow_wgsl.rs` with zero extra
   shader cost when disabled.
 
+### Performance — Temporal Light Shafts, Planar Reflector Distance Culling, Opt-In `Rg11b10Ufloat` HDR & Zero-Cost HDR Bypass
+
+- Added `LightShaftConfig::with_temporal(bool)` (`post/shafts.rs`, `post/shafts_wgsl.rs`) fusing
+  per-frame IGN phase jitter, motion-reprojected half-res history accumulation, and `3×3`
+  neighborhood clamping into the vertical blur pass (`-34%` to `-39%` `light shafts` GPU time with
+  24 temporal steps matching 48-step smoothness).
+- Added `Reflector::with_max_draw_distance(f32)` and `WaterSurface::with_max_draw_distance(f32)`
+  distance culling for planar reflection passes plus a fast 4-tap Dual-Kawase rotated-quad filter
+  in `ReflectorPass` for smoother rough/scaled reflections.
+- Added opt-in `Rg11b10Ufloat` compact HDR (`HDR_COMPACT_FEATURES`,
+  `GpuContextOptions::with_hdr_compact`, `TargetFormats::hdr_compact`,
+  `PostProcessConfig::with_hdr_compact`) masked against `adapter.features()` with graceful
+  `Rgba16Float` fallback (`-10%` to `-13%` bloom/TAA resolve bandwidth), and
+  `PostProcessConfig::is_noop()` so `EmbeddedViewport` bypasses HDR/composite overhead when all
+  post stages are disabled.
+
+### Features — Lean Opt-In Graphical Primitives (`wide-lines`, `postfx-cinematic`, Double-Sided `ShaderDrawCall`)
+
+- Added `ShaderDrawCall::with_double_sided(bool)` and GPU regression coverage verifying both
+  `ShaderDrawCall` and `ShaderMaterial::with_double_sided(true)` render back faces and support
+  `@builtin(front_facing)` in fragment-only WGSL in a single draw call.
+- Added the opt-in `wide-lines` Cargo feature (default OFF, 0 bytes in default/WASM builds)
+  providing `WideLinePass`, `WideLineSegment`, `WideLineUniforms`, `push_wide_polyline`,
+  `push_wide_polyline_world`, and `LineSegments::{polyline, with_width_px, with_width_world, with_emissive}`
+  — hardware-instanced screen-space anti-aliased capsule polylines with round caps and HDR emissive
+  bloom radiance using only `wgpu::Features::empty()`.
+- Added the opt-in `postfx-cinematic` Cargo feature (default OFF, 0 bytes in default/WASM builds)
+  providing `CinematicPostConfig` (`PostProcessConfig::with_cinematic`) as a lazy display-space
+  `EffectComposer` stage supporting radial 3-tap chromatic aberration, CRT scanlines / RGB phosphor
+  triad grid / barrel curvature, and camera/velocity motion blur (reusing `taa_velocity`'s
+  `Rg16Float` velocity buffer when TAA is active or depth-reprojected camera motion otherwise).
+
 ### Performance — Lean `StandardMaterial` PBR Shader Permutations, On-Demand `HiZPyramid` & `1×` Web Studio Default
 
 - Added automatic lean `StandardMaterial` WGSL shader permutations (`MeshShadingProfile::LeanUntextured`

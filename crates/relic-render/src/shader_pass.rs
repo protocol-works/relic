@@ -286,6 +286,16 @@ impl<'a> ShaderDrawCall<'a> {
         self
     }
 
+    /// Enables or disables backface culling for this custom-WGSL draw (`double_sided = true` sets
+    /// `cull_mode = None`, allowing both sides of cards, holograms, and foliage to render in a
+    /// single draw call).
+    #[inline]
+    #[must_use]
+    pub fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.key.double_sided = double_sided;
+        self
+    }
+
     /// Replaces all 16 `vec4<f32>` custom uniform slots.
     #[inline]
     #[must_use]
@@ -1064,5 +1074,109 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         shader_pass.evict_stale(30, 15);
         assert_eq!(shader_pass.cached_module_count(), 0);
         assert_eq!(shader_pass.cached_pipeline_count(), 0);
+    }
+
+    #[test]
+    fn shader_pass_respects_double_sided_cull_mode_and_front_facing_builtin() {
+        use std::f32::consts::FRAC_PI_2;
+
+        use glam::Quat;
+        use relic_core::{
+            Mesh, OrthographicCamera, PlaneGeometry, Scene, ShaderMaterial, plane_mesh,
+        };
+
+        use crate::{GpuContext, OffscreenTarget, Renderer};
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let (w, h) = (64_u32, 32_u32);
+        let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+        let mut shader_pass = ShaderPass::new(&gpu.device, formats);
+
+        let cam = OrthographicCamera::new(1.0, w as f32 / h as f32, 0.1, 20.0)
+            .look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+        let scene_uniforms = RelicScene::from_camera(&cam, [0.0, 0.0, 0.0], 0.0, 0.0, 0.0);
+
+        let quad = plane_mesh(1.6, 1.6);
+        let two_sided_wgsl = r#"
+@fragment
+fn fs_main(in: VertOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    if is_front {
+        return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    }
+    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+}
+"#;
+        // Rotated -90 deg around X so the quad's +Y normal points away from the +Z camera (back-facing).
+        let back_left = Mat4::from_rotation_translation(
+            Quat::from_rotation_x(-FRAC_PI_2),
+            Vec3::new(-1.0, 0.0, 0.0),
+        );
+        let back_right = Mat4::from_rotation_translation(
+            Quat::from_rotation_x(-FRAC_PI_2),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+
+        let calls = [
+            // Single-sided (default): back-facing quad must be culled.
+            ShaderDrawCall::fragment(101, &quad, two_sided_wgsl).with_world(back_left),
+            // Double-sided: back-facing quad renders magenta via `@builtin(front_facing)`.
+            ShaderDrawCall::fragment(101, &quad, two_sided_wgsl)
+                .with_world(back_right)
+                .with_double_sided(true),
+        ];
+        shader_pass.prepare(&gpu.device, &gpu.queue, &scene_uniforms, &calls);
+        assert_eq!(shader_pass.cached_pipeline_count(), 2);
+
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut enc, wgpu::Color::BLACK);
+            shader_pass.draw(&mut pass);
+        }
+        gpu.queue.submit([enc.finish()]);
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+        };
+        let culled = px(16, 16);
+        let visible_back = px(48, 16);
+        assert!(
+            culled[0] < 10 && culled[1] < 10 && culled[2] < 10,
+            "single-sided ShaderDrawCall must cull back-facing quad, got {culled:?}"
+        );
+        assert!(
+            visible_back[0] > 200 && visible_back[1] < 15 && visible_back[2] > 200,
+            "double-sided ShaderDrawCall must render back face magenta, got {visible_back:?}"
+        );
+
+        // End-to-end through Scene + ShaderMaterial::with_double_sided(true) + Renderer.
+        let mut scene = Scene::new().with_background(0x000000);
+        scene.add_mesh(
+            Mesh::new(
+                PlaneGeometry::new(1.6, 1.6),
+                relic_core::StandardMaterial::default(),
+            )
+            .with_shader(ShaderMaterial::from_fragment(two_sided_wgsl).with_double_sided(true))
+            .with_rotation(Quat::from_rotation_x(-FRAC_PI_2)),
+        );
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+        let scene_rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        let center = [
+            scene_rgba[center_idx],
+            scene_rgba[center_idx + 1],
+            scene_rgba[center_idx + 2],
+        ];
+        assert!(
+            center[0] > 200 && center[1] < 15 && center[2] > 200,
+            "Renderer must honor ShaderMaterial::with_double_sided(true), got {center:?}"
+        );
     }
 }

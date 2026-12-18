@@ -2,6 +2,8 @@
 //! selection outline, and the aggregate [`PostProcessConfig`].
 
 use super::bokeh::BokehConfig;
+#[cfg(feature = "postfx-cinematic")]
+use super::cinematic::CinematicPostConfig;
 use super::contact::ContactShadowConfig;
 use super::film::{FilmGrainConfig, VignetteConfig};
 use super::shafts::LightShaftConfig;
@@ -490,6 +492,10 @@ pub struct PostProcessConfig {
     /// `Rgba16Float`). Falls back gracefully to `Rgba16Float` when the device does not enable
     /// [`crate::HDR_COMPACT_FEATURES`].
     pub hdr_compact: bool,
+    /// Opt-in cinematic display post-processing (chromatic aberration, CRT scanlines / phosphor
+    /// grid, and camera motion blur; disabled by default).
+    #[cfg(feature = "postfx-cinematic")]
+    pub cinematic: CinematicPostConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -539,6 +545,8 @@ impl PostProcessConfig {
             froxel_fog: None,
             radiance_cascades: None,
             hdr_compact: false,
+            #[cfg(feature = "postfx-cinematic")]
+            cinematic: CinematicPostConfig::disabled(),
         }
     }
 
@@ -746,12 +754,34 @@ impl PostProcessConfig {
         self
     }
 
+    /// Replaces the [`CinematicPostConfig`] (chromatic aberration, CRT scanlines / phosphor grid,
+    /// and camera motion blur).
+    #[cfg(feature = "postfx-cinematic")]
+    #[inline]
+    #[must_use]
+    pub const fn with_cinematic(mut self, cinematic: CinematicPostConfig) -> Self {
+        self.cinematic = cinematic;
+        self
+    }
+
+    /// Whether the opt-in cinematic post-processing stage is active.
+    #[cfg(feature = "postfx-cinematic")]
+    #[inline]
+    #[must_use]
+    pub fn cinematic_active(&self) -> bool {
+        self.cinematic.active()
+    }
+
     /// Returns `true` when every post-processing stage is disabled, [`Self::tone_mapping`] is
     /// [`ToneMapping::None`], and [`Self::exposure`] is identity (`1.0`), so rendering directly
     /// into an LDR target produces the same result with zero HDR or fullscreen composite overhead.
     #[inline]
     #[must_use]
     pub fn is_noop(&self) -> bool {
+        #[cfg(feature = "postfx-cinematic")]
+        let cinematic_off = !self.cinematic_active();
+        #[cfg(not(feature = "postfx-cinematic"))]
+        let cinematic_off = true;
         !self.ssao.active()
             && !(self.bloom.enabled && self.bloom.intensity > 0.0)
             && self.tone_mapping == ToneMapping::None
@@ -768,6 +798,7 @@ impl PostProcessConfig {
             && !self.vignette.active()
             && self.froxel_fog.as_ref().is_none_or(|c| !c.active())
             && self.radiance_cascades.as_ref().is_none_or(|c| !c.active())
+            && cinematic_off
     }
 }
 

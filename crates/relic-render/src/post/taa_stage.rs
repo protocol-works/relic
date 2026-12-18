@@ -261,6 +261,15 @@ impl TaaStage {
         }
     }
 
+    /// Velocity target written by the TAA velocity prepass (`Rg16Float`, UV motion), if stamped
+    /// this frame.
+    #[cfg(feature = "postfx-cinematic")]
+    pub(super) fn velocity_view(&self) -> Option<&wgpu::TextureView> {
+        self.stamped
+            .then(|| self.targets.as_ref().map(|t| &t.velocity.view))
+            .flatten()
+    }
+
     /// Drops the history when it cannot be reprojected into `camera` (unjittered): first frame,
     /// released targets, a changed sequence length, or a camera cut.
     fn check_continuity(&mut self, camera: &Camera, samples: u32) {

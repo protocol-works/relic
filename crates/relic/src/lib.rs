@@ -412,6 +412,13 @@ pub mod prelude {
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
     };
+    #[cfg(feature = "wide-lines")]
+    pub use relic_render::{
+        WideLinePass, WideLineSegment, WideLineUniforms, push_wide_polyline,
+        push_wide_polyline_world,
+    };
+    #[cfg(feature = "postfx-cinematic")]
+    pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 }
 
 #[cfg(all(test, feature = "compute"))]

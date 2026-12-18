@@ -260,6 +260,8 @@ pub struct Renderer {
     outline_skinned_draws: Vec<Range<usize>>,
     opaque_line_draws: Vec<LineDraw>,
     transparent_line_draws: Vec<LineDraw>,
+    #[cfg(feature = "wide-lines")]
+    wide_lines: crate::wide_lines::WideLinesState,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -368,6 +370,8 @@ impl Renderer {
             outline_skinned_draws: Vec::new(),
             opaque_line_draws: Vec::new(),
             transparent_line_draws: Vec::new(),
+            #[cfg(feature = "wide-lines")]
+            wide_lines: crate::wide_lines::WideLinesState::default(),
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -499,6 +503,8 @@ impl Renderer {
             self.sprite_bgs.clear();
         }
         self.lines = None;
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.reset_pass();
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -959,6 +965,12 @@ impl Renderer {
                 continue;
             }
             let world = world_of(entry.node);
+            #[cfg(feature = "wide-lines")]
+            if entry.width > 0.0 {
+                self.wide_lines
+                    .push_entry(world, entry, line_blend(entry.blend_mode));
+                continue;
+            }
             let start = self.line_verts.len() as u32;
             self.line_verts.extend(
                 entry
@@ -1797,6 +1809,8 @@ impl Renderer {
         self.decals.clear_draws();
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.clear_frame();
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();

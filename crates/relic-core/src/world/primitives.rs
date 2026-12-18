@@ -258,6 +258,17 @@ pub struct LineSegments {
     pub blend_mode: BlendMode,
     /// Whether draws write to the depth buffer.
     pub depth_write: bool,
+    /// Line width (`0.0` = hardware 1px `LineList`; `> 0.0` = screen-space anti-aliased wide line
+    /// rendered by `WideLinePass`, interpreted as pixels when [`Self::width_world`] is `false` or
+    /// world units when `true`).
+    #[cfg(feature = "wide-lines")]
+    pub width: f32,
+    /// When `true`, [`Self::width`] is interpreted in world units instead of screen pixels.
+    #[cfg(feature = "wide-lines")]
+    pub width_world: bool,
+    /// HDR emissive intensity multiplier (`>= 0.0`, default `1.0`; values `> 1.0` trigger bloom).
+    #[cfg(feature = "wide-lines")]
+    pub emissive: f32,
 }
 
 impl LineSegments {
@@ -279,6 +290,12 @@ impl LineSegments {
                 BlendMode::Opaque
             },
             depth_write: !translucent,
+            #[cfg(feature = "wide-lines")]
+            width: 0.0,
+            #[cfg(feature = "wide-lines")]
+            width_world: false,
+            #[cfg(feature = "wide-lines")]
+            emissive: 1.0,
         }
     }
 
@@ -303,6 +320,12 @@ impl LineSegments {
                 BlendMode::Opaque
             },
             depth_write: !translucent,
+            #[cfg(feature = "wide-lines")]
+            width: 0.0,
+            #[cfg(feature = "wide-lines")]
+            width_world: false,
+            #[cfg(feature = "wide-lines")]
+            emissive: 1.0,
         }
     }
 
@@ -408,10 +431,53 @@ impl LineSegments {
         self
     }
 
+    /// Creates a connected 3D polyline from sequential `points`, sRGB `0xRRGGBB` hex color, and
+    /// `opacity` (each adjacent pair `points[i]..points[i+1]` becomes a segment).
+    #[cfg(feature = "wide-lines")]
+    pub fn polyline(points: &[Vec3], hex_srgb: u32, opacity: f32) -> Self {
+        let [r, g, b] = srgb_to_linear(hex_rgb(hex_srgb));
+        let rgba = [r, g, b, opacity.clamp(0.0, 1.0)];
+        let mut vertices = Vec::with_capacity(points.len().saturating_sub(1) * 2);
+        for pair in points.windows(2) {
+            vertices.push(LineVertexData::new(pair[0], rgba));
+            vertices.push(LineVertexData::new(pair[1], rgba));
+        }
+        Self::from_colored_vertices(vertices).with_name("polyline")
+    }
+
     /// Controls whether draws write to the depth buffer.
     #[must_use]
     pub fn with_depth_write(mut self, depth_write: bool) -> Self {
         self.depth_write = depth_write;
+        self
+    }
+
+    /// Sets constant screen-space width in physical pixels (`> 0.0` routes through GPU
+    /// anti-aliased `WideLinePass` with round caps; `<= 0.0` uses 1px hardware `LineList`).
+    #[cfg(feature = "wide-lines")]
+    #[must_use]
+    pub fn with_width_px(mut self, width_px: f32) -> Self {
+        self.width = width_px.max(0.0);
+        self.width_world = false;
+        self
+    }
+
+    /// Sets perspective-attenuated width in world units (`> 0.0` routes through GPU anti-aliased
+    /// `WideLinePass` with round caps; `<= 0.0` uses 1px hardware `LineList`).
+    #[cfg(feature = "wide-lines")]
+    #[must_use]
+    pub fn with_width_world(mut self, width_world: f32) -> Self {
+        self.width = width_world.max(0.0);
+        self.width_world = true;
+        self
+    }
+
+    /// Sets the HDR emissive intensity multiplier (`>= 0.0`, default `1.0`; values `> 1.0` emit
+    /// HDR radiance that triggers bloom).
+    #[cfg(feature = "wide-lines")]
+    #[must_use]
+    pub fn with_emissive(mut self, emissive: f32) -> Self {
+        self.emissive = emissive.max(0.0);
         self
     }
 }
@@ -427,6 +493,15 @@ pub struct LineEntry {
     pub blend_mode: BlendMode,
     /// Whether draws write to the depth buffer.
     pub depth_write: bool,
+    /// Line width (`0.0` = 1px hardware `LineList`; `> 0.0` = wide anti-aliased line).
+    #[cfg(feature = "wide-lines")]
+    pub width: f32,
+    /// When `true`, [`Self::width`] is in world units; when `false`, screen pixels.
+    #[cfg(feature = "wide-lines")]
+    pub width_world: bool,
+    /// HDR emissive intensity multiplier (`>= 0.0`).
+    #[cfg(feature = "wide-lines")]
+    pub emissive: f32,
 }
 
 /// Appearance settings for a [`Points`] cloud (`THREE.PointsMaterial` analogue).

@@ -354,6 +354,8 @@ impl Renderer {
             shader_pass.draw_range(pass, 0..self.opaque_shader_count);
         }
         self.draw_lines(pass, &self.opaque_line_draws);
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.draw_opaque(pass);
         self.offscreen.draw_mirrors(pass);
         match self.backdrop {
             ActiveBackdrop::None => {}
@@ -442,6 +444,8 @@ impl Renderer {
         }
 
         self.draw_lines(pass, &self.transparent_line_draws);
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.draw_transparent(pass);
         if let Some(points) = &self.points {
             for draw in &self.points_draws {
                 let bg = draw

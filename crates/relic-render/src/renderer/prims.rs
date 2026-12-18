@@ -59,6 +59,18 @@ impl Renderer {
             Some(output) if self.offscreen.pass.is_none() => output,
             _ => self.viewport,
         };
+        #[cfg(feature = "wide-lines")]
+        self.wide_lines.upload_with(
+            device,
+            &mut uploader,
+            camera,
+            (
+                point_viewport[0].max(1.0) as u32,
+                point_viewport[1].max(1.0) as u32,
+            ),
+            formats,
+            fog,
+        );
         if !self.point_instances.is_empty() {
             let points = self
                 .points
