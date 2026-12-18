@@ -632,7 +632,7 @@ impl EffectComposer {
             &ssao_att.depth_pyr_mip_views[0],
             &ssao_pipes.depth_mip0_pipeline,
             &ssao_att.depth_mip0_bg,
-            self.timestamps("ssao"),
+            self.sub_timestamps("ssao", "ssao:depth-mip"),
         );
         for (idx, bg) in ssao_att.depth_down_bgs.iter().enumerate() {
             fullscreen_pass(
@@ -641,7 +641,7 @@ impl EffectComposer {
                 &ssao_att.depth_pyr_mip_views[idx + 1],
                 &ssao_pipes.depth_down_pipeline,
                 bg,
-                self.timestamps("ssao"),
+                self.sub_timestamps("ssao", "ssao:depth-mip"),
             );
         }
         let temporal_on = ssao_att.temporal.is_some();
@@ -650,27 +650,37 @@ impl EffectComposer {
         } else {
             (&ssao_att.ao_temp_view, &ssao_att.ao_blur_view)
         };
-        for (label, view, pipeline, bg) in [
+        for (label, detail_name, view, pipeline, bg) in [
             (
                 "relic-ssao-pass",
+                "ssao:trace",
                 &ssao_att.ao_raw_view,
                 &ssao_pipes.ssao_pipeline,
                 &ssao_att.ssao_bg,
             ),
             (
                 "relic-ssao-blur-h-pass",
+                "ssao:blur",
                 blur_h_dst,
                 &ssao_pipes.blur_h_pipeline,
                 &ssao_att.ssao_blur_h_bg,
             ),
             (
                 "relic-ssao-blur-v-pass",
+                "ssao:blur",
                 blur_v_dst,
                 &ssao_pipes.blur_v_pipeline,
                 &ssao_att.ssao_blur_v_bg,
             ),
         ] {
-            fullscreen_pass(encoder, label, view, pipeline, bg, self.timestamps("ssao"));
+            fullscreen_pass(
+                encoder,
+                label,
+                view,
+                pipeline,
+                bg,
+                self.sub_timestamps("ssao", detail_name),
+            );
         }
 
         if let Some(t) = &ssao_att.temporal {
@@ -680,7 +690,7 @@ impl EffectComposer {
                 &ssao_att.ao_blur_view,
                 &ssao_pipes.temporal_pipeline,
                 &t.temporal_bg,
-                self.timestamps("ssao"),
+                self.sub_timestamps("ssao", "ssao:temporal"),
             );
             let copy_size = wgpu::Extent3d {
                 width: ssao_att.width.max(1),

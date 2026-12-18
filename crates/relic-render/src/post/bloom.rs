@@ -399,7 +399,14 @@ impl EffectComposer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("bloom"),
+                timestamp_writes: self.sub_timestamps(
+                    "bloom",
+                    if level == 0 {
+                        "bloom:prefilter"
+                    } else {
+                        "bloom:down"
+                    },
+                ),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -425,7 +432,7 @@ impl EffectComposer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("bloom"),
+                timestamp_writes: self.sub_timestamps("bloom", "bloom:up"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

@@ -782,7 +782,7 @@ impl EffectComposer {
                     }),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("vbgi"),
+                timestamp_writes: self.sub_timestamps("vbgi", "vbgi:normals"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -826,7 +826,7 @@ impl EffectComposer {
                     }),
                 ],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("vbgi"),
+                timestamp_writes: self.sub_timestamps("vbgi", "vbgi:depth-mip"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -841,7 +841,7 @@ impl EffectComposer {
                 &vbgi_att.depth_pyr_mip_views[idx + 2],
                 &pipes.depth_down_pipeline,
                 bg,
-                self.timestamps("vbgi"),
+                self.sub_timestamps("vbgi", "vbgi:depth-mip"),
             );
         }
 
@@ -851,21 +851,24 @@ impl EffectComposer {
         } else {
             (&vbgi_att.gi_view, &vbgi_att.temp_view, &vbgi_att.gi_view)
         };
-        for (label, view, pipeline, bg) in [
+        for (label, detail_name, view, pipeline, bg) in [
             (
                 "relic-vbgi-raymarch-pass",
+                "vbgi:trace",
                 ray_dst,
                 &pipes.raymarch_pipeline,
                 &vbgi_att.raymarch_bg,
             ),
             (
                 "relic-vbgi-blur-h-pass",
+                "vbgi:blur",
                 blur_h_dst,
                 &pipes.blur_h_pipeline,
                 &vbgi_att.blur_h_bg,
             ),
             (
                 "relic-vbgi-blur-v-pass",
+                "vbgi:blur",
                 blur_v_dst,
                 &pipes.blur_v_pipeline,
                 &vbgi_att.blur_v_bg,
@@ -883,7 +886,7 @@ impl EffectComposer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("vbgi"),
+                timestamp_writes: self.sub_timestamps("vbgi", detail_name),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -906,7 +909,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("vbgi"),
+                    timestamp_writes: self.sub_timestamps("vbgi", "vbgi:temporal"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });

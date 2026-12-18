@@ -5,7 +5,7 @@ use super::Renderer;
 use crate::post::EffectComposer;
 #[cfg(feature = "compute")]
 use crate::timing::compute_pass_writes;
-use crate::timing::{GpuTimer, GpuTimings, pass_writes};
+use crate::timing::{GpuTimer, GpuTimingDetail, GpuTimings, pass_writes};
 
 impl Renderer {
     /// Turns per-pass GPU timings on or off, returning whether they are on.
@@ -21,9 +21,47 @@ impl Renderer {
         if !enabled {
             self.gpu_timer = None;
         } else if self.gpu_timer.is_none() {
-            self.gpu_timer = GpuTimer::new(&self.device, queue);
+            self.gpu_timer = GpuTimer::with_detail(&self.device, queue, self.gpu_timing_detail);
         }
         self.gpu_timer.is_some()
+    }
+
+    /// Sets the granularity of per-pass GPU timings ([`GpuTimingDetail::Coarse`] by default).
+    ///
+    /// When timings are already enabled and `detail` changes, reallocates the timestamp query pool
+    /// for the new capacity (widening it for [`GpuTimingDetail::Detailed`]). When timings are off,
+    /// remembers `detail` for the next [`Self::set_gpu_timings`] call without allocating anything.
+    /// Returns whether GPU timings are currently enabled.
+    pub fn set_gpu_timing_detail(&mut self, queue: &wgpu::Queue, detail: GpuTimingDetail) -> bool {
+        self.gpu_timing_detail = detail;
+        if self
+            .gpu_timer
+            .as_ref()
+            .is_some_and(|t| t.detail() != detail)
+        {
+            self.gpu_timer = GpuTimer::with_detail(&self.device, queue, detail);
+        }
+        self.gpu_timer.is_some()
+    }
+
+    /// Convenience wrapper around [`Self::set_gpu_timing_detail`]: `true` selects
+    /// [`GpuTimingDetail::Detailed`], `false` selects [`GpuTimingDetail::Coarse`].
+    #[inline]
+    pub fn set_detailed_gpu_timings(&mut self, queue: &wgpu::Queue, detailed: bool) -> bool {
+        self.set_gpu_timing_detail(
+            queue,
+            if detailed {
+                GpuTimingDetail::Detailed
+            } else {
+                GpuTimingDetail::Coarse
+            },
+        )
+    }
+
+    /// Current per-pass GPU timing granularity ([`Self::set_gpu_timing_detail`]).
+    #[inline]
+    pub fn gpu_timing_detail(&self) -> GpuTimingDetail {
+        self.gpu_timing_detail
     }
 
     /// Whether per-pass GPU timings are on ([`Self::set_gpu_timings`]).

@@ -41,7 +41,7 @@ use crate::context::{DEPTH_FORMAT, uniform_entry};
 #[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
 #[cfg(feature = "postfx-extended")]
-use crate::timing::{PassTimer, pass_writes};
+use crate::timing::{PassTimer, sub_pass_writes};
 
 /// Upper bound on [`SsrConfig::max_steps`].
 pub const MAX_SSR_STEPS: u32 = 128;
@@ -477,7 +477,7 @@ impl SsrStage {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: pass_writes(timer, "ssr surface"),
+            timestamp_writes: sub_pass_writes(timer, "ssr surface", "ssr:surface"),
             occlusion_query_set: None,
             multiview_mask: None,
         }))
@@ -758,7 +758,7 @@ impl SsrStage {
             &targets.hiz.levels[0],
             &pipes.hiz_mip0,
             &bgs.hiz_mip0,
-            cx.timestamps("ssr"),
+            cx.sub_timestamps("ssr", "ssr:hiz"),
         );
         for (dst, bg) in targets.hiz.levels[1..].iter().zip(&bgs.hiz_down) {
             fullscreen_pass(
@@ -767,7 +767,7 @@ impl SsrStage {
                 dst,
                 &pipes.hiz_down,
                 bg,
-                cx.timestamps("ssr"),
+                cx.sub_timestamps("ssr", "ssr:hiz"),
             );
         }
         for (dst, bg) in targets.pyramid.levels.iter().zip(&bgs.pyramid_down) {
@@ -777,7 +777,7 @@ impl SsrStage {
                 dst,
                 &pipes.pyramid_down,
                 bg,
-                cx.timestamps("ssr"),
+                cx.sub_timestamps("ssr", "ssr:pyramid"),
             );
         }
         fullscreen_pass(
@@ -786,7 +786,7 @@ impl SsrStage {
             &targets.trace_hit.view,
             &pipes.trace,
             &bgs.trace,
-            cx.timestamps("ssr"),
+            cx.sub_timestamps("ssr", "ssr:trace"),
         );
 
         let curr = if use_temporal {
@@ -801,7 +801,7 @@ impl SsrStage {
             &targets.refl_half[curr].view,
             &pipes.filter,
             filter_bg,
-            cx.timestamps("ssr"),
+            cx.sub_timestamps("ssr", "ssr:filter"),
         );
         fullscreen_pass(
             encoder,
@@ -809,7 +809,7 @@ impl SsrStage {
             &targets.out.view,
             &pipes.composite,
             comp_bg,
-            cx.timestamps("ssr"),
+            cx.sub_timestamps("ssr", "ssr:composite"),
         );
 
         if use_temporal {

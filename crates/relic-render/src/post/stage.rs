@@ -8,8 +8,8 @@ use wgpu::util::DeviceExt;
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
 use super::{create_2d_attachment, create_fullscreen_pipeline};
 #[cfg(feature = "compute")]
-use crate::timing::compute_pass_writes;
-use crate::timing::{PassTimer, pass_writes};
+use crate::timing::sub_compute_pass_writes;
+use crate::timing::{PassTimer, pass_writes, sub_pass_writes};
 
 /// Per-frame inputs shared by every lazy stage.
 pub(super) struct StageCx<'a> {
@@ -50,13 +50,27 @@ impl StageCx<'_> {
         pass_writes(self.timer, name)
     }
 
-    /// Timestamp writes for a compute pass of the stage named `name` (GPU timings).
-    #[cfg(feature = "compute")]
-    pub(super) fn compute_timestamps(
+    /// Timestamp writes for a render sub-pass, recording `coarse` in
+    /// [`crate::GpuTimingDetail::Coarse`] mode and `detailed` in
+    /// [`crate::GpuTimingDetail::Detailed`] mode.
+    pub(super) fn sub_timestamps(
         &self,
-        name: &'static str,
+        coarse: &'static str,
+        detailed: &'static str,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        sub_pass_writes(self.timer, coarse, detailed)
+    }
+
+    /// Timestamp writes for a compute sub-pass, recording `coarse` in
+    /// [`crate::GpuTimingDetail::Coarse`] mode and `detailed` in
+    /// [`crate::GpuTimingDetail::Detailed`] mode.
+    #[cfg(feature = "compute")]
+    pub(super) fn sub_compute_timestamps(
+        &self,
+        coarse: &'static str,
+        detailed: &'static str,
     ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        compute_pass_writes(self.timer, name)
+        sub_compute_pass_writes(self.timer, coarse, detailed)
     }
 }
 

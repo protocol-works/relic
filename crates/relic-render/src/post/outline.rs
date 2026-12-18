@@ -379,7 +379,7 @@ impl EffectComposer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: self.timestamps("outline"),
+                    timestamp_writes: self.sub_timestamps("outline", "outline:span"),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -399,7 +399,7 @@ impl EffectComposer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("outline"),
+                timestamp_writes: self.sub_timestamps("outline", "outline:overlay"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

@@ -2,7 +2,7 @@
 //! [`crate::Renderer`] with timings on draws through it ([`crate::Renderer::set_gpu_timings`]).
 
 use super::EffectComposer;
-use crate::timing::{PassTimer, pass_writes};
+use crate::timing::{PassTimer, pass_writes, sub_pass_writes};
 
 impl EffectComposer {
     /// Sets the timer of the frame being drawn, or `None` while timings are off.
@@ -21,5 +21,15 @@ impl EffectComposer {
         name: &'static str,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         pass_writes(self.pass_timer(), name)
+    }
+
+    /// Timestamp writes for a sub-pass, recording `coarse` in [`crate::GpuTimingDetail::Coarse`]
+    /// mode and `detailed` in [`crate::GpuTimingDetail::Detailed`] mode.
+    pub(super) fn sub_timestamps(
+        &self,
+        coarse: &'static str,
+        detailed: &'static str,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        sub_pass_writes(self.pass_timer(), coarse, detailed)
     }
 }

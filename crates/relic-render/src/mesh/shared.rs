@@ -537,6 +537,20 @@ impl SharedMeshPipelines {
         &self.resources
     }
 
+    /// Number of lazily-compiled mesh render pipelines currently initialized in this set.
+    pub(crate) fn compiled_pipeline_count(&self) -> usize {
+        let count = |slots: &[OnceLock<wgpu::RenderPipeline>]| -> usize {
+            slots.iter().filter(|s| s.get().is_some()).count()
+        };
+        count(&self.pipelines)
+            + count(&self.solid_pipelines)
+            + count(&self.lean_textured_pipelines)
+            + count(&self.lean_textured_solid_pipelines)
+            + count(&self.lean_untextured_pipelines)
+            + count(&self.lean_untextured_solid_pipelines)
+            + count(&self.depth_pipelines)
+    }
+
     #[inline]
     const fn solid_slot(key: MeshPipelineKey, after_prepass: bool) -> usize {
         ((after_prepass as usize) << 2)

@@ -143,8 +143,8 @@ pub use post::{
 #[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 pub use renderer::{
-    EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool,
-    WarmBudget, WarmProgress,
+    CpuFrameTimings, EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget,
+    ViewportPool, WarmBudget, WarmProgress,
 };
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{
@@ -173,7 +173,8 @@ pub use texture::{
     supported_texture_compression, supports_compressed_format,
 };
 pub use timing::{
-    GPU_TIMING_FEATURES, GpuTimings, supported_gpu_timing_features, supports_gpu_timings,
+    GPU_TIMING_FEATURES, GpuTimingDetail, GpuTimings, supported_gpu_timing_features,
+    supports_gpu_timings,
 };
 pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
 #[cfg(feature = "vat")]

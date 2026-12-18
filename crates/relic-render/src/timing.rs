@@ -133,22 +133,76 @@ fn ticks_to_ms(ticks: u64, period_ns: f32) -> f64 {
     ticks as f64 * f64::from(period_ns) * 1e-6
 }
 
+/// Granularity of per-pass GPU timestamp queries ([`crate::Renderer::set_gpu_timing_detail`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuTimingDetail {
+    /// Compact stage names (`"ssao"`, `"vbgi"`, `"ssr"`, `"bloom"`, `"scene"`, ...): sub-passes
+    /// of a multi-pass stage are summed into one entry.
+    #[default]
+    Coarse,
+    /// Fine-grained sub-pass names (`"ssao:depth-mip"`, `"ssao:trace"`, `"ssao:blur"`,
+    /// `"vbgi:normals"`, `"vbgi:trace"`, `"vbgi:temporal"`, `"ssr:surface"`, `"ssr:hiz"`,
+    /// `"ssr:trace"`, `"ssr:filter"`, `"ssr:composite"`, `"bloom:prefilter"`, `"bloom:down"`,
+    /// `"bloom:up"`, ...) with a widened timestamp query pool.
+    Detailed,
+}
+
+impl GpuTimingDetail {
+    /// Maximum timed passes per frame for this detail level.
+    #[inline]
+    pub(crate) const fn max_passes(self) -> u32 {
+        match self {
+            Self::Coarse => MAX_PASSES_COARSE,
+            Self::Detailed => MAX_PASSES_DETAILED,
+        }
+    }
+
+    /// Timestamp queries allocated per ring slot (begin + end per pass).
+    #[inline]
+    pub(crate) const fn queries_per_slot(self) -> u32 {
+        self.max_passes() * 2
+    }
+
+    /// Bytes of resolved timestamps per ring slot.
+    #[inline]
+    pub(crate) const fn slot_bytes(self) -> u64 {
+        self.queries_per_slot() as u64 * wgpu::QUERY_SIZE as u64
+    }
+
+    /// Total queries across the full ring buffer.
+    #[inline]
+    pub(crate) const fn total_queries(self) -> u32 {
+        self.queries_per_slot() * RING as u32
+    }
+}
+
 /// Frames that can be in flight at once: one recording, one waiting to be resolved, the rest
 /// waiting for the GPU.
 const RING: usize = 4;
-/// Most passes timed per frame; further passes go untimed and are counted.
-const MAX_PASSES: u32 = 128;
-/// Timestamp queries per ring slot: a begin and an end per pass.
-const QUERIES_PER_SLOT: u32 = MAX_PASSES * 2;
-/// Bytes of resolved timestamps per ring slot (a multiple of
-/// [`wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT`], so every slot resolves at an aligned offset).
-const SLOT_BYTES: u64 = QUERIES_PER_SLOT as u64 * wgpu::QUERY_SIZE as u64;
-const _: () = assert!(SLOT_BYTES.is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT));
+/// Most passes timed per frame in [`GpuTimingDetail::Coarse`] mode.
+const MAX_PASSES_COARSE: u32 = 128;
+/// Most passes timed per frame in [`GpuTimingDetail::Detailed`] mode.
+const MAX_PASSES_DETAILED: u32 = 256;
+
+const _: () = {
+    assert!(
+        GpuTimingDetail::Coarse
+            .slot_bytes()
+            .is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT)
+    );
+    assert!(
+        GpuTimingDetail::Detailed
+            .slot_bytes()
+            .is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT)
+    );
+    assert!(GpuTimingDetail::Coarse.total_queries() <= wgpu::QUERY_SET_MAX_QUERIES);
+    assert!(GpuTimingDetail::Detailed.total_queries() <= wgpu::QUERY_SET_MAX_QUERIES);
+};
 
 /// First query of ring slot `slot`.
 #[inline]
-fn slot_query_base(slot: usize) -> u32 {
-    slot as u32 * QUERIES_PER_SLOT
+fn slot_query_base(slot: usize, queries_per_slot: u32) -> u32 {
+    slot as u32 * queries_per_slot
 }
 
 /// The ring slot after `slot`.
@@ -162,15 +216,17 @@ fn next_slot(slot: usize) -> usize {
 struct PassBook {
     /// First query of the slot being recorded, or `None` between frames.
     base: Option<u32>,
+    max_passes: u32,
     names: Vec<&'static str>,
     untimed: u32,
 }
 
 impl PassBook {
-    fn new() -> Self {
+    fn with_capacity(max_passes: u32) -> Self {
         Self {
             base: None,
-            names: Vec::with_capacity(MAX_PASSES as usize),
+            max_passes,
+            names: Vec::with_capacity(max_passes as usize),
             untimed: 0,
         }
     }
@@ -187,7 +243,7 @@ impl PassBook {
     fn push(&mut self, name: &'static str) -> Option<(u32, u32)> {
         let base = self.base?;
         let index = self.names.len() as u32;
-        if index >= MAX_PASSES {
+        if index >= self.max_passes {
             self.untimed = self.untimed.saturating_add(1);
             return None;
         }
@@ -202,10 +258,20 @@ impl PassBook {
 #[derive(Clone, Debug)]
 pub(crate) struct PassTimer {
     query_set: wgpu::QuerySet,
+    detail: GpuTimingDetail,
     book: Arc<Mutex<PassBook>>,
 }
 
 impl PassTimer {
+    /// Selects `detailed` when [`GpuTimingDetail::Detailed`] is active, else `coarse`.
+    #[inline]
+    fn select_name(&self, coarse: &'static str, detailed: &'static str) -> &'static str {
+        match self.detail {
+            GpuTimingDetail::Coarse => coarse,
+            GpuTimingDetail::Detailed => detailed,
+        }
+    }
+
     /// Timestamp writes for a render pass named `name`, or `None` outside a timed frame.
     pub(crate) fn pass(&self, name: &'static str) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         let (begin, end) = self.book.lock().ok()?.push(name)?;
@@ -214,6 +280,17 @@ impl PassTimer {
             beginning_of_pass_write_index: Some(begin),
             end_of_pass_write_index: Some(end),
         })
+    }
+
+    /// Timestamp writes for a render sub-pass, recording `coarse` in [`GpuTimingDetail::Coarse`]
+    /// mode and `detailed` in [`GpuTimingDetail::Detailed`] mode.
+    #[inline]
+    pub(crate) fn pass_sub(
+        &self,
+        coarse: &'static str,
+        detailed: &'static str,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.pass(self.select_name(coarse, detailed))
     }
 
     /// Timestamp writes for a compute pass named `name`, or `None` outside a timed frame.
@@ -229,6 +306,18 @@ impl PassTimer {
             end_of_pass_write_index: Some(end),
         })
     }
+
+    /// Timestamp writes for a compute sub-pass, recording `coarse` in [`GpuTimingDetail::Coarse`]
+    /// mode and `detailed` in [`GpuTimingDetail::Detailed`] mode.
+    #[cfg(feature = "compute")]
+    #[inline]
+    pub(crate) fn compute_pass_sub(
+        &self,
+        coarse: &'static str,
+        detailed: &'static str,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.compute_pass(self.select_name(coarse, detailed))
+    }
 }
 
 /// [`PassTimer::pass`] through an optional timer: `None` while timings are off.
@@ -240,6 +329,16 @@ pub(crate) fn pass_writes<'a>(
     timer?.pass(name)
 }
 
+/// [`PassTimer::pass_sub`] through an optional timer: `None` while timings are off.
+#[inline]
+pub(crate) fn sub_pass_writes<'a>(
+    timer: Option<&'a PassTimer>,
+    coarse: &'static str,
+    detailed: &'static str,
+) -> Option<wgpu::RenderPassTimestampWrites<'a>> {
+    timer?.pass_sub(coarse, detailed)
+}
+
 /// [`PassTimer::compute_pass`] through an optional timer: `None` while timings are off.
 #[cfg(feature = "compute")]
 #[inline]
@@ -248,6 +347,17 @@ pub(crate) fn compute_pass_writes<'a>(
     name: &'static str,
 ) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
     timer?.compute_pass(name)
+}
+
+/// [`PassTimer::compute_pass_sub`] through an optional timer: `None` while timings are off.
+#[cfg(feature = "compute")]
+#[inline]
+pub(crate) fn sub_compute_pass_writes<'a>(
+    timer: Option<&'a PassTimer>,
+    coarse: &'static str,
+    detailed: &'static str,
+) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
+    timer?.compute_pass_sub(coarse, detailed)
 }
 
 const MAP_PENDING: u8 = 0;
@@ -314,6 +424,9 @@ struct Slot {
 #[derive(Debug)]
 pub(crate) struct GpuTimer {
     passes: PassTimer,
+    detail: GpuTimingDetail,
+    queries_per_slot: u32,
+    slot_bytes: u64,
     resolve: wgpu::Buffer,
     slots: [Slot; RING],
     /// Ring slot the open frame records into, or `None` between frames or when the next slot
@@ -327,48 +440,65 @@ pub(crate) struct GpuTimer {
 }
 
 impl GpuTimer {
-    /// Allocates the queries and buffers, or returns `None` if `device` lacks
+    /// Allocates the queries and buffers for `detail`, or returns `None` if `device` lacks
     /// [`GPU_TIMING_FEATURES`].
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+    pub(crate) fn with_detail(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        detail: GpuTimingDetail,
+    ) -> Option<Self> {
         if !supports_gpu_timings(device) {
             return None;
         }
+        let max_passes = detail.max_passes();
+        let queries_per_slot = detail.queries_per_slot();
+        let slot_bytes = detail.slot_bytes();
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("relic-gpu-timings"),
             ty: wgpu::QueryType::Timestamp,
-            count: QUERIES_PER_SLOT * RING as u32,
+            count: detail.total_queries(),
         });
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-gpu-timings-resolve"),
-            size: SLOT_BYTES * RING as u64,
+            size: slot_bytes * RING as u64,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let slots = std::array::from_fn(|_| Slot {
             readback: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("relic-gpu-timings-readback"),
-                size: SLOT_BYTES,
+                size: slot_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
             flag: Arc::new(AtomicU8::new(MAP_PENDING)),
-            names: Vec::with_capacity(MAX_PASSES as usize),
+            names: Vec::with_capacity(max_passes as usize),
             phase: SlotPhase::Idle,
         });
         Some(Self {
             passes: PassTimer {
                 query_set,
-                book: Arc::new(Mutex::new(PassBook::new())),
+                detail,
+                book: Arc::new(Mutex::new(PassBook::with_capacity(max_passes))),
             },
+            detail,
+            queries_per_slot,
+            slot_bytes,
             resolve,
             slots,
             recording: None,
             next: 0,
             frame: 0,
             period_ns: queue.get_timestamp_period(),
-            ticks: Vec::with_capacity(QUERIES_PER_SLOT as usize),
+            ticks: Vec::with_capacity(queries_per_slot as usize),
             latest: None,
         })
+    }
+
+    /// Granularity this timer was allocated for.
+    #[inline]
+    pub(crate) fn detail(&self) -> GpuTimingDetail {
+        self.detail
     }
 
     /// The handle passes take their timestamp writes from.
@@ -411,7 +541,7 @@ impl GpuTimer {
             return;
         };
         if self.slots[slot].phase == SlotPhase::Idle {
-            book.open(slot_query_base(slot));
+            book.open(slot_query_base(slot, self.queries_per_slot));
             self.recording = Some(slot);
             self.next = next_slot(slot);
         } else {
@@ -450,10 +580,10 @@ impl GpuTimer {
         let SlotPhase::Recorded(recorded) = slot.phase else {
             return;
         };
-        let base = slot_query_base(index);
+        let base = slot_query_base(index, self.queries_per_slot);
         let queries = recorded.passes as u32 * 2;
         let bytes = u64::from(queries) * u64::from(wgpu::QUERY_SIZE);
-        let offset = SLOT_BYTES * index as u64;
+        let offset = self.slot_bytes * index as u64;
         encoder.resolve_query_set(
             &self.passes.query_set,
             base..base + queries,
@@ -517,16 +647,18 @@ mod tests {
 
     #[test]
     fn ring_slots_use_disjoint_aligned_query_ranges_and_wrap() {
-        for slot in 0..RING {
-            let base = slot_query_base(slot);
-            assert_eq!(base, slot as u32 * QUERIES_PER_SLOT);
-            let offset = u64::from(base) * u64::from(wgpu::QUERY_SIZE);
-            assert!(offset.is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT));
+        for detail in [GpuTimingDetail::Coarse, GpuTimingDetail::Detailed] {
+            let qps = detail.queries_per_slot();
+            assert!(detail.total_queries() <= wgpu::QUERY_SET_MAX_QUERIES);
+            for slot in 0..RING {
+                let base = slot_query_base(slot, qps);
+                assert_eq!(base, slot as u32 * qps);
+                let offset = u64::from(base) * u64::from(wgpu::QUERY_SIZE);
+                assert!(offset.is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT));
+            }
+            assert_eq!(slot_query_base(RING - 1, qps) + qps, detail.total_queries());
         }
-        assert_eq!(
-            slot_query_base(RING - 1) + QUERIES_PER_SLOT,
-            QUERIES_PER_SLOT * RING as u32
-        );
+        assert!(GpuTimingDetail::Detailed.max_passes() > GpuTimingDetail::Coarse.max_passes());
         let order: Vec<usize> = std::iter::successors(Some(0), |&s| Some(next_slot(s)))
             .take(RING * 2)
             .collect();
@@ -536,31 +668,35 @@ mod tests {
 
     #[test]
     fn the_pass_book_hands_out_query_pairs_only_inside_a_frame_and_counts_overflow() {
-        let mut book = PassBook::new();
-        assert_eq!(book.push("scene"), None, "no frame is open");
+        for detail in [GpuTimingDetail::Coarse, GpuTimingDetail::Detailed] {
+            let max_passes = detail.max_passes();
+            let qps = detail.queries_per_slot();
+            let mut book = PassBook::with_capacity(max_passes);
+            assert_eq!(book.push("scene"), None, "no frame is open");
 
-        let base = slot_query_base(1);
-        book.open(base);
-        assert_eq!(book.push("shadow maps"), Some((base, base + 1)));
-        assert_eq!(book.push("scene"), Some((base + 2, base + 3)));
-        for _ in 2..MAX_PASSES {
-            assert!(book.push("bloom").is_some());
+            let base = slot_query_base(1, qps);
+            book.open(base);
+            assert_eq!(book.push("shadow maps"), Some((base, base + 1)));
+            assert_eq!(book.push("scene"), Some((base + 2, base + 3)));
+            for _ in 2..max_passes {
+                assert!(book.push("bloom").is_some());
+            }
+            assert_eq!(book.push("bloom"), None);
+            assert_eq!(book.push("tone map"), None);
+            assert_eq!(book.untimed, 2);
+            assert_eq!(book.names.len(), max_passes as usize);
+            let capacity = book.names.capacity();
+
+            // Reopening starts over without reallocating.
+            book.open(slot_query_base(2, qps));
+            assert_eq!(book.names.len(), 0);
+            assert_eq!(book.untimed, 0);
+            assert_eq!(book.names.capacity(), capacity);
+            assert_eq!(
+                book.push("scene"),
+                Some((slot_query_base(2, qps), slot_query_base(2, qps) + 1))
+            );
         }
-        assert_eq!(book.push("bloom"), None);
-        assert_eq!(book.push("tone map"), None);
-        assert_eq!(book.untimed, 2);
-        assert_eq!(book.names.len(), MAX_PASSES as usize);
-        let capacity = book.names.capacity();
-
-        // Reopening starts over without reallocating.
-        book.open(slot_query_base(2));
-        assert_eq!(book.names.len(), 0);
-        assert_eq!(book.untimed, 0);
-        assert_eq!(book.names.capacity(), capacity);
-        assert_eq!(
-            book.push("scene"),
-            Some((slot_query_base(2), slot_query_base(2) + 1))
-        );
     }
 
     #[test]

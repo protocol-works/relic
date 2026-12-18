@@ -139,6 +139,7 @@ impl Renderer {
         self.hdr_output = prev_hdr;
         self.lit_frame.texture_lod_bias = 0.0;
         self.lit_frame.upscaled_output = None;
+        let t_post_encode = super::stats::FrameClock::start();
         if composer.prepare_taa_reactive_mask(device) {
             let marked = composer
                 .begin_taa_reactive_mask(encoder)
@@ -167,6 +168,11 @@ impl Renderer {
         composer.config_mut().outline.enabled = prev_outline;
         self.staging_belt.finish_and_recall_on_submit(encoder);
         self.end_timed_frame();
+        self.stats.cpu.encode_us = self
+            .stats
+            .cpu
+            .encode_us
+            .saturating_add(t_post_encode.elapsed_us());
     }
 
     /// One-call HDR post-processed render: renders `scene` through `composer` (SSAO + HDR Bloom +
