@@ -2178,8 +2178,8 @@ fn tier3_csm_directional_point_omnidirectional_shadows_and_selection_outlines_re
     renderer.render(&gpu.device, &gpu.queue, &shadowed_scene, &cam, &target);
     assert_eq!(
         renderer.stats().shadow_tiles,
-        9,
-        "3 CSM cascades + 6 omnidirectional point-light faces must occupy 9 shadow atlas tiles"
+        4,
+        "3 CSM cascades + 1 single-tile octahedral point light must occupy 4 shadow atlas tiles"
     );
     let shadowed = Frame {
         w,

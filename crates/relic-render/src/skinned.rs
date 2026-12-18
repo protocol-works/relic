@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use relic_core::{Camera, Material, MeshData, StandardMaterial};
 use wgpu::util::DeviceExt;
 
@@ -29,7 +29,7 @@ use crate::irradiance_volume::LitFrameBindings;
 use crate::mesh::{
     Lighting, MeshPipelineKey, MeshUniforms, SceneBindGroupKey, SceneLighting, SharedMeshResources,
 };
-use crate::shadow::MAX_SHADOW_MAPS;
+use crate::shadow::{MAX_SHADOW_MAPS, OctaShadowSlotUniforms};
 use crate::texture::DefaultTextures;
 
 /// Maximum number of skeletal joint matrices supported per [`SkinnedMeshPass`] draw (`64`).
@@ -625,10 +625,13 @@ pub struct SkinnedMeshPass {
     formats: TargetFormats,
     pipeline_layout: wgpu::PipelineLayout,
     shadow_pl: wgpu::PipelineLayout,
+    octa_shadow_pl: wgpu::PipelineLayout,
     shader: OnceLock<wgpu::ShaderModule>,
     shadow_shader: OnceLock<wgpu::ShaderModule>,
+    octa_shadow_shader: OnceLock<wgpu::ShaderModule>,
     pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
     shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
+    octa_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     shared: Arc<SharedMeshResources>,
     skin_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -638,6 +641,8 @@ pub struct SkinnedMeshPass {
     frame: LitFrameBindings,
     shadow_slot_buffers: [wgpu::Buffer; MAX_SHADOW_MAPS],
     shadow_slot_bgs: [wgpu::BindGroup; MAX_SHADOW_MAPS],
+    octa_shadow_slot_buffers: [[wgpu::Buffer; 2]; MAX_SHADOW_MAPS],
+    octa_shadow_slot_bgs: [[wgpu::BindGroup; 2]; MAX_SHADOW_MAPS],
     meshes: HashMap<u64, CachedSkinnedMesh>,
     draw_pool: Vec<PooledSkinSlot>,
     prepared: Vec<PreparedSkinDraw>,
@@ -682,6 +687,16 @@ impl SkinnedMeshPass {
             bind_group_layouts: &[Some(&shadow_light_bgl), Some(&skin_bgl)],
             immediate_size: 0,
         });
+        let octa_shadow_light_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("relic-skinned-octa-shadow-light-bgl"),
+                entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            });
+        let octa_shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-skinned-octa-shadow-pl"),
+            bind_group_layouts: &[Some(&octa_shadow_light_bgl), Some(&skin_bgl)],
+            immediate_size: 0,
+        });
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-skinned-scene-ub"),
@@ -709,15 +724,21 @@ impl SkinnedMeshPass {
             })
         });
 
+        let (octa_shadow_slot_buffers, octa_shadow_slot_bgs) =
+            shadow_shader::create_octa_slot_bindings(device, &octa_shadow_light_bgl);
+
         Self {
             device: device.clone(),
             formats,
             pipeline_layout,
             shadow_pl,
+            octa_shadow_pl,
             shader: OnceLock::new(),
             shadow_shader: OnceLock::new(),
+            octa_shadow_shader: OnceLock::new(),
             pipelines: std::array::from_fn(|_| OnceLock::new()),
             shadow_pipeline: OnceLock::new(),
+            octa_shadow_pipeline: OnceLock::new(),
             shared,
             skin_bgl,
             uniform_buf,
@@ -727,6 +748,8 @@ impl SkinnedMeshPass {
             frame: LitFrameBindings::default(),
             shadow_slot_buffers,
             shadow_slot_bgs,
+            octa_shadow_slot_buffers,
+            octa_shadow_slot_bgs,
             meshes: HashMap::new(),
             draw_pool: Vec::new(),
             prepared: Vec::new(),
@@ -851,6 +874,27 @@ impl SkinnedMeshPass {
                     multiview_mask: None,
                     cache: None,
                 })
+        })
+    }
+
+    fn octa_shadow_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.octa_shadow_pipeline.get_or_init(|| {
+            let shader = self.octa_shadow_shader.get_or_init(|| {
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("relic-skinned-octa-shadow-shader"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            shadow_shader::SKINNED_OCTA_SHADOW_WGSL.into(),
+                        ),
+                    })
+            });
+            let buffers = Self::vertex_buffers();
+            shadow_shader::create_octa_shadow_pipeline(
+                &self.device,
+                &self.octa_shadow_pl,
+                shader,
+                &buffers,
+            )
         })
     }
 
@@ -1199,6 +1243,23 @@ impl SkinnedMeshPass {
         uploader.write_buffer(buf, 0, bytemuck::bytes_of(&u));
     }
 
+    /// Uploads a dual-hemisphere octahedral point-light shadow slot into `slot`.
+    pub(crate) fn upload_octa_shadow_slot_with(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        slot: usize,
+        position: Vec3,
+        far: f32,
+    ) {
+        let Some(bufs) = self.octa_shadow_slot_buffers.get(slot) else {
+            return;
+        };
+        for (hemi, buf) in bufs.iter().enumerate() {
+            let u = OctaShadowSlotUniforms::new(position, far, hemi);
+            uploader.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+        }
+    }
+
     /// Records all prepared skinned draws (`0..self.prepared_count()`) into `pass`.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_range(pass, 0..self.prepared.len());
@@ -1291,6 +1352,45 @@ impl SkinnedMeshPass {
             }
             if !bound_pipeline {
                 pass.set_pipeline(self.shadow_pipeline());
+                pass.set_bind_group(0, light_bg, &[]);
+                bound_pipeline = true;
+            }
+            pass.set_bind_group(1, &self.draw_pool[item.pool_slot].bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+            pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+    }
+
+    /// Records shadow-casting prepared skinned draws within `range` into an active octahedral
+    /// point-light shadow hemisphere pass for `(slot, hemisphere)`.
+    pub(crate) fn draw_octa_shadow_range(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        slot: usize,
+        hemisphere: usize,
+        range: Range<usize>,
+    ) {
+        let start = range.start.min(self.prepared.len());
+        let end = range.end.min(self.prepared.len());
+        if start >= end {
+            return;
+        }
+        let light_bg = &self.octa_shadow_slot_bgs[slot.min(MAX_SHADOW_MAPS - 1)][hemisphere.min(1)];
+        let mut bound_pipeline = false;
+
+        for item in &self.prepared[start..end] {
+            if !item.cast_shadow {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get(&item.mesh_id) else {
+                continue;
+            };
+            if mesh.index_count == 0 {
+                continue;
+            }
+            if !bound_pipeline {
+                pass.set_pipeline(self.octa_shadow_pipeline());
                 pass.set_bind_group(0, light_bg, &[]);
                 bound_pipeline = true;
             }

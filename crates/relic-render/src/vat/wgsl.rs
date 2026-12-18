@@ -239,3 +239,59 @@ pub(super) fn build_vat_pbr_wgsl() -> String {
 pub(super) fn build_vat_aux_wgsl() -> String {
     format!("{VAT_BICUBIC_CORE_WGSL}\n{VAT_AUX_STAGE_WGSL}")
 }
+
+const VAT_OCTA_STAGE_WGSL: &str = r#"
+struct OctaLightUniforms {
+    light_pos_inv_far: vec4<f32>,
+    hemi_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> light: OctaLightUniforms;
+@group(1) @binding(0) var<uniform> vat_u: VatUniforms;
+@group(1) @binding(1) var vat_tex: texture_2d<f32>;
+
+struct VatAuxVertIn {
+    @location(0) uv: vec2<f32>,
+    @location(3) inst_pos_emissive: vec4<f32>,
+    @location(4) inst_scale_fog: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+};
+
+struct OctaVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) rel_pos: vec3<f32>,
+};
+
+fn quat_rotate_aux(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+@vertex
+fn vs_octa(v: VatAuxVertIn) -> OctaVertOut {
+    let local_pos = vat_eval_bicubic_pos(vat_tex, vat_u, v.uv);
+    let scaled = local_pos * v.inst_scale_fog.xyz;
+    let world_pos = v.inst_pos_emissive.xyz + quat_rotate_aux(v.inst_rot, scaled);
+    let rel = world_pos - light.light_pos_inv_far.xyz;
+    let hemi = light.hemi_params.x;
+    let h = vec3<f32>(rel.x * hemi, rel.y, rel.z * hemi);
+    let hw = abs(h.x) + abs(h.y) + h.z;
+    var out: OctaVertOut;
+    out.clip_pos = vec4<f32>(h.x + h.y, h.x - h.y, 0.5 * hw, hw);
+    out.rel_pos = rel;
+    return out;
+}
+
+@fragment
+fn fs_octa(in: OctaVertOut) -> @builtin(frag_depth) f32 {
+    let dist = length(in.rel_pos);
+    if in.rel_pos.z * light.hemi_params.x < -0.35 * dist {
+        discard;
+    }
+    return clamp(dist * light.light_pos_inv_far.w, 0.0, 1.0);
+}
+"#;
+
+pub(super) fn build_vat_octa_wgsl() -> String {
+    format!("{VAT_BICUBIC_CORE_WGSL}\n{VAT_OCTA_STAGE_WGSL}")
+}

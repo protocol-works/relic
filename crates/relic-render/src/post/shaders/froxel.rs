@@ -72,7 +72,7 @@ fn froxel_world_at_linear_depth(p_near: vec3<f32>, p_far: vec3<f32>, d: f32) -> 
 "#;
 
 /// Pass 1 (`cs_inject`): evaluates exponential height-fog density, directional (CSM shadowed),
-/// point (cube-face shadowed), spot (shadowed), and ambient in-scattering with Henyey-Greenstein
+/// point (octahedral shadowed), spot (shadowed), and ambient in-scattering with Henyey-Greenstein
 /// phase function, then blends with reprojected previous-frame froxel history.
 pub(crate) const FROXEL_INJECT_WGSL: &str = r#"
 @group(0) @binding(1) var history_tex: texture_3d<f32>;
@@ -125,15 +125,42 @@ fn froxel_directional_shadow(base_slot: u32, cascades: u32, p: vec3<f32>) -> f32
     return past_far.x;
 }
 
-fn froxel_select_point_face(rel: vec3<f32>) -> u32 {
-    let a = abs(rel);
-    if a.x >= a.y && a.x >= a.z {
-        return select(1u, 0u, rel.x >= 0.0);
+fn froxel_point_octa_light(idx: u32, light_pos: vec3<f32>, p: vec3<f32>) -> f32 {
+    let shadow_count = u32(u.counts.y);
+    if idx >= shadow_count {
+        return 1.0;
     }
-    if a.y >= a.z {
-        return select(3u, 2u, rel.y >= 0.0);
+    let slot = u.shadows[min(idx, 15u)];
+    let tile_size = slot.atlas_rect_bias.z;
+    let inv_far = slot.light_view_proj[0].w;
+    if tile_size <= 0.0 || inv_far <= 0.0 {
+        return 1.0;
     }
-    return select(5u, 4u, rel.z >= 0.0);
+    let rel = p - light_pos;
+    let norm_depth = length(rel) * inv_far;
+    if norm_depth >= 1.0 {
+        return 1.0;
+    }
+    let is_neg_z = rel.z < 0.0;
+    let hemi = select(1.0, -1.0, is_neg_z);
+    let h = vec3<f32>(rel.x * hemi, rel.y, rel.z * hemi);
+    let hw = abs(h.x) + abs(h.y) + h.z;
+    let q = vec2<f32>(h.x + h.y, h.x - h.y) / max(hw, 1e-6);
+    let local_uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    let half_w = tile_size * 0.5;
+    let half_min = vec2<f32>(
+        slot.atlas_rect_bias.x + select(0.0, half_w, is_neg_z),
+        slot.atlas_rect_bias.y,
+    );
+    let half_size = vec2<f32>(half_w, tile_size);
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(shadow_atlas));
+    let uv = clamp(
+        half_min + local_uv * half_size,
+        half_min + half_texel,
+        half_min + half_size - half_texel,
+    );
+    let ref_depth = clamp(norm_depth - slot.atlas_rect_bias.w, 0.0, 1.0);
+    return textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth);
 }
 
 fn froxel_distance_attenuation(dist2: f32, cutoff_range: f32) -> f32 {
@@ -210,8 +237,7 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 var vis = 1.0;
                 if has_shadow {
-                    let face = froxel_select_point_face(world_pos - light.pos_kind.xyz);
-                    vis = froxel_slot_light(slot + face, world_pos, 0.0).x;
+                    vis = froxel_point_octa_light(slot, light.pos_kind.xyz, world_pos);
                 }
                 lighting += radiance * (falloff * vis * froxel_phase_hg(dot(ray, l), g));
             }

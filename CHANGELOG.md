@@ -12,6 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Specialized `EffectComposer`'s tone-mapping composite shader per `(CompositeAoMode, ToneMapping, bloom, write_luma, vignette, grain)` key (`crates/relic-render/src/post/shaders/composite.rs`, `post/composite.rs`), eliminating an eager `select(..., bilateral_upsample_ao(...), ...)` evaluation that ran full-screen `2×2` bilateral depth upsampling (`9` `textureLoad`s + `4` `exp()`s per pixel) even when native-resolution SSAO was active, dropping unused `ao_tex` / `bloom_tex` / `depth_tex` fetches and dead tone-mapper/VBGI branches, and switching AgX to Horner form (`2.5–2.8×` faster `tone map` pass: `0.459 -> 0.171 ms` at `2560×1440` and `1.009 -> 0.369 ms` at `3456×2234` Retina on Apple M5 Metal, `PSNR > 116 dB`).
 - Added a half-resolution 4-mip `R32Float` linear view-Z pyramid (`SSAO_DEPTH_MIP0_BODY_WGSL` + `SSAO_DEPTH_DOWN_BODY_WGSL`, foreground-preserving diagonal mip-0 prefilter + rotated-grid downsampling under `wgpu::Features::empty()`) paired with a branchless `1 + 9`-tap screen-projected SSAO kernel, 2-winner normal reconstruction, and non-eager separable bilateral blur (`crates/relic-render/src/post/ssao.rs`, `post/shaders/ssao.rs`, `post/contact.rs`) so wide occlusion taps hit L1 cache instead of striding across full-res `4×` MSAA depth (`1.9–2.3×` faster `ssao` at `4×` MSAA and `2.0–2.2×` faster `ssao` on the `128-Light PBR Grid` benchmark on Apple M5 Metal).
 
+### Performance & Rendering — Single-Tile Octahedral Point-Light Shadows & Opt-In PCSS
+
+- Replaced 6-face cube point-light shadow maps with single-tile dual-hemisphere octahedral shadow
+  maps in `ShadowAtlas`, `ShadowPass`, `SkinnedMeshPass`, `VatMeshPass`, `mesh/shadow_wgsl.rs`,
+  and `post/shaders/froxel.rs`, freeing `5` of `16` atlas tiles per shadow-casting point light
+  (allowing up to `16` simultaneous shadowed point lights, or `3` CSM cascades + `1` point light
+  in a `2×2` `2048×2048`-per-tile grid instead of `3×3`) and cutting `bench_engine` shadow-map GPU
+  time from `0.80–1.54 ms` (typical `1.12 ms`) to `0.64–0.68 ms` (`0.66 ms` median) on Apple M5
+  Metal with zero cubemap face seams.
+- Added opt-in PCSS contact-hardening soft shadows via `shadow_light_radius` (`0.0` default,
+  `with_shadow_light_radius` builder on `DirectionalLight`, `PointLight`, and `SpotLight`) using
+  an 8-tap IGN-rotated `textureLoad` blocker search in `mesh/shadow_wgsl.rs` with zero extra
+  shader cost when disabled.
+
 ### Performance — Lean `StandardMaterial` PBR Shader Permutations, On-Demand `HiZPyramid` & `1×` Web Studio Default
 
 - Added automatic lean `StandardMaterial` WGSL shader permutations (`MeshShadingProfile::LeanUntextured`

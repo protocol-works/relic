@@ -132,7 +132,7 @@ pub use shader_pass::{
 pub use shadow::{
     DEFAULT_SHADOW_BIAS, GpuShadowSlot, MAX_SHADOW_MAPS, SHADOW_ATLAS_SIZE, ShadowAtlas,
     ShadowPass, ShadowTile, csm_directional_matrices, directional_shadow_matrix,
-    point_light_shadow_matrices, spot_shadow_matrix,
+    point_light_shadow_bounds_matrix, point_light_shadow_matrices, spot_shadow_matrix,
 };
 pub use skinned::{
     GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,

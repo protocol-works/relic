@@ -859,6 +859,9 @@ pub struct DirectionalLight {
     /// frames (staggered by cascade index) while the light direction and camera movement stay
     /// gentle, keeping full determinism.
     pub csm_far_cadence: u8,
+    /// Optional physical light source radius in world units for opt-in PCSS contact-hardening
+    /// soft shadows (`0.0` = disabled, zero extra cost).
+    pub shadow_light_radius: f32,
 }
 
 impl Default for DirectionalLight {
@@ -881,6 +884,7 @@ impl DirectionalLight {
             csm_cascades: 1,
             csm_max_distance: 45.0,
             csm_far_cadence: 1,
+            shadow_light_radius: 0.0,
         }
     }
 
@@ -971,9 +975,19 @@ impl DirectionalLight {
         };
         self
     }
+
+    /// Sets the opt-in PCSS contact-hardening light radius in world units (`0.0` disables PCSS
+    /// blocker search with zero extra shader cost).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_light_radius(mut self, radius: f32) -> Self {
+        self.shadow_light_radius = if radius > 0.0 { radius } else { 0.0 };
+        self
+    }
 }
 
-/// Omnidirectional point light with smooth finite-range attenuation and optional 6-face shadow casting.
+/// Omnidirectional point light with smooth finite-range attenuation and optional single-tile
+/// octahedral shadow casting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
     /// World-space light position.
@@ -984,10 +998,14 @@ pub struct PointLight {
     pub intensity: f32,
     /// Cutoff attenuation radius in world units (`> 0.0`).
     pub range: f32,
-    /// Whether this point light casts 6-face omnidirectional cubemap shadows into the shadow atlas.
+    /// Whether this point light casts single-tile omnidirectional octahedral shadows into the
+    /// shadow atlas.
     pub cast_shadow: bool,
     /// Depth comparison bias preventing omnidirectional shadow acne (default `0.003`).
     pub shadow_bias: f32,
+    /// Optional physical light source radius in world units for opt-in PCSS contact-hardening
+    /// soft shadows (`0.0` = disabled, zero extra cost).
+    pub shadow_light_radius: f32,
 }
 
 impl PointLight {
@@ -1010,6 +1028,7 @@ impl PointLight {
             range: range.max(1e-3),
             cast_shadow: false,
             shadow_bias: 0.003,
+            shadow_light_radius: 0.0,
         }
     }
 
@@ -1059,6 +1078,15 @@ impl PointLight {
         self.shadow_bias = shadow_bias;
         self
     }
+
+    /// Sets the opt-in PCSS contact-hardening light radius in world units (`0.0` disables PCSS
+    /// blocker search with zero extra shader cost).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_light_radius(mut self, radius: f32) -> Self {
+        self.shadow_light_radius = if radius > 0.0 { radius } else { 0.0 };
+        self
+    }
 }
 
 /// Cone-shaped spotlight with inner/outer penumbra angles and optional perspective shadow casting.
@@ -1089,6 +1117,9 @@ pub struct SpotLight {
     pub cast_shadow: bool,
     /// Depth comparison bias preventing shadow acne (default `0.0012`).
     pub shadow_bias: f32,
+    /// Optional physical light source radius in world units for opt-in PCSS contact-hardening
+    /// soft shadows (`0.0` = disabled, zero extra cost).
+    pub shadow_light_radius: f32,
     /// Optional projected gobo / cookie texture (`None` by default), sampled in the spotlight's
     /// perspective frustum UV space (`[0.0, 1.0]²`) to modulate beam color and intensity
     /// (`rgb * a`).
@@ -1118,6 +1149,7 @@ impl SpotLight {
             outer_angle: outer,
             cast_shadow: false,
             shadow_bias: 0.0012,
+            shadow_light_radius: 0.0,
             gobo: None,
         }
     }
@@ -1165,6 +1197,15 @@ impl SpotLight {
     #[must_use]
     pub const fn with_shadow_bias(mut self, shadow_bias: f32) -> Self {
         self.shadow_bias = shadow_bias;
+        self
+    }
+
+    /// Sets the opt-in PCSS contact-hardening light radius in world units (`0.0` disables PCSS
+    /// blocker search with zero extra shader cost).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_light_radius(mut self, radius: f32) -> Self {
+        self.shadow_light_radius = if radius > 0.0 { radius } else { 0.0 };
         self
     }
 
