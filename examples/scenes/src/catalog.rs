@@ -37,10 +37,11 @@ pub enum SceneShortcut {
 }
 
 impl SceneShortcut {
-    /// Letters for the scenes after the ninth, in menu order. The list skips `H` (hide) and `M`
-    /// (minimize) on macOS.
-    pub const LETTERS: [char; 14] = [
-        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'I', 'J', 'K', 'L', 'N', 'O', 'P',
+    /// Letters for the scenes after the ninth, in menu order. The list skips `H` (hide), `M`
+    /// (minimize), `Q` (quit), and `W` (close window) on macOS.
+    pub const LETTERS: [char; 22] = [
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'I', 'J', 'K', 'L', 'N', 'O', 'P', 'R', 'S', 'T', 'U',
+        'V', 'X', 'Y', 'Z',
     ];
 
     /// The shortcut of the scene at `position` in [`SceneKind::all`].
