@@ -204,6 +204,16 @@ impl Renderer {
         lightmap: Option<Lightmap>,
         frame: u64,
     ) -> MatTexKey {
+        if material.albedo_map.is_none()
+            && material.normal_map.is_none()
+            && material.roughness_map.is_none()
+            && material.emissive_map.is_none()
+            && material.ao_map.is_none()
+            && lightmap.is_none()
+            && !material.has_surface_detail()
+        {
+            return NO_TEXTURES;
+        }
         let ids = [
             material.albedo_map,
             material.normal_map,

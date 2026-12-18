@@ -329,6 +329,142 @@ impl Frustum {
         ]
     }
 
+    /// Conservative variable-width SIMD world-space [`Aabb`]–frustum batch test using
+    /// runtime-dispatched [`pulp::Arch`] (8-wide AVX2 / 16-wide AVX-512 on `x86_64`, 4-wide NEON
+    /// on `aarch64`, 4-wide SIMD on `wasm32`, scalar fallback otherwise).
+    ///
+    /// Takes Structure-of-Arrays box `centers` `(cx, cy, cz)` and non-negative `half_extents`
+    /// `(hx, hy, hz)`, tests `n` boxes against all 6 frustum planes, and writes visibility flags
+    /// into `out_visible[..n]`.
+    pub fn intersects_aabbs_batch(
+        &self,
+        centers: (&[f32], &[f32], &[f32]),
+        half_extents: (&[f32], &[f32], &[f32]),
+        out_visible: &mut [bool],
+    ) {
+        struct AabbsBatch<'a> {
+            frustum: &'a Frustum,
+            cx: &'a [f32],
+            cy: &'a [f32],
+            cz: &'a [f32],
+            hx: &'a [f32],
+            hy: &'a [f32],
+            hz: &'a [f32],
+            out_visible: &'a mut [bool],
+        }
+
+        impl WithSimd for AabbsBatch<'_> {
+            type Output = ();
+
+            #[inline(always)]
+            fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+                let n = self
+                    .cx
+                    .len()
+                    .min(self.cy.len())
+                    .min(self.cz.len())
+                    .min(self.hx.len())
+                    .min(self.hy.len())
+                    .min(self.hz.len())
+                    .min(self.out_visible.len());
+                if n == 0 {
+                    return;
+                }
+
+                let (cx_v, cx_rem) = S::as_simd_f32s(&self.cx[..n]);
+                let (cy_v, cy_rem) = S::as_simd_f32s(&self.cy[..n]);
+                let (cz_v, cz_rem) = S::as_simd_f32s(&self.cz[..n]);
+                let (hx_v, hx_rem) = S::as_simd_f32s(&self.hx[..n]);
+                let (hy_v, hy_rem) = S::as_simd_f32s(&self.hy[..n]);
+                let (hz_v, hz_rem) = S::as_simd_f32s(&self.hz[..n]);
+                let lane_width = core::mem::size_of::<S::f32s>() / core::mem::size_of::<f32>();
+
+                let planes = self.frustum.planes.map(|p| {
+                    (
+                        simd.splat_f32s(p.normal.x),
+                        simd.splat_f32s(p.normal.y),
+                        simd.splat_f32s(p.normal.z),
+                        simd.splat_f32s(p.normal.x.abs()),
+                        simd.splat_f32s(p.normal.y.abs()),
+                        simd.splat_f32s(p.normal.z.abs()),
+                        simd.splat_f32s(p.d),
+                    )
+                });
+                let one_u32 = simd.splat_u32s(1);
+                let zero_u32 = simd.splat_u32s(0);
+                let mut vis_buf = [0_u32; 16];
+
+                for i in 0..cx_v.len() {
+                    let x = cx_v[i];
+                    let y = cy_v[i];
+                    let z = cz_v[i];
+                    let ex = simd.abs_f32s(hx_v[i]);
+                    let ey = simd.abs_f32s(hy_v[i]);
+                    let ez = simd.abs_f32s(hz_v[i]);
+
+                    let (nx0, ny0, nz0, anx0, any0, anz0, d0) = planes[0];
+                    let r0 = simd.mul_add_f32s(
+                        ez,
+                        anz0,
+                        simd.mul_add_f32s(ey, any0, simd.mul_f32s(ex, anx0)),
+                    );
+                    let dist0 = simd.mul_add_f32s(
+                        nz0,
+                        z,
+                        simd.mul_add_f32s(ny0, y, simd.mul_add_f32s(nx0, x, d0)),
+                    );
+                    let mut inside = simd.greater_than_or_equal_f32s(dist0, simd.neg_f32s(r0));
+
+                    for &(nx, ny, nz, anx, any, anz, d) in &planes[1..] {
+                        let r = simd.mul_add_f32s(
+                            ez,
+                            anz,
+                            simd.mul_add_f32s(ey, any, simd.mul_f32s(ex, anx)),
+                        );
+                        let dist = simd.mul_add_f32s(
+                            nz,
+                            z,
+                            simd.mul_add_f32s(ny, y, simd.mul_add_f32s(nx, x, d)),
+                        );
+                        inside = simd.and_m32s(
+                            inside,
+                            simd.greater_than_or_equal_f32s(dist, simd.neg_f32s(r)),
+                        );
+                    }
+
+                    let vis_u32 = simd.select_u32s(inside, one_u32, zero_u32);
+                    let (buf_v, _) = S::as_mut_simd_u32s(&mut vis_buf[..lane_width]);
+                    buf_v[0] = vis_u32;
+
+                    let base = i * lane_width;
+                    let dst = &mut self.out_visible[base..base + lane_width];
+                    for lane in 0..lane_width {
+                        dst[lane] = vis_buf[lane] != 0;
+                    }
+                }
+
+                let tail_base = cx_v.len() * lane_width;
+                for k in 0..cx_rem.len() {
+                    let c = Vec3::new(cx_rem[k], cy_rem[k], cz_rem[k]);
+                    let h = Vec3::new(hx_rem[k].abs(), hy_rem[k].abs(), hz_rem[k].abs());
+                    let aabb = Aabb::new(c - h, c + h);
+                    self.out_visible[tail_base + k] = self.frustum.intersects_aabb(&aabb);
+                }
+            }
+        }
+
+        Arch::new().dispatch(AabbsBatch {
+            frustum: self,
+            cx: centers.0,
+            cy: centers.1,
+            cz: centers.2,
+            hx: half_extents.0,
+            hy: half_extents.1,
+            hz: half_extents.2,
+            out_visible,
+        });
+    }
+
     /// Conservative `O(1)` world-space [`Aabb`]–frustum test using the branchless center/half-extent
     /// projection against each of the 6 inward frustum planes.
     #[inline]
@@ -793,6 +929,59 @@ mod tests {
             let mut got = vec![false; len];
             frustum.intersects_spheres_batch(&cx, &cy, &cz, &r, &mut got);
             assert_eq!(got, expected, "mismatch for batch len={len}");
+        }
+    }
+
+    #[test]
+    fn intersects_aabbs_batch_matches_scalar_across_lengths_and_edge_cases() {
+        let cam = PerspectiveCamera::new(std::f32::consts::FRAC_PI_2, 1.5, 0.5, 50.0)
+            .look_at(Vec3::new(1.0, 2.0, 3.0), Vec3::new(-2.0, 0.5, -10.0))
+            .into_camera();
+        let frustum = Frustum::from_camera(&cam);
+
+        for len in [0_usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 67] {
+            let mut cx = Vec::with_capacity(len);
+            let mut cy = Vec::with_capacity(len);
+            let mut cz = Vec::with_capacity(len);
+            let mut hx = Vec::with_capacity(len);
+            let mut hy = Vec::with_capacity(len);
+            let mut hz = Vec::with_capacity(len);
+            let mut expected = Vec::with_capacity(len);
+
+            for i in 0..len {
+                let (c, h) = match i {
+                    0 => (Vec3::new(-1.0, 1.0, -5.0), Vec3::splat(0.5)),
+                    1 => (Vec3::new(1000.0, 0.0, 0.0), Vec3::splat(1.0)),
+                    2 => (Vec3::new(-1.0, 1.0, -5.0), Vec3::ZERO),
+                    3 => (Vec3::new(-1.0, 1.0, -5.0), Vec3::new(2.0, 0.25, 1.5)),
+                    _ => {
+                        let f = i as f32;
+                        (
+                            Vec3::new(
+                                (f * 13.37).sin() * 35.0,
+                                (f * 7.19).cos() * 25.0,
+                                (f * 3.73).sin() * 60.0 - 10.0,
+                            ),
+                            Vec3::new(
+                                ((i % 7) as f32) * 0.4,
+                                ((i % 5) as f32) * 0.5,
+                                ((i % 6) as f32) * 0.35,
+                            ),
+                        )
+                    }
+                };
+                cx.push(c.x);
+                cy.push(c.y);
+                cz.push(c.z);
+                hx.push(h.x);
+                hy.push(h.y);
+                hz.push(h.z);
+                expected.push(frustum.intersects_aabb(&Aabb::new(c - h, c + h)));
+            }
+
+            let mut got = vec![false; len];
+            frustum.intersects_aabbs_batch((&cx, &cy, &cz), (&hx, &hy, &hz), &mut got);
+            assert_eq!(got, expected, "mismatch for AABB batch len={len}");
         }
     }
 }

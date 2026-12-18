@@ -32,7 +32,6 @@ use glam::{Mat4, Vec2, Vec3};
 use relic_core::Vertex;
 use relic_core::{
     BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
-    transform_aabb,
 };
 
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
@@ -62,13 +61,13 @@ use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::MatTexKey;
 use pipeline_key::{
     is_solid_opaque, line_blend, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
-    quantized_front_to_back_depth, shader_pipeline_key,
+    quantized_front_to_back_depth,
 };
 #[cfg(feature = "skinned")]
 use scratch::SkinnedItem;
 use scratch::{
-    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SortedItem,
-    SortedKind, TransmissiveItem, TransmissiveKind,
+    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, SortedItem, SortedKind,
+    TransmissiveItem, TransmissiveKind,
 };
 use shadow_cache::PrepareEyeMode;
 #[cfg(feature = "skinned")]
@@ -680,205 +679,26 @@ impl Renderer {
         let mut caster_bounds = Bounds::default();
         let mut plane_bounds = Bounds::default();
 
+        #[cfg(any(feature = "skinned", feature = "vat"))]
         let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
         let mirror_pass = self.offscreen.is_mirror_pass();
         let max_draw_distance = self.offscreen.max_draw_distance();
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
-        for (entry_index, entry) in scene.meshes().iter().enumerate() {
-            let probe = offscreen::live_probe(scene, entry);
-            if (mirror_pass && !entry.reflect_in_mirrors)
-                || !scene.graph().world_visible(entry.node)
-                || self.offscreen.hides(probe)
-            {
-                continue;
-            }
-            let world = world_of(entry.node);
-            let morphed = self.resolve_morphed_mesh(entry, frame);
-            let (key, geom_scale, local_aabb) = match &morphed {
-                Some((_, mesh_arc)) => (
-                    GeoKey::Morphed(entry.node),
-                    Vec3::ONE,
-                    mesh_arc.local_aabb(),
-                ),
-                None => (
-                    GeoKey::of(&entry.geometry),
-                    base_scale(&entry.geometry),
-                    entry.geometry.local_aabb(),
-                ),
-            };
-            let plain = entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
-            let key = self.probed_key(entry.node, probe, key, plain);
-            let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
-            if !offscreen::within_draw_distance(
-                eye,
-                world_aabb,
-                world.w_axis.truncate(),
-                max_draw_distance,
-            ) {
-                self.stats.culled_meshes += 1;
-                continue;
-            }
-            let in_camera = !entry.frustum_culled
-                || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
-
-            if !in_camera {
-                self.stats.culled_meshes += 1;
-                if entry.shader.is_none()
-                    && !entry.material.wireframe
-                    && !entry.material.is_transparent()
-                    && !entry.material.is_transmissive()
-                    && entry.cast_shadow
-                {
-                    if let Some(wb) = world_aabb {
-                        if morphed.is_none() && matches!(entry.geometry, Geometry::Plane(_)) {
-                            plane_bounds.add_aabb(wb);
-                        } else {
-                            caster_bounds.add_aabb(wb);
-                        }
-                    }
-                    let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-                    let instance = InstanceData::for_material(
-                        &entry.material,
-                        entry.receive_shadow,
-                        world_pos,
-                        (world_scale, geom_scale),
-                        world_rot,
-                    );
-                    let cutout = entry.material.is_alpha_masked().then(|| {
-                        let tex = self.resolve_material_textures(
-                            device,
-                            queue,
-                            scene,
-                            &entry.material,
-                            frame,
-                        );
-                        (tex, entry.material.double_sided)
-                    });
-                    let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
-                        self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame)
-                    } else {
-                        self.ensure_batch(device, key, &entry.geometry, frame)
-                    };
-                    scratch.offscreen_casters.push(OffscreenCaster {
-                        key,
-                        batch_order,
-                        instance,
-                        cutout,
-                        frustum_culled: entry.frustum_culled,
-                        world_aabb,
-                    });
-                }
-                continue;
-            }
-
-            let center =
-                world_aabb.map_or_else(|| world.w_axis.truncate(), |b| (b.min + b.max) * 0.5);
-
-            if let Some(shader) = &entry.shader {
-                if let Some((morph_gen, ref mesh_arc)) = morphed {
-                    self.ensure_morphed_shader_mesh(device, key, mesh_arc, morph_gen, frame);
-                } else {
-                    self.ensure_shader_mesh(key, &entry.geometry, frame);
-                }
-                let mut tex = NO_SHADER_TEXTURES;
-                for (slot, id) in tex.iter_mut().zip(shader.textures) {
-                    *slot = self.textures.resolve(device, queue, scene, id, frame);
-                }
-                let item = ShaderItem {
-                    key,
-                    entry_index,
-                    world: world * Mat4::from_scale(geom_scale),
-                    pipeline: shader_pipeline_key(shader),
-                    tex,
-                };
-                self.stats.instances += 1;
-                if shader.is_transparent() {
-                    scratch.sorted.push(SortedItem {
-                        depth: view_depth(center),
-                        order: scratch.sorted.len(),
-                        kind: SortedKind::Shader(item),
-                    });
-                } else {
-                    scratch.shader_items.push(item);
-                }
-                continue;
-            }
-
-            let material = &entry.material;
-            if material.wireframe {
-                if let Some((_, ref mesh_arc)) = morphed {
-                    self.push_mesh_data_wireframe(mesh_arc, material, world, Vec3::ONE);
-                } else {
-                    self.push_wireframe(&entry.geometry, material, key, world, frame);
-                }
-                continue;
-            }
-
-            self.stats.instances += 1;
-            let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
-            let instance = InstanceData::for_material(
-                material,
-                entry.receive_shadow,
-                world_pos,
-                (world_scale, geom_scale),
-                world_rot,
-            );
-            let tex =
-                self.resolve_mesh_textures(device, queue, scene, material, entry.lightmap, frame);
-            let cutout = material
-                .is_alpha_masked()
-                .then_some((tex, material.double_sided));
-            let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
-                self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame)
-            } else {
-                self.ensure_batch(device, key, &entry.geometry, frame)
-            };
-            let instance = self.lightmapped_instance(device, key, instance, entry.lightmap);
-            let depth = view_depth(center);
-            let pipeline = mesh_pipeline_key(material);
-            let profile = mesh_shading_profile(material, pipeline, tex);
-            let item = MeshItem {
-                node: entry.node,
-                key,
-                batch_order,
-                instance,
-                pipeline,
-                profile,
-                tex,
-                depth_bucket: quantized_front_to_back_depth(depth),
-                solid: is_solid_opaque(material, pipeline, 0.0),
-                cutout,
-                cast_shadow: entry.cast_shadow,
-                frustum_culled: entry.frustum_culled,
-                world_aabb,
-                outlined: is_node_outlined(entry.node),
-            };
-            if material.is_transmissive() {
-                scratch.transmissive.push(TransmissiveItem {
-                    depth,
-                    order: scratch.transmissive.len(),
-                    kind: TransmissiveKind::Mesh(Box::new(item)),
-                });
-            } else if material.is_transparent() {
-                scratch.sorted.push(SortedItem {
-                    depth,
-                    order: scratch.sorted.len(),
-                    kind: SortedKind::Mesh(item),
-                });
-            } else {
-                if entry.cast_shadow
-                    && let Some(wb) = world_aabb
-                {
-                    if morphed.is_none() && matches!(entry.geometry, Geometry::Plane(_)) {
-                        plane_bounds.add_aabb(wb);
-                    } else {
-                        caster_bounds.add_aabb(wb);
-                    }
-                }
-                scratch.opaque.push(item);
-            }
-        }
+        self.collect_meshes(
+            device,
+            queue,
+            scene,
+            worlds,
+            camera,
+            &camera_frustum,
+            mirror_pass,
+            max_draw_distance,
+            frame,
+            &mut scratch,
+            &mut caster_bounds,
+            &mut plane_bounds,
+        );
 
         // 1b. Distance / screen-space coverage LOD entries (with optional IGN dithered cross-fade).
         self.collect_lods(
@@ -1055,52 +875,66 @@ impl Renderer {
             (&mut scratch.sorted, &mut scratch.transmissive),
         );
 
-        // 5. Assign instance ranges: sort opaque items by (pipeline_bucket, mat_tex_key,
-        //    quantized front-to-back depth, batch_order) with zero per-frame allocations to
-        //    minimize WebGPU pipeline/bind-group switches and maximize early-Z rejection.
+        // 5. Assign instance ranges: group opaque items by (pipeline_bucket, mat_tex_key,
+        //    batch_order, solid, alpha_to_coverage) first so identical static meshes automatically
+        //    collapse into one contiguous hardware-instanced draw call, ordering instances within
+        //    each batch by shadow-caster flag and quantized front-to-back depth for early-Z.
         let samples = self.formats.samples;
         scratch.opaque.sort_unstable_by_key(|item| {
             (
                 pipeline_bucket(item.pipeline, item.profile, samples),
                 item.tex,
-                item.depth_bucket,
                 item.batch_order,
+                item.solid,
+                item.pipeline.alpha_to_coverage,
                 !item.cast_shadow,
+                item.depth_bucket,
             )
         });
 
-        for item in &scratch.opaque {
-            let Some(batch) = self.batches.get_mut(&item.key) else {
-                continue;
-            };
-            let start = batch.instances.len() as u32;
-            batch.instances.push(item.instance);
-            self.motion
-                .record(item.key, start, item.node, &item.instance);
-            if item.outlined {
-                Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, item.key, start);
-            }
-            if item.cast_shadow {
-                scratch.assigned_casters.push(AssignedCaster {
+        {
+            let batches = &mut self.batches;
+            let motion = &mut self.motion;
+            let outline_mesh_draws = &mut self.outline_mesh_draws;
+            let opaque_draws = &mut self.opaque_draws;
+            let mut active_key: Option<GeoKey> = None;
+            let mut active_batch: Option<&mut GeoBatch> = None;
+            for item in &scratch.opaque {
+                if active_key != Some(item.key) {
+                    active_key = Some(item.key);
+                    active_batch = batches.get_mut(&item.key);
+                }
+                let Some(batch) = active_batch.as_deref_mut() else {
+                    continue;
+                };
+                let start = batch.instances.len() as u32;
+                batch.instances.push(item.instance);
+                motion.record(item.key, start, item.node, &item.instance);
+                if item.outlined {
+                    Self::push_outline_mesh_draw(outline_mesh_draws, item.key, start);
+                }
+                if item.cast_shadow {
+                    scratch.assigned_casters.push(AssignedCaster {
+                        key: item.key,
+                        batch_order: item.batch_order,
+                        inst_idx: start,
+                        cutout: item.cutout,
+                        frustum_culled: item.frustum_culled,
+                        world_aabb: item.world_aabb,
+                    });
+                }
+                let draw = MeshDraw {
                     key: item.key,
-                    batch_order: item.batch_order,
-                    inst_idx: start,
-                    cutout: item.cutout,
-                    frustum_culled: item.frustum_culled,
-                    world_aabb: item.world_aabb,
-                });
+                    range: start..start + 1,
+                    pipeline: item.pipeline,
+                    profile: item.profile,
+                    tex: item.tex,
+                    depth_bucket: item.depth_bucket,
+                    solid: item.solid,
+                    gpu_indirect: false,
+                };
+                Self::push_mesh_draw(opaque_draws, draw);
             }
-            let draw = MeshDraw {
-                key: item.key,
-                range: start..start + 1,
-                pipeline: item.pipeline,
-                profile: item.profile,
-                tex: item.tex,
-                depth_bucket: item.depth_bucket,
-                solid: item.solid,
-                gpu_indirect: false,
-            };
-            Self::push_mesh_draw(&mut self.opaque_draws, draw);
         }
         self.opaque_draws.sort_unstable_by_key(|draw| {
             (
@@ -1826,9 +1660,9 @@ impl Renderer {
             GeoKey::Plane => 128,
             _ => 64,
         };
-        let geo_key = GeoKey::of(geometry);
         let mesh_shared = &self.mesh_shared;
         let batch = self.batches.entry(key).or_insert_with(|| {
+            let geo_key = GeoKey::of(geometry);
             let mesh = base_mesh(geometry);
             GeoBatch {
                 pass: InstancedMeshPass::with_shared(
@@ -2199,6 +2033,7 @@ impl Renderer {
 
 mod atmosphere;
 mod bundles;
+mod cull;
 mod decals;
 mod draw;
 mod draw_lists;
@@ -2305,5 +2140,64 @@ mod tests {
         pool.set_default_post_processing(None);
         assert_eq!(pool.slot_post_processing(2), None);
         assert_eq!(pool.slot_post_processing(1), Some(custom));
+    }
+
+    #[test]
+    fn static_meshes_sharing_mesh_data_and_material_auto_instance_into_one_draw_call() {
+        use relic_core::{
+            DirectionalLight, Mesh, PerspectiveCamera, StandardMaterial, box_mesh, sphere_mesh,
+        };
+
+        let Ok(gpu) = crate::GpuContext::headless() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        let camera = PerspectiveCamera::new(0.85, 16.0 / 9.0, 0.1, 200.0)
+            .look_at(Vec3::new(0.0, 4.0, 28.0), Vec3::ZERO)
+            .into_camera();
+
+        // 24 separate Mesh nodes at distinct depths sharing one Arc<MeshData> + StandardMaterial.
+        let shared_box = Arc::new(box_mesh(Vec3::splat(0.75)));
+        let material = StandardMaterial::dielectric_hex(0xb0b8c8, 0.45);
+        let mut scene = Scene::new().with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.4, 0.8, 0.3), 1.5).with_cast_shadow(false),
+        );
+        for i in 0..24_u32 {
+            let x = (i % 6) as f32 * 2.2 - 5.5;
+            let z = (i / 6) as f32 * 4.5 - 6.75;
+            scene.add_mesh(
+                Mesh::new(Geometry::Custom(Arc::clone(&shared_box)), material)
+                    .with_xyz(x, 0.5, z)
+                    .with_cast_shadow(false),
+            );
+        }
+
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+        let stats = renderer.stats();
+        assert_eq!(stats.instances, 24);
+        assert_eq!(
+            stats.draw_calls, 1,
+            "24 separate Mesh nodes sharing MeshData + StandardMaterial must collapse into 1 draw call"
+        );
+
+        // Interleave a second distinct MeshData at overlapping depths with the same material:
+        // each shared geometry must still collapse into 1 draw call (2 total).
+        let shared_sphere = Arc::new(sphere_mesh(0.45, 12, 16));
+        for i in 0..12_u32 {
+            let x = (i % 4) as f32 * 2.5 - 3.75;
+            let z = (i / 4) as f32 * 5.0 - 5.0;
+            scene.add_mesh(
+                Mesh::new(Geometry::Custom(Arc::clone(&shared_sphere)), material)
+                    .with_xyz(x, 1.8, z)
+                    .with_cast_shadow(false),
+            );
+        }
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+        let stats = renderer.stats();
+        assert_eq!(stats.instances, 36);
+        assert_eq!(
+            stats.draw_calls, 2,
+            "two interleaved shared MeshData groups must collapse into 2 draw calls"
+        );
     }
 }

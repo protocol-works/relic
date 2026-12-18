@@ -32,14 +32,31 @@ struct BatchMotion {
     used: bool,
 }
 
+/// Dense per-node placement recorded for a single frame stamp.
+#[derive(Clone, Copy, Debug)]
+struct RecordedPlacement {
+    stamp: u64,
+    node: NodeId,
+    pos_bits: [u32; 3],
+    scale_bits: [u32; 3],
+    rot_bits: [u32; 4],
+    prev_inst: TaaPrevInstance,
+}
+
 /// Per-node instances of the last two frames and the per-batch upload buffers.
 #[derive(Debug, Default)]
 pub(super) struct MotionHistory {
     enabled: bool,
-    /// Instances drawn last frame, by node.
-    prev: HashMap<NodeId, InstanceData>,
-    /// Instances drawn this frame, by node.
-    cur: HashMap<NodeId, InstanceData>,
+    /// Stamp of entries valid in `prev`.
+    prev_stamp: u64,
+    /// Stamp of entries valid in `cur`.
+    cur_stamp: u64,
+    /// Next monotonic non-zero stamp.
+    next_stamp: u64,
+    /// Placements drawn last frame, densely indexed by `NodeId::index()`.
+    prev: Vec<Option<RecordedPlacement>>,
+    /// Placements drawn this frame, densely indexed by `NodeId::index()`.
+    cur: Vec<Option<RecordedPlacement>>,
     batches: HashMap<GeoKey, BatchMotion>,
     /// Whether any mesh drawn this view moved since the last frame.
     moved: bool,
@@ -68,6 +85,16 @@ fn runs_within(sorted: &[u32], range: Range<u32>) -> impl Iterator<Item = Range<
 }
 
 impl MotionHistory {
+    fn bump_cur_stamp(&mut self) {
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        if self.next_stamp == 0 {
+            self.next_stamp = 1;
+            self.prev.clear();
+            self.cur.clear();
+        }
+        self.cur_stamp = self.next_stamp;
+    }
+
     /// Starts a frame: this frame's instances become the previous ones. Turning TAA off frees
     /// everything.
     pub(super) fn begin_frame(&mut self, enabled: bool) {
@@ -79,8 +106,9 @@ impl MotionHistory {
         }
         self.enabled = true;
         self.changed = false;
+        self.prev_stamp = self.cur_stamp;
         std::mem::swap(&mut self.prev, &mut self.cur);
-        self.cur.clear();
+        self.bump_cur_stamp();
     }
 
     /// Starts one view of the frame. Offscreen views are drawn before the main view, so what the
@@ -89,7 +117,7 @@ impl MotionHistory {
         if !self.enabled {
             return;
         }
-        self.cur.clear();
+        self.bump_cur_stamp();
         self.moved = false;
         for batch in self.batches.values_mut() {
             batch.prev.clear();
@@ -124,28 +152,46 @@ impl MotionHistory {
         if !self.enabled {
             return;
         }
-        let cur = TaaPrevInstance::of(instance);
-        let (prev, moved) = match self.prev.get(&node) {
+        let cur_inst = TaaPrevInstance::of(instance);
+        let norm_bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+        let pos_bits = [
+            norm_bits(instance.pos_emissive[0]),
+            norm_bits(instance.pos_emissive[1]),
+            norm_bits(instance.pos_emissive[2]),
+        ];
+        let scale_bits = [
+            norm_bits(instance.scale_fog[0]),
+            norm_bits(instance.scale_fog[1]),
+            norm_bits(instance.scale_fog[2]),
+        ];
+        let rot_bits = instance.rotation.map(norm_bits);
+        let node_idx = node.index();
+        let (prev, moved) = match self.prev.get(node_idx).and_then(|o| o.as_ref()) {
             // Only the placement counts: the content signature sees every other edit.
-            Some(last) => {
-                let placement = |i: &InstanceData| {
-                    let [x, y, z, _] = i.pos_emissive;
-                    let [sx, sy, sz, _] = i.scale_fog;
-                    ([x, y, z, sx, sy, sz], i.rotation)
-                };
-                (
-                    TaaPrevInstance::of(last),
-                    placement(last) != placement(instance),
-                )
+            Some(last) if last.stamp == self.prev_stamp && last.node == node => {
+                let moved = last.pos_bits != pos_bits
+                    || last.scale_bits != scale_bits
+                    || last.rot_bits != rot_bits;
+                (last.prev_inst, moved)
             }
-            None => (cur, false),
+            _ => (cur_inst, false),
         };
         self.moved |= moved;
-        self.cur.insert(node, *instance);
+        if self.cur.len() <= node_idx {
+            self.cur.resize(node_idx + 1, None);
+        }
+        self.cur[node_idx] = Some(RecordedPlacement {
+            stamp: self.cur_stamp,
+            node,
+            pos_bits,
+            scale_bits,
+            rot_bits,
+            prev_inst: cur_inst,
+        });
         let batch = self.batches.entry(key).or_default();
         let index = index as usize;
         if batch.prev.len() <= index {
-            batch.prev.resize(index + 1, cur);
+            batch.prev.resize(index + 1, cur_inst);
         }
         batch.prev[index] = prev;
         if moved {

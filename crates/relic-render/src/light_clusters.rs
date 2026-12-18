@@ -286,7 +286,6 @@ pub(crate) fn cullable_count(lights: &[GpuLight]) -> usize {
 pub(crate) struct LightClusterGrid {
     texels: Vec<LightMask>,
     spheres: Vec<ViewSphere>,
-    tile_kx: [[f32; 2]; TILES_X],
     tile_ky: [[f32; 2]; TILES_Y],
 }
 
@@ -295,7 +294,6 @@ impl Default for LightClusterGrid {
         Self {
             texels: vec![[0; MASK_WORDS]; TOTAL_TEXELS],
             spheres: Vec::with_capacity(MAX_LIGHTS),
-            tile_kx: [[0.0; 2]; TILES_X],
             tile_ky: [[0.0; 2]; TILES_Y],
         }
     }
@@ -360,16 +358,6 @@ impl LightClusterGrid {
         if self.spheres.is_empty() {
             return DepthSlices::default();
         }
-        let inv_tx = 1.0 / TILES_X as f32;
-        let inv_sx = 1.0 / lens.scale_x;
-        for (tx, slot) in self.tile_kx.iter_mut().enumerate() {
-            let u0 = (tx as f32 - TILE_PAD) * inv_tx;
-            let u1 = (tx as f32 + 1.0 + TILE_PAD) * inv_tx;
-            *slot = [
-                (2.0 * u0 - 1.0 - lens.offset_x) * inv_sx,
-                (2.0 * u1 - 1.0 - lens.offset_x) * inv_sx,
-            ];
-        }
         let inv_ty = 1.0 / TILES_Y as f32;
         let inv_sy = 1.0 / lens.scale_y;
         for (ty, slot) in self.tile_ky.iter_mut().enumerate() {
@@ -385,66 +373,67 @@ impl LightClusterGrid {
             farthest.min(lens.far),
             lens.perspective,
         );
+        let mut slab_near = [lens.near; SLICES];
+        let mut slab_far = [lens.far; SLICES];
+        if slices.scale > 0.0 {
+            for slice in 0..SLICES {
+                if slice > 0 {
+                    slab_near[slice] = slices.depth_at(slice as f32 - SLICE_PAD);
+                }
+                if slice + 1 < SLICES {
+                    slab_far[slice] = slices.depth_at((slice + 1) as f32 + SLICE_PAD);
+                }
+            }
+        }
         for i in 0..self.spheres.len() {
             let sphere = self.spheres[i];
-            self.bin_sphere(&lens, slices, sphere);
+            self.bin_sphere(&lens, slices, &slab_near, &slab_far, sphere);
         }
         slices
     }
 
-    fn bin_sphere(&mut self, lens: &Lens, slices: DepthSlices, s: ViewSphere) {
+    fn bin_sphere(
+        &mut self,
+        lens: &Lens,
+        slices: DepthSlices,
+        slab_near_tbl: &[f32; SLICES],
+        slab_far_tbl: &[f32; SLICES],
+        s: ViewSphere,
+    ) {
         let lo = (s.depth - s.radius).max(lens.near);
         let hi = (s.depth + s.radius).min(lens.far);
         let (word, bit) = (s.light / 32, 1_u32 << (s.light % 32));
 
-        let (first_z, last_z) = if slices.scale > 0.0 {
+        let (first_z, last_z, first_slice, last_slice) = if slices.scale > 0.0 {
+            let pos_lo = slices.position(lo);
+            let pos_hi = slices.position(hi);
             let z_last = (Z_BINS - 1) as f32;
             let z_scale = Z_BINS_PER_SLICE as f32;
+            let last = (SLICES - 1) as f32;
             (
-                (slices.position(lo) * z_scale - Z_BIN_PAD)
-                    .floor()
-                    .clamp(0.0, z_last) as usize,
-                (slices.position(hi) * z_scale + Z_BIN_PAD)
-                    .floor()
-                    .clamp(0.0, z_last) as usize,
+                (pos_lo * z_scale - Z_BIN_PAD).floor().clamp(0.0, z_last) as usize,
+                (pos_hi * z_scale + Z_BIN_PAD).floor().clamp(0.0, z_last) as usize,
+                (pos_lo - SLICE_PAD).floor().clamp(0.0, last) as usize,
+                (pos_hi + SLICE_PAD).floor().clamp(0.0, last) as usize,
             )
         } else {
-            (0, 0)
+            (0, 0, 0, 0)
         };
         for z_bin in first_z..=last_z {
             self.texels[CLUSTER_COUNT + z_bin][word] |= bit;
         }
 
-        let last = (SLICES - 1) as f32;
-        let (first_slice, last_slice) = if slices.scale > 0.0 {
-            (
-                (slices.position(lo) - SLICE_PAD).floor().clamp(0.0, last) as usize,
-                (slices.position(hi) + SLICE_PAD).floor().clamp(0.0, last) as usize,
-            )
-        } else {
-            (0, 0)
-        };
-
+        let r2 = s.radius * s.radius;
         for slice in first_slice..=last_slice {
             // The first and last slices also receive every fragment in front of or beyond the
             // sliced depth range, so they stay open towards the clip planes.
-            let slab_near = if slice == 0 || slices.scale <= 0.0 {
-                lens.near
-            } else {
-                slices.depth_at(slice as f32 - SLICE_PAD)
-            };
-            let slab_far = if slice == SLICES - 1 || slices.scale <= 0.0 {
-                lens.far
-            } else {
-                slices.depth_at((slice + 1) as f32 + SLICE_PAD)
-            };
-            let (za, zb) = (slab_near.max(lo), slab_far.min(hi));
+            let (za, zb) = (slab_near_tbl[slice].max(lo), slab_far_tbl[slice].min(hi));
             if za.is_nan() || zb.is_nan() || za > zb {
                 continue;
             }
             // Radius of the sphere's widest cross-section inside the slab.
             let off_axis = (za - s.depth).max(s.depth - zb).max(0.0);
-            let cross2 = s.radius * s.radius - off_axis * off_axis;
+            let cross2 = r2 - off_axis * off_axis;
             if cross2 <= 0.0 {
                 continue;
             }
@@ -457,6 +446,7 @@ impl LightClusterGrid {
             let Some((ty0, ty1)) = tile_span(0.5 - y1 * 0.5, 0.5 - y0 * 0.5, TILES_Y) else {
                 continue;
             };
+            let slice_row_base = slice * TILES_Y;
             for ty in ty0..=ty1 {
                 let [ky0, ky1] = self.tile_ky[ty];
                 let (vy_min, vy_max) = if lens.perspective {
@@ -469,19 +459,20 @@ impl LightClusterGrid {
                 if dy2 > cross2 {
                     continue;
                 }
-                let rem_x2 = cross2 - dy2;
-                let row = (slice * TILES_Y + ty) * TILES_X;
-                for tx in tx0..=tx1 {
-                    let [kx0, kx1] = self.tile_kx[tx];
-                    let (vx_min, vx_max) = if lens.perspective {
-                        ((kx0 * za).min(kx0 * zb), (kx1 * za).max(kx1 * zb))
-                    } else {
-                        (kx0, kx1)
-                    };
-                    let dx = (vx_min - s.x).max(s.x - vx_max).max(0.0);
-                    if dx * dx <= rem_x2 {
-                        self.texels[row + tx][word] |= bit;
-                    }
+                let rem_x = (cross2 - dy2).sqrt();
+                let (rx0, rx1) = lens.ndc_span(s.x, rem_x, lens.scale_x, lens.offset_x, za, zb);
+                let Some((rtx0, rtx1)) = tile_span(rx0 * 0.5 + 0.5, rx1 * 0.5 + 0.5, TILES_X)
+                else {
+                    continue;
+                };
+                let rtx0 = rtx0.max(tx0);
+                let rtx1 = rtx1.min(tx1);
+                if rtx0 > rtx1 {
+                    continue;
+                }
+                let row = (slice_row_base + ty) * TILES_X;
+                for cell in &mut self.texels[row + rtx0..=row + rtx1] {
+                    cell[word] |= bit;
                 }
             }
         }
@@ -568,8 +559,9 @@ impl LightClusters {
         let (texture, view) = self
             .gpu
             .get_or_insert_with(|| create_cluster_texture(device, width, height));
-        if self.binned_camera != Some(*camera) || self.binned_lights != lights {
-            self.slices = self.grid.bin(camera, lights);
+        let unjittered = camera.with_jitter(glam::Vec2::ZERO);
+        if self.binned_camera != Some(unjittered) || self.binned_lights != lights {
+            self.slices = self.grid.bin(&unjittered, lights);
             queue.write_texture(
                 texture.as_image_copy(),
                 bytemuck::cast_slice(self.grid.texels()),
@@ -580,7 +572,7 @@ impl LightClusters {
                 },
                 texture.size(),
             );
-            self.binned_camera = Some(*camera);
+            self.binned_camera = Some(unjittered);
             self.binned_lights.clear();
             self.binned_lights.extend_from_slice(lights);
         }
