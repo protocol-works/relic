@@ -65,6 +65,8 @@ volumetric-clouds = ["relic-core/volumetric-clouds", "relic-render/volumetric-cl
 audio-reactive = ["relic-core/audio-reactive", "relic-render/audio-reactive"]
 # Opt-in GPU Geometry Clipmaps / CDLOD terrain (`TerrainConfig`, `HeightField`, `TerrainPass`).
 terrain-clipmaps = ["relic-core/terrain-clipmaps", "relic-render/terrain-clipmaps"]
+# Opt-in instanced analytical Cubic-Bezier grass blades (`GrassFieldConfig`, `GrassInteractor`, `GrassPass`).
+grass-blades = ["relic-core/grass-blades", "relic-render/grass-blades"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

@@ -90,9 +90,8 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" => SceneCategory::Lighting,
-            "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt" => {
-                SceneCategory::Materials
-            }
+            "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
+            | "grass-meadow" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod" => {
                 SceneCategory::Geometry
             }
@@ -123,6 +122,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
             "living-water" => "Animated ocean waves & foliage wind",
+            "grass-meadow" => "50K+ Bezier grass blades, wind & trampling",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -161,6 +161,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "surface-detail",
             "pbr-papers",
             "living-water",
+            "grass-meadow",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[
@@ -659,7 +660,7 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 5);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 6);
     }

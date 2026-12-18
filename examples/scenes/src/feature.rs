@@ -14,6 +14,7 @@ mod camera_rigs;
 mod fine_detail;
 mod geometry;
 mod gltf_export;
+mod grass_meadow;
 mod instancing;
 mod light_shafts;
 mod living_water;
@@ -46,6 +47,7 @@ pub use camera_rigs::{CameraRigs, RigKind};
 pub use fine_detail::FineDetail;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
+pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
@@ -179,6 +181,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: TerrainCdlod::INFO,
         build: || Box::new(TerrainCdlod::new()),
+    },
+    FeatureEntry {
+        info: GrassMeadow::INFO,
+        build: || Box::new(GrassMeadow::new()),
     },
 ];
 

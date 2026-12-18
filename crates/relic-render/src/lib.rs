@@ -63,6 +63,8 @@ pub mod context;
 pub mod decal;
 #[cfg(any(feature = "water", feature = "decals"))]
 mod depth_copy;
+#[cfg(feature = "grass-blades")]
+pub mod grass;
 pub mod ibl;
 mod irradiance_volume;
 mod light_clusters;
@@ -116,6 +118,8 @@ pub use context::{
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
+#[cfg(feature = "grass-blades")]
+pub use grass::{GRASS_BLADE_TRIANGLES, GRASS_BLADE_VERTICES, GrassPass, GrassUniforms};
 pub use ibl::{
     DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
     IblCache, IblEnvironment, SkyboxParams, SkyboxPass, TRANSMISSION_GRAB_MIPS,
@@ -150,6 +154,11 @@ pub use post::{
 };
 #[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
+#[cfg(feature = "grass-blades")]
+pub use relic_core::{
+    GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
+    MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
+};
 #[cfg(feature = "terrain-clipmaps")]
 pub use relic_core::{
     HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,

@@ -435,6 +435,11 @@ pub mod prelude {
     };
     #[cfg(feature = "vat")]
     pub use relic_render::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+    #[cfg(feature = "grass-blades")]
+    pub use relic_render::{
+        GrassFieldConfig, GrassInteractor, GrassPass, GrassUniforms, MAX_GRASS_AREA_SIZE,
+        MAX_GRASS_BLADES, MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
+    };
     #[cfg(feature = "terrain-clipmaps")]
     pub use relic_render::{
         HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,

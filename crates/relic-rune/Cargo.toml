@@ -24,6 +24,7 @@ xr = ["relic/xr"]
 volumetric-clouds = ["relic/volumetric-clouds"]
 audio-reactive = ["relic/audio-reactive"]
 terrain-clipmaps = ["relic/terrain-clipmaps"]
+grass-blades = ["relic/grass-blades"]
 tooling = ["rune/tooling"]
 
 [dependencies]

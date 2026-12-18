@@ -288,6 +288,8 @@ pub struct Renderer {
     wide_lines: crate::wide_lines::WideLinesState,
     #[cfg(feature = "terrain-clipmaps")]
     terrain: Option<crate::terrain::TerrainPass>,
+    #[cfg(feature = "grass-blades")]
+    grass: Option<crate::grass::GrassPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -415,6 +417,8 @@ impl Renderer {
             wide_lines: crate::wide_lines::WideLinesState::default(),
             #[cfg(feature = "terrain-clipmaps")]
             terrain: None,
+            #[cfg(feature = "grass-blades")]
+            grass: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -571,6 +575,10 @@ impl Renderer {
         #[cfg(feature = "terrain-clipmaps")]
         if let Some(terrain) = &mut self.terrain {
             terrain.ensure_formats(device, formats);
+        }
+        #[cfg(feature = "grass-blades")]
+        if let Some(grass) = &mut self.grass {
+            grass.ensure_formats(device, formats);
         }
         if self.points.take().is_some() {
             self.points_bgs.clear();
@@ -1577,6 +1585,8 @@ impl Renderer {
         // 9. Finalize exact RenderStats across shadow + main passes.
         #[cfg(feature = "terrain-clipmaps")]
         self.prepare_terrain(device, queue, scene, camera, &lighting);
+        #[cfg(feature = "grass-blades")]
+        self.prepare_grass(device, queue, scene, camera, &lighting);
         let upload_us = t_upload.elapsed_us();
         self.finalize_stats(
             &lighting,
@@ -1620,6 +1630,10 @@ impl Renderer {
         #[cfg(feature = "terrain-clipmaps")]
         if let Some(terrain) = &mut self.terrain {
             terrain.clear_frame();
+        }
+        #[cfg(feature = "grass-blades")]
+        if let Some(grass) = &mut self.grass {
+            grass.clear_frame();
         }
         self.points_draws.clear();
         self.line_verts.clear();

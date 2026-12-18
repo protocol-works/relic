@@ -82,6 +82,9 @@ audio-reactive = ["relic-core/audio-reactive"]
 # Opt-in GPU Geometry Clipmaps / CDLOD terrain pass (`TerrainPass`, `TerrainConfig`).
 # Default OFF so slim default/WASM builds pay zero code size when unused.
 terrain-clipmaps = ["relic-core/terrain-clipmaps"]
+# Opt-in instanced analytical Cubic-Bezier grass blades pass (`GrassPass`, `GrassFieldConfig`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+grass-blades = ["relic-core/grass-blades"]
 
 [dependencies]
 bytemuck.workspace = true

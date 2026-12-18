@@ -16,6 +16,7 @@ xr = ["relic-core/xr"]
 volumetric-clouds = ["relic-core/volumetric-clouds"]
 audio-reactive = ["relic-core/audio-reactive"]
 terrain-clipmaps = ["relic-core/terrain-clipmaps"]
+grass-blades = ["relic-core/grass-blades"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

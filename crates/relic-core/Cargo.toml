@@ -29,6 +29,8 @@ volumetric-clouds = []
 audio-reactive = []
 # Opt-in GPU geometry clipmaps / CDLOD terrain configuration (`TerrainConfig`, `HeightField` on `Scene`).
 terrain-clipmaps = []
+# Opt-in instanced analytical Cubic-Bezier grass blades (`GrassFieldConfig`, `GrassInteractor` on `Scene`).
+grass-blades = []
 
 [dependencies]
 glam.workspace = true

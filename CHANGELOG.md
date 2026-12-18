@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a `256 × 256` ping-pong `Rgba16Float` 5-tap Laplacian shallow-water wave simulation fragment pass (`crates/relic-render/src/water/ripples.rs`, `Features::empty()`, `Limits::downlevel_defaults()`, zero pipelines/VRAM/`0.000 ms` when unused) whose simulated heightfield and tangent-space slopes feed directly into `WaterPass`'s analytic Snell refraction, specular reflections, and `water-caustics`.
 - Updated the `living-water` showcase scene (`examples/scenes/src/feature/living_water.rs`, enabled in `examples/rune-embed/Cargo.toml`) with live **Interactive ripples** and **Raindrops** toggles plus click-on-pool concentric ripple dropping.
 
+### Features — Opt-In Analytical Cubic-Bezier Grass Blades (`grass-blades`) & `grass-meadow` Showcase
+
+- Added the opt-in `grass-blades` Cargo feature (default OFF, zero default WASM size impact) across `relic-core`, `relic-render`, `relic`, `relic-rune`, and `relic-example-scenes`, introducing `GrassFieldConfig` and `GrassInteractor` (up to 4 dynamic spherical trampling interactors) on `Scene` (`Scene::with_grass` / `set_grass` / `grass` / `grass_mut`).
+- Added lazily allocated `GrassPass` (`crates/relic-render/src/grass.rs`, `grass/wgsl.rs`) rendering tens of thousands of 7-vertex tapered Cubic-Bezier grass blades in a single instanced draw call (`0` vertex/instance buffers, `0` per-frame CPU uploads, `0` alpha-cutout overdraw, `wgpu::Features::empty()` + `Limits::downlevel_defaults()`) with deterministic GPU hash scatter, layered travelling wind gusts, radial trampling bend, analytic Bezier normals, CSM sun shadows, backlit subsurface tip translucency, and smooth distance fade.
+- Added the `grass-meadow` (`"Wind Meadow"`) showcase scene in `examples/scenes` and `examples/rune-embed` featuring 65,000 golden-hour analytical Bezier grass blades parted by an orbiting heavy bronze sphere with live Blade count, Wind strength, Blade height, Trample sphere, and Wind & orbit controls (`0%` GPU when paused).
+
 ### Performance — Opt-In Motion-Bounded Planar Reflector & Water Reflection Caching
 
 - Added opt-in `.with_cache_motion_threshold(position_eps, angle_rad_eps)` (default `None` = always redraw) and `.with_redraw_interval(frames)` (default `1` = every frame) builders on both `Reflector` and `WaterSurface` (`crates/relic-core/src/{offscreen,water}.rs`), plus `RenderStats::cached_reflections` telemetry.
