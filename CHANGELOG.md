@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Specialized Tone-Mapping Composite & 4-Mip Linear-Depth Pyramid SSAO
+
+- Specialized `EffectComposer`'s tone-mapping composite shader per `(CompositeAoMode, ToneMapping, bloom, write_luma, vignette, grain)` key (`crates/relic-render/src/post/shaders/composite.rs`, `post/composite.rs`), eliminating an eager `select(..., bilateral_upsample_ao(...), ...)` evaluation that ran full-screen `2×2` bilateral depth upsampling (`9` `textureLoad`s + `4` `exp()`s per pixel) even when native-resolution SSAO was active, dropping unused `ao_tex` / `bloom_tex` / `depth_tex` fetches and dead tone-mapper/VBGI branches, and switching AgX to Horner form (`2.5–2.8×` faster `tone map` pass: `0.459 -> 0.171 ms` at `2560×1440` and `1.009 -> 0.369 ms` at `3456×2234` Retina on Apple M5 Metal, `PSNR > 116 dB`).
+- Added a half-resolution 4-mip `R32Float` linear view-Z pyramid (`SSAO_DEPTH_MIP0_BODY_WGSL` + `SSAO_DEPTH_DOWN_BODY_WGSL`, foreground-preserving diagonal mip-0 prefilter + rotated-grid downsampling under `wgpu::Features::empty()`) paired with a branchless `1 + 9`-tap screen-projected SSAO kernel, 2-winner normal reconstruction, and non-eager separable bilateral blur (`crates/relic-render/src/post/ssao.rs`, `post/shaders/ssao.rs`, `post/contact.rs`) so wide occlusion taps hit L1 cache instead of striding across full-res `4×` MSAA depth (`1.9–2.3×` faster `ssao` at `4×` MSAA and `2.0–2.2×` faster `ssao` on the `128-Light PBR Grid` benchmark on Apple M5 Metal).
+
 ### Performance — Lean `StandardMaterial` PBR Shader Permutations, On-Demand `HiZPyramid` & `1×` Web Studio Default
 
 - Added automatic lean `StandardMaterial` WGSL shader permutations (`MeshShadingProfile::LeanUntextured`

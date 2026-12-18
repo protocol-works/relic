@@ -85,7 +85,7 @@ pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
-use shaders::{BLOOM_WGSL, FXAA_WGSL};
+use shaders::{BLOOM_WGSL, CompositeKey, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 use vbgi::{VbgiAttachments, VbgiPipelines};
 
@@ -399,10 +399,19 @@ impl EffectComposer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let multisampled = hdr_target.samples() > 1;
+        let initial_comp_key = CompositeKey::predicted(&config, false, false);
         let (composite_1x, composite_msaa) = if multisampled {
-            (None, Some(CompositePipelines::new(device, true)))
+            let mut comp = CompositePipelines::new(device, true);
+            if config.fxaa_active() || config.smaa_active() {
+                let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
+            }
+            (None, Some(comp))
         } else {
-            (Some(CompositePipelines::new(device, false)), None)
+            let mut comp = CompositePipelines::new(device, false);
+            if config.fxaa_active() || config.smaa_active() {
+                let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
+            }
+            (Some(comp), None)
         };
         let initial_composite_bgl = if multisampled {
             &composite_msaa
@@ -1294,17 +1303,20 @@ impl EffectComposer {
             bytemuck::bytes_of(&comp_u),
         );
 
-        let _ = self
-            .active_composite_pipelines_mut(device)
-            .pipeline_for(device, composite_dst_format);
+        let comp_key = CompositeKey::new(&self.config, apply_ao, run_bloom, run_ldr);
+        let _ = self.active_composite_pipelines_mut(device).pipeline_for(
+            device,
+            composite_dst_format,
+            comp_key,
+        );
         let comp_pipeline = if self.hdr_target.samples() > 1 {
             self.composite_msaa
                 .as_ref()
-                .and_then(|c| c.get(composite_dst_format))
+                .and_then(|c| c.get(composite_dst_format, comp_key))
         } else {
             self.composite_1x
                 .as_ref()
-                .and_then(|c| c.get(composite_dst_format))
+                .and_then(|c| c.get(composite_dst_format, comp_key))
         };
         if let Some(comp_pipeline) = comp_pipeline {
             let stage3_view = if run_ldr && let Some(fxaa_att) = &self.attachments.fxaa {

@@ -21,6 +21,81 @@ fn load_depth(px: vec2<i32>) -> f32 {
 /// the texel centre in the other three channels, so the blur reads both from one texel.
 pub(in crate::post) const AO_RAW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Format of the half-resolution 4-mip linear view-Z pyramid (`R32Float`, negative view-Z on
+/// geometry and `+1.0` on sky, universally renderable and `textureLoad`-able under
+/// `wgpu::Features::empty()`).
+pub(in crate::post) const SSAO_DEPTH_PYR_FORMAT: wgpu::TextureFormat =
+    wgpu::TextureFormat::R32Float;
+
+/// Half-resolution mip-0 prefilter converting full-res (1× or 4× MSAA) depth into linear view-Z
+/// using rotated-grid subsampling (McGuire et al. 2012, "Scalable Ambient Obscurance") so
+/// silhouette edges never synthesize phantom mid-air depths.
+pub(in crate::post) const SSAO_DEPTH_MIP0_BODY_WGSL: &str = r#"
+struct SsaoUniforms {
+    proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    prev_proj: mat4x4<f32>,
+    cur_to_prev_view: mat4x4<f32>,
+    viewport: vec4<f32>,
+    params: vec4<f32>,
+    ao_dims: vec4<f32>,
+    temporal: vec4<f32>,
+    prev_depth_proj: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SsaoUniforms;
+
+fn clamp_px(px: vec2<i32>) -> vec2<i32> {
+    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
+    return clamp(px, vec2<i32>(0), max_px);
+}
+
+fn px_to_uv(px: vec2<i32>) -> vec2<f32> {
+    return (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
+}
+
+fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
+    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
+    return vz / max(vw, 1e-6);
+}
+
+@fragment
+fn fs_ssao_depth_mip0(in: FsOut) -> @location(0) vec4<f32> {
+    let mip_px = vec2<i32>(in.position.xy);
+    let sub_a = vec2<i32>(mip_px.y & 1, mip_px.x & 1);
+    let sub_b = vec2<i32>(1) - sub_a;
+    let base_px = vec2<i32>(in.uv * u.viewport.xy - vec2<f32>(0.5));
+    let px_a = clamp_px(base_px + sub_a);
+    let px_b = clamp_px(base_px + sub_b);
+    let d_a = load_depth(px_a);
+    let d_b = load_depth(px_b);
+    let use_b = d_b < d_a;
+    let src_px = select(px_a, px_b, use_b);
+    let d = select(d_a, d_b, use_b);
+    if d >= 0.99999 {
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+    return vec4<f32>(reconstruct_view_z_uv(px_to_uv(src_px), d), 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Downsamples mip `k - 1 -> k` of the linear view-Z pyramid with rotated-grid subsampling (`1`
+/// unfilterable `textureLoad` per texel, preserving exact surface depths without silhouette halos).
+pub(in crate::post) const SSAO_DEPTH_DOWN_BODY_WGSL: &str = r#"
+@group(0) @binding(0) var prev_mip_tex: texture_2d<f32>;
+
+@fragment
+fn fs_ssao_depth_down(in: FsOut) -> @location(0) vec4<f32> {
+    let mip_px = vec2<i32>(in.position.xy);
+    let src_dims = max(vec2<i32>(textureDimensions(prev_mip_tex)), vec2<i32>(1));
+    let sub = vec2<i32>(mip_px.y & 1, mip_px.x & 1);
+    let src_px = clamp(mip_px * 2 + sub, vec2<i32>(0), src_dims - vec2<i32>(1));
+    return vec4<f32>(textureLoad(prev_mip_tex, src_px, 0).r, 0.0, 0.0, 1.0);
+}
+"#;
+
 /// Jiménez et al. 2016 ("Practical Realtime Strategies for Accurate Indirect Occlusion") cubic
 /// multi-bounce ambient occlusion helper shared by the HDR occlusion fold and tone-map composite.
 pub(in crate::post) const MULTI_BOUNCE_AO_WGSL: &str = r#"
@@ -78,24 +153,20 @@ struct SsaoUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
+@group(0) @binding(2) var depth_pyr_tex: texture_2d<f32>;
 
-const KERNEL: array<vec3<f32>, 16> = array<vec3<f32>, 16>(
-    vec3<f32>( 0.038,  0.022, 0.125),
-    vec3<f32>(-0.062,  0.048, 0.140),
-    vec3<f32>( 0.045, -0.095, 0.165),
-    vec3<f32>(-0.125, -0.055, 0.185),
-    vec3<f32>( 0.165,  0.092, 0.210),
-    vec3<f32>(-0.088,  0.205, 0.235),
-    vec3<f32>(-0.245,  0.042, 0.260),
-    vec3<f32>( 0.195, -0.210, 0.280),
-    vec3<f32>( 0.055,  0.345, 0.310),
-    vec3<f32>(-0.315, -0.225, 0.340),
-    vec3<f32>( 0.415,  0.085, 0.370),
-    vec3<f32>(-0.165,  0.465, 0.405),
-    vec3<f32>( 0.355, -0.440, 0.440),
-    vec3<f32>(-0.560,  0.145, 0.480),
-    vec3<f32>( 0.220,  0.640, 0.540),
-    vec3<f32>(-0.460, -0.590, 0.620),
+const KERNEL_NEAR: vec3<f32> = vec3<f32>(0.044, 0.000, 0.125);
+
+const KERNEL_PYR: array<vec3<f32>, 9> = array<vec3<f32>, 9>(
+    vec3<f32>(-0.063,  0.058, 0.145),
+    vec3<f32>( 0.012, -0.132, 0.172),
+    vec3<f32>( 0.112,  0.147, 0.200),
+    vec3<f32>(-0.231, -0.041, 0.232),
+    vec3<f32>( 0.244, -0.156, 0.268),
+    vec3<f32>(-0.096,  0.357, 0.312),
+    vec3<f32>(-0.211, -0.403, 0.365),
+    vec3<f32>( 0.516,  0.188, 0.435),
+    vec3<f32>(-0.425, -0.525, 0.535),
 );
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
@@ -123,25 +194,19 @@ fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
 @fragment
 fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let ao_px = vec2<i32>(in.position.xy);
-    let px = clamp_px(vec2<i32>(in.uv * u.viewport.xy));
+    let ao_dims_i = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims_i);
+    let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+    let px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
     let d_c = load_depth(px);
-
-    // The depth the blur weighs this texel by: that of the scene pixel under the texel centre.
-    let ao_dims = max(u.ao_dims.xy, vec2<f32>(1.0));
-    let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) / ao_dims;
-    let blur_px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
-    var d_blur = d_c;
-    if any(blur_px != px) {
-        d_blur = load_depth(blur_px);
-    }
     if d_c >= 0.99999 {
-        return ao_with_depth(1.0, d_blur);
+        return ao_with_depth(1.0, d_c);
     }
 
     let p_c = reconstruct_view_pos(px_to_uv(px), d_c);
 
-    // Reconstruct view-space normal using minimum-depth-delta neighbors so silhouettes
-    // never pick background depth jumps and never produce dark halo outlines.
+    // Reconstruct view-space normal using minimum-depth-delta neighbors (evaluating only the two
+    // winning neighbors) so silhouettes never straddle depth discontinuities or produce halos.
     let px_l = clamp_px(px + vec2<i32>(-1, 0));
     let px_r = clamp_px(px + vec2<i32>( 1, 0));
     let px_u = clamp_px(px + vec2<i32>( 0, -1));
@@ -152,19 +217,19 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let d_u = load_depth(px_u);
     let d_d = load_depth(px_d);
 
-    let p_l = reconstruct_view_pos(px_to_uv(px_l), d_l);
-    let p_r = reconstruct_view_pos(px_to_uv(px_r), d_r);
-    let p_u = reconstruct_view_pos(px_to_uv(px_u), d_u);
-    let p_d = reconstruct_view_pos(px_to_uv(px_d), d_d);
+    let use_r = abs(d_r - d_c) < abs(d_c - d_l);
+    let use_u = abs(d_u - d_c) < abs(d_c - d_d);
+    let p_x = reconstruct_view_pos(px_to_uv(select(px_l, px_r, use_r)), select(d_l, d_r, use_r));
+    let p_y = reconstruct_view_pos(px_to_uv(select(px_d, px_u, use_u)), select(d_d, d_u, use_u));
 
-    let dp_dx = select(p_c - p_l, p_r - p_c, abs(d_r - d_c) < abs(d_c - d_l));
-    // Note: `px_u` (`y - 1`) is HIGHER on screen (+Y in view space); `px_d` (`y + 1`) is LOWER (-Y).
-    let dp_dy = select(p_c - p_d, p_u - p_c, abs(d_u - d_c) < abs(d_c - d_d));
+    let dp_dx = select(p_c - p_x, p_x - p_c, use_r);
+    // `px_u` (`y - 1`) is higher on screen (+Y in view space); `px_d` (`y + 1`) is lower (-Y).
+    let dp_dy = select(p_c - p_y, p_y - p_c, use_u);
 
     let raw_n = cross(dp_dx, dp_dy);
     let n_len2 = dot(raw_n, raw_n);
     if n_len2 <= 1e-12 {
-        return ao_with_depth(1.0, d_blur);
+        return ao_with_depth(1.0, d_c);
     }
     let n = raw_n * inverseSqrt(n_len2);
 
@@ -180,38 +245,90 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.z) > 0.9);
     let t0 = normalize(cross(ref_up, n));
     let b0 = cross(n, t0);
-    let tangent = t0 * ca + b0 * sa;
-    let bitangent = -t0 * sa + b0 * ca;
 
     let radius = max(u.params.x, 0.01);
+    let inv_radius = 1.0 / radius;
     let bias = max(u.params.y, 0.0);
     let intensity = max(u.params.z, 0.0);
+    let t_r = (t0 * ca + b0 * sa) * radius;
+    let b_r = (-t0 * sa + b0 * ca) * radius;
+    let n_r = n * radius;
+    let max_pyr_mip = max(i32(u.temporal.w), 0);
+    let pyr0_dims = max(vec2<i32>(textureDimensions(depth_pyr_tex, 0)), vec2<i32>(1));
+
+    let p00 = u.proj[0].x;
+    let p20 = u.proj[2].x;
+    let p30 = u.proj[3].x;
+    let p11 = u.proj[1].y;
+    let p21 = u.proj[2].y;
+    let p31 = u.proj[3].y;
+    let p23 = u.proj[2].w;
+    let p33 = u.proj[3].w;
 
     var occlusion = 0.0;
-    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        let k = KERNEL[i];
-        let sample_pos = p_c + (tangent * k.x + bitangent * k.y + n * k.z) * radius;
-        let clip = u.proj * vec4<f32>(sample_pos, 1.0);
-        if clip.w > 1e-5 {
-            let ndc = clip.xyz / clip.w;
-            let s_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0 {
-                let s_px = clamp_px(vec2<i32>(s_uv * u.viewport.xy));
-                let s_depth = load_depth(s_px);
-                if s_depth < 0.99999 {
-                    let actual_z = reconstruct_view_z_uv(px_to_uv(s_px), s_depth);
-                    let dist = abs(p_c.z - actual_z);
-                    let range_check = smoothstep(0.0, 1.0, radius / max(dist, 1e-4));
-                    if actual_z >= sample_pos.z + bias {
-                        occlusion += range_check;
+
+    // Tap 0: short-range full-resolution micro-contact tap (coherent within tile L1 cache).
+    {
+        let s_pos0 = p_c + t_r * KERNEL_NEAR.x + b_r * KERNEL_NEAR.y + n_r * KERNEL_NEAR.z;
+        let cw0 = s_pos0.z * p23 + p33;
+        if cw0 > 1e-5 {
+            let iw0 = 1.0 / cw0;
+            let s_uv0 = vec2<f32>(
+                (s_pos0.x * p00 + s_pos0.z * p20 + p30) * iw0 * 0.5 + 0.5,
+                0.5 - (s_pos0.y * p11 + s_pos0.z * p21 + p31) * iw0 * 0.5,
+            );
+            if s_uv0.x >= 0.0 && s_uv0.x <= 1.0 && s_uv0.y >= 0.0 && s_uv0.y <= 1.0 {
+                let s_px0 = clamp_px(vec2<i32>(s_uv0 * u.viewport.xy));
+                let s_d0 = load_depth(s_px0);
+                if s_d0 < 0.99999 {
+                    let az0 = reconstruct_view_z_uv(px_to_uv(s_px0), s_d0);
+                    if az0 >= s_pos0.z + bias {
+                        let r0 = clamp(1.0 / max(abs(p_c.z - az0) * inv_radius, 1e-4), 0.0, 1.0);
+                        occlusion += r0 * r0 * (3.0 - 2.0 * r0);
                     }
                 }
             }
         }
     }
 
-    let ao = clamp(1.0 - (occlusion / 16.0) * intensity, 0.0, 1.0);
-    return ao_with_depth(ao, d_blur);
+    // Taps 1..9: branchless mip-selected taps from the half-res linear view-Z pyramid (100% L1 hit).
+    for (var i: u32 = 0u; i < 9u; i = i + 1u) {
+        let k = KERNEL_PYR[i];
+        let sample_pos = p_c + t_r * k.x + b_r * k.y + n_r * k.z;
+        let clip_w = sample_pos.z * p23 + p33;
+        if clip_w > 1e-5 {
+            let inv_w = 1.0 / clip_w;
+            let s_uv = vec2<f32>(
+                (sample_pos.x * p00 + sample_pos.z * p20 + p30) * inv_w * 0.5 + 0.5,
+                0.5 - (sample_pos.y * p11 + sample_pos.z * p21 + p31) * inv_w * 0.5,
+            );
+            if s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0 {
+                let d_uv = abs(s_uv - ao_uv) * u.ao_dims.xy;
+                let dist_ao_px = max(d_uv.x, d_uv.y);
+                let raw_mip = select(
+                    select(0, 1, dist_ao_px >= 18.0),
+                    select(2, 3, dist_ao_px >= 78.0),
+                    dist_ao_px >= 38.0,
+                );
+                let mip = min(raw_mip, max_pyr_mip);
+                let shift = vec2<u32>(u32(mip));
+                let mip_dims = max(pyr0_dims >> shift, vec2<i32>(1));
+                let s_mip_px = clamp(
+                    vec2<i32>(s_uv * vec2<f32>(mip_dims)),
+                    vec2<i32>(0),
+                    mip_dims - vec2<i32>(1),
+                );
+                let actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
+                if actual_z < 0.0 && actual_z >= sample_pos.z + bias {
+                    let ratio = clamp(1.0 / max(abs(p_c.z - actual_z) * inv_radius, 1e-4), 0.0, 1.0);
+                    occlusion += ratio * ratio * (3.0 - 2.0 * ratio);
+                }
+            }
+        }
+    }
+
+    let ao = clamp(1.0 - (occlusion * 0.1) * intensity, 0.0, 1.0);
+    return ao_with_depth(ao, d_c);
 }
 "#
 );
@@ -250,36 +367,57 @@ fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
     return vz / max(vw, 1e-6);
 }
 
-fn blur_ssao_1d(in_pos: vec2<f32>, step_dir: vec2<i32>, read_src: bool) -> vec4<f32> {
-    let ao_dims = max(vec2<i32>(textureDimensions(ao_depth_tex)), vec2<i32>(1));
-    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
-    let max_ao_px = ao_dims - vec2<i32>(1);
-    let ao_px = clamp(vec2<i32>(in_pos), vec2<i32>(0), max_ao_px);
+fn fast_view_z(depth: f32) -> f32 {
+    let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
+    let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
+    return vz / max(vw, 1e-6);
+}
 
-    let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-    let c_depth_px = clamp_px(vec2<i32>(c_uv * u.viewport.xy));
-    let d_c = unpack_depth(textureLoad(ao_depth_tex, ao_px, 0));
+fn has_oblique_proj() -> bool {
+    return (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) > 1e-7;
+}
+
+@fragment
+fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
+    let ao_dims = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
+    let max_ao_px = ao_dims - vec2<i32>(1);
+    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_px);
+
+    let c_packed = textureLoad(ao_depth_tex, ao_px, 0);
+    let d_c = unpack_depth(c_packed);
     if d_c >= 0.99999 {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let z_c = reconstruct_view_z(c_depth_px, d_c);
+    let oblique = has_oblique_proj();
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    var z_c = fast_view_z(d_c);
+    if oblique {
+        let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+        z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
+    }
     let inv_depth_sigma = 1.0 / max(u.params.x * 0.15, 0.025);
 
     var sum_ao = 0.0;
     var sum_w = 0.0;
     for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
-        let tap_ao_px = clamp(ao_px + step_dir * delta, vec2<i32>(0), max_ao_px);
-        let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-        let tap_depth_px = clamp_px(vec2<i32>(tap_uv * u.viewport.xy));
-        let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
-        let tap_d = unpack_depth(tap_packed);
-        if tap_d < 0.99999 {
-            let tap_ao = select(tap_packed.r, textureLoad(ao_src_tex, tap_ao_px, 0).r, read_src);
-            let tap_z = reconstruct_view_z(tap_depth_px, tap_d);
-            let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
-            sum_ao += tap_ao * w;
-            sum_w += w;
+        if delta == 0 {
+            sum_ao += c_packed.r;
+            sum_w += 1.0;
+        } else {
+            let tap_ao_px = clamp(vec2<i32>(ao_px.x + delta, ao_px.y), vec2<i32>(0), max_ao_px);
+            let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
+            let tap_d = unpack_depth(tap_packed);
+            if tap_d < 0.99999 {
+                var tap_z = fast_view_z(tap_d);
+                if oblique {
+                    let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+                    tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
+                }
+                let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+                sum_ao += tap_packed.r * w;
+                sum_w += w;
+            }
         }
     }
 
@@ -288,13 +426,51 @@ fn blur_ssao_1d(in_pos: vec2<f32>, step_dir: vec2<i32>, read_src: bool) -> vec4<
 }
 
 @fragment
-fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
-    return blur_ssao_1d(in.position.xy, vec2<i32>(1, 0), false);
-}
-
-@fragment
 fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
-    return blur_ssao_1d(in.position.xy, vec2<i32>(0, 1), true);
+    let ao_dims = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
+    let max_ao_px = ao_dims - vec2<i32>(1);
+    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_px);
+
+    let c_packed = textureLoad(ao_depth_tex, ao_px, 0);
+    let d_c = unpack_depth(c_packed);
+    if d_c >= 0.99999 {
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+
+    let oblique = has_oblique_proj();
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    var z_c = fast_view_z(d_c);
+    if oblique {
+        let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+        z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
+    }
+    let inv_depth_sigma = 1.0 / max(u.params.x * 0.15, 0.025);
+
+    var sum_ao = 0.0;
+    var sum_w = 0.0;
+    for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
+        if delta == 0 {
+            sum_ao += textureLoad(ao_src_tex, ao_px, 0).r;
+            sum_w += 1.0;
+        } else {
+            let tap_ao_px = clamp(vec2<i32>(ao_px.x, ao_px.y + delta), vec2<i32>(0), max_ao_px);
+            let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
+            let tap_d = unpack_depth(tap_packed);
+            if tap_d < 0.99999 {
+                var tap_z = fast_view_z(tap_d);
+                if oblique {
+                    let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+                    tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
+                }
+                let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+                sum_ao += textureLoad(ao_src_tex, tap_ao_px, 0).r * w;
+                sum_w += w;
+            }
+        }
+    }
+
+    let blurred = select(1.0, sum_ao / sum_w, sum_w > 1e-5);
+    return vec4<f32>(blurred, 0.0, 0.0, 1.0);
 }
 "#
 );
@@ -777,10 +953,12 @@ fn fs_compare(in: FsOut) -> @location(0) vec4<f32> {
             composer.encode_post(&gpu.device, &gpu.queue, &mut enc, &cam, &out_target);
             gpu.queue.submit([enc.finish()]);
 
-            // Three half-res SSAO targets (4 + 1 + 1 = 6 bytes per texel), and nothing else.
+            // Three half-res SSAO targets (4 + 1 + 1 = 6 bytes per texel) plus the 4-mip
+            // half-res linear-depth pyramid.
             assert_eq!(
                 composer.estimated_post_attachment_bytes(),
-                u64::from(ao_w * ao_h) * 6,
+                u64::from(ao_w * ao_h) * 6
+                    + crate::post::ssao::ssao_depth_pyramid_bytes(ao_w, ao_h),
                 "{samples}x MSAA"
             );
 
