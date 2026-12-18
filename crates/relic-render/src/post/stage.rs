@@ -187,12 +187,25 @@ pub(super) fn fullscreen_shader(
     depth_msaa: Option<bool>,
     body: &str,
 ) -> wgpu::ShaderModule {
+    fullscreen_shader_maybe_f16(device, label, depth_msaa, false, body)
+}
+
+/// Compiles `body` behind the shared fullscreen vertex stage, prepending `enable f16;` at the
+/// top of the WGSL translation unit when `f16_enabled` is `true`.
+pub(super) fn fullscreen_shader_maybe_f16(
+    device: &wgpu::Device,
+    label: &str,
+    depth_msaa: Option<bool>,
+    f16_enabled: bool,
+    body: &str,
+) -> wgpu::ShaderModule {
+    let prefix = if f16_enabled { "enable f16;\n" } else { "" };
     let depth_decl = match depth_msaa {
         Some(true) => SSAO_DEPTH_MSAA_DECL,
         Some(false) => SSAO_DEPTH_1X_DECL,
         None => "",
     };
-    let source = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{body}");
+    let source = format!("{prefix}{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{body}");
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),

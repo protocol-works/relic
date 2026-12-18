@@ -130,8 +130,8 @@ fn ao_with_depth(ao: f32, depth: f32) -> vec4<f32> {
 
 // The depth packed beside the occlusion by the SSAO pass.
 fn unpack_depth(texel: vec4<f32>) -> f32 {
-    let channels = vec3<u32>(texel.gba * 255.0 + vec3<f32>(0.5));
-    return f32((channels.x << 16u) | (channels.y << 8u) | channels.z) / 16777216.0;
+    let channels = floor(texel.gba * 255.0 + vec3<f32>(0.5));
+    return dot(channels, vec3<f32>(1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0));
 }
 "#
     };
@@ -352,6 +352,7 @@ struct SsaoUniforms {
 @group(0) @binding(1) var ao_depth_tex: texture_2d<f32>;
 @group(0) @binding(2) var ao_src_tex: texture_2d<f32>;
 
+const SPATIAL_4: vec4<f32> = vec4<f32>(0.20190, 0.67032, 0.67032, 0.20190);
 const SPATIAL_1D: array<f32, 3> = array<f32, 3>(1.0, 0.67032, 0.20190);
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
@@ -364,12 +365,6 @@ fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
     let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
-    return vz / max(vw, 1e-6);
-}
-
-fn fast_view_z(depth: f32) -> f32 {
-    let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
-    let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
     return vz / max(vw, 1e-6);
 }
 
@@ -389,40 +384,58 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let oblique = has_oblique_proj();
-    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
-    var z_c = fast_view_z(d_c);
-    if oblique {
-        let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-        z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
-    }
     let inv_depth_sigma = 1.0 / max(u.params.x * 0.15, 0.025);
+    if !has_oblique_proj() {
+        let x_m2 = max(ao_px.x - 2, 0);
+        let x_m1 = max(ao_px.x - 1, 0);
+        let x_p1 = min(ao_px.x + 1, max_ao_px.x);
+        let x_p2 = min(ao_px.x + 2, max_ao_px.x);
+        let t_m2 = textureLoad(ao_depth_tex, vec2<i32>(x_m2, ao_px.y), 0);
+        let t_m1 = textureLoad(ao_depth_tex, vec2<i32>(x_m1, ao_px.y), 0);
+        let t_p1 = textureLoad(ao_depth_tex, vec2<i32>(x_p1, ao_px.y), 0);
+        let t_p2 = textureLoad(ao_depth_tex, vec2<i32>(x_p2, ao_px.y), 0);
 
-    var sum_ao = 0.0;
-    var sum_w = 0.0;
+        let p2z = u.inv_proj[2].z;
+        let p3z = u.inv_proj[3].z;
+        let p2w = u.inv_proj[2].w;
+        let p3w = u.inv_proj[3].w;
+        let z_c = (d_c * p2z + p3z) / max(d_c * p2w + p3w, 1e-6);
+
+        let tap_d = vec4<f32>(
+            unpack_depth(t_m2),
+            unpack_depth(t_m1),
+            unpack_depth(t_p1),
+            unpack_depth(t_p2),
+        );
+        let valid = tap_d < vec4<f32>(0.99999);
+        let tap_z = (tap_d * p2z + vec4<f32>(p3z)) / max(tap_d * p2w + vec4<f32>(p3w), vec4<f32>(1e-6));
+        let w = select(vec4<f32>(0.0), SPATIAL_4 * exp(-abs(tap_z - vec4<f32>(z_c)) * inv_depth_sigma), valid);
+        let tap_ao = vec4<f32>(t_m2.r, t_m1.r, t_p1.r, t_p2.r);
+        let sum_ao = c_packed.r + dot(tap_ao, w);
+        let sum_w = 1.0 + dot(w, vec4<f32>(1.0));
+        return vec4<f32>(sum_ao / sum_w, 0.0, 0.0, 1.0);
+    }
+
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+    let z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
+    var sum_ao = c_packed.r;
+    var sum_w = 1.0;
     for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
-        if delta == 0 {
-            sum_ao += c_packed.r;
-            sum_w += 1.0;
-        } else {
-            let tap_ao_px = clamp(vec2<i32>(ao_px.x + delta, ao_px.y), vec2<i32>(0), max_ao_px);
+        if delta != 0 {
+            let tap_ao_px = vec2<i32>(clamp(ao_px.x + delta, 0, max_ao_px.x), ao_px.y);
             let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
             let tap_d = unpack_depth(tap_packed);
             if tap_d < 0.99999 {
-                var tap_z = fast_view_z(tap_d);
-                if oblique {
-                    let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-                    tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
-                }
+                let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+                let tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
                 let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
                 sum_ao += tap_packed.r * w;
                 sum_w += w;
             }
         }
     }
-
-    let blurred = select(1.0, sum_ao / sum_w, sum_w > 1e-5);
-    return vec4<f32>(blurred, 0.0, 0.0, 1.0);
+    return vec4<f32>(sum_ao / sum_w, 0.0, 0.0, 1.0);
 }
 
 @fragment
@@ -437,40 +450,63 @@ fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let oblique = has_oblique_proj();
-    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
-    var z_c = fast_view_z(d_c);
-    if oblique {
-        let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-        z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
-    }
     let inv_depth_sigma = 1.0 / max(u.params.x * 0.15, 0.025);
+    if !has_oblique_proj() {
+        let y_m2 = max(ao_px.y - 2, 0);
+        let y_m1 = max(ao_px.y - 1, 0);
+        let y_p1 = min(ao_px.y + 1, max_ao_px.y);
+        let y_p2 = min(ao_px.y + 2, max_ao_px.y);
+        let t_m2 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_m2), 0);
+        let t_m1 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_m1), 0);
+        let t_p1 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_p1), 0);
+        let t_p2 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_p2), 0);
+        let c_ao = textureLoad(ao_src_tex, ao_px, 0).r;
+        let ao_m2 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_m2), 0).r;
+        let ao_m1 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_m1), 0).r;
+        let ao_p1 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_p1), 0).r;
+        let ao_p2 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_p2), 0).r;
 
-    var sum_ao = 0.0;
-    var sum_w = 0.0;
+        let p2z = u.inv_proj[2].z;
+        let p3z = u.inv_proj[3].z;
+        let p2w = u.inv_proj[2].w;
+        let p3w = u.inv_proj[3].w;
+        let z_c = (d_c * p2z + p3z) / max(d_c * p2w + p3w, 1e-6);
+
+        let tap_d = vec4<f32>(
+            unpack_depth(t_m2),
+            unpack_depth(t_m1),
+            unpack_depth(t_p1),
+            unpack_depth(t_p2),
+        );
+        let valid = tap_d < vec4<f32>(0.99999);
+        let tap_z = (tap_d * p2z + vec4<f32>(p3z)) / max(tap_d * p2w + vec4<f32>(p3w), vec4<f32>(1e-6));
+        let w = select(vec4<f32>(0.0), SPATIAL_4 * exp(-abs(tap_z - vec4<f32>(z_c)) * inv_depth_sigma), valid);
+        let tap_ao = vec4<f32>(ao_m2, ao_m1, ao_p1, ao_p2);
+        let sum_ao = c_ao + dot(tap_ao, w);
+        let sum_w = 1.0 + dot(w, vec4<f32>(1.0));
+        return vec4<f32>(sum_ao / sum_w, 0.0, 0.0, 1.0);
+    }
+
+    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+    let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+    let z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
+    var sum_ao = textureLoad(ao_src_tex, ao_px, 0).r;
+    var sum_w = 1.0;
     for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
-        if delta == 0 {
-            sum_ao += textureLoad(ao_src_tex, ao_px, 0).r;
-            sum_w += 1.0;
-        } else {
-            let tap_ao_px = clamp(vec2<i32>(ao_px.x, ao_px.y + delta), vec2<i32>(0), max_ao_px);
+        if delta != 0 {
+            let tap_ao_px = vec2<i32>(ao_px.x, clamp(ao_px.y + delta, 0, max_ao_px.y));
             let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
             let tap_d = unpack_depth(tap_packed);
             if tap_d < 0.99999 {
-                var tap_z = fast_view_z(tap_d);
-                if oblique {
-                    let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-                    tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
-                }
+                let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+                let tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
                 let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
                 sum_ao += textureLoad(ao_src_tex, tap_ao_px, 0).r * w;
                 sum_w += w;
             }
         }
     }
-
-    let blurred = select(1.0, sum_ao / sum_w, sum_w > 1e-5);
-    return vec4<f32>(blurred, 0.0, 0.0, 1.0);
+    return vec4<f32>(sum_ao / sum_w, 0.0, 0.0, 1.0);
 }
 "#
 );

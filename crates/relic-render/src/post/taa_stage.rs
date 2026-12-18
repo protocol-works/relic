@@ -17,13 +17,14 @@ use relic_core::Camera;
 #[cfg(doc)]
 use super::EffectComposer;
 use super::stage::{
-    StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
-    sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
+    fullscreen_shader_maybe_f16, sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
 use super::taa::{TaaChange, TaaHistory, is_camera_cut, reprojection_matrix};
 use super::taa_velocity::{TaaVelocityPipeline, VELOCITY_FORMAT};
 use super::taa_watch::{SceneChange, SceneWatch, UpstreamConfig, clip_params};
 use super::taa_wgsl::{TAA_RESOLVE_WGSL, TAA_UPSCALE_WGSL};
+use super::taa_wgsl_f16::{TAA_RESOLVE_F16_WGSL, TAA_UPSCALE_F16_WGSL};
 use super::{HDR_COLOR_FORMAT, PostProcessConfig};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::texture::sampled_texture_entry;
@@ -586,7 +587,18 @@ impl TaaStage {
         msaa: bool,
         format: wgpu::TextureFormat,
     ) -> ResolvePipeline {
-        let shader = fullscreen_shader(device, "relic-taa-shader", Some(msaa), TAA_RESOLVE_WGSL);
+        let use_f16 = crate::context::supports_shader_f16(device);
+        let shader = fullscreen_shader_maybe_f16(
+            device,
+            "relic-taa-shader",
+            Some(msaa),
+            use_f16,
+            if use_f16 {
+                TAA_RESOLVE_F16_WGSL
+            } else {
+                TAA_RESOLVE_WGSL
+            },
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-taa-bgl"),
             entries: &[
@@ -641,8 +653,19 @@ impl TaaStage {
         device: &wgpu::Device,
         pipe: &ResolvePipeline,
     ) -> wgpu::RenderPipeline {
-        let body = format!("{TAA_RESOLVE_WGSL}\n{TAA_UPSCALE_WGSL}");
-        let shader = fullscreen_shader(device, "relic-taa-upscale-shader", Some(pipe.msaa), &body);
+        let use_f16 = crate::context::supports_shader_f16(device);
+        let body = if use_f16 {
+            format!("{TAA_RESOLVE_F16_WGSL}\n{TAA_UPSCALE_F16_WGSL}")
+        } else {
+            format!("{TAA_RESOLVE_WGSL}\n{TAA_UPSCALE_WGSL}")
+        };
+        let shader = fullscreen_shader_maybe_f16(
+            device,
+            "relic-taa-upscale-shader",
+            Some(pipe.msaa),
+            use_f16,
+            &body,
+        );
         fullscreen_pipeline(
             device,
             "relic-taa-upscale-pipeline",

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Opt-In Adapter-Masked `SHADER_F16` (`enable f16;`) Fast Path & `ssao:blur` / `bloom:prefilter` Tuning
+
+- Added opt-in adapter-masked `SHADER_F16_FEATURES` (`wgpu::Features::SHADER_F16`), `supported_shader_f16_features`, `supports_shader_f16`, `GpuContextOptions::with_shader_f16(bool)`, `RelicConfig::with_shader_f16(bool)`, `RelicFrame::supports_shader_f16`, and `bench_engine --shader-f16` while keeping `wgpu::Features::empty()` as the library default across `GpuContext::headless()`, `GpuContextOptions::default()`, and `RelicConfig::new()`.
+- Added automatic `enable f16;` WGSL fast paths (`post/shaders/{ssao_f16,vbgi_f16,bloom_f16}.rs`, `post/taa_wgsl_f16.rs`, `55.2–60.1 dB` PSNR parity vs `f32`) when `SHADER_F16` is enabled on the device—keeping depth, linear view-Z, 3D positions, and texture coordinates in `f32` while running SSAO tangent/occlusion/bilateral/temporal math, VBGI slice/bitmask/radiance/bilateral math, TAA Catmull-Rom/YCoCg neighborhood clamping/upscaling, and Dual-Kawase bloom prefilter/downsample/upsample in `f16` (`ssao:trace` `-17.8%`, `ssao:temporal` `2.3×` faster, `taa:resolve` upscaling `-6.0%`, `vbgi:trace` `-4.7%` vs `f32` on Apple M5 Metal).
+- Vectorized and unrolled `ssao:blur` (`post/shaders/ssao.rs`) with single-clause upfront texture loads, zero-integer-cast `dot`-product 24-bit depth unpacking, and hoisted non-oblique fast-path projection (`1.108 -> 0.375–0.665 ms` at native `2560×1440`, `0.348 -> 0.097 ms` / `3.59×` faster at `50%` TAA upscaling), and folded Karis weights into pre-multiplied `vec4(g * kw, kw)` FMA accumulators in `bloom:prefilter` (`0.514 -> 0.099–0.169 ms`).
+
 ### Demo (`examples/rune-embed`) — Comprehensive Render Settings Overlay
 
 - Upgraded the `examples/rune-embed` quality pane into a scrollable **Render Settings** overlay (`settings_panel.rs`, `quality.rs`, `hud.rs`, `relic_config.rs`) toggled by the top-right `Quality · ...` pill, a dedicated **Settings** button, or `,` / `Q` (and closed with `Esc`), applying live across all showcase scenes with `occlude_orbit_and_hover` pointer/scroll occlusion.

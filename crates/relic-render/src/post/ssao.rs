@@ -5,12 +5,13 @@ use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 
 use super::shaders::{
-    AO_RAW_FORMAT, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_DOWN_BODY_WGSL,
-    SSAO_DEPTH_MIP0_BODY_WGSL, SSAO_DEPTH_PYR_FORMAT, SSAO_TEMPORAL_BODY_WGSL,
+    AO_RAW_FORMAT, SSAO_BLUR_BODY_F16_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_F16_WGSL,
+    SSAO_BODY_WGSL, SSAO_DEPTH_DOWN_BODY_WGSL, SSAO_DEPTH_MIP0_BODY_WGSL, SSAO_DEPTH_PYR_FORMAT,
+    SSAO_TEMPORAL_BODY_F16_WGSL, SSAO_TEMPORAL_BODY_WGSL,
 };
 use super::stage::{
     buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
-    sampler_bind, sampler_entry, view_entry,
+    fullscreen_shader_maybe_f16, sampler_bind, sampler_entry, view_entry,
 };
 use super::taa::is_camera_cut;
 use super::{AO_COLOR_FORMAT, EffectComposer, create_2d_attachment};
@@ -131,6 +132,7 @@ pub(super) struct SsaoPipelines {
 
 impl SsaoPipelines {
     pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+        let use_f16 = crate::context::supports_shader_f16(device);
         let mip0_shader = fullscreen_shader(
             device,
             "relic-ssao-depth-mip0-shader",
@@ -143,19 +145,38 @@ impl SsaoPipelines {
             None,
             SSAO_DEPTH_DOWN_BODY_WGSL,
         );
-        let ssao_shader = fullscreen_shader(
+        let ssao_shader = fullscreen_shader_maybe_f16(
             device,
             "relic-ssao-shader",
             Some(multisampled),
-            SSAO_BODY_WGSL,
+            use_f16,
+            if use_f16 {
+                SSAO_BODY_F16_WGSL
+            } else {
+                SSAO_BODY_WGSL
+            },
         );
-        let blur_shader =
-            fullscreen_shader(device, "relic-ssao-blur-shader", None, SSAO_BLUR_BODY_WGSL);
-        let temporal_shader = fullscreen_shader(
+        let blur_shader = fullscreen_shader_maybe_f16(
+            device,
+            "relic-ssao-blur-shader",
+            None,
+            use_f16,
+            if use_f16 {
+                SSAO_BLUR_BODY_F16_WGSL
+            } else {
+                SSAO_BLUR_BODY_WGSL
+            },
+        );
+        let temporal_shader = fullscreen_shader_maybe_f16(
             device,
             "relic-ssao-temporal-shader",
             None,
-            SSAO_TEMPORAL_BODY_WGSL,
+            use_f16,
+            if use_f16 {
+                SSAO_TEMPORAL_BODY_F16_WGSL
+            } else {
+                SSAO_TEMPORAL_BODY_WGSL
+            },
         );
 
         let scene_depth = depth_entry(1, multisampled);

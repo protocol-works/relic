@@ -10,7 +10,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use super::shaders::BLOOM_WGSL;
+use super::shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, BLOOM_WIDE_PREFILTER_F16_WGSL};
 use super::{EffectComposer, MAX_BLOOM_MIPS, create_fullscreen_pipeline};
 
 #[repr(C)]
@@ -96,55 +96,61 @@ pub(super) fn wide_prefilter_steps(skipped: u32) -> u32 {
 /// Specializes the common `n == 2` (`skipped == 1`, 50% and 67% TAA upscaling) case to evaluate
 /// the 13 unique Dual-Kawase taps once instead of 20 redundant taps in a nested loop.
 pub(super) const BLOOM_WIDE_PREFILTER_WGSL: &str = r#"
-fn prefilter_tap(uv: vec2<f32>) -> vec4<f32> {
-    let g = soft_threshold(
-        textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb,
-        u.texel_threshold.z,
-        u.texel_threshold.w,
-    );
-    return vec4<f32>(g, karis_weight(g));
-}
-
 fn karis_mix5(c: vec4<f32>, k0: vec4<f32>, k1: vec4<f32>, k2: vec4<f32>, k3: vec4<f32>) -> vec3<f32> {
-    let wc = c.w * 0.5;
-    let w0 = k0.w * 0.125;
-    let w1 = k1.w * 0.125;
-    let w2 = k2.w * 0.125;
-    let w3 = k3.w * 0.125;
-    let w_sum = max(wc + w0 + w1 + w2 + w3, 1e-5);
-    return max((c.rgb * wc + k0.rgb * w0 + k1.rgb * w1 + k2.rgb * w2 + k3.rgb * w3) / w_sum, vec3<f32>(0.0));
+    let acc = c * 0.5 + (k0 + k1 + k2 + k3) * 0.125;
+    return max(acc.rgb / max(acc.w, 1e-5), vec3<f32>(0.0));
 }
 
-fn prefilter_at(uv: vec2<f32>, dt: vec2<f32>) -> vec3<f32> {
-    let c = prefilter_tap(uv);
-    let k0 = prefilter_tap(uv + vec2<f32>(-dt.x, -dt.y));
-    let k1 = prefilter_tap(uv + vec2<f32>( dt.x, -dt.y));
-    let k2 = prefilter_tap(uv + vec2<f32>(-dt.x,  dt.y));
-    let k3 = prefilter_tap(uv + vec2<f32>( dt.x,  dt.y));
-    return karis_mix5(c, k0, k1, k2, k3);
+fn prefilter_at(uv: vec2<f32>, dt: vec2<f32>, tp: ThresholdParams) -> vec3<f32> {
+    let r_c = textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb;
+    let r_0 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb;
+    let r_1 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb;
+    let r_2 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb;
+    let r_3 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb;
+    return karis_mix5(
+        prefilter_weighted(r_c, tp),
+        prefilter_weighted(r_0, tp),
+        prefilter_weighted(r_1, tp),
+        prefilter_weighted(r_2, tp),
+        prefilter_weighted(r_3, tp),
+    );
 }
 
 @fragment
 fn fs_bloom_prefilter_wide(in: FsOut) -> @location(0) vec4<f32> {
     let dt = u.texel_threshold.xy;
+    let tp = make_threshold_params(u.texel_threshold.z, u.texel_threshold.w);
     let n = max(i32(u.params.z), 1);
     if n == 2 {
         let uv = in.uv;
         let dt2 = dt * 2.0;
-        let a00 = prefilter_tap(uv + vec2<f32>(-dt2.x, -dt2.y));
-        let a10 = prefilter_tap(uv + vec2<f32>(   0.0, -dt2.y));
-        let a20 = prefilter_tap(uv + vec2<f32>( dt2.x, -dt2.y));
-        let a01 = prefilter_tap(uv + vec2<f32>(-dt2.x,    0.0));
-        let a11 = prefilter_tap(uv);
-        let a21 = prefilter_tap(uv + vec2<f32>( dt2.x,    0.0));
-        let a02 = prefilter_tap(uv + vec2<f32>(-dt2.x,  dt2.y));
-        let a12 = prefilter_tap(uv + vec2<f32>(   0.0,  dt2.y));
-        let a22 = prefilter_tap(uv + vec2<f32>( dt2.x,  dt2.y));
+        let r_a00 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x, -dt2.y), 0.0).rgb;
+        let r_a10 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(   0.0, -dt2.y), 0.0).rgb;
+        let r_a20 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x, -dt2.y), 0.0).rgb;
+        let r_a01 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x,    0.0), 0.0).rgb;
+        let r_a11 = textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb;
+        let r_a21 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x,    0.0), 0.0).rgb;
+        let r_a02 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x,  dt2.y), 0.0).rgb;
+        let r_a12 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(   0.0,  dt2.y), 0.0).rgb;
+        let r_a22 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x,  dt2.y), 0.0).rgb;
+        let r_b00 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb;
+        let r_b10 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb;
+        let r_b01 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb;
+        let r_b11 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb;
 
-        let b00 = prefilter_tap(uv + vec2<f32>(-dt.x, -dt.y));
-        let b10 = prefilter_tap(uv + vec2<f32>( dt.x, -dt.y));
-        let b01 = prefilter_tap(uv + vec2<f32>(-dt.x,  dt.y));
-        let b11 = prefilter_tap(uv + vec2<f32>( dt.x,  dt.y));
+        let a00 = prefilter_weighted(r_a00, tp);
+        let a10 = prefilter_weighted(r_a10, tp);
+        let a20 = prefilter_weighted(r_a20, tp);
+        let a01 = prefilter_weighted(r_a01, tp);
+        let a11 = prefilter_weighted(r_a11, tp);
+        let a21 = prefilter_weighted(r_a21, tp);
+        let a02 = prefilter_weighted(r_a02, tp);
+        let a12 = prefilter_weighted(r_a12, tp);
+        let a22 = prefilter_weighted(r_a22, tp);
+        let b00 = prefilter_weighted(r_b00, tp);
+        let b10 = prefilter_weighted(r_b10, tp);
+        let b01 = prefilter_weighted(r_b01, tp);
+        let b11 = prefilter_weighted(r_b11, tp);
 
         let s00 = karis_mix5(b00, a00, a10, a01, a11);
         let s10 = karis_mix5(b10, a10, a20, a11, a21);
@@ -158,7 +164,7 @@ fn fs_bloom_prefilter_wide(in: FsOut) -> @location(0) vec4<f32> {
     var sum = vec3<f32>(0.0);
     for (var y = 0; y < n; y = y + 1) {
         for (var x = 0; x < n; x = x + 1) {
-            sum = sum + prefilter_at(corner + (vec2<f32>(f32(x), f32(y)) + 0.5) * first, dt);
+            sum = sum + prefilter_at(corner + (vec2<f32>(f32(x), f32(y)) + 0.5) * first, dt, tp);
         }
     }
     return vec4<f32>(sum / f32(n * n), 1.0);
@@ -171,11 +177,14 @@ pub(super) fn wide_prefilter_pipeline(
     bgl: &wgpu::BindGroupLayout,
     hdr_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
+    let wgsl = if crate::context::supports_shader_f16(device) {
+        format!("{BLOOM_F16_WGSL}\n{BLOOM_WIDE_PREFILTER_F16_WGSL}")
+    } else {
+        format!("{BLOOM_WGSL}\n{BLOOM_WIDE_PREFILTER_WGSL}")
+    };
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-bloom-wide-prefilter-shader"),
-        source: wgpu::ShaderSource::Wgsl(
-            format!("{BLOOM_WGSL}\n{BLOOM_WIDE_PREFILTER_WGSL}").into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-bloom-wide-prefilter-pl"),

@@ -67,7 +67,7 @@ use relic_physics::{
 use relic_render::{
     BloomConfig, EffectComposer, GpuContext, GpuContextOptions, LightShaftConfig, OffscreenTarget,
     OutlineConfig, PointInstance, PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort,
-    SplatSortMode, SsaoConfig, TaaConfig, TargetFormats,
+    SplatSortMode, SsaoConfig, TaaConfig, TargetFormats, supports_shader_f16,
 };
 #[cfg(feature = "compute")]
 use relic_render::{
@@ -1117,9 +1117,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let upscale_only = std::env::args().any(|arg| arg == "--upscale-only");
     // `--ssr-only` runs just the dedicated SSR benchmark matrix.
     let ssr_only = std::env::args().any(|arg| arg == "--ssr-only");
+    // `--shader-f16` opts into adapter-masked `wgpu::Features::SHADER_F16` (`enable f16;`).
+    let shader_f16 = std::env::args().any(|arg| arg == "--shader-f16");
     let options = GpuContextOptions::new()
         .with_gpu_timings(gpu_timings)
-        .with_hdr_compact(true);
+        .with_hdr_compact(true)
+        .with_shader_f16(shader_f16);
     #[cfg(feature = "compute")]
     let options = options.with_compute(true);
     let gpu_res = GpuContext::headless_with(options);
@@ -1131,8 +1134,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             let info = gpu.adapter.get_info();
             bench_report.set_adapter(&info);
             println!(
-                "Adapter: {} ({:?}, {:?})",
-                info.name, info.backend, info.device_type
+                "Adapter: {} ({:?}, {:?}, shader_f16={})",
+                info.name,
+                info.backend,
+                info.device_type,
+                supports_shader_f16(&gpu.device),
             );
             if upscale_only {
                 upscale::bench_temporal_upscaling(&gpu, timing, &mut bench_report)?;

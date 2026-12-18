@@ -61,6 +61,7 @@ mod taa_stage;
 mod taa_velocity;
 mod taa_watch;
 mod taa_wgsl;
+mod taa_wgsl_f16;
 mod upscale;
 mod vbgi;
 mod warm;
@@ -102,7 +103,7 @@ pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 use bloom::{BloomAttachments, BloomPassUniforms};
 use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
-use shaders::{BLOOM_WGSL, CompositeKey, FXAA_WGSL};
+use shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, CompositeKey, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 use vbgi::{VbgiAttachments, VbgiPipelines};
 
@@ -309,9 +310,14 @@ impl EffectComposer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let bloom_wgsl = if crate::context::supports_shader_f16(device) {
+            BLOOM_F16_WGSL
+        } else {
+            BLOOM_WGSL
+        };
         let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-bloom-shader"),
-            source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(bloom_wgsl.into()),
         });
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-bloom-bgl"),

@@ -12,7 +12,9 @@ use relic::prelude::{
     SceneHost, SpringCamera, TargetFormats, TextureBudget, Vec2, Vec3, ViewportPool, WarmBudget,
     WarmProgress, wgpu,
 };
-use relic::render::{HDR_COMPACT_FEATURES, supports_hdr_compact};
+use relic::render::{
+    HDR_COMPACT_FEATURES, SHADER_F16_FEATURES, supports_hdr_compact, supports_shader_f16,
+};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::{App, Env, Runtime};
 
@@ -161,6 +163,19 @@ impl<S: 'static> RelicConfig<S> {
         }
         if let Some(post) = &mut self.default_post_processing {
             post.hdr_compact = enabled;
+        }
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`) half-precision WGSL `enable f16;` shader execution
+    /// ([`SHADER_F16_FEATURES`]), selecting `f16` post-processing fast paths on adapters that
+    /// support `SHADER_F16` while falling back cleanly to `f32` otherwise.
+    #[must_use]
+    pub fn with_shader_f16(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.features |= SHADER_F16_FEATURES;
+        } else {
+            self.features.remove(SHADER_F16_FEATURES);
         }
         self
     }
@@ -358,6 +373,13 @@ impl<'a> RelicFrame<'a> {
     #[inline]
     pub fn supports_hdr_compact(&self) -> bool {
         supports_hdr_compact(self.device)
+    }
+
+    /// Returns `true` when the active `wgpu::Device` supports half-precision WGSL `enable f16;`
+    /// shader execution ([`SHADER_F16_FEATURES`]).
+    #[inline]
+    pub fn supports_shader_f16(&self) -> bool {
+        supports_shader_f16(self.device)
     }
 
     /// Mutable access to the underlying multi-slot [`ViewportPool`].

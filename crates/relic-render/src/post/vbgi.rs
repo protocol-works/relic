@@ -17,7 +17,8 @@ use relic_core::Camera;
 use super::shaders::{
     FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL, SSAO_DEPTH_PYR_FORMAT,
     VBGI_DEPTH_DOWN_BODY_WGSL, VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORM_HALF_FORMAT,
-    VBGI_NORMALS_BODY_WGSL, vbgi_blur_wgsl, vbgi_mip1_gi_wgsl, vbgi_raymarch_wgsl,
+    VBGI_NORMALS_BODY_WGSL, vbgi_blur_f16_wgsl, vbgi_blur_wgsl, vbgi_mip1_gi_f16_wgsl,
+    vbgi_mip1_gi_wgsl, vbgi_raymarch_f16_wgsl, vbgi_raymarch_wgsl, vbgi_temporal_f16_wgsl,
     vbgi_temporal_wgsl,
 };
 use super::stage::{
@@ -117,12 +118,34 @@ impl VbgiPipelines {
         } else {
             SSAO_DEPTH_1X_DECL
         };
+        let use_f16 = crate::context::supports_shader_f16(device);
+        let f16_prefix = if use_f16 { "enable f16;\n" } else { "" };
         let normals_src = format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{VBGI_NORMALS_BODY_WGSL}");
-        let mip1_gi_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_mip1_gi_wgsl());
+        let mip1_gi_body = if use_f16 {
+            vbgi_mip1_gi_f16_wgsl()
+        } else {
+            vbgi_mip1_gi_wgsl()
+        };
+        let raymarch_body = if use_f16 {
+            vbgi_raymarch_f16_wgsl()
+        } else {
+            vbgi_raymarch_wgsl()
+        };
+        let blur_body = if use_f16 {
+            vbgi_blur_f16_wgsl()
+        } else {
+            vbgi_blur_wgsl()
+        };
+        let temporal_body = if use_f16 {
+            vbgi_temporal_f16_wgsl()
+        } else {
+            vbgi_temporal_wgsl()
+        };
+        let mip1_gi_src = format!("{f16_prefix}{FULLSCREEN_VS_WGSL}\n{mip1_gi_body}");
         let depth_down_src = format!("{FULLSCREEN_VS_WGSL}\n{VBGI_DEPTH_DOWN_BODY_WGSL}");
-        let raymarch_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_raymarch_wgsl());
-        let blur_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_blur_wgsl());
-        let temporal_src = format!("{FULLSCREEN_VS_WGSL}\n{}", vbgi_temporal_wgsl());
+        let raymarch_src = format!("{f16_prefix}{FULLSCREEN_VS_WGSL}\n{raymarch_body}");
+        let blur_src = format!("{f16_prefix}{FULLSCREEN_VS_WGSL}\n{blur_body}");
+        let temporal_src = format!("{f16_prefix}{FULLSCREEN_VS_WGSL}\n{temporal_body}");
 
         let normals_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-vbgi-normals-shader"),
