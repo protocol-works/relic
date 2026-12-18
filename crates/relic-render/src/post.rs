@@ -70,10 +70,6 @@ pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use cinematic::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 #[cfg(feature = "volumetric-clouds")]
 pub use clouds::VolumetricCloudSources;
-#[cfg(feature = "volumetric-clouds")]
-pub use relic_core::{
-    MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
-};
 pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
@@ -85,6 +81,10 @@ pub use froxel::{
     MAX_FROXEL_LIGHTS,
 };
 pub use outline_mask::OutlineMaskPipeline;
+#[cfg(feature = "volumetric-clouds")]
+pub use relic_core::{
+    MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
+};
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
     MAX_LIGHT_SHAFT_STEPS,

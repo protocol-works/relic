@@ -221,18 +221,16 @@ impl SkyClouds {
         scene.add(
             Mesh::new(TorusGeometry::new(0.42, 0.028, 12, 32), bronze)
                 .with_name("ArmillaryOuter")
-                .with_transform(
-                    Transform::from_xyz(dial_x, 1.52, dial_z)
-                        .with_rotation(Quat::from_euler(relic_core::glam::EulerRot::YXZ, 0.4, 0.35, 0.0)),
-                ),
+                .with_transform(Transform::from_xyz(dial_x, 1.52, dial_z).with_rotation(
+                    Quat::from_euler(relic_core::glam::EulerRot::YXZ, 0.4, 0.35, 0.0),
+                )),
         );
         scene.add(
             Mesh::new(TorusGeometry::new(0.34, 0.024, 12, 28), bronze)
                 .with_name("ArmillaryInner")
-                .with_transform(
-                    Transform::from_xyz(dial_x, 1.52, dial_z)
-                        .with_rotation(Quat::from_euler(relic_core::glam::EulerRot::YXZ, -0.7, 1.15, 0.2)),
-                ),
+                .with_transform(Transform::from_xyz(dial_x, 1.52, dial_z).with_rotation(
+                    Quat::from_euler(relic_core::glam::EulerRot::YXZ, -0.7, 1.15, 0.2),
+                )),
         );
         scene.add(
             Mesh::new(SphereGeometry::new(0.07, 16), bronze)

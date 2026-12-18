@@ -409,11 +409,6 @@ pub mod prelude {
     };
     #[cfg(feature = "postfx-cinematic")]
     pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
-    #[cfg(feature = "volumetric-clouds")]
-    pub use relic_render::{
-        MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
-        VolumetricCloudSources,
-    };
     #[cfg(feature = "compute")]
     pub use relic_render::{
         ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
@@ -433,6 +428,11 @@ pub mod prelude {
     };
     #[cfg(feature = "vat")]
     pub use relic_render::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+    #[cfg(feature = "volumetric-clouds")]
+    pub use relic_render::{
+        MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
+        VolumetricCloudSources,
+    };
     #[cfg(feature = "splats")]
     pub use relic_render::{
         SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,

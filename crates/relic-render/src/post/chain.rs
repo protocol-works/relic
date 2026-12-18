@@ -507,9 +507,7 @@ impl EffectComposer {
             stage.release();
         }
         #[cfg(feature = "volumetric-clouds")]
-        if !clouds_active
-            && let Some(stage) = &mut self.lazy.clouds
-        {
+        if !clouds_active && let Some(stage) = &mut self.lazy.clouds {
             chain_freed |= stage.has_attachments();
             stage.release();
         }

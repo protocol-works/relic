@@ -201,7 +201,11 @@ impl CloudStage {
 
     /// Allocates half-res ping-pong history + full-res composite targets and bind groups,
     /// returning the stage's output HDR color view.
-    pub(super) fn prepare(&mut self, cx: &StageCx<'_>, color: &wgpu::TextureView) -> wgpu::TextureView {
+    pub(super) fn prepare(
+        &mut self,
+        cx: &StageCx<'_>,
+        color: &wgpu::TextureView,
+    ) -> wgpu::TextureView {
         if self
             .pipelines
             .as_ref()
@@ -214,9 +218,8 @@ impl CloudStage {
         let (qw, qh) = (hw.div_ceil(4), hh.div_ceil(4));
         let hdr_format = cx.hdr_format;
         let targets = self.targets.get_or_insert_with(|| {
-            let half = |label| {
-                Attachment::new(cx.device, label, hw, hh, wgpu::TextureFormat::Rgba16Float)
-            };
+            let half =
+                |label| Attachment::new(cx.device, label, hw, hh, wgpu::TextureFormat::Rgba16Float);
             self.history_valid = false;
             self.history_idx = 0;
             CloudTargets {
@@ -326,7 +329,10 @@ impl CloudStage {
             curr_vp
         };
 
-        let (hw, hh) = (targets.history[0].width as f32, targets.history[0].height as f32);
+        let (hw, hh) = (
+            targets.history[0].width as f32,
+            targets.history[0].height as f32,
+        );
         let (qw, qh) = (targets.quarter.width as f32, targets.quarter.height as f32);
         let wind_vel = cfg.wind_direction * cfg.wind_speed;
         let uniforms = CloudUniforms {
@@ -364,7 +370,12 @@ impl CloudStage {
                 sources.sky_horizon[2],
                 cfg.density,
             ],
-            shell_wind: [cfg.altitude_bottom, cfg.altitude_top, wind_vel.x, wind_vel.y],
+            shell_wind: [
+                cfg.altitude_bottom,
+                cfg.altitude_top,
+                wind_vel.x,
+                wind_vel.y,
+            ],
             temporal: [
                 self.frame_index as f32,
                 if history_valid { 1.0 } else { 0.0 },
@@ -472,7 +483,8 @@ impl CloudStage {
         let comp_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_COMPOSITE_WGSL}");
         let march_shader = fullscreen_shader(device, "relic-clouds-march", Some(msaa), &march_src);
         let reproj_shader = fullscreen_shader(device, "relic-clouds-reproject", None, &reproj_src);
-        let comp_shader = fullscreen_shader(device, "relic-clouds-composite", Some(msaa), &comp_src);
+        let comp_shader =
+            fullscreen_shader(device, "relic-clouds-composite", Some(msaa), &comp_src);
 
         CloudPipelines {
             msaa,
@@ -548,8 +560,10 @@ mod tests {
             )
             .with_xyz(0.0, -2.0, -4.0),
         );
-        let camera = PerspectiveCamera::new(0.75, w as f32 / h as f32, 0.1, 200.0)
-            .look_at(glam::Vec3::new(0.0, 1.0, 4.0), glam::Vec3::new(0.0, 3.0, -10.0));
+        let camera = PerspectiveCamera::new(0.75, w as f32 / h as f32, 0.1, 200.0).look_at(
+            glam::Vec3::new(0.0, 1.0, 4.0),
+            glam::Vec3::new(0.0, 3.0, -10.0),
+        );
 
         // 1) Disabled: zero pipelines compiled and zero attachments allocated.
         renderer.render_with_composer(
@@ -616,9 +630,9 @@ mod tests {
 
     #[test]
     fn clouds_temporal_1440p_gpu_timing() {
-        let Ok(gpu) = GpuContext::headless_with(
-            crate::GpuContextOptions::default().with_gpu_timings(true),
-        ) else {
+        let Ok(gpu) =
+            GpuContext::headless_with(crate::GpuContextOptions::default().with_gpu_timings(true))
+        else {
             return;
         };
         if !crate::supports_gpu_timings(&gpu.device) {
@@ -649,8 +663,10 @@ mod tests {
             )
             .with_xyz(0.0, -2.5, -4.0),
         );
-        let camera = PerspectiveCamera::new(0.72, w as f32 / h as f32, 0.1, 200.0)
-            .look_at(glam::Vec3::new(0.0, 1.5, 5.0), glam::Vec3::new(0.0, 3.0, -6.0));
+        let camera = PerspectiveCamera::new(0.72, w as f32 / h as f32, 0.1, 200.0).look_at(
+            glam::Vec3::new(0.0, 1.5, 5.0),
+            glam::Vec3::new(0.0, 3.0, -6.0),
+        );
 
         // Warm up 20 frames so the 4x4 Bayer temporal checkerboard is in steady state.
         for i in 0..20 {

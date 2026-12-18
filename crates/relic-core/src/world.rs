@@ -9,6 +9,8 @@ use glam::{Mat4, Vec3, Vec4};
 use crate::area_light::RectAreaLight;
 use crate::atmosphere::AtmosphereConfig;
 use crate::camera::{Camera, Projection, Ray};
+#[cfg(feature = "volumetric-clouds")]
+use crate::clouds::VolumetricCloudConfig;
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvironmentConfig;
 use crate::irradiance_volume::IrradianceVolume;
@@ -24,8 +26,6 @@ use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
 #[cfg(feature = "foliage-wind")]
 use crate::wind::WindConfig;
-#[cfg(feature = "volumetric-clouds")]
-use crate::clouds::VolumetricCloudConfig;
 
 /// Handle to a transform group node in a [`Scene`] (alias for [`NodeId`]).
 pub type Group = NodeId;
