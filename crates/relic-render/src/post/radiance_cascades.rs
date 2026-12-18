@@ -74,7 +74,6 @@ mod compute_impl {
 
     use super::{BASE_ANGULAR_DIM, MAX_RC_PYRAMID_MIPS, aligned_base_probe_grid, cascade_interval};
     use crate::context::uniform_entry;
-    use crate::post::HDR_COLOR_FORMAT;
     use crate::post::config::{MAX_RADIANCE_CASCADES, RadianceCascadesConfig};
     use crate::post::shaders::{
         RC_PYRAMID_DOWN_WGSL, rc_cascade_trace_wgsl, rc_coarse_bounce_wgsl, rc_composite_body_wgsl,
@@ -148,6 +147,7 @@ mod compute_impl {
     #[derive(Debug)]
     struct RcPipelines {
         msaa: bool,
+        hdr_format: wgpu::TextureFormat,
         mip0_bgl: wgpu::BindGroupLayout,
         mip0: wgpu::ComputePipeline,
         down_bgl: wgpu::BindGroupLayout,
@@ -259,9 +259,18 @@ mod compute_impl {
             }
         }
 
-        pub(crate) fn ensure_pipelines(&mut self, device: &wgpu::Device, msaa: bool) {
-            if self.pipelines.as_ref().is_none_or(|p| p.msaa != msaa) {
-                self.pipelines = Some(Self::build_pipelines(device, msaa));
+        pub(crate) fn ensure_pipelines(
+            &mut self,
+            device: &wgpu::Device,
+            msaa: bool,
+            hdr_format: wgpu::TextureFormat,
+        ) {
+            if self
+                .pipelines
+                .as_ref()
+                .is_none_or(|p| p.msaa != msaa || p.hdr_format != hdr_format)
+            {
+                self.pipelines = Some(Self::build_pipelines(device, msaa, hdr_format));
                 self.bind_groups = None;
             }
         }
@@ -275,7 +284,7 @@ mod compute_impl {
             color: &wgpu::TextureView,
             cfg: &RadianceCascadesConfig,
         ) -> wgpu::TextureView {
-            self.ensure_pipelines(cx.device, cx.msaa);
+            self.ensure_pipelines(cx.device, cx.msaa, cx.hdr_format);
 
             let half_w = cx.width.div_ceil(2).max(1);
             let half_h = cx.height.div_ceil(2).max(1);
@@ -298,17 +307,17 @@ mod compute_impl {
                 self.probes = Some(Self::build_probe_buffers(cx.device, key));
                 self.bind_groups = None;
             }
-            if self
-                .out
-                .as_ref()
-                .is_none_or(|o| o.width != cx.width.max(1) || o.height != cx.height.max(1))
-            {
+            if self.out.as_ref().is_none_or(|o| {
+                o.width != cx.width.max(1)
+                    || o.height != cx.height.max(1)
+                    || o.format != cx.hdr_format
+            }) {
                 self.out = Some(Attachment::new(
                     cx.device,
                     "relic-rc-color",
                     cx.width,
                     cx.height,
-                    HDR_COLOR_FORMAT,
+                    cx.hdr_format,
                 ));
                 self.bind_groups = None;
             }
@@ -765,7 +774,11 @@ mod compute_impl {
             }
         }
 
-        fn build_pipelines(device: &wgpu::Device, msaa: bool) -> RcPipelines {
+        fn build_pipelines(
+            device: &wgpu::Device,
+            msaa: bool,
+            hdr_format: wgpu::TextureFormat,
+        ) -> RcPipelines {
             let mip0_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("relic-rc-mip0-bgl"),
                 entries: &[
@@ -905,11 +918,12 @@ mod compute_impl {
                 &composite_bgl,
                 &composite_shader,
                 "fs_rc_composite",
-                HDR_COLOR_FORMAT,
+                hdr_format,
             );
 
             RcPipelines {
                 msaa,
+                hdr_format,
                 mip0_bgl,
                 mip0,
                 down_bgl,

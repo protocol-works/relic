@@ -291,8 +291,13 @@ impl EffectComposer {
         config: PostProcessConfig,
     ) -> Self {
         let samples = sanitize_samples(samples);
+        let hdr_format = if config.hdr_compact {
+            TargetFormats::hdr_compact(device.features(), samples).color
+        } else {
+            HDR_COLOR_FORMAT
+        };
         let hdr_formats = TargetFormats {
-            color: HDR_COLOR_FORMAT,
+            color: hdr_format,
             depth: DEPTH_FORMAT,
             samples,
         };
@@ -342,7 +347,7 @@ impl EffectComposer {
             &bloom_pl,
             &bloom_shader,
             "fs_bloom_prefilter",
-            HDR_COLOR_FORMAT,
+            hdr_format,
             None,
         );
         let bloom_downsample_pipeline = create_fullscreen_pipeline(
@@ -351,7 +356,7 @@ impl EffectComposer {
             &bloom_pl,
             &bloom_shader,
             "fs_bloom_downsample",
-            HDR_COLOR_FORMAT,
+            hdr_format,
             None,
         );
         let additive_blend = wgpu::BlendState {
@@ -372,7 +377,7 @@ impl EffectComposer {
             &bloom_pl,
             &bloom_shader,
             "fs_bloom_upsample",
-            HDR_COLOR_FORMAT,
+            hdr_format,
             Some(additive_blend),
         );
 
@@ -473,7 +478,7 @@ impl EffectComposer {
         let (dummy_ao_tex, dummy_ao_view) =
             create_2d_attachment(device, "relic-post-dummy-ao", 1, 1, AO_COLOR_FORMAT);
         let (dummy_bloom_tex, dummy_bloom_view) =
-            create_2d_attachment(device, "relic-post-dummy-bloom", 1, 1, HDR_COLOR_FORMAT);
+            create_2d_attachment(device, "relic-post-dummy-bloom", 1, 1, hdr_format);
         let hdr_depth = hdr_target.depth_view().unwrap_or_else(|| unreachable!());
         let composite_bg = Self::build_composite_bg(
             device,
@@ -591,14 +596,15 @@ impl EffectComposer {
         }
         let scene = (self.hdr_target.width(), self.hdr_target.height());
         let (levels, skipped) = bloom::bloom_levels(self.scene_color_size(), scene);
+        let hdr_format = self.hdr_format();
         if skipped > 0 {
             self.bloom_wide_prefilter_pipeline
-                .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl));
+                .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format));
         }
         let mut bloom_mips = Vec::with_capacity(levels.len());
         for (level, (mw, mh)) in levels.into_iter().enumerate() {
             let label = format!("relic-bloom-mip-{level}");
-            let (tex, view) = create_2d_attachment(device, &label, mw, mh, HDR_COLOR_FORMAT);
+            let (tex, view) = create_2d_attachment(device, &label, mw, mh, hdr_format);
             bloom_mips.push(BloomMip {
                 width: mw,
                 height: mh,
@@ -846,11 +852,18 @@ impl EffectComposer {
         &self.hdr_target
     }
 
-    /// [`TargetFormats`] (`Rgba16Float`, `Depth32Float`, `samples`) that 3D passes must be
-    /// compiled against when drawing into [`Self::hdr_target`].
+    /// [`TargetFormats`] (`Rgba16Float` or opt-in `Rg11b10Ufloat`, `Depth32Float`, `samples`) that
+    /// 3D passes must be compiled against when drawing into [`Self::hdr_target`].
     #[inline]
     pub fn hdr_formats(&self) -> TargetFormats {
         self.hdr_target.formats()
+    }
+
+    /// Active HDR color texture format (`Rg11b10Ufloat` when [`PostProcessConfig::hdr_compact`] is
+    /// enabled on a supported device, or `Rgba16Float` otherwise).
+    #[inline]
+    pub fn hdr_format(&self) -> wgpu::TextureFormat {
+        self.hdr_target.formats().color
     }
 
     /// Active [`PostProcessConfig`].

@@ -118,6 +118,9 @@ pub struct WaterSurface {
     /// Distance the clip plane of the planar reflection is pushed below the surface, hiding
     /// seams where geometry meets the water.
     pub clip_bias: f32,
+    /// Optional maximum distance from the mirrored camera beyond which meshes are culled from the
+    /// planar reflection pass (`None` = unlimited, default `None`).
+    pub max_draw_distance: Option<f32>,
 }
 
 impl Default for WaterSurface {
@@ -147,6 +150,7 @@ impl WaterSurface {
             planar_reflection: false,
             resolution_scale: 0.5,
             clip_bias: 0.003,
+            max_draw_distance: None,
         }
     }
 
@@ -253,6 +257,15 @@ impl WaterSurface {
     #[must_use]
     pub fn with_clip_bias(mut self, clip_bias: f32) -> Self {
         self.clip_bias = clip_bias;
+        self
+    }
+
+    /// Limits the planar reflection pass to geometry whose bounding box lies within `distance`
+    /// world units of the mirrored camera, culling distant detail to cut reflection draw and
+    /// triangle counts. Non-positive or non-finite values disable distance culling (`None`).
+    #[must_use]
+    pub fn with_max_draw_distance(mut self, distance: f32) -> Self {
+        self.max_draw_distance = (distance.is_finite() && distance > 0.0).then_some(distance);
         self
     }
 }

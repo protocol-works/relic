@@ -21,6 +21,7 @@ use super::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
 #[derive(Debug)]
 pub struct EmbeddedViewport {
     formats: TargetFormats,
+    hdr_compact_supported: bool,
     renderer: Renderer,
     blit: BlitPass,
     post_config: Option<PostProcessConfig>,
@@ -51,9 +52,15 @@ impl EmbeddedViewport {
         formats: TargetFormats,
         post_config: Option<PostProcessConfig>,
     ) -> Self {
-        let initial_scene_formats = if post_config.is_some() {
+        let hdr_compact_supported = crate::supports_hdr_compact(device);
+        let initial_scene_formats = if let Some(cfg) = post_config.filter(|c| !c.is_noop()) {
+            let color = if cfg.hdr_compact && hdr_compact_supported {
+                wgpu::TextureFormat::Rg11b10Ufloat
+            } else {
+                wgpu::TextureFormat::Rgba16Float
+            };
             TargetFormats {
-                color: wgpu::TextureFormat::Rgba16Float,
+                color,
                 depth: DEPTH_FORMAT,
                 samples: formats.samples.clamp(1, 4),
             }
@@ -62,6 +69,7 @@ impl EmbeddedViewport {
         };
         Self {
             formats,
+            hdr_compact_supported,
             renderer: Renderer::new(device, initial_scene_formats),
             blit: BlitPass::new(device),
             post_config,
@@ -69,6 +77,11 @@ impl EmbeddedViewport {
             surface: None,
             render_scale: 1.0,
         }
+    }
+
+    #[inline]
+    fn active_post_config(&self) -> Option<PostProcessConfig> {
+        self.post_config.filter(|cfg| !cfg.is_noop())
     }
 
     /// Offscreen [`TargetFormats`] used by this viewport.
@@ -83,9 +96,14 @@ impl EmbeddedViewport {
     /// `GpuSpringCloth`) drawn via [`Self::encode_frame_with_custom_draws`].
     #[inline]
     pub fn active_scene_formats(&self) -> TargetFormats {
-        if self.post_config.is_some() {
+        if let Some(cfg) = self.active_post_config() {
+            let color = if cfg.hdr_compact && self.hdr_compact_supported {
+                wgpu::TextureFormat::Rg11b10Ufloat
+            } else {
+                wgpu::TextureFormat::Rgba16Float
+            };
             TargetFormats {
-                color: wgpu::TextureFormat::Rgba16Float,
+                color,
                 depth: DEPTH_FORMAT,
                 samples: self.formats.samples.clamp(1, 4),
             }
@@ -132,14 +150,21 @@ impl EmbeddedViewport {
     /// ACES/AgX/Reinhard Tone Mapping, Exposure, and FXAA) on this viewport.
     pub fn set_post_processing(&mut self, config: Option<PostProcessConfig>) {
         self.post_config = config;
-        match config {
+        match self.active_post_config() {
             Some(cfg) => {
                 if let Some(comp) = &mut self.composer {
-                    comp.set_config(cfg);
+                    let want_compact = cfg.hdr_compact && self.hdr_compact_supported;
+                    let is_compact = comp.hdr_format() == wgpu::TextureFormat::Rg11b10Ufloat;
+                    if want_compact != is_compact {
+                        self.composer = None;
+                    } else {
+                        comp.set_config(cfg);
+                    }
                 }
             }
             None => {
-                // Release unused HDR MSAA/SSAO/Bloom targets immediately when PostFX is disabled.
+                // Release unused HDR MSAA/SSAO/Bloom targets immediately when PostFX is disabled
+                // or is a no-op (all stages off, ToneMapping::None, exposure 1.0).
                 self.composer = None;
             }
         }
@@ -188,7 +213,7 @@ impl EmbeddedViewport {
         budget: WarmBudget,
     ) -> WarmProgress {
         let mut progress = self.renderer.warm_scene(device, queue, scene, budget);
-        if let Some(cfg) = self.post_config {
+        if let Some(cfg) = self.active_post_config() {
             let remaining_budget = budget
                 .max_pipelines
                 .saturating_sub(progress.compiled_pipelines);
@@ -264,7 +289,7 @@ impl EmbeddedViewport {
         height: u32,
     ) -> &OffscreenTarget {
         let (w, h) = (width.max(1), height.max(1));
-        let color_only = self.post_config.is_some();
+        let color_only = self.active_post_config().is_some();
         match &mut self.surface {
             Some((target, source)) => {
                 let reallocated = if color_only {
@@ -370,7 +395,7 @@ impl EmbeddedViewport {
         let Some((target, _)) = &self.surface else {
             return;
         };
-        if let Some(cfg) = self.post_config {
+        if let Some(cfg) = self.active_post_config() {
             let composer = prepared_composer(
                 &mut self.composer,
                 device,

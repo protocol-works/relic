@@ -99,6 +99,7 @@ impl EffectComposer {
     ) -> bool {
         let input = (self.hdr_target.width(), self.hdr_target.height());
         let output = self.taa_output_size();
+        let hdr_format = self.hdr_format();
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return false;
         };
@@ -107,7 +108,7 @@ impl EffectComposer {
         if !objects_moved {
             return false;
         }
-        stage.ensure_targets(device, input, output);
+        stage.ensure_targets(device, input, output, hdr_format);
         let unjittered = camera.with_jitter(Vec2::ZERO).view_proj();
         let prev = stage.prev_camera.map_or(unjittered, |c| c.view_proj());
         stage
@@ -133,10 +134,11 @@ impl EffectComposer {
     pub(crate) fn prepare_taa_reactive_mask(&mut self, device: &wgpu::Device) -> bool {
         let input = (self.hdr_target.width(), self.hdr_target.height());
         let output = self.taa_output_size();
+        let hdr_format = self.hdr_format();
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return false;
         };
-        stage.ensure_targets(device, input, output);
+        stage.ensure_targets(device, input, output, hdr_format);
         true
     }
 

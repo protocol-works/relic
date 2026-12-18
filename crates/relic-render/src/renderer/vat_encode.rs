@@ -362,6 +362,7 @@ impl Renderer {
     ) {
         let view_depth = |p: glam::Vec3| (p - eye).dot(forward);
         let mirror_pass = self.offscreen.is_mirror_pass();
+        let max_draw_distance = self.offscreen.max_draw_distance();
 
         for entry in scene.vat_meshes() {
             if (mirror_pass && !entry.reflect_in_mirrors)
@@ -375,6 +376,15 @@ impl Renderer {
                 .unwrap_or(Mat4::IDENTITY);
             let local_bounds = entry.local_bounds();
             let world_aabb = Some(transform_aabb(local_bounds, world));
+            if !super::offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world.w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
 

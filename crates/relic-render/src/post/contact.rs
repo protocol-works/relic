@@ -7,7 +7,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-use super::HDR_COLOR_FORMAT;
 use super::config::SsaoConfig;
 use super::shaders::{MULTI_BOUNCE_AO_WGSL, VBGI_RECEIVER_WGSL};
 use super::stage::{
@@ -136,6 +135,7 @@ pub(super) struct OcclusionUniforms {
 #[derive(Debug)]
 struct OcclusionPipeline {
     msaa: bool,
+    hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
 }
@@ -167,8 +167,12 @@ impl OcclusionStage {
         ao: &wgpu::TextureView,
         ao_norm: &wgpu::TextureView,
     ) -> wgpu::TextureView {
-        if self.pipeline.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
-            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa));
+        if self
+            .pipeline
+            .as_ref()
+            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
+        {
+            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa, cx.hdr_format));
             self.bind_group = None;
         }
         if cx.rebuild {
@@ -180,7 +184,7 @@ impl OcclusionStage {
                 "relic-occlusion-color",
                 cx.width,
                 cx.height,
-                HDR_COLOR_FORMAT,
+                cx.hdr_format,
             )
         });
         if self.bind_group.is_none()
@@ -304,7 +308,11 @@ impl OcclusionStage {
         self.out.as_ref().map_or(0, Attachment::bytes)
     }
 
-    fn build_pipeline(device: &wgpu::Device, msaa: bool) -> OcclusionPipeline {
+    fn build_pipeline(
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+    ) -> OcclusionPipeline {
         let body = format!("{MULTI_BOUNCE_AO_WGSL}\n{VBGI_RECEIVER_WGSL}\n{OCCLUSION_BODY_WGSL}");
         let shader = fullscreen_shader(device, "relic-occlusion-shader", Some(msaa), &body);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -324,10 +332,11 @@ impl OcclusionStage {
             &bgl,
             &shader,
             "fs_occlusion",
-            HDR_COLOR_FORMAT,
+            hdr_format,
         );
         OcclusionPipeline {
             msaa,
+            hdr_format,
             bgl,
             pipeline,
         }

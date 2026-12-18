@@ -1091,7 +1091,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let gpu_timings = std::env::args().any(|arg| arg == "--gpu-timings");
     // `--upscale-only` runs just the temporal upscaling rows of benchmark 2.
     let upscale_only = std::env::args().any(|arg| arg == "--upscale-only");
-    let options = GpuContextOptions::new().with_gpu_timings(gpu_timings);
+    let options = GpuContextOptions::new()
+        .with_gpu_timings(gpu_timings)
+        .with_hdr_compact(true);
     #[cfg(feature = "compute")]
     let options = options.with_compute(true);
     let gpu_res = GpuContext::headless_with(options);

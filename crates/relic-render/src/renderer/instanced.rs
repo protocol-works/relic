@@ -471,6 +471,7 @@ impl Renderer {
         let mut culled_ranges = std::mem::take(&mut self.instanced.culled_ranges);
 
         let mirror_pass = self.offscreen.is_mirror_pass();
+        let max_draw_distance = self.offscreen.max_draw_distance();
         let main_view = self.offscreen.pass.is_none();
         for part in parts(scene) {
             if mirror_pass && !part.reflect_in_mirrors {
@@ -518,6 +519,16 @@ impl Renderer {
                 let _ = part_gpu_cull;
                 self.sync_instanced(device, queue, &part, world, frame)
             };
+
+            if !super::offscreen::within_draw_distance(
+                camera.eye,
+                world_aabb,
+                world.w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
 
             let index = mesh.index;
 

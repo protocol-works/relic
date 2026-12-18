@@ -12,7 +12,7 @@
 //! and brightness; only its tightest glow softens.
 
 use super::shaders::BLOOM_WGSL;
-use super::{HDR_COLOR_FORMAT, MAX_BLOOM_MIPS, create_fullscreen_pipeline};
+use super::{MAX_BLOOM_MIPS, create_fullscreen_pipeline};
 
 /// The levels of the bloom pyramid over a `source`-sized image whose scene rendered at
 /// `scene` size: each half the size of the one before, from half the source size down to
@@ -113,6 +113,7 @@ fn fs_bloom_prefilter_wide(in: FsOut) -> @location(0) vec4<f32> {
 pub(super) fn wide_prefilter_pipeline(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
+    hdr_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-bloom-wide-prefilter-shader"),
@@ -131,7 +132,7 @@ pub(super) fn wide_prefilter_pipeline(
         &layout,
         &shader,
         "fs_bloom_prefilter_wide",
-        HDR_COLOR_FORMAT,
+        hdr_format,
         None,
     )
 }

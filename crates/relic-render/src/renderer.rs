@@ -583,6 +583,7 @@ impl Renderer {
 
         let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
         let mirror_pass = self.offscreen.is_mirror_pass();
+        let max_draw_distance = self.offscreen.max_draw_distance();
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         for (entry_index, entry) in scene.meshes().iter().enumerate() {
@@ -610,6 +611,15 @@ impl Renderer {
             let plain = entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
             let key = self.probed_key(entry.node, probe, key, plain);
             let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
+            if !offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world.w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
 
@@ -788,6 +798,15 @@ impl Renderer {
                 continue;
             }
             let world_aabb = entry.world_aabb(worlds);
+            if !offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world_of(entry.node).w_axis.truncate(),
+                max_draw_distance,
+            ) {
+                self.stats.culled_meshes += 1;
+                continue;
+            }
             let in_camera = !entry.frustum_culled
                 || world_aabb.is_none_or(|b| camera_frustum.intersects_aabb(&b));
 

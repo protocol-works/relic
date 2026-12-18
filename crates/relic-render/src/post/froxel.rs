@@ -154,7 +154,6 @@ mod compute_impl {
     };
     use crate::context::{DEPTH_FORMAT, uniform_entry};
     use crate::mesh::GpuLight;
-    use crate::post::HDR_COLOR_FORMAT;
     use crate::post::config::FroxelFogConfig;
     use crate::post::shaders::{
         FROXEL_ACCUMULATE_WGSL, FROXEL_COMMON_WGSL, FROXEL_COMPOSITE_WGSL, FROXEL_INJECT_WGSL,
@@ -209,6 +208,7 @@ mod compute_impl {
     #[derive(Debug)]
     struct FroxelPipelines {
         msaa: bool,
+        hdr_format: wgpu::TextureFormat,
         inject_bgl: wgpu::BindGroupLayout,
         inject: wgpu::ComputePipeline,
         accumulate_bgl: wgpu::BindGroupLayout,
@@ -311,8 +311,12 @@ mod compute_impl {
             color: &wgpu::TextureView,
             sources: Option<&FroxelFogSources>,
         ) -> wgpu::TextureView {
-            if self.pipelines.as_ref().is_none_or(|p| p.msaa != cx.msaa) {
-                self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa));
+            if self
+                .pipelines
+                .as_ref()
+                .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
+            {
+                self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa, cx.hdr_format));
                 self.bind_groups = None;
             }
             let src_atlas = sources.map(|s| &s.atlas);
@@ -338,7 +342,7 @@ mod compute_impl {
                         "relic-froxel-color",
                         cx.width,
                         cx.height,
-                        HDR_COLOR_FORMAT,
+                        cx.hdr_format,
                     ),
                 }
             });
@@ -553,7 +557,11 @@ mod compute_impl {
             })
         }
 
-        fn build_pipelines(device: &wgpu::Device, msaa: bool) -> FroxelPipelines {
+        fn build_pipelines(
+            device: &wgpu::Device,
+            msaa: bool,
+            hdr_format: wgpu::TextureFormat,
+        ) -> FroxelPipelines {
             let inject_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("relic-froxel-inject-bgl"),
                 entries: &[
@@ -700,11 +708,12 @@ mod compute_impl {
                 &composite_bgl,
                 &composite_shader,
                 "fs_froxel_composite",
-                HDR_COLOR_FORMAT,
+                hdr_format,
             );
 
             FroxelPipelines {
                 msaa,
+                hdr_format,
                 inject_bgl,
                 inject,
                 accumulate_bgl,

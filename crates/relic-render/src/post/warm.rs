@@ -166,9 +166,10 @@ impl EffectComposer {
             && self.bloom_wide_prefilter_pipeline.get().is_none()
         {
             if compiled < max_pipelines {
-                let _ = self
-                    .bloom_wide_prefilter_pipeline
-                    .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl));
+                let hdr_format = self.hdr_format();
+                let _ = self.bloom_wide_prefilter_pipeline.get_or_init(|| {
+                    bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format)
+                });
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -226,10 +227,11 @@ impl EffectComposer {
                 .is_some_and(|s| s.has_pipelines_for(multisampled))
         {
             if compiled < max_pipelines {
+                let hdr_format = self.hdr_format();
                 self.lazy
                     .radiance_cascades
                     .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
-                    .ensure_pipelines(device, multisampled);
+                    .ensure_pipelines(device, multisampled, hdr_format);
                 compiled += 1;
             } else {
                 remaining += 1;

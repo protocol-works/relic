@@ -486,6 +486,10 @@ pub struct PostProcessConfig {
     /// default = completely off, zero cost and zero allocations; executes on compute-capable
     /// devices when compiled with `--features compute`, and is a graceful no-op otherwise).
     pub radiance_cascades: Option<RadianceCascadesConfig>,
+    /// Opt-in 32-bit packed `Rg11b10Ufloat` HDR color/bloom/post-FX format (default `false` =
+    /// `Rgba16Float`). Falls back gracefully to `Rgba16Float` when the device does not enable
+    /// [`crate::HDR_COMPACT_FEATURES`].
+    pub hdr_compact: bool,
 }
 
 impl Default for PostProcessConfig {
@@ -534,6 +538,7 @@ impl PostProcessConfig {
             vignette: VignetteConfig::disabled(),
             froxel_fog: None,
             radiance_cascades: None,
+            hdr_compact: false,
         }
     }
 
@@ -729,6 +734,40 @@ impl PostProcessConfig {
     pub const fn without_radiance_cascades(mut self) -> Self {
         self.radiance_cascades = None;
         self
+    }
+
+    /// Requests 32-bit packed `Rg11b10Ufloat` HDR attachments (halving HDR color/bloom/stage
+    /// bandwidth on devices created with [`crate::GpuContextOptions::with_hdr_compact`], falling
+    /// back gracefully to `Rgba16Float` otherwise).
+    #[inline]
+    #[must_use]
+    pub const fn with_hdr_compact(mut self, hdr_compact: bool) -> Self {
+        self.hdr_compact = hdr_compact;
+        self
+    }
+
+    /// Returns `true` when every post-processing stage is disabled, [`Self::tone_mapping`] is
+    /// [`ToneMapping::None`], and [`Self::exposure`] is identity (`1.0`), so rendering directly
+    /// into an LDR target produces the same result with zero HDR or fullscreen composite overhead.
+    #[inline]
+    #[must_use]
+    pub fn is_noop(&self) -> bool {
+        !self.ssao.active()
+            && !(self.bloom.enabled && self.bloom.intensity > 0.0)
+            && self.tone_mapping == ToneMapping::None
+            && (self.exposure - 1.0).abs() <= 1e-4
+            && !self.fxaa_active()
+            && !self.smaa_active()
+            && !self.taa.enabled
+            && !(self.outline.enabled && self.outline.thickness_px > 0.0)
+            && !self.contact_shadows.active()
+            && !self.ssr.active()
+            && !self.light_shafts.active()
+            && !self.bokeh.active()
+            && !self.film_grain.active()
+            && !self.vignette.active()
+            && self.froxel_fog.as_ref().is_none_or(|c| !c.active())
+            && self.radiance_cascades.as_ref().is_none_or(|c| !c.active())
     }
 }
 
@@ -993,5 +1032,27 @@ impl RadianceCascadesConfig {
     #[must_use]
     pub fn active(&self) -> bool {
         self.intensity > 0.0 && self.max_distance > 0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_process_is_noop_only_when_all_effects_off_and_identity_tonemap() {
+        let noop = PostProcessConfig::new()
+            .without_ssao()
+            .without_bloom()
+            .without_fxaa()
+            .with_tone_mapping(ToneMapping::None);
+        assert!(noop.is_noop());
+        assert!(!noop.with_tone_mapping(ToneMapping::Aces).is_noop());
+        assert!(!noop.with_exposure(1.2).is_noop());
+        assert!(!noop.with_fxaa(true).is_noop());
+        assert!(!noop.with_light_shafts(LightShaftConfig::new()).is_noop());
+        assert!(!PostProcessConfig::default().is_noop());
+        assert!(!noop.hdr_compact);
+        assert!(noop.with_hdr_compact(true).hdr_compact);
     }
 }

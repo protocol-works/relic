@@ -563,6 +563,7 @@ impl EffectComposer {
             height: self.hdr_target.height(),
             taa_output: self.taa_output_size(),
             msaa: self.hdr_target.samples() > 1,
+            hdr_format: self.hdr_format(),
             depth: &depth,
             sampler: &sampler,
             rebuild,
@@ -607,7 +608,7 @@ impl EffectComposer {
                 .lazy
                 .shafts
                 .get_or_insert_with(|| Box::new(ShaftStage::new(device)))
-                .prepare(&cx, &color, sources);
+                .prepare(&cx, &color, sources, cfg.light_shafts.temporal);
         }
         #[cfg(feature = "compute")]
         if froxel {
@@ -677,6 +678,7 @@ impl EffectComposer {
             height: self.hdr_target.height(),
             taa_output: self.taa_output_size(),
             msaa: self.hdr_target.samples() > 1,
+            hdr_format: self.hdr_format(),
             depth,
             sampler: &self.linear_sampler,
             rebuild: false,
@@ -712,7 +714,7 @@ impl EffectComposer {
         }
         #[cfg(feature = "postfx-extended")]
         if mask & SHAFT_BIT != 0
-            && let (Some(stage), Some(sources)) = (&self.lazy.shafts, &shaft_sources)
+            && let (Some(stage), Some(sources)) = (&mut self.lazy.shafts, &shaft_sources)
         {
             stage.encode(
                 &cx,

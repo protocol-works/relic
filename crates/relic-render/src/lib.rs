@@ -91,7 +91,8 @@ pub use compute::{
 pub use context::supports_compute;
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
-    GpuContextOptions, RenderError, SceneUniforms, TargetFormats,
+    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SceneUniforms, TargetFormats,
+    supported_hdr_compact_features, supports_hdr_compact,
 };
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 pub use ibl::{

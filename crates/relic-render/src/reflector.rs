@@ -89,10 +89,26 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         );
     }
     uv = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-    let mirrored = max(
-        textureSampleLevel(reflection, reflection_sampler, uv, u.camera_pos_lod.w).rgb,
-        vec3<f32>(0.0),
-    );
+    let lod = u.camera_pos_lod.w;
+    var mirrored: vec3<f32>;
+    if lod > 1e-3 {
+        // Fast 4-tap Dual-Kawase rotated-quad filter smooths glossy / lower-resolution
+        // planar reflections without an extra render pass.
+        let dims = max(vec2<f32>(textureDimensions(reflection, 0)), vec2<f32>(1.0));
+        let half_px = (0.5 + 0.5 * lod) / dims;
+        let uv_min = vec2<f32>(0.001);
+        let uv_max = vec2<f32>(0.999);
+        let s0 = textureSampleLevel(reflection, reflection_sampler, clamp(uv + vec2<f32>(-half_px.x, -half_px.y), uv_min, uv_max), lod).rgb;
+        let s1 = textureSampleLevel(reflection, reflection_sampler, clamp(uv + vec2<f32>(half_px.x, -half_px.y), uv_min, uv_max), lod).rgb;
+        let s2 = textureSampleLevel(reflection, reflection_sampler, clamp(uv + vec2<f32>(-half_px.x, half_px.y), uv_min, uv_max), lod).rgb;
+        let s3 = textureSampleLevel(reflection, reflection_sampler, clamp(uv + vec2<f32>(half_px.x, half_px.y), uv_min, uv_max), lod).rgb;
+        mirrored = max((s0 + s1 + s2 + s3) * 0.25, vec3<f32>(0.0));
+    } else {
+        mirrored = max(
+            textureSampleLevel(reflection, reflection_sampler, uv, 0.0).rgb,
+            vec3<f32>(0.0),
+        );
+    }
 
     let ndotv = clamp(dot(surf_normal, to_eye / max(dist, 1e-6)), 0.0, 1.0);
     let grazing = 1.0 - ndotv;
@@ -390,6 +406,7 @@ mod tests {
             ripple_strength: 0.0,
             ripple_scale: 4.0,
             ripple_speed: 1.0,
+            max_draw_distance: None,
         }
     }
 
