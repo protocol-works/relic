@@ -89,6 +89,14 @@ impl CompositeUniforms {
         self
     }
 
+    /// Overrides the composite bloom multiplier directly (used when lens flare writes into
+    /// `bloom_mips[0]` with bloom disabled).
+    #[cfg(feature = "lens-flare")]
+    pub(super) fn with_bloom_intensity(mut self, intensity: f32) -> Self {
+        self.params[1] = intensity.max(0.0);
+        self
+    }
+
     /// Populates the HDR scene viewport dimensions and enables depth-aware `2×2` bilateral
     /// upsampling when half-resolution SSAO or VBGI is active.
     pub(super) fn with_bilateral_ao(

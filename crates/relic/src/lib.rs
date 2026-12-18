@@ -446,6 +446,8 @@ pub mod prelude {
         MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
         TerrainPalette, TerrainPass, TerrainUniforms,
     };
+    #[cfg(feature = "lens-flare")]
+    pub use relic_render::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
     #[cfg(feature = "volumetric-clouds")]
     pub use relic_render::{
         MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,

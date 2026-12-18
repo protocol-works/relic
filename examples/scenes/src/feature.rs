@@ -601,6 +601,28 @@ pub struct FeatureSsr {
     pub temporal: bool,
 }
 
+/// Opt-in screen-space anamorphic lens flare & chromatic ghosts settings a feature scene asks
+/// its host to apply (see [`FeatureScene::lens_flare`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureLensFlare {
+    /// Whether lens flare is enabled.
+    pub enabled: bool,
+    /// Additive HDR composite intensity multiplier.
+    pub intensity: f32,
+    /// Linear HDR luminance threshold above which bright highlights generate flare ghosts.
+    pub threshold: f32,
+    /// Number of mirrored chromatic ghosts (`0..=8`).
+    pub ghost_count: u32,
+    /// Spacing between successive mirrored ghosts.
+    pub ghost_dispersal: f32,
+    /// Normalized radial diffraction halo width (`0.0..=1.0`).
+    pub halo_width: f32,
+    /// Horizontal anamorphic streak strength (`0.0..=2.0`).
+    pub anamorphic_stretch: f32,
+    /// Spectral RGB chromatic dispersal strength (`0.0..=12.0`).
+    pub chromatic_distortion: f32,
+}
+
 /// Desktop / single-viewport display layout for a stereoscopic feature scene
 /// (see [`FeatureScene::stereo`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -791,6 +813,11 @@ pub trait FeatureScene {
 
     /// Screen-space reflection parameters the host should apply right now, if any.
     fn ssr(&self) -> Option<FeatureSsr> {
+        None
+    }
+
+    /// Screen-space anamorphic lens flare parameters the host should apply right now, if any.
+    fn lens_flare(&self) -> Option<FeatureLensFlare> {
         None
     }
 

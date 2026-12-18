@@ -85,6 +85,8 @@ pub mod grass;
 pub mod helpers;
 pub mod instanced;
 pub mod irradiance_volume;
+#[cfg(feature = "lens-flare")]
+pub mod lens_flare;
 pub mod lightmap;
 pub mod lod;
 pub mod material;
@@ -185,6 +187,8 @@ pub use grass::{
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
+#[cfg(feature = "lens-flare")]
+pub use lens_flare::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_screen_height};
 pub use material::{

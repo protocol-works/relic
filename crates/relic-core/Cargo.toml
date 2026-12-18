@@ -31,6 +31,8 @@ audio-reactive = []
 terrain-clipmaps = []
 # Opt-in instanced analytical Cubic-Bezier grass blades (`GrassFieldConfig`, `GrassInteractor` on `Scene`).
 grass-blades = []
+# Opt-in screen-space anamorphic lens flare & chromatic ghosts configuration (`LensFlareConfig`).
+lens-flare = []
 
 [dependencies]
 glam.workspace = true

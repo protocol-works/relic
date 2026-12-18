@@ -85,6 +85,10 @@ terrain-clipmaps = ["relic-core/terrain-clipmaps"]
 # Opt-in instanced analytical Cubic-Bezier grass blades pass (`GrassPass`, `GrassFieldConfig`).
 # Default OFF so slim default/WASM builds pay zero code size when unused.
 grass-blades = ["relic-core/grass-blades"]
+# Opt-in screen-space anamorphic lens flare, radial diffraction halo, and chromatic ghosts
+# piggybacking on `EffectComposer`'s bloom pyramid (`LensFlareConfig`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+lens-flare = ["relic-core/lens-flare"]
 
 [dependencies]
 bytemuck.workspace = true
