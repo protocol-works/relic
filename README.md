@@ -124,18 +124,18 @@ and keyboard controls.
 
 | | | |
 | :---: | :---: | :---: |
-| ![Modern PBR Papers](demo/feature-pbr-papers.jpg)<br/>**Modern PBR Papers** — Multi-scattering GGX, PBR Neutral, glints & hex-tiling | ![VBGI, Procedural Sky & LOD](demo/feature-vbgi-atmosphere.jpg)<br/>**VBGI, Sky & LOD** — Visibility-bitmask SSGI, Rayleigh/Mie sky, froxel fog & LOD | ![Volumetric Light Shafts](demo/feature-light-shafts.jpg)<br/>**Volumetric Light Shafts** — Shadow-marched beams through a colonnade |
+| ![Modern PBR Papers](demo/feature-pbr-papers.jpg)<br/>**Modern PBR Papers** — Multi-scattering GGX, PBR Neutral, glints & hex-tiling | ![VBGI, Procedural Sky & LOD](demo/feature-vbgi-atmosphere.jpg)<br/>**VBGI, Sky & LOD** — Visibility-bitmask SSGI, Rayleigh/Mie sky, froxel fog & LOD | ![Volumetric Light Shafts](demo/feature-light-shafts.jpg)<br/>**Volumetric Light Shafts** — Stained-glass gobo beams & room-AABB clipped shafts |
+| ![Volumetric Clouds](demo/feature-sky-clouds.jpg)<br/>**Volumetric Clouds** — Temporal raymarched cumulus sky & silver-lining scattering | ![GPU Terrain (CDLOD)](demo/feature-terrain-cdlod.jpg)<br/>**GPU Terrain (CDLOD)** — Morphing clipmap rings, slope/altitude splat & fog | ![Wind & Water](demo/feature-living-water.jpg)<br/>**Wind & Water** — Analytic Snell refraction, underwater caustics & foliage wind |
+| ![Wet Floor & SSR](demo/feature-wet-reflections.jpg)<br/>**Wet Floor & SSR** — Roughness- & normal-aware 1-spp stochastic GGX Hi-Z SSR | ![Neon Lines & CRT](demo/feature-neon-crt.jpg)<br/>**Neon Lines & CRT** — GPU AA wide emissive polylines & cinematic CRT post-FX | ![Audio Reactive](demo/feature-audio-pulse.jpg)<br/>**Audio Reactive** — Pure-Rust FFT spectrum driving custom WGSL & instanced bars |
 | ![3D Gaussian Splats](demo/feature-splats.jpg)<br/>**3D Gaussian Splats** — Depth-sorted anisotropic splats via `.ply` / `.splat` | ![Area Lights & Reflections](demo/feature-area-lights.jpg)<br/>**Area Lights & Materials** — LTC rect lights, anisotropy, iridescence & glass | ![GPU Instancing](demo/feature-instancing.jpg)<br/>**GPU Instancing** — 50k–100k instances with BVH chunk culling & picking |
 
 ## Built with Relic
 
-<p align="center">
-  <a href="SHOWCASE.md">
-    <img src="demo/showcase-slidepark-greenhouse.jpg" alt="Slidepark's flooded Victorian greenhouse built with Relic" width="100%">
-  </a>
-</p>
+| | |
+| :---: | :---: |
+| [![Slidepark](demo/showcase-slidepark-greenhouse.jpg)](https://protocol-works.github.io/slidepark/)<br/>**[Slidepark](https://github.com/protocol-works/slidepark)** ([play](https://protocol-works.github.io/slidepark/)) — First-person walkthrough of a defunct 1930s hillside water park on Relic + Rune + WebGPU | [![Decadence](demo/showcase-decadence.jpg)](https://brxs.github.io/decadence-rune/)<br/>**[Decadence](https://github.com/brxs/decadence-rune)** ([play](https://brxs.github.io/decadence-rune/)) — Multiplayer cyber-occult card divination game with Relic + Rune + Iroh P2P phone controllers |
 
-**[Slidepark](https://github.com/protocol-works/slidepark)** ([play in the browser](https://protocol-works.github.io/slidepark/)) — a first-person walkthrough of a defunct 1930s water park across four abandoned hillside buildings, running on Relic + Rune + WebGPU. See the [Showcase](SHOWCASE.md) to browse projects or add your own.
+See the [Showcase](SHOWCASE.md) to browse projects or add your own.
 
 ## Add it
 

@@ -18,6 +18,19 @@ three waterslides and a tram. Runs natively and in the browser on WebGPU with ba
 **[Play in the browser](https://protocol-works.github.io/slidepark/)** ·
 **[Source on GitHub](https://github.com/protocol-works/slidepark)**
 
+## Decadence
+
+<p align="center">
+  <a href="https://brxs.github.io/decadence-rune/">
+    <img src="demo/showcase-decadence.jpg" alt="Decadence's cyber-occult 3D host console rendered in WebGPU with glowing wide-line Atlantean Cross geometry, CRT post-processing, and a Rune HUD" width="100%">
+  </a>
+</p>
+
+A multiplayer cyber-occult card divination game written in pure Rust, pairing a Relic 3D host console (`wide-lines` glowing Atlantean Cross, double-sided hologram shaders, and cinematic CRT post-FX) with a [Rune](https://github.com/anomalyco/rune) HUD and Iroh 1.7 peer-to-peer phone controllers over WebGPU.
+
+**[Play in the browser](https://brxs.github.io/decadence-rune/)** ·
+**[Source on GitHub](https://github.com/brxs/decadence-rune)**
+
 ---
 
 ## Add your project
