@@ -331,7 +331,7 @@ impl TransformControls {
             0.16
         };
         match camera.projection {
-            Projection::Perspective { .. } => {
+            Projection::Perspective { .. } | Projection::AsymmetricPerspective { .. } => {
                 (camera.eye.distance(origin).max(1e-3) * factor).max(1e-3)
             }
             Projection::Orthographic { half_height, .. } => {

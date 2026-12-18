@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureScene, FeatureSsr, FeatureToneMapping, FeatureVbgi,
-    Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureFroxelFog, FeatureId, FeatureScene, FeatureSsr, FeatureStereoMode, FeatureToneMapping,
+    FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -369,6 +369,43 @@ impl AppState {
         portrait_fit(self.rig.camera(aspect), aspect, framed_aspect(self.scene))
     }
 
+    /// Stereoscopic XR views and composite mode requested by the active feature scene, if any.
+    pub(crate) fn stereo_view(&self, aspect: f32) -> Option<(XrStereoViews, StereoDisplayMode)> {
+        let SceneKind::Feature(id) = self.scene else {
+            return None;
+        };
+        let stereo = self.features.get(id).stereo(aspect)?;
+        let mode = match stereo.mode {
+            FeatureStereoMode::SideBySide => StereoDisplayMode::SideBySide,
+            FeatureStereoMode::RedCyanAnaglyph => StereoDisplayMode::RedCyanAnaglyph,
+            FeatureStereoMode::LeftEye => StereoDisplayMode::LeftEye,
+            FeatureStereoMode::RightEye => StereoDisplayMode::RightEye,
+        };
+        Some((stereo.views, mode))
+    }
+
+    /// Casts a world-space pointer ray for the active feature scene, accounting for Side-by-Side
+    /// stereo viewports by shooting through the left or right eye's off-axis frustum.
+    pub(crate) fn feature_screen_ray(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> relic::core::Ray {
+        let aspect = (width / height.max(1.0)).max(1.0e-4);
+        if let Some((views, StereoDisplayMode::SideBySide)) = self.stereo_view(aspect) {
+            let half_w = (width * 0.5).max(1.0);
+            if x < half_w {
+                return views.left_camera().screen_ray(x, y, half_w, height);
+            }
+            return views
+                .right_camera()
+                .screen_ray(x - half_w, y, half_w, height);
+        }
+        self.camera(aspect).screen_ray(x, y, width, height)
+    }
+
     /// Tells the active feature scene that the pointer is along `ray`.
     pub(crate) fn feature_hover(&mut self, ray: relic::core::Ray) {
         self.clear_hover();
@@ -383,6 +420,30 @@ impl AppState {
             SceneKind::Feature(id) => usize::from(self.features.get_mut(id).click(&ray)),
             _ => 0,
         }
+    }
+
+    /// Offers navigation / interaction keys (`WASD`, arrows, `Space`) to the active feature scene
+    /// when no text field is focused. Returns `true` if the scene consumed the key.
+    pub(crate) fn feature_key(&mut self, ev: &KeyEvent, typing: bool) -> bool {
+        if typing {
+            return false;
+        }
+        let SceneKind::Feature(id) = self.scene else {
+            return false;
+        };
+        let key_name = match &ev.key {
+            Key::Text(k) if k.eq_ignore_ascii_case("w") => "w",
+            Key::Text(k) if k.eq_ignore_ascii_case("a") => "a",
+            Key::Text(k) if k.eq_ignore_ascii_case("s") => "s",
+            Key::Text(k) if k.eq_ignore_ascii_case("d") => "d",
+            Key::Text(k) if k == " " => " ",
+            Key::Up => "ArrowUp",
+            Key::Down => "ArrowDown",
+            Key::Left => "ArrowLeft",
+            Key::Right => "ArrowRight",
+            _ => return false,
+        };
+        self.features.get_mut(id).key(key_name)
     }
 
     /// Offers `gesture` to the active feature scene. Returns whether it was consumed.

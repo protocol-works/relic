@@ -121,6 +121,8 @@ struct Lens {
     forward: Vec3,
     scale_x: f32,
     scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
     near: f32,
     far: f32,
     perspective: bool,
@@ -128,7 +130,8 @@ struct Lens {
 
 impl Lens {
     fn from_camera(camera: &Camera) -> Option<Self> {
-        let (scale_x, scale_y, near, far, perspective) = match camera.projection {
+        let (scale_x, scale_y, offset_x, offset_y, near, far, perspective) = match camera.projection
+        {
             Projection::Perspective {
                 fov_y_rad,
                 aspect,
@@ -136,7 +139,21 @@ impl Lens {
                 far,
             } => {
                 let scale_y = 1.0 / (fov_y_rad * 0.5).tan();
-                (scale_y / aspect, scale_y, near, far, true)
+                (scale_y / aspect, scale_y, 0.0, 0.0, near, far, true)
+            }
+            Projection::AsymmetricPerspective { fov, near, far } => {
+                let (tan_l, tan_r, tan_u, tan_d) = fov.tan_bounds();
+                let tan_w = (tan_r - tan_l).max(1.0e-6);
+                let tan_h = (tan_u - tan_d).max(1.0e-6);
+                (
+                    2.0 / tan_w,
+                    2.0 / tan_h,
+                    -(tan_r + tan_l) / tan_w,
+                    -(tan_u + tan_d) / tan_h,
+                    near,
+                    far,
+                    true,
+                )
             }
             Projection::Orthographic {
                 half_height,
@@ -146,6 +163,8 @@ impl Lens {
             } => (
                 1.0 / (half_height * aspect),
                 1.0 / half_height,
+                0.0,
+                0.0,
                 near,
                 far,
                 false,
@@ -155,6 +174,8 @@ impl Lens {
         let valid = view.is_finite()
             && scale_x.is_finite()
             && scale_y.is_finite()
+            && offset_x.is_finite()
+            && offset_y.is_finite()
             && scale_x > 0.0
             && scale_y > 0.0
             && near.is_finite()
@@ -167,6 +188,8 @@ impl Lens {
             forward: camera.forward(),
             scale_x,
             scale_y,
+            offset_x,
+            offset_y,
             near,
             far,
             perspective,
@@ -174,14 +197,22 @@ impl Lens {
     }
 
     /// NDC interval covered by view-space `center ± radius` between depths `za <= zb`.
-    fn ndc_span(&self, center: f32, radius: f32, scale: f32, za: f32, zb: f32) -> (f32, f32) {
+    fn ndc_span(
+        &self,
+        center: f32,
+        radius: f32,
+        scale: f32,
+        offset: f32,
+        za: f32,
+        zb: f32,
+    ) -> (f32, f32) {
         let (lo, hi) = (center - radius, center + radius);
         if self.perspective {
             let lo = if lo < 0.0 { lo / za } else { lo / zb };
             let hi = if hi > 0.0 { hi / za } else { hi / zb };
-            (lo * scale, hi * scale)
+            (lo * scale + offset, hi * scale + offset)
         } else {
-            (lo * scale, hi * scale)
+            (lo * scale + offset, hi * scale + offset)
         }
     }
 }
@@ -334,14 +365,20 @@ impl LightClusterGrid {
         for (tx, slot) in self.tile_kx.iter_mut().enumerate() {
             let u0 = (tx as f32 - TILE_PAD) * inv_tx;
             let u1 = (tx as f32 + 1.0 + TILE_PAD) * inv_tx;
-            *slot = [(2.0 * u0 - 1.0) * inv_sx, (2.0 * u1 - 1.0) * inv_sx];
+            *slot = [
+                (2.0 * u0 - 1.0 - lens.offset_x) * inv_sx,
+                (2.0 * u1 - 1.0 - lens.offset_x) * inv_sx,
+            ];
         }
         let inv_ty = 1.0 / TILES_Y as f32;
         let inv_sy = 1.0 / lens.scale_y;
         for (ty, slot) in self.tile_ky.iter_mut().enumerate() {
             let v0 = (ty as f32 - TILE_PAD) * inv_ty;
             let v1 = (ty as f32 + 1.0 + TILE_PAD) * inv_ty;
-            *slot = [(1.0 - 2.0 * v1) * inv_sy, (1.0 - 2.0 * v0) * inv_sy];
+            *slot = [
+                (1.0 - 2.0 * v1 - lens.offset_y) * inv_sy,
+                (1.0 - 2.0 * v0 - lens.offset_y) * inv_sy,
+            ];
         }
         let slices = DepthSlices::fit(
             nearest.max(lens.near),
@@ -412,8 +449,8 @@ impl LightClusterGrid {
                 continue;
             }
             let cross = cross2.sqrt();
-            let (x0, x1) = lens.ndc_span(s.x, cross, lens.scale_x, za, zb);
-            let (y0, y1) = lens.ndc_span(s.y, cross, lens.scale_y, za, zb);
+            let (x0, x1) = lens.ndc_span(s.x, cross, lens.scale_x, lens.offset_x, za, zb);
+            let (y0, y1) = lens.ndc_span(s.y, cross, lens.scale_y, lens.offset_y, za, zb);
             let Some((tx0, tx1)) = tile_span(x0 * 0.5 + 0.5, x1 * 0.5 + 0.5, TILES_X) else {
                 continue;
             };

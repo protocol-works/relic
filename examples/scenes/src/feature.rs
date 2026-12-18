@@ -22,6 +22,7 @@ mod primitives;
 mod reflections;
 mod splats;
 mod stage;
+mod stereo_xr;
 mod surface_detail;
 mod text;
 mod vbgi_atmosphere;
@@ -30,7 +31,7 @@ mod wet_reflections;
 use std::path::Path;
 
 use relic_core::glam::Mat4;
-use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene};
+use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene, XrStereoViews};
 
 use crate::perf::CameraPreset;
 
@@ -49,6 +50,7 @@ pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
 pub use splats::GaussianSplats;
+pub use stereo_xr::StereoXr;
 pub use surface_detail::SurfaceDetail;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
@@ -155,6 +157,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: WetReflections::INFO,
         build: || Box::new(WetReflections::new()),
+    },
+    FeatureEntry {
+        info: StereoXr::INFO,
+        build: || Box::new(StereoXr::new()),
     },
 ];
 
@@ -569,6 +575,31 @@ pub struct FeatureSsr {
     pub temporal: bool,
 }
 
+/// Desktop / single-viewport display layout for a stereoscopic feature scene
+/// (see [`FeatureScene::stereo`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FeatureStereoMode {
+    /// Left eye on the left half of the viewport, right eye on the right half.
+    #[default]
+    SideBySide,
+    /// Dubois least-squares Red-Cyan 3D anaglyph composite across the full viewport.
+    RedCyanAnaglyph,
+    /// Full-viewport left-eye asymmetric off-axis frustum preview.
+    LeftEye,
+    /// Full-viewport right-eye asymmetric off-axis frustum preview.
+    RightEye,
+}
+
+/// Stereoscopic left/right XR views and display mode a feature scene asks its host to render
+/// with single-pass shared shadows and lighting (see [`FeatureScene::stereo`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureStereo {
+    /// Left and right eye 6-DoF poses, asymmetric `XrFov` frusta, and clip planes.
+    pub views: XrStereoViews,
+    /// Single-viewport composite mode for desktop / web preview.
+    pub mode: FeatureStereoMode,
+}
+
 /// An anti-aliasing mode a scene asks its host for (see [`FeatureScene::anti_aliasing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AntiAliasing {
@@ -691,6 +722,14 @@ pub trait FeatureScene {
         false
     }
 
+    /// Offers a key press (`"w"`, `"a"`, `"s"`, `"d"`, `"ArrowUp"`, `"ArrowDown"`, `"ArrowLeft"`,
+    /// `"ArrowRight"`, `" "`) to the scene when no text field is focused. Returns `true` if the
+    /// scene consumed it.
+    fn key(&mut self, key: &str) -> bool {
+        let _ = key;
+        false
+    }
+
     /// The light shafts the host should draw over the scene right now, if any. Hosts without a
     /// light-shaft pass ignore it and show the scene without them.
     fn light_shafts(&self) -> Option<LightShafts> {
@@ -731,6 +770,15 @@ pub trait FeatureScene {
 
     /// A splat cloud for the host to draw over the scene, if there is one right now.
     fn splats(&self) -> Option<SplatLayer<'_>> {
+        None
+    }
+
+    /// Stereoscopic left/right XR views and composite mode the host should render with single-pass
+    /// shared shadows and lighting, or `None` for standard monocular rendering.
+    ///
+    /// Hosts without stereo rendering support fall back cleanly to [`Self::camera`].
+    fn stereo(&self, aspect: f32) -> Option<FeatureStereo> {
+        let _ = aspect;
         None
     }
 }

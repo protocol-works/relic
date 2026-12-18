@@ -193,7 +193,7 @@ impl Renderer {
 
     /// Hands `composer` this frame's shadow atlas and shadow-casting lights for light shafts, or
     /// nothing while the stage is off or no light casts a shadow.
-    fn feed_light_shafts(&self, composer: &mut EffectComposer) {
+    pub(super) fn feed_light_shafts(&self, composer: &mut EffectComposer) {
         let wanted = composer.config().light_shafts.enabled
             && self.shadow_count > 0
             && self.shadow_atlas.has_atlas();
@@ -208,7 +208,7 @@ impl Renderer {
 
     /// Hands `composer` this frame's shadow atlas (or dummy depth texture when unshadowed) and
     /// scene lights for froxel volumetric fog, or nothing while the stage is disabled.
-    fn feed_froxel_fog(&self, composer: &mut EffectComposer) {
+    pub(super) fn feed_froxel_fog(&self, composer: &mut EffectComposer) {
         let wanted = composer.config().froxel_fog.is_some_and(|c| c.active());
         composer.set_froxel_fog_sources(wanted.then(|| {
             let atlas = if self.shadow_count > 0 && self.shadow_atlas.has_atlas() {

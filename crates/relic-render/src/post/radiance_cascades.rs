@@ -70,7 +70,7 @@ pub(crate) fn aligned_base_probe_grid(
 #[cfg(feature = "compute")]
 mod compute_impl {
     use bytemuck::{Pod, Zeroable};
-    use relic_core::{Camera, Projection, full_mip_level_count, mip_extent};
+    use relic_core::{Camera, full_mip_level_count, mip_extent};
 
     use super::{BASE_ANGULAR_DIM, MAX_RC_PYRAMID_MIPS, aligned_base_probe_grid, cascade_interval};
     use crate::context::uniform_entry;
@@ -1083,11 +1083,7 @@ mod compute_impl {
     }
 
     fn camera_near(camera: &Camera) -> f32 {
-        match camera.projection {
-            Projection::Perspective { near, .. } | Projection::Orthographic { near, .. } => {
-                near.max(1e-4)
-            }
-        }
+        camera.projection.near().max(1e-4)
     }
 }
 

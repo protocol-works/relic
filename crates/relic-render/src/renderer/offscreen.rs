@@ -182,6 +182,15 @@ impl OffscreenViews {
             .saturating_add(stats.uploaded_instances);
     }
 
+    #[cfg(feature = "xr")]
+    #[inline]
+    pub(super) fn reset_frame_counters(&mut self) {
+        self.views = 0;
+        self.draw_calls = 0;
+        self.triangles = 0;
+        self.uploaded_instances = 0;
+    }
+
     /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
     /// the scene still resolves (see [`live_probe`]).
     #[inline]

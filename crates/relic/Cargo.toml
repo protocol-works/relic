@@ -54,6 +54,9 @@ postfx-cinematic = ["relic-render/postfx-cinematic"]
 foliage-wind = ["relic-core/foliage-wind", "relic-render/foliage-wind"]
 # Opt-in underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam on `WaterSurface`.
 water-caustics = ["relic-core/water-caustics", "relic-render/water-caustics"]
+# Opt-in stereoscopic & XR rendering (`StereoTarget`, `Renderer::encode_stereo_into`,
+# `Renderer::encode_stereo_with_composer`).
+xr = ["relic-core/xr", "relic-render/xr"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

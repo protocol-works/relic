@@ -1,6 +1,9 @@
 //! Modifier trait ([`RelicAppExt`]), configuration ([`RelicConfig`]), frame context
 //! ([`RelicFrame`]), and multi-slot Rune GPU compositor ([`RelicCompositor`]).
 
+#[cfg(feature = "xr")]
+mod xr;
+
 use std::collections::HashMap;
 use std::fmt;
 

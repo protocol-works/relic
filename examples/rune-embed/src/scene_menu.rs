@@ -53,7 +53,7 @@ fn menu_item(scene: SceneKind, active: bool, layout: HudLayout, mac: bool) -> El
         })
         .w_full()
         .px(if compact { 12.0 } else { 8.0 })
-        .py(if compact { 10.0 } else { 3.5 })
+        .py(if compact { 10.0 } else { 2.5 })
         .gap(if compact { 5.0 } else { 10.0 })
         .center_y()
         .radius(8.0)

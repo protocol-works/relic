@@ -1332,7 +1332,9 @@ mod tests {
 
         match host.camera().projection {
             Projection::Perspective { aspect, .. } => assert!((aspect - 2.0).abs() < 1e-5),
-            Projection::Orthographic { .. } => panic!("expected perspective camera"),
+            Projection::AsymmetricPerspective { .. } | Projection::Orthographic { .. } => {
+                panic!("expected perspective camera")
+            }
         }
 
         let left_anchor = host

@@ -1099,7 +1099,7 @@ impl EffectComposer {
         clippy::too_many_arguments,
         reason = "post-FX pipeline forwards device, queue, encoder, optional staging belt, camera, and target view/format/dimensions"
     )]
-    fn encode_post_to_view_inner(
+    pub(crate) fn encode_post_to_view_inner(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

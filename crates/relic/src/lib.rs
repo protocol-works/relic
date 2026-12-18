@@ -310,18 +310,19 @@ pub mod prelude {
         CubicBezierCurve3, CubicKeyframes, CubicMorphValues, Curve, Curve2, Curve3, CurveFrames,
         CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d, CylinderGeometry,
         DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS, DEFAULT_CREASE_ANGLE,
-        DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_TEXT_CURVE_SEGMENTS, Decal,
-        DecalEntry, DecalGeometry, DecalProjector, DetailMap, DirectionalLight, EllipseCurve,
-        EnvPreset, EnvironmentConfig, EnvironmentMap, ExtrudeGeometry, ExtrudeOptions, FillRule,
-        Fog, Font, FontError, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X,
-        GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GaussianSplat, GaussianSplatCloud, Geometry,
-        GeometryVideo, GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError,
-        GizmoAxis, GizmoMode, GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset,
-        GltfExporter, GltfImageFormat, GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline,
-        GlyphPoint, Group, HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder,
-        ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty,
-        ImportedImage, ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget,
-        ImportedNode, ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, InstanceBvh,
+        DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_TEXT_CURVE_SEGMENTS,
+        DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal, DecalEntry, DecalGeometry,
+        DecalProjector, DetailMap, DirectionalLight, EllipseCurve, EnvPreset, EnvironmentConfig,
+        EnvironmentMap, ExtrudeGeometry, ExtrudeOptions, FillRule, Fog, Font, FontError, Frustum,
+        FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y,
+        GIZMO_COLOR_Z, GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo,
+        GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode,
+        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
+        GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline, GlyphPoint, Group,
+        HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder, ImportedAlphaMode,
+        ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
+        ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
+        ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, InstanceBvh,
         InstancedMesh, InstancedMeshEntry, Interpolation, IrradianceVolume, Key3d, KeyframeTrack,
         LatheGeometry, LatheOptions, LayoutGlyph, LightHelper, Lightmap, LightmapBake,
         LightmapFilter, LightmapPlacement, LineCurve, LineCurve2, LineCurve3, LineEntry,
@@ -341,7 +342,8 @@ pub mod prelude {
         TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions, Texture2D,
         TextureFilter, TextureId, TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform,
         TransformControls, TriangleHit, TubeGeometry, TubeOptions, UnwrapOptions, VatMesh,
-        VatMeshEntry, VatSource, Vertex, Water, WaterEntry, WaterSurface, WaveLayer,
+        VatMeshEntry, VatSource, Vertex, Water, WaterEntry, WaterSurface, WaveLayer, XrButtons,
+        XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
         bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, bounding_sphere_of_aabb,
         box_mesh, capsule_mesh, cone_mesh, cubemap_face_direction, cylinder_mesh, dct2_orthonormal,
         decal_mesh, decode_png, encode_png, evaluate_morph_vertices, extrude_along_mesh,
@@ -415,6 +417,11 @@ pub mod prelude {
     };
     #[cfg(feature = "decals")]
     pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};
+    #[cfg(feature = "xr")]
+    pub use relic_render::{
+        EyeTarget, StereoComposer, StereoCompositePass, StereoDisplayMode, StereoOffscreenTargets,
+        StereoSwapchainAttachments, StereoTarget,
+    };
     #[cfg(feature = "skinned")]
     pub use relic_render::{
         GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,

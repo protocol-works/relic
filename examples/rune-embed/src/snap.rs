@@ -88,83 +88,161 @@ pub(crate) fn run_headless_snap(
     if state.scene == SceneKind::Tier3Studio {
         state.tier3.sync_overlays(&camera);
     }
-    // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
-    // the capture is the settled image (one frame when TAA is off).
-    for _ in 0..MAX_TAA_SETTLE_FRAMES {
+    if let Some((stereo_views, display_mode)) = state.stereo_view(target.aspect())
+        && matches!(
+            display_mode,
+            StereoDisplayMode::SideBySide | StereoDisplayMode::RedCyanAnaglyph
+        )
+    {
+        let eye_w = if display_mode == StereoDisplayMode::SideBySide {
+            (target.width() / 2).max(1)
+        } else {
+            target.width()
+        };
+        let eye_h = target.height();
+        let mut composite = StereoCompositePass::new(&gpu.device);
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("relic-rune-headless-snap"),
+                label: Some("relic-rune-headless-stereo-snap"),
             });
+        if let Some(mut postfx_cfg) = state.active_postfx() {
+            if postfx_cfg.taa.enabled {
+                postfx_cfg.taa.enabled = false;
+                postfx_cfg.fxaa = true;
+            }
+            let eye_targets = StereoOffscreenTargets::new_color_only(
+                &gpu.device,
+                eye_w,
+                eye_h,
+                target.formats().color,
+            );
+            let mut stereo_composer = StereoComposer::with_config(
+                &gpu.device,
+                eye_w,
+                eye_h,
+                target.formats().samples,
+                postfx_cfg,
+            );
+            renderer.encode_stereo_with_stereo_composer(
+                &mut stereo_composer,
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                state.active_scene(),
+                &stereo_views,
+                &eye_targets,
+            );
+            composite.encode(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                eye_targets.left.resolve_view(),
+                eye_targets.right.resolve_view(),
+                display_mode,
+                &target,
+            );
+        } else {
+            let eye_targets =
+                StereoOffscreenTargets::new(&gpu.device, eye_w, eye_h, target.formats());
+            renderer.encode_stereo_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                state.active_scene(),
+                &stereo_views,
+                &eye_targets,
+            );
+            composite.encode(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                eye_targets.left.resolve_view(),
+                eye_targets.right.resolve_view(),
+                display_mode,
+                &target,
+            );
+        }
+        gpu.queue.submit([encoder.finish()]);
+    } else {
+        // Temporal anti-aliasing converges over a sequence of jittered frames: render them all so
+        // the capture is the settled image (one frame when TAA is off).
+        for _ in 0..MAX_TAA_SETTLE_FRAMES {
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("relic-rune-headless-snap"),
+                });
 
-        if state.scene == SceneKind::Tier4Arena {
-            compute.prepare_and_step(
+            if state.scene == SceneKind::Tier4Arena {
+                compute.prepare_and_step(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    scene_formats,
+                    &state.tier4,
+                    0.0,
+                );
+            }
+            let viewport = [size.0 as f32, size.1 as f32];
+            splats.prepare(
                 &gpu.device,
                 &gpu.queue,
                 &mut encoder,
                 scene_formats,
-                &state.tier4,
-                0.0,
+                &mut state,
+                &camera,
+                viewport,
             );
-        }
-        let viewport = [size.0 as f32, size.1 as f32];
-        splats.prepare(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            scene_formats,
-            &mut state,
-            &camera,
-            viewport,
-        );
 
-        // Particles and cloth take the scene's jittered camera, so they land where it does.
-        let draw_camera = match &mut composer {
-            Some(composer) => {
-                composer.ensure_output_size(&gpu.device, target.width(), target.height());
-                composer.taa_jittered_camera(&camera)
+            // Particles and cloth take the scene's jittered camera, so they land where it does.
+            let draw_camera = match &mut composer {
+                Some(composer) => {
+                    composer.ensure_output_size(&gpu.device, target.width(), target.height());
+                    composer.taa_jittered_camera(&camera)
+                }
+                None => camera,
+            };
+            if let Some(composer) = &mut composer {
+                renderer.encode_with_composer_and_reactive_draws(
+                    composer,
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    state.active_scene(),
+                    &camera,
+                    &target,
+                    |r, pass| {
+                        if state.scene == SceneKind::Tier4Arena {
+                            compute.draw_into(&gpu.queue, r, pass, &draw_camera, &state.tier4);
+                        }
+                        splats.draw_into(r, pass);
+                    },
+                    |_, pass| {
+                        state.scene == SceneKind::Tier4Arena
+                            && compute.draw_taa_mask(&gpu.queue, pass, &draw_camera, &state.tier4)
+                    },
+                );
+            } else {
+                renderer.encode_into_with_custom_draws(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    state.active_scene(),
+                    &camera,
+                    &target,
+                    |r, pass| {
+                        if state.scene == SceneKind::Tier4Arena {
+                            compute.draw_into(&gpu.queue, r, pass, &draw_camera, &state.tier4);
+                        }
+                        splats.draw_into(r, pass);
+                    },
+                );
             }
-            None => camera,
-        };
-        if let Some(composer) = &mut composer {
-            renderer.encode_with_composer_and_reactive_draws(
-                composer,
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                state.active_scene(),
-                &camera,
-                &target,
-                |r, pass| {
-                    if state.scene == SceneKind::Tier4Arena {
-                        compute.draw_into(&gpu.queue, r, pass, &draw_camera, &state.tier4);
-                    }
-                    splats.draw_into(r, pass);
-                },
-                |_, pass| {
-                    state.scene == SceneKind::Tier4Arena
-                        && compute.draw_taa_mask(&gpu.queue, pass, &draw_camera, &state.tier4)
-                },
-            );
-        } else {
-            renderer.encode_into_with_custom_draws(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                state.active_scene(),
-                &camera,
-                &target,
-                |r, pass| {
-                    if state.scene == SceneKind::Tier4Arena {
-                        compute.draw_into(&gpu.queue, r, pass, &draw_camera, &state.tier4);
-                    }
-                    splats.draw_into(r, pass);
-                },
-            );
-        }
-        gpu.queue.submit([encoder.finish()]);
-        if !composer.as_ref().is_some_and(EffectComposer::taa_settling) {
-            break;
+            gpu.queue.submit([encoder.finish()]);
+            if !composer.as_ref().is_some_and(EffectComposer::taa_settling) {
+                break;
+            }
         }
     }
     let rgba = target.read_rgba(&gpu.device, &gpu.queue)?;

@@ -235,8 +235,5 @@ pub(super) fn fullscreen_pass(
 /// Near-plane distance of `camera`'s projection.
 #[cfg(feature = "postfx-extended")]
 pub(super) fn camera_near(camera: &Camera) -> f32 {
-    match camera.projection {
-        relic_core::Projection::Perspective { near, .. }
-        | relic_core::Projection::Orthographic { near, .. } => near,
-    }
+    camera.projection.near()
 }

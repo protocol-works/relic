@@ -931,6 +931,7 @@ mod tests {
     fn a_tall_window_widens_the_lens_and_keeps_the_scene_out_of_its_fog() {
         let fov = |c: &Camera| match c.projection {
             Projection::Perspective { fov_y_rad, .. } => fov_y_rad,
+            Projection::AsymmetricPerspective { fov, .. } => fov.vertical_fov_rad(),
             Projection::Orthographic { .. } => panic!("the orbit camera is a perspective one"),
         };
         let distance = |c: &Camera| (c.eye - c.target).length();
