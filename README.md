@@ -131,13 +131,11 @@ and keyboard controls.
 
 ## Built with Relic
 
-<p align="center">
-  <a href="SHOWCASE.md">
-    <img src="demo/showcase-slidepark-greenhouse.jpg" alt="Slidepark's flooded Victorian greenhouse built with Relic" width="100%">
-  </a>
-</p>
+| | |
+| :---: | :---: |
+| [![Slidepark](demo/showcase-slidepark-greenhouse.jpg)](https://protocol-works.github.io/slidepark/)<br/>**[Slidepark](https://github.com/protocol-works/slidepark)** ([play](https://protocol-works.github.io/slidepark/)) — First-person walkthrough of a defunct 1930s hillside water park on Relic + Rune + WebGPU | [![Decadence](demo/showcase-decadence.jpg)](https://brxs.github.io/decadence-rune/)<br/>**[Decadence](https://github.com/brxs/decadence-rune)** ([play](https://brxs.github.io/decadence-rune/)) — Multiplayer cyber-occult card divination game with Relic + Rune + Iroh P2P phone controllers |
 
-**[Slidepark](https://github.com/protocol-works/slidepark)** ([play in the browser](https://protocol-works.github.io/slidepark/)) — a first-person walkthrough of a defunct 1930s water park across four abandoned hillside buildings, running on Relic + Rune + WebGPU. See the [Showcase](SHOWCASE.md) to browse projects or add your own.
+See the [Showcase](SHOWCASE.md) to browse projects or add your own.
 
 ## Add it
 
