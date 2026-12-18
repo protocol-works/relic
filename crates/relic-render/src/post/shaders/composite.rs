@@ -172,6 +172,26 @@ fn composite_view_z(depth: f32) -> f32 {
     return vz / max(vw, 1e-6);
 }
 
+fn bilateral_vbgi_tap_w(
+    nd: vec4<f32>,
+    z_full: f32,
+    inv_sigma: f32,
+    n_ref: vec3<f32>,
+    has_ref: bool,
+    bilin_w: f32,
+) -> f32 {
+    if nd.w >= -1e-4 {
+        return 0.0;
+    }
+    var w_norm = 1.0;
+    if has_ref {
+        let d_n = clamp(dot(nd.xyz, n_ref), 0.0, 1.0);
+        let d_n2 = d_n * d_n;
+        w_norm = d_n2 * d_n2;
+    }
+    return bilin_w * exp(-abs(nd.w - z_full) * inv_sigma) * w_norm;
+}
+
 fn bilateral_upsample_vbgi(uv: vec2<f32>, d_full: f32) -> vec4<f32> {
     let z_full = composite_view_z(d_full);
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
@@ -181,48 +201,61 @@ fn bilateral_upsample_vbgi(uv: vec2<f32>, d_full: f32) -> vec4<f32> {
     let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
     let inv_sigma = u.mode.w;
 
+    let p00 = clamp(base, vec2<i32>(0), max_ao);
+    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);
+    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_ao);
+    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_ao);
+
+    let nd00 = textureLoad(ao_depth_tex, p00, 0);
+    let nd10 = textureLoad(ao_depth_tex, p10, 0);
+    let nd01 = textureLoad(ao_depth_tex, p01, 0);
+    let nd11 = textureLoad(ao_depth_tex, p11, 0);
+
     var best_dz = 1e9;
     var n_ref = vec3<f32>(0.0, 0.0, 1.0);
     var has_ref = false;
-    var tap_nd: array<vec4<f32>, 4>;
-    for (var ry: i32 = 0; ry <= 1; ry = ry + 1) {
-        for (var rx: i32 = 0; rx <= 1; rx = rx + 1) {
-            let rp = clamp(base + vec2<i32>(rx, ry), vec2<i32>(0), max_ao);
-            let nd = textureLoad(ao_depth_tex, rp, 0);
-            tap_nd[ry * 2 + rx] = nd;
-            if nd.w < -1e-4 {
-                let dz = abs(nd.w - z_full);
-                if dz < best_dz {
-                    best_dz = dz;
-                    n_ref = normalize(nd.xyz);
-                    has_ref = true;
-                }
-            }
+    if nd00.w < -1e-4 {
+        best_dz = abs(nd00.w - z_full);
+        n_ref = nd00.xyz;
+        has_ref = true;
+    }
+    if nd10.w < -1e-4 {
+        let dz = abs(nd10.w - z_full);
+        if dz < best_dz {
+            best_dz = dz;
+            n_ref = nd10.xyz;
+            has_ref = true;
+        }
+    }
+    if nd01.w < -1e-4 {
+        let dz = abs(nd01.w - z_full);
+        if dz < best_dz {
+            best_dz = dz;
+            n_ref = nd01.xyz;
+            has_ref = true;
+        }
+    }
+    if nd11.w < -1e-4 {
+        let dz = abs(nd11.w - z_full);
+        if dz < best_dz {
+            n_ref = nd11.xyz;
+            has_ref = true;
         }
     }
 
+    let wx0 = 1.0 - frac.x;
+    let wy0 = 1.0 - frac.y;
+    let w00 = bilateral_vbgi_tap_w(nd00, z_full, inv_sigma, n_ref, has_ref, wx0 * wy0);
+    let w10 = bilateral_vbgi_tap_w(nd10, z_full, inv_sigma, n_ref, has_ref, frac.x * wy0);
+    let w01 = bilateral_vbgi_tap_w(nd01, z_full, inv_sigma, n_ref, has_ref, wx0 * frac.y);
+    let w11 = bilateral_vbgi_tap_w(nd11, z_full, inv_sigma, n_ref, has_ref, frac.x * frac.y);
+
     var sum_val = vec4<f32>(0.0);
-    var sum_w = 0.0;
-    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
-        let wy = select(1.0 - frac.y, frac.y, oy == 1);
-        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
-            let wx = select(1.0 - frac.x, frac.x, ox == 1);
-            let nd = tap_nd[oy * 2 + ox];
-            if nd.w < -1e-4 {
-                var w_norm = 1.0;
-                if has_ref {
-                    let tap_n = normalize(nd.xyz);
-                    let d_n = clamp(dot(tap_n, n_ref), 0.0, 1.0);
-                    let d_n2 = d_n * d_n;
-                    w_norm = d_n2 * d_n2;
-                }
-                let w = wx * wy * exp(-abs(nd.w - z_full) * inv_sigma) * w_norm;
-                let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
-                sum_val += textureLoad(ao_tex, p, 0) * w;
-                sum_w += w;
-            }
-        }
-    }
+    if w00 > 0.0 { sum_val += textureLoad(ao_tex, p00, 0) * w00; }
+    if w10 > 0.0 { sum_val += textureLoad(ao_tex, p10, 0) * w10; }
+    if w01 > 0.0 { sum_val += textureLoad(ao_tex, p01, 0) * w01; }
+    if w11 > 0.0 { sum_val += textureLoad(ao_tex, p11, 0) * w11; }
+    let sum_w = w00 + w10 + w01 + w11;
     if sum_w > 1e-5 {
         return sum_val / sum_w;
     }

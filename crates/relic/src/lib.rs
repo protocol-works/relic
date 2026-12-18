@@ -428,6 +428,11 @@ pub mod prelude {
     };
     #[cfg(feature = "vat")]
     pub use relic_render::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+    #[cfg(feature = "volumetric-clouds")]
+    pub use relic_render::{
+        MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
+        VolumetricCloudSources,
+    };
     #[cfg(feature = "splats")]
     pub use relic_render::{
         SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,

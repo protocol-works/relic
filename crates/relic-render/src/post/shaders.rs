@@ -26,7 +26,8 @@ pub(super) use ssao::{
     SSAO_DEPTH_PYR_FORMAT, SSAO_TEMPORAL_BODY_WGSL,
 };
 pub(super) use vbgi::{
-    VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORMALS_BODY_WGSL, VBGI_RECEIVER_WGSL, vbgi_blur_wgsl,
+    VBGI_DEPTH_DOWN_BODY_WGSL, VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORM_HALF_FORMAT,
+    VBGI_NORMALS_BODY_WGSL, VBGI_RECEIVER_WGSL, vbgi_blur_wgsl, vbgi_mip1_gi_wgsl,
     vbgi_raymarch_wgsl, vbgi_temporal_wgsl,
 };
 
@@ -267,11 +268,11 @@ fn fs_bloom_prefilter(in: FsOut) -> @location(0) vec4<f32> {
 
     // Arm Dual-Kawase 5-tap prefilter with Karis firefly weighting:
     // center (4/8) + 4 half-destination-pixel corners (1/8 each).
-    let g0 = soft_threshold(textureSample(src_tex, lin_sampler, uv).rgb, th, kn);
-    let g1 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt).rgb, th, kn);
-    let g2 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt).rgb, th, kn);
-    let g3 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt).rgb, th, kn);
-    let g4 = soft_threshold(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt).rgb, th, kn);
+    let g0 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb, th, kn);
+    let g1 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb, th, kn);
+    let g2 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb, th, kn);
+    let g3 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb, th, kn);
+    let g4 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb, th, kn);
 
     let w0 = karis_weight(g0) * 0.5;
     let w1 = karis_weight(g1) * 0.125;
@@ -290,11 +291,11 @@ fn fs_bloom_downsample(in: FsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
 
     // Arm Dual-Kawase 5-tap downsample: center (4/8) + 4 half-destination-pixel corners (1/8 each).
-    let c0 = max(textureSample(src_tex, lin_sampler, uv).rgb, vec3<f32>(0.0));
-    let c1 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0, -1.0) * dt).rgb, vec3<f32>(0.0));
-    let c2 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0, -1.0) * dt).rgb, vec3<f32>(0.0));
-    let c3 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>(-1.0,  1.0) * dt).rgb, vec3<f32>(0.0));
-    let c4 = max(textureSample(src_tex, lin_sampler, uv + vec2<f32>( 1.0,  1.0) * dt).rgb, vec3<f32>(0.0));
+    let c0 = max(textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
+    let c1 = max(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb, vec3<f32>(0.0));
+    let c2 = max(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb, vec3<f32>(0.0));
+    let c3 = max(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb, vec3<f32>(0.0));
+    let c4 = max(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb, vec3<f32>(0.0));
 
     let out_rgb = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
     return vec4<f32>(out_rgb, 1.0);
@@ -307,15 +308,15 @@ fn fs_bloom_upsample(in: FsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
 
     // Arm Dual-Kawase 8-tap tent upsample: 4 cardinals (1/12 each) + 4 half-offset diagonals (2/12 each).
-    let s0 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  0.0)).rgb;
-    let s1 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  0.0)).rgb;
-    let s2 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -d.y)).rgb;
-    let s3 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  d.y)).rgb;
+    let s0 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  0.0), 0.0).rgb;
+    let s1 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( d.x,  0.0), 0.0).rgb;
+    let s2 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -d.y), 0.0).rgb;
+    let s3 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  d.y), 0.0).rgb;
 
-    let s4 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-hd.x, -hd.y)).rgb * 2.0;
-    let s5 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( hd.x, -hd.y)).rgb * 2.0;
-    let s6 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-hd.x,  hd.y)).rgb * 2.0;
-    let s7 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( hd.x,  hd.y)).rgb * 2.0;
+    let s4 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-hd.x, -hd.y), 0.0).rgb * 2.0;
+    let s5 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( hd.x, -hd.y), 0.0).rgb * 2.0;
+    let s6 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-hd.x,  hd.y), 0.0).rgb * 2.0;
+    let s7 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( hd.x,  hd.y), 0.0).rgb * 2.0;
 
     let tent = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * (1.0 / 12.0);
     return vec4<f32>(max(tent, vec3<f32>(0.0)) * max(u.params.y, 0.0), 1.0);

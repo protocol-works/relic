@@ -48,7 +48,7 @@ pub use feature::{
     FeatureScene, FeatureSsr, FeatureStereo, FeatureStereoMode, FeatureToneMapping, FeatureVbgi,
     FileExport, FineDetail, GaussianSplats, Gesture, GltfRoundTrip, HostSetup, LightShaftHall,
     LightShafts, LivingWater, NeonCrt, PbrPapers, Primitives, ProceduralGeometry, Readout, RigKind,
-    SplatLayer, StereoXr, SurfaceDetail, Typography, VbgiAtmosphere, WetReflections,
+    SkyClouds, SplatLayer, StereoXr, SurfaceDetail, Typography, VbgiAtmosphere, WetReflections,
     find_system_font,
 };
 pub use materials::{

@@ -61,6 +61,8 @@ pub mod bake;
 pub mod batched;
 pub mod bvh;
 pub mod camera;
+#[cfg(feature = "volumetric-clouds")]
+pub mod clouds;
 pub mod color;
 pub mod cull;
 pub mod curve;
@@ -131,6 +133,8 @@ pub use bake::{
 pub use batched::{BatchPart, BatchedMesh};
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
+#[cfg(feature = "volumetric-clouds")]
+pub use clouds::{MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig};
 pub use cull::{Frustum, FrustumPlane, bounding_sphere_of_aabb, transform_aabb};
 pub use curve::{
     ArcLengthTable, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,

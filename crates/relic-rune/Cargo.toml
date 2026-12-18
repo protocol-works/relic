@@ -20,6 +20,7 @@ wide-lines = ["relic/wide-lines"]
 foliage-wind = ["relic/foliage-wind"]
 water-caustics = ["relic/water-caustics"]
 xr = ["relic/xr"]
+volumetric-clouds = ["relic/volumetric-clouds"]
 tooling = ["rune/tooling"]
 
 [dependencies]

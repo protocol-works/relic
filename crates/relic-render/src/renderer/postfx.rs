@@ -5,6 +5,8 @@
 use relic_core::{Camera, Scene};
 
 use super::Renderer;
+#[cfg(feature = "volumetric-clouds")]
+use crate::post::VolumetricCloudSources;
 use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources};
 use crate::target::OffscreenTarget;
 
@@ -114,6 +116,8 @@ impl Renderer {
         let ssao_active = cfg.ssao.active();
         let outline_enabled = cfg.outline.enabled && cfg.outline.thickness_px > 0.0;
         composer.set_contact_shadow_light(contact_shadow_light(scene));
+        #[cfg(feature = "volumetric-clouds")]
+        composer.set_volumetric_clouds(VolumetricCloudSources::from_scene(scene));
         let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;

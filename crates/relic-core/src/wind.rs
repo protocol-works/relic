@@ -119,6 +119,15 @@ impl WindConfig {
     }
 }
 
+impl crate::Scene {
+    /// Configures the global wind field driving GPU vertex-shader foliage sway.
+    #[must_use]
+    pub fn with_wind(mut self, wind: WindConfig) -> Self {
+        self.wind = wind;
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

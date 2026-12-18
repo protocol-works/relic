@@ -69,6 +69,9 @@ water-caustics = ["water", "relic-core/water-caustics"]
 # `Renderer::encode_stereo_with_composer`). Default OFF so slim default/WASM builds pay zero code
 # size when unused.
 xr = ["relic-core/xr"]
+# Opt-in temporal 1/16th-pixel half-resolution procedural volumetric sky clouds (`VolumetricCloudConfig`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+volumetric-clouds = ["relic-core/volumetric-clouds"]
 
 [dependencies]
 bytemuck.workspace = true
