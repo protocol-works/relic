@@ -722,6 +722,14 @@ pub trait FeatureScene {
         false
     }
 
+    /// Offers a key press (`"w"`, `"a"`, `"s"`, `"d"`, `"ArrowUp"`, `"ArrowDown"`, `"ArrowLeft"`,
+    /// `"ArrowRight"`, `" "`) to the scene when no text field is focused. Returns `true` if the
+    /// scene consumed it.
+    fn key(&mut self, key: &str) -> bool {
+        let _ = key;
+        false
+    }
+
     /// The light shafts the host should draw over the scene right now, if any. Hosts without a
     /// light-shaft pass ignore it and show the scene without them.
     fn light_shafts(&self) -> Option<LightShafts> {

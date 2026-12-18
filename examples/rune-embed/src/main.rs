@@ -689,7 +689,7 @@ impl AppState {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
-            SceneKind::Feature(_) => self.feature_hover(cam.screen_ray(x, y, width, height)),
+            SceneKind::Feature(_) => self.feature_hover(self.feature_screen_ray(x, y, width, height)),
         }
     }
 
@@ -744,7 +744,7 @@ impl AppState {
                 self.refresh_cpu_render_stats();
                 1
             }
-            SceneKind::Feature(_) => self.feature_click(cam.screen_ray(x, y, width, height)),
+            SceneKind::Feature(_) => self.feature_click(self.feature_screen_ray(x, y, width, height)),
         }
     }
 
@@ -2608,6 +2608,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let fine = ev.mods.shift;
     if let Some(scene) = scene_menu::shortcut_scene(ev, tx.text_focused()) {
         s.set_scene(scene);
+        return true;
+    }
+    if s.feature_key(ev, tx.text_focused()) {
         return true;
     }
     match &ev.key {
