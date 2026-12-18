@@ -11,33 +11,40 @@ use relic_rune::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QualityPreset {
     Low,
-    Balanced,
+    Medium,
     High,
+    Ultra,
 }
 
 impl QualityPreset {
-    pub(crate) const ALL: [Self; 3] = [Self::Low, Self::Balanced, Self::High];
+    pub(crate) const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Low => "Low",
-            Self::Balanced => "Balanced",
+            Self::Medium => "Medium",
             Self::High => "High",
+            Self::Ultra => "Ultra",
         }
     }
 
     /// Reads a preset name as `--quality` and the page's `?quality=` spell it.
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|preset| preset.label().eq_ignore_ascii_case(name.trim()))
+        match name.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "balanced" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "ultra" => Some(Self::Ultra),
+            _ => None,
+        }
     }
 
     /// The next cheaper preset, if there is one.
     pub(crate) const fn lower(self) -> Option<Self> {
         match self {
-            Self::High => Some(Self::Balanced),
-            Self::Balanced => Some(Self::Low),
+            Self::Ultra => Some(Self::High),
+            Self::High => Some(Self::Medium),
+            Self::Medium => Some(Self::Low),
             Self::Low => None,
         }
     }
@@ -47,36 +54,139 @@ impl QualityPreset {
             Self::Low => QualitySettings {
                 render_scale: 0.5,
                 msaa: false,
+                aa: Some(AntiAliasing::Fxaa),
+                taa_upscaling: false,
+                hdr_compact: true,
                 postfx: true,
                 bloom: false,
                 ssao: false,
-                fxaa: true,
+                ssao_res: Some(SsaoResolution::Quarter),
+                vbgi: Some(false),
+                ssr: Some(false),
+                contact_shadows: Some(false),
                 particle_cap: PARTICLE_CAPS[0],
             },
-            Self::Balanced => QualitySettings {
+            Self::Medium => QualitySettings {
                 render_scale: 0.75,
                 msaa: false,
+                aa: None,
+                taa_upscaling: false,
+                hdr_compact: false,
                 postfx: true,
                 bloom: true,
-                ssao: false,
-                fxaa: true,
+                ssao: true,
+                ssao_res: Some(SsaoResolution::Half),
+                vbgi: None,
+                ssr: None,
+                contact_shadows: None,
                 particle_cap: PARTICLE_CAPS[1],
             },
             Self::High => QualitySettings {
                 render_scale: 1.0,
                 // Browser WebGPU viewports already run FXAA (and optional TAA) at high-DPI CSS
-                // backing sizes, where 4× MSAA adds ~40% GPU frame time; the quality pane's MSAA
-                // switch remains available when requested explicitly.
+                // backing sizes, where 4× MSAA adds ~40% GPU frame time; the settings overlay's
+                // MSAA selector remains available when requested explicitly.
                 msaa: !cfg!(target_arch = "wasm32"),
+                aa: None,
+                taa_upscaling: false,
+                hdr_compact: false,
                 postfx: true,
                 bloom: true,
                 ssao: true,
-                fxaa: true,
+                ssao_res: None,
+                vbgi: None,
+                ssr: None,
+                contact_shadows: None,
+                particle_cap: PARTICLE_CAPS[2],
+            },
+            Self::Ultra => QualitySettings {
+                render_scale: 1.0,
+                msaa: true,
+                aa: Some(AntiAliasing::Taa),
+                taa_upscaling: false,
+                hdr_compact: false,
+                postfx: true,
+                bloom: true,
+                ssao: true,
+                ssao_res: Some(SsaoResolution::Full),
+                vbgi: Some(true),
+                ssr: Some(true),
+                contact_shadows: Some(true),
                 particle_cap: PARTICLE_CAPS[2],
             },
         }
     }
 }
+
+/// Post-process anti-aliasing method selectable in the render settings overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AntiAliasing {
+    Off,
+    #[default]
+    Fxaa,
+    Smaa,
+    Taa,
+}
+
+impl AntiAliasing {
+    pub(crate) const ALL: [Self; 4] = [Self::Off, Self::Fxaa, Self::Smaa, Self::Taa];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fxaa => "FXAA",
+            Self::Smaa => "SMAA",
+            Self::Taa => "TAA",
+        }
+    }
+
+    pub(crate) const fn from_postfx(cfg: &PostProcessConfig) -> Self {
+        if cfg.taa.enabled {
+            Self::Taa
+        } else if cfg.smaa.enabled {
+            Self::Smaa
+        } else if cfg.fxaa {
+            Self::Fxaa
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Resolution tier for SSAO / VBGI sampling and bilateral blur.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SsaoResolution {
+    #[default]
+    Full,
+    Half,
+    Quarter,
+}
+
+impl SsaoResolution {
+    pub(crate) const ALL: [Self; 3] = [Self::Full, Self::Half, Self::Quarter];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::Half => "Half",
+            Self::Quarter => "Quarter",
+        }
+    }
+
+    pub(crate) const fn from_ssao(ssao: &SsaoConfig) -> Self {
+        if ssao.quarter_res {
+            Self::Quarter
+        } else if ssao.half_res {
+            Self::Half
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// Exposure range exposed by the render settings slider.
+pub(crate) const EXPOSURE_MIN: f32 = 0.4;
+pub(crate) const EXPOSURE_MAX: f32 = 2.5;
 
 /// The render scales the pane offers, as fractions of the viewport's pixel size.
 pub(crate) const RENDER_SCALES: [f32; 4] = [0.5, 0.67, 0.75, 1.0];
@@ -84,19 +194,32 @@ pub(crate) const RENDER_SCALES: [f32; 4] = [0.5, 0.67, 0.75, 1.0];
 /// The GPU particle counts the pane offers for the Physics scene.
 pub(crate) const PARTICLE_CAPS: [u32; 3] = [65_536, 262_144, 1_048_576];
 
-/// What the quality pane switches. Post-processing switches mask the effects a scene asks
-/// for: an effect draws when both the scene and these settings have it on.
+/// What the render settings overlay switches. `Option` fields leave the active scene's own
+/// choice intact until overridden by a preset or by hand.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QualitySettings {
     /// Fraction of the viewport's pixel size the 3D passes render at.
     pub(crate) render_scale: f32,
-    /// 4× MSAA on the scene pass.
+    /// 4× MSAA on the scene pass (`false` = 1×).
     pub(crate) msaa: bool,
+    /// Post-process anti-aliasing override (`None` = scene default).
+    pub(crate) aa: Option<AntiAliasing>,
+    /// Reconstruct full viewport size from the render scale when TAA is active.
+    pub(crate) taa_upscaling: bool,
+    /// 32-bit packed `Rg11b10Ufloat` HDR color/bloom/post-FX attachments.
+    pub(crate) hdr_compact: bool,
     /// HDR post-processing as a whole (tone mapping included).
     pub(crate) postfx: bool,
     pub(crate) bloom: bool,
     pub(crate) ssao: bool,
-    pub(crate) fxaa: bool,
+    /// SSAO / VBGI resolution divisor override (`None` = scene default).
+    pub(crate) ssao_res: Option<SsaoResolution>,
+    /// Visibility-Bitmask diffuse GI override (`None` = scene default).
+    pub(crate) vbgi: Option<bool>,
+    /// Stochastic screen-space reflections override (`None` = scene default).
+    pub(crate) ssr: Option<bool>,
+    /// Screen-space contact shadows override (`None` = scene default).
+    pub(crate) contact_shadows: Option<bool>,
     /// GPU compute particles in the Physics scene.
     pub(crate) particle_cap: u32,
 }
@@ -120,74 +243,115 @@ impl QualitySettings {
         pool.set_samples(self.samples())
     }
 
-    /// `scene`'s post-processing with the effects these settings switch off removed.
+    /// `scene`'s post-processing with these settings applied.
     pub(crate) fn mask_postfx(
         &self,
         scene: Option<PostProcessConfig>,
     ) -> Option<PostProcessConfig> {
         let mut cfg = scene.filter(|_| self.postfx)?;
+        cfg.hdr_compact = self.hdr_compact;
         cfg.bloom.enabled &= self.bloom;
         cfg.ssao.enabled &= self.ssao;
-        cfg.fxaa &= self.fxaa;
+        if let Some(res) = self.ssao_res {
+            match res {
+                SsaoResolution::Full => {
+                    cfg.ssao.half_res = false;
+                    cfg.ssao.quarter_res = false;
+                }
+                SsaoResolution::Half => {
+                    cfg.ssao.half_res = true;
+                    cfg.ssao.quarter_res = false;
+                }
+                SsaoResolution::Quarter => {
+                    cfg.ssao.half_res = false;
+                    cfg.ssao.quarter_res = true;
+                }
+            }
+        }
+        if let Some(vbgi) = self.vbgi {
+            cfg.ssao.vbgi = vbgi;
+            if vbgi {
+                cfg.ssao.enabled = true;
+            }
+        }
+        if let Some(ssr) = self.ssr {
+            cfg.ssr = if ssr {
+                if cfg.ssr.enabled {
+                    cfg.ssr
+                } else {
+                    SsrConfig::new()
+                }
+            } else {
+                SsrConfig::disabled()
+            };
+        }
+        if let Some(contact_shadows) = self.contact_shadows {
+            cfg.contact_shadows = if contact_shadows {
+                if cfg.contact_shadows.enabled {
+                    cfg.contact_shadows
+                } else {
+                    ContactShadowConfig::new()
+                }
+            } else {
+                ContactShadowConfig::disabled()
+            };
+        }
+        if let Some(aa) = self.aa {
+            match aa {
+                AntiAliasing::Off => {
+                    cfg.fxaa = false;
+                    cfg.smaa.enabled = false;
+                    cfg.taa.enabled = false;
+                }
+                AntiAliasing::Fxaa => {
+                    cfg.fxaa = true;
+                    cfg.smaa.enabled = false;
+                    cfg.taa.enabled = false;
+                }
+                AntiAliasing::Smaa => {
+                    cfg.fxaa = false;
+                    cfg.smaa = if cfg.smaa.enabled {
+                        cfg.smaa
+                    } else {
+                        SmaaConfig::new()
+                    };
+                    cfg.taa.enabled = false;
+                }
+                AntiAliasing::Taa => {
+                    let taa = if cfg.taa.enabled {
+                        cfg.taa
+                    } else {
+                        TaaConfig::new()
+                    };
+                    cfg.fxaa = false;
+                    cfg.smaa.enabled = false;
+                    cfg.taa = taa.with_upscaling(self.taa_upscaling);
+                }
+            }
+        } else if self.taa_upscaling && cfg.taa.enabled {
+            cfg.taa = cfg.taa.with_upscaling(true);
+        }
         Some(cfg)
     }
 }
 
-/// Temporal anti-aliasing as the quality pane sets it. Upscaling is a way of running TAA, so
-/// it cannot be on while TAA is off.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum TemporalAa {
-    /// Whatever the scene asks for.
-    #[default]
-    Off,
-    /// TAA at the render scale, stretched to the viewport like any other frame.
-    Native,
-    /// TAA reconstructing the viewport's full size from the render scale.
-    Upscaled,
+/// Global tone-mapping and exposure overrides from the render settings overlay.
+/// They persist across scene switches and presets until reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ColorOverrides {
+    pub(crate) tone_mapping: Option<ToneMapping>,
+    pub(crate) exposure: Option<f32>,
 }
 
-impl TemporalAa {
-    pub(crate) const fn taa(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-
-    pub(crate) const fn upscaling(self) -> bool {
-        matches!(self, Self::Upscaled)
-    }
-
-    /// The pane's TAA switch: on at native resolution, or off, taking upscaling with it.
-    #[must_use]
-    pub(crate) const fn toggle_taa(self) -> Self {
-        match self {
-            Self::Off => Self::Native,
-            Self::Native | Self::Upscaled => Self::Off,
+impl ColorOverrides {
+    fn apply(self, mut cfg: PostProcessConfig) -> PostProcessConfig {
+        if let Some(tm) = self.tone_mapping {
+            cfg.tone_mapping = tm;
         }
-    }
-
-    /// The pane's upscaling switch: on turns TAA on too, off leaves TAA on at native resolution.
-    #[must_use]
-    pub(crate) const fn toggle_upscaling(self) -> Self {
-        match self {
-            Self::Off | Self::Native => Self::Upscaled,
-            Self::Upscaled => Self::Native,
+        if let Some(exp) = self.exposure {
+            cfg.exposure = exp;
         }
-    }
-
-    /// `cfg` anti-aliased as this asks: the scene's own TAA settings if it has TAA on, the
-    /// defaults otherwise. FXAA and SMAA go off, since TAA already smooths the edges and either
-    /// would only soften its image. `Off` leaves `cfg` alone.
-    fn apply(self, cfg: PostProcessConfig) -> PostProcessConfig {
-        if !self.taa() {
-            return cfg;
-        }
-        let taa = if cfg.taa.enabled {
-            cfg.taa
-        } else {
-            TaaConfig::new()
-        };
-        cfg.with_fxaa(false)
-            .with_smaa(SmaaConfig::new().with_enabled(false))
-            .with_taa(taa.with_upscaling(self.upscaling()))
+        cfg
     }
 }
 
@@ -357,13 +521,13 @@ impl DeviceProfile {
             return if weak {
                 QualityPreset::Low
             } else {
-                QualityPreset::Balanced
+                QualityPreset::Medium
             };
         }
         match self.gpu {
             GpuClass::Discrete | GpuClass::Apple => QualityPreset::High,
             GpuClass::Unknown if self.cores.is_some_and(|c| c >= 8) => QualityPreset::High,
-            _ => QualityPreset::Balanced,
+            _ => QualityPreset::Medium,
         }
     }
 
@@ -432,11 +596,10 @@ pub(crate) struct Quality {
     settings: QualitySettings,
     profile: Option<DeviceProfile>,
     tuner: AutoTune,
-    /// Film grain and vignette, switched from the quality pane.
+    /// Film grain and vignette, switched from the render settings overlay.
     pub(crate) look: FilmLook,
-    /// TAA and temporal upscaling, switched from the quality pane. Presets and automatic
-    /// tuning only move the render scale, so both stay as set across them.
-    pub(crate) temporal: TemporalAa,
+    /// Global tone mapping and exposure overrides, switched from the render settings overlay.
+    pub(crate) color: ColorOverrides,
 }
 
 impl Default for Quality {
@@ -455,7 +618,10 @@ impl Quality {
             profile: None,
             tuner: AutoTune { seen: 0, slow: 0 },
             look: FilmLook::off(),
-            temporal: TemporalAa::Off,
+            color: ColorOverrides {
+                tone_mapping: None,
+                exposure: None,
+            },
         }
     }
 
@@ -475,12 +641,26 @@ impl Quality {
         &self.settings
     }
 
-    /// `scene`'s post-processing as it is drawn: the effects the settings switch off removed,
-    /// TAA (and upscaling) and the film look added. `None` while post-processing is off, which
-    /// drops both too.
+    /// `scene`'s post-processing as it is drawn: the settings, tone-mapping/exposure overrides,
+    /// and film look applied. `None` while post-processing is off.
     pub(crate) fn postfx(&self, scene: Option<PostProcessConfig>) -> Option<PostProcessConfig> {
         let cfg = self.settings.mask_postfx(scene)?;
-        Some(self.look.apply(self.temporal.apply(cfg)))
+        Some(self.look.apply(self.color.apply(cfg)))
+    }
+
+    /// Restores the recommended preset (or `High` when no device profile was detected) and
+    /// clears every manual override.
+    pub(crate) fn reset_defaults(&mut self) {
+        self.look = FilmLook::off();
+        self.color = ColorOverrides::default();
+        self.tuner.reset();
+        if let Some(profile) = &self.profile {
+            self.mode = QualityMode::Auto;
+            self.settings = profile.recommended().settings();
+        } else {
+            self.mode = QualityMode::Manual;
+            self.settings = QualityPreset::High.settings();
+        }
     }
 
     pub(crate) const fn profile(&self) -> Option<&DeviceProfile> {
@@ -640,75 +820,64 @@ mod tests {
         }
         assert_eq!(
             QualityPreset::parse(" balanced "),
-            Some(QualityPreset::Balanced)
+            Some(QualityPreset::Medium),
+            "legacy balanced alias maps to Medium"
         );
-        assert_eq!(QualityPreset::parse("ultra"), None);
-        let [low, balanced, high] = QualityPreset::ALL.map(QualityPreset::settings);
-        assert!(
-            low.render_scale < balanced.render_scale && balanced.render_scale < high.render_scale
-        );
-        assert!(
-            low.particle_cap < balanced.particle_cap && balanced.particle_cap < high.particle_cap
-        );
+        assert_eq!(QualityPreset::parse("ultra"), Some(QualityPreset::Ultra));
+        assert_eq!(QualityPreset::parse("bogus"), None);
+        let [low, medium, high, ultra] = QualityPreset::ALL.map(QualityPreset::settings);
+        assert!(low.render_scale < medium.render_scale && medium.render_scale < high.render_scale);
+        assert!(low.particle_cap < medium.particle_cap && medium.particle_cap < high.particle_cap);
         assert_eq!(high.msaa, !cfg!(target_arch = "wasm32"));
-        assert!(!low.msaa);
+        assert!(ultra.msaa && ultra.vbgi == Some(true) && ultra.ssr == Some(true));
+        assert!(!low.msaa && low.hdr_compact);
+        assert_eq!(QualityPreset::Ultra.lower(), Some(QualityPreset::High));
+        assert_eq!(QualityPreset::High.lower(), Some(QualityPreset::Medium));
+        assert_eq!(QualityPreset::Medium.lower(), Some(QualityPreset::Low));
         assert_eq!(QualityPreset::Low.lower(), None);
     }
 
     #[test]
-    fn upscaling_needs_taa_so_the_switches_move_together() {
-        use TemporalAa::{Native, Off, Upscaled};
-        assert_eq!(Off.toggle_taa(), Native);
-        assert_eq!(Native.toggle_taa(), Off);
-        assert_eq!(
-            Upscaled.toggle_taa(),
-            Off,
-            "TAA off takes upscaling with it"
-        );
-        assert_eq!(
-            Off.toggle_upscaling(),
-            Upscaled,
-            "upscaling on turns TAA on"
-        );
-        assert_eq!(Native.toggle_upscaling(), Upscaled);
-        assert_eq!(
-            Upscaled.toggle_upscaling(),
-            Native,
-            "TAA stays on at native size"
-        );
-    }
-
-    #[test]
-    fn pane_taa_keeps_a_scenes_own_settings_and_drops_edge_filters() {
+    fn aa_modes_and_postfx_overrides_apply_cleanly() {
         let tuned = TaaConfig::new().with_samples(8).with_feedback(0.8);
         let scene = PostProcessConfig::new()
             .with_smaa(SmaaConfig::new())
             .with_taa(tuned);
-        let drawn = |temporal, scene| {
-            let mut quality = Quality::fixed(QualityPreset::Low);
-            quality.temporal = temporal;
-            quality.postfx(Some(scene)).expect("post-processing is on")
-        };
 
-        let upscaled = drawn(TemporalAa::Upscaled, scene);
-        assert_eq!(upscaled.taa, tuned.with_upscaling(true));
-        assert!(!upscaled.fxaa && !upscaled.smaa.enabled);
-        let native = drawn(TemporalAa::Native, scene);
-        assert_eq!(native.taa, tuned, "the scene's TAA, without upscaling");
-        assert!(!native.fxaa && !native.smaa.enabled);
-        let off = drawn(TemporalAa::Off, scene);
-        assert_eq!(
-            (off.taa, off.smaa, off.fxaa),
-            (scene.taa, scene.smaa, scene.fxaa),
-            "off leaves the scene's anti-aliasing alone"
-        );
+        let mut quality = Quality::fixed(QualityPreset::Low);
+        quality.edit(|q| {
+            q.aa = Some(AntiAliasing::Taa);
+            q.taa_upscaling = true;
+            q.ssao = true;
+            q.ssao_res = Some(SsaoResolution::Half);
+            q.vbgi = Some(true);
+            q.ssr = Some(true);
+            q.contact_shadows = Some(true);
+            q.hdr_compact = true;
+        });
+        quality.color.tone_mapping = Some(ToneMapping::AgX);
+        quality.color.exposure = Some(1.65);
 
-        let plain = drawn(TemporalAa::Native, PostProcessConfig::new());
-        assert_eq!(
-            plain.taa,
-            TaaConfig::new(),
-            "default TAA where the scene has none"
-        );
+        let drawn = quality.postfx(Some(scene)).expect("post-processing is on");
+        assert_eq!(drawn.taa, tuned.with_upscaling(true));
+        assert!(!drawn.fxaa && !drawn.smaa.enabled);
+        assert!(drawn.ssao.enabled && drawn.ssao.vbgi && drawn.ssao.half_res);
+        assert!(drawn.ssr.enabled && drawn.contact_shadows.enabled && drawn.hdr_compact);
+        assert_eq!(drawn.tone_mapping, ToneMapping::AgX);
+        assert!((drawn.exposure - 1.65).abs() < 1e-6);
+
+        quality.edit(|q| q.aa = Some(AntiAliasing::Smaa));
+        let smaa = quality.postfx(Some(PostProcessConfig::new())).expect("on");
+        assert!(smaa.smaa.enabled && !smaa.fxaa && !smaa.taa.enabled);
+
+        quality.edit(|q| q.aa = Some(AntiAliasing::Off));
+        let off = quality.postfx(Some(scene)).expect("on");
+        assert!(!off.fxaa && !off.smaa.enabled && !off.taa.enabled);
+
+        quality.reset_defaults();
+        assert_eq!(quality.settings().preset(), Some(QualityPreset::High));
+        assert_eq!(quality.color, ColorOverrides::default());
+        assert_eq!(quality.look, FilmLook::off());
     }
 
     #[test]
@@ -794,7 +963,7 @@ mod tests {
         );
         assert_eq!(
             pick(T::IntegratedGpu, "Intel UHD", hints(false, Some(8), None)),
-            QualityPreset::Balanced
+            QualityPreset::Medium
         );
         assert_eq!(
             pick(T::Other, "", hints(false, Some(12), None)),
@@ -802,7 +971,7 @@ mod tests {
         );
         assert_eq!(
             pick(T::Other, "", hints(false, Some(4), None)),
-            QualityPreset::Balanced
+            QualityPreset::Medium
         );
         assert_eq!(
             pick(T::Cpu, "", hints(false, Some(32), None)),
@@ -811,7 +980,7 @@ mod tests {
         // A phone never starts on High, however its GPU is named.
         assert_eq!(
             pick(T::IntegratedGpu, "Apple A17", hints(true, Some(6), None)),
-            QualityPreset::Balanced
+            QualityPreset::Medium
         );
         assert_eq!(
             pick(T::Other, "", hints(true, Some(8), Some(4.0))),
@@ -873,7 +1042,7 @@ mod tests {
             );
         }
         assert_eq!(slow_window(&mut q), 1);
-        assert_eq!(q.label(), "Auto · Balanced");
+        assert_eq!(q.label(), "Auto · Medium");
         assert_eq!(slow_window(&mut q), 1);
         assert_eq!(slow_window(&mut q), 0, "Low is the floor");
         assert_eq!(q.settings().preset(), Some(QualityPreset::Low));

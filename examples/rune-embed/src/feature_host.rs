@@ -299,8 +299,8 @@ pub(crate) fn feature_deck() -> FeatureDeck {
 const fn detail_for(preset: QualityPreset) -> Detail {
     match preset {
         QualityPreset::Low => Detail::Low,
-        QualityPreset::Balanced => Detail::Balanced,
-        QualityPreset::High => Detail::High,
+        QualityPreset::Medium => Detail::Balanced,
+        QualityPreset::High | QualityPreset::Ultra => Detail::High,
     }
 }
 

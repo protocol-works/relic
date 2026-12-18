@@ -439,14 +439,70 @@ fn build_dock(s: &AppState, layout: HudLayout) -> El {
     ))
 }
 
+/// Dedicated top-bar Settings button with `,` hotkey hint; opens or closes the Render Settings
+/// overlay alongside the `Quality · ...` pill.
+fn settings_button(s: &AppState) -> El {
+    let active = s.panel == HudPanel::Settings;
+    row()
+        .key("btn-settings-open")
+        .role("button")
+        .label(format!(
+            "Render Settings (,): {}",
+            if active { "open" } else { "closed" }
+        ))
+        .px(11.0)
+        .py(5.5)
+        .gap(6.0)
+        .center_y()
+        .radius(999.0)
+        .fill(if active {
+            ui_color(0x2a2110, 0.92)
+        } else {
+            glass_bg()
+        })
+        .border(
+            1.0,
+            if active {
+                ui_color(0xffcb52, 0.58)
+            } else {
+                glass_border()
+            },
+        )
+        .hover_fill(ui_color(0xffffff, 0.08))
+        .cursor(Cursor::Pointer)
+        .box_shadow(glass_shadow())
+        .on_press(|s: &mut AppState| s.panel = s.panel.toggled(HudPanel::Settings))
+        .child(
+            text("Settings")
+                .font(font_style(10.8, 600.0))
+                .color(if active {
+                    ui_color(0xffe69c, 1.0)
+                } else {
+                    ui_color(0xedf0f5, 0.94)
+                }),
+        )
+        .child(keycap_pill(",", active))
+}
+
 /// Everything between the top bar and the dock of a wide window: the perf overlay and the
-/// scene's card (or the quality pane in its place) down the right edge.
+/// scene's card (or the render settings overlay in its place) down the right edge.
 fn wide_middle(s: &AppState) -> El {
-    let card = if s.panel == HudPanel::Settings {
-        Some(settings_panel::build_settings_card(s))
-    } else {
-        scene_card(s)
-    };
+    if s.panel == HudPanel::Settings {
+        let settings = settings_panel::build_settings_card(s, HudLayout::Wide);
+        let mut right = row().h_full().min_h(0.0).gap(8.0);
+        if s.show_perf_overlay {
+            right = right.child(col().child(build_perf_overlay_card(s)));
+        }
+        right = right.child(settings);
+        return row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .py(8.0)
+            .child(el().grow(1.0))
+            .child(right);
+    }
+    let card = scene_card(s);
     match (s.show_perf_overlay, card) {
         (false, None) => el().w_full().grow(1.0),
         (false, Some(card)) => row()
@@ -482,6 +538,7 @@ fn wide_hud(s: &AppState, insets: [f32; 4]) -> El {
             row()
                 .grow(1.0)
                 .gap(6.0)
+                .center_y()
                 .child(el().grow(1.0))
                 .child(occlude_3d(status_pill(s, layout)))
                 .child(occlude_3d(panel_chip(
@@ -490,7 +547,8 @@ fn wide_hud(s: &AppState, insets: [f32; 4]) -> El {
                     format!("Quality · {}", s.quality.label()),
                     HudPanel::Settings,
                     false,
-                ))),
+                )))
+                .child(occlude_3d(settings_button(s))),
         );
     el().absolute(0.0, 0.0)
         .w_full()
@@ -530,7 +588,7 @@ fn compact_hud(s: &AppState, insets: [f32; 4]) -> El {
     let has_controls = card.is_some();
     let open = match s.panel {
         HudPanel::Scenes => Some(scene_menu::build_scene_menu(s, layout)),
-        HudPanel::Settings => Some(settings_panel::build_settings_card(s)),
+        HudPanel::Settings => Some(settings_panel::build_settings_card(s, layout)),
         HudPanel::Controls => card,
         HudPanel::Closed => s.show_perf_overlay.then(|| build_perf_overlay_card(s)),
     };
@@ -554,7 +612,7 @@ fn compact_hud(s: &AppState, insets: [f32; 4]) -> El {
     chips = chips.child(occlude_3d(panel_chip(
         s,
         "btn-settings",
-        "Quality".to_string(),
+        "Settings".to_string(),
         HudPanel::Settings,
         true,
     )));
@@ -822,7 +880,7 @@ mod tests {
 
     #[test]
     fn the_pane_switches_presets_settings_and_the_particle_budget() {
-        let mut rt = runtime((1408.0, 768.0));
+        let mut rt = runtime((1408.0, 1280.0));
         click(&mut rt, "btn-settings");
         assert_eq!(rt.state.quality.label(), "High");
         assert!(
@@ -845,8 +903,8 @@ mod tests {
         assert!(
             rt.state
                 .active_postfx()
-                .is_some_and(|c| !c.bloom.enabled && !c.ssao.enabled && c.fxaa),
-            "Low keeps tone mapping and FXAA, drops bloom and SSAO"
+                .is_some_and(|c| !c.bloom.enabled && !c.ssao.enabled && c.fxaa && c.hdr_compact),
+            "Low keeps tone mapping, FXAA, and compact HDR, drops bloom and SSAO"
         );
 
         // Grain and vignette are a look, not a cost: switching them keeps the preset, and a
@@ -860,7 +918,7 @@ mod tests {
         click(&mut rt, "quality-vignette");
         assert_eq!(look(&rt), (true, true));
         assert_eq!(rt.state.quality.label(), "Low");
-        click(&mut rt, "quality-balanced");
+        click(&mut rt, "quality-medium");
         assert_eq!(look(&rt), (true, true));
         click(&mut rt, "quality-vignette");
         assert_eq!(look(&rt), (true, false));
@@ -876,6 +934,10 @@ mod tests {
 
         click(&mut rt, "quality-auto");
         assert_eq!(rt.state.quality.mode(), QualityMode::Auto);
+        click(&mut rt, "quality-ultra");
+        assert!(rt.state.active_postfx().is_some_and(|c| {
+            c.taa.enabled && c.ssao.vbgi && c.ssr.enabled && c.contact_shadows.enabled
+        }));
         click(&mut rt, "quality-high");
         assert_eq!(
             rt.state.tier4.compute_particle_count(),
@@ -885,45 +947,86 @@ mod tests {
     }
 
     #[test]
-    fn the_taa_switches_replace_fxaa_and_outlive_presets() {
+    fn the_aa_color_postfx_and_reset_controls_apply_across_scenes() {
+        let mut rt = runtime((1408.0, 1280.0));
+        rt.on_key = Some(on_key);
+        // `,` opens Render Settings and `Esc` closes it.
+        rt.key(KeyEvent {
+            key: Key::Text(",".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.panel, HudPanel::Settings);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.panel, HudPanel::Closed);
+
+        // Dedicated top-bar Settings button opens it too.
+        click(&mut rt, "btn-settings-open");
+        assert_eq!(rt.state.panel, HudPanel::Settings);
+
+        // AA selector: Off / FXAA / SMAA / TAA (+ upscaling).
+        click(&mut rt, "quality-aa-smaa");
+        assert!(
+            rt.state
+                .active_postfx()
+                .is_some_and(|c| c.smaa.enabled && !c.fxaa && !c.taa.enabled)
+        );
+        click(&mut rt, "quality-aa-taa");
+        assert!(
+            rt.state
+                .active_postfx()
+                .is_some_and(|c| c.taa.enabled && !c.taa.upscales() && !c.fxaa && !c.smaa.enabled)
+        );
+        click(&mut rt, "quality-upscaling");
+        assert!(
+            rt.state
+                .active_postfx()
+                .is_some_and(|c| c.taa.enabled && c.taa.upscales())
+        );
+        click(&mut rt, "quality-aa-off");
+        assert!(
+            rt.state
+                .active_postfx()
+                .is_some_and(|c| !c.fxaa && !c.smaa.enabled && !c.taa.enabled)
+        );
+
+        // Tone mapper, SSAO resolution, VBGI, SSR, Contact Shadows, Compact HDR persist across scenes.
+        click(&mut rt, "settings-tm-agx");
+        click(&mut rt, "quality-ssao-half");
+        click(&mut rt, "quality-vbgi");
+        click(&mut rt, "quality-ssr");
+        click(&mut rt, "quality-contact-shadows");
+        click(&mut rt, "quality-hdr-compact");
+        show(&mut rt, SceneKind::Materials);
+        let cfg = rt.state.active_postfx().expect("postfx on");
+        assert_eq!(cfg.tone_mapping, ToneMapping::AgX);
+        assert!(cfg.ssao.enabled && cfg.ssao.half_res && cfg.ssao.vbgi);
+        assert!(cfg.ssr.enabled && cfg.contact_shadows.enabled && cfg.hdr_compact);
+
+        // Reset Defaults restores everything cleanly.
+        click(&mut rt, "btn-settings-reset");
+        let reset = rt.state.active_postfx().expect("postfx on");
+        assert_eq!(reset.tone_mapping, ToneMapping::Aces);
+        assert!(!reset.ssao.vbgi && !reset.ssr.enabled && !reset.contact_shadows.enabled);
+        assert!(!reset.hdr_compact);
+    }
+
+    #[test]
+    fn settings_overlay_fits_between_top_bar_and_dock_on_768p() {
         let mut rt = runtime((1408.0, 768.0));
-        click(&mut rt, "btn-settings");
-        click(&mut rt, "quality-low");
-        // (TAA, upscaling, FXAA) as drawn.
-        let aa = |rt: &Runtime<AppState>| {
-            let cfg = rt.state.active_postfx().expect("post-processing is on");
-            (cfg.taa.enabled, cfg.taa.upscales(), cfg.fxaa)
-        };
-        assert_eq!(
-            aa(&rt),
-            (false, false, true),
-            "Low stretches its half-size render"
-        );
-
-        click(&mut rt, "quality-taa");
-        assert_eq!(aa(&rt), (true, false, false), "TAA replaces FXAA");
-        click(&mut rt, "quality-upscaling");
-        assert_eq!(
-            aa(&rt),
-            (true, true, false),
-            "TAA reconstructs the full size"
-        );
-        // They are how the render scale is shown, not settings of a preset: the preset stays,
-        // and choosing another keeps them on at that preset's scale.
-        assert_eq!(rt.state.quality.label(), "Low");
-        click(&mut rt, "quality-balanced");
-        assert_eq!(aa(&rt), (true, true, false));
-        click(&mut rt, "quality-auto");
-        assert_eq!(aa(&rt), (true, true, false));
-
-        click(&mut rt, "quality-upscaling");
-        assert_eq!(aa(&rt), (true, false, false), "TAA stays on at native size");
-        click(&mut rt, "quality-upscaling");
-        click(&mut rt, "quality-taa");
-        assert_eq!(
-            aa(&rt),
-            (false, false, true),
-            "TAA off takes upscaling along"
+        click(&mut rt, "btn-settings-open");
+        let ([_, y, _, h], _) = rt
+            .presented("settings-card")
+            .expect("settings card is visible");
+        let ([_, dock_y, _, _], _) = rt.presented("bottom-glass-dock").expect("dock is visible");
+        assert!(
+            y >= 40.0 && y + h <= dock_y + 1.0,
+            "settings card ({y}..{}) must sit cleanly above dock ({dock_y})",
+            y + h
         );
     }
 

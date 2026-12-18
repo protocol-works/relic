@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Demo (`examples/rune-embed`) — Comprehensive Render Settings Overlay
+
+- Upgraded the `examples/rune-embed` quality pane into a scrollable **Render Settings** overlay (`settings_panel.rs`, `quality.rs`, `hud.rs`, `relic_config.rs`) toggled by the top-right `Quality · ...` pill, a dedicated **Settings** button, or `,` / `Q` (and closed with `Esc`), applying live across all showcase scenes with `occlude_orbit_and_hover` pointer/scroll occlusion.
+- Added **Preset** (`Auto` / `Low` / `Medium` / `High` / `Ultra`), **Rendering** (`1×` / `4×` MSAA, `Off` / `FXAA` / `SMAA` / `TAA` + TAA Upscaling, `50%` / `67%` / `75%` / `100%` Render Scale, Compact HDR `Rg11b10Ufloat`), **Tone Mapping & Color** (`ACES` / `AgX` / `PBR Neutral` / `Reinhard` / `None` + `0.4..=2.5` Exposure slider), **Post-Processing** (Bloom, SSAO + `Full` / `Half` / `Quarter` resolution, VBGI, SSR, Contact Shadows, Film Grain, Vignette, GPU particle budget), and **Diagnostics** (Performance / GPU Timings HUD toggle + **Reset Defaults**).
+
 ### Performance — 4-Mip Linear-Depth VBGI, Motion-Gated Register-Unrolled TAA Resolve & Zero-Blit-Ping-Pong Bloom
 
 - **VBGI (`1.86–2.41×` faster `vbgi` + `1.34–1.95×` faster `contact shadows` VBGI fold on Apple M5 Metal):**

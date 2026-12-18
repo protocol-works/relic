@@ -559,31 +559,6 @@ impl AppState {
         self.refresh_cpu_render_stats();
     }
 
-    fn set_tone_mapping(&mut self, tm: ToneMapping) {
-        self.postfx_enabled = true;
-        self.postfx_config.tone_mapping = tm;
-    }
-
-    fn cycle_tone_mapping(&mut self) {
-        self.postfx_enabled = true;
-        self.postfx_config.tone_mapping = next_tone_mapping(self.postfx_config.tone_mapping);
-    }
-
-    fn set_exposure_frac(&mut self, frac: f32) {
-        self.postfx_enabled = true;
-        let f = frac.clamp(0.0, 1.0);
-        self.postfx_config.exposure =
-            MIN_TIER2_EXPOSURE + f * (MAX_TIER2_EXPOSURE - MIN_TIER2_EXPOSURE);
-    }
-
-    fn step_exposure(&mut self, up: bool, fine: bool) {
-        self.postfx_enabled = true;
-        let delta = if fine { 0.05 } else { 0.15 };
-        let signed = if up { delta } else { -delta };
-        self.postfx_config.exposure =
-            (self.postfx_config.exposure + signed).clamp(MIN_TIER2_EXPOSURE, MAX_TIER2_EXPOSURE);
-    }
-
     fn set_bloom_intensity_frac(&mut self, frac: f32) {
         self.postfx_enabled = true;
         let intensity = frac.clamp(0.0, 1.0) * 1.20;
@@ -2618,7 +2593,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.show_perf_overlay = !s.show_perf_overlay;
             true
         }
-        Key::Text(k) if k.eq_ignore_ascii_case("q") => {
+        Key::Escape if s.panel != HudPanel::Closed => {
+            s.panel = HudPanel::Closed;
+            true
+        }
+        Key::Text(k) if k == "," || k.eq_ignore_ascii_case("q") => {
             s.panel = s.panel.toggled(HudPanel::Settings);
             true
         }
@@ -2887,9 +2866,11 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
             }
             "--perf" => cli.perf = true,
             "--quality" => {
-                let value = it.next().ok_or("--quality needs auto|low|balanced|high")?;
+                let value = it
+                    .next()
+                    .ok_or("--quality needs auto|low|medium|high|ultra")?;
                 cli.quality = Some(QualityChoice::parse(&value).ok_or_else(|| {
-                    format!("--quality expects auto|low|balanced|high, got '{value}'")
+                    format!("--quality expects auto|low|medium|high|ultra, got '{value}'")
                 })?);
             }
             "--panel" => {
@@ -3063,7 +3044,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!(
-                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--quality auto|low|balanced|high] [--panel scenes|controls|settings] [--size WxH] [--font FONT.ttf] [--set CONTROL=VALUE]... [RUNE_TOOLING_FLAGS...]"
+                "rune-embed: {e}\nusage: rune-embed [--snap PATH | --ui-snap PATH] [--scene sculpture|materials|raycast|postfx|studio|physics|FEATURE_ID] [--sculpture] [--materials] [--raycast] [--animation] [--studio] [--physics|--arena] [--postfx|--no-postfx] [--lights 0..128] [--particles 0..250000] [--fire-cannon] [--frames N] [--at SECONDS] [--perf] [--quality auto|low|medium|high|ultra] [--panel scenes|controls|settings] [--size WxH] [--font FONT.ttf] [--set CONTROL=VALUE]... [RUNE_TOOLING_FLAGS...]"
             );
             std::process::exit(2);
         }
