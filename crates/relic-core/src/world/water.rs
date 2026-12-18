@@ -2,7 +2,13 @@
 
 use super::{Group, Scene};
 use crate::scene::NodeId;
+#[cfg(feature = "water-ripples")]
+use crate::water::WaterRippleImpulse;
 use crate::water::{Water, WaterEntry};
+
+/// Maximum number of recent [`WaterRippleImpulse`] events retained in a [`Scene`]'s queue.
+#[cfg(feature = "water-ripples")]
+const MAX_QUEUED_WATER_RIPPLES: usize = 64;
 
 impl Scene {
     /// Adds a root [`Water`] surface and returns its [`NodeId`].
@@ -37,6 +43,56 @@ impl Scene {
     pub fn water_mut(&mut self, id: NodeId) -> Option<&mut WaterEntry> {
         self.offscreen.waters.iter_mut().find(|w| w.node == id)
     }
+
+    /// Enqueues a [`WaterRippleImpulse`] at the current [`Scene::time`] for every water surface
+    /// with [`crate::WaterSurface::ripples_sim`] enabled.
+    #[cfg(feature = "water-ripples")]
+    pub fn push_water_ripple(&mut self, impulse: WaterRippleImpulse) {
+        self.offscreen.next_water_ripple_seq =
+            self.offscreen.next_water_ripple_seq.saturating_add(1);
+        let seq = self.offscreen.next_water_ripple_seq;
+        let t = if self.time.is_finite() {
+            self.time
+        } else {
+            0.0
+        };
+        if self.offscreen.water_ripples.len() >= MAX_QUEUED_WATER_RIPPLES {
+            let excess = self.offscreen.water_ripples.len() + 1 - MAX_QUEUED_WATER_RIPPLES;
+            self.offscreen.water_ripples.drain(0..excess);
+        }
+        self.offscreen.water_ripples.push((seq, t, impulse));
+    }
+
+    /// Queued `(sequence, scene_time, impulse)` water ripple impulses.
+    #[cfg(feature = "water-ripples")]
+    pub fn water_ripples(&self) -> &[(u64, f32, WaterRippleImpulse)] {
+        &self.offscreen.water_ripples
+    }
+
+    /// Water ripple impulses enqueued strictly after sequence `last_seq`.
+    #[cfg(feature = "water-ripples")]
+    pub fn water_ripples_since(
+        &self,
+        last_seq: u64,
+    ) -> impl Iterator<Item = (u64, f32, WaterRippleImpulse)> + '_ {
+        self.offscreen
+            .water_ripples
+            .iter()
+            .copied()
+            .filter(move |(seq, _, _)| *seq > last_seq)
+    }
+
+    /// Latest monotonic sequence number assigned to a water ripple impulse (`0` when none pushed).
+    #[cfg(feature = "water-ripples")]
+    pub fn water_ripple_seq(&self) -> u64 {
+        self.offscreen.next_water_ripple_seq
+    }
+
+    /// Clears queued water ripple impulses.
+    #[cfg(feature = "water-ripples")]
+    pub fn clear_water_ripples(&mut self) {
+        self.offscreen.water_ripples.clear();
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +125,36 @@ mod tests {
         scene.clear();
         assert!(scene.waters().is_empty());
         assert!(scene.water_mut(pond).is_none());
+    }
+
+    #[cfg(feature = "water-ripples")]
+    #[test]
+    fn water_ripple_impulses_queue_monotonically_and_bound_capacity() {
+        let mut scene = Scene::new();
+        assert_eq!(scene.water_ripple_seq(), 0);
+        assert!(scene.water_ripples().is_empty());
+
+        scene.time = 0.5;
+        scene.push_water_ripple(WaterRippleImpulse::new([1.0, -0.5], 0.3, -0.6));
+        assert_eq!(scene.water_ripple_seq(), 1);
+        let since0: Vec<_> = scene.water_ripples_since(0).collect();
+        assert_eq!(since0.len(), 1);
+        assert_eq!(since0[0].0, 1);
+        assert_eq!(since0[0].1, 0.5);
+        assert_eq!(since0[0].2.world_xz, [1.0, -0.5]);
+        assert_eq!(scene.water_ripples_since(1).count(), 0);
+
+        for i in 0..80 {
+            scene.time = 1.0 + i as f32 * 0.01;
+            scene.push_water_ripple(WaterRippleImpulse::new([i as f32, 0.0], 0.25, 0.4));
+        }
+        assert_eq!(scene.water_ripples().len(), MAX_QUEUED_WATER_RIPPLES);
+        assert_eq!(scene.water_ripple_seq(), 81);
+        assert_eq!(scene.water_ripples()[0].0, 18);
+
+        scene.clear_water_ripples();
+        assert!(scene.water_ripples().is_empty());
+        scene.clear();
+        assert_eq!(scene.water_ripple_seq(), 0);
     }
 }

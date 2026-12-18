@@ -15,6 +15,8 @@ use crate::camera::{Camera, Ray};
 use crate::clouds::VolumetricCloudConfig;
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvironmentConfig;
+#[cfg(feature = "grass-blades")]
+use crate::grass::GrassFieldConfig;
 use crate::irradiance_volume::IrradianceVolume;
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
@@ -136,6 +138,9 @@ pub struct Scene {
     /// Optional GPU Geometry Clipmaps / CDLOD terrain (`--features terrain-clipmaps`).
     #[cfg(feature = "terrain-clipmaps")]
     pub terrain: Option<TerrainConfig>,
+    /// Optional GPU instanced analytical Cubic-Bezier grass blades (`--features grass-blades`).
+    #[cfg(feature = "grass-blades")]
+    pub grass: Option<GrassFieldConfig>,
 }
 
 impl Default for Scene {
@@ -193,6 +198,8 @@ impl Scene {
             audio_spectrum: None,
             #[cfg(feature = "terrain-clipmaps")]
             terrain: None,
+            #[cfg(feature = "grass-blades")]
+            grass: None,
         }
     }
 

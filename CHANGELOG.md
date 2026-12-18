@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Mixed-Precision `f16` PBR BRDF, `subgroupOr` Scalarized Light Loop & `CoatedSurface` Profile
+
+- Extended adapter-masked `SHADER_F16` (`enable f16;`) into all four forward PBR fragment profiles (`mesh/lean_brdf_wgsl.rs`, `mesh/coated_f16_wgsl.rs`, `mesh/wgsl_f16.rs`), keeping `world_pos`, shadow coords, UVs, and the multi-light radiance accumulator in `f32` (`51.3–56.0 dB` PSNR parity vs `f32`).
+- Added adapter-masked `SUBGROUP_FEATURES` (`wgpu::Features::SUBGROUP`), `supported_subgroup_features`, `supports_subgroups`, `GpuContextOptions::with_subgroups(bool)`, `RelicConfig::with_subgroups(bool)`, `RelicFrame::supports_subgroups`, and `bench_engine --subgroups` (`wgpu::Features::empty()` default), scalarizing clustered point-light bitmasks via uniform-control-flow `subgroupOr` (`99.0 dB` bit-identical parity).
+- Automatically split `MeshShadingProfile::Physical` into `CoatedSurface` (`mesh/coated_wgsl.rs`, `10` instance attrs = `160 B`, `32`-float `VertOut` for `clearcoat`/`wetness`/`sheen`/`glints`/`DetailMap`/`Parallax`/`hex_tiling` without `transmission`/`translucency`/`anisotropy`/`iridescence`) vs `FullPhysical`, delivering `1.1837×` geomean full-frame speedup across all 19 `bench_engine` configs (`native 2560×1440 TAA`: `20.848 -> 16.743 ms`, `-19.69%`).
+
+### Features — Opt-In Interactive 2D Shallow-Water Ripple Simulation (`water-ripples`)
+
+- Added the opt-in `water-ripples` Cargo feature across `relic-core`, `relic-render`, `relic`, and `relic-rune` (default OFF so default and WASM builds add `0` bytes; implies `water` in `relic-render`).
+- Added `WaterRippleImpulse { world_xz, radius, strength }`, `WaterSurface::with_ripples_sim(bool)`, `WaterSurface::with_ripple_damping(f32)`, and `Scene::push_water_ripple(impulse)` (`crates/relic-core/src/{water,world/water,world/offscreen}.rs`) with monotonic deterministic sequencing.
+- Added a `256 × 256` ping-pong `Rgba16Float` 5-tap Laplacian shallow-water wave simulation fragment pass (`crates/relic-render/src/water/ripples.rs`, `Features::empty()`, `Limits::downlevel_defaults()`, zero pipelines/VRAM/`0.000 ms` when unused) whose simulated heightfield and tangent-space slopes feed directly into `WaterPass`'s analytic Snell refraction, specular reflections, and `water-caustics`.
+- Updated the `living-water` showcase scene (`examples/scenes/src/feature/living_water.rs`, enabled in `examples/rune-embed/Cargo.toml`) with live **Interactive ripples** and **Raindrops** toggles plus click-on-pool concentric ripple dropping.
+
+### Features — Opt-In Analytical Cubic-Bezier Grass Blades (`grass-blades`) & `grass-meadow` Showcase
+
+- Added the opt-in `grass-blades` Cargo feature (default OFF, zero default WASM size impact) across `relic-core`, `relic-render`, `relic`, `relic-rune`, and `relic-example-scenes`, introducing `GrassFieldConfig` and `GrassInteractor` (up to 4 dynamic spherical trampling interactors) on `Scene` (`Scene::with_grass` / `set_grass` / `grass` / `grass_mut`).
+- Added lazily allocated `GrassPass` (`crates/relic-render/src/grass.rs`, `grass/wgsl.rs`) rendering tens of thousands of 7-vertex tapered Cubic-Bezier grass blades in a single instanced draw call (`0` vertex/instance buffers, `0` per-frame CPU uploads, `0` alpha-cutout overdraw, `wgpu::Features::empty()` + `Limits::downlevel_defaults()`) with deterministic GPU hash scatter, layered travelling wind gusts, radial trampling bend, analytic Bezier normals, CSM sun shadows, backlit subsurface tip translucency, and smooth distance fade.
+- Added the `grass-meadow` (`"Wind Meadow"`) showcase scene in `examples/scenes` and `examples/rune-embed` featuring 65,000 golden-hour analytical Bezier grass blades parted by an orbiting heavy bronze sphere with live Blade count, Wind strength, Blade height, Trample sphere, and Wind & orbit controls (`0%` GPU when paused).
+
+### Features — Opt-In Screen-Space Anamorphic Lens Flare & Chromatic Ghosts (`--features lens-flare`)
+
+- Added opt-in `lens-flare` Cargo feature (default OFF = `0` KB default WASM bloat) across `relic-core`, `relic-render`, `relic`, and `relic-rune` with `LensFlareConfig` (`enabled`, `intensity`, `threshold`, `ghost_count`, `ghost_dispersal`, `halo_width`, `anamorphic_stretch`, `chromatic_distortion`, `Default` disabled + `with_*` builders) exposed via `PostProcessConfig::with_lens_flare` (respected by `PostProcessConfig::is_noop()`).
+- Added lazy `LensFlareStage` (`crates/relic-render/src/post/lens_flare.rs`, `#![forbid(unsafe_code)]`, `Features::empty()`, `Limits::downlevel_defaults()`) piggybacking directly on `EffectComposer`'s bloom downsample/upsample pyramid (reading quarter-res `bloom_mips[1]` into 1/8-res `bloom_mips[2]` with free tent upsampling into HDR before tone mapping — zero extra scene pass, zero extra VRAM when bloom is active, zero pipelines and `0.000 ms` when disabled, `~0.15 ms` median @ 1440p Metal).
+- Wired live **Lens flare** toggle and **Flare intensity** slider into the `sky-clouds` showcase scene (`examples/scenes/src/feature/sky_clouds.rs`, `examples/rune-embed`).
+
 ### Performance — Opt-In Motion-Bounded Planar Reflector & Water Reflection Caching
 
 - Added opt-in `.with_cache_motion_threshold(position_eps, angle_rad_eps)` (default `None` = always redraw) and `.with_redraw_interval(frames)` (default `1` = every frame) builders on both `Reflector` and `WaterSurface` (`crates/relic-core/src/{offscreen,water}.rs`), plus `RenderStats::cached_reflections` telemetry.

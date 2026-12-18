@@ -361,6 +361,8 @@ pub mod prelude {
         torus_mesh, transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
         unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
+    #[cfg(feature = "water-ripples")]
+    pub use relic_core::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
     #[cfg(feature = "ktx2")]
     pub use relic_image::decode_ktx2;
     #[cfg(feature = "webp")]
@@ -433,12 +435,19 @@ pub mod prelude {
     };
     #[cfg(feature = "vat")]
     pub use relic_render::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+    #[cfg(feature = "grass-blades")]
+    pub use relic_render::{
+        GrassFieldConfig, GrassInteractor, GrassPass, GrassUniforms, MAX_GRASS_AREA_SIZE,
+        MAX_GRASS_BLADES, MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
+    };
     #[cfg(feature = "terrain-clipmaps")]
     pub use relic_render::{
         HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
         MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
         TerrainPalette, TerrainPass, TerrainUniforms,
     };
+    #[cfg(feature = "lens-flare")]
+    pub use relic_render::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
     #[cfg(feature = "volumetric-clouds")]
     pub use relic_render::{
         MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,

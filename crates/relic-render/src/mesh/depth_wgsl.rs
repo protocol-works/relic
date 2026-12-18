@@ -37,7 +37,7 @@ pub(crate) struct MeshColorMode {
 impl MeshColorMode {
     pub(crate) const STANDARD: Self = Self {
         opaque: OpaqueColorMode::Standard,
-        profile: MeshShadingProfile::Physical,
+        profile: MeshShadingProfile::FullPhysical,
     };
 
     #[inline]

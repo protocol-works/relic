@@ -80,9 +80,13 @@ pub mod gltf_export;
 mod gltf_image;
 mod gltf_material;
 mod gltf_primitive;
+#[cfg(feature = "grass-blades")]
+pub mod grass;
 pub mod helpers;
 pub mod instanced;
 pub mod irradiance_volume;
+#[cfg(feature = "lens-flare")]
+pub mod lens_flare;
 pub mod lightmap;
 pub mod lod;
 pub mod material;
@@ -175,9 +179,16 @@ pub use gizmo::{
     GizmoMode, GizmoSpace, TransformControls,
 };
 pub use gltf_export::{GltfExporter, GltfImageFormat, write_glb};
+#[cfg(feature = "grass-blades")]
+pub use grass::{
+    GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
+    MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
+};
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
 pub use instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
+#[cfg(feature = "lens-flare")]
+pub use lens_flare::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_screen_height};
 pub use material::{
@@ -234,6 +245,8 @@ pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
 };
+#[cfg(feature = "water-ripples")]
+pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};
 #[cfg(feature = "foliage-wind")]
 pub use wind::WindConfig;

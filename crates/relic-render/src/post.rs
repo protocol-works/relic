@@ -42,6 +42,8 @@ mod film;
 mod froxel;
 mod froxel_sources;
 mod introspect;
+#[cfg(feature = "lens-flare")]
+mod lens_flare;
 mod outline;
 mod outline_mask;
 mod pass_timer;
@@ -84,6 +86,8 @@ pub use froxel::{
     MAX_FROXEL_LIGHTS,
 };
 pub use outline_mask::OutlineMaskPipeline;
+#[cfg(feature = "lens-flare")]
+pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]
 pub use relic_core::{
     MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
@@ -805,9 +809,12 @@ impl EffectComposer {
         if !config.ssao.vbgi_active() && self.attachments.vbgi.take().is_some() {
             self.attachments.composite_bg_dirty = true;
         }
-        if !(config.bloom.enabled && config.bloom.intensity > 0.0)
-            && self.attachments.bloom.take().is_some()
-        {
+        #[cfg(feature = "lens-flare")]
+        let keep_bloom_pyramid =
+            (config.bloom.enabled && config.bloom.intensity > 0.0) || config.lens_flare_active();
+        #[cfg(not(feature = "lens-flare"))]
+        let keep_bloom_pyramid = config.bloom.enabled && config.bloom.intensity > 0.0;
+        if !keep_bloom_pyramid && self.attachments.bloom.take().is_some() {
             self.attachments.composite_bg_dirty = true;
         }
         #[cfg(feature = "postfx-cinematic")]
@@ -1029,6 +1036,11 @@ impl EffectComposer {
         let run_classic_ssao = self.config.ssao.ssao_only_active();
         let run_ssao = run_vbgi || run_classic_ssao;
         let run_bloom = self.config.bloom.enabled && self.config.bloom.intensity > 0.0;
+        #[cfg(feature = "lens-flare")]
+        let run_lens_flare = self.config.lens_flare_active();
+        #[cfg(not(feature = "lens-flare"))]
+        let run_lens_flare = false;
+        let need_bloom_pyramid = run_bloom || run_lens_flare;
         let run_smaa = self.config.smaa_active();
         let run_fxaa = self.config.fxaa_active();
         #[cfg(feature = "postfx-cinematic")]
@@ -1055,7 +1067,7 @@ impl EffectComposer {
             }
         }
         self.prepare_hdr_chain(device, queue, camera, run_ssao);
-        if run_bloom {
+        if need_bloom_pyramid {
             self.ensure_bloom_attachments(device);
         } else if self.attachments.bloom.take().is_some() {
             self.attachments.composite_bg_dirty = true;
@@ -1105,31 +1117,112 @@ impl EffectComposer {
         // Lazy HDR chain: contact shadows, screen-space reflections, depth of field.
         self.encode_hdr_chain(device, queue, encoder, belt.as_deref_mut(), camera);
 
-        // Stage 2: Dual-Kawase HDR bloom mip pyramid + additive tent upsample (`post/bloom.rs`).
+        // Stage 2: Dual-Kawase HDR bloom mip pyramid + optional screen-space lens flare
+        // (`post/bloom.rs`, `post/lens_flare.rs`).
+        let upsample_weight = self.config.bloom.radius.clamp(0.05, 1.5);
+        let (_last_upsample_weight, bloom_gain) = self
+            .attachments
+            .bloom
+            .as_ref()
+            .map_or((upsample_weight, 1.0), |b| {
+                bloom::skipped_level_weights(upsample_weight, b.skipped)
+            });
         if run_bloom {
-            self.encode_bloom(queue, encoder, belt.as_deref_mut());
+            let threshold = self.config.bloom.threshold;
+            let knee = self.config.bloom.knee;
+            self.encode_bloom_downsample(
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                threshold,
+                knee,
+                MAX_BLOOM_MIPS,
+            );
+            #[cfg(feature = "lens-flare")]
+            if run_lens_flare {
+                let wrote_mip2 = self
+                    .attachments
+                    .bloom
+                    .as_ref()
+                    .is_some_and(|b| b.bloom_mips.len() >= 3);
+                let up_factor = if wrote_mip2 {
+                    upsample_weight * _last_upsample_weight
+                } else {
+                    1.0
+                };
+                let bloom_eff =
+                    (self.config.bloom.intensity.max(0.0) * bloom_gain * up_factor).max(1e-4);
+                let extra_threshold =
+                    (self.config.lens_flare.threshold - self.config.bloom.threshold).max(0.0);
+                let _ = self.encode_lens_flare(
+                    device,
+                    queue,
+                    encoder,
+                    belt.as_deref_mut(),
+                    1.0 / bloom_eff,
+                    extra_threshold,
+                    true,
+                );
+            }
+            self.encode_bloom_upsample(encoder);
+        } else {
+            #[cfg(feature = "lens-flare")]
+            if run_lens_flare {
+                let threshold = self.config.lens_flare.threshold;
+                self.encode_bloom_downsample(
+                    queue,
+                    encoder,
+                    belt.as_deref_mut(),
+                    threshold,
+                    0.25,
+                    2,
+                );
+                let wrote_mip2 = self.encode_lens_flare(
+                    device,
+                    queue,
+                    encoder,
+                    belt.as_deref_mut(),
+                    1.0 / (upsample_weight * _last_upsample_weight).max(1e-4),
+                    0.0,
+                    false,
+                );
+                if wrote_mip2 {
+                    self.encode_bloom_upsample_from_level2_replace(encoder);
+                }
+            }
         }
 
-        // Stage 3: HDR + AO + Bloom composite + display Tone Mapping (`None`, `Reinhard`, `Aces`, `AgX`).
+        // Stage 3: HDR + AO + Bloom/Lens-Flare composite + display Tone Mapping.
         let composite_dst_format = if run_ldr {
             FXAA_INTERMEDIATE_FORMAT
         } else {
             dst_format
         };
-        let bloom_gain = self.attachments.bloom.as_ref().map_or(1.0, |b| {
-            bloom::skipped_level_weights(self.config.bloom.radius.clamp(0.05, 1.5), b.skipped).1
-        });
+        let composite_bloom = run_bloom
+            || (run_lens_flare
+                && self
+                    .attachments
+                    .bloom
+                    .as_ref()
+                    .is_some_and(|b| b.bloom_mips.len() >= 2));
         let apply_ao = run_ssao && !self.lazy.ao_folded;
         let bilateral_ao = apply_ao && self.config.ssao.is_downsampled();
-        let comp_u = CompositeUniforms::new(&self.config, apply_ao, run_bloom, run_ldr)
-            .with_bloom_gain(bloom_gain)
-            .with_bilateral_ao(
-                bilateral_ao,
-                camera.proj_matrix().inverse(),
-                self.config.ssao.radius,
-                hdr_w,
-                hdr_h,
-            );
+        let mut comp_u = CompositeUniforms::new(&self.config, apply_ao, composite_bloom, run_ldr);
+        if run_bloom {
+            comp_u = comp_u.with_bloom_gain(bloom_gain);
+        } else {
+            #[cfg(feature = "lens-flare")]
+            if composite_bloom {
+                comp_u = comp_u.with_bloom_intensity(1.0);
+            }
+        }
+        let comp_u = comp_u.with_bilateral_ao(
+            bilateral_ao,
+            camera.proj_matrix().inverse(),
+            self.config.ssao.radius,
+            hdr_w,
+            hdr_h,
+        );
         crate::upload::write_buffer_maybe_belt(
             queue,
             encoder,
@@ -1139,7 +1232,7 @@ impl EffectComposer {
             bytemuck::bytes_of(&comp_u),
         );
 
-        let comp_key = CompositeKey::new(&self.config, apply_ao, run_bloom, run_ldr);
+        let comp_key = CompositeKey::new(&self.config, apply_ao, composite_bloom, run_ldr);
         let _ = self.active_composite_pipelines_mut(device).pipeline_for(
             device,
             composite_dst_format,

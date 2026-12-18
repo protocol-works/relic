@@ -55,6 +55,8 @@ impl UpstreamConfig {
             hdr_compact: _,
             #[cfg(feature = "postfx-cinematic")]
                 cinematic: _,
+            #[cfg(feature = "lens-flare")]
+                lens_flare: _,
         } = *config;
         Self {
             ssao,

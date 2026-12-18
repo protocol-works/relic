@@ -63,6 +63,8 @@ pub mod context;
 pub mod decal;
 #[cfg(any(feature = "water", feature = "decals"))]
 mod depth_copy;
+#[cfg(feature = "grass-blades")]
+pub mod grass;
 pub mod ibl;
 mod irradiance_volume;
 mod light_clusters;
@@ -110,12 +112,14 @@ pub use compute::{
 pub use context::supports_compute;
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
-    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SHADER_F16_FEATURES, SceneUniforms,
-    TargetFormats, supported_hdr_compact_features, supported_shader_f16_features,
-    supports_hdr_compact, supports_shader_f16,
+    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SHADER_F16_FEATURES, SUBGROUP_FEATURES,
+    SceneUniforms, TargetFormats, supported_hdr_compact_features, supported_shader_f16_features,
+    supported_subgroup_features, supports_hdr_compact, supports_shader_f16, supports_subgroups,
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
+#[cfg(feature = "grass-blades")]
+pub use grass::{GRASS_BLADE_TRIANGLES, GRASS_BLADE_VERTICES, GrassPass, GrassUniforms};
 pub use ibl::{
     DummyIbl, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE,
     IblCache, IblEnvironment, SkyboxParams, SkyboxPass, TRANSMISSION_GRAB_MIPS,
@@ -143,6 +147,8 @@ pub use post::{
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+#[cfg(feature = "lens-flare")]
+pub use post::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]
 pub use post::{
     MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
@@ -150,6 +156,11 @@ pub use post::{
 };
 #[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
+#[cfg(feature = "grass-blades")]
+pub use relic_core::{
+    GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
+    MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
+};
 #[cfg(feature = "terrain-clipmaps")]
 pub use relic_core::{
     HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,

@@ -11,10 +11,13 @@ publish = false
 wide-lines = ["relic-core/wide-lines"]
 foliage-wind = ["relic-core/foliage-wind"]
 water-caustics = ["relic-core/water-caustics"]
+water-ripples = ["relic-core/water-ripples"]
 xr = ["relic-core/xr"]
 volumetric-clouds = ["relic-core/volumetric-clouds"]
 audio-reactive = ["relic-core/audio-reactive"]
 terrain-clipmaps = ["relic-core/terrain-clipmaps"]
+grass-blades = ["relic-core/grass-blades"]
+lens-flare = ["relic-core/lens-flare"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

@@ -14,7 +14,7 @@ use relic_core::{
     HemisphereLight, Mesh, Scene, SphereGeometry, StandardMaterial, TorusGeometry, Transform,
 };
 
-use super::{Control, ControlInput, FeatureInfo, FeatureScene, Readout};
+use super::{Control, ControlInput, FeatureInfo, FeatureLensFlare, FeatureScene, Readout};
 use crate::perf::CameraPreset;
 
 const BACKGROUND_HEX: u32 = 0x26344a;
@@ -23,11 +23,13 @@ const COVERAGE_RANGE: (f32, f32) = (0.15, 0.88);
 const DENSITY_RANGE: (f32, f32) = (0.25, 2.20);
 const SUN_ELEV_RANGE: (f32, f32) = (0.06, 0.90);
 const WIND_SPEED_RANGE: (f32, f32) = (0.0, 60.0);
+const FLARE_INTENSITY_RANGE: (f32, f32) = (0.0, 1.50);
 
 const DEFAULT_COVERAGE: f32 = 0.54;
 const DEFAULT_DENSITY: f32 = 1.05;
 const DEFAULT_SUN_ELEV: f32 = 0.22;
 const DEFAULT_WIND_SPEED: f32 = 24.0;
+const DEFAULT_FLARE_INTENSITY: f32 = 0.28;
 
 /// Sunlit overlook and carved stone archway silhouetted against a Rayleigh+Mie golden-hour sky
 /// with drifting temporal volumetric clouds.
@@ -39,6 +41,8 @@ pub struct SkyClouds {
     sun_elevation: f32,
     wind_speed: f32,
     animate: bool,
+    lens_flare: bool,
+    flare_intensity: f32,
 }
 
 impl Default for SkyClouds {
@@ -74,6 +78,8 @@ impl SkyClouds {
             sun_elevation: DEFAULT_SUN_ELEV,
             wind_speed: DEFAULT_WIND_SPEED,
             animate: true,
+            lens_flare: true,
+            flare_intensity: DEFAULT_FLARE_INTENSITY,
         };
         demo.build_scene();
         demo
@@ -81,9 +87,10 @@ impl SkyClouds {
 
     fn sun_direction(&self) -> Vec3 {
         let (sin_e, cos_e) = self.sun_elevation.sin_cos();
-        // Place the sun ahead-right so golden-hour light models the cloud billows in 3D and
-        // paints luminous silver-lining edges through the stone archway without blowing out.
-        Vec3::new(0.62 * cos_e, sin_e, -0.78 * cos_e).normalize()
+        // Place the sun peeking just inside the right side of the stone archway so golden-hour
+        // light models the cloud billows in 3D, paints luminous silver-lining edges, and casts
+        // crisp anamorphic lens flare & chromatic ghosts across the terrace.
+        Vec3::new(0.32 * cos_e, sin_e, -0.95 * cos_e).normalize()
     }
 
     fn sync_sky_and_clouds(&mut self) {
@@ -249,6 +256,9 @@ impl FeatureScene for SkyClouds {
     }
 
     fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         if self.animate {
             self.scene.time += dt;
         }
@@ -288,6 +298,14 @@ impl FeatureScene for SkyClouds {
                 WIND_SPEED_RANGE.0,
                 WIND_SPEED_RANGE.1,
             ),
+            Control::toggle("lens-flare", "Lens flare", self.lens_flare),
+            Control::slider(
+                "flare-intensity",
+                "Flare intensity",
+                self.flare_intensity,
+                FLARE_INTENSITY_RANGE.0,
+                FLARE_INTENSITY_RANGE.1,
+            ),
             Control::toggle("animate", "Drift clouds", self.animate),
         ]
     }
@@ -310,6 +328,12 @@ impl FeatureScene for SkyClouds {
                 self.wind_speed = v.clamp(WIND_SPEED_RANGE.0, WIND_SPEED_RANGE.1);
                 self.sync_sky_and_clouds();
             }
+            ("lens-flare", ControlInput::Toggle(on)) => {
+                self.lens_flare = on;
+            }
+            ("flare-intensity", ControlInput::Slider(v)) if v.is_finite() => {
+                self.flare_intensity = v.clamp(FLARE_INTENSITY_RANGE.0, FLARE_INTENSITY_RANGE.1);
+            }
             ("animate", ControlInput::Toggle(on)) => {
                 self.animate = on;
             }
@@ -317,11 +341,32 @@ impl FeatureScene for SkyClouds {
         }
     }
 
+    fn lens_flare(&self) -> Option<FeatureLensFlare> {
+        Some(FeatureLensFlare {
+            enabled: self.lens_flare,
+            intensity: self.flare_intensity,
+            threshold: 2.6,
+            ghost_count: 5,
+            ghost_dispersal: 0.38,
+            halo_width: 0.44,
+            anamorphic_stretch: 0.65,
+            chromatic_distortion: 2.6,
+        })
+    }
+
     fn readouts(&self) -> Vec<Readout> {
         vec![
             Readout::new("Coverage", format!("{:.0}%", self.coverage * 100.0)),
             Readout::new("Sun", format!("{:.0}°", self.sun_elevation.to_degrees())),
             Readout::new("Wind", format!("{:.0} m/s", self.wind_speed)),
+            Readout::new(
+                "Flare",
+                if self.lens_flare {
+                    format!("{:.0}%", self.flare_intensity * 100.0)
+                } else {
+                    "Off".to_string()
+                },
+            ),
         ]
     }
 }

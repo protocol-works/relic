@@ -19,6 +19,8 @@ use super::contact::OcclusionStage;
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
 use super::froxel::{FroxelStage, supports_froxel_compute};
+#[cfg(feature = "lens-flare")]
+use super::lens_flare::LensFlareStage;
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
 use super::shafts::LightShaftSources;
@@ -67,6 +69,8 @@ pub(super) struct LazyStages {
     pub(super) cinematic: Option<Box<CinematicStage>>,
     #[cfg(feature = "volumetric-clouds")]
     pub(super) clouds: Option<Box<CloudStage>>,
+    #[cfg(feature = "lens-flare")]
+    pub(super) lens_flare: Option<Box<LensFlareStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
@@ -127,6 +131,10 @@ impl LazyStages {
         if let Some(stage) = &mut self.clouds {
             stage.release();
         }
+        #[cfg(feature = "lens-flare")]
+        if let Some(stage) = &mut self.lens_flare {
+            stage.release();
+        }
         if let Some(stage) = &mut self.taa {
             stage.release();
         }
@@ -163,7 +171,11 @@ impl LazyStages {
         let clouds = self.clouds.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "volumetric-clouds"))]
         let clouds = 0;
-        base + extended + froxel + rc + cinematic + clouds
+        #[cfg(feature = "lens-flare")]
+        let lens_flare = self.lens_flare.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "lens-flare"))]
+        let lens_flare = 0;
+        base + extended + froxel + rc + cinematic + clouds + lens_flare
     }
 }
 
@@ -436,7 +448,11 @@ impl EffectComposer {
         let clouds = self.lazy.clouds.is_some();
         #[cfg(not(feature = "volumetric-clouds"))]
         let clouds = false;
-        base || extended || froxel || rc || cinematic || clouds
+        #[cfg(feature = "lens-flare")]
+        let lens_flare = self.lazy.lens_flare.is_some();
+        #[cfg(not(feature = "lens-flare"))]
+        let lens_flare = false;
+        base || extended || froxel || rc || cinematic || clouds || lens_flare
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -509,6 +525,12 @@ impl EffectComposer {
         #[cfg(feature = "volumetric-clouds")]
         if !clouds_active && let Some(stage) = &mut self.lazy.clouds {
             chain_freed |= stage.has_attachments();
+            stage.release();
+        }
+        #[cfg(feature = "lens-flare")]
+        if !cfg.lens_flare_active()
+            && let Some(stage) = &mut self.lazy.lens_flare
+        {
             stage.release();
         }
         if !cfg.taa.enabled

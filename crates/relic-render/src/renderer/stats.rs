@@ -325,6 +325,11 @@ impl Renderer {
             draw_calls = draw_calls.saturating_add(terrain.draw_count());
             triangles = triangles.saturating_add(u64::from(terrain.triangle_count()));
         }
+        #[cfg(feature = "grass-blades")]
+        if let Some(grass) = &self.grass {
+            draw_calls = draw_calls.saturating_add(grass.draw_count());
+            triangles = triangles.saturating_add(grass.triangle_count());
+        }
         if self.backdrop.is_active() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add(1);

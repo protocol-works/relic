@@ -24,6 +24,12 @@ pub(crate) struct OffscreenViews {
     pub(crate) reflectors: Vec<ReflectorEntry>,
     /// Water surfaces: like mirrors they are attached to a node and may reflect the scene.
     pub(crate) waters: Vec<crate::water::WaterEntry>,
+    /// Bounded queue of `(sequence, scene_time, impulse)` entries for 2D shallow-water ripples.
+    #[cfg(feature = "water-ripples")]
+    pub(crate) water_ripples: Vec<(u64, f32, crate::water::WaterRippleImpulse)>,
+    /// Monotonic sequence counter for [`Self::water_ripples`].
+    #[cfg(feature = "water-ripples")]
+    pub(crate) next_water_ripple_seq: u64,
     cube_cameras: Vec<Option<CubeCamera>>,
 }
 

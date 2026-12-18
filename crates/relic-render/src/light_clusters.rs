@@ -16,10 +16,15 @@ use crate::mesh::{GpuLight, MAX_LIGHTS};
 
 mod wgsl;
 
+#[cfg(test)]
+pub(crate) use wgsl::wgsl_enable_directives_for_target;
 pub(crate) use wgsl::{
-    LIGHT_CLUSTER_WGSL, lean_light_point_tail_loop_wgsl, light_point_tail_loop_wgsl,
-    light_prefix_loop_wgsl,
+    LIGHT_CLUSTER_WGSL, MeshShaderCaps, coated_light_point_tail_loop_wgsl,
+    lean_light_point_tail_loop_wgsl_with, light_cluster_uniform_init_wgsl,
+    light_point_tail_loop_wgsl_with, light_prefix_loop_wgsl_with, wgsl_enable_directives,
 };
+#[cfg(feature = "skinned")]
+pub(crate) use wgsl::{light_point_tail_loop_wgsl, light_prefix_loop_wgsl};
 
 /// Screen tiles per row of the cluster grid (`16:9` aspect, within `2048` 2D texture limits).
 pub(crate) const TILES_X: usize = 48;

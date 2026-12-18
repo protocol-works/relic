@@ -16,9 +16,13 @@ use super::surface_detail_wgsl::{
 };
 pub(crate) use super::translucency_wgsl::TRANSLUCENCY_WGSL;
 
+#[path = "wgsl_f16.rs"]
+mod wgsl_f16;
+
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
 use crate::light_clusters::{
-    LIGHT_CLUSTER_WGSL, light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
+    LIGHT_CLUSTER_WGSL, MeshShaderCaps, light_cluster_uniform_init_wgsl,
+    light_point_tail_loop_wgsl_with, light_prefix_loop_wgsl_with, wgsl_enable_directives,
 };
 
 pub(crate) const MESH_COMMON_HEADER_WGSL: &str = r#"
@@ -511,7 +515,7 @@ fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 /*MATERIAL_SAMPLES*/
-
+/*CLUSTER_MASK*/
 /*ALBEDO*/
 /*CUTOUT*/
 
@@ -1023,6 +1027,17 @@ pub(crate) fn mesh_fragment_wgsl_variant(coverage: bool, detail: bool) -> String
 /// [`mesh_fragment_wgsl_variant`], with `solid` omitting all alpha-cutout and LOD cross-fade
 /// `discard` statements for pure opaque Early-Z / TBDR HSR pipelines.
 pub(crate) fn mesh_fragment_wgsl_mode(solid: bool, coverage: bool, detail: bool) -> String {
+    mesh_fragment_wgsl_mode_with(solid, coverage, detail, MeshShaderCaps::default())
+}
+
+/// [`mesh_fragment_wgsl_mode`] with optional mixed-precision `enable f16;` BRDF and `subgroupOr`
+/// cluster-mask scalarization.
+pub(crate) fn mesh_fragment_wgsl_mode_with(
+    solid: bool,
+    coverage: bool,
+    detail: bool,
+    caps: MeshShaderCaps,
+) -> String {
     let (cutout, shadow_fade, helpers) = if solid {
         (SOLID_ALPHA_WGSL, SOLID_SHADOW_FADE_WGSL, "")
     } else if coverage {
@@ -1048,19 +1063,38 @@ pub(crate) fn mesh_fragment_wgsl_mode(solid: bool, coverage: bool, detail: bool)
     } else {
         (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
     };
+    if caps.shader_f16 {
+        return wgsl_f16::build_full_physical_f16_fragment_wgsl(
+            samples,
+            albedo,
+            normal,
+            cutout,
+            shadow_fade,
+            helpers,
+            detail_helpers,
+            MESH_FRAGMENT_TAIL_WGSL,
+            caps.subgroups,
+        );
+    }
+    let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
     format!(
         "{}{}{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
         MESH_FRAGMENT_HEAD_WGSL
             .replace("/*MATERIAL_SAMPLES*/", samples)
+            .replace("/*CLUSTER_MASK*/", cluster_init)
             .replace("/*ALBEDO*/", albedo)
             .replace("/*NORMAL*/", normal)
             .replace("/*CUTOUT*/", cutout)
             .replace("/*SHADOW_FADE*/", shadow_fade)
             .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
             .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
-        light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
+        light_prefix_loop_wgsl_with(MESH_LIGHT_BODY_WGSL, caps.subgroups),
         MESH_FRAGMENT_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
-        light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),
+        light_point_tail_loop_wgsl_with(
+            MESH_PLAIN_POINT_BODY_WGSL,
+            MESH_UNSHADOWED_POINT_BODY_WGSL,
+            false,
+        ),
         MESH_FRAGMENT_TAIL_WGSL,
         lit_irradiance_volume_wgsl()
     )
@@ -1079,12 +1113,25 @@ pub(crate) fn build_mesh_wgsl_variant(coverage: bool, detail: bool) -> String {
 }
 
 /// [`build_mesh_wgsl`], with `solid` omitting `discard` and `detail` reading surface detail.
+#[cfg(test)]
 pub(crate) fn build_mesh_wgsl_mode(solid: bool, coverage: bool, detail: bool) -> String {
+    build_mesh_wgsl_mode_with(solid, coverage, detail, MeshShaderCaps::default())
+}
+
+/// [`build_mesh_wgsl_mode`] with optional `enable f16;` BRDF and `subgroupOr` light-loop
+/// scalarization.
+pub(crate) fn build_mesh_wgsl_mode_with(
+    solid: bool,
+    coverage: bool,
+    detail: bool,
+    caps: MeshShaderCaps,
+) -> String {
+    let enables = wgsl_enable_directives(caps);
     #[cfg(not(feature = "foliage-wind"))]
     {
         format!(
-            "{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
-            mesh_fragment_wgsl_mode(solid, coverage, detail)
+            "{enables}{MESH_COMMON_HEADER_WGSL}\n{MESH_VERTEX_WGSL}\n{}",
+            mesh_fragment_wgsl_mode_with(solid, coverage, detail, caps)
         )
     }
     #[cfg(feature = "foliage-wind")]
@@ -1104,8 +1151,8 @@ pub(crate) fn build_mesh_wgsl_mode(solid: bool, coverage: bool, detail: bool) ->
                 "    out.mat_params = vec4<f32>(v.inst_material.x, rw.x, v.inst_material.z, v.inst_material.w);",
             );
         format!(
-            "{header}\n{WIND_HELPERS_WGSL}\n{vertex}\n{}",
-            mesh_fragment_wgsl_mode(solid, coverage, detail)
+            "{enables}{header}\n{WIND_HELPERS_WGSL}\n{vertex}\n{}",
+            mesh_fragment_wgsl_mode_with(solid, coverage, detail, caps)
         )
     }
 }

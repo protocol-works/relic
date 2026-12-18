@@ -19,6 +19,8 @@ wide-lines = []
 foliage-wind = []
 # Opt-in underwater caustics & shoreline foam fields on `WaterSurface`.
 water-caustics = []
+# Opt-in interactive 2D shallow-water ripple simulation (`WaterRippleImpulse`, `WaterSurface::ripples_sim`).
+water-ripples = []
 # Stereo & XR feature marker forwarded from `relic-render/xr` and `relic/xr`.
 xr = []
 # Opt-in procedural volumetric sky cloud configuration (`VolumetricCloudConfig` on `Scene`).
@@ -27,6 +29,10 @@ volumetric-clouds = []
 audio-reactive = []
 # Opt-in GPU geometry clipmaps / CDLOD terrain configuration (`TerrainConfig`, `HeightField` on `Scene`).
 terrain-clipmaps = []
+# Opt-in instanced analytical Cubic-Bezier grass blades (`GrassFieldConfig`, `GrassInteractor` on `Scene`).
+grass-blades = []
+# Opt-in screen-space anamorphic lens flare & chromatic ghosts configuration (`LensFlareConfig`).
+lens-flare = []
 
 [dependencies]
 glam.workspace = true

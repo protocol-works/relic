@@ -301,18 +301,25 @@ impl EffectComposer {
             bloom_down_bgs,
             bloom_up_bgs,
         });
+        #[cfg(feature = "lens-flare")]
+        if let Some(stage) = &mut self.lazy.lens_flare {
+            stage.release();
+        }
         self.attachments.composite_bg_dirty = true;
     }
 
-    pub(super) fn encode_bloom(
+    pub(super) fn encode_bloom_downsample(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         mut belt: Option<&mut wgpu::util::StagingBelt>,
+        threshold: f32,
+        knee: f32,
+        max_levels: usize,
     ) {
         let source_size = self.scene_color_size();
-        let threshold = self.config.bloom.threshold.max(0.0);
-        let knee = self.config.bloom.knee.max(1e-4);
+        let threshold = threshold.max(0.0);
+        let knee = knee.max(1e-4);
         let tent_radius = self.config.bloom.radius.clamp(0.1, 3.0);
         let upsample_weight = self.config.bloom.radius.clamp(0.05, 1.5);
 
@@ -389,13 +396,13 @@ impl EffectComposer {
         let Some(bloom_att) = &self.attachments.bloom else {
             return;
         };
-        let mip_count = bloom_att.bloom_mips.len();
+        let down_levels = bloom_att.bloom_mips.len().min(max_levels);
         let wide_prefilter = self
             .bloom_wide_prefilter_pipeline
             .get()
             .filter(|_| bloom_att.skipped > 0);
 
-        for level in 0..mip_count {
+        for level in 0..down_levels {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("relic-bloom-downsample-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -427,7 +434,13 @@ impl EffectComposer {
             pass.set_bind_group(0, &bloom_att.bloom_down_bgs[level], &[]);
             pass.draw(0..3, 0..1);
         }
+    }
 
+    pub(super) fn encode_bloom_upsample(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(bloom_att) = &self.attachments.bloom else {
+            return;
+        };
+        let mip_count = bloom_att.bloom_mips.len();
         for level in (1..mip_count).rev() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("relic-bloom-upsample-pass"),
@@ -442,6 +455,42 @@ impl EffectComposer {
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: self.sub_timestamps("bloom", "bloom:up"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.bloom_upsample_pipeline);
+            pass.set_bind_group(0, &bloom_att.bloom_up_bgs[level], &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Tent-upsamples `bloom_mips[2] -> bloom_mips[1] -> bloom_mips[0]` with cleared destinations
+    /// (used when lens flare runs at 1/8 resolution with bloom disabled).
+    #[cfg(feature = "lens-flare")]
+    pub(super) fn encode_bloom_upsample_from_level2_replace(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let Some(bloom_att) = &self.attachments.bloom else {
+            return;
+        };
+        if bloom_att.bloom_mips.len() < 3 {
+            return;
+        }
+        for level in [2_usize, 1_usize] {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-lens-flare-upsample-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &bloom_att.bloom_mips[level - 1].view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.sub_timestamps("lens flare", "lens flare:up"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

@@ -4,14 +4,16 @@
 
 use std::f32::consts::TAU;
 
+#[cfg(feature = "water-ripples")]
+use relic_core::WaterRippleImpulse;
 #[cfg(feature = "foliage-wind")]
 use relic_core::WindConfig;
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
     AmbientLight, AtmosphereConfig, BoxGeometry, Camera, CylinderGeometry, DirectionalLight,
-    Geometry, HemisphereLight, InstancedMesh, Mesh, MeshData, NodeId, PerspectiveCamera, Scene,
-    SphereGeometry, StandardMaterial, Texture2D, Transform, Vertex, Water, WaterSurface, WaveLayer,
-    math::hash,
+    Geometry, HemisphereLight, InstancedMesh, Mesh, MeshData, NodeId, PerspectiveCamera, Ray,
+    Scene, SphereGeometry, StandardMaterial, Texture2D, Transform, Vertex, Water, WaterSurface,
+    WaveLayer, math::hash,
 };
 
 use super::{Control, ControlInput, FeatureInfo, FeatureScene, Readout};
@@ -32,6 +34,8 @@ const DEFAULT_GUST_SPEED: f32 = 2.6;
 const DEFAULT_CAUSTICS: f32 = 1.15;
 const DEFAULT_FOAM: f32 = 0.85;
 const DEFAULT_REFRACTION: f32 = 0.85;
+const RAINDROP_INTERVAL: f32 = 0.42;
+const RIPPLE_SETTLE_SECONDS: f32 = 4.0;
 
 const CAMERA_OPTIONS: &[&str] = &["Poolside", "Underwater"];
 
@@ -154,6 +158,12 @@ pub struct LivingWater {
     caustics: f32,
     shoreline_foam: f32,
     refraction: f32,
+    interactive_ripples: bool,
+    raindrops: bool,
+    raindrop_timer: f32,
+    raindrop_index: i32,
+    ripple_count: u32,
+    ripple_settle_time: f32,
     camera_view: CameraView,
     animate: bool,
 }
@@ -169,7 +179,8 @@ impl LivingWater {
     pub const INFO: FeatureInfo = FeatureInfo {
         id: "living-water",
         title: "Wind & Water",
-        summary: "GPU vertex-shader foliage wind surrounding a sunlit stone pool with analytic \
+        summary: "GPU vertex-shader foliage wind surrounding a sunlit stone pool with interactive \
+                  2D shallow-water ripples (click the water or enable raindrops), analytic \
                   Snell's-law refraction, underwater Snell's-window Total Internal Reflection, \
                   dual-layer Voronoi caustics, Beer-Lambert absorption, and shoreline foam.",
         background_hex: BACKGROUND_HEX,
@@ -453,7 +464,7 @@ impl LivingWater {
         scene.add_instanced_mesh(trunks);
         scene.add_instanced_mesh(canopies);
 
-        // Sunlit water surface with animated caustics & shoreline foam.
+        // Sunlit water surface with animated caustics, shoreline foam, and interactive ripples.
         let water_node = scene.add_water(
             Water::new(POOL_WIDTH, POOL_DEPTH)
                 .with_name("CourtyardPool")
@@ -462,6 +473,7 @@ impl LivingWater {
                     DEFAULT_CAUSTICS,
                     DEFAULT_FOAM,
                     DEFAULT_REFRACTION,
+                    true,
                 )),
         );
 
@@ -473,20 +485,31 @@ impl LivingWater {
             caustics: DEFAULT_CAUSTICS,
             shoreline_foam: DEFAULT_FOAM,
             refraction: DEFAULT_REFRACTION,
+            interactive_ripples: true,
+            raindrops: true,
+            raindrop_timer: RAINDROP_INTERVAL * 0.85,
+            raindrop_index: 0,
+            ripple_count: 0,
+            ripple_settle_time: 0.0,
             camera_view: CameraView::Poolside,
             animate: true,
         }
     }
 
-    fn make_surface(caustics: f32, shoreline_foam: f32, refraction: f32) -> WaterSurface {
+    fn make_surface(
+        caustics: f32,
+        shoreline_foam: f32,
+        refraction: f32,
+        interactive_ripples: bool,
+    ) -> WaterSurface {
         let surface = WaterSurface::lake()
             .with_layer(
                 0,
-                WaveLayer::new(Vec2::new(1.0, 0.35), 3.6, 0.38).with_strength(0.85),
+                WaveLayer::new(Vec2::new(1.0, 0.35), 3.6, 0.38).with_strength(0.65),
             )
             .with_layer(
                 1,
-                WaveLayer::new(Vec2::new(-0.45, 1.0), 1.9, 0.26).with_strength(0.65),
+                WaveLayer::new(Vec2::new(-0.45, 1.0), 1.9, 0.26).with_strength(0.45),
             )
             .with_colors_hex(0x6fe8d8, 0x0a4d64)
             .with_clarity(2.8)
@@ -499,6 +522,12 @@ impl LivingWater {
             .with_shoreline_foam(shoreline_foam);
         #[cfg(not(feature = "water-caustics"))]
         let _ = (caustics, shoreline_foam);
+        #[cfg(feature = "water-ripples")]
+        let surface = surface
+            .with_ripples_sim(interactive_ripples)
+            .with_ripple_damping(0.986);
+        #[cfg(not(feature = "water-ripples"))]
+        let _ = interactive_ripples;
         surface
     }
 
@@ -509,8 +538,25 @@ impl LivingWater {
             self.scene.wind.gust_speed = self.gust_speed;
         }
         if let Some(entry) = self.scene.water_mut(self.water_node) {
-            entry.surface = Self::make_surface(self.caustics, self.shoreline_foam, self.refraction);
+            entry.surface = Self::make_surface(
+                self.caustics,
+                self.shoreline_foam,
+                self.refraction,
+                self.interactive_ripples,
+            );
         }
+    }
+
+    fn drop_ripple(&mut self, world_x: f32, world_z: f32, radius: f32, strength: f32) {
+        #[cfg(feature = "water-ripples")]
+        self.scene.push_water_ripple(WaterRippleImpulse::new(
+            [world_x, world_z],
+            radius,
+            strength,
+        ));
+        #[cfg(not(feature = "water-ripples"))]
+        let _ = (world_x, world_z, radius, strength);
+        self.ripple_count = self.ripple_count.saturating_add(1);
     }
 }
 
@@ -531,19 +577,66 @@ impl FeatureScene for LivingWater {
     }
 
     fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.25);
         if self.animate {
             self.scene.time += dt;
+            if self.interactive_ripples && self.raindrops {
+                self.raindrop_timer += dt;
+                while self.raindrop_timer >= RAINDROP_INTERVAL {
+                    self.raindrop_timer -= RAINDROP_INTERVAL;
+                    let seed = self.raindrop_index;
+                    self.raindrop_index = self.raindrop_index.wrapping_add(1);
+                    let margin_x = POOL_WIDTH * 0.5 - 0.85;
+                    let margin_z = POOL_DEPTH * 0.5 - 0.85;
+                    let x = (hash(seed, 41) * 2.0 - 1.0) * margin_x;
+                    let z = (hash(seed, 42) * 2.0 - 1.0) * margin_z;
+                    let radius = 0.24 + hash(seed, 43) * 0.10;
+                    let strength = -(0.38 + hash(seed, 44) * 0.22);
+                    self.drop_ripple(x, z, radius, strength);
+                }
+            }
+        } else if self.ripple_settle_time > 0.0 {
+            self.scene.time += dt;
+            self.ripple_settle_time = (self.ripple_settle_time - dt).max(0.0);
         }
     }
 
     fn is_animating(&self) -> bool {
-        self.animate
+        self.animate || self.ripple_settle_time > 0.0
+    }
+
+    fn click(&mut self, ray: &Ray) -> bool {
+        if !self.interactive_ripples || ray.dir.y.abs() < 1e-5 {
+            return false;
+        }
+        let t = -ray.origin.y / ray.dir.y;
+        if t <= 0.0 {
+            return false;
+        }
+        let hit = ray.origin + ray.dir * t;
+        if hit.x.abs() <= POOL_WIDTH * 0.5 && hit.z.abs() <= POOL_DEPTH * 0.5 {
+            self.drop_ripple(hit.x, hit.z, 0.28, -0.55);
+            self.ripple_settle_time = RIPPLE_SETTLE_SECONDS;
+            return true;
+        }
+        false
     }
 
     fn controls(&self) -> Vec<Control> {
         vec![
             Control::choice("camera", "Camera", CAMERA_OPTIONS, self.camera_view.index())
                 .with_hint("Switch between poolside overview and underwater Snell's window"),
+            Control::toggle(
+                "interactive_ripples",
+                "Interactive ripples",
+                self.interactive_ripples,
+            )
+            .with_hint("2D shallow-water ripple sim (click pool to drop ripples)"),
+            Control::toggle("raindrops", "Raindrops", self.raindrops)
+                .with_hint("Periodic raindrop impulses while animating"),
             Control::slider(
                 "refraction",
                 "Refraction",
@@ -590,6 +683,13 @@ impl FeatureScene for LivingWater {
                     self.camera_view = view;
                 }
             }
+            ("interactive_ripples", ControlInput::Toggle(on)) => {
+                self.interactive_ripples = on;
+                self.sync_params();
+            }
+            ("raindrops", ControlInput::Toggle(on)) => {
+                self.raindrops = on;
+            }
             ("refraction", ControlInput::Slider(v)) if v.is_finite() => {
                 self.refraction = v.clamp(REFRACTION_RANGE.0, REFRACTION_RANGE.1);
                 self.sync_params();
@@ -620,10 +720,50 @@ impl FeatureScene for LivingWater {
     fn readouts(&self) -> Vec<Readout> {
         vec![
             Readout::new("Camera", self.camera_view.label()),
+            Readout::new(
+                "Ripples",
+                if self.interactive_ripples {
+                    format!("{} drops", self.ripple_count)
+                } else {
+                    String::from("Off")
+                },
+            ),
             Readout::new("Refraction", format!("{:.2}", self.refraction)),
             Readout::new("Wind", format!("{:.2} m", self.wind_strength)),
             Readout::new("Caustics", format!("{:.2}", self.caustics)),
             Readout::new("Foam", format!("{:.2}", self.shoreline_foam)),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicking_pool_drops_ripple_and_toggles_update_surface() {
+        let mut scene = LivingWater::new();
+        scene.apply("animate", ControlInput::Toggle(false));
+        assert!(!scene.is_animating());
+
+        // Clicking straight down onto the center of the pool at y = 0.
+        let hit_ray = Ray::new(Vec3::new(0.5, 4.0, -0.5), Vec3::NEG_Y);
+        assert!(scene.click(&hit_ray));
+        assert!(scene.is_animating());
+        #[cfg(feature = "water-ripples")]
+        {
+            assert_eq!(scene.scene().water_ripples().len(), 1);
+            assert!(scene.scene().waters()[0].surface.ripples_sim);
+        }
+
+        // Clicking outside the pool does not consume the click.
+        let miss_ray = Ray::new(Vec3::new(12.0, 4.0, 0.0), Vec3::NEG_Y);
+        assert!(!scene.click(&miss_ray));
+
+        // Disabling interactive ripples turns off the water surface flag.
+        scene.apply("interactive_ripples", ControlInput::Toggle(false));
+        assert!(!scene.click(&hit_ray));
+        #[cfg(feature = "water-ripples")]
+        assert!(!scene.scene().waters()[0].surface.ripples_sim);
     }
 }

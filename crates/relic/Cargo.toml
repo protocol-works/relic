@@ -54,6 +54,8 @@ postfx-cinematic = ["relic-render/postfx-cinematic"]
 foliage-wind = ["relic-core/foliage-wind", "relic-render/foliage-wind"]
 # Opt-in underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam on `WaterSurface`.
 water-caustics = ["relic-core/water-caustics", "relic-render/water-caustics"]
+# Opt-in interactive 2D shallow-water ripple simulation (`WaterRippleImpulse`, `WaterSurface::ripples_sim`).
+water-ripples = ["relic-core/water-ripples", "relic-render/water-ripples"]
 # Opt-in stereoscopic & XR rendering (`StereoTarget`, `Renderer::encode_stereo_into`,
 # `Renderer::encode_stereo_with_composer`).
 xr = ["relic-core/xr", "relic-render/xr"]
@@ -63,6 +65,10 @@ volumetric-clouds = ["relic-core/volumetric-clouds", "relic-render/volumetric-cl
 audio-reactive = ["relic-core/audio-reactive", "relic-render/audio-reactive"]
 # Opt-in GPU Geometry Clipmaps / CDLOD terrain (`TerrainConfig`, `HeightField`, `TerrainPass`).
 terrain-clipmaps = ["relic-core/terrain-clipmaps", "relic-render/terrain-clipmaps"]
+# Opt-in instanced analytical Cubic-Bezier grass blades (`GrassFieldConfig`, `GrassInteractor`, `GrassPass`).
+grass-blades = ["relic-core/grass-blades", "relic-render/grass-blades"]
+# Opt-in screen-space anamorphic lens flare & chromatic ghosts (`LensFlareConfig`).
+lens-flare = ["relic-core/lens-flare", "relic-render/lens-flare"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

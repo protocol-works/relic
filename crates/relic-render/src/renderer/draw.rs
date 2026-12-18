@@ -52,6 +52,44 @@ impl Renderer {
         self.terrain.is_some()
     }
 
+    /// Whether an analytical Cubic-Bezier [`crate::GrassPass`] has been lazily allocated on this
+    /// renderer (remains `false` with zero VRAM / zero pipelines while no grass field is active).
+    #[cfg(feature = "grass-blades")]
+    #[inline]
+    pub fn has_grass_pass(&self) -> bool {
+        self.grass.is_some()
+    }
+
+    #[cfg(feature = "grass-blades")]
+    pub(super) fn prepare_grass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &relic_core::Camera,
+        lighting: &crate::mesh::SceneLighting,
+    ) {
+        if let Some(grass_cfg) = scene.grass.as_ref().filter(|g| g.active()) {
+            let shadow_info = crate::grass::GrassShadowInfo::from_lighting(lighting);
+            let pass = self
+                .grass
+                .get_or_insert_with(|| crate::grass::GrassPass::new(device, self.formats));
+            pass.prepare(
+                device,
+                queue,
+                scene,
+                grass_cfg,
+                camera,
+                self.formats,
+                &self.shadow_atlas,
+                shadow_info,
+                self.hdr_output,
+            );
+        } else if let Some(pass) = &mut self.grass {
+            pass.clear_frame();
+        }
+    }
+
     #[cfg(feature = "terrain-clipmaps")]
     pub(super) fn prepare_terrain(
         &mut self,
@@ -429,6 +467,10 @@ impl Renderer {
         #[cfg(feature = "terrain-clipmaps")]
         if let Some(terrain) = &self.terrain {
             terrain.draw(pass);
+        }
+        #[cfg(feature = "grass-blades")]
+        if let Some(grass) = &self.grass {
+            grass.draw(pass);
         }
         match self.backdrop {
             ActiveBackdrop::None => {}

@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureScene, FeatureSsr, FeatureStereoMode, FeatureToneMapping,
-    FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureScene, FeatureSsr, FeatureStereoMode,
+    FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -104,6 +104,27 @@ fn with_cinematic(
             .with_phosphor_grid(c.phosphor_grid)
             .with_crt_curvature(c.crt_curvature)
             .with_motion_blur(c.motion_blur),
+    )
+}
+
+/// `config` with the screen-space anamorphic lens flare a feature scene asks for.
+fn with_lens_flare(
+    config: PostProcessConfig,
+    flare: Option<FeatureLensFlare>,
+) -> PostProcessConfig {
+    let Some(flare) = flare else {
+        return config;
+    };
+    config.with_lens_flare(
+        LensFlareConfig::new()
+            .with_enabled(flare.enabled)
+            .with_intensity(flare.intensity)
+            .with_threshold(flare.threshold)
+            .with_ghost_count(flare.ghost_count)
+            .with_ghost_dispersal(flare.ghost_dispersal)
+            .with_halo_width(flare.halo_width)
+            .with_anamorphic_stretch(flare.anamorphic_stretch)
+            .with_chromatic_distortion(flare.chromatic_distortion),
     )
 }
 
@@ -354,6 +375,7 @@ impl AppState {
                 let config = with_vbgi(config, scene.vbgi());
                 let config = with_froxel_fog(config, scene.froxel_fog());
                 let config = with_cinematic(config, scene.cinematic());
+                let config = with_lens_flare(config, scene.lens_flare());
                 with_ssr(config, scene.ssr())
             }
             _ => config,

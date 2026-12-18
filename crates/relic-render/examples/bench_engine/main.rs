@@ -67,7 +67,7 @@ use relic_physics::{
 use relic_render::{
     BloomConfig, EffectComposer, GpuContext, GpuContextOptions, LightShaftConfig, OffscreenTarget,
     OutlineConfig, PointInstance, PointsPass, PostProcessConfig, Renderer, SplatPass, SplatSort,
-    SplatSortMode, SsaoConfig, TaaConfig, TargetFormats, supports_shader_f16,
+    SplatSortMode, SsaoConfig, TaaConfig, TargetFormats, supports_shader_f16, supports_subgroups,
 };
 #[cfg(feature = "compute")]
 use relic_render::{
@@ -1119,10 +1119,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ssr_only = std::env::args().any(|arg| arg == "--ssr-only");
     // `--shader-f16` opts into adapter-masked `wgpu::Features::SHADER_F16` (`enable f16;`).
     let shader_f16 = std::env::args().any(|arg| arg == "--shader-f16");
+    // `--subgroups` opts into adapter-masked `wgpu::Features::SUBGROUP` (`subgroupOr`).
+    let subgroups = std::env::args().any(|arg| arg == "--subgroups");
     let options = GpuContextOptions::new()
         .with_gpu_timings(gpu_timings)
         .with_hdr_compact(true)
-        .with_shader_f16(shader_f16);
+        .with_shader_f16(shader_f16)
+        .with_subgroups(subgroups);
     #[cfg(feature = "compute")]
     let options = options.with_compute(true);
     let gpu_res = GpuContext::headless_with(options);
@@ -1134,11 +1137,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             let info = gpu.adapter.get_info();
             bench_report.set_adapter(&info);
             println!(
-                "Adapter: {} ({:?}, {:?}, shader_f16={})",
+                "Adapter: {} ({:?}, {:?}, shader_f16={}, subgroups={})",
                 info.name,
                 info.backend,
                 info.device_type,
                 supports_shader_f16(&gpu.device),
+                supports_subgroups(&gpu.device),
             );
             if upscale_only {
                 upscale::bench_temporal_upscaling(&gpu, timing, &mut bench_report)?;

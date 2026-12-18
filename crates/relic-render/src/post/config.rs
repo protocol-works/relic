@@ -10,6 +10,8 @@ use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
 use super::taa::TaaConfig;
+#[cfg(feature = "lens-flare")]
+use relic_core::LensFlareConfig;
 
 /// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
 const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
@@ -496,6 +498,10 @@ pub struct PostProcessConfig {
     /// grid, and camera motion blur; disabled by default).
     #[cfg(feature = "postfx-cinematic")]
     pub cinematic: CinematicPostConfig,
+    /// Opt-in screen-space anamorphic lens flare, diffraction halo, and chromatic ghosts
+    /// (`enabled = false` by default).
+    #[cfg(feature = "lens-flare")]
+    pub lens_flare: LensFlareConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -547,6 +553,8 @@ impl PostProcessConfig {
             hdr_compact: false,
             #[cfg(feature = "postfx-cinematic")]
             cinematic: CinematicPostConfig::disabled(),
+            #[cfg(feature = "lens-flare")]
+            lens_flare: LensFlareConfig::disabled(),
         }
     }
 
@@ -772,6 +780,24 @@ impl PostProcessConfig {
         self.cinematic.active()
     }
 
+    /// Replaces the [`LensFlareConfig`] (screen-space anamorphic starburst, diffraction halo, and
+    /// radial chromatic ghosts).
+    #[cfg(feature = "lens-flare")]
+    #[inline]
+    #[must_use]
+    pub const fn with_lens_flare(mut self, lens_flare: LensFlareConfig) -> Self {
+        self.lens_flare = lens_flare;
+        self
+    }
+
+    /// Whether the opt-in screen-space lens flare pass is active.
+    #[cfg(feature = "lens-flare")]
+    #[inline]
+    #[must_use]
+    pub fn lens_flare_active(&self) -> bool {
+        self.lens_flare.active()
+    }
+
     /// Returns `true` when every post-processing stage is disabled, [`Self::tone_mapping`] is
     /// [`ToneMapping::None`], and [`Self::exposure`] is identity (`1.0`), so rendering directly
     /// into an LDR target produces the same result with zero HDR or fullscreen composite overhead.
@@ -782,6 +808,10 @@ impl PostProcessConfig {
         let cinematic_off = !self.cinematic_active();
         #[cfg(not(feature = "postfx-cinematic"))]
         let cinematic_off = true;
+        #[cfg(feature = "lens-flare")]
+        let lens_flare_off = !self.lens_flare_active();
+        #[cfg(not(feature = "lens-flare"))]
+        let lens_flare_off = true;
         !self.ssao.active()
             && !(self.bloom.enabled && self.bloom.intensity > 0.0)
             && self.tone_mapping == ToneMapping::None
@@ -799,6 +829,7 @@ impl PostProcessConfig {
             && self.froxel_fog.as_ref().is_none_or(|c| !c.active())
             && self.radiance_cascades.as_ref().is_none_or(|c| !c.active())
             && cinematic_off
+            && lens_flare_off
     }
 }
 

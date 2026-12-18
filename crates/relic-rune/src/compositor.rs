@@ -13,7 +13,8 @@ use relic::prelude::{
     WarmProgress, wgpu,
 };
 use relic::render::{
-    HDR_COMPACT_FEATURES, SHADER_F16_FEATURES, supports_hdr_compact, supports_shader_f16,
+    HDR_COMPACT_FEATURES, SHADER_F16_FEATURES, SUBGROUP_FEATURES, supports_hdr_compact,
+    supports_shader_f16, supports_subgroups,
 };
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::{App, Env, Runtime};
@@ -168,14 +169,27 @@ impl<S: 'static> RelicConfig<S> {
     }
 
     /// Opts into (`true`) or out of (`false`) half-precision WGSL `enable f16;` shader execution
-    /// ([`SHADER_F16_FEATURES`]), selecting `f16` post-processing fast paths on adapters that
-    /// support `SHADER_F16` while falling back cleanly to `f32` otherwise.
+    /// ([`SHADER_F16_FEATURES`]), selecting `f16` PBR BRDF and post-processing fast paths on
+    /// adapters that support `SHADER_F16` while falling back cleanly to `f32` otherwise.
     #[must_use]
     pub fn with_shader_f16(mut self, enabled: bool) -> Self {
         if enabled {
             self.features |= SHADER_F16_FEATURES;
         } else {
             self.features.remove(SHADER_F16_FEATURES);
+        }
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`) subgroup collective operations
+    /// ([`SUBGROUP_FEATURES`]), scalarizing clustered forward light loops via `subgroupOr` on
+    /// adapters that support `SUBGROUP` while falling back cleanly to per-lane masks otherwise.
+    #[must_use]
+    pub fn with_subgroups(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.features |= SUBGROUP_FEATURES;
+        } else {
+            self.features.remove(SUBGROUP_FEATURES);
         }
         self
     }
@@ -380,6 +394,13 @@ impl<'a> RelicFrame<'a> {
     #[inline]
     pub fn supports_shader_f16(&self) -> bool {
         supports_shader_f16(self.device)
+    }
+
+    /// Returns `true` when the active `wgpu::Device` supports subgroup collective operations
+    /// ([`SUBGROUP_FEATURES`]).
+    #[inline]
+    pub fn supports_subgroups(&self) -> bool {
+        supports_subgroups(self.device)
     }
 
     /// Mutable access to the underlying multi-slot [`ViewportPool`].

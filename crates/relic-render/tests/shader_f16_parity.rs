@@ -8,13 +8,15 @@
 
 use relic_core::glam::Vec3;
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvironmentConfig, EnvironmentMap, Mesh,
-    PerspectiveCamera, PlaneGeometry, PointLight, Scene, SphereGeometry, StandardMaterial,
+    AmbientLight, BoxGeometry, Camera, DetailMap, DirectionalLight, EnvironmentConfig,
+    EnvironmentMap, Mesh, PerspectiveCamera, PlaneGeometry, PointLight, Scene, SphereGeometry,
+    SpotLight, StandardMaterial, Texture2D,
 };
 use relic_render::{
     BloomConfig, EffectComposer, GpuContext, GpuContextOptions, OffscreenTarget, PostProcessConfig,
-    Renderer, SHADER_F16_FEATURES, SsaoConfig, TaaConfig, TargetFormats, ViewportPool,
-    supported_shader_f16_features, supports_shader_f16,
+    Renderer, SHADER_F16_FEATURES, SUBGROUP_FEATURES, SsaoConfig, TaaConfig, TargetFormats,
+    ViewportPool, supported_shader_f16_features, supported_subgroup_features, supports_shader_f16,
+    supports_subgroups,
 };
 
 const WIDTH: u32 = 320;
@@ -332,4 +334,347 @@ fn shader_f16_postfx_matches_f32_above_45_db_psnr_across_ssao_vbgi_taa_upscale_a
             "{label} f16 vs f32 PSNR {psnr:.2} dB fell below 45.0 dB threshold"
         );
     }
+}
+
+#[test]
+fn default_headless_device_keeps_subgroups_off_until_opted_in() {
+    let Some(default_gpu) = gpu_with(GpuContextOptions::new()) else {
+        return;
+    };
+    assert_eq!(default_gpu.device.features(), wgpu::Features::empty());
+    assert!(!supports_subgroups(&default_gpu.device));
+
+    let Some(opt_in_gpu) = gpu_with(GpuContextOptions::new().with_subgroups(true)) else {
+        return;
+    };
+    let adapter_offers =
+        supported_subgroup_features(&opt_in_gpu.adapter).contains(SUBGROUP_FEATURES);
+    assert_eq!(supports_subgroups(&opt_in_gpu.device), adapter_offers);
+}
+
+fn build_all_profiles_128_light_scene() -> (Scene, Camera) {
+    let env = EnvironmentMap::sunset_sky(48, 24, Vec3::new(-0.38, 0.52, -0.76).normalize());
+    let mut scene = Scene::new()
+        .with_background(0x090d14)
+        .with_ambient_light(AmbientLight::new(0x9fb4ff, 0.05))
+        .with_directional_light(
+            DirectionalLight::new(Vec3::new(-0.48, 0.80, 0.36), 2.1)
+                .with_color_hex(0xfff1dc)
+                .with_cast_shadow(true),
+        )
+        .with_environment(EnvironmentConfig::new(env).with_intensity(0.85));
+
+    // Procedural tangent-space normal + detail texture (`Rgba8Unorm`) for LeanTextured & CoatedSurface.
+    let mut detail_rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            let nx = 128_i32 + (((x * 37 + y * 13) & 15) as i32 - 8) * 3;
+            let ny = 128_i32 + (((y * 29 + x * 7) & 15) as i32 - 8) * 3;
+            let r = 120_u8 + (((x ^ y) & 7) as u8) * 3;
+            detail_rgba.extend_from_slice(&[r, nx as u8, ny as u8, 255]);
+        }
+    }
+    let detail_tex = scene.add_texture(Texture2D::from_linear_rgba8(16, 16, detail_rgba));
+    let normal_tex = scene.add_texture(Texture2D::solid_rgba8([134, 122, 252, 255], false));
+
+    // 1. LeanUntextured: mirror-smooth chrome (`roughness = 0.01`, testing `0.045` f16 guard) + matte floor.
+    scene.add_mesh(Mesh::new(
+        PlaneGeometry::new(14.0, 14.0),
+        StandardMaterial::dielectric_hex(0x8892a0, 0.68),
+    ));
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.52, 36),
+            StandardMaterial::metal_hex(0xedf2fa, 0.01),
+        )
+        .with_xyz(-1.95, 0.55, 0.15),
+    );
+
+    // 2. LeanTextured: normal-mapped copper sphere.
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.52, 36),
+            StandardMaterial::copper().with_normal_map(normal_tex),
+        )
+        .with_xyz(-0.98, 0.55, 0.25),
+    );
+
+    // 3. CoatedSurface: clearcoat car paint, Charlie velvet, wet dielectric + glints + DetailMap.
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.52, 36),
+            StandardMaterial::clearcoat_paint(0xb81d33, 0.36, 0.05),
+        )
+        .with_xyz(0.0, 0.55, 0.25),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.48, 32),
+            StandardMaterial::velvet(0x3a1c5c, 0xd8b4ff, 0.68),
+        )
+        .with_xyz(0.98, 0.52, 0.22),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            BoxGeometry::new(0.85, 0.72, 0.85),
+            StandardMaterial::dielectric_hex(0x5d6774, 0.42)
+                .with_wetness(0.55)
+                .with_glints(0.55, 140.0)
+                .with_detail_map(
+                    DetailMap::new(detail_tex)
+                        .with_uv_scale(6.0, 6.0)
+                        .with_albedo_strength(0.35)
+                        .with_normal_strength(0.45),
+                ),
+        )
+        .with_xyz(1.95, 0.36, 0.12),
+    );
+
+    // 4. FullPhysical: refractive glass, thin-surface translucency, brushed anisotropy, iridescence.
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.46, 36),
+            StandardMaterial::refractive_glass(0xcff2ff, 1.52, 0.06).with_thickness(0.65),
+        )
+        .with_xyz(-1.35, 0.50, 1.35),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            BoxGeometry::new(0.68, 0.86, 0.34),
+            StandardMaterial::dielectric_hex(0x4f9a58, 0.48).with_translucency(0.75, 0x9ef08a),
+        )
+        .with_xyz(-0.35, 0.44, 1.25),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.46, 36),
+            StandardMaterial::brushed_metal(0xd8dee9, 0.22, 0.78),
+        )
+        .with_xyz(0.62, 0.48, 1.25),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            SphereGeometry::new(0.46, 36),
+            StandardMaterial::metal_hex(0x9fb2cc, 0.16)
+                .with_iridescence(0.9, 1.33)
+                .with_iridescence_thickness(200.0, 480.0),
+        )
+        .with_xyz(1.55, 0.48, 1.25),
+    );
+
+    // Shadowed prefix lights (spot + point) + 125 clustered local-range point lights (= 128 total lights).
+    scene.add_spot_light(
+        SpotLight::look_at(
+            Vec3::new(0.2, 3.2, 2.6),
+            Vec3::new(0.0, 0.4, 0.6),
+            0xffd9a8,
+            5.5,
+            11.0,
+            0.62,
+        )
+        .with_cast_shadow(true),
+    );
+    scene.add_point_light(
+        PointLight::new(Vec3::new(-1.2, 2.1, -0.6), 0x7cc4ff, 3.6, 8.0).with_cast_shadow(true),
+    );
+    let palette = [0xff8c42, 0x56b4ff, 0xffe07d, 0x8ef5b5, 0xff7ab8];
+    for idx in 0..125_u32 {
+        let col = (idx % 13) as f32 - 6.0;
+        let row = (idx / 13) as f32 - 4.5;
+        let pos = Vec3::new(col * 0.58, 0.38 + ((idx % 4) as f32) * 0.34, row * 0.55);
+        let hex = palette[(idx as usize) % palette.len()];
+        scene.add_point_light(PointLight::new(pos, hex, 0.42, 1.85));
+    }
+
+    let camera = PerspectiveCamera::new(0.76, WIDTH as f32 / HEIGHT as f32, 0.15, 60.0)
+        .look_at(Vec3::new(0.0, 2.05, 4.35), Vec3::new(0.0, 0.52, 0.55))
+        .into_camera();
+    (scene, camera)
+}
+
+fn render_direct_forward(gpu: &GpuContext, scene: &Scene, cam: &Camera) -> Vec<u8> {
+    let out = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT, TargetFormats::default());
+    let mut renderer = Renderer::new(&gpu.device, out.formats());
+    renderer.render(&gpu.device, &gpu.queue, scene, cam, &out);
+    out.read_rgba(&gpu.device, &gpu.queue).expect("readback")
+}
+
+#[test]
+fn pbr_brdf_f16_subgroups_and_coated_surface_match_f32_above_48_db_psnr() {
+    let Some(gpu_f32) = gpu_with(GpuContextOptions::new()) else {
+        return;
+    };
+    let Some(gpu_sg) = gpu_with(GpuContextOptions::new().with_subgroups(true)) else {
+        return;
+    };
+    let Some(gpu_f16) = gpu_with(GpuContextOptions::new().with_shader_f16(true)) else {
+        return;
+    };
+    let Some(gpu_f16_sg) = gpu_with(
+        GpuContextOptions::new()
+            .with_shader_f16(true)
+            .with_subgroups(true),
+    ) else {
+        return;
+    };
+
+    let (scene, cam) = build_all_profiles_128_light_scene();
+    let ref_direct = render_direct_forward(&gpu_f32, &scene, &cam);
+
+    let post = PostProcessConfig::new()
+        .with_bloom(
+            BloomConfig::default()
+                .with_threshold(0.9)
+                .with_intensity(0.3),
+        )
+        .with_taa(TaaConfig::new())
+        .without_fxaa();
+    let ref_hdr = render_composer_sequence(&gpu_f32, &scene, &cam, 4, post);
+
+    if supports_subgroups(&gpu_sg.device) {
+        let sg_direct = render_direct_forward(&gpu_sg, &scene, &cam);
+        let psnr_sg = rgb_psnr_db(&ref_direct, &sg_direct);
+        eprintln!("PBR f32+subgroups vs f32 direct PSNR: {psnr_sg:.2} dB");
+        assert!(
+            psnr_sg > 70.0,
+            "f32+subgroups scalarized light loop diverged from f32: {psnr_sg:.2} dB"
+        );
+    }
+
+    if !supports_shader_f16(&gpu_f16.device) {
+        eprintln!("skipping PBR f16 parity check: adapter does not support SHADER_F16");
+        return;
+    }
+
+    let f16_direct = render_direct_forward(&gpu_f16, &scene, &cam);
+    let psnr_f16_direct = rgb_psnr_db(&ref_direct, &f16_direct);
+    let f16_hdr = render_composer_sequence(&gpu_f16, &scene, &cam, 4, post);
+    let psnr_f16_hdr = rgb_psnr_db(&ref_hdr, &f16_hdr);
+
+    let f16_sg_direct = render_direct_forward(&gpu_f16_sg, &scene, &cam);
+    let psnr_f16_sg_direct = rgb_psnr_db(&ref_direct, &f16_sg_direct);
+    let f16_sg_hdr = render_composer_sequence(&gpu_f16_sg, &scene, &cam, 4, post);
+    let psnr_f16_sg_hdr = rgb_psnr_db(&ref_hdr, &f16_sg_hdr);
+
+    eprintln!(
+        "PBR BRDF parity PSNR (dB): f16_direct={psnr_f16_direct:.2} | f16_hdr={psnr_f16_hdr:.2} | f16_sg_direct={psnr_f16_sg_direct:.2} | f16_sg_hdr={psnr_f16_sg_hdr:.2}"
+    );
+    for (label, psnr) in [
+        ("PBR f16 direct 128-light all profiles", psnr_f16_direct),
+        ("PBR f16 HDR+TAA 128-light all profiles", psnr_f16_hdr),
+        (
+            "PBR f16+subgroups direct 128-light all profiles",
+            psnr_f16_sg_direct,
+        ),
+        (
+            "PBR f16+subgroups HDR+TAA 128-light all profiles",
+            psnr_f16_sg_hdr,
+        ),
+    ] {
+        assert!(
+            psnr > 48.0,
+            "{label} PSNR {psnr:.2} dB fell below required 48.0 dB threshold"
+        );
+    }
+}
+
+#[test]
+fn coated_surface_matches_full_physical_across_clearcoat_velvet_wetness_glints_and_detail() {
+    let Some(gpu) = gpu_with(GpuContextOptions::new()) else {
+        return;
+    };
+    let build = |force_full_physical: bool| {
+        let env = EnvironmentMap::sunset_sky(48, 24, Vec3::new(-0.38, 0.52, -0.76).normalize());
+        let mut scene = Scene::new()
+            .with_background(0x090d14)
+            .with_ambient_light(AmbientLight::new(0x9fb4ff, 0.06))
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(-0.48, 0.80, 0.36), 2.2)
+                    .with_color_hex(0xfff1dc)
+                    .with_cast_shadow(true),
+            )
+            .with_environment(EnvironmentConfig::new(env).with_intensity(0.85));
+
+        let mut detail_rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16_u32 {
+            for x in 0..16_u32 {
+                let nx = 128_i32 + (((x * 37 + y * 13) & 15) as i32 - 8) * 3;
+                let ny = 128_i32 + (((y * 29 + x * 7) & 15) as i32 - 8) * 3;
+                let r = 120_u8 + (((x ^ y) & 7) as u8) * 3;
+                detail_rgba.extend_from_slice(&[r, nx as u8, ny as u8, 255]);
+            }
+        }
+        let detail_tex = scene.add_texture(Texture2D::from_linear_rgba8(16, 16, detail_rgba));
+        // `iridescence = 1e-5` routes the draw to `FullPhysical` while staying below the `1e-4`
+        // shader activation threshold, giving an exact reference for `CoatedSurface`.
+        let route = |mat: StandardMaterial| {
+            if force_full_physical {
+                mat.with_iridescence(1e-5, 1.3)
+            } else {
+                mat
+            }
+        };
+
+        scene.add_mesh(Mesh::new(
+            PlaneGeometry::new(10.0, 10.0),
+            route(
+                StandardMaterial::dielectric_hex(0x5d6774, 0.42)
+                    .with_wetness(0.55)
+                    .with_ior(1.36)
+                    .with_detail_map(
+                        DetailMap::new(detail_tex)
+                            .with_uv_scale(6.0, 6.0)
+                            .with_albedo_strength(0.35)
+                            .with_normal_strength(0.45),
+                    ),
+            ),
+        ));
+        scene.add_mesh(
+            Mesh::new(
+                SphereGeometry::new(0.55, 36),
+                route(StandardMaterial::clearcoat_paint(0xb81d33, 0.34, 0.05)),
+            )
+            .with_xyz(-0.85, 0.55, 0.15),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                SphereGeometry::new(0.55, 36),
+                route(StandardMaterial::velvet(0x3a1c5c, 0xd8b4ff, 0.66).with_glints(0.5, 140.0)),
+            )
+            .with_xyz(0.85, 0.55, 0.15),
+        );
+        scene.add_point_light(PointLight::new(
+            Vec3::new(1.3, 1.8, 1.4),
+            0xff9e4a,
+            4.0,
+            9.0,
+        ));
+        scene.add_spot_light(SpotLight::look_at(
+            Vec3::new(-1.1, 2.6, 2.2),
+            Vec3::new(0.0, 0.4, 0.0),
+            0x88ccff,
+            4.5,
+            10.0,
+            0.55,
+        ));
+        scene
+    };
+
+    let cam = PerspectiveCamera::new(0.76, WIDTH as f32 / HEIGHT as f32, 0.15, 60.0)
+        .look_at(Vec3::new(0.0, 1.75, 3.6), Vec3::new(0.0, 0.45, 0.0))
+        .into_camera();
+    let coated_rgba = render_direct_forward(&gpu, &build(false), &cam);
+    let full_rgba = render_direct_forward(&gpu, &build(true), &cam);
+    let psnr = rgb_psnr_db(&full_rgba, &coated_rgba);
+    let max_diff = full_rgba
+        .iter()
+        .zip(&coated_rgba)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    eprintln!("CoatedSurface vs FullPhysical f32 PSNR: {psnr:.2} dB (max_diff={max_diff})");
+    assert!(
+        psnr > 70.0 && max_diff <= 1,
+        "CoatedSurface diverged from FullPhysical: PSNR={psnr:.2} dB, max_diff={max_diff}"
+    );
 }
