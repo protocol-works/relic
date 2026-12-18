@@ -124,7 +124,9 @@ and keyboard controls.
 
 | | | |
 | :---: | :---: | :---: |
-| ![Modern PBR Papers](demo/feature-pbr-papers.jpg)<br/>**Modern PBR Papers** — Multi-scattering GGX, PBR Neutral, glints & hex-tiling | ![VBGI, Procedural Sky & LOD](demo/feature-vbgi-atmosphere.jpg)<br/>**VBGI, Sky & LOD** — Visibility-bitmask SSGI, Rayleigh/Mie sky, froxel fog & LOD | ![Volumetric Light Shafts](demo/feature-light-shafts.jpg)<br/>**Volumetric Light Shafts** — Shadow-marched beams through a colonnade |
+| ![Modern PBR Papers](demo/feature-pbr-papers.jpg)<br/>**Modern PBR Papers** — Multi-scattering GGX, PBR Neutral, glints & hex-tiling | ![VBGI, Procedural Sky & LOD](demo/feature-vbgi-atmosphere.jpg)<br/>**VBGI, Sky & LOD** — Visibility-bitmask SSGI, Rayleigh/Mie sky, froxel fog & LOD | ![Volumetric Light Shafts](demo/feature-light-shafts.jpg)<br/>**Volumetric Light Shafts** — Stained-glass gobo beams & room-AABB clipped shafts |
+| ![Volumetric Clouds](demo/feature-sky-clouds.jpg)<br/>**Volumetric Clouds** — Temporal raymarched cumulus sky & silver-lining scattering | ![GPU Terrain (CDLOD)](demo/feature-terrain-cdlod.jpg)<br/>**GPU Terrain (CDLOD)** — Morphing clipmap rings, slope/altitude splat & fog | ![Wind & Water](demo/feature-living-water.jpg)<br/>**Wind & Water** — Analytic Snell refraction, underwater caustics & foliage wind |
+| ![Wet Floor & SSR](demo/feature-wet-reflections.jpg)<br/>**Wet Floor & SSR** — Roughness- & normal-aware 1-spp stochastic GGX Hi-Z SSR | ![Neon Lines & CRT](demo/feature-neon-crt.jpg)<br/>**Neon Lines & CRT** — GPU AA wide emissive polylines & cinematic CRT post-FX | ![Audio Reactive](demo/feature-audio-pulse.jpg)<br/>**Audio Reactive** — Pure-Rust FFT spectrum driving custom WGSL & instanced bars |
 | ![3D Gaussian Splats](demo/feature-splats.jpg)<br/>**3D Gaussian Splats** — Depth-sorted anisotropic splats via `.ply` / `.splat` | ![Area Lights & Reflections](demo/feature-area-lights.jpg)<br/>**Area Lights & Materials** — LTC rect lights, anisotropy, iridescence & glass | ![GPU Instancing](demo/feature-instancing.jpg)<br/>**GPU Instancing** — 50k–100k instances with BVH chunk culling & picking |
 
 ## Built with Relic
