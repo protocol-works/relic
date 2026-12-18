@@ -465,7 +465,7 @@ mod compute_impl {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("relic-rc-pyramid-mip0-pass"),
-                    timestamp_writes: cx.compute_timestamps("radiance cascades"),
+                    timestamp_writes: cx.sub_compute_timestamps("radiance cascades", "rc:pyramid"),
                 });
                 pass.set_pipeline(&pipes.mip0);
                 pass.set_bind_group(0, &groups.mip0, &[]);
@@ -477,7 +477,7 @@ mod compute_impl {
                 let (dw, dh) = mip_extent(key.half_w, key.half_h, mip);
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("relic-rc-pyramid-down-pass"),
-                    timestamp_writes: cx.compute_timestamps("radiance cascades"),
+                    timestamp_writes: cx.sub_compute_timestamps("radiance cascades", "rc:pyramid"),
                 });
                 pass.set_pipeline(&pipes.down);
                 pass.set_bind_group(0, &groups.downs[(mip - 1) as usize], &[]);
@@ -488,7 +488,7 @@ mod compute_impl {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("relic-rc-coarse-bounce-pass"),
-                    timestamp_writes: cx.compute_timestamps("radiance cascades"),
+                    timestamp_writes: cx.sub_compute_timestamps("radiance cascades", "rc:bounce"),
                 });
                 pass.set_pipeline(&pipes.bounce);
                 pass.set_bind_group(0, &groups.bounce, &[]);
@@ -505,7 +505,7 @@ mod compute_impl {
             for c in (0..cascade_count).rev() {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("relic-rc-cascade-trace-pass"),
-                    timestamp_writes: cx.compute_timestamps("radiance cascades"),
+                    timestamp_writes: cx.sub_compute_timestamps("radiance cascades", "rc:trace"),
                 });
                 pass.set_pipeline(&pipes.cascade);
                 pass.set_bind_group(0, &groups.cascades[c as usize], &[]);
@@ -518,7 +518,7 @@ mod compute_impl {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("relic-rc-probe-sh-pass"),
-                    timestamp_writes: cx.compute_timestamps("radiance cascades"),
+                    timestamp_writes: cx.sub_compute_timestamps("radiance cascades", "rc:sh"),
                 });
                 pass.set_pipeline(&pipes.sh);
                 pass.set_bind_group(0, &groups.sh, &[]);
@@ -527,7 +527,8 @@ mod compute_impl {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("relic-rc-sh-filter-pass"),
-                    timestamp_writes: cx.compute_timestamps("radiance cascades"),
+                    timestamp_writes: cx
+                        .sub_compute_timestamps("radiance cascades", "rc:sh-filter"),
                 });
                 pass.set_pipeline(&pipes.sh_filter);
                 pass.set_bind_group(0, &groups.sh_filter, &[]);
@@ -541,7 +542,7 @@ mod compute_impl {
                 &out.view,
                 &pipes.composite,
                 &groups.composite,
-                cx.timestamps("radiance cascades"),
+                cx.sub_timestamps("radiance cascades", "rc:composite"),
             );
         }
 

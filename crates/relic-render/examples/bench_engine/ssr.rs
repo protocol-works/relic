@@ -2,49 +2,11 @@
 //! (`1×` and `4×` MSAA, FXAA and TAA), measuring full-frame median/mean/p90 `ms/frame` and
 //! per-pass GPU timestamp medians (`ssr surface`, `ssr`, `sum of passes`) via `--ssr-only`.
 
-use std::collections::BTreeMap;
-
 use relic_core::Texture2D;
-use relic_render::{GpuTimings, SsrConfig};
+use relic_render::{RenderStats, SsrConfig};
 
+use super::report::{BenchReport, BenchRow, PassSamples, TimingFlags};
 use super::*;
-
-#[derive(Default)]
-struct PassSamples {
-    order: Vec<&'static str>,
-    samples: BTreeMap<&'static str, Vec<f64>>,
-    totals: Vec<f64>,
-}
-
-impl PassSamples {
-    fn record(&mut self, timings: &GpuTimings) {
-        for &(name, ms) in timings.passes() {
-            if !self.samples.contains_key(name) {
-                self.order.push(name);
-            }
-            self.samples.entry(name).or_default().push(ms);
-        }
-        self.totals.push(timings.total_ms());
-    }
-}
-
-fn print_pass_medians(passes: &PassSamples) {
-    if passes.totals.is_empty() {
-        println!("          GPU per-pass timings unavailable (no timestamp queries)");
-        return;
-    }
-    for name in &passes.order {
-        let ms = Stats::from_samples(&passes.samples[name]);
-        println!("          {name:<24}: median {:7.3} ms", ms.median);
-    }
-    let total = Stats::from_samples(&passes.totals);
-    println!(
-        "          {:<24}: median {:7.3} ms ({} frames)",
-        "sum of passes",
-        total.median,
-        passes.totals.len()
-    );
-}
 
 /// Builds a 196-prop PBR scene over a rough normal-mapped & roughness-mapped stone tile floor
 /// viewed at a realistic grazing angle so SSR traces across ~65% of the viewport.
@@ -105,8 +67,8 @@ fn bench_ssr_case(
     size: (u32, u32),
     msaa_samples: u32,
     post: PostProcessConfig,
-    gpu_timings: bool,
-) -> Result<(Stats, PassSamples), Box<dyn Error>> {
+    timing: TimingFlags,
+) -> Result<(Stats, PassSamples, RenderStats), Box<dyn Error>> {
     let (mut scene, camera, mover) = build_ssr_bench_scene(size.0 as f32 / size.1 as f32);
     let out_formats = TargetFormats {
         samples: 1,
@@ -115,12 +77,14 @@ fn bench_ssr_case(
     let output = OffscreenTarget::new(&gpu.device, size.0, size.1, out_formats);
     let mut composer = EffectComposer::with_config(&gpu.device, size.0, size.1, msaa_samples, post);
     let mut renderer = Renderer::new(&gpu.device, composer.hdr_target().formats());
-    if gpu_timings {
+    if timing.gpu_timings {
+        renderer.set_gpu_timing_detail(&gpu.queue, timing.detail());
         renderer.set_gpu_timings(&gpu.queue, true);
     }
 
     let mut samples_ms = Vec::with_capacity(GPU_SAMPLE_FRAMES);
     let mut passes = PassSamples::default();
+    let mut last_stats = RenderStats::default();
     let mut last_timed = 0;
     for frame in 0..GPU_WARMUP_FRAMES + GPU_SAMPLE_FRAMES {
         if let Some(t) = scene.transform_mut(mover) {
@@ -149,17 +113,22 @@ fn bench_ssr_case(
         gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         if frame >= GPU_WARMUP_FRAMES {
             samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            last_stats = renderer.stats();
             if let Some(t) = renderer.gpu_timings().filter(|t| t.frame() > last_timed) {
                 last_timed = t.frame();
                 passes.record(t);
             }
         }
     }
-    Ok((Stats::from_samples(&samples_ms), passes))
+    Ok((Stats::from_samples(&samples_ms), passes, last_stats))
 }
 
 /// Runs the SSR benchmark matrix across `1280×800` and `2560×1440` (`1×` and `4×` MSAA, FXAA and TAA).
-pub(crate) fn bench_ssr(gpu: &GpuContext, gpu_timings: bool) -> Result<(), Box<dyn Error>> {
+pub(crate) fn bench_ssr(
+    gpu: &GpuContext,
+    timing: TimingFlags,
+    report: &mut BenchReport,
+) -> Result<(), Box<dyn Error>> {
     println!("=== Screen-Space Reflections (SSR) Benchmark ===");
     let base = pbr_bench_postfx();
     let ssr = base.with_ssr(
@@ -179,14 +148,19 @@ pub(crate) fn bench_ssr(gpu: &GpuContext, gpu_timings: bool) -> Result<(), Box<d
         ("2560x1440 1x MSAA (SSR + TAA)   ", (2560, 1440), 1, ssr_taa),
         ("2560x1440 4x MSAA (SSR on)      ", (2560, 1440), 4, ssr),
     ] {
-        let (ms, passes) = bench_ssr_case(gpu, size, samples, post, gpu_timings)?;
+        let (ms, passes, stats) = bench_ssr_case(gpu, size, samples, post, timing)?;
         println!(
             "  · {label}: median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
             ms.median, ms.mean, ms.p90
         );
-        if gpu_timings {
-            print_pass_medians(&passes);
+        if timing.gpu_timings {
+            passes.print_medians();
         }
+        report.push(
+            BenchRow::scalar(label, "ms/frame", ms)
+                .with_passes(&passes)
+                .with_render_stats(stats),
+        );
     }
     Ok(())
 }

@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 
 mod clouds;
+mod report;
 mod scatter;
 mod ssr;
 mod upscale;
@@ -1072,6 +1073,19 @@ fn bench_surface_detail(gpu: &GpuContext, target: &OffscreenTarget) -> Result<()
     Ok(())
 }
 
+fn parse_json_arg() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            return args.next().map(std::path::PathBuf::from);
+        }
+        if let Some(path) = arg.strip_prefix("--json=") {
+            return Some(std::path::PathBuf::from(path));
+        }
+    }
+    None
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "=== Relic Engine Benchmark Suite ({}x{}, 4x MSAA, HDR EffectComposer ON) ===",
@@ -1088,8 +1102,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         return bench_deforming_meshes(&gpu, &target);
     }
 
+    // `--detailed-timings` enables fine-grained sub-pass GPU timings (implies `--gpu-timings`).
+    let detailed_timings = std::env::args().any(|arg| arg == "--detailed-timings");
     // `--gpu-timings` adds the median GPU time of each pass to the temporal upscaling rows.
-    let gpu_timings = std::env::args().any(|arg| arg == "--gpu-timings");
+    let gpu_timings = detailed_timings || std::env::args().any(|arg| arg == "--gpu-timings");
+    let timing = report::TimingFlags {
+        gpu_timings,
+        detailed_timings,
+    };
+    let json_path = parse_json_arg();
+    let mut bench_report = report::BenchReport::new(timing);
+
     // `--upscale-only` runs just the temporal upscaling rows of benchmark 2.
     let upscale_only = std::env::args().any(|arg| arg == "--upscale-only");
     // `--ssr-only` runs just the dedicated SSR benchmark matrix.
@@ -1106,15 +1129,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(_) if cpu_only => println!("GPU benchmarks skipped: --cpu-only"),
         Ok(gpu) => {
             let info = gpu.adapter.get_info();
+            bench_report.set_adapter(&info);
             println!(
                 "Adapter: {} ({:?}, {:?})",
                 info.name, info.backend, info.device_type
             );
             if upscale_only {
-                return upscale::bench_temporal_upscaling(&gpu, gpu_timings);
+                upscale::bench_temporal_upscaling(&gpu, timing, &mut bench_report)?;
+                if let Some(path) = &json_path {
+                    bench_report.write_to(path)?;
+                }
+                return Ok(());
             }
             if ssr_only {
-                return ssr::bench_ssr(&gpu, gpu_timings);
+                ssr::bench_ssr(&gpu, timing, &mut bench_report)?;
+                if let Some(path) = &json_path {
+                    bench_report.write_to(path)?;
+                }
+                return Ok(());
             }
             let target = OffscreenTarget::new(
                 &gpu.device,
@@ -1124,6 +1156,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
 
             let (post_ms, pbr_ms) = bench_postfx_and_128_light_pbr(&gpu, &target)?;
+            bench_report.push(report::BenchRow::scalar(
+                "1. EffectComposer HDR PostFX",
+                "ms/frame",
+                post_ms,
+            ));
+            bench_report.push(report::BenchRow::scalar(
+                "2. 128-Light PBR Grid + PostFX",
+                "ms/frame",
+                pbr_ms,
+            ));
             println!(
                 "1. EffectComposer HDR PostFX (SSAO+Bloom+FXAA+Out) : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame | min {:8.3} ms",
                 post_ms.median, post_ms.mean, post_ms.p90, post_ms.min
@@ -1133,11 +1175,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 pbr_ms.median, pbr_ms.mean, pbr_ms.p90
             );
             let unculled_ms = bench_pbr_frame(&gpu, &target, 125, false)?;
+            bench_report.push(report::BenchRow::scalar(
+                "2b. 128-Light PBR (light culling off)",
+                "ms/frame",
+                unculled_ms,
+            ));
             println!(
                 "   ├─ Same frame with light culling off            : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 unculled_ms.median, unculled_ms.mean, unculled_ms.p90
             );
             let few_ms = bench_pbr_frame(&gpu, &target, 0, true)?;
+            bench_report.push(report::BenchRow::scalar(
+                "2c. 3-Light PBR (2 culled)",
+                "ms/frame",
+                few_ms,
+            ));
             println!(
                 "   └─ Same frame with 3 lights, 2 of them culled   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 few_ms.median, few_ms.mean, few_ms.p90
@@ -1174,13 +1226,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                     },
                 )?;
+                bench_report.push(report::BenchRow::scalar(label, "ms/frame", ms));
                 println!(
                     "      · {label}            : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                     ms.median, ms.mean, ms.p90
                 );
             }
             clouds::bench_taa_at_rest(&gpu, &target)?;
-            upscale::bench_temporal_upscaling(&gpu, gpu_timings)?;
+            upscale::bench_temporal_upscaling(&gpu, timing, &mut bench_report)?;
             for (label, load) in [
                 (
                     "with a ground mirror (1 view)       ",
@@ -1193,6 +1246,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ("with a 256 px probe (6 views/frame) ", OffscreenLoad::Probe),
             ] {
                 let ms = bench_offscreen_frame(&gpu, &target, load)?;
+                bench_report.push(report::BenchRow::scalar(
+                    format!("3 lights {label}"),
+                    "ms/frame",
+                    ms,
+                ));
                 println!(
                     "      · 3 lights {label}: median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                     ms.median, ms.mean, ms.p90
@@ -1200,6 +1258,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
 
             let points_ms = bench_250k_points_pass(&gpu, &target)?;
+            bench_report.push(report::BenchRow::scalar(
+                "3. 250k PointsPass + HDR PostFX",
+                "ms/frame",
+                points_ms,
+            ));
             println!(
                 "3. 250k PointsPass Particle Cloud + HDR PostFX     : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
                 points_ms.median, points_ms.mean, points_ms.p90
@@ -1252,6 +1315,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("5b. ..contacts every substep", ContactRefresh::EverySubstep),
     ] {
         let (phys_us, body_count, phys_checksum) = bench_cpu_physics_world(contact_refresh);
+        bench_report.push(report::BenchRow::scalar(label, "us/step", phys_us));
         println!(
             "{label} ({body_count} bodies, 300 steps=1200 sub): median {:8.2} us/step | mean {:8.2} us/step | p90 {:8.2} us/step (checksum={phys_checksum:#018x})",
             phys_us.median, phys_us.mean, phys_us.p90
@@ -1259,6 +1323,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let (bvh_ns, tri_count, bvh_hits) = bench_cpu_sah_bvh_raycast();
+    bench_report.push(report::BenchRow::scalar(
+        "6. CPU SAH BVH Raycast",
+        "ns/ray",
+        bvh_ns,
+    ));
     println!(
         "6. CPU SAH BVH Raycast (10k rays vs {}-tri mesh): median {:8.2} ns/ray  | mean {:8.2} ns/ray  | p90 {:8.2} ns/ray  (hits={}/{})",
         tri_count, bvh_ns.median, bvh_ns.mean, bvh_ns.p90, bvh_hits, BVH_RAY_COUNT
@@ -1333,6 +1402,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "   └─ Re-sort on the GPU                           : skipped (needs --features compute and a device that supports it)"
             ),
         }
+    }
+
+    if let Some(path) = &json_path {
+        bench_report.write_to(path)?;
     }
 
     Ok(())

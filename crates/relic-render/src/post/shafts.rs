@@ -609,7 +609,7 @@ impl ShaftStage {
             &targets.march.view,
             &pipes.march,
             &groups.march,
-            cx.timestamps("light shafts"),
+            cx.sub_timestamps("light shafts", "shafts:march"),
         );
         fullscreen_pass(
             encoder,
@@ -617,7 +617,7 @@ impl ShaftStage {
             &targets.blur.view,
             &pipes.blur_h,
             &groups.blur_h,
-            cx.timestamps("light shafts"),
+            cx.sub_timestamps("light shafts", "shafts:blur-h"),
         );
         if use_temporal && let (Some(hist), Some(temp_bgs)) = (&targets.history, &groups.temporal) {
             let curr = self.history_idx & 1;
@@ -628,7 +628,7 @@ impl ShaftStage {
                 &hist[curr].view,
                 &pipes.blur_v_temporal,
                 blur_v_bg,
-                cx.timestamps("light shafts"),
+                cx.sub_timestamps("light shafts", "shafts:blur-v-temporal"),
             );
             fullscreen_pass(
                 encoder,
@@ -636,7 +636,7 @@ impl ShaftStage {
                 &targets.out.view,
                 &pipes.composite,
                 comp_bg,
-                cx.timestamps("light shafts"),
+                cx.sub_timestamps("light shafts", "shafts:composite"),
             );
             self.history_idx = 1 - curr;
             self.frame_index = self.frame_index.wrapping_add(1);
@@ -650,7 +650,7 @@ impl ShaftStage {
                 &targets.march.view,
                 &pipes.blur_v,
                 &groups.blur_v,
-                cx.timestamps("light shafts"),
+                cx.sub_timestamps("light shafts", "shafts:blur-v"),
             );
             fullscreen_pass(
                 encoder,
@@ -658,7 +658,7 @@ impl ShaftStage {
                 &targets.out.view,
                 &pipes.composite,
                 &groups.composite,
-                cx.timestamps("light shafts"),
+                cx.sub_timestamps("light shafts", "shafts:composite"),
             );
             self.history_valid = false;
         }

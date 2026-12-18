@@ -296,6 +296,7 @@ pub struct Renderer {
     motion: motion::MotionHistory,
     gpu_cull: gpu_cull::RendererGpuCull,
     gpu_timer: Option<crate::timing::GpuTimer>,
+    gpu_timing_detail: crate::timing::GpuTimingDetail,
     staging_belt: wgpu::util::StagingBelt,
     staging_belt_chunk_size: wgpu::BufferAddress,
     #[cfg(feature = "xr")]
@@ -420,6 +421,7 @@ impl Renderer {
             motion: motion::MotionHistory::default(),
             gpu_cull: gpu_cull::RendererGpuCull::new(device),
             gpu_timer: None,
+            gpu_timing_detail: crate::timing::GpuTimingDetail::Coarse,
             staging_belt: wgpu::util::StagingBelt::new(
                 device.clone(),
                 crate::upload::DEFAULT_STAGING_BELT_CHUNK_SIZE,
@@ -628,6 +630,7 @@ impl Renderer {
         target_size: Option<[u32; 2]>,
         eye_mode: PrepareEyeMode<'_>,
     ) {
+        let t_prepare = stats::FrameClock::start();
         let (is_stereo, is_secondary_eye) = eye_mode.flags();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
@@ -663,6 +666,7 @@ impl Renderer {
         if !is_stereo {
             self.begin_gpu_cull_view(target_size);
         }
+        let t_cull = stats::FrameClock::start();
 
         let worlds = scene.graph().world_matrices_slice();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
@@ -1390,6 +1394,8 @@ impl Renderer {
         };
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
+        let cull_us = t_cull.elapsed_us();
+        let t_upload = stats::FrameClock::start();
         #[cfg(feature = "vat")]
         self.bind_active_vat_source_slots(device, queue, encoder.as_deref_mut());
         if self.scene_capture.any() {
@@ -1718,11 +1724,13 @@ impl Renderer {
         }
 
         // 9. Finalize exact RenderStats across shadow + main passes.
+        let upload_us = t_upload.elapsed_us();
         self.finalize_stats(
             &lighting,
             #[cfg(feature = "skinned")]
             &scratch.skinned_items,
             &scratch.shader_tri_counts,
+            (t_prepare.elapsed_us(), cull_us, upload_us),
         );
         scratch.lights = lighting.lights;
         self.scratch = scratch;
@@ -2105,6 +2113,7 @@ impl Renderer {
         let size = [target.width(), target.height()];
         self.render_offscreen_views(device, queue, Some(encoder), scene, camera);
         self.prepare_for(device, queue, Some(encoder), scene, camera, Some(size));
+        let t_encode = stats::FrameClock::start();
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);
@@ -2153,6 +2162,7 @@ impl Renderer {
             self.draw_transmissive_and_transparent_phase(&mut pass);
             custom_draws(self, &mut pass);
         }
+        self.stats.cpu.encode_us = t_encode.elapsed_us();
     }
 
     /// Prepares `scene` and records a complete shadow + render pass into `target` (clearing to
@@ -2222,7 +2232,7 @@ mod warm;
 mod water;
 mod wireframe;
 
-pub use stats::RenderStats;
+pub use stats::{CpuFrameTimings, RenderStats};
 pub use texture_cache::TextureBudget;
 pub use viewport::{EmbeddedViewport, ViewportPool};
 pub use warm::{WarmBudget, WarmProgress};

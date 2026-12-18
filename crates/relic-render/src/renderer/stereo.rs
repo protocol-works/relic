@@ -65,6 +65,30 @@ fn combine_stereo_stats(left_with_shared: RenderStats, right_eye_only: RenderSta
             .uploaded_instances
             .saturating_add(right_eye_only.uploaded_instances),
         offscreen_views: left_with_shared.offscreen_views,
+        cpu: super::CpuFrameTimings {
+            prepare_us: left_with_shared
+                .cpu
+                .prepare_us
+                .saturating_add(right_eye_only.cpu.prepare_us),
+            cull_us: left_with_shared
+                .cpu
+                .cull_us
+                .saturating_add(right_eye_only.cpu.cull_us),
+            upload_us: left_with_shared
+                .cpu
+                .upload_us
+                .saturating_add(right_eye_only.cpu.upload_us),
+            encode_us: left_with_shared
+                .cpu
+                .encode_us
+                .saturating_add(right_eye_only.cpu.encode_us),
+            opaque_bundle_hit: left_with_shared.cpu.opaque_bundle_hit
+                && right_eye_only.cpu.opaque_bundle_hit,
+            compiled_pipelines: left_with_shared
+                .cpu
+                .compiled_pipelines
+                .max(right_eye_only.cpu.compiled_pipelines),
+        },
     }
 }
 

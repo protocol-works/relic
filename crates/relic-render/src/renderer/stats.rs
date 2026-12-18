@@ -12,6 +12,56 @@ use crate::vat::VatMeshPass;
 use super::SkinnedItem;
 use super::{GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
 
+/// Zero-allocation CPU frame-phase timings (in microseconds) and frame-level cache telemetry
+/// recorded on [`RenderStats::cpu`].
+///
+/// On `wasm32`, wall-clock timing fields (`prepare_us`, `cull_us`, `upload_us`, `encode_us`)
+/// remain `0` because `std::time::Instant` is unavailable without a browser clock dependency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuFrameTimings {
+    /// Total CPU time spent in `Renderer::prepare` / `prepare_for` (µs).
+    pub prepare_us: u64,
+    /// CPU time spent traversing, frustum-culling, sorting, and light/shadow-culling the scene (µs).
+    pub cull_us: u64,
+    /// CPU time spent uploading instance/material/IBL/ribbon buffers and preparing bundles (µs).
+    pub upload_us: u64,
+    /// CPU time spent recording GPU command passes (shadows, depth prepass, scene, and post-FX) (µs).
+    pub encode_us: u64,
+    /// Whether the cached static opaque [`wgpu::RenderBundle`] was replayed this frame.
+    pub opaque_bundle_hit: bool,
+    /// Total compiled GPU pipelines currently held by the [`Renderer`].
+    pub compiled_pipelines: u32,
+}
+
+/// Zero-allocation monotonic stopwatch for CPU frame phases; compiles to a no-op on `wasm32`.
+#[derive(Clone, Copy)]
+pub(super) struct FrameClock {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl FrameClock {
+    #[inline]
+    pub(super) fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn elapsed_us(self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+}
+
 /// Exact per-frame GPU draw, culling, LOD, triangle, lighting, and cache telemetry recorded by
 /// [`Renderer`] and exposed via [`Renderer::stats`] and [`crate::EmbeddedViewport::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +117,8 @@ pub struct RenderStats {
     /// reflections and reflection-probe faces. Their draw calls and triangles are included in
     /// [`Self::draw_calls`] and [`Self::triangles`].
     pub offscreen_views: u32,
+    /// Zero-allocation CPU frame-phase timings and render-bundle / pipeline telemetry.
+    pub cpu: CpuFrameTimings,
 }
 
 impl Renderer {
@@ -157,6 +209,24 @@ impl Renderer {
         }
     }
 
+    /// Total compiled GPU pipelines currently held across this renderer's passes.
+    pub fn compiled_pipeline_count(&self) -> u32 {
+        let total = self.mesh_shared.compiled_pipeline_count()
+            + self.compiled_skinned_pipeline_count()
+            + self.compiled_vat_pipeline_count()
+            + self
+                .shader_pass
+                .as_ref()
+                .map_or(0, crate::shader_pass::ShaderPass::cached_pipeline_count)
+            + usize::from(self.shadow_pass.is_some())
+            + usize::from(self.skybox.is_some())
+            + usize::from(self.sprites.is_some())
+            + usize::from(self.lines.is_some())
+            + usize::from(self.points.is_some())
+            + usize::from(self.ribbons.is_some());
+        total.min(u32::MAX as usize) as u32
+    }
+
     /// Number of currently cached decoded [`relic_core::GeometryVideo`] VAT frames (`0` when the
     /// `vat` feature is disabled).
     #[cfg(not(feature = "vat"))]
@@ -170,6 +240,7 @@ impl Renderer {
         lighting: &SceneLighting,
         #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
         shader_tri_counts: &[u64],
+        cpu_phases: (u64, u64, u64),
     ) {
         let mut draw_calls = 0_u32;
         let mut triangles = 0_u64;
@@ -372,6 +443,36 @@ impl Renderer {
         }
         self.stats.compressed_textures = compressed;
         self.stats.texture_bytes = bytes;
+        self.stats.cpu = CpuFrameTimings {
+            prepare_us: cpu_phases.0,
+            cull_us: cpu_phases.1,
+            upload_us: cpu_phases.2,
+            encode_us: 0,
+            opaque_bundle_hit: self.opaque_bundle.is_active(),
+            compiled_pipelines: self.compiled_pipeline_count(),
+        };
         self.offscreen.fold_stats(&mut self.stats);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_frame_timings_defaults_and_clock_are_zero_alloc_and_monotonic() {
+        let stats = RenderStats::default();
+        assert_eq!(stats.cpu, CpuFrameTimings::default());
+        assert_eq!(stats.cpu.prepare_us, 0);
+        assert_eq!(stats.cpu.cull_us, 0);
+        assert_eq!(stats.cpu.upload_us, 0);
+        assert_eq!(stats.cpu.encode_us, 0);
+        assert!(!stats.cpu.opaque_bundle_hit);
+        assert_eq!(stats.cpu.compiled_pipelines, 0);
+
+        let clock = FrameClock::start();
+        let t1 = clock.elapsed_us();
+        let t2 = clock.elapsed_us();
+        assert!(t2 >= t1);
     }
 }
