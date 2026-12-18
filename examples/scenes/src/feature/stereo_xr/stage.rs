@@ -496,10 +496,10 @@ pub(super) fn apply_target_feedback(
     if let Some(mat) = scene.material_mut(target.body) {
         mat.emissive = target.base_emissive + body_boost + pulse * 2.8;
     }
-    if let Some(halo) = target.halo {
-        if let Some(mat) = scene.material_mut(halo) {
-            mat.emissive = target.halo_base_emissive + body_boost * 1.4 + pulse * 1.6;
-        }
+    if let Some(halo) = target.halo
+        && let Some(mat) = scene.material_mut(halo)
+    {
+        mat.emissive = target.halo_base_emissive + body_boost * 1.4 + pulse * 1.6;
     }
 }
 

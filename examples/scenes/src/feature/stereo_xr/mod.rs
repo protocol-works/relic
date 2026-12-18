@@ -382,15 +382,14 @@ impl StereoXr {
             }
             if let Some((distance, point, normal)) =
                 ray_sphere_hit(ray, target.position, target.radius)
+                && best.is_none_or(|b| distance < b.distance)
             {
-                if best.is_none_or(|b| distance < b.distance) {
-                    best = Some(RayTargetHit {
-                        target: idx,
-                        distance,
-                        point,
-                        normal,
-                    });
-                }
+                best = Some(RayTargetHit {
+                    target: idx,
+                    distance,
+                    point,
+                    normal,
+                });
             }
         }
         best
@@ -497,25 +496,25 @@ impl StereoXr {
             self.sync_scene();
             return;
         }
-        if let Some(hit) = self.last_primary_hit {
-            if let Some(target) = self.nodes.targets.get(hit.target) {
-                if target.grabbable {
-                    let center_dist = (hit.distance + target.radius).clamp(0.65, 4.5);
-                    self.interaction = HandInteraction::Grabbing {
-                        target: hit.target,
-                        grab_distance: center_dist,
-                    };
-                    self.trigger_latched = true;
-                    self.trigger_spring.target = 1.0;
-                    self.sync_scene();
-                    return;
-                }
-                // Non-grabbable Astrolabe Core: tactile energy pulse + spin boost.
-                self.core_pulse = 1.0;
-                self.trigger_pulse = 1.0;
+        if let Some(hit) = self.last_primary_hit
+            && let Some(target) = self.nodes.targets.get(hit.target)
+        {
+            if target.grabbable {
+                let center_dist = (hit.distance + target.radius).clamp(0.65, 4.5);
+                self.interaction = HandInteraction::Grabbing {
+                    target: hit.target,
+                    grab_distance: center_dist,
+                };
+                self.trigger_latched = true;
+                self.trigger_spring.target = 1.0;
                 self.sync_scene();
                 return;
             }
+            // Non-grabbable Astrolabe Core: tactile energy pulse + spin boost.
+            self.core_pulse = 1.0;
+            self.trigger_pulse = 1.0;
+            self.sync_scene();
+            return;
         }
         // Empty space click: visible trigger pull + laser flash.
         self.trigger_pulse = 1.0;
@@ -1019,17 +1018,17 @@ impl FeatureScene for StereoXr {
             ("trigger-pull", ControlInput::Toggle(on)) => {
                 self.trigger_latched = on;
                 if on {
-                    if let Some(hit) = self.last_primary_hit {
-                        if let Some(target) = self.nodes.targets.get(hit.target) {
-                            if target.grabbable {
-                                let center_dist = (hit.distance + target.radius).clamp(0.65, 4.5);
-                                self.interaction = HandInteraction::Grabbing {
-                                    target: hit.target,
-                                    grab_distance: center_dist,
-                                };
-                            } else {
-                                self.core_pulse = 1.0;
-                            }
+                    if let Some(hit) = self.last_primary_hit
+                        && let Some(target) = self.nodes.targets.get(hit.target)
+                    {
+                        if target.grabbable {
+                            let center_dist = (hit.distance + target.radius).clamp(0.65, 4.5);
+                            self.interaction = HandInteraction::Grabbing {
+                                target: hit.target,
+                                grab_distance: center_dist,
+                            };
+                        } else {
+                            self.core_pulse = 1.0;
                         }
                     }
                     self.trigger_spring.target = 1.0;
