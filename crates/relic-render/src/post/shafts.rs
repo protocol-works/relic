@@ -1,18 +1,23 @@
 //! Volumetric light shafts ([`LightShaftConfig`]): a ray march from the camera through a uniform
-//! haze that samples the shadow maps of the scene's shadow-casting lights, so light passing an
-//! occluder with gaps forms visible beams.
+//! (or room-AABB-clipped) haze that samples the shadow maps and projected stained-glass / cookie
+//! gobos of the scene's lights, so light passing occluders or colored windows forms visible beams.
 //!
 //! The march runs at half resolution with a dithered start offset per pixel, is smoothed by a
 //! depth-aware separable blur, and is added to the HDR color through a depth-aware upsample.
 
 #[cfg(feature = "postfx-extended")]
-use bytemuck::Pod;
-use bytemuck::Zeroable;
+use bytemuck::{Pod, Zeroable};
 #[cfg(feature = "postfx-extended")]
 use glam::Mat4;
 #[cfg(feature = "postfx-extended")]
 use relic_core::Camera;
 
+pub use super::shafts_config::{
+    LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
+    MAX_LIGHT_SHAFT_STEPS,
+};
+#[cfg(feature = "postfx-extended")]
+use super::shafts_config::{VolumetricGoboFallback, pack_volumetric_bounds};
 #[cfg(feature = "postfx-extended")]
 use super::shafts_wgsl::{
     SHAFT_BLUR_TEMPORAL_WGSL, SHAFT_BLUR_WGSL, SHAFT_COMMON_WGSL, SHAFT_COMPOSITE_WGSL,
@@ -27,259 +32,14 @@ use super::stage::{
 use super::taa::is_camera_cut;
 #[cfg(feature = "postfx-extended")]
 use crate::context::uniform_entry;
-use crate::mesh::{GpuLight, SceneLighting};
+#[cfg(feature = "postfx-extended")]
+use crate::irradiance_volume::SpotGoboBinding;
+#[cfg(feature = "postfx-extended")]
+use crate::mesh::{GpuLight, GpuSpotGobo, MAX_SPOT_GOBOS};
+#[cfg(feature = "postfx-extended")]
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS};
 #[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
-
-/// Maximum march steps per view ray of the light-shaft pass.
-pub const MAX_LIGHT_SHAFT_STEPS: u32 = 64;
-
-/// Maximum number of shadow-casting lights that form light shafts in one frame.
-pub const MAX_LIGHT_SHAFT_LIGHTS: usize = 4;
-
-/// Volumetric light-shaft settings for [`super::EffectComposer`].
-///
-/// Shafts come from lights that have a shadow map this frame: directional lights (single map or
-/// cascades) and, with [`Self::spot_lights`], spot lights. A light without a shadow adds nothing,
-/// and neither do point lights. [`crate::Renderer`] supplies the lights and shadow maps
-/// automatically; standalone composers call
-/// [`super::EffectComposer::set_light_shaft_sources`].
-///
-/// The haze is uniform and separate from [`relic_core::Fog`]: it adds scattered light on top of
-/// the shaded scene and does not fade surfaces toward a fog color.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LightShaftConfig {
-    /// Whether the light-shaft march executes each frame.
-    pub enabled: bool,
-    /// Brightness multiplier of the scattered light (default `0.3`).
-    pub intensity: f32,
-    /// Haze density: fraction of light scattered per world unit (default `0.02`).
-    pub density: f32,
-    /// Longest distance marched along a view ray in world units (default `40.0`).
-    pub max_distance: f32,
-    /// March step count, clamped to `1..=`[`MAX_LIGHT_SHAFT_STEPS`] (default `24`).
-    pub steps: u32,
-    /// Forward-scattering bias in `-0.95..=0.95`: positive values brighten shafts seen looking
-    /// toward the light, `0.0` scatters evenly (default `0.35`).
-    pub anisotropy: f32,
-    /// Whether shadow-casting spot lights form shafts as well (default `true`).
-    pub spot_lights: bool,
-    /// When `true`, masks out shafts on unoccluded sky / far-plane pixels (`depth >= 0.99999`) so
-    /// shafts attenuate against open sky without requiring blocker geometry (default `false`).
-    pub sky_mask: bool,
-    /// When `true`, advances the per-pixel IGN phase every frame and blends the half-resolution
-    /// shafts with a reprojected, neighborhood-clamped previous-frame history buffer
-    /// (default `false`).
-    ///
-    /// Temporal accumulation turns low-step raymarch grain into smooth volumetric beams across
-    /// frames, letting callers halve [`Self::steps`] (e.g. `24` instead of `48`) for roughly `2×`
-    /// the march speed with equivalent visual smoothness.
-    pub temporal: bool,
-}
-
-impl Default for LightShaftConfig {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LightShaftConfig {
-    /// Enabled light shafts with the default haze.
-    #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            enabled: true,
-            intensity: 0.3,
-            density: 0.02,
-            max_distance: 40.0,
-            steps: 24,
-            anisotropy: 0.35,
-            spot_lights: true,
-            sky_mask: false,
-            temporal: false,
-        }
-    }
-
-    /// Default settings with the pass disabled.
-    #[inline]
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self::new().with_enabled(false)
-    }
-
-    /// Enables or disables light shafts.
-    #[inline]
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Sets the brightness multiplier of the scattered light.
-    #[inline]
-    #[must_use]
-    pub const fn with_intensity(mut self, intensity: f32) -> Self {
-        self.intensity = intensity;
-        self
-    }
-
-    /// Sets the haze density per world unit.
-    #[inline]
-    #[must_use]
-    pub const fn with_density(mut self, density: f32) -> Self {
-        self.density = density;
-        self
-    }
-
-    /// Sets the longest marched distance in world units.
-    #[inline]
-    #[must_use]
-    pub const fn with_max_distance(mut self, max_distance: f32) -> Self {
-        self.max_distance = max_distance;
-        self
-    }
-
-    /// Sets the march step count.
-    #[inline]
-    #[must_use]
-    pub const fn with_steps(mut self, steps: u32) -> Self {
-        self.steps = steps;
-        self
-    }
-
-    /// Sets the forward-scattering bias (clamped to `-0.95..=0.95` on upload).
-    #[inline]
-    #[must_use]
-    pub const fn with_anisotropy(mut self, anisotropy: f32) -> Self {
-        self.anisotropy = anisotropy;
-        self
-    }
-
-    /// Includes or excludes shadow-casting spot lights.
-    #[inline]
-    #[must_use]
-    pub const fn with_spot_lights(mut self, spot_lights: bool) -> Self {
-        self.spot_lights = spot_lights;
-        self
-    }
-
-    /// Enables or disables sky-depth masking (`depth >= 0.99999`) so unoccluded sky pixels do not
-    /// accumulate light shafts without needing invisible blocker geometry.
-    #[inline]
-    #[must_use]
-    pub const fn with_sky_mask(mut self, sky_mask: bool) -> Self {
-        self.sky_mask = sky_mask;
-        self
-    }
-
-    /// Enables or disables per-frame IGN jitter and reprojected half-resolution temporal
-    /// accumulation (`3×3` neighborhood clamping + camera-cut reset).
-    ///
-    /// Pair with half the usual [`Self::steps`] (for example `24` instead of `48`) to cut shaft
-    /// raymarch cost roughly in half while keeping smooth beams.
-    #[inline]
-    #[must_use]
-    pub const fn with_temporal(mut self, temporal: bool) -> Self {
-        self.temporal = temporal;
-        self
-    }
-
-    /// Whether the pass would add any light.
-    pub(super) fn active(&self) -> bool {
-        self.enabled && self.intensity > 0.0 && self.density > 0.0 && self.max_distance > 0.0
-    }
-}
-
-/// The shadow-casting lights of one frame and the shadow-atlas slots they render into.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LightShaftLights {
-    lights: [GpuLight; MAX_LIGHT_SHAFT_LIGHTS],
-    count: usize,
-    slots: [GpuShadowSlot; MAX_SHADOW_MAPS],
-}
-
-impl Default for LightShaftLights {
-    fn default() -> Self {
-        Self {
-            lights: [GpuLight::zeroed(); MAX_LIGHT_SHAFT_LIGHTS],
-            count: 0,
-            slots: [GpuShadowSlot::zeroed(); MAX_SHADOW_MAPS],
-        }
-    }
-}
-
-impl LightShaftLights {
-    /// Collects the first [`MAX_LIGHT_SHAFT_LIGHTS`] directional and spot lights of `lighting`
-    /// that own a shadow slot, together with every shadow slot.
-    pub fn from_lighting(lighting: &SceneLighting) -> Self {
-        let mut out = Self {
-            slots: lighting.shadows,
-            ..Self::default()
-        };
-        let slot_count = lighting.shadow_count as usize;
-        let casters = lighting.lights.iter().filter(|l| {
-            let kind = l.pos_kind[3];
-            let shaft_kind = kind < 0.5 || (kind - 2.0).abs() < 0.25;
-            let slot = l.spot_shadow[2];
-            shaft_kind && l.color_intensity[3] > 0.0 && slot > -0.25 && (slot as usize) < slot_count
-        });
-        for light in casters.take(MAX_LIGHT_SHAFT_LIGHTS) {
-            out.lights[out.count] = *light;
-            out.count += 1;
-        }
-        out
-    }
-
-    /// Lights that form shafts, leaving out spot lights unless `spot_lights` is set.
-    #[cfg(feature = "postfx-extended")]
-    fn selected(&self, spot_lights: bool) -> impl Iterator<Item = &GpuLight> {
-        self.lights[..self.count]
-            .iter()
-            .filter(move |l| spot_lights || l.pos_kind[3] < 0.5)
-    }
-
-    /// Whether any light would form shafts.
-    #[cfg(feature = "postfx-extended")]
-    pub(super) fn any(&self, spot_lights: bool) -> bool {
-        self.selected(spot_lights).next().is_some()
-    }
-}
-
-/// Everything the light-shaft pass reads besides the scene depth: the shadow atlas, its
-/// comparison sampler, and the lights casting into it.
-#[derive(Clone, Debug)]
-#[cfg_attr(
-    not(feature = "postfx-extended"),
-    expect(
-        dead_code,
-        reason = "fields are read by the postfx-extended light-shaft stage"
-    )
-)]
-pub struct LightShaftSources {
-    atlas: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    lights: LightShaftLights,
-}
-
-impl LightShaftSources {
-    /// Pairs `lights` with the depth `atlas` their shadow slots address and a comparison
-    /// `sampler` (`LessEqual`), such as [`crate::ShadowAtlas::view`] and
-    /// [`crate::ShadowAtlas::sampler`].
-    pub fn new(atlas: wgpu::TextureView, sampler: wgpu::Sampler, lights: LightShaftLights) -> Self {
-        Self {
-            atlas,
-            sampler,
-            lights,
-        }
-    }
-
-    #[cfg(feature = "postfx-extended")]
-    pub(super) fn lights(&self) -> &LightShaftLights {
-        &self.lights
-    }
-}
 
 /// Default temporal history blend weight when [`LightShaftConfig::temporal`] is enabled.
 #[cfg(feature = "postfx-extended")]
@@ -303,8 +63,15 @@ pub(super) struct ShaftUniforms {
     temporal: [f32; 4],
     /// Projection terms `[m22, m32, m23, m33]` that turn clip depth into view distance.
     depth_lin: [f32; 4],
+    /// `[min_x, min_y, min_z, enabled]` world-space AABB minimum (`enabled = 1.0` when active).
+    bounds_min: [f32; 4],
+    /// `[max_x, max_y, max_z, 0.0]` world-space AABB maximum.
+    bounds_max: [f32; 4],
+    /// Per-light gobo slot index (`-1` when the shaft light has no gobo, `0..7` otherwise).
+    light_gobo_slots: [i32; MAX_LIGHT_SHAFT_LIGHTS],
     lights: [GpuLight; MAX_LIGHT_SHAFT_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
+    gobos: [GpuSpotGobo; MAX_SPOT_GOBOS],
 }
 
 #[cfg(feature = "postfx-extended")]
@@ -341,6 +108,8 @@ struct ShaftTargets {
 struct ShaftBindGroups {
     /// The shadow atlas view the march bind group was built with.
     atlas: wgpu::TextureView,
+    /// The spotlight gobo binding the march bind group was built with.
+    gobo: Option<SpotGoboBinding>,
     march: wgpu::BindGroup,
     blur_h: wgpu::BindGroup,
     blur_v: wgpu::BindGroup,
@@ -356,10 +125,12 @@ struct ShaftBindGroups {
 #[derive(Debug)]
 pub(super) struct ShaftStage {
     ubo: wgpu::Buffer,
+    gobo_fallback: VolumetricGoboFallback,
     pipelines: Option<ShaftPipelines>,
     targets: Option<ShaftTargets>,
     bind_groups: Option<ShaftBindGroups>,
     prev_camera: Option<Camera>,
+    prev_bounds: Option<([f32; 3], [f32; 3])>,
     prev_view_proj: Mat4,
     frame_index: u32,
     history_idx: usize,
@@ -371,10 +142,12 @@ impl ShaftStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
             ubo: uniform_buffer::<ShaftUniforms>(device, "relic-shafts-ub"),
+            gobo_fallback: VolumetricGoboFallback::new(device, "relic-shafts"),
             pipelines: None,
             targets: None,
             bind_groups: None,
             prev_camera: None,
+            prev_bounds: None,
             prev_view_proj: Mat4::IDENTITY,
             frame_index: 0,
             history_idx: 0,
@@ -440,7 +213,7 @@ impl ShaftStage {
             || self
                 .bind_groups
                 .as_ref()
-                .is_some_and(|b| b.atlas != sources.atlas)
+                .is_some_and(|b| b.atlas != sources.atlas || b.gobo != sources.gobo)
         {
             self.bind_groups = None;
         }
@@ -455,6 +228,7 @@ impl ShaftStage {
                 })
             };
             let (ubo, depth) = (buffer_entry(0, &self.ubo), view_entry(1, cx.depth));
+            let (gobo_view, gobo_sampler) = self.gobo_fallback.resolve(sources.gobo.as_ref());
             let temporal_bgs = targets.history.as_ref().map(|hist| {
                 std::array::from_fn(|i| {
                     let prev = &hist[1 - i].view;
@@ -485,6 +259,7 @@ impl ShaftStage {
             });
             self.bind_groups = Some(ShaftBindGroups {
                 atlas: sources.atlas.clone(),
+                gobo: sources.gobo.clone(),
                 march: group(
                     "relic-shafts-march-bg",
                     &pipes.march_bgl,
@@ -493,6 +268,8 @@ impl ShaftStage {
                         depth.clone(),
                         view_entry(2, &sources.atlas),
                         sampler_bind(3, &sources.sampler),
+                        view_entry(4, gobo_view),
+                        sampler_bind(5, gobo_sampler),
                     ],
                 ),
                 blur_h: group(
@@ -547,23 +324,28 @@ impl ShaftStage {
         let proj = cx.camera.proj_matrix();
         let view_proj = proj * cx.camera.view_matrix();
         let mut lights = [GpuLight::zeroed(); MAX_LIGHT_SHAFT_LIGHTS];
+        let mut light_gobo_slots = [-1_i32; MAX_LIGHT_SHAFT_LIGHTS];
+        let has_gobo_tex = sources.gobo.is_some();
         let mut count = 0;
-        for light in sources.lights.selected(cfg.spot_lights) {
+        for (light, gobo_slot) in sources.lights.selected(cfg.spot_lights) {
             lights[count] = *light;
+            light_gobo_slots[count] = if has_gobo_tex { gobo_slot } else { -1 };
             count += 1;
         }
         let camera_cut = self
             .prev_camera
             .as_ref()
             .is_none_or(|prev| is_camera_cut(prev, cx.camera));
+        let bounds_changed = self.prev_bounds != cfg.bounds;
         let use_temporal = cfg.temporal && targets.history.is_some() && groups.temporal.is_some();
-        let history_valid = use_temporal && self.history_valid && !camera_cut;
+        let history_valid = use_temporal && self.history_valid && !camera_cut && !bounds_changed;
         let frame_phase = if use_temporal {
             (self.frame_index % 64) as f32
         } else {
             0.0
         };
         let (hw, hh) = (targets.march.width as f32, targets.march.height as f32);
+        let (bounds_min, bounds_max) = pack_volumetric_bounds(cfg.bounds);
         let uniforms = ShaftUniforms {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             prev_view_proj: self.prev_view_proj.to_cols_array_2d(),
@@ -592,8 +374,12 @@ impl ShaftStage {
                 0.0,
             ],
             depth_lin: [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w],
+            bounds_min,
+            bounds_max,
+            light_gobo_slots,
             lights,
             shadows: sources.lights.slots,
+            gobos: sources.lights.gobos,
         };
         crate::upload::write_buffer_maybe_belt(
             cx.queue,
@@ -641,6 +427,7 @@ impl ShaftStage {
             self.history_idx = 1 - curr;
             self.frame_index = self.frame_index.wrapping_add(1);
             self.prev_camera = Some(*cx.camera);
+            self.prev_bounds = cfg.bounds;
             self.prev_view_proj = view_proj;
             self.history_valid = true;
         } else {
@@ -670,6 +457,7 @@ impl ShaftStage {
         self.targets = None;
         self.bind_groups = None;
         self.prev_camera = None;
+        self.prev_bounds = None;
         self.history_valid = false;
         self.history_idx = 0;
     }
@@ -722,6 +510,8 @@ impl ShaftStage {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                sampled_texture_entry(4),
+                sampler_entry(5),
             ],
         );
         let blur_bgl = layout("relic-shafts-blur-bgl", &[sampled_texture_entry(2)]);
@@ -788,16 +578,18 @@ impl ShaftStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::SceneLighting;
 
     #[cfg(feature = "postfx-extended")]
     #[test]
-    fn shaft_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<ShaftUniforms>(), 1760);
+    fn shaft_uniforms_are_16_byte_aligned_and_within_downlevel_budget() {
+        assert_eq!(std::mem::size_of::<ShaftUniforms>(), 2448);
         assert_eq!(std::mem::size_of::<ShaftUniforms>() % 16, 0);
+        assert!(std::mem::size_of::<ShaftUniforms>() <= 16_384);
     }
 
     #[test]
-    fn sky_mask_and_temporal_default_off_and_builders_toggle_them() {
+    fn sky_mask_temporal_and_bounds_default_off_and_builders_toggle_them() {
         let cfg = LightShaftConfig::new();
         assert!(!cfg.sky_mask);
         assert!(cfg.with_sky_mask(true).sky_mask);
@@ -805,6 +597,10 @@ mod tests {
         assert!(!cfg.temporal);
         assert!(cfg.with_temporal(true).temporal);
         assert!(!cfg.with_temporal(true).with_temporal(false).temporal);
+        assert_eq!(cfg.bounds, None);
+        let bounded = cfg.with_bounds([-4.0, 0.0, -3.0], [4.0, 5.0, 3.0]);
+        assert_eq!(bounded.bounds, Some(([-4.0, 0.0, -3.0], [4.0, 5.0, 3.0])));
+        assert_eq!(bounded.without_bounds().bounds, None);
     }
 
     #[test]
@@ -818,7 +614,7 @@ mod tests {
 
     #[cfg(feature = "postfx-extended")]
     #[test]
-    fn only_shadowed_directional_and_spot_lights_form_shafts() {
+    fn only_shadowed_or_gobo_directional_and_spot_lights_form_shafts() {
         let sun = GpuLight::directional(glam::Vec3::Y, [1.0; 3], 2.0);
         let spot = GpuLight::spot(
             glam::Vec3::Y,
@@ -845,6 +641,7 @@ mod tests {
         };
         let lights = LightShaftLights::from_lighting(&lighting);
         assert_eq!(lights.count, 2);
+        assert!(!lights.has_gobo());
         assert!(lights.any(false));
         assert_eq!(lights.selected(true).count(), 2);
         assert_eq!(lights.selected(false).count(), 1);
@@ -854,5 +651,12 @@ mod tests {
             ..SceneLighting::default()
         };
         assert!(!LightShaftLights::from_lighting(&unshadowed).any(true));
+
+        let with_gobo =
+            unshadowed.with_spot_gobo(1, 0, GpuSpotGobo::new(Mat4::IDENTITY, [0.0, 0.0], 1.0));
+        let gobo_lights = LightShaftLights::from_lighting(&with_gobo);
+        assert_eq!(gobo_lights.count, 1);
+        assert!(gobo_lights.has_gobo());
+        assert_eq!(gobo_lights.gobo_slots[0], 0);
     }
 }

@@ -40,6 +40,11 @@ pub(crate) fn bench_temporal_upscaling(
         .with_vbgi(true);
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
+    let heavy_bounds = |post: PostProcessConfig| {
+        post.with_light_shafts(
+            LightShaftConfig::new().with_bounds([-5.5, 0.0, -5.5], [5.5, 4.5, 5.5]),
+        )
+    };
     let heavy_48 =
         |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new().with_steps(48));
     let heavy_24_temporal = |post: PostProcessConfig| {
@@ -60,6 +65,7 @@ pub(crate) fn bench_temporal_upscaling(
         ("50% TAA upscaling (1280x720)    ", upscaled, 0.5),
         ("50% TAA + bilinear stretch      ", taa, 0.5),
         ("+ shafts, native TAA            ", heavy(taa), 1.0),
+        ("+ shafts bounds, native TAA     ", heavy_bounds(taa), 1.0),
         ("+ shafts 48s, native TAA        ", heavy_48(taa), 1.0),
         (
             "+ shafts 24s temp, native TAA   ",
@@ -72,6 +78,11 @@ pub(crate) fn bench_temporal_upscaling(
             1.0,
         ),
         ("+ shafts, 50% TAA upscaling     ", heavy(upscaled), 0.5),
+        (
+            "+ shafts bounds, 50% TAA upsc   ",
+            heavy_bounds(upscaled),
+            0.5,
+        ),
         ("+ shafts 48s, 50% TAA upscaling ", heavy_48(upscaled), 0.5),
         (
             "+ shafts 24s temp, 50% TAA upsc ",

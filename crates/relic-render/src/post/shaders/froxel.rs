@@ -1,8 +1,9 @@
 //! WGSL shaders for [`crate::post::froxel`]: frustum-aligned 3D froxel volumetric fog
-//! (Pass 1: light/density injection + temporal reprojection, Pass 2: front-to-back transmittance
-//! and in-scattering accumulation, Pass 3: single trilinear 3D HDR composite).
+//! (Pass 1: light/density injection + stained-glass gobo transmission + analytic AABB bounds
+//! clipping + temporal reprojection, Pass 2: front-to-back transmittance and in-scattering
+//! accumulation, Pass 3: single trilinear 3D HDR composite).
 
-/// Uniform block and depth/math helpers shared by all three froxel volumetric fog passes.
+/// Uniform block and depth/AABB helpers shared by all three froxel volumetric fog passes.
 pub(crate) const FROXEL_COMMON_WGSL: &str = r#"
 struct FroxelLight {
     pos_kind: vec4<f32>,
@@ -14,6 +15,11 @@ struct FroxelLight {
 struct FroxelShadowSlot {
     light_view_proj: mat4x4<f32>,
     atlas_rect_bias: vec4<f32>,
+};
+
+struct FroxelGoboSlot {
+    light_view_proj: mat4x4<f32>,
+    atlas_rect: vec4<f32>,
 };
 
 struct FroxelUniforms {
@@ -37,8 +43,14 @@ struct FroxelUniforms {
     ambient_jitter: vec4<f32>,
     // [light_count, shadow_count, 0.0, 0.0]
     counts: vec4<f32>,
+    // [min_x, min_y, min_z, enabled]
+    bounds_min: vec4<f32>,
+    // [max_x, max_y, max_z, 0.0]
+    bounds_max: vec4<f32>,
+    light_gobo_slots: array<vec4<i32>, 8>,
     lights: array<FroxelLight, 32>,
     shadows: array<FroxelShadowSlot, 16>,
+    gobos: array<FroxelGoboSlot, 8>,
 };
 
 @group(0) @binding(0) var<uniform> u: FroxelUniforms;
@@ -69,17 +81,90 @@ fn froxel_world_at_linear_depth(p_near: vec3<f32>, p_far: vec3<f32>, d: f32) -> 
     let t = (d - cam_near) / max(cam_far - cam_near, 1e-4);
     return mix(p_near, p_far, t);
 }
+
+fn froxel_slab_interval(orig: f32, dir: f32, bmin: f32, bmax: f32) -> vec2<f32> {
+    if abs(dir) < 1e-7 {
+        if orig < bmin || orig > bmax {
+            return vec2<f32>(1.0, -1.0);
+        }
+        return vec2<f32>(-1e30, 1e30);
+    }
+    let inv_d = 1.0 / dir;
+    let t0 = (bmin - orig) * inv_d;
+    let t1 = (bmax - orig) * inv_d;
+    return vec2<f32>(min(t0, t1), max(t0, t1));
+}
+
+fn intersect_aabb(
+    ray_origin: vec3<f32>,
+    ray_dir: vec3<f32>,
+    bounds_min: vec3<f32>,
+    bounds_max: vec3<f32>,
+) -> vec2<f32> {
+    if bounds_min.x >= bounds_max.x
+        || bounds_min.y >= bounds_max.y
+        || bounds_min.z >= bounds_max.z
+    {
+        return vec2<f32>(1.0, -1.0);
+    }
+    let sx = froxel_slab_interval(ray_origin.x, ray_dir.x, bounds_min.x, bounds_max.x);
+    let sy = froxel_slab_interval(ray_origin.y, ray_dir.y, bounds_min.y, bounds_max.y);
+    let sz = froxel_slab_interval(ray_origin.z, ray_dir.z, bounds_min.z, bounds_max.z);
+    let t_enter = max(sx.x, max(sy.x, sz.x));
+    let t_exit = min(sx.y, min(sy.y, sz.y));
+    return vec2<f32>(t_enter, t_exit);
+}
 "#;
 
-/// Pass 1 (`cs_inject`): evaluates exponential height-fog density, directional (CSM shadowed),
-/// point (octahedral shadowed), spot (shadowed), and ambient in-scattering with Henyey-Greenstein
-/// phase function, then blends with reprojected previous-frame froxel history.
+/// Pass 1 (`cs_inject`): evaluates exponential height-fog density (clipped to optional room AABB),
+/// directional (CSM shadowed), point (octahedral shadowed), spot (shadowed + colored stained-glass
+/// gobo), and ambient in-scattering with Henyey-Greenstein phase function, then blends with
+/// reprojected previous-frame froxel history.
 pub(crate) const FROXEL_INJECT_WGSL: &str = r#"
 @group(0) @binding(1) var history_tex: texture_3d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
 @group(0) @binding(5) var out_tex: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var gobo_atlas: texture_2d<f32>;
+@group(0) @binding(7) var gobo_sampler: sampler;
+
+fn froxel_gobo_slot(light_idx: u32) -> i32 {
+    let v = u.light_gobo_slots[min((light_idx >> 2u), 7u)];
+    switch (light_idx & 3u) {
+        case 0u: { return v.x; }
+        case 1u: { return v.y; }
+        case 2u: { return v.z; }
+        default: { return v.w; }
+    }
+}
+
+fn sample_froxel_gobo(slot_idx: u32, p: vec3<f32>) -> vec3<f32> {
+    let slot = u.gobos[min(slot_idx, 7u)];
+    let tile_size = slot.atlas_rect.z;
+    if slot.atlas_rect.w < 0.5 || tile_size <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let clip = slot.light_view_proj * vec4<f32>(p, 1.0);
+    if clip.w <= 1e-5 {
+        return vec3<f32>(0.0);
+    }
+    let ndc = clip.xy / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 {
+        return vec3<f32>(0.0);
+    }
+    let tile_min = slot.atlas_rect.xy;
+    let dims = vec2<f32>(max(textureDimensions(gobo_atlas, 0), vec2<u32>(1u)));
+    let half_texel = vec2<f32>(0.5) / dims;
+    let uv = clamp(
+        tile_min + local_uv * tile_size,
+        tile_min + half_texel,
+        tile_min + vec2<f32>(tile_size) - half_texel,
+    );
+    let texel = textureSampleLevel(gobo_atlas, gobo_sampler, uv, 0.0);
+    return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
+}
 
 fn froxel_slot_light(idx: u32, p: vec3<f32>, margin: f32) -> vec2<f32> {
     let shadow_count = u32(u.counts.y);
@@ -189,15 +274,35 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / u.grid_dims.xy;
     let p_near = froxel_world_at_clip(uv, 0.0);
     let p_far = froxel_world_at_clip(uv, 1.0);
-    let ray = normalize(p_far - p_near);
+    let ray_vec = p_far - p_near;
+    let ray_span = length(ray_vec);
+    let ray = ray_vec / max(ray_span, 1e-6);
 
     let near_d = u.depth_range.x;
     let far_d = u.depth_range.y;
-    let s_center = (f32(gid.z) + 0.5) / u.grid_dims.z;
-    let s_jittered = clamp((f32(gid.z) + 0.5 + u.ambient_jitter.w) / u.grid_dims.z, 0.0, 1.0);
+    let inv_z = 1.0 / u.grid_dims.z;
+    let s_center = (f32(gid.z) + 0.5) * inv_z;
+    let s_jittered = clamp((f32(gid.z) + 0.5 + u.ambient_jitter.w) * inv_z, 0.0, 1.0);
 
     let d_center = froxel_slice_depth(s_center, near_d, far_d);
-    let d_sample = froxel_slice_depth(s_jittered, near_d, far_d);
+    var d_sample = froxel_slice_depth(s_jittered, near_d, far_d);
+
+    if u.bounds_min.w > 0.5 {
+        let origin = froxel_world_at_linear_depth(p_near, p_far, 0.0);
+        let cam_span = max(u.depth_range.w - u.depth_range.z, 1e-4);
+        let ray_len_scale = max(ray_span / cam_span, 1e-5);
+        let hit = intersect_aabb(origin, ray, u.bounds_min.xyz, u.bounds_max.xyz);
+        let t_slice0 = froxel_slice_depth(f32(gid.z) * inv_z, near_d, far_d) * ray_len_scale;
+        let t_slice1 = froxel_slice_depth(f32(gid.z + 1u) * inv_z, near_d, far_d) * ray_len_scale;
+        let clip_t0 = max(t_slice0, max(0.0, hit.x));
+        let clip_t1 = min(t_slice1, hit.y);
+        if clip_t1 <= clip_t0 + 1e-5 {
+            textureStore(out_tex, vec3<i32>(gid), vec4<f32>(0.0));
+            return;
+        }
+        d_sample = clamp(d_sample * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
+    }
+
     let world_pos = froxel_world_at_linear_depth(p_near, p_far, d_sample);
 
     let base_density = u.fog_params.x;
@@ -242,7 +347,7 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                 lighting += radiance * (falloff * vis * froxel_phase_hg(dot(ray, l), g));
             }
         } else if kind < 2.5 {
-            // Spot light (optional shadow slot).
+            // Spot light (optional shadow slot + colored stained-glass gobo).
             let to_light = light.pos_kind.xyz - world_pos;
             let dist2 = dot(to_light, to_light);
             let l = to_light * inverseSqrt(max(dist2, 1e-8));
@@ -260,7 +365,14 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if has_shadow {
                         vis = froxel_slot_light(slot, world_pos, 0.0).x;
                     }
-                    lighting += radiance * (falloff * vis * froxel_phase_hg(dot(ray, l), g));
+                    if vis > 0.0 {
+                        var beam = radiance * (falloff * vis * froxel_phase_hg(dot(ray, l), g));
+                        let gobo_slot = froxel_gobo_slot(i);
+                        if gobo_slot >= 0 {
+                            beam *= sample_froxel_gobo(u32(gobo_slot), world_pos);
+                        }
+                        lighting += beam;
+                    }
                 }
             }
         }
@@ -300,7 +412,8 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 /// Pass 2 (`cs_accumulate`): front-to-back analytical prefix-sum integration along `z`,
-/// computing accumulated in-scattering (`rgb`) and transmittance (`a`).
+/// computing accumulated in-scattering (`rgb`) and transmittance (`a`) clamped to optional AABB
+/// bounds.
 pub(crate) const FROXEL_ACCUMULATE_WGSL: &str = r#"
 @group(0) @binding(1) var scatter_tex: texture_3d<f32>;
 @group(0) @binding(2) var integrated_tex: texture_storage_3d<rgba16float, write>;
@@ -315,8 +428,20 @@ fn cs_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / u.grid_dims.xy;
     let p_near = froxel_world_at_clip(uv, 0.0);
     let p_far = froxel_world_at_clip(uv, 1.0);
+    let ray_vec = p_far - p_near;
+    let ray_span = length(ray_vec);
     let cam_span = max(u.depth_range.w - u.depth_range.z, 1e-4);
-    let ray_len_scale = length(p_far - p_near) / cam_span;
+    let ray_len_scale = ray_span / cam_span;
+
+    var aabb_t0 = 0.0;
+    var aabb_t1 = 1e30;
+    if u.bounds_min.w > 0.5 {
+        let origin = froxel_world_at_linear_depth(p_near, p_far, 0.0);
+        let ray = ray_vec / max(ray_span, 1e-6);
+        let hit = intersect_aabb(origin, ray, u.bounds_min.xyz, u.bounds_max.xyz);
+        aabb_t0 = max(0.0, hit.x);
+        aabb_t1 = hit.y;
+    }
 
     let near_d = u.depth_range.x;
     let far_d = u.depth_range.y;
@@ -328,19 +453,22 @@ fn cs_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var z: u32 = 0u; z < dims.z; z = z + 1u) {
         let d1 = froxel_slice_depth(f32(z + 1u) * inv_z, near_d, far_d);
-        let slice_len = max((d1 - d0) * ray_len_scale, 0.0);
+        let t0 = d0 * ray_len_scale;
+        let t1 = d1 * ray_len_scale;
         d0 = d1;
+        let slice_len = max(min(t1, aabb_t1) - max(t0, aabb_t0), 0.0);
+        if slice_len > 0.0 {
+            let data = textureLoad(scatter_tex, vec3<i32>(i32(gid.x), i32(gid.y), i32(z)), 0);
+            let scattering = max(data.rgb, vec3<f32>(0.0));
+            let extinction = max(data.a, 0.0);
 
-        let data = textureLoad(scatter_tex, vec3<i32>(i32(gid.x), i32(gid.y), i32(z)), 0);
-        let scattering = max(data.rgb, vec3<f32>(0.0));
-        let extinction = max(data.a, 0.0);
+            let slice_transmittance = exp(-extinction * slice_len);
+            let integ_scatter = scattering * ((1.0 - slice_transmittance) / max(extinction, 1e-6));
+            let slice_inscatter = select(scattering * slice_len, integ_scatter, extinction > 1e-5);
 
-        let slice_transmittance = exp(-extinction * slice_len);
-        let integ_scatter = scattering * ((1.0 - slice_transmittance) / max(extinction, 1e-6));
-        let slice_inscatter = select(scattering * slice_len, integ_scatter, extinction > 1e-5);
-
-        accum_scatter += accum_transmittance * slice_inscatter;
-        accum_transmittance *= slice_transmittance;
+            accum_scatter += accum_transmittance * slice_inscatter;
+            accum_transmittance *= slice_transmittance;
+        }
 
         textureStore(
             integrated_tex,

@@ -1,8 +1,8 @@
-//! WGSL for [`super::shafts`]: the IGN-jittered half-resolution volumetric shadow-map raymarch
-//! (with optional sky-depth masking), depth-aware separable bilateral blur, and depth-aware
-//! upsample composite.
+//! WGSL for [`super::shafts`]: the IGN-jittered half-resolution volumetric shadow-map +
+//! stained-glass gobo raymarch (with optional sky-depth masking and analytic room-AABB slab
+//! clipping), depth-aware separable bilateral blur, and depth-aware upsample composite.
 
-/// Uniforms and depth helpers shared by the three light-shaft shaders.
+/// Uniforms and depth/AABB helpers shared by the light-shaft shaders.
 pub(super) const SHAFT_COMMON_WGSL: &str = r#"
 struct ShaftLight {
     pos_kind: vec4<f32>,
@@ -16,6 +16,11 @@ struct ShaftShadowSlot {
     atlas_rect_bias: vec4<f32>,
 };
 
+struct ShaftGoboSlot {
+    light_view_proj: mat4x4<f32>,
+    atlas_rect: vec4<f32>,
+};
+
 struct ShaftUniforms {
     inv_view_proj: mat4x4<f32>,
     prev_view_proj: mat4x4<f32>,
@@ -27,8 +32,14 @@ struct ShaftUniforms {
     // [frame_phase, temporal_blend, history_valid, 0.0]
     temporal: vec4<f32>,
     depth_lin: vec4<f32>,
+    // [min_x, min_y, min_z, enabled]
+    bounds_min: vec4<f32>,
+    // [max_x, max_y, max_z, 0.0]
+    bounds_max: vec4<f32>,
+    light_gobo_slots: vec4<i32>,
     lights: array<ShaftLight, 4>,
     shadows: array<ShaftShadowSlot, 16>,
+    gobos: array<ShaftGoboSlot, 8>,
 };
 
 @group(0) @binding(0) var<uniform> u: ShaftUniforms;
@@ -64,13 +75,86 @@ fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let w = u.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     return w.xyz / select(w.w, 1e-6, abs(w.w) < 1e-6);
 }
+
+fn slab_interval(orig: f32, dir: f32, bmin: f32, bmax: f32) -> vec2<f32> {
+    if abs(dir) < 1e-7 {
+        if orig < bmin || orig > bmax {
+            return vec2<f32>(1.0, -1.0);
+        }
+        return vec2<f32>(-1e30, 1e30);
+    }
+    let inv_d = 1.0 / dir;
+    let t0 = (bmin - orig) * inv_d;
+    let t1 = (bmax - orig) * inv_d;
+    return vec2<f32>(min(t0, t1), max(t0, t1));
+}
+
+// Analytic ray-AABB slab intersection returning `(t_enter, t_exit)` along `ray_origin + ray_dir * t`
+// (`t_enter > t_exit` when the ray misses or the box is degenerate).
+fn intersect_aabb(
+    ray_origin: vec3<f32>,
+    ray_dir: vec3<f32>,
+    bounds_min: vec3<f32>,
+    bounds_max: vec3<f32>,
+) -> vec2<f32> {
+    if bounds_min.x >= bounds_max.x
+        || bounds_min.y >= bounds_max.y
+        || bounds_min.z >= bounds_max.z
+    {
+        return vec2<f32>(1.0, -1.0);
+    }
+    let sx = slab_interval(ray_origin.x, ray_dir.x, bounds_min.x, bounds_max.x);
+    let sy = slab_interval(ray_origin.y, ray_dir.y, bounds_min.y, bounds_max.y);
+    let sz = slab_interval(ray_origin.z, ray_dir.z, bounds_min.z, bounds_max.z);
+    let t_enter = max(sx.x, max(sy.x, sz.x));
+    let t_exit = min(sx.y, min(sy.y, sz.y));
+    return vec2<f32>(t_enter, t_exit);
+}
 "#;
 
-/// Half-resolution volumetric raymarch with per-pixel IGN start-offset jitter and optional sky
-/// masking.
+/// Half-resolution volumetric raymarch with per-pixel IGN start-offset jitter, optional sky
+/// masking, optional room-AABB slab clipping, and colored spotlight gobo transmission.
 pub(super) const SHAFT_MARCH_WGSL: &str = r#"
 @group(0) @binding(2) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
+@group(0) @binding(4) var gobo_atlas: texture_2d<f32>;
+@group(0) @binding(5) var gobo_sampler: sampler;
+
+fn shaft_gobo_slot(light_idx: u32) -> i32 {
+    switch (light_idx & 3u) {
+        case 0u: { return u.light_gobo_slots.x; }
+        case 1u: { return u.light_gobo_slots.y; }
+        case 2u: { return u.light_gobo_slots.z; }
+        default: { return u.light_gobo_slots.w; }
+    }
+}
+
+fn sample_shaft_gobo(slot_idx: u32, p: vec3<f32>) -> vec3<f32> {
+    let slot = u.gobos[min(slot_idx, 7u)];
+    let tile_size = slot.atlas_rect.z;
+    if slot.atlas_rect.w < 0.5 || tile_size <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let clip = slot.light_view_proj * vec4<f32>(p, 1.0);
+    if clip.w <= 1e-5 {
+        return vec3<f32>(0.0);
+    }
+    let ndc = clip.xy / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 {
+        return vec3<f32>(0.0);
+    }
+    let tile_min = slot.atlas_rect.xy;
+    let dims = vec2<f32>(max(textureDimensions(gobo_atlas, 0), vec2<u32>(1u)));
+    let half_texel = vec2<f32>(0.5) / dims;
+    let uv = clamp(
+        tile_min + local_uv * tile_size,
+        tile_min + half_texel,
+        tile_min + vec2<f32>(tile_size) - half_texel,
+    );
+    let texel = textureSampleLevel(gobo_atlas, gobo_sampler, uv, 0.0);
+    return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
+}
 
 // `x` = fraction of light reaching `p` through shadow slot `idx`; `y` = 1.0 when `p` lies inside
 // the slot's frustum by `margin`, 0.5 when it lies past the far side but inside it sideways, and
@@ -142,8 +226,8 @@ fn scattered(p: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let light = u.lights[i];
         let radiance = light.color_intensity.rgb * light.color_intensity.w;
-        let slot = u32(light.spot_shadow.z + 0.5);
         if light.pos_kind.w < 0.5 {
+            let slot = u32(max(light.spot_shadow.z, 0.0) + 0.5);
             let l = normalize(light.dir_range.xyz);
             let cascades = clamp(u32(light.spot_shadow.x + 0.5), 1u, 4u);
             sum += radiance * (directional_light(slot, cascades, p) * phase(dot(ray, l), g));
@@ -161,7 +245,20 @@ fn scattered(p: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
             if falloff <= 0.0 {
                 continue;
             }
-            sum += radiance * (falloff * slot_light(slot, p, 0.0).x * phase(dot(ray, l), g));
+            var vis = 1.0;
+            if light.spot_shadow.z >= -0.25 {
+                let slot = u32(light.spot_shadow.z + 0.5);
+                vis = slot_light(slot, p, 0.0).x;
+            }
+            if vis <= 0.0 {
+                continue;
+            }
+            var beam = radiance * (falloff * vis * phase(dot(ray, l), g));
+            let gobo_slot = shaft_gobo_slot(i);
+            if gobo_slot >= 0 {
+                beam *= sample_shaft_gobo(u32(gobo_slot), p);
+            }
+            sum += beam;
         }
     }
     return sum;
@@ -184,9 +281,19 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let ray = span / span_len;
+    var t_start = 0.0;
+    var t_end = min(span_len, u.params.y);
+    if u.bounds_min.w > 0.5 {
+        let hit = intersect_aabb(origin, ray, u.bounds_min.xyz, u.bounds_max.xyz);
+        t_start = max(t_start, hit.x);
+        t_end = min(t_end, hit.y);
+        if t_end <= t_start + 1e-5 {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+    }
     let density = u.params.x;
     let steps = u32(clamp(u.params.z, 1.0, 64.0));
-    let step_len = min(span_len, u.params.y) / f32(steps);
+    let step_len = (t_end - t_start) / f32(steps);
 
     // Interleaved gradient noise shifts each pixel's samples so banding turns into fine grain.
     // When temporal accumulation is active, `u.temporal.x` advances the IGN phase each frame.
@@ -194,8 +301,9 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
     let ign = fract(52.9829189 * fract(0.06711056 * jitter_px.x + 0.00583715 * jitter_px.y));
     var sum = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        let t = (f32(i) + ign) * step_len;
-        sum += scattered(origin + ray * t, ray) * exp(-density * t);
+        let haze_t = (f32(i) + ign) * step_len;
+        let t = t_start + haze_t;
+        sum += scattered(origin + ray * t, ray) * exp(-density * haze_t);
     }
     return vec4<f32>(sum * (density * step_len * u.params2.x), 1.0);
 }

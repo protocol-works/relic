@@ -201,23 +201,31 @@ impl Renderer {
         queue.submit([encoder.finish()]);
     }
 
-    /// Hands `composer` this frame's shadow atlas and shadow-casting lights for light shafts, or
-    /// nothing while the stage is off or no light casts a shadow.
+    /// Hands `composer` this frame's shadow atlas, spotlight gobo atlas, and shadow-casting (or
+    /// gobo-projecting) lights for light shafts, or nothing while the stage is off or no light
+    /// contributes shafts.
     pub(super) fn feed_light_shafts(&self, composer: &mut EffectComposer) {
-        let wanted = composer.config().light_shafts.enabled
-            && self.shadow_count > 0
-            && self.shadow_atlas.has_atlas();
+        let has_shadows = self.shadow_count > 0 && self.shadow_atlas.has_atlas();
+        let wanted =
+            composer.config().light_shafts.enabled && (has_shadows || self.shaft_lights.has_gobo());
         composer.set_light_shaft_sources(wanted.then(|| {
+            let atlas = if has_shadows {
+                self.shadow_atlas.view().clone()
+            } else {
+                self.shadow_atlas.dummy_view().clone()
+            };
             LightShaftSources::new(
-                self.shadow_atlas.view().clone(),
+                atlas,
                 self.shadow_atlas.sampler().clone(),
                 self.shaft_lights,
             )
+            .with_spot_gobo(self.lit_frame.gobo_binding.clone())
         }));
     }
 
-    /// Hands `composer` this frame's shadow atlas (or dummy depth texture when unshadowed) and
-    /// scene lights for froxel volumetric fog, or nothing while the stage is disabled.
+    /// Hands `composer` this frame's shadow atlas (or dummy depth texture when unshadowed),
+    /// spotlight gobo atlas, and scene lights for froxel volumetric fog, or nothing while the
+    /// stage is disabled.
     pub(super) fn feed_froxel_fog(&self, composer: &mut EffectComposer) {
         let wanted = composer.config().froxel_fog.is_some_and(|c| c.active());
         composer.set_froxel_fog_sources(wanted.then(|| {
@@ -231,6 +239,7 @@ impl Renderer {
                 self.shadow_atlas.sampler().clone(),
                 self.lit_frame.froxel_lights,
             )
+            .with_spot_gobo(self.lit_frame.gobo_binding.clone())
         }));
     }
 

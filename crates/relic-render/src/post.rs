@@ -40,6 +40,7 @@ mod config;
 mod contact;
 mod film;
 mod froxel;
+mod froxel_sources;
 mod introspect;
 mod outline;
 mod outline_mask;
@@ -47,6 +48,7 @@ mod pass_timer;
 mod radiance_cascades;
 mod shaders;
 mod shafts;
+mod shafts_config;
 #[cfg(feature = "postfx-extended")]
 mod shafts_wgsl;
 mod smaa;

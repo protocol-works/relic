@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added opt-in `.with_cache_motion_threshold(position_eps, angle_rad_eps)` (default `None` = always redraw) and `.with_redraw_interval(frames)` (default `1` = every frame) builders on both `Reflector` and `WaterSurface` (`crates/relic-core/src/{offscreen,water}.rs`), plus `RenderStats::cached_reflections` telemetry.
 - Added per-slot mirrored-camera + deterministic scene-signature reflection caching (`crates/relic-render/src/renderer/reflector_cache.rs`, wired into `offscreen.rs` and `water.rs`) that skips the entire offscreen reflection pass (`0` reflection draws) on stationary/micro-jitter cache hits or amortized skip frames while reprojecting through the cached mirrored camera and forcing immediate redraws on camera cuts (`> 5×` threshold or large angular jumps), target resizes, scene edits, or plane/config changes.
 
+### Features — Colored / Stained-Glass Volumetric Beams & Room-AABB Raymarch Clipping
+
+- **Colored / stained-glass volumetric spotlight gobo transmission (`crates/relic-render/src/post/{shafts,shafts_config,shafts_wgsl,froxel,froxel_sources}.rs`, `post/shaders/froxel.rs`, `renderer/{lighting,postfx}.rs`):**
+  - Wired `GoboAtlasCache` (`gobo_atlas` + `GpuSpotGobo` projection/tile matrices and `LightShaftSources::with_gobo` / `FroxelFogSources::with_gobo`) into both `ShaftStage` (`wgpu::Features::empty()`, `Limits::downlevel_defaults()`) and `FroxelStage` (`--features compute`), allowing any `SpotLight::with_gobo` to project multi-colored stained-glass and cookie volumetric beams through the air across single-gobo and packed multi-gobo atlases with zero texture fetches when `gobo_slot < 0`.
+- **Analytic room / portal AABB volumetric clipping (`LightShaftConfig::with_bounds` & `FroxelFogConfig::with_bounds`):**
+  - Added optional world-space `bounds: Option<([f32; 3], [f32; 3])>` (`with_bounds` / `without_bounds`, default `None`) to `LightShaftConfig` and `FroxelFogConfig`, performing division-by-zero-safe analytic ray-AABB slab clipping (`intersect_aabb`) in `shafts_wgsl.rs` and `froxel.rs` to clamp `[t_start, t_end]` strictly inside a room or portal volume (eliminating exterior wall/window shaft leakage and skipping raymarch/lighting steps on rays outside the room).
+- **`light-shafts` showcase scene (`examples/scenes/src/feature/light_shafts.rs`, `examples/rune-embed`):**
+  - Added live **Stained-glass gobo** (procedural `256 × 256` Gothic cathedral rose window projecting separated ruby, sapphire, emerald, gold, and amethyst beams through the colonnade) and **Room bounds clip** toggles.
+
 ### Fixes — Temporal & Spatial Stability Across Volumetric Clouds, SSAO, VBGI, SSR, Light Shafts & Terrain
 
 - **SSAO & VBGI distant-slope diagonal hatching & bilateral depth scaling (`crates/relic-render/src/post/shaders/{ssao,ssao_f16,vbgi,vbgi_f16,composite}.rs`, `post/contact.rs`):**
