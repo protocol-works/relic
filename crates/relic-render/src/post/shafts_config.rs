@@ -15,6 +15,7 @@ pub const MAX_LIGHT_SHAFT_LIGHTS: usize = 4;
 
 /// Packs an optional world-space AABB `(min, max)` into `(bounds_min, bounds_max)` GPU uniform
 /// vectors (`bounds_min[3] = 1.0` when active, `0.0` when disabled or non-finite).
+#[cfg(any(feature = "postfx-extended", feature = "compute"))]
 #[inline]
 pub(super) fn pack_volumetric_bounds(bounds: Option<([f32; 3], [f32; 3])>) -> ([f32; 4], [f32; 4]) {
     match bounds {
