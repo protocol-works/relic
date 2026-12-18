@@ -217,6 +217,9 @@ impl FeatureScene for GrassMeadow {
     }
 
     fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         if self.animate {
             self.scene.time += dt;
             self.sync_dynamic_state();

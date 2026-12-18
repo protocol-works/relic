@@ -577,6 +577,10 @@ impl FeatureScene for LivingWater {
     }
 
     fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.25);
         if self.animate {
             self.scene.time += dt;
             if self.interactive_ripples && self.raindrops {
