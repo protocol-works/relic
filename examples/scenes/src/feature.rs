@@ -25,6 +25,7 @@ mod stage;
 mod surface_detail;
 mod text;
 mod vbgi_atmosphere;
+mod wet_reflections;
 
 use std::path::Path;
 
@@ -51,6 +52,7 @@ pub use splats::GaussianSplats;
 pub use surface_detail::SurfaceDetail;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
+pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,6 +151,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: LivingWater::INFO,
         build: || Box::new(LivingWater::new()),
+    },
+    FeatureEntry {
+        info: WetReflections::INFO,
+        build: || Box::new(WetReflections::new()),
     },
 ];
 
@@ -549,6 +555,20 @@ pub struct FeatureCinematic {
     pub motion_blur: f32,
 }
 
+/// Stochastic screen-space reflection settings a feature scene asks its host to apply (see
+/// [`FeatureScene::ssr`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureSsr {
+    /// Reflection blend multiplier (`0.0` disables SSR).
+    pub intensity: f32,
+    /// Maximum world-space raymarch distance.
+    pub max_distance: f32,
+    /// Roughness cutoff above which rays fade out (`0.04..=1.0`).
+    pub max_roughness: f32,
+    /// Whether temporal reprojection and variance neighborhood clamping are enabled.
+    pub temporal: bool,
+}
+
 /// An anti-aliasing mode a scene asks its host for (see [`FeatureScene::anti_aliasing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AntiAliasing {
@@ -701,6 +721,11 @@ pub trait FeatureScene {
 
     /// Cinematic display post-processing parameters the host should apply right now, if any.
     fn cinematic(&self) -> Option<FeatureCinematic> {
+        None
+    }
+
+    /// Screen-space reflection parameters the host should apply right now, if any.
+    fn ssr(&self) -> Option<FeatureSsr> {
         None
     }
 

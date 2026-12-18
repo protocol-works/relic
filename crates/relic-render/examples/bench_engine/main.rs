@@ -40,6 +40,7 @@
 
 mod clouds;
 mod scatter;
+mod ssr;
 mod upscale;
 
 use std::error::Error;
@@ -1091,6 +1092,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let gpu_timings = std::env::args().any(|arg| arg == "--gpu-timings");
     // `--upscale-only` runs just the temporal upscaling rows of benchmark 2.
     let upscale_only = std::env::args().any(|arg| arg == "--upscale-only");
+    // `--ssr-only` runs just the dedicated SSR benchmark matrix.
+    let ssr_only = std::env::args().any(|arg| arg == "--ssr-only");
     let options = GpuContextOptions::new()
         .with_gpu_timings(gpu_timings)
         .with_hdr_compact(true);
@@ -1109,6 +1112,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             if upscale_only {
                 return upscale::bench_temporal_upscaling(&gpu, gpu_timings);
+            }
+            if ssr_only {
+                return ssr::bench_ssr(&gpu, gpu_timings);
             }
             let target = OffscreenTarget::new(
                 &gpu.device,

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance & Rendering — Roughness- & Normal-Map-Aware 1-spp Stochastic GGX Hi-Z Temporal SSR
+
+- Upgraded `SsrSurfacePipeline` (`crates/relic-render/src/post/ssr_surface.rs`, `post/ssr_surface_wgsl.rs`, `renderer/postfx.rs`) to a compact `4 B/px` `Rgb10a2Unorm` octahedral-normal + roughness target (`-50%` normal-target bandwidth vs `Rgba16Float`) with full material parity (`normal_tex`, `roughness_tex`, `ao_tex`, physical material wetness/puddles `with_wetness`, `clearcoat`, `ior`, dithered `Lod` cross-fade, mip-coverage alpha cutout, backface culling, and a lazy `@group(2)` `DetailMap` / `Parallax` / `hex_tiling` variant), allocating `0 B` VRAM and `0` GPU passes when `ssr.enabled` is `false`.
+- Upgraded `SsrStage` (`crates/relic-render/src/post/ssr.rs`, `post/ssr_wgsl.rs`, `SsrConfig::with_temporal`) to half-resolution (`1/4` rays) 1-spp Heitz 2018 GGX VNDF importance-sampled raymarching over a 4-mip half-res `R32Float` Hi-Z pyramid (eliminating the full-screen `Depth32Float` copy pass) + 5-tap checkerboard Spatial GGX BRDF ray reuse + virtual-depth / TAA-velocity temporal reprojection & variance-guided `3×3` YCoCg neighborhood clamping (`1.94–2.21×` faster `ssr` pass on Apple M5 Metal: `4.128 -> 2.092 ms` at `2560×1440 1×`, `4.559 -> 2.065 ms` at `2560×1440 1× + TAA`, and `1.196 -> 0.613 ms` at `1280×800 1×`), plus the `wet-reflections` (`"Wet Floor & SSR"`) feature showcase scene in `examples/scenes` and `examples/rune-embed`.
+
 ### `relic-rune` — Lean WASM Dependencies, Pinch-to-Zoom Parity, Zero-Rebuild Occlusion & Config Ergonomics
 
 - Switched `crates/relic-rune/Cargo.toml` to `relic = { ..., default-features = false, features = ["physics"] }` with opt-in `postfx-extended`, `postfx-cinematic`, `wide-lines`, `foliage-wind`, and `water-caustics` feature pass-throughs so slim `wasm32` apps depending on `relic-rune` no longer pull `relic-render/postfx-extended` unconditionally via Cargo feature unification.

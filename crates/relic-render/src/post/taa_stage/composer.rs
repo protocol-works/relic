@@ -77,6 +77,10 @@ impl EffectComposer {
             stage.prev_camera = None;
             stage.watch.reset();
         }
+        #[cfg(feature = "postfx-extended")]
+        if let Some(ssr) = &mut self.lazy.ssr {
+            ssr.reset_history();
+        }
     }
 
     /// Returns `true` if TAA's screen-sized targets are allocated.
