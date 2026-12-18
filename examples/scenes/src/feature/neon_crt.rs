@@ -20,6 +20,12 @@ const LINE_WIDTH_RANGE: (f32, f32) = (1.5, 8.0);
 const DEFAULT_LINE_WIDTH_PX: f32 = 4.0;
 const PCSS_RADIUS_RANGE: (f32, f32) = (0.0, 0.35);
 const DEFAULT_PCSS_RADIUS: f32 = 0.14;
+const SCANLINE_STRENGTH_RANGE: (f32, f32) = (0.0, 1.0);
+const DEFAULT_SCANLINE_STRENGTH: f32 = 0.26;
+const SCANLINE_DENSITY_RANGE: (f32, f32) = (0.25, 3.0);
+const DEFAULT_SCANLINE_DENSITY: f32 = 1.0;
+const CRT_CURVATURE_RANGE: (f32, f32) = (0.0, 0.25);
+const DEFAULT_CRT_CURVATURE: f32 = 0.05;
 
 /// Fragment-only custom WGSL for a double-sided holographic card:
 /// front face (`is_front`) renders an electric cyan circuit grid + scanline,
@@ -144,6 +150,9 @@ pub struct NeonCrt {
     time: f32,
     animate: bool,
     crt_scanlines: bool,
+    scanline_strength: f32,
+    scanline_density: f32,
+    crt_curvature: f32,
     chromatic_aberration: bool,
     motion_blur: bool,
     pcss_radius: f32,
@@ -188,6 +197,9 @@ impl NeonCrt {
             time: 0.0,
             animate: true,
             crt_scanlines: true,
+            scanline_strength: DEFAULT_SCANLINE_STRENGTH,
+            scanline_density: DEFAULT_SCANLINE_DENSITY,
+            crt_curvature: DEFAULT_CRT_CURVATURE,
             chromatic_aberration: true,
             motion_blur: false,
             pcss_radius: DEFAULT_PCSS_RADIUS,
@@ -413,10 +425,18 @@ impl FeatureScene for NeonCrt {
             } else {
                 0.0
             },
-            scanline_intensity: if self.crt_scanlines { 0.26 } else { 0.0 },
-            scanline_density: 1.0,
+            scanline_intensity: if self.crt_scanlines {
+                self.scanline_strength
+            } else {
+                0.0
+            },
+            scanline_density: self.scanline_density,
             phosphor_grid: if self.crt_scanlines { 0.14 } else { 0.0 },
-            crt_curvature: if self.crt_scanlines { 0.05 } else { 0.0 },
+            crt_curvature: if self.crt_scanlines {
+                self.crt_curvature
+            } else {
+                0.0
+            },
             motion_blur: if self.motion_blur { 0.75 } else { 0.0 },
         })
     }
@@ -424,6 +444,27 @@ impl FeatureScene for NeonCrt {
     fn controls(&self) -> Vec<Control> {
         vec![
             Control::toggle("crt", "CRT scanlines", self.crt_scanlines),
+            Control::slider(
+                "scanline-strength",
+                "Scanline strength",
+                self.scanline_strength,
+                SCANLINE_STRENGTH_RANGE.0,
+                SCANLINE_STRENGTH_RANGE.1,
+            ),
+            Control::slider(
+                "scanline-density",
+                "Scanline density",
+                self.scanline_density,
+                SCANLINE_DENSITY_RANGE.0,
+                SCANLINE_DENSITY_RANGE.1,
+            ),
+            Control::slider(
+                "crt-curvature",
+                "CRT curvature",
+                self.crt_curvature,
+                CRT_CURVATURE_RANGE.0,
+                CRT_CURVATURE_RANGE.1,
+            ),
             Control::toggle(
                 "chromatic-aberration",
                 "Chromatic aberration",
@@ -451,6 +492,16 @@ impl FeatureScene for NeonCrt {
     fn apply(&mut self, control: &str, input: ControlInput<'_>) {
         match (control, input) {
             ("crt", ControlInput::Toggle(on)) => self.crt_scanlines = on,
+            ("scanline-strength", ControlInput::Slider(v)) if v.is_finite() => {
+                self.scanline_strength =
+                    v.clamp(SCANLINE_STRENGTH_RANGE.0, SCANLINE_STRENGTH_RANGE.1);
+            }
+            ("scanline-density", ControlInput::Slider(v)) if v.is_finite() => {
+                self.scanline_density = v.clamp(SCANLINE_DENSITY_RANGE.0, SCANLINE_DENSITY_RANGE.1);
+            }
+            ("crt-curvature", ControlInput::Slider(v)) if v.is_finite() => {
+                self.crt_curvature = v.clamp(CRT_CURVATURE_RANGE.0, CRT_CURVATURE_RANGE.1);
+            }
             ("chromatic-aberration", ControlInput::Toggle(on)) => self.chromatic_aberration = on,
             ("motion-blur", ControlInput::Toggle(on)) => self.motion_blur = on,
             ("pcss-radius", ControlInput::Slider(v)) if v.is_finite() => {
