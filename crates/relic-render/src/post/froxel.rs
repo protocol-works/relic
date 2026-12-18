@@ -2,145 +2,10 @@
 //! froxel grid (`96 × 54 × 48` `Rgba16Float`) evaluated by compute shaders under `--features
 //! compute` with graceful no-op fallback on non-compute devices or default builds.
 
-use bytemuck::Zeroable;
-
-use crate::mesh::{GpuLight, SceneLighting};
-use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS};
-
-/// Horizontal froxel grid resolution (`96` columns across the view frustum).
-pub const FROXEL_GRID_X: u32 = 96;
-
-/// Vertical froxel grid resolution (`54` rows across the view frustum).
-pub const FROXEL_GRID_Y: u32 = 54;
-
-/// Exponential depth slice count of the froxel grid (`48` slices from near to `max_distance`).
-pub const FROXEL_GRID_Z: u32 = 48;
-
-/// Maximum number of lights (directional, point, and spot) evaluated per froxel.
-pub const MAX_FROXEL_LIGHTS: usize = 32;
-
-/// Scene lights, shadow-atlas slots, and ambient irradiance consumed by froxel volumetric fog
-/// for one frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FroxelFogLights {
-    lights: [GpuLight; MAX_FROXEL_LIGHTS],
-    light_count: usize,
-    slots: [GpuShadowSlot; MAX_SHADOW_MAPS],
-    shadow_count: usize,
-    ambient_color: [f32; 3],
-}
-
-impl Default for FroxelFogLights {
-    fn default() -> Self {
-        Self {
-            lights: [GpuLight::zeroed(); MAX_FROXEL_LIGHTS],
-            light_count: 0,
-            slots: [GpuShadowSlot::zeroed(); MAX_SHADOW_MAPS],
-            shadow_count: 0,
-            ambient_color: [1.0, 1.0, 1.0],
-        }
-    }
-}
-
-impl FroxelFogLights {
-    /// Extracts up to [`MAX_FROXEL_LIGHTS`] active directional, point, and spot lights (both
-    /// shadowed and unshadowed), all shadow-atlas slots, and combined ambient/hemisphere
-    /// irradiance from `lighting`.
-    pub fn from_lighting(lighting: &SceneLighting) -> Self {
-        let mut ambient = [
-            lighting.ambient_color[0] * lighting.ambient_intensity.max(0.0),
-            lighting.ambient_color[1] * lighting.ambient_intensity.max(0.0),
-            lighting.ambient_color[2] * lighting.ambient_intensity.max(0.0),
-        ];
-        let mut out = Self {
-            lights: [GpuLight::zeroed(); MAX_FROXEL_LIGHTS],
-            light_count: 0,
-            slots: lighting.shadows,
-            shadow_count: (lighting.shadow_count as usize).min(MAX_SHADOW_MAPS),
-            ambient_color: ambient,
-        };
-        for light in &lighting.lights {
-            let kind = light.pos_kind[3];
-            let intensity = light.color_intensity[3];
-            if intensity <= 0.0 {
-                continue;
-            }
-            if (kind - 3.0).abs() < 0.25 {
-                // Fold hemisphere sky/ground average into volumetric ambient irradiance.
-                for (dst, (&sky, &ground)) in ambient
-                    .iter_mut()
-                    .zip(light.color_intensity.iter().zip(light.spot_shadow.iter()))
-                {
-                    *dst += 0.5 * (sky + ground) * intensity;
-                }
-                continue;
-            }
-            if kind < 2.5 && out.light_count < MAX_FROXEL_LIGHTS {
-                out.lights[out.light_count] = *light;
-                out.light_count += 1;
-            }
-        }
-        out.ambient_color = ambient;
-        out
-    }
-
-    /// Number of directional, point, and spot lights packed into this frame's froxel light table.
-    #[inline]
-    #[must_use]
-    pub const fn light_count(&self) -> usize {
-        self.light_count
-    }
-
-    /// Number of active shadow-atlas slots referenced by this frame's lights.
-    #[inline]
-    #[must_use]
-    pub const fn shadow_count(&self) -> usize {
-        self.shadow_count
-    }
-}
-
-/// Shadow atlas, comparison sampler, and scene lights fed into [`super::EffectComposer`] for one
-/// frame of froxel volumetric fog.
-#[derive(Clone, Debug)]
-pub struct FroxelFogSources {
-    atlas: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    lights: FroxelFogLights,
-}
-
-impl FroxelFogSources {
-    /// Pairs `lights` with the depth `atlas` their shadow slots address and a comparison
-    /// `sampler` (`LessEqual`), such as [`crate::ShadowAtlas::view`] and
-    /// [`crate::ShadowAtlas::sampler`].
-    pub fn new(atlas: wgpu::TextureView, sampler: wgpu::Sampler, lights: FroxelFogLights) -> Self {
-        Self {
-            atlas,
-            sampler,
-            lights,
-        }
-    }
-
-    /// The scene lights and shadow-slot metadata carried by this source bundle.
-    #[inline]
-    #[must_use]
-    pub const fn lights(&self) -> &FroxelFogLights {
-        &self.lights
-    }
-
-    /// Shadow-atlas depth texture view referenced by [`Self::lights`].
-    #[inline]
-    #[must_use]
-    pub const fn atlas(&self) -> &wgpu::TextureView {
-        &self.atlas
-    }
-
-    /// Comparison sampler paired with [`Self::atlas`].
-    #[inline]
-    #[must_use]
-    pub const fn sampler(&self) -> &wgpu::Sampler {
-        &self.sampler
-    }
-}
+pub use super::froxel_sources::{
+    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
+    MAX_FROXEL_LIGHTS,
+};
 
 #[cfg(feature = "compute")]
 mod compute_impl {
@@ -153,11 +18,13 @@ mod compute_impl {
         MAX_FROXEL_LIGHTS,
     };
     use crate::context::{DEPTH_FORMAT, uniform_entry};
-    use crate::mesh::GpuLight;
+    use crate::irradiance_volume::SpotGoboBinding;
+    use crate::mesh::{GpuLight, GpuSpotGobo, MAX_SPOT_GOBOS};
     use crate::post::config::FroxelFogConfig;
     use crate::post::shaders::{
         FROXEL_ACCUMULATE_WGSL, FROXEL_COMMON_WGSL, FROXEL_COMPOSITE_WGSL, FROXEL_INJECT_WGSL,
     };
+    use crate::post::shafts_config::{VolumetricGoboFallback, pack_volumetric_bounds};
     use crate::post::stage::{
         Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
         fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
@@ -177,7 +44,7 @@ mod compute_impl {
     }
 
     /// 16-byte-aligned uniform block shared by the froxel inject, accumulate, and composite
-    /// shaders (3600 bytes).
+    /// shaders (4400 bytes).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Pod, Zeroable)]
     pub(crate) struct FroxelUniforms {
@@ -201,8 +68,15 @@ mod compute_impl {
         ambient_jitter: [f32; 4],
         /// `[light_count, shadow_count, 0.0, 0.0]`.
         counts: [f32; 4],
+        /// `[min_x, min_y, min_z, enabled]` world-space AABB minimum (`enabled = 1.0` when active).
+        bounds_min: [f32; 4],
+        /// `[max_x, max_y, max_z, 0.0]` world-space AABB maximum.
+        bounds_max: [f32; 4],
+        /// Packed per-light gobo slot indices (`-1` when none, `0..7` otherwise).
+        light_gobo_slots: [[i32; 4]; MAX_FROXEL_LIGHTS / 4],
         lights: [GpuLight; MAX_FROXEL_LIGHTS],
         shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
+        gobos: [GpuSpotGobo; MAX_SPOT_GOBOS],
     }
 
     #[derive(Debug)]
@@ -233,6 +107,8 @@ mod compute_impl {
     struct FroxelBindGroups {
         /// Identity of the shadow atlas bound into `inject`, or `None` when using the dummy depth.
         atlas: Option<wgpu::TextureView>,
+        /// Identity of the spotlight gobo atlas bound into `inject`.
+        gobo: Option<SpotGoboBinding>,
         inject: [wgpu::BindGroup; 2],
         accumulate: [wgpu::BindGroup; 2],
         composite: wgpu::BindGroup,
@@ -245,12 +121,14 @@ mod compute_impl {
         _dummy_depth_tex: wgpu::Texture,
         dummy_depth_view: wgpu::TextureView,
         dummy_shadow_sampler: wgpu::Sampler,
+        gobo_fallback: VolumetricGoboFallback,
         pipelines: Option<FroxelPipelines>,
         targets: Option<FroxelTargets>,
         bind_groups: Option<FroxelBindGroups>,
         write_idx: usize,
         frame_index: u32,
         history_valid: bool,
+        prev_bounds: Option<([f32; 3], [f32; 3])>,
         prev_view_proj: Mat4,
         prev_depth_lin: [f32; 4],
         prev_near: f32,
@@ -290,12 +168,14 @@ mod compute_impl {
                 _dummy_depth_tex: dummy_depth_tex,
                 dummy_depth_view,
                 dummy_shadow_sampler,
+                gobo_fallback: VolumetricGoboFallback::new(device, "relic-froxel"),
                 pipelines: None,
                 targets: None,
                 bind_groups: None,
                 write_idx: 0,
                 frame_index: 0,
                 history_valid: false,
+                prev_bounds: None,
                 prev_view_proj: Mat4::IDENTITY,
                 prev_depth_lin: [0.0; 4],
                 prev_near: 0.1,
@@ -320,11 +200,12 @@ mod compute_impl {
                 self.bind_groups = None;
             }
             let src_atlas = sources.map(|s| &s.atlas);
+            let src_gobo = sources.and_then(|s| s.gobo.as_ref());
             if cx.rebuild
                 || self
                     .bind_groups
                     .as_ref()
-                    .is_some_and(|b| b.atlas.as_ref() != src_atlas)
+                    .is_some_and(|b| b.atlas.as_ref() != src_atlas || b.gobo.as_ref() != src_gobo)
             {
                 self.bind_groups = None;
             }
@@ -353,6 +234,7 @@ mod compute_impl {
                 let shadow_sampler = sources
                     .map(|s| &s.sampler)
                     .unwrap_or(&self.dummy_shadow_sampler);
+                let (gobo_view, gobo_sampler) = self.gobo_fallback.resolve(src_gobo);
                 let inject = std::array::from_fn(|write_i| {
                     let read_i = 1 - write_i;
                     cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -365,6 +247,8 @@ mod compute_impl {
                             view_entry(3, atlas_view),
                             sampler_bind(4, shadow_sampler),
                             view_entry(5, &targets.history_view[write_i]),
+                            view_entry(6, gobo_view),
+                            sampler_bind(7, gobo_sampler),
                         ],
                     })
                 });
@@ -392,6 +276,7 @@ mod compute_impl {
                 });
                 self.bind_groups = Some(FroxelBindGroups {
                     atlas: src_atlas.cloned(),
+                    gobo: src_gobo.cloned(),
                     inject,
                     accumulate,
                     composite,
@@ -422,7 +307,8 @@ mod compute_impl {
             let fog_far = cfg.max_distance.max(fog_near + 0.5);
             let depth_lin = [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w];
             let temporal_blend = cfg.temporal_blend.clamp(0.0, 0.95);
-            let use_history = self.history_valid && temporal_blend > 0.0;
+            let bounds_changed = self.prev_bounds != cfg.bounds;
+            let use_history = self.history_valid && !bounds_changed && temporal_blend > 0.0;
 
             // Sub-slice Z jitter only while temporal accumulation is active so frame 0 and
             // non-temporal single-frame renders stay deterministic and noise-free.
@@ -434,6 +320,14 @@ mod compute_impl {
 
             let default_lights = FroxelFogLights::default();
             let lights = sources.map_or(&default_lights, |s| &s.lights);
+            let has_gobo_tex = sources.and_then(|s| s.gobo.as_ref()).is_some();
+            let mut light_gobo_slots = [[-1_i32; 4]; MAX_FROXEL_LIGHTS / 4];
+            if has_gobo_tex {
+                for (idx, &slot) in lights.gobo_slots[..lights.light_count].iter().enumerate() {
+                    light_gobo_slots[idx / 4][idx % 4] = slot;
+                }
+            }
+            let (bounds_min, bounds_max) = pack_volumetric_bounds(cfg.bounds);
 
             let uniforms = FroxelUniforms {
                 inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -477,8 +371,12 @@ mod compute_impl {
                     0.0,
                     0.0,
                 ],
+                bounds_min,
+                bounds_max,
+                light_gobo_slots,
                 lights: lights.lights,
                 shadows: lights.slots,
+                gobos: lights.gobos,
             };
             crate::upload::write_buffer_maybe_belt(
                 cx.queue,
@@ -528,6 +426,7 @@ mod compute_impl {
             self.write_idx = 1 - self.write_idx;
             self.frame_index = self.frame_index.wrapping_add(1);
             self.history_valid = true;
+            self.prev_bounds = cfg.bounds;
             self.prev_view_proj = view_proj;
             self.prev_depth_lin = depth_lin;
             self.prev_near = fog_near;
@@ -540,6 +439,7 @@ mod compute_impl {
             self.targets = None;
             self.bind_groups = None;
             self.history_valid = false;
+            self.prev_bounds = None;
             self.write_idx = 0;
         }
 
@@ -606,6 +506,22 @@ mod compute_impl {
                             format: FROXEL_VOLUME_FORMAT,
                             view_dimension: wgpu::TextureViewDimension::D3,
                         },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
                 ],
@@ -775,6 +691,7 @@ pub(crate) use compute_impl::{FroxelStage, supports_froxel_compute};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::{GpuLight, SceneLighting};
     use crate::post::FroxelFogConfig;
 
     #[test]
@@ -801,6 +718,10 @@ mod tests {
         assert!((custom.temporal_blend - 0.9).abs() < 1e-6);
         assert_eq!(custom.scattering_color, [1.0, 0.8, 0.6]);
         assert!((custom.ambient_intensity - 0.4).abs() < 1e-6);
+        assert_eq!(custom.bounds, None);
+        let bounded = custom.with_bounds([-5.0, 0.0, -5.0], [5.0, 4.0, 5.0]);
+        assert_eq!(bounded.bounds, Some(([-5.0, 0.0, -5.0], [5.0, 4.0, 5.0])));
+        assert_eq!(bounded.without_bounds().bounds, None);
     }
 
     #[test]
@@ -839,7 +760,7 @@ mod tests {
     #[test]
     fn froxel_uniforms_are_16_byte_aligned_and_within_uniform_budget() {
         let size = std::mem::size_of::<compute_impl::FroxelUniforms>();
-        assert_eq!(size, 3600);
+        assert_eq!(size, 4400);
         assert_eq!(size % 16, 0);
         assert!(size <= 16_384);
     }

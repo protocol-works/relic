@@ -18,7 +18,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
-    return textureLoad(source, vec2<i32>(pos.xy), 0);
+    /*LOAD*/
 }
 "#;
 
@@ -43,15 +43,24 @@ impl SceneDepthCopy {
     /// [`Self::ensure_size`].
     pub(crate) fn new(device: &wgpu::Device, samples: u32) -> Self {
         let multisampled = samples > 1;
-        let source_type = if multisampled {
-            "texture_depth_multisampled_2d"
+        let (source_type, load_body) = if multisampled {
+            (
+                "texture_depth_multisampled_2d",
+                "let p = vec2<i32>(pos.xy); let n = textureNumSamples(source); var d = textureLoad(source, p, 0); for (var s = 1u; s < n; s += 1u) { d = min(d, textureLoad(source, p, i32(s))); } return d;",
+            )
         } else {
-            "texture_depth_2d"
+            (
+                "texture_depth_2d",
+                "return textureLoad(source, vec2<i32>(pos.xy), 0);",
+            )
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-water-depth-copy-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                DEPTH_COPY_WGSL.replace("/*DEPTH*/", source_type).into(),
+                DEPTH_COPY_WGSL
+                    .replace("/*DEPTH*/", source_type)
+                    .replace("/*LOAD*/", load_body)
+                    .into(),
             ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

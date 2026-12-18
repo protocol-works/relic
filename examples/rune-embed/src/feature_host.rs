@@ -20,13 +20,15 @@ fn with_light_shafts(config: PostProcessConfig, shafts: Option<LightShafts>) -> 
     let Some(shafts) = shafts else {
         return config;
     };
-    config.with_light_shafts(
-        LightShaftConfig::new()
-            .with_intensity(shafts.intensity)
-            .with_density(shafts.density)
-            .with_max_distance(shafts.max_distance)
-            .with_anisotropy(shafts.anisotropy),
-    )
+    let mut ls = LightShaftConfig::new()
+        .with_intensity(shafts.intensity)
+        .with_density(shafts.density)
+        .with_max_distance(shafts.max_distance)
+        .with_anisotropy(shafts.anisotropy);
+    if let Some((min, max)) = shafts.bounds {
+        ls = ls.with_bounds(min, max);
+    }
+    config.with_light_shafts(ls)
 }
 
 /// `config` with the anti-aliasing mode a feature scene asks for, in place of the default FXAA.

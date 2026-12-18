@@ -174,6 +174,14 @@ pub struct Reflector {
     /// Optional maximum distance from the mirrored camera beyond which meshes are culled from the
     /// reflection pass (`None` = unlimited, default `None`).
     pub max_draw_distance: Option<f32>,
+    /// Optional `(position_eps, angle_rad_eps)` motion threshold for reusing the last rendered
+    /// reflection texture when the mirrored camera moved less than the threshold and the reflected
+    /// scene is unchanged (`None` = always redraw, default `None`).
+    pub cache_motion_threshold: Option<(f32, f32)>,
+    /// Minimum number of frames between reflection redraws while moving (`1` = every frame,
+    /// default `1`; `2` = redraw every 2nd frame unless a camera cut or plane/target change
+    /// forces an immediate redraw).
+    pub redraw_interval: u32,
 }
 
 impl Reflector {
@@ -192,6 +200,8 @@ impl Reflector {
             ripple_scale: 4.0,
             ripple_speed: 1.0,
             max_draw_distance: None,
+            cache_motion_threshold: None,
+            redraw_interval: 1,
         }
     }
 
@@ -288,6 +298,29 @@ impl Reflector {
         self.max_draw_distance = (distance.is_finite() && distance > 0.0).then_some(distance);
         self
     }
+
+    /// Enables motion-bounded reflection caching: reuses the cached reflection texture when the
+    /// mirrored camera moves by at most `position_eps` world units and rotates by at most
+    /// `angle_rad_eps` radians while the reflected scene is unchanged. Negative or non-finite
+    /// values disable motion-bounded caching (`None`, the default).
+    #[must_use]
+    pub fn with_cache_motion_threshold(mut self, position_eps: f32, angle_rad_eps: f32) -> Self {
+        self.cache_motion_threshold = (position_eps.is_finite()
+            && position_eps >= 0.0
+            && angle_rad_eps.is_finite()
+            && angle_rad_eps >= 0.0)
+            .then_some((position_eps, angle_rad_eps));
+        self
+    }
+
+    /// Amortizes reflection redraws while moving by redrawing at most once every `frames` frames
+    /// (`0` and `1` both mean every frame, the default; `2` redraws every 2nd frame). Camera cuts,
+    /// target resizes, and reflector plane/config changes still force an immediate redraw.
+    #[must_use]
+    pub fn with_redraw_interval(mut self, frames: u32) -> Self {
+        self.redraw_interval = frames.max(1);
+        self
+    }
 }
 
 /// A [`Reflector`] registered in a [`Scene`], attached to `node`.
@@ -316,6 +349,11 @@ pub struct ReflectorEntry {
     /// Optional maximum distance from the mirrored camera for culling distant geometry in the
     /// reflection pass (`None` = unlimited).
     pub max_draw_distance: Option<f32>,
+    /// Optional `(position_eps, angle_rad_eps)` motion threshold for reflection caching
+    /// (see [`Reflector::cache_motion_threshold`]).
+    pub cache_motion_threshold: Option<(f32, f32)>,
+    /// Minimum frames between reflection redraws while moving (see [`Reflector::redraw_interval`]).
+    pub redraw_interval: u32,
 }
 
 /// The camera that sees what a mirror on the plane through `point` with unit `normal` shows to
@@ -604,6 +642,40 @@ mod tests {
             None
         );
         assert_eq!(r.with_max_draw_distance(f32::NAN).max_draw_distance, None);
+    }
+
+    #[test]
+    fn reflector_caching_builders_default_off_and_sanitize() {
+        let r = Reflector::new(4.0, 4.0);
+        assert_eq!(r.cache_motion_threshold, None);
+        assert_eq!(r.redraw_interval, 1);
+
+        let tuned = r
+            .clone()
+            .with_cache_motion_threshold(0.05, 0.01)
+            .with_redraw_interval(2);
+        assert_eq!(tuned.cache_motion_threshold, Some((0.05, 0.01)));
+        assert_eq!(tuned.redraw_interval, 2);
+
+        assert_eq!(
+            r.clone()
+                .with_cache_motion_threshold(0.0, 0.0)
+                .cache_motion_threshold,
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            r.clone()
+                .with_cache_motion_threshold(-0.01, 0.01)
+                .cache_motion_threshold,
+            None
+        );
+        assert_eq!(
+            r.clone()
+                .with_cache_motion_threshold(0.01, f32::NAN)
+                .cache_motion_threshold,
+            None
+        );
+        assert_eq!(r.with_redraw_interval(0).redraw_interval, 1);
     }
 
     #[test]

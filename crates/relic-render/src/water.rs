@@ -7,6 +7,13 @@
 //! it takes how deep the water is. Each is optional; see [`WaterInputs`].
 
 mod wgsl;
+#[cfg(feature = "water-caustics")]
+mod wgsl_caustics;
+
+#[cfg(not(feature = "water-caustics"))]
+const WATER_WGSL: &str = wgsl::WATER_WGSL;
+#[cfg(feature = "water-caustics")]
+const WATER_WGSL: &str = wgsl_caustics::WATER_WGSL;
 
 pub(crate) const DEPTH_COPY_WGSL: &str = wgsl::DEPTH_COPY_WGSL;
 
@@ -270,7 +277,7 @@ impl WaterPass {
     pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-water-shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl::WATER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(WATER_WGSL.into()),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
@@ -315,7 +322,7 @@ impl WaterPass {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),

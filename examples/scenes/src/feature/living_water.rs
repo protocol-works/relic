@@ -8,9 +8,10 @@ use std::f32::consts::TAU;
 use relic_core::WindConfig;
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
-    AmbientLight, AtmosphereConfig, BoxGeometry, CylinderGeometry, DirectionalLight, Geometry,
-    HemisphereLight, InstancedMesh, Mesh, MeshData, NodeId, Scene, SphereGeometry,
-    StandardMaterial, Texture2D, Transform, Vertex, Water, WaterSurface, WaveLayer, math::hash,
+    AmbientLight, AtmosphereConfig, BoxGeometry, Camera, CylinderGeometry, DirectionalLight,
+    Geometry, HemisphereLight, InstancedMesh, Mesh, MeshData, NodeId, PerspectiveCamera, Scene,
+    SphereGeometry, StandardMaterial, Texture2D, Transform, Vertex, Water, WaterSurface, WaveLayer,
+    math::hash,
 };
 
 use super::{Control, ControlInput, FeatureInfo, FeatureScene, Readout};
@@ -24,11 +25,46 @@ const WIND_RANGE: (f32, f32) = (0.0, 1.2);
 const GUST_RANGE: (f32, f32) = (0.5, 6.0);
 const CAUSTICS_RANGE: (f32, f32) = (0.0, 2.0);
 const FOAM_RANGE: (f32, f32) = (0.0, 1.5);
+const REFRACTION_RANGE: (f32, f32) = (0.0, 1.0);
 
 const DEFAULT_WIND: f32 = 0.42;
 const DEFAULT_GUST_SPEED: f32 = 2.6;
 const DEFAULT_CAUSTICS: f32 = 1.15;
 const DEFAULT_FOAM: f32 = 0.85;
+const DEFAULT_REFRACTION: f32 = 0.85;
+
+const CAMERA_OPTIONS: &[&str] = &["Poolside", "Underwater"];
+
+/// Camera vantage point for [`LivingWater`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CameraView {
+    /// Host orbit camera looking down into the sunlit pool.
+    #[default]
+    Poolside,
+    /// Submerged camera looking upward through Snell's window and Total Internal Reflection.
+    Underwater,
+}
+
+impl CameraView {
+    const fn index(self) -> usize {
+        match self {
+            Self::Poolside => 0,
+            Self::Underwater => 1,
+        }
+    }
+
+    const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Poolside),
+            1 => Some(Self::Underwater),
+            _ => None,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        CAMERA_OPTIONS[self.index()]
+    }
+}
 
 /// Rooted multi-blade grass / reed tuft mesh with base anchored at `y = 0.0` and tips up to
 /// `y = 1.0`, with `uv.y` rising from `0.0` (root) to `1.0` (tip) so GPU vertex-shader wind
@@ -117,6 +153,8 @@ pub struct LivingWater {
     gust_speed: f32,
     caustics: f32,
     shoreline_foam: f32,
+    refraction: f32,
+    camera_view: CameraView,
     animate: bool,
 }
 
@@ -131,9 +169,9 @@ impl LivingWater {
     pub const INFO: FeatureInfo = FeatureInfo {
         id: "living-water",
         title: "Wind & Water",
-        summary: "GPU vertex-shader foliage wind (trunk sway, travelling gusts, and leaf flutter \
-                  at zero CPU cost) surrounding a sunlit stone pool with dual-layer Voronoi \
-                  underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam.",
+        summary: "GPU vertex-shader foliage wind surrounding a sunlit stone pool with analytic \
+                  Snell's-law refraction, underwater Snell's-window Total Internal Reflection, \
+                  dual-layer Voronoi caustics, Beer-Lambert absorption, and shoreline foam.",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
             focus: Vec3::new(0.0, 0.35, 0.0),
@@ -420,7 +458,11 @@ impl LivingWater {
             Water::new(POOL_WIDTH, POOL_DEPTH)
                 .with_name("CourtyardPool")
                 .with_position(Vec3::new(0.0, 0.0, 0.0))
-                .with_surface(Self::make_surface(DEFAULT_CAUSTICS, DEFAULT_FOAM)),
+                .with_surface(Self::make_surface(
+                    DEFAULT_CAUSTICS,
+                    DEFAULT_FOAM,
+                    DEFAULT_REFRACTION,
+                )),
         );
 
         Self {
@@ -430,11 +472,13 @@ impl LivingWater {
             gust_speed: DEFAULT_GUST_SPEED,
             caustics: DEFAULT_CAUSTICS,
             shoreline_foam: DEFAULT_FOAM,
+            refraction: DEFAULT_REFRACTION,
+            camera_view: CameraView::Poolside,
             animate: true,
         }
     }
 
-    fn make_surface(caustics: f32, shoreline_foam: f32) -> WaterSurface {
+    fn make_surface(caustics: f32, shoreline_foam: f32, refraction: f32) -> WaterSurface {
         let surface = WaterSurface::lake()
             .with_layer(
                 0,
@@ -447,7 +491,7 @@ impl LivingWater {
             .with_colors_hex(0x6fe8d8, 0x0a4d64)
             .with_clarity(2.8)
             .with_shore_softness(0.22)
-            .with_distortion(0.85)
+            .with_distortion(refraction)
             .with_roughness(0.09);
         #[cfg(feature = "water-caustics")]
         let surface = surface
@@ -465,7 +509,7 @@ impl LivingWater {
             self.scene.wind.gust_speed = self.gust_speed;
         }
         if let Some(entry) = self.scene.water_mut(self.water_node) {
-            entry.surface = Self::make_surface(self.caustics, self.shoreline_foam);
+            entry.surface = Self::make_surface(self.caustics, self.shoreline_foam, self.refraction);
         }
     }
 }
@@ -473,6 +517,17 @@ impl LivingWater {
 impl FeatureScene for LivingWater {
     fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    fn camera(&self, aspect: f32) -> Option<Camera> {
+        match self.camera_view {
+            CameraView::Poolside => None,
+            CameraView::Underwater => Some(
+                PerspectiveCamera::new(1.02, aspect, 0.08, 120.0)
+                    .look_at(Vec3::new(0.0, -0.98, 2.55), Vec3::new(0.0, 0.92, -0.85))
+                    .into_camera(),
+            ),
+        }
     }
 
     fn step(&mut self, dt: f32) {
@@ -487,6 +542,15 @@ impl FeatureScene for LivingWater {
 
     fn controls(&self) -> Vec<Control> {
         vec![
+            Control::choice("camera", "Camera", CAMERA_OPTIONS, self.camera_view.index())
+                .with_hint("Switch between poolside overview and underwater Snell's window"),
+            Control::slider(
+                "refraction",
+                "Refraction",
+                self.refraction,
+                REFRACTION_RANGE.0,
+                REFRACTION_RANGE.1,
+            ),
             Control::slider(
                 "wind_strength",
                 "Wind strength",
@@ -521,6 +585,15 @@ impl FeatureScene for LivingWater {
 
     fn apply(&mut self, id: &str, input: ControlInput<'_>) {
         match (id, input) {
+            ("camera", ControlInput::Choice(idx)) => {
+                if let Some(view) = CameraView::from_index(idx) {
+                    self.camera_view = view;
+                }
+            }
+            ("refraction", ControlInput::Slider(v)) if v.is_finite() => {
+                self.refraction = v.clamp(REFRACTION_RANGE.0, REFRACTION_RANGE.1);
+                self.sync_params();
+            }
             ("wind_strength", ControlInput::Slider(v)) if v.is_finite() => {
                 self.wind_strength = v.clamp(WIND_RANGE.0, WIND_RANGE.1);
                 self.sync_params();
@@ -546,6 +619,8 @@ impl FeatureScene for LivingWater {
 
     fn readouts(&self) -> Vec<Readout> {
         vec![
+            Readout::new("Camera", self.camera_view.label()),
+            Readout::new("Refraction", format!("{:.2}", self.refraction)),
             Readout::new("Wind", format!("{:.2} m", self.wind_strength)),
             Readout::new("Caustics", format!("{:.2}", self.caustics)),
             Readout::new("Foam", format!("{:.2}", self.shoreline_foam)),

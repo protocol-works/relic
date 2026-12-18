@@ -177,6 +177,55 @@ impl CompositePipelines {
         self.pipelines.get(&(format, key))
     }
 
+    pub(super) fn build_pipeline(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+    ) -> (Option<wgpu::ShaderModule>, wgpu::RenderPipeline) {
+        if let Some(shader) = self.shaders.get(&key) {
+            let pipeline = create_fullscreen_pipeline(
+                device,
+                "relic-composite-pipeline",
+                &self.pl,
+                shader,
+                "fs_composite",
+                format,
+                None,
+            );
+            (None, pipeline)
+        } else {
+            let wgsl = build_composite_wgsl(key, self.multisampled);
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("relic-composite-shader"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            let pipeline = create_fullscreen_pipeline(
+                device,
+                "relic-composite-pipeline",
+                &self.pl,
+                &shader,
+                "fs_composite",
+                format,
+                None,
+            );
+            (Some(shader), pipeline)
+        }
+    }
+
+    pub(super) fn insert_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+        shader: Option<wgpu::ShaderModule>,
+        pipeline: wgpu::RenderPipeline,
+    ) {
+        if let Some(shader) = shader {
+            self.shaders.entry(key).or_insert(shader);
+        }
+        self.pipelines.entry((format, key)).or_insert(pipeline);
+    }
+
     pub(super) fn pipeline_for(
         &mut self,
         device: &wgpu::Device,

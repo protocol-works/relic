@@ -189,11 +189,12 @@ impl OutlineOverlayPipelines {
         self.pipelines.contains_key(&format)
     }
 
-    pub(super) fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.pipelines.contains_key(&format) {
-            return;
-        }
-        let pipeline = create_fullscreen_pipeline(
+    pub(super) fn build_format_pipeline(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        create_fullscreen_pipeline(
             device,
             "relic-outline-overlay-pipeline",
             &self.pl,
@@ -201,7 +202,22 @@ impl OutlineOverlayPipelines {
             "fs_outline",
             format,
             Some(wgpu::BlendState::ALPHA_BLENDING),
-        );
+        )
+    }
+
+    pub(super) fn insert_format_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        pipeline: wgpu::RenderPipeline,
+    ) {
+        self.pipelines.entry(format).or_insert(pipeline);
+    }
+
+    pub(super) fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        let pipeline = self.build_format_pipeline(device, format);
         self.pipelines.insert(format, pipeline);
     }
 }

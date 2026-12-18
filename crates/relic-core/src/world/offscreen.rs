@@ -162,6 +162,8 @@ impl Scene {
             ripple_scale: reflector.ripple_scale,
             ripple_speed: reflector.ripple_speed,
             max_draw_distance: reflector.max_draw_distance,
+            cache_motion_threshold: reflector.cache_motion_threshold,
+            redraw_interval: reflector.redraw_interval,
         });
         node
     }

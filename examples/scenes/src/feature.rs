@@ -506,7 +506,7 @@ pub struct SplatLayer<'a> {
 }
 
 /// Volumetric light shafts a scene asks its host to draw (see [`FeatureScene::light_shafts`]):
-/// a uniform haze lit by the scene's shadow-casting lights.
+/// a uniform haze lit by the scene's shadow-casting and gobo-projecting lights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightShafts {
     /// Brightness multiplier of the scattered light.
@@ -517,6 +517,8 @@ pub struct LightShafts {
     pub max_distance: f32,
     /// Forward-scattering bias in `-0.95..=0.95`; `0.0` scatters evenly.
     pub anisotropy: f32,
+    /// Optional world-space room/portal AABB `(min, max)` clipping the volumetric raymarch.
+    pub bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Tone mapping operator a feature scene asks its host to use (see

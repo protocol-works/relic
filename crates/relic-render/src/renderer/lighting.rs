@@ -3,7 +3,7 @@
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, DirectionalLight, Frustum, Scene};
 
-use crate::irradiance_volume::{IrradianceVolumeCache, LitFrameBindings};
+use crate::irradiance_volume::{IrradianceVolumeCache, LitFrameBindings, SpotGoboBinding};
 use crate::light_clusters::{LightClusters, cullable_count};
 use crate::mesh::{GpuLight, MAX_LIGHTS, MAX_SPOT_GOBOS, SceneLighting};
 use crate::post::{FroxelFogLights, LightShaftLights};
@@ -39,6 +39,8 @@ pub(super) struct LitFrameState {
     pub(super) upscaled_output: Option<[f32; 2]>,
     /// Scene lights and shadow slots extracted for opt-in froxel volumetric fog.
     pub(super) froxel_lights: FroxelFogLights,
+    /// Active projected spotlight gobo texture or multi-gobo atlas for volumetric beams.
+    pub(super) gobo_binding: Option<SpotGoboBinding>,
 }
 
 /// A shadow slot assignment collected while building lights.
@@ -440,8 +442,6 @@ impl Renderer {
         }
         lighting.shadow_count = count as u32;
         self.shadow_count = count;
-        self.shaft_lights = LightShaftLights::from_lighting(&lighting);
-        self.lit_frame.froxel_lights = FroxelFogLights::from_lighting(&lighting);
 
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {
@@ -473,6 +473,9 @@ impl Renderer {
             &mut lighting.gobos,
             &mut lighting.light_gobo_slots,
         );
+        self.lit_frame.gobo_binding = gobo.clone();
+        self.shaft_lights = LightShaftLights::from_lighting(&lighting);
+        self.lit_frame.froxel_lights = FroxelFogLights::from_lighting(&lighting);
         // Offscreen views render at their own resolution, unbiased.
         let main_view = self.offscreen.pass.is_none();
         let frame = LitFrameBindings {

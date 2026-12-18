@@ -831,6 +831,9 @@ pub struct FroxelFogConfig {
     pub scattering_color: [f32; 3],
     /// Multiplier on scene ambient irradiance scattered through the volume (default `0.25`).
     pub ambient_intensity: f32,
+    /// Optional world-space axis-aligned bounding box `(min, max)` clamping froxel density and
+    /// ray accumulation strictly inside a room or portal volume (default `None`).
+    pub bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 impl Default for FroxelFogConfig {
@@ -853,6 +856,7 @@ impl FroxelFogConfig {
             temporal_blend: 0.85,
             scattering_color: [0.85, 0.90, 0.96],
             ambient_intensity: 0.25,
+            bounds: None,
         }
     }
 
@@ -926,6 +930,24 @@ impl FroxelFogConfig {
     #[must_use]
     pub const fn with_ambient_intensity(mut self, ambient_intensity: f32) -> Self {
         self.ambient_intensity = ambient_intensity;
+        self
+    }
+
+    /// Clips froxel volumetric scattering and ray accumulation strictly inside the world-space
+    /// axis-aligned box `[min, max]`, preventing volumetric fog and light beams from leaking
+    /// outside room walls/portals and skipping lighting evaluation on froxels outside the box.
+    #[inline]
+    #[must_use]
+    pub const fn with_bounds(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
+        self.bounds = Some((min, max));
+        self
+    }
+
+    /// Clears any world-space AABB clip set by [`Self::with_bounds`].
+    #[inline]
+    #[must_use]
+    pub const fn without_bounds(mut self) -> Self {
+        self.bounds = None;
         self
     }
 

@@ -14,6 +14,8 @@ use relic_core::{Camera, Scene};
 use super::Renderer;
 #[cfg(feature = "water")]
 use super::offscreen::ViewPass;
+#[cfg(feature = "water")]
+use super::reflector_cache::{ReflectionCachePolicy, ReflectionCacheState, ReflectionKey};
 use super::texture_cache::TextureCache;
 #[cfg(feature = "water")]
 use crate::context::TargetFormats;
@@ -42,6 +44,7 @@ struct SurfaceSlot {
 struct ReflectionSlot {
     target: OffscreenTarget,
     grab: Option<TransmissionGrabChain>,
+    cache: Option<ReflectionCacheState>,
     last_used: u64,
 }
 
@@ -347,33 +350,71 @@ impl Renderer {
                 .unwrap_or_else(|| ReflectionSlot {
                     target: OffscreenTarget::new(device, width, height, formats),
                     grab: None,
+                    cache: None,
                     last_used: frame,
                 });
-            slot.target.ensure_full(device, width, height, formats);
             slot.last_used = frame;
 
-            self.offscreen.water.reflecting = Some(entry.node);
-            self.draw_view(
-                device,
-                queue,
-                scene,
-                &mirrored,
-                &slot.target,
-                &mut slot.grab,
-                ViewPass {
-                    hide_probe: None,
-                    mirror: true,
-                    max_draw_distance: entry.surface.max_draw_distance,
-                },
-                None,
-                false,
-                |_, _| {},
-            );
-            self.offscreen.water.reflecting = None;
+            let policy = ReflectionCachePolicy {
+                motion_threshold: entry.surface.cache_motion_threshold,
+                redraw_interval: entry.surface.redraw_interval,
+            };
+            let scene_sig = policy
+                .needs_scene_signature()
+                .then(|| self.offscreen.scene_reflection_signature(scene));
+            let normalized_formats = TargetFormats {
+                samples: formats.samples.max(1),
+                ..formats
+            };
+            let key = ReflectionKey {
+                mirrored,
+                width,
+                height,
+                formats: normalized_formats,
+                plane_point: point,
+                plane_normal: normal.normalize_or(Vec3::Y),
+                clip_bias: entry.surface.clip_bias,
+                max_draw_distance: entry.surface.max_draw_distance,
+                has_pyramid: false,
+                scene_sig,
+            };
+
+            let reused = slot
+                .cache
+                .as_mut()
+                .is_some_and(|cache| cache.should_reuse(&key, policy));
+            let sample_view_proj = if reused {
+                self.offscreen.cached_reflections += 1;
+                slot.cache
+                    .as_ref()
+                    .map_or(mirrored.view_proj(), |cache| cache.mirrored().view_proj())
+            } else {
+                slot.target.ensure_full(device, width, height, formats);
+                self.offscreen.water.reflecting = Some(entry.node);
+                self.draw_view(
+                    device,
+                    queue,
+                    scene,
+                    &mirrored,
+                    &slot.target,
+                    &mut slot.grab,
+                    ViewPass {
+                        hide_probe: None,
+                        mirror: true,
+                        max_draw_distance: entry.surface.max_draw_distance,
+                    },
+                    None,
+                    false,
+                    |_, _| {},
+                );
+                self.offscreen.water.reflecting = None;
+                slot.cache = Some(ReflectionCacheState::from_key(&key));
+                mirrored.view_proj()
+            };
             self.offscreen
                 .water
                 .reflected
-                .push((entry.node, mirrored.view_proj()));
+                .push((entry.node, sample_view_proj));
             self.offscreen.water.reflections.insert(entry.node, slot);
         }
     }

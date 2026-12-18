@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId};
 
+#[cfg(feature = "atmosphere")]
+use super::atmosphere::{AtmosphereIblBaker, AtmosphereSkyPass, AtmosphereState};
 use super::geo_key::{GeoKey, base_mesh};
 use super::pipeline_key::{is_lean_standard_material, is_solid_opaque, mesh_pipeline_key};
 use super::{GeoBatch, Renderer};
@@ -17,6 +19,8 @@ use crate::mesh::{
     InstancedMeshPass, MeshColorMode, MeshPipelineKey, MeshShadingProfile, OpaqueColorMode,
     SharedMeshPipelines,
 };
+use crate::parallel_compile::run_parallel;
+use crate::shadow::ShadowPass;
 
 /// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
 ///
@@ -112,6 +116,25 @@ enum TexWarmKind {
     LinearData,
 }
 
+enum WarmPipelineTask {
+    Depth(bool),
+    Mesh(MeshPipelineKey, MeshColorMode),
+    ShadowPass,
+    #[cfg(feature = "atmosphere")]
+    AtmosphereSky,
+    #[cfg(feature = "atmosphere")]
+    AtmosphereIblBaker,
+}
+
+enum WarmPipelineResult {
+    None,
+    ShadowPass(Box<ShadowPass>),
+    #[cfg(feature = "atmosphere")]
+    AtmosphereSky(AtmosphereSkyPass),
+    #[cfg(feature = "atmosphere")]
+    AtmosphereIblBaker(AtmosphereIblBaker),
+}
+
 struct WarmTracker {
     budget: WarmBudget,
     uploaded_textures: usize,
@@ -120,6 +143,8 @@ struct WarmTracker {
     pending_textures: HashSet<(u64, bool)>,
     pending_meshes: HashSet<GeoKey>,
     pending_skinned: HashSet<NodeId>,
+    queued_slots: HashSet<usize>,
+    queued_pipelines: Vec<WarmPipelineTask>,
     pending_pipelines: HashSet<usize>,
     pending_extra_pipelines: usize,
 }
@@ -134,6 +159,8 @@ impl WarmTracker {
             pending_textures: HashSet::new(),
             pending_meshes: HashSet::new(),
             pending_skinned: HashSet::new(),
+            queued_slots: HashSet::new(),
+            queued_pipelines: Vec::new(),
             pending_pipelines: HashSet::new(),
             pending_extra_pipelines: 0,
         }
@@ -155,6 +182,20 @@ impl WarmTracker {
     }
 }
 
+fn scene_has_shadow_casters(scene: &Scene) -> bool {
+    std::iter::once(&scene.directional_light)
+        .chain(scene.extra_directional_lights())
+        .any(|l| l.intensity > 0.0 && l.cast_shadow)
+        || scene
+            .spot_lights()
+            .iter()
+            .any(|l| l.intensity > 0.0 && l.cast_shadow)
+        || scene
+            .point_lights()
+            .iter()
+            .any(|l| l.intensity > 0.0 && l.cast_shadow)
+}
+
 impl Renderer {
     /// Incrementally uploads textures, creates geometry batches, and pre-compiles render pipelines
     /// needed by `scene`, stopping each category once `budget` is reached.
@@ -163,12 +204,27 @@ impl Renderer {
     /// drop them while warming spans multiple frames, and do not consume `budget`. Call this once
     /// per frame until [`WarmProgress::complete`] is `true` to stream an upcoming scene onto the
     /// GPU without a single-frame hitch.
+    ///
+    /// On native backends (`Metal`, `Vulkan`, `DX12`), multiple missing render pipelines within
+    /// `budget` are compiled concurrently via [`std::thread::scope`]; on `wasm32`, compilation
+    /// runs sequentially on the calling thread.
     pub fn warm_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         budget: WarmBudget,
+    ) -> WarmProgress {
+        self.warm_scene_inner(device, queue, scene, budget, true)
+    }
+
+    pub(crate) fn warm_scene_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        budget: WarmBudget,
+        parallel: bool,
     ) -> WarmProgress {
         let frame = self.frame;
         let mut tracker = WarmTracker::new(budget);
@@ -362,10 +418,13 @@ impl Renderer {
         }
 
         // 7. Procedural atmosphere sky dome & IBL baker pipelines.
+        #[cfg(feature = "atmosphere")]
         if scene.atmosphere.is_some() {
             if !self.atmosphere.is_sky_warm(self.formats) {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    self.atmosphere.warm_sky(device, self.formats);
+                    tracker
+                        .queued_pipelines
+                        .push(WarmPipelineTask::AtmosphereSky);
                     tracker.compiled_pipelines += 1;
                 } else {
                     tracker.pending_extra_pipelines += 1;
@@ -373,13 +432,81 @@ impl Renderer {
             }
             if !self.atmosphere.is_ibl_baker_warm() {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    let ibl_cache = self
-                        .ibl_cache
-                        .get_or_init(|| crate::ibl::IblCache::new(device));
-                    self.atmosphere.warm_ibl_baker(device, ibl_cache);
+                    tracker
+                        .queued_pipelines
+                        .push(WarmPipelineTask::AtmosphereIblBaker);
                     tracker.compiled_pipelines += 1;
                 } else {
                     tracker.pending_extra_pipelines += 1;
+                }
+            }
+        }
+
+        // 8. Shadow atlas pass pipelines when the scene has active shadow-casting lights.
+        if self.shadow_pass.is_none() && scene_has_shadow_casters(scene) {
+            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                tracker.queued_pipelines.push(WarmPipelineTask::ShadowPass);
+                tracker.compiled_pipelines += 1;
+            } else {
+                tracker.pending_extra_pipelines += 1;
+            }
+        }
+
+        // 9. Compile all queued missing pipelines (in parallel on native, sequentially on wasm32).
+        let tasks = std::mem::take(&mut tracker.queued_pipelines);
+        if !tasks.is_empty() {
+            let mesh_shared = &self.mesh_shared;
+            #[cfg(feature = "atmosphere")]
+            let formats = self.formats;
+            #[cfg(feature = "atmosphere")]
+            let ibl_cache = &self.ibl_cache;
+            let compile_task = |task: WarmPipelineTask| -> WarmPipelineResult {
+                match task {
+                    WarmPipelineTask::Depth(double_sided) => {
+                        let _ = mesh_shared.depth_pipeline(double_sided);
+                        WarmPipelineResult::None
+                    }
+                    WarmPipelineTask::Mesh(key, mode) => {
+                        let _ = mesh_shared.pipeline_for_mode(key, mode);
+                        WarmPipelineResult::None
+                    }
+                    WarmPipelineTask::ShadowPass => {
+                        WarmPipelineResult::ShadowPass(Box::new(ShadowPass::new(device)))
+                    }
+                    #[cfg(feature = "atmosphere")]
+                    WarmPipelineTask::AtmosphereSky => WarmPipelineResult::AtmosphereSky(
+                        AtmosphereState::build_sky(device, formats),
+                    ),
+                    #[cfg(feature = "atmosphere")]
+                    WarmPipelineTask::AtmosphereIblBaker => {
+                        let cache = ibl_cache.get_or_init(|| crate::ibl::IblCache::new(device));
+                        WarmPipelineResult::AtmosphereIblBaker(AtmosphereState::build_ibl_baker(
+                            device, cache,
+                        ))
+                    }
+                }
+            };
+
+            let results = if parallel {
+                run_parallel(tasks, compile_task)
+            } else {
+                tasks.into_iter().map(compile_task).collect()
+            };
+
+            for result in results {
+                match result {
+                    WarmPipelineResult::None => {}
+                    WarmPipelineResult::ShadowPass(pass) => {
+                        self.shadow_pass = Some(*pass);
+                    }
+                    #[cfg(feature = "atmosphere")]
+                    WarmPipelineResult::AtmosphereSky(pass) => {
+                        self.atmosphere.install_sky(pass);
+                    }
+                    #[cfg(feature = "atmosphere")]
+                    WarmPipelineResult::AtmosphereIblBaker(baker) => {
+                        self.atmosphere.install_ibl_baker(baker);
+                    }
                 }
             }
         }
@@ -601,8 +728,14 @@ impl Renderer {
             return;
         }
         let slot = SharedMeshPipelines::depth_pipeline_slot(double_sided);
+        if tracker.queued_slots.contains(&slot) {
+            return;
+        }
         if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-            let _ = self.mesh_shared.depth_pipeline(double_sided);
+            tracker.queued_slots.insert(slot);
+            tracker
+                .queued_pipelines
+                .push(WarmPipelineTask::Depth(double_sided));
             tracker.compiled_pipelines += 1;
             tracker.pending_pipelines.remove(&slot);
         } else {
@@ -620,8 +753,14 @@ impl Renderer {
             return;
         }
         let slot = self.mesh_shared.pipeline_slot_for_mode(key, mode);
+        if tracker.queued_slots.contains(&slot) {
+            return;
+        }
         if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-            let _ = self.mesh_shared.pipeline_for_mode(key, mode);
+            tracker.queued_slots.insert(slot);
+            tracker
+                .queued_pipelines
+                .push(WarmPipelineTask::Mesh(key, mode));
             tracker.compiled_pipelines += 1;
             tracker.pending_pipelines.remove(&slot);
         } else {
@@ -920,6 +1059,139 @@ mod tests {
                 .get(&GeoKey::Instanced(node_a))
                 .map(|b| b.geo_key),
             Some(GeoKey::Sphere)
+        );
+    }
+
+    #[test]
+    fn warm_cold_start_serial_vs_parallel_parity_and_timing() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        scene.directional_light.cast_shadow = true;
+        #[cfg(feature = "atmosphere")]
+        {
+            scene.atmosphere = Some(relic_core::AtmosphereConfig::default());
+        }
+        let t_albedo = scene.add_texture(Texture2D::checkerboard(16, 4, 0xff4422, 0x2244ff));
+        let t_detail = scene.add_texture(Texture2D::solid_rgba8([128, 128, 128, 255], true));
+
+        // Cover LeanUntextured, LeanTextured, cutout/coverage, Physical + detail, and translucent.
+        scene.add_mesh(Mesh::new(BoxGeometry::cube(1.0), StandardMaterial::gold()));
+        scene.add_mesh(Mesh::new(
+            BoxGeometry::cube(1.0),
+            StandardMaterial::gold().with_double_sided(true),
+        ));
+        scene.add_mesh(Mesh::new(
+            SphereGeometry::new(0.5, 16),
+            StandardMaterial::default().with_albedo_map(t_albedo),
+        ));
+        scene.add_mesh(Mesh::new(
+            SphereGeometry::new(0.5, 16),
+            StandardMaterial::default()
+                .with_albedo_map(t_albedo)
+                .with_alpha_cutoff(0.5),
+        ));
+        scene.add_mesh(Mesh::new(
+            TorusGeometry::new(0.5, 0.2, 12, 24),
+            StandardMaterial::default()
+                .with_albedo_map(t_albedo)
+                .with_detail_map(DetailMap::new(t_detail))
+                .with_clearcoat(0.8, 0.2),
+        ));
+        scene.add_mesh(Mesh::new(
+            CylinderGeometry::uniform(0.3, 1.0, 16),
+            StandardMaterial::glass(0x88ccff, 0.4),
+        ));
+
+        let mut post_cfg = crate::post::PostProcessConfig::new()
+            .with_ssao(crate::post::SsaoConfig::default().with_vbgi(true))
+            .with_contact_shadows(crate::post::ContactShadowConfig::new())
+            .with_taa(crate::post::TaaConfig::new())
+            .with_outline(crate::post::OutlineConfig::gold(2.0));
+        #[cfg(feature = "postfx-extended")]
+        {
+            post_cfg = post_cfg
+                .with_ssr(crate::post::SsrConfig::new())
+                .with_light_shafts(crate::post::LightShaftConfig::new())
+                .with_bokeh(crate::post::BokehConfig::new())
+                .with_smaa(crate::post::SmaaConfig::new());
+        }
+        #[cfg(feature = "compute")]
+        {
+            post_cfg = post_cfg
+                .with_froxel_fog(crate::post::FroxelFogConfig::new())
+                .with_radiance_cascades(crate::post::RadianceCascadesConfig::new());
+        }
+
+        let measure = |parallel: bool| -> (WarmProgress, usize, f64, f64) {
+            let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+            let mut composer =
+                crate::post::EffectComposer::with_config(&gpu.device, 32, 32, 4, post_cfg);
+
+            let t0 = std::time::Instant::now();
+            let scene_prog = renderer.warm_scene_inner(
+                &gpu.device,
+                &gpu.queue,
+                &scene,
+                WarmBudget::unlimited(),
+                parallel,
+            );
+            let scene_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = std::time::Instant::now();
+            let (post_compiled, post_rem) = composer.warm_pipelines_inner(
+                &gpu.device,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                crate::context::DEPTH_FORMAT,
+                4,
+                &post_cfg,
+                usize::MAX,
+                parallel,
+            );
+            let post_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            assert!(scene_prog.complete);
+            assert_eq!(post_rem, 0);
+            assert!(renderer.shadow_pass.is_some());
+            // Re-warming must be a zero-work no-op.
+            let scene_noop = renderer.warm_scene_inner(
+                &gpu.device,
+                &gpu.queue,
+                &scene,
+                WarmBudget::unlimited(),
+                parallel,
+            );
+            assert_eq!(scene_noop.compiled_pipelines, 0);
+            let (post_noop, _) = composer.warm_pipelines_inner(
+                &gpu.device,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                crate::context::DEPTH_FORMAT,
+                4,
+                &post_cfg,
+                usize::MAX,
+                parallel,
+            );
+            assert_eq!(post_noop, 0);
+
+            (scene_prog, post_compiled, scene_ms, post_ms)
+        };
+
+        let (ser_scene, ser_post, ser_scene_ms, ser_post_ms) = measure(false);
+        let (par_scene, par_post, par_scene_ms, par_post_ms) = measure(true);
+
+        assert_eq!(ser_scene.compiled_pipelines, par_scene.compiled_pipelines);
+        assert_eq!(ser_post, par_post);
+        eprintln!(
+            "[warm_cold_start] scene_pipelines={} post_groups={} | serial: scene={:.2}ms post={:.2}ms total={:.2}ms | parallel: scene={:.2}ms post={:.2}ms total={:.2}ms",
+            ser_scene.compiled_pipelines,
+            ser_post,
+            ser_scene_ms,
+            ser_post_ms,
+            ser_scene_ms + ser_post_ms,
+            par_scene_ms,
+            par_post_ms,
+            par_scene_ms + par_post_ms,
         );
     }
 }

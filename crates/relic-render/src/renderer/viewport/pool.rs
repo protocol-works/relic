@@ -609,6 +609,9 @@ impl ViewportPool {
                 .saturating_add(s.compressed_textures);
             total.texture_bytes = total.texture_bytes.saturating_add(s.texture_bytes);
             total.offscreen_views = total.offscreen_views.saturating_add(s.offscreen_views);
+            total.cached_reflections = total
+                .cached_reflections
+                .saturating_add(s.cached_reflections);
             total.cpu.prepare_us = total.cpu.prepare_us.saturating_add(s.cpu.prepare_us);
             total.cpu.cull_us = total.cpu.cull_us.saturating_add(s.cpu.cull_us);
             total.cpu.upload_us = total.cpu.upload_us.saturating_add(s.cpu.upload_us);
