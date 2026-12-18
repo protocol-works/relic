@@ -689,7 +689,7 @@ impl AppState {
                 self.hovered_node = self.tier4.scene.pick(&ray).map(|h| h.tag);
                 self.hovered_swatch = None;
             }
-            SceneKind::Feature(_) => self.feature_hover(self.feature_screen_ray(x, y, width, height)),
+            SceneKind::Feature(_) => self.feature_hover_at(x, y, width, height),
         }
     }
 
@@ -744,7 +744,7 @@ impl AppState {
                 self.refresh_cpu_render_stats();
                 1
             }
-            SceneKind::Feature(_) => self.feature_click(self.feature_screen_ray(x, y, width, height)),
+            SceneKind::Feature(_) => self.feature_click_at(x, y, width, height),
         }
     }
 

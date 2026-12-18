@@ -406,16 +406,20 @@ impl AppState {
         self.camera(aspect).screen_ray(x, y, width, height)
     }
 
-    /// Tells the active feature scene that the pointer is along `ray`.
-    pub(crate) fn feature_hover(&mut self, ray: relic::core::Ray) {
+    /// Tells the active feature scene that the pointer is at `(x, y)` in a `width × height`
+    /// viewport.
+    pub(crate) fn feature_hover_at(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        let ray = self.feature_screen_ray(x, y, width, height);
         self.clear_hover();
         if let SceneKind::Feature(id) = self.scene {
             self.features.get_mut(id).hover(Some(&ray));
         }
     }
 
-    /// Offers a click along `ray` to the active feature scene. Returns `1` if it was used.
-    pub(crate) fn feature_click(&mut self, ray: relic::core::Ray) -> usize {
+    /// Offers a click at `(x, y)` in a `width × height` viewport to the active feature scene.
+    /// Returns `1` if it was used.
+    pub(crate) fn feature_click_at(&mut self, x: f32, y: f32, width: f32, height: f32) -> usize {
+        let ray = self.feature_screen_ray(x, y, width, height);
         match self.scene {
             SceneKind::Feature(id) => usize::from(self.features.get_mut(id).click(&ray)),
             _ => 0,
