@@ -15,6 +15,7 @@ mod geometry;
 mod gltf_export;
 mod instancing;
 mod light_shafts;
+mod neon_crt;
 mod pbr_papers;
 mod primitives;
 mod reflections;
@@ -40,6 +41,7 @@ pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
+pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
 pub use reflections::Reflections;
@@ -137,6 +139,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VbgiAtmosphere::INFO,
         build: || Box::new(VbgiAtmosphere::new()),
+    },
+    FeatureEntry {
+        info: NeonCrt::INFO,
+        build: || Box::new(NeonCrt::new()),
     },
 ];
 
@@ -519,6 +525,24 @@ pub struct FeatureFroxelFog {
     pub color: [f32; 3],
 }
 
+/// Opt-in cinematic display post-processing settings a feature scene asks its host to apply (see
+/// [`FeatureScene::cinematic`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureCinematic {
+    /// Radial RGB chromatic aberration offset in UV units at the screen edge (`0.0..=0.05`).
+    pub chromatic_aberration: f32,
+    /// Horizontal CRT scanline modulation depth in `0.0..=1.0`.
+    pub scanline_intensity: f32,
+    /// Scanline frequency multiplier relative to viewport pixel rows (`0.1..=4.0`).
+    pub scanline_density: f32,
+    /// RGB aperture-grille phosphor triad modulation in `0.0..=1.0`.
+    pub phosphor_grid: f32,
+    /// Subtle CRT barrel glass curvature in `0.0..=0.5`.
+    pub crt_curvature: f32,
+    /// Camera / velocity motion blur shutter strength in `0.0..=2.0`.
+    pub motion_blur: f32,
+}
+
 /// An anti-aliasing mode a scene asks its host for (see [`FeatureScene::anti_aliasing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AntiAliasing {
@@ -666,6 +690,11 @@ pub trait FeatureScene {
 
     /// Froxel volumetric fog parameters the host should apply right now, if any.
     fn froxel_fog(&self) -> Option<FeatureFroxelFog> {
+        None
+    }
+
+    /// Cinematic display post-processing parameters the host should apply right now, if any.
+    fn cinematic(&self) -> Option<FeatureCinematic> {
         None
     }
 
