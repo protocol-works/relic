@@ -583,8 +583,17 @@ mod tests {
 
     use super::*;
     use crate::feature_panel::control_key;
+    use crate::hud::HudPanel;
     use crate::scene_menu::menu_key;
     use crate::{on_key, view};
+
+    fn pick_scene(rt: &mut Runtime<AppState>, scene: SceneKind) {
+        if rt.state.panel != HudPanel::Scenes {
+            click(rt, "btn-scenes");
+        }
+        click(rt, crate::scene_menu::scene_category(scene).filter_key());
+        click(rt, &menu_key(scene));
+    }
 
     fn open(name: &str) -> (Runtime<AppState>, FeatureId) {
         let env = Env {
@@ -595,7 +604,7 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
         let id = FeatureId::parse(name).unwrap_or_else(|| panic!("{name} is not registered"));
-        click(&mut rt, &menu_key(SceneKind::Feature(id)));
+        pick_scene(&mut rt, SceneKind::Feature(id));
         settle(&mut rt);
         (rt, id)
     }

@@ -59,12 +59,23 @@ fn ray_direction_from_uv(uv: vec2<f32>) -> vec3<f32> {
 "#;
 
 pub(super) const CLOUDS_MARCH_WGSL: &str = r#"
-// Uncorrelated 2D hash + golden-ratio temporal offset for jitter without diagonal Moire waves.
-fn ray_jitter(p: vec2<f32>, frame: f32) -> f32 {
-    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+// Stratified 4x4 Bayer blue-noise dither + deterministic per-subpixel micro-offset:
+// - Zero linear screen-space wavevector (zero Moire contour rings against spherical `t_start(uv)`).
+// - Every 2x2 quarter-res bilinear tap averages 4 maximally opposite ray phases (`~0.5 +/- 0.015`),
+//   eliminating white-noise clumps or stippled dots even on Frame 0.
+// -Temporally invariant per `half_px` (`bayer_off` in 0..3) so stationary skies converge to zero
+//   15 Hz pumping across consecutive frames.
+fn ray_jitter(q_px: vec2<i32>, bayer_off: vec2<i32>) -> f32 {
+    let x = u32(q_px.x) & 3u;
+    let y = u32(q_px.y) & 3u;
+    let b0 = (((x ^ y) & 1u) << 1u) | (y & 1u);
+    let b1 = ((((x >> 1u) ^ (y >> 1u)) & 1u) << 1u) | ((y >> 1u) & 1u);
+    let bayer16 = (f32((b0 << 2u) | b1) + 0.5) * (1.0 / 16.0);
+    let sub_slot = f32(((u32(bayer_off.x) ^ u32(bayer_off.y)) << 1u) | u32(bayer_off.y)) * 0.25;
+    var p3 = fract(vec3<f32>(f32(q_px.x * 2 + bayer_off.x), f32(q_px.y * 2 + bayer_off.y), f32(q_px.x)) * 0.1031);
     p3 = p3 + vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
-    let base = fract((p3.x + p3.y) * p3.z);
-    return fract(base + 0.61803398875 * (frame % 64.0));
+    let micro = (fract((p3.x + p3.y) * p3.z) - 0.5) * (1.0 / 16.0);
+    return fract(bayer16 + sub_slot + micro);
 }
 
 // Fast 3D hash without trig or division.
@@ -110,8 +121,8 @@ fn remap(val: f32, lo0: f32, hi0: f32, lo1: f32, hi1: f32) -> f32 {
     return mix(lo1, hi1, t);
 }
 
-// Isotropic 3D cumulus billow density with Nyquist-safe detail attenuation (`detail_weight`).
-fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, detail_weight: f32) -> f32 {
+// Isotropic 3D cumulus billow density with Nyquist-bandlimited ridges and C1-continuous detail fade.
+fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, step_len: f32) -> f32 {
     // Classic cumulus profile: crisp flat base, full mid-body, softly rounded dome top.
     let height_grad = smoothstep(0.0, 0.14, h) * smoothstep(1.0, 0.56, h);
     if height_grad <= 0.001 {
@@ -128,7 +139,6 @@ fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, detail_weight: f32)
     // Gentle advection + bounded direction-only shear so fast winds never stretch clouds.
     let advect = vec3<f32>(wind_xz.x, 0.0, wind_xz.y) * (time * 3.5);
     let shear = vec3<f32>(wind_dir.x, 0.0, wind_dir.y) * (h * 120.0);
-    // Isotropic horizontal scale with slight vertical aspect for natural puffy cumulus domes.
     let p_base = (pos + advect + shear) * vec3<f32>(0.00040, 0.00052, 0.00040);
 
     let n0 = value_noise_3d(p_base);
@@ -144,11 +154,13 @@ fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, detail_weight: f32)
         return 0.0;
     }
 
-    // Rotated 2nd octave for rounded cauliflower cumulus billows.
+    // Rotated 2nd octave for rounded cauliflower cumulus billows, Nyquist-bandlimited when
+    // low-elevation ray steps exceed the folded ~220 m ridge width (preventing wispy stippling).
     let p1 = rotate_octave(p_base) * 2.05 + vec3<f32>(17.1, 31.7, 11.3);
     let n1 = value_noise_3d(p1);
     let puff = 1.0 - abs(n1 * 2.0 - 1.0);
-    let billow = puff * puff;
+    let billow_fold = smoothstep(540.0, 180.0, step_len);
+    let billow = mix(n1, 0.30 * n1 + 0.70 * puff * puff, billow_fold);
     let macro_shape = (n0 * 0.64 + billow * 0.36) * height_grad;
 
     // Smooth density ramp prevents discrete raymarch shell contour rings on cloud undersides.
@@ -157,12 +169,15 @@ fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, detail_weight: f32)
         return 0.0;
     }
 
-    // Nyquist-safe 3rd-octave detail erosion: smoothly fades when ray step exceeds detail wavelength.
-    if detail_weight > 0.02 {
+    // Nyquist-safe 3rd-octave detail erosion blended toward identity (`mix(d, eroded, w)`) so
+    // `detail_weight -> 0` never introduces a `smoothstep(0, 1, d) != d` horizontal sky seam.
+    let detail_weight = smoothstep(380.0, 120.0, step_len);
+    if detail_weight > 0.001 {
         let p_detail = rotate_octave(p1) * 1.95 + vec3<f32>(0.0, time * 0.06, 23.4);
         let detail_n = value_noise_3d(p_detail);
-        let erode = (1.0 - detail_n) * mix(0.22, 0.34, 1.0 - h) * detail_weight;
-        d = smoothstep(erode * (1.0 - d * 0.5), 1.0, d);
+        let erode = (1.0 - detail_n) * mix(0.22, 0.34, 1.0 - h);
+        let eroded = smoothstep(erode * (1.0 - d * 0.5), 1.0, d);
+        d = mix(d, eroded, detail_weight);
     }
 
     return d * density_scale * 0.00145;
@@ -200,13 +215,14 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
     let h_max = max(vec2<i32>(u.half_viewport.xy) - vec2<i32>(1), vec2<i32>(0));
     let half_px = clamp(q_px * 2 + bayer_off, vec2<i32>(0), h_max);
 
-    // Depth early-out across the 2x2 full-res footprint under this half-res texel.
-    let full_base = half_px * 2;
-    let d00 = load_depth(clamp_full_px(full_base + vec2<i32>(0, 0)));
-    let d10 = load_depth(clamp_full_px(full_base + vec2<i32>(1, 0)));
-    let d01 = load_depth(clamp_full_px(full_base + vec2<i32>(0, 1)));
-    let d11 = load_depth(clamp_full_px(full_base + vec2<i32>(1, 1)));
-    if max(max(d00, d10), max(d01, d11)) < 0.9999 {
+    // Depth early-out across the 4x4 full-res footprint covered by this quarter-res texel so
+    // silhouette-straddling quarter texels still trace valid clouds (preventing clear-sky halos).
+    let q_full = q_px * 4;
+    let c00 = load_depth(clamp_full_px(q_full));
+    let c30 = load_depth(clamp_full_px(q_full + vec2<i32>(3, 0)));
+    let c03 = load_depth(clamp_full_px(q_full + vec2<i32>(0, 3)));
+    let c33 = load_depth(clamp_full_px(q_full + vec2<i32>(3, 3)));
+    if max(max(c00, c30), max(c03, c33)) < 0.9999 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
@@ -241,18 +257,19 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
         t_end = select(hit_out.y, hit_in.x, hit_in.x > 0.0);
     }
 
-    let max_dist = 32000.0;
+    let max_dist = 30000.0;
+    let max_span = 18000.0;
     t_start = min(t_start, max_dist);
-    // Keep per-ray march span bounded so step_len stays fine (< 280 m) with zero slice gaps.
-    t_end = min(t_end, min(max_dist, t_start + 10000.0));
+    let raw_end = min(t_end, max_dist);
+    let capped_span = raw_end > t_start + max_span;
+    t_end = min(raw_end, t_start + max_span);
     if t_end <= t_start + 1.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    let steps = clamp(i32(u.temporal.z + 0.5), 24, 32);
+    let steps = clamp(i32(u.temporal.z + 0.5), 16, 48);
     let step_len = (t_end - t_start) / f32(steps);
-    let detail_weight = smoothstep(320.0, 110.0, step_len);
-    let jitter = ray_jitter(vec2<f32>(q_px), u.temporal.x);
+    let jitter = ray_jitter(q_px, bayer_off);
 
     let sun_dir = normalize(u.sun_dir_silver.xyz);
     let silver = u.sun_dir_silver.w;
@@ -280,7 +297,8 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
         // Parabolic spherical-shell altitude approximation (exact to <0.05% within 36 km, zero sqrt).
         let alt = pos.y + dot(pos.xz, pos.xz) * inv_2r;
         let h = clamp((alt - alt_bot) * inv_thick, 0.0, 1.0);
-        let sigma_t = sample_cloud_density(pos, h, false, detail_weight);
+        let span_fade = select(1.0, smoothstep(t_end, t_start + max_span * 0.70, t), capped_span);
+        let sigma_t = sample_cloud_density(pos, h, false, step_len) * span_fade;
 
         if sigma_t > 1e-6 {
             // 2-step sun shadow march with exponentially increasing strides.
@@ -338,6 +356,23 @@ fn fs_clouds_reproject(in: FsOut) -> @location(0) vec4<f32> {
     let local_off = vec2<i32>(i32(u32(half_px.x) & 1u), i32(u32(half_px.y) & 1u));
     let is_active_pixel = (local_off.x == bayer_off.x) && (local_off.y == bayer_off.y);
 
+    // Align 4-tap bilinear `(1, 2, 1) x (1, 2, 1) / 16` Gaussian tent lookups into `quarter_tex`
+    // with the exact Bayer sub-pixel traced this frame (eliminating 4-frame sub-texel wobble and
+    // cancelling 4x4 Bayer raymarch dither in 4 hardware-filtered taps, while reusing those taps
+    // directly for the variance-guided history clamp).
+    let q_texel = u.quarter_viewport.zw;
+    let q_uv = clamp(
+        uv - (vec2<f32>(bayer_off) - vec2<f32>(0.5)) * (0.5 * q_texel),
+        q_texel * 0.5,
+        vec2<f32>(1.0) - q_texel * 0.5,
+    );
+    let d_off = q_texel * 0.5;
+    let b1 = textureSampleLevel(quarter_tex, lin_sampler, q_uv + vec2<f32>(-d_off.x, -d_off.y), 0.0);
+    let b2 = textureSampleLevel(quarter_tex, lin_sampler, q_uv + vec2<f32>( d_off.x, -d_off.y), 0.0);
+    let b3 = textureSampleLevel(quarter_tex, lin_sampler, q_uv + vec2<f32>(-d_off.x,  d_off.y), 0.0);
+    let b4 = textureSampleLevel(quarter_tex, lin_sampler, q_uv + vec2<f32>( d_off.x,  d_off.y), 0.0);
+    let filtered_curr = (b1 + b2 + b3 + b4) * 0.25;
+
     var prev_valid = false;
     var prev_cloud = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if history_valid {
@@ -355,25 +390,35 @@ fn fs_clouds_reproject(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     if !prev_valid {
-        // First frame, camera cut, or newly exposed sky border: crisp bilinear upsample.
-        return textureSampleLevel(quarter_tex, lin_sampler, uv, 0.0);
+        // First frame, camera cut, or newly exposed sky border: smooth 3x3 Gaussian tent upsample.
+        return filtered_curr;
     }
 
-    // 5-tap cross neighborhood AABB from the current frame's traced buffer clamps reprojected
-    // history so fast-drifting clouds never leave horizontal ghost/smear trails.
-    let s_l = textureLoad(quarter_tex, clamp(q_px + vec2<i32>(-1,  0), vec2<i32>(0), q_max), 0);
-    let s_r = textureLoad(quarter_tex, clamp(q_px + vec2<i32>( 1,  0), vec2<i32>(0), q_max), 0);
-    let s_d = textureLoad(quarter_tex, clamp(q_px + vec2<i32>( 0, -1), vec2<i32>(0), q_max), 0);
-    let s_u = textureLoad(quarter_tex, clamp(q_px + vec2<i32>( 0,  1), vec2<i32>(0), q_max), 0);
-    let n_min = min(fresh, min(min(s_l, s_r), min(s_d, s_u)));
-    let n_max = max(fresh, max(max(s_l, s_r), max(s_d, s_u)));
+    // Variance-guided neighborhood clamp (`mean +/- 1.65 * stddev`) computed directly from the 5
+    // current-frame samples (`b1..b4` + `fresh`) prevents wind-drift ghost trails while absorbing
+    // step variance so stationary clouds never pump or boil.
+    let m1 = (b1 + b2 + b3 + b4 + fresh) * 0.2;
+    let m2 = (b1 * b1 + b2 * b2 + b3 * b3 + b4 * b4 + fresh * fresh) * 0.2;
+    let stddev = sqrt(max(m2 - m1 * m1, vec4<f32>(0.0)));
+    let extent = max(stddev * 1.65, vec4<f32>(0.014, 0.014, 0.014, 0.018));
+    let lo = vec4<f32>(
+        max(m1.rgb - extent.rgb, vec3<f32>(0.0)),
+        clamp(m1.a - extent.a, 0.0, 1.0),
+    );
+    let hi = vec4<f32>(
+        max(m1.rgb + extent.rgb, vec3<f32>(0.0)),
+        clamp(m1.a + extent.a, 0.0, 1.0),
+    );
 
-    let clamped_prev = clamp(prev_cloud, n_min, n_max);
+    let clamped_prev = clamp(prev_cloud, lo, hi);
     if is_active_pixel {
-        return mix(clamped_prev, fresh, 0.80);
+        let active_sample = mix(fresh, filtered_curr, 0.45);
+        return mix(clamped_prev, active_sample, 0.22);
     }
-    let current_bi = textureSampleLevel(quarter_tex, lin_sampler, uv, 0.0);
-    return mix(clamped_prev, current_bi, 0.14);
+    // Inactive Bayer sub-pixels retain their own converged `clamped_prev` (still variance-clamped
+    // against `[lo, hi]` every frame so wind drift never ghosts) instead of decaying toward
+    // neighbor-averaged `filtered_curr` in a 15 Hz sawtooth cycle.
+    return clamped_prev;
 }
 "#;
 
@@ -392,7 +437,12 @@ fn fs_clouds_composite(in: FsOut) -> @location(0) vec4<f32> {
         return scene_col;
     }
     let uv = (vec2<f32>(pix) + vec2<f32>(0.5)) * u.viewport.zw;
-    let cloud = textureSampleLevel(cloud_tex, lin_sampler, uv, 0.0);
+    // Lightweight 2-tap rotated bilinear post-temporal filter smooths half-res Bayer phase with
+    // minimal bandwidth while keeping `clouds` < 1.0 ms at 2560x1440.
+    let h_off = vec2<f32>(0.35, -0.35) * u.half_viewport.zw;
+    let c0 = textureSampleLevel(cloud_tex, lin_sampler, uv - h_off, 0.0);
+    let c1 = textureSampleLevel(cloud_tex, lin_sampler, uv + h_off, 0.0);
+    let cloud = (c0 + c1) * 0.5;
     let out_rgb = scene_col.rgb * cloud.a + cloud.rgb;
     return vec4<f32>(out_rgb, scene_col.a);
 }

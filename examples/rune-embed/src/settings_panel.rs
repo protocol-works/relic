@@ -6,7 +6,7 @@
 use relic_example_scenes::format_particle_count;
 use relic_rune::prelude::*;
 
-use super::hud::{HudLayout, HudPanel};
+use super::hud::{HudLayout, HudPanel, occlude_3d_scrollable};
 use super::quality::{
     AntiAliasing, EXPOSURE_MAX, EXPOSURE_MIN, PARTICLE_CAPS, QualityMode, QualityPreset,
     QualitySettings, RENDER_SCALES, SsaoResolution,
@@ -558,7 +558,7 @@ pub(crate) fn build_settings_card(s: &AppState, layout: HudLayout) -> El {
         .fill(ui_color(0x0a0c10, 0.88))
         .border(1.0, ui_color(0xffe8af, 0.18))
         .box_shadow(glass_shadow())
-        .child(header)
+        .child(occlude_3d(header))
         .child(divider())
         .child(body);
 
@@ -566,5 +566,5 @@ pub(crate) fn build_settings_card(s: &AppState, layout: HudLayout) -> El {
         card = card.h_full().min_h(0.0);
     }
 
-    occlude_3d(card)
+    occlude_3d_scrollable(card)
 }

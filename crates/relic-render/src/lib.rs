@@ -53,6 +53,8 @@
 #![warn(clippy::expect_used, clippy::panic)]
 
 mod area_light;
+#[cfg(feature = "audio-reactive")]
+pub mod audio_spectrum;
 pub mod blit;
 #[cfg(feature = "compute")]
 pub mod compute;
@@ -80,6 +82,8 @@ pub mod skinned;
 pub mod splat;
 pub mod sprite;
 pub mod target;
+#[cfg(feature = "terrain-clipmaps")]
+pub mod terrain;
 pub mod texture;
 pub mod timing;
 mod upload;
@@ -92,6 +96,8 @@ pub mod wide_lines;
 #[cfg(feature = "xr")]
 pub mod xr;
 
+#[cfg(feature = "audio-reactive")]
+pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
 pub use compute::{
@@ -103,8 +109,9 @@ pub use compute::{
 pub use context::supports_compute;
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
-    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SceneUniforms, TargetFormats,
-    supported_hdr_compact_features, supports_hdr_compact,
+    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SHADER_F16_FEATURES, SceneUniforms,
+    TargetFormats, supported_hdr_compact_features, supported_shader_f16_features,
+    supports_hdr_compact, supports_shader_f16,
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
@@ -142,6 +149,12 @@ pub use post::{
 };
 #[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
+#[cfg(feature = "terrain-clipmaps")]
+pub use relic_core::{
+    HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
+    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
+    TerrainPalette,
+};
 pub use renderer::{
     CpuFrameTimings, EmbeddedViewport, RenderStats, Renderer, SceneRenderer, TextureBudget,
     ViewportPool, WarmBudget, WarmProgress,
@@ -167,6 +180,8 @@ pub use splat::{
 };
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
+#[cfg(feature = "terrain-clipmaps")]
+pub use terrain::{TerrainPass, TerrainUniforms};
 pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, LightmapBinding,
     LightmapParams, MaterialBindGroup, MipGenerator, TEXTURE_COMPRESSION_FEATURES,

@@ -140,7 +140,7 @@ fn bilateral_upsample_ao(uv: vec2<f32>, d_full: f32) -> f32 {
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(f));
     let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
-    let inv_sigma = u.mode.w;
+    let inv_sigma = min(u.mode.w, 1.0 / max(0.025 * abs(z_full), 1e-4));
 
     var sum_ao = 0.0;
     var sum_w = 0.0;
@@ -199,7 +199,7 @@ fn bilateral_upsample_vbgi(uv: vec2<f32>, d_full: f32) -> vec4<f32> {
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(f));
     let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
-    let inv_sigma = u.mode.w;
+    let inv_sigma = min(u.mode.w, 1.0 / max(0.025 * abs(z_full), 1e-4));
 
     let p00 = clamp(base, vec2<i32>(0), max_ao);
     let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);

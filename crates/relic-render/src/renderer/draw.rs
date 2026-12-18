@@ -44,6 +44,44 @@ impl Renderer {
         self.depth_prepass
     }
 
+    /// Whether a GPU Geometry Clipmaps [`crate::TerrainPass`] has been lazily allocated on this
+    /// renderer (remains `false` with zero VRAM / zero pipelines while no terrain is active).
+    #[cfg(feature = "terrain-clipmaps")]
+    #[inline]
+    pub fn has_terrain_pass(&self) -> bool {
+        self.terrain.is_some()
+    }
+
+    #[cfg(feature = "terrain-clipmaps")]
+    pub(super) fn prepare_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &relic_core::Camera,
+        lighting: &crate::mesh::SceneLighting,
+    ) {
+        if let Some(terrain_cfg) = scene.terrain.as_ref().filter(|t| t.active()) {
+            let shadow_info = crate::terrain::TerrainShadowInfo::from_lighting(lighting);
+            let pass = self
+                .terrain
+                .get_or_insert_with(|| crate::terrain::TerrainPass::new(device, self.formats));
+            pass.prepare(
+                device,
+                queue,
+                scene,
+                terrain_cfg,
+                camera,
+                self.formats,
+                &self.shadow_atlas,
+                shadow_info,
+                self.hdr_output,
+            );
+        } else if let Some(pass) = &mut self.terrain {
+            pass.clear_frame();
+        }
+    }
+
     /// Records the camera opaque depth pre-pass onto `encoder` when enabled and `target` owns a
     /// depth attachment and at least one solid opaque draw is queued, returning `true` when the
     /// depth buffer was initialized by the pre-pass.
@@ -388,6 +426,10 @@ impl Renderer {
         #[cfg(feature = "wide-lines")]
         self.wide_lines.draw_opaque(pass);
         self.offscreen.draw_mirrors(pass);
+        #[cfg(feature = "terrain-clipmaps")]
+        if let Some(terrain) = &self.terrain {
+            terrain.draw(pass);
+        }
         match self.backdrop {
             ActiveBackdrop::None => {}
             ActiveBackdrop::Cubemap => {

@@ -9,6 +9,7 @@ use relic_example_scenes::{Control, ControlInput, ControlKind, FeatureDeck, Feat
 use relic_rune::prelude::*;
 use rune::{FileDialogOptions, TextEdit, Tx, edit_access, text_input};
 
+use super::hud::{HudLayout, occlude_3d_scrollable};
 use super::{
     AppState, font_style, glass_shadow, occlude_3d, postfx_toggle_row, seg_pill, slider_widget,
     stat_chip, ui_color,
@@ -242,8 +243,12 @@ fn control_widget(s: &AppState, id: FeatureId, control: &Control) -> El {
         ),
         ControlKind::Choice { options, selected } => {
             let mut group = col().w_full().gap(3.0).child(control_label(control.label));
-            // Up to four options share one row; longer lists wrap.
-            let columns = if options.len() <= 4 {
+            // Up to four short options share one row; longer labels wrap to two or three columns so
+            // pill text never collides across neighboring segments.
+            let max_opt_len = options.iter().map(|opt| opt.len()).max().unwrap_or(0);
+            let columns = if max_opt_len >= 12 || (options.len() == 4 && max_opt_len >= 9) {
+                2
+            } else if options.len() <= 4 {
                 options.len().max(1)
             } else {
                 CHOICE_COLUMNS
@@ -280,7 +285,10 @@ fn control_widget(s: &AppState, id: FeatureId, control: &Control) -> El {
 }
 
 /// Floating obsidian-glass panel for feature scene `id`.
-pub(crate) fn build_feature_card(s: &AppState, id: FeatureId) -> El {
+///
+/// On wide desktop viewports, the card is height-bounded (`max_h_full`) and scrolls internally so
+/// tall control lists (such as `audio-pulse` or `stereo-xr`) never push the bottom dock off-screen.
+pub(crate) fn build_feature_card(s: &AppState, id: FeatureId, layout: HudLayout) -> El {
     let info = id.info();
     let scene = s.features.get(id);
     let subtle_border = ui_color(0xffffff, 0.10);
@@ -311,12 +319,24 @@ pub(crate) fn build_feature_card(s: &AppState, id: FeatureId) -> El {
 
     let readouts = scene.readouts();
     if !readouts.is_empty() {
-        let mut chips = row().w_full().gap(5.0);
-        for readout in readouts {
-            let key = format!("feature-readout-{}", readout.label.to_ascii_lowercase());
-            chips = chips.child(stat_chip(&key, readout.label, readout.value));
+        let max_len = readouts.iter().map(|r| r.value.len()).max().unwrap_or(0);
+        let cols = if max_len > 16 {
+            1
+        } else if max_len > 10 {
+            2
+        } else {
+            3
+        };
+        let mut grid = col().w_full().gap(5.0);
+        for chunk in readouts.chunks(cols) {
+            let mut chips = row().w_full().gap(5.0);
+            for readout in chunk {
+                let key = format!("feature-readout-{}", readout.label.to_ascii_lowercase());
+                chips = chips.child(stat_chip(&key, readout.label, readout.value.clone()));
+            }
+            grid = grid.child(chips);
         }
-        card = card.child(chips);
+        card = card.child(grid);
     }
 
     let controls = scene.controls();
@@ -336,7 +356,11 @@ pub(crate) fn build_feature_card(s: &AppState, id: FeatureId) -> El {
                 .color(ui_color(0xffe69c, 0.95)),
         );
     }
-    occlude_3d(card)
+    if layout == HudLayout::Wide {
+        occlude_3d_scrollable(card.max_h_full().scroll(rune::ScrollSpec::default()))
+    } else {
+        occlude_3d(card)
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +392,14 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    fn pick_scene(rt: &mut Runtime<AppState>, scene: SceneKind) {
+        if rt.state.panel != super::super::hud::HudPanel::Scenes {
+            click(rt, "btn-scenes");
+        }
+        click(rt, crate::scene_menu::scene_category(scene).filter_key());
+        click(rt, &menu_key(scene));
+    }
+
     fn first_feature() -> FeatureId {
         FeatureId::all().next().expect("a registered feature scene")
     }
@@ -386,6 +418,7 @@ mod tests {
     #[test]
     fn menu_lists_the_whole_catalog_and_opens_feature_scenes_by_click_or_number_key() {
         let mut rt = runtime();
+        click(&mut rt, "btn-scenes");
         for scene in SceneKind::all() {
             assert!(
                 rt.find(&menu_key(scene)).is_some(),
@@ -397,12 +430,12 @@ mod tests {
 
         let id = first_feature();
         let scene = SceneKind::Feature(id);
-        click(&mut rt, &menu_key(scene));
+        pick_scene(&mut rt, scene);
         assert_eq!(rt.state.scene, scene);
         assert!(rt.find("feature-card").is_some());
         assert!(rt.find("feature-summary").is_some());
 
-        click(&mut rt, &menu_key(SceneKind::Materials));
+        pick_scene(&mut rt, SceneKind::Materials);
         assert_eq!(rt.state.scene, SceneKind::Materials);
         assert!(rt.find("feature-card").is_none());
 
@@ -421,7 +454,7 @@ mod tests {
     fn every_declared_control_gets_a_widget_that_drives_its_scene() {
         let mut rt = runtime();
         for id in FeatureId::all() {
-            click(&mut rt, &menu_key(SceneKind::Feature(id)));
+            pick_scene(&mut rt, SceneKind::Feature(id));
             // Let the card finish sliding to its new height before measuring a widget in it.
             // Settled means unmoved for a quarter second, so a slide that starts late still counts.
             let mut card = rt.presented("feature-card");
@@ -437,6 +470,20 @@ mod tests {
             }
             for control in rt.state.features.get(id).controls() {
                 let key = control_key(id, control.id);
+                // Tall feature cards scroll inside the 768p viewport: scroll the target control
+                // into the visible card clip before interacting with it.
+                if let (Some((card_rect, _)), Some((ctrl_rect, _))) =
+                    (rt.presented("feature-card"), rt.presented(&key))
+                {
+                    let overflow = (ctrl_rect[1] + ctrl_rect[3]) - (card_rect[1] + card_rect[3]);
+                    if overflow > 0.0 {
+                        rt.wheel_event(rune::WheelEvent::new(0.0, -(overflow + 32.0)).at(
+                            card_rect[0] + card_rect[2] * 0.5,
+                            card_rect[1] + card_rect[3] * 0.5,
+                        ));
+                        rt.frame(1.0 / 60.0);
+                    }
+                }
                 match control.kind {
                     ControlKind::Slider { min, max, .. } => {
                         let (rect, _) = rt.presented(&key).expect("slider presented");
@@ -520,7 +567,7 @@ mod tests {
     fn the_panel_shows_every_readout_and_its_reset_button_reaches_the_scene() {
         let mut rt = runtime();
         let id = FeatureId::parse("primitives").expect("primitives is registered");
-        click(&mut rt, &menu_key(SceneKind::Feature(id)));
+        pick_scene(&mut rt, SceneKind::Feature(id));
         for readout in rt.state.features.get(id).readouts() {
             let key = format!("feature-readout-{}", readout.label.to_ascii_lowercase());
             assert!(rt.find(&key).is_some(), "readout {key} is not shown");
@@ -538,7 +585,7 @@ mod tests {
     fn the_host_renders_and_steps_the_feature_scene_that_is_shown() {
         let mut rt = runtime();
         let id = FeatureId::parse("primitives").expect("primitives is registered");
-        click(&mut rt, &menu_key(SceneKind::Feature(id)));
+        pick_scene(&mut rt, SceneKind::Feature(id));
         assert!(
             std::ptr::eq(rt.state.active_scene(), rt.state.features.get(id).scene()),
             "the viewport renders another scene"
@@ -565,7 +612,7 @@ mod tests {
     fn a_feature_scene_that_stops_animating_lets_the_viewport_rest() {
         let mut rt = runtime();
         let id = FeatureId::parse("primitives").expect("primitives is registered");
-        click(&mut rt, &menu_key(SceneKind::Feature(id)));
+        pick_scene(&mut rt, SceneKind::Feature(id));
         for _ in 0..600 {
             rt.state.step(1.0 / 60.0);
         }
@@ -597,7 +644,7 @@ mod tests {
 
     fn open(rt: &mut Runtime<AppState>, name: &str) -> FeatureId {
         let id = FeatureId::parse(name).unwrap_or_else(|| panic!("{name} is not registered"));
-        click(rt, &menu_key(SceneKind::Feature(id)));
+        pick_scene(rt, SceneKind::Feature(id));
         id
     }
 

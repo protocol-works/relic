@@ -7,6 +7,7 @@
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
 mod area_lights;
+mod audio_pulse;
 mod baked_light;
 mod batching;
 mod camera_rigs;
@@ -25,6 +26,7 @@ mod splats;
 mod stage;
 mod stereo_xr;
 mod surface_detail;
+mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
 mod wet_reflections;
@@ -37,6 +39,7 @@ use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene, XrStereoViews};
 use crate::perf::CameraPreset;
 
 pub use area_lights::AreaLights;
+pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
@@ -54,6 +57,7 @@ pub use sky_clouds::SkyClouds;
 pub use splats::GaussianSplats;
 pub use stereo_xr::StereoXr;
 pub use surface_detail::SurfaceDetail;
+pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use wet_reflections::WetReflections;
@@ -167,6 +171,14 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SkyClouds::INFO,
         build: || Box::new(SkyClouds::new()),
+    },
+    FeatureEntry {
+        info: AudioPulse::INFO,
+        build: || Box::new(AudioPulse::new()),
+    },
+    FeatureEntry {
+        info: TerrainCdlod::INFO,
+        build: || Box::new(TerrainCdlod::new()),
     },
 ];
 

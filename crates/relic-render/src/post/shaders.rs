@@ -1,14 +1,18 @@
 //! WGSL shaders for [`super::EffectComposer`] (outline mask & overlay, SSAO + bilateral blur,
 //! dual-filter HDR bloom, ACES/AgX/Reinhard tone-mapping composite, and FXAA 3.11).
 
+mod bloom_f16;
 mod composite;
 #[cfg(feature = "compute")]
 mod froxel;
 #[cfg(feature = "compute")]
 mod radiance_cascades;
 mod ssao;
+mod ssao_f16;
 mod vbgi;
+mod vbgi_f16;
 
+pub(super) use bloom_f16::{BLOOM_F16_WGSL, BLOOM_WIDE_PREFILTER_F16_WGSL};
 pub(super) use composite::{CompositeKey, build_composite_wgsl};
 
 #[cfg(feature = "compute")]
@@ -25,10 +29,16 @@ pub(super) use ssao::{
     SSAO_DEPTH_DOWN_BODY_WGSL, SSAO_DEPTH_MIP0_BODY_WGSL, SSAO_DEPTH_MSAA_DECL,
     SSAO_DEPTH_PYR_FORMAT, SSAO_TEMPORAL_BODY_WGSL,
 };
+pub(super) use ssao_f16::{
+    SSAO_BLUR_BODY_F16_WGSL, SSAO_BODY_F16_WGSL, SSAO_TEMPORAL_BODY_F16_WGSL,
+};
 pub(super) use vbgi::{
     VBGI_DEPTH_DOWN_BODY_WGSL, VBGI_GI_FORMAT, VBGI_NORM_FORMAT, VBGI_NORM_HALF_FORMAT,
     VBGI_NORMALS_BODY_WGSL, VBGI_RECEIVER_WGSL, vbgi_blur_wgsl, vbgi_mip1_gi_wgsl,
     vbgi_raymarch_wgsl, vbgi_temporal_wgsl,
+};
+pub(super) use vbgi_f16::{
+    vbgi_blur_f16_wgsl, vbgi_mip1_gi_f16_wgsl, vbgi_raymarch_f16_wgsl, vbgi_temporal_f16_wgsl,
 };
 
 pub(super) const OUTLINE_MASK_INSTANCED_WGSL: &str = r#"
@@ -244,45 +254,54 @@ struct BloomUniforms {
 @group(0) @binding(1) var lin_sampler: sampler;
 @group(0) @binding(2) var src_tex: texture_2d<f32>;
 
-fn soft_threshold(c: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
-    let safe_c = max(c, vec3<f32>(0.0));
-    let br = max(safe_c.r, max(safe_c.g, safe_c.b));
+struct ThresholdParams {
+    th: f32,
+    th_minus_k: f32,
+    two_k: f32,
+    inv_four_k: f32,
+};
+
+fn make_threshold_params(threshold: f32, knee: f32) -> ThresholdParams {
     let k = max(knee, 1e-4);
-    let soft = clamp(br - threshold + k, 0.0, 2.0 * k);
-    let soft_term = (soft * soft) / (4.0 * k);
-    let contrib = max(soft_term, br - threshold) / max(br, 1e-4);
-    return safe_c * max(contrib, 0.0);
+    return ThresholdParams(threshold, threshold - k, 2.0 * k, 0.25 / k);
 }
 
-fn karis_weight(c: vec3<f32>) -> f32 {
-    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return 1.0 / (1.0 + max(luma, 0.0));
+// Evaluates soft-knee thresholding and returns pre-weighted `vec4(g * kw, kw)` where
+// `kw = karis_weight(g)`, folding the per-tap Karis multiplication into one vector FMA.
+fn prefilter_weighted(raw: vec3<f32>, tp: ThresholdParams) -> vec4<f32> {
+    let safe_c = max(raw, vec3<f32>(0.0));
+    let br = max(safe_c.r, max(safe_c.g, safe_c.b));
+    let soft = clamp(br - tp.th_minus_k, 0.0, tp.two_k);
+    let soft_term = (soft * tp.inv_four_k) * soft;
+    let contrib = max(max(soft_term, br - tp.th), 0.0) / max(br, 1e-4);
+    let g = safe_c * contrib;
+    let luma = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let kw = 1.0 / (1.0 + max(luma, 0.0));
+    return vec4<f32>(g * kw, kw);
 }
 
 @fragment
 fn fs_bloom_prefilter(in: FsOut) -> @location(0) vec4<f32> {
     let dt = u.texel_threshold.xy;
     let uv = in.uv;
-    let th = u.texel_threshold.z;
-    let kn = u.texel_threshold.w;
+    let tp = make_threshold_params(u.texel_threshold.z, u.texel_threshold.w);
 
     // Arm Dual-Kawase 5-tap prefilter with Karis firefly weighting:
     // center (4/8) + 4 half-destination-pixel corners (1/8 each).
-    let g0 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb, th, kn);
-    let g1 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb, th, kn);
-    let g2 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb, th, kn);
-    let g3 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb, th, kn);
-    let g4 = soft_threshold(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb, th, kn);
+    let s0 = textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb;
+    let s1 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb;
+    let s2 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb;
+    let s3 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb;
+    let s4 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb;
 
-    let w0 = karis_weight(g0) * 0.5;
-    let w1 = karis_weight(g1) * 0.125;
-    let w2 = karis_weight(g2) * 0.125;
-    let w3 = karis_weight(g3) * 0.125;
-    let w4 = karis_weight(g4) * 0.125;
-    let w_sum = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+    let t0 = prefilter_weighted(s0, tp);
+    let t1 = prefilter_weighted(s1, tp);
+    let t2 = prefilter_weighted(s2, tp);
+    let t3 = prefilter_weighted(s3, tp);
+    let t4 = prefilter_weighted(s4, tp);
 
-    let out_rgb = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / w_sum;
-    return vec4<f32>(max(out_rgb, vec3<f32>(0.0)), 1.0);
+    let acc = t0 * 0.5 + (t1 + t2 + t3 + t4) * 0.125;
+    return vec4<f32>(max(acc.rgb / max(acc.w, 1e-5), vec3<f32>(0.0)), 1.0);
 }
 
 @fragment

@@ -8,7 +8,9 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::area_light::RectAreaLight;
 use crate::atmosphere::AtmosphereConfig;
-use crate::camera::{Camera, Projection, Ray};
+#[cfg(feature = "audio-reactive")]
+use crate::audio_spectrum::AudioSpectrum;
+use crate::camera::{Camera, Ray};
 #[cfg(feature = "volumetric-clouds")]
 use crate::clouds::VolumetricCloudConfig;
 use crate::color::{hex_rgb, srgb_to_linear};
@@ -16,12 +18,14 @@ use crate::environment::EnvironmentConfig;
 use crate::irradiance_volume::IrradianceVolume;
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
-    AmbientLight, BlendMode, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial,
-    SpotLight, StandardMaterial,
+    AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial, SpotLight,
+    StandardMaterial,
 };
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::scene::{NodeId, SceneGraph, Transform};
 use crate::skin::{SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas};
+#[cfg(feature = "terrain-clipmaps")]
+use crate::terrain::TerrainConfig;
 use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
 #[cfg(feature = "foliage-wind")]
@@ -36,6 +40,7 @@ mod instanced;
 mod keyed;
 mod lights;
 mod mesh;
+mod occlusion;
 mod offscreen;
 mod primitives;
 mod query;
@@ -125,6 +130,12 @@ pub struct Scene {
     /// Optional procedural volumetric sky cloud layer (`--features volumetric-clouds`).
     #[cfg(feature = "volumetric-clouds")]
     pub volumetric_clouds: Option<VolumetricCloudConfig>,
+    /// Optional 64-bin audio spectrum and energy bands (`--features audio-reactive`).
+    #[cfg(feature = "audio-reactive")]
+    pub audio_spectrum: Option<AudioSpectrum>,
+    /// Optional GPU Geometry Clipmaps / CDLOD terrain (`--features terrain-clipmaps`).
+    #[cfg(feature = "terrain-clipmaps")]
+    pub terrain: Option<TerrainConfig>,
 }
 
 impl Default for Scene {
@@ -178,6 +189,10 @@ impl Scene {
             wind: WindConfig::default(),
             #[cfg(feature = "volumetric-clouds")]
             volumetric_clouds: None,
+            #[cfg(feature = "audio-reactive")]
+            audio_spectrum: None,
+            #[cfg(feature = "terrain-clipmaps")]
+            terrain: None,
         }
     }
 
@@ -1210,47 +1225,6 @@ impl Scene {
         self.pick(&camera.screen_ray(sx, sy, width, height))
     }
 
-    /// Replaces the set of selected [`NodeId`]s highlighted by post-processing selection outlines,
-    /// preserving insertion order and deduplicating repeated handles.
-    pub fn set_outlined_nodes(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
-        self.outlined_nodes.clear();
-        for node in nodes {
-            self.add_outlined_node(node);
-        }
-    }
-
-    /// Marks `node` for post-processing selection outline rendering (no-op if already present).
-    pub fn add_outlined_node(&mut self, node: NodeId) {
-        if !self.outlined_nodes.contains(&node) {
-            self.outlined_nodes.push(node);
-        }
-    }
-
-    /// Removes `node` from the selection outline list; returns `true` if it was present.
-    pub fn remove_outlined_node(&mut self, node: NodeId) -> bool {
-        if let Some(pos) = self.outlined_nodes.iter().position(|&n| n == node) {
-            self.outlined_nodes.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Clears all nodes from the selection outline list.
-    pub fn clear_outlined_nodes(&mut self) {
-        self.outlined_nodes.clear();
-    }
-
-    /// Ordered slice of [`NodeId`]s currently marked for selection outline rendering.
-    pub fn outlined_nodes(&self) -> &[NodeId] {
-        &self.outlined_nodes
-    }
-
-    /// Returns `true` if `node` is currently marked for selection outline rendering.
-    pub fn is_outlined(&self, node: NodeId) -> bool {
-        self.outlined_nodes.contains(&node)
-    }
-
     /// Projects a 3D `world_point` into a `(width, height)` logical pixel viewport through `camera`,
     /// testing whether an opaque, visible, pickable scene surface occludes the line-of-sight from
     /// `camera.eye` before reaching `world_point`.
@@ -1308,190 +1282,6 @@ impl Scene {
         self.graph.node(node)?;
         let world_point = self.world_matrix(node).transform_point3(local_offset);
         self.project_anchor(camera, world_point, width, height, Some(node))
-    }
-
-    fn is_anchor_occluded(
-        &self,
-        camera: &Camera,
-        world_point: Vec3,
-        ignore_node: Option<NodeId>,
-    ) -> bool {
-        let (ray, max_ray_dist) = match camera.projection {
-            Projection::Perspective { .. } | Projection::AsymmetricPerspective { .. } => {
-                let delta = world_point - camera.eye;
-                let dist = delta.length();
-                if dist <= 1e-4 {
-                    return false;
-                }
-                (
-                    Ray {
-                        origin: camera.eye,
-                        dir: delta / dist,
-                    },
-                    dist,
-                )
-            }
-            Projection::Orthographic { .. } => {
-                let fwd = camera.forward();
-                let depth_along_fwd = (world_point - camera.eye).dot(fwd);
-                if depth_along_fwd <= 1e-4 {
-                    return false;
-                }
-                (
-                    Ray {
-                        origin: world_point - fwd * depth_along_fwd,
-                        dir: fwd,
-                    },
-                    depth_along_fwd,
-                )
-            }
-        };
-
-        let cutoff = max_ray_dist - 1e-4;
-        if cutoff <= 0.0 {
-            return false;
-        }
-
-        let worlds = self.graph.world_matrices_slice();
-        if self.instanced_occludes(&ray, cutoff, ignore_node)
-            || self.batched_occludes(&ray, cutoff, ignore_node)
-        {
-            return true;
-        }
-
-        for entry in &self.meshes {
-            if !entry.pickable
-                || !is_mesh_entry_opaque(entry)
-                || !self.graph.world_visible(entry.node)
-                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, entry.node, ig))
-            {
-                continue;
-            }
-            let world = worlds
-                .get(entry.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let double_sided = entry.is_double_sided();
-            let hit_dist = if entry.has_active_morphs() {
-                raycast_morphed_mesh_entry(entry, world, double_sided, &ray, cutoff)
-                    .map(|(d, ..)| d)
-            } else {
-                raycast_geometry_entry_within(&entry.geometry, world, double_sided, &ray, cutoff)
-                    .map(|(d, ..)| d)
-            };
-            if hit_dist.is_some_and(|d| d >= 0.0 && d < cutoff) {
-                return true;
-            }
-        }
-
-        for lod in &self.lods {
-            if !lod.pickable
-                || lod.material.is_transparent()
-                || lod.material.is_transmissive()
-                || lod.material.wireframe
-                || !lod.material.depth_write
-                || !self.graph.world_visible(lod.node)
-                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, lod.node, ig))
-            {
-                continue;
-            }
-            let world = worlds
-                .get(lod.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let world_pos = world.w_axis.truncate();
-            let Some((_, geometry)) = lod.select_level(ray.origin, world_pos) else {
-                continue;
-            };
-            if raycast_geometry_entry_within(
-                geometry,
-                world,
-                lod.material.double_sided,
-                &ray,
-                cutoff,
-            )
-            .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
-            {
-                return true;
-            }
-        }
-
-        for skinned in &self.skinned_meshes {
-            if !skinned.pickable
-                || skinned.material.is_transparent()
-                || skinned.material.is_transmissive()
-                || skinned.material.wireframe
-                || !skinned.material.depth_write
-                || !self.graph.world_visible(skinned.node)
-                || ignore_node
-                    .is_some_and(|ig| is_node_or_descendant(&self.graph, skinned.node, ig))
-            {
-                continue;
-            }
-            if skinned
-                .raycast_deformed_world(worlds, &ray, skinned.material.double_sided, cutoff, false)
-                .is_some_and(|(d, ..)| d >= 0.0 && d < cutoff)
-            {
-                return true;
-            }
-        }
-
-        for vat in &self.vat_meshes {
-            if !vat.pickable
-                || vat.material.is_transparent()
-                || vat.material.is_transmissive()
-                || vat.material.wireframe
-                || !vat.material.depth_write
-                || !self.graph.world_visible(vat.node)
-                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, vat.node, ig))
-            {
-                continue;
-            }
-            let world = worlds
-                .get(vat.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let local_aabb = vat.local_bounds();
-            if !pierces_local_aabb_within(&ray, &local_aabb, world, cutoff) {
-                continue;
-            }
-            if let Some(deformed) = vat.decoded_control_mesh(&self.textures)
-                && deformed
-                    .raycast_world_with_aabb(&ray, &local_aabb, world, vat.is_double_sided())
-                    .is_some_and(|h| h.distance >= 0.0 && h.distance < cutoff)
-            {
-                return true;
-            }
-        }
-
-        for sprite in &self.sprites {
-            if !sprite.pickable
-                || sprite.blend_mode != BlendMode::Opaque
-                || sprite.color[3] < 1.0
-                || !self.graph.world_visible(sprite.node)
-                || ignore_node.is_some_and(|ig| is_node_or_descendant(&self.graph, sprite.node, ig))
-            {
-                continue;
-            }
-            let world = worlds
-                .get(sprite.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let (scale, _, pos) = world.to_scale_rotation_translation();
-            let radius = 0.5 * sprite.size.abs().max_element() * scale.abs().max_element();
-            if radius <= 0.0 {
-                continue;
-            }
-            let shape = ColliderShape::Sphere {
-                center: pos,
-                radius,
-            };
-            if shape.raycast(&ray).is_some_and(|d| d >= 0.0 && d < cutoff) {
-                return true;
-            }
-        }
-
-        false
     }
 }
 

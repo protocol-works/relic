@@ -59,6 +59,10 @@ water-caustics = ["relic-core/water-caustics", "relic-render/water-caustics"]
 xr = ["relic-core/xr", "relic-render/xr"]
 # Opt-in temporal 1/16th-pixel half-resolution procedural volumetric sky clouds (`VolumetricCloudConfig`).
 volumetric-clouds = ["relic-core/volumetric-clouds", "relic-render/volumetric-clouds"]
+# Opt-in CPU audio spectrum analyzer and GPU shader spectrum texture (`AudioSpectrum`, `GpuAudioSpectrum`).
+audio-reactive = ["relic-core/audio-reactive", "relic-render/audio-reactive"]
+# Opt-in GPU Geometry Clipmaps / CDLOD terrain (`TerrainConfig`, `HeightField`, `TerrainPass`).
+terrain-clipmaps = ["relic-core/terrain-clipmaps", "relic-render/terrain-clipmaps"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

@@ -71,7 +71,7 @@ mod snap;
 mod snap_scenes;
 
 pub use hud::view;
-use hud::{HudLayout, HudPanel, gpu_pass_rows, perf_stat_row};
+use hud::{HudLayout, HudPanel};
 use quality::{DeviceProfile, Quality, QualityPreset, QualitySettings};
 use relic_config::build_relic_config;
 use snap::run_headless_snap;
@@ -275,6 +275,10 @@ pub struct AppState {
     gpu_timings: Option<GpuTimings>,
     quality: Quality,
     panel: HudPanel,
+    scene_filter: scene_menu::SceneFilter,
+    inspector_open: bool,
+    scene_picker_anim: hud::PanelAnim,
+    inspector_anim: hud::PanelAnim,
 }
 
 impl Default for AppState {
@@ -310,6 +314,10 @@ impl Default for AppState {
             gpu_timings: None,
             quality: Quality::default(),
             panel: HudPanel::default(),
+            scene_filter: scene_menu::SceneFilter::default(),
+            inspector_open: true,
+            scene_picker_anim: hud::PanelAnim::settled(false),
+            inspector_anim: hud::PanelAnim::settled(true),
         };
         let cam = s.camera(1408.0 / 768.0);
         s.relic.step(0.0, None, s.time);
@@ -331,6 +339,8 @@ impl AppState {
         self.quality = cfg.quality.quality();
         self.apply_quality_to_scenes();
         self.panel = cfg.panel;
+        self.scene_picker_anim.snap(self.panel == HudPanel::Scenes);
+        self.inspector_anim.snap(self.inspector_open);
         if let Some(lights) = cfg.lights {
             self.lab.set_light_count(lights);
         }
@@ -734,6 +744,9 @@ impl AppState {
             self.turntable(dt * 0.36);
         }
         self.rig.step(dt);
+        self.scene_picker_anim
+            .step(dt, self.panel == HudPanel::Scenes);
+        self.inspector_anim.step(dt, self.inspector_open);
         let cam = self.camera(self.aspect());
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, true, self.time);
@@ -790,6 +803,12 @@ impl AppState {
         }
     }
 
+    pub(crate) fn ui_is_animating(&self) -> bool {
+        self.scene_picker_anim
+            .is_animating(self.panel == HudPanel::Scenes)
+            || self.inspector_anim.is_animating(self.inspector_open)
+    }
+
     fn is_moving(&self) -> bool {
         self.auto_orbit
             || !self.rig.yaw.is_settled(1e-4)
@@ -806,6 +825,7 @@ impl AppState {
             )
             || self.relic.is_animating()
             || matches!(self.scene, SceneKind::Feature(id) if self.features.get(id).is_animating())
+            || self.ui_is_animating()
     }
 }
 
@@ -2430,165 +2450,24 @@ fn build_tier4_arena_card(s: &AppState) -> El {
     )
 }
 
-/// Toggleable obsidian-glass performance overlay (`"perf-overlay-card"`) below `"perf-status-pill"`.
-fn build_perf_overlay_card(s: &AppState) -> El {
-    const SPARK_H: f32 = 20.0;
-    const SPARK_CEIL_MS: f32 = 33.33;
-
-    let snap = s.frame_stats.snapshot(s.render_stats);
-    let rs = snap.render;
-    let subtle_border = ui_color(0xffffff, 0.10);
-
-    let bars: Vec<El> = s
-        .frame_stats
-        .recent_ms()
-        .iter()
-        .enumerate()
-        .map(|(i, &ms)| {
-            let norm = (ms / SPARK_CEIL_MS).clamp(0.0, 1.0);
-            let bar_h = if ms <= 0.0 {
-                2.0
-            } else {
-                (norm * SPARK_H).clamp(2.5, SPARK_H)
-            };
-            let color = if ms <= 0.0 {
-                ui_color(0xffffff, 0.10)
-            } else if ms <= 10.5 {
-                ui_color(0x34d399, 0.92) // emerald (100-120+ FPS)
-            } else if ms <= 18.0 {
-                ui_color(0xffcb52, 0.92) // gold (~60 FPS)
-            } else {
-                ui_color(0xfb7185, 0.95) // coral (>18ms spike)
-            };
-            col()
-                .key(format!("perf-spark-bar-{i}"))
-                .w(3.4)
-                .h(SPARK_H)
-                .child(el().grow(1.0))
-                .child(el().w(3.4).h(bar_h).radius(1.2).fill(color))
-        })
-        .collect();
-
-    debug_assert_eq!(bars.len(), FRAME_HISTORY_LEN);
-
-    occlude_3d(
-        col()
-            .key("perf-overlay-card")
-            .w(292.0)
-            .px(13.0)
-            .py(7.5)
-            .gap(4.0)
-            .radius(14.0)
-            .fill(ui_color(0x090b10, 0.88))
-            .border(1.0, ui_color(0xffcb52, 0.36))
-            .box_shadow(glass_shadow())
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(format!("{:.0} FPS", snap.smoothed_fps))
-                            .key("perf-fps-value")
-                            .font(font_style(12.5, 720.0))
-                            .color(ui_color(0xffe69c, 1.0)),
-                    )
-                    .child(
-                        text(format!(
-                            "avg {:.2} ms · max {:.2} ms",
-                            snap.avg_ms, snap.max_ms
-                        ))
-                        .key("perf-ms-summary")
-                        .font(font_style(9.8, 500.0))
-                        .color(ui_color(0xb0b8c6, 0.94))
-                        .grow(1.0),
-                    )
-                    .child(keycap_pill("F3", true)),
-            )
-            .child(
-                row()
-                    .key("perf-sparkline")
-                    .w_full()
-                    .h(SPARK_H + 6.0)
-                    .px(5.0)
-                    .py(3.0)
-                    .gap(1.0)
-                    .radius(6.0)
-                    .fill(ui_color(0xffffff, 0.04))
-                    .border(1.0, subtle_border)
-                    .children(bars),
-            )
-            .child(el().w_full().h(1.0).fill(subtle_border))
-            .child(
-                col()
-                    .w_full()
-                    .gap(1.2)
-                    .child(perf_stat_row(
-                        "perf-draws",
-                        "Draws",
-                        rs.draw_calls.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-instances",
-                        "Instances",
-                        rs.instances.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-culled",
-                        "Culled Meshes",
-                        rs.culled_meshes.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-lods",
-                        "Active LODs",
-                        rs.active_lods.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-triangles",
-                        "Triangles",
-                        format_compact_u64(rs.triangles),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-lights",
-                        "Lights",
-                        rs.active_lights.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-shadows",
-                        "Shadow Tiles",
-                        rs.shadow_tiles.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-prims",
-                        "Particles / Sprites / Lines",
-                        format!(
-                            "{} / {} / {}",
-                            format_particle_count(rs.particles as usize),
-                            rs.sprites,
-                            rs.lines
-                        ),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-caches",
-                        "Cached Batches / Textures",
-                        format!("{} / {}", rs.cached_batches, rs.cached_textures),
-                    ))
-                    .children(gpu_pass_rows(s)),
-            ),
-    )
-}
-
 /// App-level keyboard shortcuts. Returns whether `ev` was one.
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let fine = ev.mods.shift;
     if let Some(scene) = scene_menu::shortcut_scene(ev, tx.text_focused()) {
         s.set_scene(scene);
+        if s.panel == HudPanel::Scenes {
+            s.panel = HudPanel::Closed;
+        }
         return true;
     }
     if s.feature_key(ev, tx.text_focused()) {
         return true;
     }
     match &ev.key {
+        Key::Tab if !tx.text_focused() => {
+            s.panel = s.panel.toggled(HudPanel::Scenes);
+            true
+        }
         Key::Function(3) => {
             s.show_perf_overlay = !s.show_perf_overlay;
             true
@@ -2653,6 +2532,19 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.tier3.set_show_helpers(next);
             let cam = s.camera(s.aspect());
             s.tier3.sync_overlays(&cam);
+            true
+        }
+        Key::Text(k)
+            if (k == "\\"
+                || (k.eq_ignore_ascii_case("i") && s.scene != SceneKind::Tier3Studio))
+                && s.scene != SceneKind::Sculpture =>
+        {
+            if s.panel == HudPanel::Settings {
+                s.panel = HudPanel::Closed;
+                s.inspector_open = true;
+            } else {
+                s.inspector_open = !s.inspector_open;
+            }
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("i") && s.scene == SceneKind::Tier3Studio => {
@@ -3131,6 +3023,16 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    fn pick_scene(rt: &mut Runtime<AppState>, tab_key: &str) {
+        let name = tab_key.strip_prefix("tab-").unwrap_or(tab_key);
+        let scene = SceneKind::parse(name).unwrap_or_else(|| panic!("unknown scene {tab_key}"));
+        if rt.state.panel != HudPanel::Scenes {
+            click(rt, "btn-scenes");
+        }
+        click(rt, scene_menu::scene_category(scene).filter_key());
+        click(rt, tab_key);
+    }
+
     #[test]
     fn sculpture_3d_click_shatters_24_ingots_shatter_all_rebuilds_and_drag_is_linear() {
         let env = Env {
@@ -3214,7 +3116,7 @@ mod tests {
         let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-materials");
+        pick_scene(&mut rt, "tab-materials");
         assert_eq!(rt.state.scene, SceneKind::Materials);
         assert!(
             rt.find("materials-floating-card").is_some(),
@@ -3323,7 +3225,7 @@ mod tests {
         let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-raycast");
+        pick_scene(&mut rt, "tab-raycast");
         assert_eq!(rt.state.scene, SceneKind::Tier1Lab);
         assert!(
             rt.find("lab-inspector-card").is_some(),
@@ -3487,7 +3389,7 @@ mod tests {
             );
         }
 
-        click(&mut rt, "tab-sculpture");
+        pick_scene(&mut rt, "tab-sculpture");
         assert_eq!(rt.state.scene, SceneKind::Sculpture);
         assert!(rt.find("lab-inspector-card").is_none());
         rt.on_key = Some(on_key);
@@ -3711,7 +3613,7 @@ mod tests {
         let mut rt = Runtime::new(AppState::default(), view, (1408.0, 768.0), env);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-raycast");
+        pick_scene(&mut rt, "tab-raycast");
         assert_eq!(rt.state.scene, SceneKind::Tier1Lab);
 
         let (lrect, _) = rt
@@ -3849,16 +3751,21 @@ mod tests {
             ("tab-batching", Some("feature-card")),
             ("tab-light-shafts", Some("feature-card")),
         ] {
-            click(&mut rt, tab_key);
-            let (menu_rect, _) = rt.presented("scene-menu").expect("scene-menu presented");
+            pick_scene(&mut rt, tab_key);
+            assert!(
+                rt.find("scene-menu").is_none(),
+                "{tab_key}: scene-menu should auto-close after picking a scene"
+            );
             let (brand_rect, _) = rt.presented("brand-pill").expect("brand-pill presented");
+            let (scenes_rect, _) = rt.presented("btn-scenes").expect("btn-scenes presented");
             let (status_rect, _) = rt
                 .presented("perf-status-pill")
                 .expect("perf-status-pill presented");
             assert!(
-                brand_rect[0] + brand_rect[2] <= status_rect[0]
+                brand_rect[0] + brand_rect[2] <= scenes_rect[0]
+                    && scenes_rect[0] + scenes_rect[2] <= status_rect[0]
                     && status_rect[0] + status_rect[2] <= 1408.0,
-                "{tab_key}: top bar pills overlapped or overflowed 1408px: brand={brand_rect:?}, status={status_rect:?}"
+                "{tab_key}: top bar pills overlapped or overflowed 1408px: brand={brand_rect:?}, scenes={scenes_rect:?}, status={status_rect:?}"
             );
 
             let (dock_rect, _) = rt
@@ -3875,24 +3782,12 @@ mod tests {
                 perf_rect[1] >= 0.0 && perf_rect[1] + perf_rect[3] <= 768.0,
                 "{tab_key}: perf-overlay-card clipped outside 768px viewport: {perf_rect:?}"
             );
-            // The scene menu sits between the top bar and the dock, clear of everything on the right.
-            assert!(
-                menu_rect[0] >= 0.0
-                    && menu_rect[1] >= brand_rect[1] + brand_rect[3]
-                    && menu_rect[1] + menu_rect[3] <= dock_rect[1]
-                    && menu_rect[0] + menu_rect[2] <= perf_rect[0],
-                "{tab_key}: scene-menu overlapped the top bar, dock, or perf overlay: menu={menu_rect:?}, brand={brand_rect:?}, dock={dock_rect:?}, perf={perf_rect:?}"
-            );
             if let Some(ck) = card_key {
                 let (card_rect, _) = rt.presented(ck).expect("scene card presented");
                 assert!(
-                    card_rect[1] >= perf_rect[1] + perf_rect[3]
-                        && card_rect[1] + card_rect[3] <= 768.0,
-                    "{tab_key}: {ck} clipped or overlapped perf overlay: perf={perf_rect:?}, card={card_rect:?}"
-                );
-                assert!(
-                    menu_rect[0] + menu_rect[2] <= card_rect[0],
-                    "{tab_key}: scene-menu overlapped {ck}: menu={menu_rect:?}, card={card_rect:?}"
+                    card_rect[1] >= perf_rect[1] + perf_rect[3] - 0.5
+                        && card_rect[1] + card_rect[3] <= dock_rect[1] + 0.5,
+                    "{tab_key}: {ck} clipped or overlapped perf overlay / dock: perf={perf_rect:?}, card={card_rect:?}, dock={dock_rect:?}"
                 );
             }
         }
@@ -3935,13 +3830,13 @@ mod tests {
             ("tab-materials", SceneKind::Materials, 1.05_f32),
             ("tab-raycast", SceneKind::Tier1Lab, 1.05_f32),
         ] {
-            click(&mut rt, tab_key);
+            pick_scene(&mut rt, tab_key);
             assert_eq!(rt.state.scene, expected_scene);
             assert!(rt.state.postfx_enabled);
             assert!((rt.state.postfx_config.exposure - expected_ev).abs() < 1e-6);
         }
 
-        click(&mut rt, "tab-postfx");
+        pick_scene(&mut rt, "tab-postfx");
         assert_eq!(rt.state.scene, SceneKind::Tier2Lab);
         assert!(
             rt.state.postfx_enabled,
@@ -4036,7 +3931,7 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-studio");
+        pick_scene(&mut rt, "tab-studio");
         assert_eq!(rt.state.scene, SceneKind::Tier3Studio);
         // Settle SpringCamera to Tier 3 home preset.
         for _ in 0..35 {
@@ -4147,7 +4042,7 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
 
-        click(&mut rt, "tab-physics");
+        pick_scene(&mut rt, "tab-physics");
         assert_eq!(rt.state.scene, SceneKind::Tier4Arena);
         for _ in 0..30 {
             rt.state.rig.step(0.05);

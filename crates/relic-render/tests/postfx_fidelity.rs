@@ -629,3 +629,94 @@ fn ssr_stochastic_ggx_converges_temporally_and_resets_on_camera_cut() {
         "camera cut must drop SSR history without ghosting red reflection onto empty floor: {cut_red:.1}"
     );
 }
+
+/// Distant tilted flat slopes (`|view_z| ~ 200..400 m`, where the 0.45 m SSAO hemisphere radius
+/// spans ~1 pixel) must never self-occlude or imprint 45-degree diagonal / scanline hatching from
+/// coarse depth-pyramid sub-texel quantization, across both `f32` and opt-in `shader-f16` paths.
+#[test]
+fn ssao_distant_tilted_slope_has_no_diagonal_hatching_or_false_self_occlusion() {
+    let mut contexts = Vec::new();
+    if let Some(g32) = gpu() {
+        contexts.push(("f32", g32));
+    }
+    if let Ok(g16) =
+        GpuContext::headless_with(relic_render::GpuContextOptions::new().with_shader_f16(true))
+    {
+        contexts.push(("f16", g16));
+    }
+    if contexts.is_empty() {
+        return;
+    }
+
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.85));
+    // Large flat hillside tilted across both X and Y at ~260 m view distance.
+    let slope_rot = glam::Quat::from_rotation_y(0.42) * glam::Quat::from_rotation_x(0.95);
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(900.0, 900.0),
+            StandardMaterial::from_hex(0xd8d8d8).with_roughness(1.0),
+        )
+        .with_xyz(0.0, -40.0, -260.0)
+        .with_rotation(slope_rot),
+    );
+    let cam = PerspectiveCamera::new(0.75, W as f32 / H as f32, 0.5, 1200.0)
+        .look_at(Vec3::new(0.0, 35.0, 0.0), Vec3::new(0.0, -40.0, -260.0))
+        .into_camera();
+
+    for (label, ctx) in &contexts {
+        let mut rig = Rig::new(ctx, 1);
+        let ref_frame = rig.render(&scene, &cam, bare());
+        for (ao_label, ssao_cfg) in [
+            ("ssao", SsaoConfig::default().with_intensity(1.4)),
+            (
+                "vbgi",
+                SsaoConfig::default().with_vbgi(true).with_intensity(1.4),
+            ),
+        ] {
+            let ao_frame = rig.render(&scene, &cam, bare().with_ssao(ssao_cfg));
+            let mut ref_sum = 0.0_f32;
+            let mut ao_sum = 0.0_f32;
+            let mut max_hatch = 0.0_f32;
+            let mut count = 0.0_f32;
+
+            for y in (H / 2 - 12)..(H / 2 + 12) {
+                for x in (W / 2 - 12)..(W / 2 + 12) {
+                    let idx = ((y * W + x) * 4) as usize;
+                    let idx_r = ((y * W + x + 1) * 4) as usize;
+                    let idx_d = (((y + 1) * W + x) * 4) as usize;
+
+                    let r_c = f32::from(ref_frame.rgba[idx]);
+                    let a_c = f32::from(ao_frame.rgba[idx]);
+                    let a_r = f32::from(ao_frame.rgba[idx_r]);
+                    let a_d = f32::from(ao_frame.rgba[idx_d]);
+                    let r_r = f32::from(ref_frame.rgba[idx_r]);
+                    let r_d = f32::from(ref_frame.rgba[idx_d]);
+
+                    ref_sum += r_c;
+                    ao_sum += a_c;
+                    // Isolate AO-induced pixel-to-pixel high-frequency checkerboard / hatching.
+                    let ao_lap = (a_c - 0.5 * (a_r + a_d)) - (r_c - 0.5 * (r_r + r_d));
+                    max_hatch = max_hatch.max(ao_lap.abs());
+                    count += 1.0;
+                }
+            }
+
+            let ref_mean = ref_sum / count;
+            let ao_mean = ao_sum / count;
+            assert!(
+                ref_mean > 120.0,
+                "{label}/{ao_label}: tilted slope must fill center viewport (ref_mean={ref_mean:.1})"
+            );
+            assert!(
+                ao_mean >= ref_mean * 0.97,
+                "{label}/{ao_label}: flat distant slope must not falsely self-occlude (ao={ao_mean:.2} vs ref={ref_mean:.2})"
+            );
+            assert!(
+                max_hatch <= 1.5,
+                "{label}/{ao_label}: distant slope must be free of 45-degree diagonal hatching (max_hatch={max_hatch:.2})"
+            );
+        }
+    }
+}

@@ -7,7 +7,7 @@ use relic_core::{
     StandardMaterial, Transform, glam::Vec3,
 };
 use relic_render::{
-    DEFAULT_STAGING_BELT_CHUNK_SIZE, EffectComposer, GpuContext, OffscreenTarget,
+    DEFAULT_STAGING_BELT_CHUNK_SIZE, EffectComposer, EmbeddedViewport, GpuContext, OffscreenTarget,
     PostProcessConfig, Renderer, TargetFormats, ViewportPool,
 };
 
@@ -174,5 +174,52 @@ fn staging_belt_standalone_prepare_and_encode_into_interleaved() {
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll multi-viewport submission");
+    }
+}
+
+#[test]
+fn embedded_viewport_postfx_toggle_on_off_on_finishes_staging_belt() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let formats = TargetFormats::default();
+    let mut viewport = EmbeddedViewport::with_formats(&gpu.device, formats);
+    let modes = [
+        Some(PostProcessConfig::default()),
+        None,
+        None,
+        Some(PostProcessConfig::default()),
+        None,
+    ];
+
+    for (frame, post_cfg) in modes.into_iter().enumerate() {
+        viewport.set_post_processing(post_cfg);
+        let (scene, camera) = build_dynamic_scene(frame as u32);
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("embedded-viewport-postfx-toggle"),
+            });
+        viewport.encode_frame(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &camera,
+            128,
+            72,
+            formats.color,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll embedded viewport submission");
+        let err = pollster::block_on(scope.pop());
+        assert!(
+            err.is_none(),
+            "frame {frame} (postfx={}) triggered validation error: {err:?}",
+            post_cfg.is_some()
+        );
     }
 }

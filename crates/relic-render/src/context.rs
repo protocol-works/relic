@@ -32,6 +32,24 @@ pub fn supports_hdr_compact(device: &wgpu::Device) -> bool {
     device.features().contains(HDR_COMPACT_FEATURES)
 }
 
+/// Optional [`wgpu::Features`] flag enabling WGSL `enable f16;` half-precision arithmetic
+/// (`f16` / `vecN<f16>`) in Relic's ALU- and register-heavy post-processing shaders.
+pub const SHADER_F16_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16;
+
+/// Returns [`SHADER_F16_FEATURES`] if `adapter` supports WGSL `enable f16;`, or
+/// [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_shader_f16_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & SHADER_F16_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`SHADER_F16_FEATURES`] enabled, allowing
+/// `enable f16;` post-processing fast paths.
+#[inline]
+pub fn supports_shader_f16(device: &wgpu::Device) -> bool {
+    device.features().contains(SHADER_F16_FEATURES)
+}
+
 /// Errors raised by `relic-render`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderError {
@@ -90,6 +108,7 @@ pub struct GpuContextOptions {
     texture_compression: bool,
     gpu_timings: bool,
     hdr_compact: bool,
+    shader_f16: bool,
 }
 
 impl GpuContextOptions {
@@ -163,6 +182,26 @@ impl GpuContextOptions {
         self.hdr_compact
     }
 
+    /// Enables half-precision WGSL `enable f16;` shader execution ([`SHADER_F16_FEATURES`]) when
+    /// the adapter offers it, selecting native `f16` fast paths for post-processing passes while
+    /// preserving full `f32` precision for depth, view-Z, and texture coordinates.
+    ///
+    /// Nothing is required of the adapter: one without `SHADER_F16` yields a device without the
+    /// feature and every pass falls back cleanly to its `f32` WGSL variant.
+    #[inline]
+    #[must_use]
+    pub fn with_shader_f16(mut self, shader_f16: bool) -> Self {
+        self.shader_f16 = shader_f16;
+        self
+    }
+
+    /// Whether half-precision WGSL `enable f16;` execution is requested
+    /// ([`Self::with_shader_f16`]).
+    #[inline]
+    pub fn shader_f16(&self) -> bool {
+        self.shader_f16
+    }
+
     /// The optional features these options ask of `adapter`, masked to what it offers.
     fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let mut features = wgpu::Features::empty();
@@ -174,6 +213,9 @@ impl GpuContextOptions {
         }
         if self.hdr_compact {
             features |= supported_hdr_compact_features(adapter);
+        }
+        if self.shader_f16 {
+            features |= supported_shader_f16_features(adapter);
         }
         features
     }
@@ -554,6 +596,7 @@ mod tests {
                 && !none.texture_compression()
                 && !none.gpu_timings()
                 && !none.hdr_compact()
+                && !none.shader_f16()
         );
         let timed = none.with_gpu_timings(true);
         assert!(timed.gpu_timings() && !timed.compute() && !timed.texture_compression());
@@ -562,6 +605,10 @@ mod tests {
         let compact = none.with_hdr_compact(true);
         assert!(compact.hdr_compact() && !compact.compute() && !compact.gpu_timings());
         assert_eq!(compact.with_hdr_compact(false), none);
+
+        let f16_opt = none.with_shader_f16(true);
+        assert!(f16_opt.shader_f16() && !f16_opt.compute() && !f16_opt.hdr_compact());
+        assert_eq!(f16_opt.with_shader_f16(false), none);
 
         let compute = none.with_compute(true);
         assert!(compute.compute() && !compute.texture_compression());

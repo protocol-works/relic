@@ -72,6 +72,12 @@ xr = ["relic-core/xr"]
 # Opt-in temporal 1/16th-pixel half-resolution procedural volumetric sky clouds (`VolumetricCloudConfig`).
 # Default OFF so slim default/WASM builds pay zero code size when unused.
 volumetric-clouds = ["relic-core/volumetric-clouds"]
+# Opt-in GPU audio spectrum texture + summary band uniforms for custom WGSL `ShaderMaterial` passes.
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+audio-reactive = ["relic-core/audio-reactive"]
+# Opt-in GPU Geometry Clipmaps / CDLOD terrain pass (`TerrainPass`, `TerrainConfig`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+terrain-clipmaps = ["relic-core/terrain-clipmaps"]
 
 [dependencies]
 bytemuck.workspace = true

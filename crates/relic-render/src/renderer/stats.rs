@@ -317,6 +317,11 @@ impl Renderer {
         {
             draw_calls = draw_calls.saturating_add(self.wide_lines.opaque_draw_count());
         }
+        #[cfg(feature = "terrain-clipmaps")]
+        if let Some(terrain) = &self.terrain {
+            draw_calls = draw_calls.saturating_add(terrain.draw_count());
+            triangles = triangles.saturating_add(u64::from(terrain.triangle_count()));
+        }
         if self.backdrop.is_active() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add(1);

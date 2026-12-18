@@ -12,11 +12,11 @@ use std::hash::{Hash, Hasher};
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, Frustum, Scene};
 
+use super::Renderer;
 use super::geo_key::GeoKey;
 #[cfg(feature = "skinned")]
 use super::scratch::SkinnedItem;
 use super::scratch::{AssignedCaster, PrepareScratch};
-use super::{Renderer, ShadowBatchDraw};
 #[cfg(feature = "skinned")]
 use crate::mesh::GpuBlendMode;
 use crate::shadow::MAX_SHADOW_MAPS;
@@ -394,30 +394,11 @@ impl Renderer {
                 .assigned_casters
                 .sort_by_key(|c| (c.batch_order, c.inst_idx));
             for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
-                let slot_list = &mut self.shadow_draws[slot];
-                for caster in &scratch.assigned_casters {
-                    let visible_in_slot = !caster.frustum_culled
-                        || caster
-                            .world_aabb
-                            .is_none_or(|b| slot_frustum.intersects_aabb(&b));
-                    if !visible_in_slot {
-                        continue;
-                    }
-                    match slot_list.last_mut() {
-                        Some(last)
-                            if last.key == caster.key
-                                && last.cutout == caster.cutout
-                                && last.range.end == caster.inst_idx =>
-                        {
-                            last.range.end = caster.inst_idx + 1;
-                        }
-                        _ => slot_list.push(ShadowBatchDraw {
-                            key: caster.key,
-                            range: caster.inst_idx..caster.inst_idx + 1,
-                            cutout: caster.cutout,
-                        }),
-                    }
-                }
+                super::cull::append_shadow_draws_simd(
+                    &scratch.assigned_casters,
+                    slot_frustum,
+                    &mut self.shadow_draws[slot],
+                );
             }
 
             #[cfg(feature = "skinned")]

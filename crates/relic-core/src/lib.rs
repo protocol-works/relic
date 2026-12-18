@@ -57,6 +57,8 @@ pub mod animation;
 pub mod area_light;
 pub mod assets;
 pub mod atmosphere;
+#[cfg(feature = "audio-reactive")]
+pub mod audio_spectrum;
 pub mod bake;
 pub mod batched;
 pub mod bvh;
@@ -97,6 +99,8 @@ pub mod shape;
 pub mod skin;
 pub mod splat;
 pub mod sweep;
+#[cfg(feature = "terrain-clipmaps")]
+pub mod terrain;
 pub mod text;
 pub mod texture;
 pub mod view;
@@ -125,6 +129,8 @@ pub use atmosphere::{
     ATMOSPHERE_MIE_PER_TURBIDITY, ATMOSPHERE_MIE_ZENITH_LENGTH, ATMOSPHERE_RADIANCE_SCALE,
     ATMOSPHERE_RAYLEIGH_ZENITH_LENGTH, ATMOSPHERE_TOTAL_RAYLEIGH, AtmosphereConfig,
 };
+#[cfg(feature = "audio-reactive")]
+pub use audio_spectrum::{AUDIO_FFT_SIZE, AUDIO_SPECTRUM_BINS, AudioSpectrum};
 pub use bake::{
     BakeSettings, LightmapBake, LightmapPlacement, LightmapUnwrap, MAX_BAKE_BOUNCES, UnwrapOptions,
     bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, generate_lightmap_uvs,
@@ -209,6 +215,12 @@ pub use splat::{
     SplatTransparencyMode, load_splats_from_path, parse_ply_splats, parse_splat,
 };
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
+#[cfg(feature = "terrain-clipmaps")]
+pub use terrain::{
+    HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
+    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
+    TerrainPalette,
+};
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
     SdfTextGeometry, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions,

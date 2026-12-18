@@ -290,7 +290,10 @@ mod tests {
         let target = OffscreenTarget::new(&gpu.device, 64, 64, TargetFormats::default());
 
         // 1) Close: screen_height ~ 0.6 -> Single tier 0 (1 instance).
-        let d_close = 1.0 / (0.60 * tan_half);
+        // `SphereGeometry::new(1.0, 28)` + `BoxGeometry::cube(1.8)` union AABB is `[-1, 1]^3`,
+        // whose bounding-sphere radius is `sqrt(3)`.
+        let bound_radius = 3.0_f32.sqrt();
+        let d_close = bound_radius / (0.60 * tan_half);
         let cam_close = PerspectiveCamera::new(fov, 1.0, 0.1, 200.0)
             .look_at(Vec3::new(0.0, 0.0, d_close), Vec3::ZERO)
             .into_camera();
@@ -299,7 +302,7 @@ mod tests {
         assert_eq!(renderer.stats().instances, 1);
 
         // 2) Inside cross-fade band: screen_height == 0.25 -> CrossFade (2 complementary instances).
-        let d_fade = 1.0 / (0.25 * tan_half);
+        let d_fade = bound_radius / (0.25 * tan_half);
         let cam_fade = PerspectiveCamera::new(fov, 1.0, 0.1, 200.0)
             .look_at(Vec3::new(0.0, 0.0, d_fade), Vec3::ZERO)
             .into_camera();
