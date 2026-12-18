@@ -6,6 +6,8 @@
 //! [`relic_core::Reflector`]), the opaque scene behind it, and that scene's depth, from which
 //! it takes how deep the water is. Each is optional; see [`WaterInputs`].
 
+#[cfg(feature = "water-ripples")]
+pub(crate) mod ripples;
 mod wgsl;
 #[cfg(feature = "water-caustics")]
 mod wgsl_caustics;
@@ -36,6 +38,9 @@ const FLAG_SCENE: u32 = 1;
 const FLAG_PLANAR: u32 = 2;
 /// The surface reflects, and is lit by, an environment map.
 const FLAG_ENVIRONMENT: u32 = 4;
+/// The surface samples the interactive 2D shallow-water ripple heightfield at `@binding(8)`.
+#[cfg(feature = "water-ripples")]
+const FLAG_RIPPLES_SIM: u32 = 8;
 
 /// Per-surface uniform block (WGSL `Uniforms`).
 #[repr(C)]
@@ -72,6 +77,9 @@ pub(crate) struct WaterInputs {
     pub(crate) environment: bool,
     /// Whether the target takes unbounded radiance (no highlight roll-off).
     pub(crate) hdr_output: bool,
+    /// Whether the interactive 2D shallow-water ripple heightfield is bound and active.
+    #[cfg(feature = "water-ripples")]
+    pub(crate) ripples_sim: bool,
 }
 
 impl WaterUniforms {
@@ -137,6 +145,10 @@ impl WaterUniforms {
         }
         if inputs.environment {
             flags |= FLAG_ENVIRONMENT;
+        }
+        #[cfg(feature = "water-ripples")]
+        if inputs.ripples_sim {
+            flags |= FLAG_RIPPLES_SIM;
         }
 
         let rgb = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
@@ -209,6 +221,9 @@ pub(crate) struct WaterViews {
     pub(crate) ripples: wgpu::TextureView,
     /// Prefiltered environment cube.
     pub(crate) environment: wgpu::TextureView,
+    /// Simulated 2D shallow-water ripple heightfield (`(h_curr, h_prev, slope_x, slope_z)`).
+    #[cfg(feature = "water-ripples")]
+    pub(crate) sim_ripples: wgpu::TextureView,
 }
 
 /// Pipeline that draws water surfaces into a color + depth target.
@@ -275,9 +290,14 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 impl WaterPass {
     /// Compiles the water pipeline for `formats`.
     pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        #[cfg(not(feature = "water-ripples"))]
+        let shader_source: std::borrow::Cow<'_, str> = WATER_WGSL.into();
+        #[cfg(feature = "water-ripples")]
+        let shader_source: std::borrow::Cow<'_, str> =
+            ripples::inject_ripples_wgsl(WATER_WGSL).into();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-water-shader"),
-            source: wgpu::ShaderSource::Wgsl(WATER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
@@ -298,6 +318,8 @@ impl WaterPass {
                     wgpu::TextureSampleType::Float { filterable: true },
                     wgpu::TextureViewDimension::Cube,
                 ),
+                #[cfg(feature = "water-ripples")]
+                sampled_texture_entry(8),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -373,6 +395,8 @@ impl WaterPass {
             scene_depth: self.blank_depth.clone(),
             ripples: ripples.clone(),
             environment: self.blank_cube.clone(),
+            #[cfg(feature = "water-ripples")]
+            sim_ripples: self.blank.clone(),
         }
     }
 
@@ -466,6 +490,8 @@ impl WaterSurfaceGpu {
                 view(5, &views.ripples),
                 sampler(6, ripple_sampler),
                 view(7, &views.environment),
+                #[cfg(feature = "water-ripples")]
+                view(8, &views.sim_ripples),
             ],
         });
         // Replace the set the previous upload did not use.
@@ -614,6 +640,8 @@ mod tests {
                 scene_behind: true,
                 environment: true,
                 hdr_output: true,
+                #[cfg(feature = "water-ripples")]
+                ripples_sim: false,
             },
         );
         assert_eq!(full.sun_flags[3], 7.0);

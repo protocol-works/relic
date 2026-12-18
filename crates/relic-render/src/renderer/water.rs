@@ -25,6 +25,8 @@ use crate::ibl::{IblEnvironment, TransmissionGrabChain};
 use crate::target::OffscreenTarget;
 #[cfg(feature = "water")]
 use crate::texture::GpuTexture2D;
+#[cfg(feature = "water-ripples")]
+use crate::water::ripples::{WaterRippleSim, WaterRippleSimPass};
 #[cfg(feature = "water")]
 use crate::water::{MAX_WATER_REFLECTIONS, WaterInputs, WaterPass, WaterSurfaceGpu, WaterUniforms};
 
@@ -96,6 +98,10 @@ pub(super) struct WaterState {
     depth: Option<SceneDepthCopy>,
     surfaces: HashMap<NodeId, SurfaceSlot>,
     reflections: HashMap<NodeId, ReflectionSlot>,
+    #[cfg(feature = "water-ripples")]
+    ripple_sim_pass: Option<WaterRippleSimPass>,
+    #[cfg(feature = "water-ripples")]
+    ripple_sims: HashMap<NodeId, WaterRippleSim>,
     /// Waters whose mirrored view was drawn this frame, with that view's world → clip matrix.
     reflected: Vec<(NodeId, Mat4)>,
     /// Waters in the view being prepared, with the key of their own ripple map if they have one.
@@ -157,6 +163,8 @@ impl WaterState {
     pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
         self.surfaces.retain(|_, slot| fresh(slot.last_used));
         self.reflections.retain(|_, slot| fresh(slot.last_used));
+        #[cfg(feature = "water-ripples")]
+        self.ripple_sims.retain(|_, sim| fresh(sim.last_used));
         if !fresh(self.last_used)
             && let Some(depth) = &mut self.depth
         {
@@ -169,12 +177,68 @@ impl WaterState {
     pub(super) fn release_views(&mut self) {
         self.surfaces.clear();
         self.reflections.clear();
+        #[cfg(feature = "water-ripples")]
+        self.ripple_sims.clear();
         self.reflected.clear();
         self.draws.clear();
         self.reflecting = None;
         self.captures = false;
         if let Some(depth) = &mut self.depth {
             depth.release_texture();
+        }
+    }
+
+    /// Steps the 2D shallow-water ripple simulation for each visible water surface with
+    /// [`relic_core::WaterSurface::ripples_sim`] enabled. Does zero work and allocates nothing
+    /// when no visible surface enables ripple simulation.
+    #[cfg(feature = "water-ripples")]
+    pub(super) fn step_ripples(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        frame: u64,
+    ) {
+        let mut any_sim = false;
+        for (node, _) in &self.draws {
+            let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
+                continue;
+            };
+            if entry.surface.ripples_sim {
+                any_sim = true;
+            } else {
+                self.ripple_sims.remove(node);
+            }
+        }
+        if !any_sim {
+            return;
+        }
+        let sim_pass = self
+            .ripple_sim_pass
+            .get_or_insert_with(|| WaterRippleSimPass::new(device));
+        let pending = scene.water_ripples();
+        let latest_seq = scene.water_ripple_seq();
+        let scene_time = if scene.time.is_finite() {
+            scene.time
+        } else {
+            0.0
+        };
+        for (node, _) in &self.draws {
+            let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
+                continue;
+            };
+            if !entry.surface.ripples_sim {
+                continue;
+            }
+            let sim = self
+                .ripple_sims
+                .entry(*node)
+                .or_insert_with(|| sim_pass.create_sim(device, frame));
+            let world = scene.world_matrix(*node);
+            sim.advance(
+                belt, encoder, sim_pass, entry, world, scene_time, latest_seq, pending, frame,
+            );
         }
     }
 
@@ -223,6 +287,13 @@ impl WaterState {
             if let Some(environment) = frame.environment {
                 views.environment = environment.prefiltered_view().clone();
                 inputs.environment = true;
+            }
+            #[cfg(feature = "water-ripples")]
+            if entry.surface.ripples_sim
+                && let Some(sim) = self.ripple_sims.get(node)
+            {
+                views.sim_ripples = sim.current_view().clone();
+                inputs.ripples_sim = true;
             }
             let uniforms =
                 WaterUniforms::new(entry, scene.world_matrix(*node), scene, camera, inputs);

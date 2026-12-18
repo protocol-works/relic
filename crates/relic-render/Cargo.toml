@@ -64,6 +64,10 @@ foliage-wind = ["relic-core/foliage-wind"]
 # Opt-in dual-layer underwater caustics, Beer-Lambert depth absorption, and shoreline contact foam
 # in `WaterPass`. Default OFF so slim default/WASM builds pay zero code size when unused.
 water-caustics = ["water", "relic-core/water-caustics"]
+# Opt-in interactive 2D shallow-water wave simulation (`256×256` ping-pong heightfield) feeding
+# `WaterPass` normals, refraction, specular reflections, and caustics. Default OFF so slim
+# default/WASM builds pay zero code size when unused.
+water-ripples = ["water", "relic-core/water-ripples"]
 # Opt-in stereoscopic & XR rendering (`StereoTarget`, `StereoOffscreenTargets`,
 # `StereoSwapchainAttachments`, `StereoCompositePass`, `Renderer::encode_stereo_into`,
 # `Renderer::encode_stereo_with_composer`). Default OFF so slim default/WASM builds pay zero code

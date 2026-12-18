@@ -72,6 +72,50 @@ impl WaveLayer {
 /// Shortest accepted ripple wavelength in world units.
 const MIN_WAVELENGTH: f32 = 1e-3;
 
+/// Default per-step energy retention factor for the 2D shallow-water ripple simulation.
+#[cfg(feature = "water-ripples")]
+pub const DEFAULT_RIPPLE_DAMPING: f32 = 0.985;
+
+/// A localized splash or droplet impulse injected into a [`WaterSurface`]'s 2D shallow-water
+/// ripple simulation (opt-in `water-ripples` feature).
+#[cfg(feature = "water-ripples")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterRippleImpulse {
+    /// World-space `(x, z)` center of the ripple impulse on the water plane.
+    pub world_xz: [f32; 2],
+    /// Gaussian impulse footprint radius in world units (`> 0.0`).
+    pub radius: f32,
+    /// Signed impulse amplitude (positive lifts a crest, negative depresses a droplet).
+    pub strength: f32,
+}
+
+#[cfg(feature = "water-ripples")]
+impl WaterRippleImpulse {
+    /// Creates a ripple impulse at `world_xz` with `radius` (clamped `>= 1e-3`) and `strength`.
+    pub fn new(world_xz: [f32; 2], radius: f32, strength: f32) -> Self {
+        Self {
+            world_xz: [
+                if world_xz[0].is_finite() {
+                    world_xz[0]
+                } else {
+                    0.0
+                },
+                if world_xz[1].is_finite() {
+                    world_xz[1]
+                } else {
+                    0.0
+                },
+            ],
+            radius: if radius.is_finite() {
+                radius.max(1e-3)
+            } else {
+                0.25
+            },
+            strength: if strength.is_finite() { strength } else { 0.0 },
+        }
+    }
+}
+
 /// How a [`Water`] looks: its ripples, what it reflects, and the colour of its body.
 ///
 /// Seen from a low angle the surface reflects; looking down into it shows the ground below,
@@ -137,6 +181,14 @@ pub struct WaterSurface {
     /// (`0.0` = disabled, default `0.0`; see [`Self::with_shoreline_foam`]).
     #[cfg(feature = "water-caustics")]
     pub shoreline_foam: f32,
+    /// Whether this surface runs the interactive 2D shallow-water ripple simulation (`false` by
+    /// default; see [`Self::with_ripples_sim`]).
+    #[cfg(feature = "water-ripples")]
+    pub ripples_sim: bool,
+    /// Per-step energy retention factor of the 2D shallow-water ripple simulation in `0.80..=0.999`
+    /// (default [`DEFAULT_RIPPLE_DAMPING`]; higher values let rings travel farther).
+    #[cfg(feature = "water-ripples")]
+    pub ripple_damping: f32,
 }
 
 impl Default for WaterSurface {
@@ -173,6 +225,10 @@ impl WaterSurface {
             caustics: 0.0,
             #[cfg(feature = "water-caustics")]
             shoreline_foam: 0.0,
+            #[cfg(feature = "water-ripples")]
+            ripples_sim: false,
+            #[cfg(feature = "water-ripples")]
+            ripple_damping: DEFAULT_RIPPLE_DAMPING,
         }
     }
 
@@ -335,6 +391,27 @@ impl WaterSurface {
             intensity.max(0.0)
         } else {
             0.0
+        };
+        self
+    }
+
+    /// Enables or disables the interactive 2D shallow-water ripple simulation (`false` by default).
+    #[cfg(feature = "water-ripples")]
+    #[must_use]
+    pub fn with_ripples_sim(mut self, enabled: bool) -> Self {
+        self.ripples_sim = enabled;
+        self
+    }
+
+    /// Sets the per-step energy retention factor of the 2D shallow-water ripple simulation
+    /// (`0.80..=0.999`, default [`DEFAULT_RIPPLE_DAMPING`]).
+    #[cfg(feature = "water-ripples")]
+    #[must_use]
+    pub fn with_ripple_damping(mut self, damping: f32) -> Self {
+        self.ripple_damping = if damping.is_finite() {
+            damping.clamp(0.80, 0.999)
+        } else {
+            DEFAULT_RIPPLE_DAMPING
         };
         self
     }
@@ -554,5 +631,36 @@ mod tests {
         let mean = sum / (size * size) as f32;
         assert!(mean.truncate().length() < 0.05, "ripples lean: {mean:?}");
         assert!(steepest > 0.05, "the map has ripples, steepest {steepest}");
+    }
+
+    #[cfg(feature = "water-ripples")]
+    #[test]
+    fn water_ripples_builders_sanitize_and_clamp() {
+        let default_surface = WaterSurface::lake();
+        assert!(!default_surface.ripples_sim);
+        assert_eq!(default_surface.ripple_damping, DEFAULT_RIPPLE_DAMPING);
+
+        let sim = default_surface
+            .with_ripples_sim(true)
+            .with_ripple_damping(1.5);
+        assert!(sim.ripples_sim);
+        assert_eq!(sim.ripple_damping, 0.999);
+        assert_eq!(
+            default_surface.with_ripple_damping(0.2).ripple_damping,
+            0.80
+        );
+        assert_eq!(
+            default_surface.with_ripple_damping(f32::NAN).ripple_damping,
+            DEFAULT_RIPPLE_DAMPING
+        );
+
+        let imp = WaterRippleImpulse::new([1.5, -2.0], 0.0, 0.75);
+        assert_eq!(imp.world_xz, [1.5, -2.0]);
+        assert!(imp.radius >= 1e-3);
+        assert_eq!(imp.strength, 0.75);
+        let nan_imp = WaterRippleImpulse::new([f32::NAN, f32::INFINITY], f32::NAN, f32::NAN);
+        assert_eq!(nan_imp.world_xz, [0.0, 0.0]);
+        assert!(nan_imp.radius > 0.0 && nan_imp.radius.is_finite());
+        assert_eq!(nan_imp.strength, 0.0);
     }
 }

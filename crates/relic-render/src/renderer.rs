@@ -1294,6 +1294,12 @@ impl Renderer {
             frame,
         };
         let main_view = self.offscreen.pass.is_none();
+        #[cfg(feature = "water-ripples")]
+        if main_view && let Some(enc) = encoder.as_deref_mut() {
+            self.offscreen
+                .water
+                .step_ripples(device, &mut self.staging_belt, enc, scene, frame);
+        }
         {
             let mut uploader = crate::upload::BufferUploader::new(
                 &mut self.staging_belt,

@@ -361,6 +361,8 @@ pub mod prelude {
         torus_mesh, transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
         unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
+    #[cfg(feature = "water-ripples")]
+    pub use relic_core::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
     #[cfg(feature = "ktx2")]
     pub use relic_image::decode_ktx2;
     #[cfg(feature = "webp")]

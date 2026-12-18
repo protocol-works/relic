@@ -600,3 +600,77 @@ fn underwater_view_renders_snells_window_and_total_internal_reflection() {
         "TIR outside critical angle must be darker/greener than Snell's window: window={window_px:?} tir={tir_px:?}"
     );
 }
+
+#[cfg(feature = "water-ripples")]
+#[test]
+fn shallow_water_ripple_impulse_visibly_perturbs_rendered_water() {
+    let Some(gpu) = gpu() else { return };
+    let camera = PerspectiveCamera::new(0.85, 1.0, 0.1, 50.0)
+        .look_at(Vec3::new(0.0, 3.2, 4.2), Vec3::ZERO)
+        .into_camera();
+    let make_scene = |ripples_sim: bool| {
+        let mut scene = dark_scene()
+            .with_background(0x5c8ab8)
+            .with_ambient_light(AmbientLight::new(0xcce4ff, 0.35))
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.0, 0.72, -0.69), 3.0));
+        let checker = scene.add_texture(relic_core::Texture2D::checkerboard(
+            128, 8, 0xe8dfd0, 0x3b4d5c,
+        ));
+        scene.add(
+            Mesh::new(
+                BoxGeometry::new(8.0, 0.2, 8.0),
+                StandardMaterial::dielectric_hex(0xffffff, 0.85)
+                    .with_albedo_map(checker)
+                    .with_uv_scale(4.0, 4.0),
+            )
+            .with_xyz(0.0, -0.8, 0.0),
+        );
+        scene.add_water(
+            Water::new(8.0, 8.0).with_surface(
+                still()
+                    .with_distortion(0.9)
+                    .with_roughness(0.08)
+                    .with_clarity(3.0)
+                    .with_ripples_sim(ripples_sim)
+                    .with_ripple_damping(0.988),
+            ),
+        );
+        scene
+    };
+
+    let calm = Frame::render(&gpu, &make_scene(false), &camera);
+
+    let mut rippled_scene = make_scene(true);
+    rippled_scene.time = 0.0;
+    rippled_scene.push_water_ripple(relic_core::WaterRippleImpulse::new([0.0, 0.0], 0.45, -1.2));
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    for step in 0..=18 {
+        rippled_scene.time = step as f32 / 60.0;
+        renderer.render(&gpu.device, &gpu.queue, &rippled_scene, &camera, &target);
+    }
+    let rippled = Frame(
+        target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("read back rippled water"),
+    );
+
+    let mut diff_pixels = 0_u32;
+    let mut max_delta = 0.0_f32;
+    for y in (SIZE / 4)..(SIZE * 3 / 4) {
+        for x in (SIZE / 4)..(SIZE * 3 / 4) {
+            let a = calm.pixel(x, y);
+            let b = rippled.pixel(x, y);
+            let d = (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+            max_delta = max_delta.max(d);
+            if d > 10.0 {
+                diff_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        diff_pixels > 40 && max_delta > 25.0,
+        "expanding ripple ring must visibly perturb rendered water (diff_pixels={diff_pixels}, max_delta={max_delta:.1})"
+    );
+}

@@ -234,6 +234,8 @@ pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
 };
+#[cfg(feature = "water-ripples")]
+pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};
 #[cfg(feature = "foliage-wind")]
 pub use wind::WindConfig;

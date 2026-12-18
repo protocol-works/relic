@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Opt-In Interactive 2D Shallow-Water Ripple Simulation (`water-ripples`)
+
+- Added the opt-in `water-ripples` Cargo feature across `relic-core`, `relic-render`, `relic`, and `relic-rune` (default OFF so default and WASM builds add `0` bytes; implies `water` in `relic-render`).
+- Added `WaterRippleImpulse { world_xz, radius, strength }`, `WaterSurface::with_ripples_sim(bool)`, `WaterSurface::with_ripple_damping(f32)`, and `Scene::push_water_ripple(impulse)` (`crates/relic-core/src/{water,world/water,world/offscreen}.rs`) with monotonic deterministic sequencing.
+- Added a `256 × 256` ping-pong `Rgba16Float` 5-tap Laplacian shallow-water wave simulation fragment pass (`crates/relic-render/src/water/ripples.rs`, `Features::empty()`, `Limits::downlevel_defaults()`, zero pipelines/VRAM/`0.000 ms` when unused) whose simulated heightfield and tangent-space slopes feed directly into `WaterPass`'s analytic Snell refraction, specular reflections, and `water-caustics`.
+- Updated the `living-water` showcase scene (`examples/scenes/src/feature/living_water.rs`, enabled in `examples/rune-embed/Cargo.toml`) with live **Interactive ripples** and **Raindrops** toggles plus click-on-pool concentric ripple dropping.
+
 ### Performance — Opt-In Motion-Bounded Planar Reflector & Water Reflection Caching
 
 - Added opt-in `.with_cache_motion_threshold(position_eps, angle_rad_eps)` (default `None` = always redraw) and `.with_redraw_interval(frames)` (default `1` = every frame) builders on both `Reflector` and `WaterSurface` (`crates/relic-core/src/{offscreen,water}.rs`), plus `RenderStats::cached_reflections` telemetry.
