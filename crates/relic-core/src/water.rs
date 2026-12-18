@@ -121,6 +121,14 @@ pub struct WaterSurface {
     /// Optional maximum distance from the mirrored camera beyond which meshes are culled from the
     /// planar reflection pass (`None` = unlimited, default `None`).
     pub max_draw_distance: Option<f32>,
+    /// Optional `(position_eps, angle_rad_eps)` motion threshold for reusing the last rendered
+    /// planar reflection texture when the mirrored camera moved less than the threshold and the
+    /// reflected scene is unchanged (`None` = always redraw, default `None`).
+    pub cache_motion_threshold: Option<(f32, f32)>,
+    /// Minimum number of frames between planar reflection redraws while moving (`1` = every frame,
+    /// default `1`; `2` = redraw every 2nd frame unless a camera cut or plane/target change
+    /// forces an immediate redraw).
+    pub redraw_interval: u32,
     /// Intensity of animated dual-layer underwater Voronoi/wave caustics (`0.0` = disabled,
     /// default `0.0`; see [`Self::with_caustics`]).
     #[cfg(feature = "water-caustics")]
@@ -159,6 +167,8 @@ impl WaterSurface {
             resolution_scale: 0.5,
             clip_bias: 0.003,
             max_draw_distance: None,
+            cache_motion_threshold: None,
+            redraw_interval: 1,
             #[cfg(feature = "water-caustics")]
             caustics: 0.0,
             #[cfg(feature = "water-caustics")]
@@ -278,6 +288,30 @@ impl WaterSurface {
     #[must_use]
     pub fn with_max_draw_distance(mut self, distance: f32) -> Self {
         self.max_draw_distance = (distance.is_finite() && distance > 0.0).then_some(distance);
+        self
+    }
+
+    /// Enables motion-bounded planar reflection caching: reuses the cached reflection texture when
+    /// the mirrored camera moves by at most `position_eps` world units and rotates by at most
+    /// `angle_rad_eps` radians while the reflected scene is unchanged. Negative or non-finite
+    /// values disable motion-bounded caching (`None`, the default).
+    #[must_use]
+    pub fn with_cache_motion_threshold(mut self, position_eps: f32, angle_rad_eps: f32) -> Self {
+        self.cache_motion_threshold = (position_eps.is_finite()
+            && position_eps >= 0.0
+            && angle_rad_eps.is_finite()
+            && angle_rad_eps >= 0.0)
+            .then_some((position_eps, angle_rad_eps));
+        self
+    }
+
+    /// Amortizes planar reflection redraws while moving by redrawing at most once every `frames`
+    /// frames (`0` and `1` both mean every frame, the default; `2` redraws every 2nd frame).
+    /// Camera cuts, target resizes, and water plane/config changes still force an immediate
+    /// redraw.
+    #[must_use]
+    pub fn with_redraw_interval(mut self, frames: u32) -> Self {
+        self.redraw_interval = frames.max(1);
         self
     }
 
@@ -472,6 +506,22 @@ mod tests {
         assert_eq!(surface.resolution_scale, 1.0);
         assert_eq!(surface.layers, WaterSurface::lake().layers);
         assert!(WaveLayer::new(Vec2::X, 0.0, 1.0).wavelength > 0.0);
+
+        let default_lake = WaterSurface::lake();
+        assert_eq!(default_lake.cache_motion_threshold, None);
+        assert_eq!(default_lake.redraw_interval, 1);
+        let cached = default_lake
+            .with_cache_motion_threshold(0.05, 0.01)
+            .with_redraw_interval(3);
+        assert_eq!(cached.cache_motion_threshold, Some((0.05, 0.01)));
+        assert_eq!(cached.redraw_interval, 3);
+        assert_eq!(
+            default_lake
+                .with_cache_motion_threshold(-1.0, 0.01)
+                .cache_motion_threshold,
+            None
+        );
+        assert_eq!(default_lake.with_redraw_interval(0).redraw_interval, 1);
     }
 
     #[test]

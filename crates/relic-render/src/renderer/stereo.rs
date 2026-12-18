@@ -65,6 +65,7 @@ fn combine_stereo_stats(left_with_shared: RenderStats, right_eye_only: RenderSta
             .uploaded_instances
             .saturating_add(right_eye_only.uploaded_instances),
         offscreen_views: left_with_shared.offscreen_views,
+        cached_reflections: left_with_shared.cached_reflections,
         cpu: super::CpuFrameTimings {
             prepare_us: left_with_shared
                 .cpu

@@ -2068,6 +2068,8 @@ mod offscreen;
 mod pipeline_key;
 mod postfx;
 mod prims;
+#[cfg(any(feature = "reflector", feature = "water"))]
+mod reflector_cache;
 mod scratch;
 mod shadow_cache;
 #[cfg(feature = "skinned")]

@@ -407,6 +407,8 @@ mod tests {
             ripple_scale: 4.0,
             ripple_speed: 1.0,
             max_draw_distance: None,
+            cache_motion_threshold: None,
+            redraw_interval: 1,
         }
     }
 

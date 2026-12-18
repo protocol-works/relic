@@ -117,6 +117,9 @@ pub struct RenderStats {
     /// reflections and reflection-probe faces. Their draw calls and triangles are included in
     /// [`Self::draw_calls`] and [`Self::triangles`].
     pub offscreen_views: u32,
+    /// Planar mirror and water reflections served from the motion-bounded / amortized reflection
+    /// cache this frame (`0` offscreen draw calls for each hit).
+    pub cached_reflections: u32,
     /// Zero-allocation CPU frame-phase timings and render-bundle / pipeline telemetry.
     pub cpu: CpuFrameTimings,
 }

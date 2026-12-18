@@ -18,6 +18,10 @@ use relic_core::{
 #[cfg(feature = "reflector")]
 use relic_core::{Frustum, mirror_camera, transform_aabb};
 
+#[cfg(any(feature = "reflector", feature = "water"))]
+use super::reflector_cache::scene_reflection_signature;
+#[cfg(feature = "reflector")]
+use super::reflector_cache::{ReflectionCachePolicy, ReflectionCacheState, ReflectionKey};
 use super::texture_cache::TextureCache;
 use super::water::WaterState;
 use super::{GeoKey, RenderStats, Renderer};
@@ -120,6 +124,7 @@ struct MirrorSlot {
     /// Blurred mip pyramid of the reflection, kept only while the mirror is rough.
     pyramid: Option<TransmissionGrabChain>,
     surface: ReflectorSurface,
+    cache: Option<ReflectionCacheState>,
     last_used: u64,
 }
 
@@ -160,6 +165,10 @@ pub(super) struct OffscreenViews {
     probed_geometry: HashMap<NodeId, (GeoKey, ViewKey)>,
     next_key: u64,
     views: u32,
+    #[cfg(any(feature = "reflector", feature = "water"))]
+    pub(super) cached_reflections: u32,
+    #[cfg(any(feature = "reflector", feature = "water"))]
+    frame_scene_sig: Option<u64>,
     draw_calls: u32,
     triangles: u64,
     uploaded_instances: u32,
@@ -186,9 +195,22 @@ impl OffscreenViews {
     #[inline]
     pub(super) fn reset_frame_counters(&mut self) {
         self.views = 0;
+        #[cfg(any(feature = "reflector", feature = "water"))]
+        {
+            self.cached_reflections = 0;
+            self.frame_scene_sig = None;
+        }
         self.draw_calls = 0;
         self.triangles = 0;
         self.uploaded_instances = 0;
+    }
+
+    /// Lazily computes and memoizes the scene reflection signature for the current frame.
+    #[cfg(any(feature = "reflector", feature = "water"))]
+    pub(super) fn scene_reflection_signature(&mut self, scene: &Scene) -> u64 {
+        *self
+            .frame_scene_sig
+            .get_or_insert_with(|| scene_reflection_signature(scene))
     }
 
     /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
@@ -272,6 +294,10 @@ impl OffscreenViews {
         // Like a mirror, a water surface is one quad.
         let mirrors = mirrors + self.water.draw_count();
         stats.offscreen_views = self.views;
+        #[cfg(any(feature = "reflector", feature = "water"))]
+        {
+            stats.cached_reflections = self.cached_reflections;
+        }
         stats.draw_calls = stats
             .draw_calls
             .saturating_add(self.draw_calls)
@@ -413,6 +439,11 @@ impl Renderer {
         #[cfg(feature = "reflector")]
         self.offscreen.mirror_draws.clear();
         self.offscreen.views = 0;
+        #[cfg(any(feature = "reflector", feature = "water"))]
+        {
+            self.offscreen.cached_reflections = 0;
+            self.offscreen.frame_scene_sig = None;
+        }
         self.offscreen.draw_calls = 0;
         self.offscreen.triangles = 0;
         self.offscreen.uploaded_instances = 0;
@@ -800,45 +831,82 @@ impl Renderer {
                     grab: None,
                     pyramid: None,
                     surface: mirror_pass.create_surface(device),
+                    cache: None,
                     last_used: frame,
                 });
-            slot.target.ensure_full(device, width, height, formats);
             slot.last_used = frame;
-            if entry.roughness > 1e-3 {
-                slot.pyramid
-                    .get_or_insert_with(|| TransmissionGrabChain::new(device, width, height));
-            } else {
-                slot.pyramid = None;
-            }
 
-            let (target, pyramid) = (&slot.target, &mut slot.pyramid);
-            self.draw_view(
-                device,
-                queue,
-                scene,
-                &mirrored,
-                target,
-                &mut slot.grab,
-                ViewPass {
-                    hide_probe: None,
-                    mirror: true,
-                    max_draw_distance: entry.max_draw_distance,
-                },
-                None,
-                false,
-                |_, encoder| {
-                    if let Some(pyramid) = pyramid {
-                        pyramid.capture_target(device, queue, encoder, target);
-                    }
-                },
-            );
+            let has_pyramid = entry.roughness > 1e-3;
+            let policy = ReflectionCachePolicy {
+                motion_threshold: entry.cache_motion_threshold,
+                redraw_interval: entry.redraw_interval,
+            };
+            let scene_sig = policy
+                .needs_scene_signature()
+                .then(|| self.offscreen.scene_reflection_signature(scene));
+            let key = ReflectionKey {
+                mirrored,
+                width,
+                height,
+                formats: normalized(formats),
+                plane_point: point,
+                plane_normal: normal.normalize_or(Vec3::Y),
+                clip_bias: entry.clip_bias,
+                max_draw_distance: entry.max_draw_distance,
+                has_pyramid,
+                scene_sig,
+            };
+
+            let reused = slot
+                .cache
+                .as_mut()
+                .is_some_and(|cache| cache.should_reuse(&key, policy));
+            let sample_mirrored = if reused {
+                self.offscreen.cached_reflections += 1;
+                slot.cache
+                    .as_ref()
+                    .map_or(mirrored, |cache| *cache.mirrored())
+            } else {
+                slot.target.ensure_full(device, width, height, formats);
+                if has_pyramid {
+                    slot.pyramid
+                        .get_or_insert_with(|| TransmissionGrabChain::new(device, width, height));
+                } else {
+                    slot.pyramid = None;
+                }
+
+                let (target, pyramid) = (&slot.target, &mut slot.pyramid);
+                self.draw_view(
+                    device,
+                    queue,
+                    scene,
+                    &mirrored,
+                    target,
+                    &mut slot.grab,
+                    ViewPass {
+                        hide_probe: None,
+                        mirror: true,
+                        max_draw_distance: entry.max_draw_distance,
+                    },
+                    None,
+                    false,
+                    |_, encoder| {
+                        if let Some(pyramid) = pyramid {
+                            pyramid.capture_target(device, queue, encoder, target);
+                        }
+                    },
+                );
+                slot.cache = Some(ReflectionCacheState::from_key(&key));
+                mirrored
+            };
 
             let (reflection, sampler, mips) = match &slot.pyramid {
                 Some(pyramid) => (pyramid.view(), pyramid.sampler(), pyramid.mip_count()),
                 None => (slot.target.resolve_view(), mirror_pass.sampler(), 1),
             };
-            let uniforms = ReflectorUniforms::new(entry, world, camera, &mirrored, mips, scene.fog)
-                .with_time(scene.time);
+            let uniforms =
+                ReflectorUniforms::new(entry, world, camera, &sample_mirrored, mips, scene.fog)
+                    .with_time(scene.time);
             slot.surface
                 .upload(device, queue, &mirror_pass, &uniforms, reflection, sampler);
             self.offscreen.mirror_draws.push(entry.node);
