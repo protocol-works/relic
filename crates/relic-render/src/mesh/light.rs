@@ -238,7 +238,9 @@ impl GpuLight {
 
 /// Packs per-slot PCSS UV radii into 4 `vec4<f32>` uniform lanes (`0.0` for non-finite/negative).
 #[inline]
-pub(crate) fn pack_shadow_pcss_radii(radii: &[f32; MAX_SHADOW_MAPS]) -> [[f32; 4]; MAX_SHADOW_MAPS / 4] {
+pub(crate) fn pack_shadow_pcss_radii(
+    radii: &[f32; MAX_SHADOW_MAPS],
+) -> [[f32; 4]; MAX_SHADOW_MAPS / 4] {
     std::array::from_fn(|g| {
         std::array::from_fn(|k| {
             let r = radii[g * 4 + k];

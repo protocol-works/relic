@@ -619,9 +619,7 @@ impl ShaftStage {
             &groups.blur_h,
             cx.timestamps("light shafts"),
         );
-        if use_temporal
-            && let (Some(hist), Some(temp_bgs)) = (&targets.history, &groups.temporal)
-        {
+        if use_temporal && let (Some(hist), Some(temp_bgs)) = (&targets.history, &groups.temporal) {
             let curr = self.history_idx & 1;
             let (blur_v_bg, comp_bg) = &temp_bgs[curr];
             fullscreen_pass(

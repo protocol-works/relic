@@ -80,7 +80,9 @@ fn octahedral_point_light_casts_accurate_shadows_in_all_6_directions() {
         ("-Z", Vec3::NEG_Z, Vec3::Y, Vec3::new(-2.5, 2.5, -4.85)),
     ];
     for &(_, dir, _, _) in &directions {
-        scene.add_mesh(Mesh::new(SphereGeometry::new(0.55, 20), sphere_mat).with_position(dir * 2.2));
+        scene.add_mesh(
+            Mesh::new(SphereGeometry::new(0.55, 20), sphere_mat).with_position(dir * 2.2),
+        );
     }
 
     scene.add_point_light(
@@ -163,8 +165,11 @@ fn four_shadow_casting_point_lights_fit_simultaneously_in_single_atlas() {
         );
     }
 
-    let cam = OrthographicCamera::new(7.5, 1.0, 0.1, 30.0)
-        .look_at_with_up(Vec3::new(0.0, 12.0, 0.0), Vec3::ZERO, Vec3::NEG_Z);
+    let cam = OrthographicCamera::new(7.5, 1.0, 0.1, 30.0).look_at_with_up(
+        Vec3::new(0.0, 12.0, 0.0),
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    );
     renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
     let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
 
@@ -230,8 +235,11 @@ fn pcss_contact_hardening_softens_elevated_shadow_more_than_contact_shadow() {
     // Camera positioned at y = 1.6 looking straight down so Caster B (at y = 4.2) is behind the
     // camera and we see its unobstructed shadow on the floor, while Caster A's edge at x = -1.4
     // is visible right beside it on the floor!
-    let cam = OrthographicCamera::new(4.5, 1.0, 0.1, 10.0)
-        .look_at_with_up(Vec3::new(0.0, 2.2, 0.0), Vec3::ZERO, Vec3::NEG_Z);
+    let cam = OrthographicCamera::new(4.5, 1.0, 0.1, 10.0).look_at_with_up(
+        Vec3::new(0.0, 2.2, 0.0),
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    );
 
     let scene_pcf = build_scene(0.0);
     renderer.render(&gpu.device, &gpu.queue, &scene_pcf, &cam, &target);

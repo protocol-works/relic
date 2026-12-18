@@ -54,7 +54,7 @@ impl UpstreamConfig {
             radiance_cascades,
             hdr_compact: _,
             #[cfg(feature = "postfx-cinematic")]
-            cinematic: _,
+                cinematic: _,
         } = *config;
         Self {
             ssao,

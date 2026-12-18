@@ -602,8 +602,9 @@ impl EffectComposer {
         let (levels, skipped) = bloom::bloom_levels(self.scene_color_size(), scene);
         let hdr_format = self.hdr_format();
         if skipped > 0 {
-            self.bloom_wide_prefilter_pipeline
-                .get_or_init(|| bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format));
+            self.bloom_wide_prefilter_pipeline.get_or_init(|| {
+                bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format)
+            });
         }
         let mut bloom_mips = Vec::with_capacity(levels.len());
         for (level, (mw, mh)) in levels.into_iter().enumerate() {
@@ -898,8 +899,7 @@ impl EffectComposer {
             self.attachments.composite_bg_dirty = true;
         }
         #[cfg(feature = "postfx-cinematic")]
-        let keep_ldr =
-            config.fxaa_active() || config.smaa_active() || config.cinematic_active();
+        let keep_ldr = config.fxaa_active() || config.smaa_active() || config.cinematic_active();
         #[cfg(not(feature = "postfx-cinematic"))]
         let keep_ldr = config.fxaa_active() || config.smaa_active();
         if !keep_ldr {

@@ -10,10 +10,10 @@
 //! [`wgpu::Features::empty()`] and zero texture arrays.
 
 mod octa;
+pub use octa::point_light_shadow_bounds_matrix;
 pub(crate) use octa::{
     OctaShadowSlotUniforms, create_octa_shadow_resources, octahedral_point_slot_matrix,
 };
-pub use octa::point_light_shadow_bounds_matrix;
 
 use std::f32::consts::FRAC_PI_2;
 

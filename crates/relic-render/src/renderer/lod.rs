@@ -45,8 +45,12 @@ impl Renderer {
             let (_, primary_geo) = selection.primary();
             let local_aabb = lod.local_aabb().or_else(|| primary_geo.local_aabb());
             let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
-            if !super::offscreen::within_draw_distance(eye, world_aabb, world_pos, max_draw_distance)
-            {
+            if !super::offscreen::within_draw_distance(
+                eye,
+                world_aabb,
+                world_pos,
+                max_draw_distance,
+            ) {
                 self.stats.culled_meshes += 1;
                 continue;
             }

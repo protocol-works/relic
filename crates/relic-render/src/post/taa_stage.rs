@@ -304,10 +304,9 @@ impl TaaStage {
         } else {
             hdr_format
         };
-        let fits = self
-            .targets
-            .as_ref()
-            .is_some_and(|t| t.input == input && (t.width, t.height) == output && t.format == format);
+        let fits = self.targets.as_ref().is_some_and(|t| {
+            t.input == input && (t.width, t.height) == output && t.format == format
+        });
         if !fits {
             self.targets = Some(TaaTargets::new(device, input, output, format));
             self.bind_group = None;
@@ -343,7 +342,12 @@ impl TaaStage {
             self.bind_group = None;
             self.present_bind_group = None;
         }
-        self.ensure_targets(cx.device, (cx.width, cx.height), cx.taa_output, cx.hdr_format);
+        self.ensure_targets(
+            cx.device,
+            (cx.width, cx.height),
+            cx.taa_output,
+            cx.hdr_format,
+        );
         if let (Some(pipe), Some(t)) = (&mut self.pipeline, &self.targets)
             && t.upscaled()
             && pipe.upscale.is_none()

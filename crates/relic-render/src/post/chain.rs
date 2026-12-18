@@ -902,7 +902,10 @@ impl EffectComposer {
                 .as_ref()
                 .and_then(|s| s.aa_intermediate_view().cloned())
         } else {
-            self.attachments.fxaa.as_ref().map(|f| f.fxaa_ldr_view.clone())
+            self.attachments
+                .fxaa
+                .as_ref()
+                .map(|f| f.fxaa_ldr_view.clone())
         };
         let Some(src_view) = src_view else {
             return;

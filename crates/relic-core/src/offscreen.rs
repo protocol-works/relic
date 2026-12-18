@@ -591,9 +591,18 @@ mod tests {
     fn reflector_max_draw_distance_defaults_none_and_sanitizes() {
         let r = Reflector::new(4.0, 4.0);
         assert_eq!(r.max_draw_distance, None);
-        assert_eq!(r.clone().with_max_draw_distance(25.0).max_draw_distance, Some(25.0));
-        assert_eq!(r.clone().with_max_draw_distance(0.0).max_draw_distance, None);
-        assert_eq!(r.clone().with_max_draw_distance(-5.0).max_draw_distance, None);
+        assert_eq!(
+            r.clone().with_max_draw_distance(25.0).max_draw_distance,
+            Some(25.0)
+        );
+        assert_eq!(
+            r.clone().with_max_draw_distance(0.0).max_draw_distance,
+            None
+        );
+        assert_eq!(
+            r.clone().with_max_draw_distance(-5.0).max_draw_distance,
+            None
+        );
         assert_eq!(r.with_max_draw_distance(f32::NAN).max_draw_distance, None);
     }
 

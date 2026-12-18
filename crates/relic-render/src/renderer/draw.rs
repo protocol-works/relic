@@ -175,7 +175,12 @@ impl Renderer {
                     }
                     if let Some(skinned_pass) = &self.skinned_pass {
                         for range in &self.skinned_shadow_draws[slot] {
-                            skinned_pass.draw_octa_shadow_range(&mut pass, slot, hemi, range.clone());
+                            skinned_pass.draw_octa_shadow_range(
+                                &mut pass,
+                                slot,
+                                hemi,
+                                range.clone(),
+                            );
                         }
                     }
                     if let Some(vat_pass) = &self.vat_pass {
