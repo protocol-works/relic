@@ -76,6 +76,20 @@ pub(super) fn is_lean_standard_material(material: &StandardMaterial) -> bool {
         && material.glint_strength <= 0.0
 }
 
+/// Whether a non-lean `material` only uses surface-coating or micro-surface layers (`clearcoat`,
+/// `wetness`, `sheen`, `glints`, custom dielectric `ior`, or `@group(2)` `DetailMap` /
+/// `Parallax` / `hex_tiling`) without refractive `transmission`, thin-surface `translucency`,
+/// `anisotropy`, thin-film `iridescence`, or `shadow_catcher` compositing.
+#[inline]
+pub(super) fn is_coated_surface_material(material: &StandardMaterial) -> bool {
+    !material.shadow_catcher
+        && !material.is_translucent()
+        && material.translucency <= 0.0
+        && material.transmission <= 0.0
+        && material.anisotropy <= 0.0
+        && material.iridescence <= 0.0
+}
+
 /// Selects the internal PBR shader permutation for `material` and its resolved `tex` key.
 #[inline]
 pub(super) fn mesh_shading_profile(
@@ -83,22 +97,27 @@ pub(super) fn mesh_shading_profile(
     pipeline: MeshPipelineKey,
     tex: MatTexKey,
 ) -> MeshShadingProfile {
-    if !is_lean_standard_material(material) {
-        MeshShadingProfile::Physical
-    } else if tex == NO_TEXTURES
-        && material.normal_map.is_none()
-        && !pipeline.alpha_to_coverage
-        && !material.is_alpha_masked()
-    {
-        MeshShadingProfile::LeanUntextured
+    if is_lean_standard_material(material) {
+        if tex == NO_TEXTURES
+            && material.normal_map.is_none()
+            && !pipeline.alpha_to_coverage
+            && !material.is_alpha_masked()
+        {
+            MeshShadingProfile::LeanUntextured
+        } else {
+            MeshShadingProfile::LeanTextured
+        }
+    } else if is_coated_surface_material(material) {
+        MeshShadingProfile::CoatedSurface
     } else {
-        MeshShadingProfile::LeanTextured
+        MeshShadingProfile::FullPhysical
     }
 }
 
 /// Compact sort bucket identifying the exact [`wgpu::RenderPipeline`] permutation used for
 /// `(key, profile)` at `samples`, ordering lean untextured draws first, then lean textured draws,
-/// then full physical / surface-detail / alpha-to-coverage variants.
+/// then coated-surface draws, then full physical / transmission / translucency / anisotropy /
+/// iridescence variants.
 #[inline]
 pub(super) const fn pipeline_bucket(
     key: MeshPipelineKey,
@@ -108,7 +127,8 @@ pub(super) const fn pipeline_bucket(
     let prof = match profile {
         MeshShadingProfile::LeanUntextured => 0_u8,
         MeshShadingProfile::LeanTextured => 1_u8,
-        MeshShadingProfile::Physical => 2_u8,
+        MeshShadingProfile::CoatedSurface => 2_u8,
+        MeshShadingProfile::FullPhysical => 3_u8,
     };
     let coverage = if key.covers(samples) { 1_u8 } else { 0_u8 };
     let detail = if key.surface_detail { 1_u8 } else { 0_u8 };
@@ -163,5 +183,78 @@ mod tests {
         assert_eq!(mesh_pipeline_key(&solid), MeshPipelineKey::OPAQUE);
         let blended = MeshPipelineKey::ALPHA.with_alpha_to_coverage(true);
         assert!(!blended.covers(4));
+    }
+
+    #[test]
+    fn mesh_shading_profile_splits_coated_surface_from_full_physical() {
+        use relic_core::{DetailMap, Scene, Texture2D};
+
+        let mut scene = Scene::new();
+        let tex_id = scene.add_texture(Texture2D::solid_rgba8([128, 128, 255, 255], false));
+
+        let check = |mat: &StandardMaterial| {
+            let key = mesh_pipeline_key(mat);
+            mesh_shading_profile(mat, key, NO_TEXTURES)
+        };
+        assert_eq!(
+            check(&StandardMaterial::gold()),
+            MeshShadingProfile::LeanUntextured
+        );
+        assert_eq!(
+            check(&StandardMaterial::gold().with_normal_map(tex_id)),
+            MeshShadingProfile::LeanTextured
+        );
+
+        // CoatedSurface materials: clearcoat, wetness, sheen, glints, custom IOR, detail maps.
+        for coated in [
+            StandardMaterial::clearcoat_paint(0xaa2233, 0.35, 0.06),
+            StandardMaterial::dielectric_hex(0x667788, 0.5).with_wetness(0.65),
+            StandardMaterial::velvet(0x882244, 0xffaac8, 0.75),
+            StandardMaterial::dielectric_hex(0x555555, 0.35).with_glints(0.7, 180.0),
+            StandardMaterial::dielectric_hex(0x8899aa, 0.4).with_ior(1.33),
+            StandardMaterial::dielectric_hex(0x8899aa, 0.5)
+                .with_detail_map(DetailMap::new(tex_id).with_uv_scale(8.0, 8.0)),
+            StandardMaterial::dielectric_hex(0x8899aa, 0.5).with_hex_tiling(true),
+        ] {
+            assert_eq!(check(&coated), MeshShadingProfile::CoatedSurface);
+        }
+
+        // FullPhysical materials: transmission, translucency, anisotropy, iridescence, shadow_catcher.
+        let catcher = StandardMaterial {
+            shadow_catcher: true,
+            ..StandardMaterial::default()
+        };
+        for full in [
+            StandardMaterial::refractive_glass(0xcceeff, 1.52, 0.06),
+            StandardMaterial::dielectric_hex(0x66aa44, 0.55).with_translucency(0.5, 0x88dd66),
+            StandardMaterial::brushed_metal(0xd8dde8, 0.22, 0.75),
+            StandardMaterial::metal_hex(0xaabbcc, 0.2).with_iridescence(0.8, 1.3),
+            catcher,
+        ] {
+            assert_eq!(check(&full), MeshShadingProfile::FullPhysical);
+        }
+
+        assert!(
+            pipeline_bucket(
+                MeshPipelineKey::OPAQUE,
+                MeshShadingProfile::LeanUntextured,
+                4
+            ) < pipeline_bucket(MeshPipelineKey::OPAQUE, MeshShadingProfile::LeanTextured, 4)
+        );
+        assert!(
+            pipeline_bucket(MeshPipelineKey::OPAQUE, MeshShadingProfile::LeanTextured, 4)
+                < pipeline_bucket(
+                    MeshPipelineKey::OPAQUE,
+                    MeshShadingProfile::CoatedSurface,
+                    4
+                )
+        );
+        assert!(
+            pipeline_bucket(
+                MeshPipelineKey::OPAQUE,
+                MeshShadingProfile::CoatedSurface,
+                4
+            ) < pipeline_bucket(MeshPipelineKey::OPAQUE, MeshShadingProfile::FullPhysical, 4)
+        );
     }
 }

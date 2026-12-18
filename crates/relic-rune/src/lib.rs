@@ -995,7 +995,7 @@ mod tests {
 
     #[test]
     fn relic_config_with_hdr_compact_and_render_scale_preserve_portable_defaults() {
-        use relic::render::{HDR_COMPACT_FEATURES, SHADER_F16_FEATURES};
+        use relic::render::{HDR_COMPACT_FEATURES, SHADER_F16_FEATURES, SUBGROUP_FEATURES};
 
         let default_cfg = RelicConfig::<TestApp>::new();
         assert_eq!(default_cfg.features, wgpu::Features::empty());
@@ -1010,9 +1010,11 @@ mod tests {
             .features(TEXTURE_COMPRESSION_FEATURES)
             .with_hdr_compact(true)
             .with_shader_f16(true)
+            .with_subgroups(true)
             .render_scale(0.75);
         assert!(compact_cfg.features.contains(HDR_COMPACT_FEATURES));
         assert!(compact_cfg.features.contains(SHADER_F16_FEATURES));
+        assert!(compact_cfg.features.contains(SUBGROUP_FEATURES));
         assert!(compact_cfg.features.contains(TEXTURE_COMPRESSION_FEATURES));
         assert!(
             compact_cfg
@@ -1028,10 +1030,13 @@ mod tests {
             .features(TEXTURE_COMPRESSION_FEATURES)
             .with_hdr_compact(true)
             .with_shader_f16(true)
+            .with_subgroups(true)
             .with_hdr_compact(false)
-            .with_shader_f16(false);
+            .with_shader_f16(false)
+            .with_subgroups(false);
         assert!(!disabled.features.contains(HDR_COMPACT_FEATURES));
         assert!(!disabled.features.contains(SHADER_F16_FEATURES));
+        assert!(!disabled.features.contains(SUBGROUP_FEATURES));
         assert!(disabled.features.contains(TEXTURE_COMPRESSION_FEATURES));
         assert!(
             !disabled

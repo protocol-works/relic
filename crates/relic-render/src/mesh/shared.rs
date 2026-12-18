@@ -10,12 +10,16 @@ use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::area_light::{LtcLut, brdf_ltc_lut_entry};
-use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::context::{
+    TargetFormats, color_target, supports_shader_f16, supports_subgroups, uniform_entry,
+};
 use crate::ibl::{DummyIbl, IblEnvironment, sampled_cube_entry};
 use crate::irradiance_volume::{
     IRRADIANCE_VOLUME_BINDING, LitFrameBindings, irradiance_volume_entry,
 };
-use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry, create_cluster_texture};
+use crate::light_clusters::{
+    LIGHT_CLUSTER_BINDING, MeshShaderCaps, cluster_texture_entry, create_cluster_texture,
+};
 use crate::shadow::{
     create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
 };
@@ -27,9 +31,12 @@ use crate::texture::{
 use super::depth_wgsl::{
     DEPTH_INSTANCE_ATTRS, DEPTH_PREPASS_WGSL, DEPTH_VERTEX_ATTRS, MeshColorMode, OpaqueColorMode,
 };
+use super::lean_wgsl::coated::{
+    COATED_SURFACE_INSTANCE_ATTRS, build_coated_surface_mesh_wgsl_with,
+};
 use super::lean_wgsl::{
     LEAN_TEXTURED_INSTANCE_ATTRS, LEAN_UNTEXTURED_INSTANCE_ATTRS, MeshShadingProfile,
-    build_lean_textured_mesh_wgsl, build_lean_untextured_mesh_wgsl,
+    build_lean_textured_mesh_wgsl_with, build_lean_untextured_mesh_wgsl_with,
 };
 use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
 use super::{
@@ -57,7 +64,7 @@ pub(crate) const fn lit_layout_kind(
     match profile {
         MeshShadingProfile::LeanUntextured => LitPipelineLayoutKind::LeanUntextured,
         MeshShadingProfile::LeanTextured => LitPipelineLayoutKind::Standard,
-        MeshShadingProfile::Physical => {
+        MeshShadingProfile::CoatedSurface | MeshShadingProfile::FullPhysical => {
             if key.surface_detail {
                 LitPipelineLayoutKind::Detail
             } else {
@@ -100,6 +107,9 @@ pub(crate) struct SharedMeshResources {
     /// or write coverage, and pure-solid opaque shaders with zero `discard`, each without and
     /// with detail.
     shaders: [OnceLock<wgpu::ShaderModule>; 6],
+    /// Coated & micro-surface PBR shader variants (`MeshShadingProfile::CoatedSurface`), indexed
+    /// by [`shader_index`].
+    coated_shaders: [OnceLock<wgpu::ShaderModule>; 6],
     /// Lean untextured `StandardMaterial` shaders indexed by `solid as usize`.
     lean_untextured_shaders: [OnceLock<wgpu::ShaderModule>; 2],
     /// Lean textured `StandardMaterial` shaders indexed by `if solid { 2 } else { coverage as usize }`.
@@ -243,6 +253,7 @@ impl SharedMeshResources {
             depth_layout,
             depth_shader: OnceLock::new(),
             shaders: std::array::from_fn(|_| OnceLock::new()),
+            coated_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_untextured_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_textured_shaders: std::array::from_fn(|_| OnceLock::new()),
         }
@@ -365,6 +376,14 @@ impl SharedMeshResources {
         })
     }
 
+    #[inline]
+    fn shader_caps(&self) -> MeshShaderCaps {
+        MeshShaderCaps {
+            shader_f16: supports_shader_f16(&self.device),
+            subgroups: supports_subgroups(&self.device),
+        }
+    }
+
     /// The lit shader module: the one that discards below the alpha cutoff, with `coverage` the
     /// one that turns cutout edges into multisample coverage, or with `solid` the `discard`-free
     /// opaque shader; with `detail` also reading the material's detail map and parallax height.
@@ -378,11 +397,32 @@ impl SharedMeshResources {
             (true, _, true) => "relic-mesh-solid-detail-shader",
         };
         self.shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
-            let mesh_wgsl = wgsl::build_mesh_wgsl_mode(solid, coverage, detail);
+            let mesh_wgsl =
+                wgsl::build_mesh_wgsl_mode_with(solid, coverage, detail, self.shader_caps());
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
                     source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
+                })
+        })
+    }
+
+    fn coated_shader(&self, solid: bool, coverage: bool, detail: bool) -> &wgpu::ShaderModule {
+        let label = match (solid, coverage, detail) {
+            (false, false, false) => "relic-mesh-coated-shader",
+            (false, true, false) => "relic-mesh-coated-coverage-shader",
+            (false, false, true) => "relic-mesh-coated-detail-shader",
+            (false, true, true) => "relic-mesh-coated-coverage-detail-shader",
+            (true, _, false) => "relic-mesh-coated-solid-shader",
+            (true, _, true) => "relic-mesh-coated-solid-detail-shader",
+        };
+        self.coated_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
+            let src =
+                build_coated_surface_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
                 })
         })
     }
@@ -394,7 +434,7 @@ impl SharedMeshResources {
             "relic-mesh-lean-untextured-shader"
         };
         self.lean_untextured_shaders[usize::from(solid)].get_or_init(|| {
-            let src = build_lean_untextured_mesh_wgsl(solid);
+            let src = build_lean_untextured_mesh_wgsl_with(solid, self.shader_caps());
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
@@ -412,7 +452,7 @@ impl SharedMeshResources {
             (0, "relic-mesh-lean-textured-shader")
         };
         self.lean_textured_shaders[idx].get_or_init(|| {
-            let src = build_lean_textured_mesh_wgsl(solid, coverage);
+            let src = build_lean_textured_mesh_wgsl_with(solid, coverage, self.shader_caps());
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
@@ -476,27 +516,32 @@ const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
 
 const STANDARD_PIPELINE_SLOTS: usize = 4 * MeshPipelineKey::KEY_COUNT;
 const SOLID_PIPELINE_SLOTS: usize = 8;
+const COATED_BASE_SLOT: usize = STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
 const LEAN_TEXTURED_PIPELINE_SLOTS: usize = 2 * MeshPipelineKey::KEY_COUNT;
 const LEAN_SOLID_PIPELINE_SLOTS: usize = 4;
+const LEAN_TEXTURED_BASE_SLOT: usize =
+    COATED_BASE_SLOT + STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
 const LEAN_UNTEXTURED_PIPELINE_SLOTS: usize = MeshPipelineKey::KEY_COUNT;
-const TOTAL_LIT_PIPELINE_SLOTS: usize = STANDARD_PIPELINE_SLOTS
-    + SOLID_PIPELINE_SLOTS
-    + LEAN_TEXTURED_PIPELINE_SLOTS
-    + LEAN_SOLID_PIPELINE_SLOTS
-    + LEAN_UNTEXTURED_PIPELINE_SLOTS
-    + LEAN_SOLID_PIPELINE_SLOTS;
+const LEAN_UNTEXTURED_BASE_SLOT: usize =
+    LEAN_TEXTURED_BASE_SLOT + LEAN_TEXTURED_PIPELINE_SLOTS + LEAN_SOLID_PIPELINE_SLOTS;
+const TOTAL_LIT_PIPELINE_SLOTS: usize =
+    LEAN_UNTEXTURED_BASE_SLOT + LEAN_UNTEXTURED_PIPELINE_SLOTS + LEAN_SOLID_PIPELINE_SLOTS;
 
 #[derive(Debug)]
 pub(crate) struct SharedMeshPipelines {
     resources: Arc<SharedMeshResources>,
     formats: TargetFormats,
-    /// Standard (cutout / coverage / translucent) pipelines: one per [`MeshPipelineKey::index`],
-    /// repeated per non-solid lit shader variant.
+    /// Full-physical (cutout / coverage / translucent) pipelines: one per
+    /// [`MeshPipelineKey::index`], repeated per non-solid lit shader variant.
     pipelines: [OnceLock<wgpu::RenderPipeline>; STANDARD_PIPELINE_SLOTS],
     /// Pure-solid (`no discard`) opaque color pipelines for [`OpaqueColorMode::Solid`] (`Less`,
     /// depth-write on) and [`OpaqueColorMode::SolidAfterPrepass`] (`Equal`, depth-write off),
     /// indexed by `(after_prepass << 2) | (detail << 1) | double_sided`.
     solid_pipelines: [OnceLock<wgpu::RenderPipeline>; SOLID_PIPELINE_SLOTS],
+    /// `CoatedSurface` non-solid pipelines (`coverage × detail × KEY_COUNT`).
+    coated_pipelines: [OnceLock<wgpu::RenderPipeline>; STANDARD_PIPELINE_SLOTS],
+    /// `CoatedSurface` solid pipelines (`(after_prepass << 2) | (detail << 1) | double_sided`).
+    coated_solid_pipelines: [OnceLock<wgpu::RenderPipeline>; SOLID_PIPELINE_SLOTS],
     /// Lean textured `StandardMaterial` non-solid pipelines (`coverage = false/true` × `KEY_COUNT`).
     lean_textured_pipelines: [OnceLock<wgpu::RenderPipeline>; LEAN_TEXTURED_PIPELINE_SLOTS],
     /// Lean textured `StandardMaterial` solid pipelines (`(after_prepass << 1) | double_sided`).
@@ -524,6 +569,8 @@ impl SharedMeshPipelines {
             formats,
             pipelines: std::array::from_fn(|_| OnceLock::new()),
             solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            coated_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            coated_solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
             lean_textured_pipelines: std::array::from_fn(|_| OnceLock::new()),
             lean_textured_solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
             lean_untextured_pipelines: std::array::from_fn(|_| OnceLock::new()),
@@ -544,6 +591,8 @@ impl SharedMeshPipelines {
         };
         count(&self.pipelines)
             + count(&self.solid_pipelines)
+            + count(&self.coated_pipelines)
+            + count(&self.coated_solid_pipelines)
             + count(&self.lean_textured_pipelines)
             + count(&self.lean_textured_solid_pipelines)
             + count(&self.lean_untextured_pipelines)
@@ -571,7 +620,7 @@ impl SharedMeshPipelines {
     ) -> usize {
         let coverage = key.covers(self.formats.samples);
         match mode.profile {
-            MeshShadingProfile::Physical => match mode.opaque {
+            MeshShadingProfile::FullPhysical => match mode.opaque {
                 OpaqueColorMode::Standard => {
                     let detail = key.surface_detail;
                     key.index() + shader_index(false, coverage, detail) * MeshPipelineKey::KEY_COUNT
@@ -581,39 +630,50 @@ impl SharedMeshPipelines {
                     STANDARD_PIPELINE_SLOTS + Self::solid_slot(key, true)
                 }
             },
-            MeshShadingProfile::LeanTextured => {
-                let base = STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
-                match mode.opaque {
-                    OpaqueColorMode::Standard => {
-                        base + key.index() + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT)
-                    }
-                    OpaqueColorMode::Solid => {
-                        base + LEAN_TEXTURED_PIPELINE_SLOTS
-                            + Self::lean_solid_slot(key.double_sided, false)
-                    }
-                    OpaqueColorMode::SolidAfterPrepass => {
-                        base + LEAN_TEXTURED_PIPELINE_SLOTS
-                            + Self::lean_solid_slot(key.double_sided, true)
-                    }
+            MeshShadingProfile::CoatedSurface => match mode.opaque {
+                OpaqueColorMode::Standard => {
+                    let detail = key.surface_detail;
+                    COATED_BASE_SLOT
+                        + key.index()
+                        + shader_index(false, coverage, detail) * MeshPipelineKey::KEY_COUNT
                 }
-            }
-            MeshShadingProfile::LeanUntextured => {
-                let base = STANDARD_PIPELINE_SLOTS
-                    + SOLID_PIPELINE_SLOTS
-                    + LEAN_TEXTURED_PIPELINE_SLOTS
-                    + LEAN_SOLID_PIPELINE_SLOTS;
-                match mode.opaque {
-                    OpaqueColorMode::Standard => base + key.index(),
-                    OpaqueColorMode::Solid => {
-                        base + LEAN_UNTEXTURED_PIPELINE_SLOTS
-                            + Self::lean_solid_slot(key.double_sided, false)
-                    }
-                    OpaqueColorMode::SolidAfterPrepass => {
-                        base + LEAN_UNTEXTURED_PIPELINE_SLOTS
-                            + Self::lean_solid_slot(key.double_sided, true)
-                    }
+                OpaqueColorMode::Solid => {
+                    COATED_BASE_SLOT + STANDARD_PIPELINE_SLOTS + Self::solid_slot(key, false)
                 }
-            }
+                OpaqueColorMode::SolidAfterPrepass => {
+                    COATED_BASE_SLOT + STANDARD_PIPELINE_SLOTS + Self::solid_slot(key, true)
+                }
+            },
+            MeshShadingProfile::LeanTextured => match mode.opaque {
+                OpaqueColorMode::Standard => {
+                    LEAN_TEXTURED_BASE_SLOT
+                        + key.index()
+                        + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT)
+                }
+                OpaqueColorMode::Solid => {
+                    LEAN_TEXTURED_BASE_SLOT
+                        + LEAN_TEXTURED_PIPELINE_SLOTS
+                        + Self::lean_solid_slot(key.double_sided, false)
+                }
+                OpaqueColorMode::SolidAfterPrepass => {
+                    LEAN_TEXTURED_BASE_SLOT
+                        + LEAN_TEXTURED_PIPELINE_SLOTS
+                        + Self::lean_solid_slot(key.double_sided, true)
+                }
+            },
+            MeshShadingProfile::LeanUntextured => match mode.opaque {
+                OpaqueColorMode::Standard => LEAN_UNTEXTURED_BASE_SLOT + key.index(),
+                OpaqueColorMode::Solid => {
+                    LEAN_UNTEXTURED_BASE_SLOT
+                        + LEAN_UNTEXTURED_PIPELINE_SLOTS
+                        + Self::lean_solid_slot(key.double_sided, false)
+                }
+                OpaqueColorMode::SolidAfterPrepass => {
+                    LEAN_UNTEXTURED_BASE_SLOT
+                        + LEAN_UNTEXTURED_PIPELINE_SLOTS
+                        + Self::lean_solid_slot(key.double_sided, true)
+                }
+            },
         }
     }
 
@@ -626,7 +686,7 @@ impl SharedMeshPipelines {
     pub(crate) fn has_pipeline_for_mode(&self, key: MeshPipelineKey, mode: MeshColorMode) -> bool {
         let coverage = key.covers(self.formats.samples);
         match mode.profile {
-            MeshShadingProfile::Physical => match mode.opaque {
+            MeshShadingProfile::FullPhysical => match mode.opaque {
                 OpaqueColorMode::Standard => {
                     let slot = key.index()
                         + shader_index(false, coverage, key.surface_detail)
@@ -637,6 +697,21 @@ impl SharedMeshPipelines {
                     .get()
                     .is_some(),
                 OpaqueColorMode::SolidAfterPrepass => self.solid_pipelines
+                    [Self::solid_slot(key, true)]
+                .get()
+                .is_some(),
+            },
+            MeshShadingProfile::CoatedSurface => match mode.opaque {
+                OpaqueColorMode::Standard => {
+                    let slot = key.index()
+                        + shader_index(false, coverage, key.surface_detail)
+                            * MeshPipelineKey::KEY_COUNT;
+                    self.coated_pipelines[slot].get().is_some()
+                }
+                OpaqueColorMode::Solid => self.coated_solid_pipelines[Self::solid_slot(key, false)]
+                    .get()
+                    .is_some(),
+                OpaqueColorMode::SolidAfterPrepass => self.coated_solid_pipelines
                     [Self::solid_slot(key, true)]
                 .get()
                 .is_some(),
@@ -726,6 +801,32 @@ impl SharedMeshPipelines {
         })
     }
 
+    #[inline]
+    fn standard_blend_and_msaa(
+        &self,
+        key: MeshPipelineKey,
+        coverage: bool,
+    ) -> (Option<wgpu::BlendState>, wgpu::MultisampleState) {
+        if coverage {
+            (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
+        } else {
+            (key.blend.to_blend_state(), self.formats.multisample())
+        }
+    }
+
+    #[inline]
+    const fn solid_depth_and_label(
+        after_prepass: bool,
+        solid_label: &'static str,
+        prepass_label: &'static str,
+    ) -> (bool, wgpu::CompareFunction, &'static str) {
+        if after_prepass {
+            (false, wgpu::CompareFunction::Equal, prepass_label)
+        } else {
+            (true, wgpu::CompareFunction::Less, solid_label)
+        }
+    }
+
     pub(crate) fn pipeline_for_mode(
         &self,
         key: MeshPipelineKey,
@@ -733,18 +834,14 @@ impl SharedMeshPipelines {
     ) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
         match mode.profile {
-            MeshShadingProfile::Physical => match mode.opaque {
+            MeshShadingProfile::FullPhysical => match mode.opaque {
                 OpaqueColorMode::Standard => {
                     let detail = key.surface_detail;
                     let idx = key.index()
                         + shader_index(false, coverage, detail) * MeshPipelineKey::KEY_COUNT;
                     self.pipelines[idx].get_or_init(|| {
                         let shader = self.resources.shader(false, coverage, detail);
-                        let (blend, multisample) = if coverage {
-                            (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
-                        } else {
-                            (key.blend.to_blend_state(), self.formats.multisample())
-                        };
+                        let (blend, multisample) = self.standard_blend_and_msaa(key, coverage);
                         self.build_lit_pipeline(
                             "relic-mesh-pipeline",
                             shader,
@@ -764,19 +861,57 @@ impl SharedMeshPipelines {
                     let idx = Self::solid_slot(key, after_prepass);
                     self.solid_pipelines[idx].get_or_init(|| {
                         let shader = self.resources.shader(true, false, detail);
-                        let (depth_write, compare, label) = if after_prepass {
-                            (
-                                false,
-                                wgpu::CompareFunction::Equal,
-                                "relic-mesh-solid-prepass-pipeline",
-                            )
-                        } else {
-                            (
-                                true,
-                                wgpu::CompareFunction::Less,
-                                "relic-mesh-solid-pipeline",
-                            )
-                        };
+                        let (depth_write, compare, label) = Self::solid_depth_and_label(
+                            after_prepass,
+                            "relic-mesh-solid-pipeline",
+                            "relic-mesh-solid-prepass-pipeline",
+                        );
+                        self.build_lit_pipeline(
+                            label,
+                            shader,
+                            mode.profile,
+                            detail,
+                            None,
+                            self.formats.multisample(),
+                            key.double_sided,
+                            depth_write,
+                            compare,
+                        )
+                    })
+                }
+            },
+            MeshShadingProfile::CoatedSurface => match mode.opaque {
+                OpaqueColorMode::Standard => {
+                    let detail = key.surface_detail;
+                    let idx = key.index()
+                        + shader_index(false, coverage, detail) * MeshPipelineKey::KEY_COUNT;
+                    self.coated_pipelines[idx].get_or_init(|| {
+                        let shader = self.resources.coated_shader(false, coverage, detail);
+                        let (blend, multisample) = self.standard_blend_and_msaa(key, coverage);
+                        self.build_lit_pipeline(
+                            "relic-mesh-coated-pipeline",
+                            shader,
+                            mode.profile,
+                            detail,
+                            blend,
+                            multisample,
+                            key.double_sided,
+                            key.depth_write,
+                            wgpu::CompareFunction::LessEqual,
+                        )
+                    })
+                }
+                OpaqueColorMode::Solid | OpaqueColorMode::SolidAfterPrepass => {
+                    let after_prepass = mode.opaque == OpaqueColorMode::SolidAfterPrepass;
+                    let detail = key.surface_detail;
+                    let idx = Self::solid_slot(key, after_prepass);
+                    self.coated_solid_pipelines[idx].get_or_init(|| {
+                        let shader = self.resources.coated_shader(true, false, detail);
+                        let (depth_write, compare, label) = Self::solid_depth_and_label(
+                            after_prepass,
+                            "relic-mesh-coated-solid-pipeline",
+                            "relic-mesh-coated-solid-prepass-pipeline",
+                        );
                         self.build_lit_pipeline(
                             label,
                             shader,
@@ -796,11 +931,7 @@ impl SharedMeshPipelines {
                     let idx = key.index() + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT);
                     self.lean_textured_pipelines[idx].get_or_init(|| {
                         let shader = self.resources.lean_textured_shader(false, coverage);
-                        let (blend, multisample) = if coverage {
-                            (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
-                        } else {
-                            (key.blend.to_blend_state(), self.formats.multisample())
-                        };
+                        let (blend, multisample) = self.standard_blend_and_msaa(key, coverage);
                         self.build_lit_pipeline(
                             "relic-mesh-lean-textured-pipeline",
                             shader,
@@ -819,19 +950,11 @@ impl SharedMeshPipelines {
                     let idx = Self::lean_solid_slot(key.double_sided, after_prepass);
                     self.lean_textured_solid_pipelines[idx].get_or_init(|| {
                         let shader = self.resources.lean_textured_shader(true, false);
-                        let (depth_write, compare, label) = if after_prepass {
-                            (
-                                false,
-                                wgpu::CompareFunction::Equal,
-                                "relic-mesh-lean-textured-solid-prepass-pipeline",
-                            )
-                        } else {
-                            (
-                                true,
-                                wgpu::CompareFunction::Less,
-                                "relic-mesh-lean-textured-solid-pipeline",
-                            )
-                        };
+                        let (depth_write, compare, label) = Self::solid_depth_and_label(
+                            after_prepass,
+                            "relic-mesh-lean-textured-solid-pipeline",
+                            "relic-mesh-lean-textured-solid-prepass-pipeline",
+                        );
                         self.build_lit_pipeline(
                             label,
                             shader,
@@ -869,19 +992,11 @@ impl SharedMeshPipelines {
                     let idx = Self::lean_solid_slot(key.double_sided, after_prepass);
                     self.lean_untextured_solid_pipelines[idx].get_or_init(|| {
                         let shader = self.resources.lean_untextured_shader(true);
-                        let (depth_write, compare, label) = if after_prepass {
-                            (
-                                false,
-                                wgpu::CompareFunction::Equal,
-                                "relic-mesh-lean-untextured-solid-prepass-pipeline",
-                            )
-                        } else {
-                            (
-                                true,
-                                wgpu::CompareFunction::Less,
-                                "relic-mesh-lean-untextured-solid-pipeline",
-                            )
-                        };
+                        let (depth_write, compare, label) = Self::solid_depth_and_label(
+                            after_prepass,
+                            "relic-mesh-lean-untextured-solid-pipeline",
+                            "relic-mesh-lean-untextured-solid-prepass-pipeline",
+                        );
                         self.build_lit_pipeline(
                             label,
                             shader,
@@ -944,6 +1059,23 @@ impl SharedMeshPipelines {
                 attributes: &LIGHTMAP_UV_ATTRS,
             }),
         ];
+        let coated_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &COATED_SURFACE_INSTANCE_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: LIGHTMAP_UV_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LIGHTMAP_UV_ATTRS,
+            }),
+        ];
         let full_buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVertex>() as u64,
@@ -961,6 +1093,11 @@ impl SharedMeshPipelines {
                 attributes: &LIGHTMAP_UV_ATTRS,
             }),
         ];
+        let detail_or_std = if detail {
+            &self.resources.detail_layout
+        } else {
+            &self.resources.layout
+        };
         let (layout, buffers): (
             &wgpu::PipelineLayout,
             &[Option<wgpu::VertexBufferLayout<'_>>],
@@ -969,14 +1106,8 @@ impl SharedMeshPipelines {
                 (&self.resources.lean_untextured_layout, &untextured_buffers)
             }
             MeshShadingProfile::LeanTextured => (&self.resources.layout, &lean_textured_buffers),
-            MeshShadingProfile::Physical => (
-                if detail {
-                    &self.resources.detail_layout
-                } else {
-                    &self.resources.layout
-                },
-                &full_buffers,
-            ),
+            MeshShadingProfile::CoatedSurface => (detail_or_std, &coated_buffers),
+            MeshShadingProfile::FullPhysical => (detail_or_std, &full_buffers),
         };
         let cull_mode = if double_sided {
             None

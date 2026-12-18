@@ -110,9 +110,9 @@ pub use compute::{
 pub use context::supports_compute;
 pub use context::{
     CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
-    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SHADER_F16_FEATURES, SceneUniforms,
-    TargetFormats, supported_hdr_compact_features, supported_shader_f16_features,
-    supports_hdr_compact, supports_shader_f16,
+    GpuContextOptions, HDR_COMPACT_FEATURES, RenderError, SHADER_F16_FEATURES, SUBGROUP_FEATURES,
+    SceneUniforms, TargetFormats, supported_hdr_compact_features, supported_shader_f16_features,
+    supported_subgroup_features, supports_hdr_compact, supports_shader_f16, supports_subgroups,
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};

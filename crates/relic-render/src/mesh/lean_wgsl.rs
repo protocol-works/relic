@@ -10,13 +10,19 @@
 //! isotropic `LeanBrdfSurface` instead of the `34`-float physical `BrdfSurface`.
 
 #[path = "lean_brdf_wgsl.rs"]
-mod brdf;
+pub(crate) mod brdf;
+#[path = "coated_wgsl.rs"]
+pub(crate) mod coated;
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
 use crate::light_clusters::{
-    LIGHT_CLUSTER_WGSL, lean_light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
+    LIGHT_CLUSTER_WGSL, MeshShaderCaps, lean_light_point_tail_loop_wgsl_with,
+    light_cluster_uniform_init_wgsl, light_prefix_loop_wgsl_with, wgsl_enable_directives,
 };
-use brdf::{LEAN_BRDF_CORE_WGSL, LEAN_LIGHT_BODY_WGSL, LEAN_PERTURB_NORMAL_WGSL};
+use brdf::{
+    LEAN_BRDF_CORE_F16_WGSL, LEAN_BRDF_CORE_WGSL, LEAN_LIGHT_BODY_F16_WGSL, LEAN_LIGHT_BODY_WGSL,
+    LEAN_PERTURB_NORMAL_WGSL, LEAN_SHARED_LTC_ENV_WGSL, MESH_PLAIN_POINT_BODY_F16_WGSL,
+};
 
 use super::InstanceData;
 use super::lighting_ext_wgsl::SPOT_GOBO_WGSL;
@@ -27,14 +33,19 @@ use super::wgsl::MESH_PLAIN_POINT_BODY_WGSL;
 
 /// Internal PBR shader profile selected automatically per draw from its
 /// [`relic_core::StandardMaterial`] and resolved textures, preserving zero public API changes and
-/// bit-identical visual output.
+/// visually equivalent output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum MeshShadingProfile {
     /// Full `PhysicalMaterial` shader supporting clearcoat, sheen, refractive transmission,
     /// custom dielectric IOR, thin-surface translucency, anisotropy, thin-film iridescence,
     /// wetness, stochastic glints, shadow catchers, and optional `@group(2)` surface detail.
     #[default]
-    Physical,
+    FullPhysical,
+    /// Coated and micro-surface PBR shader supporting clearcoat, wetness, Charlie velvet sheen,
+    /// stochastic glints, custom dielectric IOR, and optional `@group(2)` `DetailMap` /
+    /// `Parallax` / `hex_tiling`, dropping `transmission_grab`, Beer–Lambert volume absorption,
+    /// thin-surface translucency, anisotropy tangent frames, and iridescence varyings/registers.
+    CoatedSurface,
     /// Lean `StandardMaterial` metallic-roughness PBR shader reading `@group(1)` material
     /// textures and lightmaps (`8` varyings instead of `12`, `17`-float isotropic
     /// `LeanBrdfSurface`, zero extended physical lobes).
@@ -389,7 +400,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         dp1 = dpdx(in.world_pos);
         dp2 = dpdy(in.world_pos);
     }
-
+/*CLUSTER_MASK*/
     let albedo = in.color_metallic.rgb;
     let alpha = clamp(in.mat_params.z, 0.0, 1.0);
 /*SHADOW_FADE*/
@@ -451,7 +462,7 @@ const LEAN_TEXTURED_FRAGMENT_HEAD_WGSL: &str = r#"
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 /*MATERIAL_SAMPLES*/
-
+/*CLUSTER_MASK*/
 /*ALBEDO*/
 /*CUTOUT*/
 
@@ -582,8 +593,215 @@ const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
 }
 "#;
 
-/// Builds the complete WGSL module for [`MeshShadingProfile::LeanUntextured`].
+const LEAN_UNTEXTURED_FRAGMENT_HEAD_F16_WGSL: &str = r#"
+@fragment
+fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let unit_world_n = normalize(in.world_normal);
+    let dn1 = dpdx(unit_world_n);
+    let dn2 = dpdy(unit_world_n);
+    var dp1 = vec3<f32>(0.0);
+    var dp2 = vec3<f32>(0.0);
+    if (u.gobos[0].atlas_rect.w >= 0.5) {
+        dp1 = dpdx(in.world_pos);
+        dp2 = dpdy(in.world_pos);
+    }
+/*CLUSTER_MASK*/
+    let albedo = in.color_metallic.rgb;
+    let alpha = clamp(in.mat_params.z, 0.0, 1.0);
+/*SHADOW_FADE*/
+
+    let glow = in.emissive_fog_shadow_ao.x;
+    var shaded = albedo;
+
+    if (glow >= 0.0) {
+        let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
+        let metallic_h = f16(metallic);
+        let albedo_h = vec3<f16>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(65504.0)));
+        let base_raw_roughness = clamp(in.mat_params.x, 0.045, 1.0);
+        let rim_strength = max(in.mat_params.y, 0.0);
+        let receive_shadow = (shadow_mode >= 0.5) && (u.counts.y > 0.0);
+        let ao = 1.0;
+
+        let face_sign = select(-1.0, 1.0, front_facing);
+        let geom_n = unit_world_n * face_sign;
+        let n = geom_n;
+        let n_h = vec3<f16>(n);
+        let roughness = specular_aa_roughness_f16_safe(base_raw_roughness, dn1, dn2);
+        let roughness_h = f16(roughness);
+
+        let v = normalize(u.camera_pos.xyz - in.world_pos);
+        let v_h = vec3<f16>(v);
+        let ndotv_h = max(dot(n_h, v_h), 1e-3h);
+        let f0_h = mix(vec3<f16>(0.04h), albedo_h, metallic_h);
+
+        let ibl_intensity = u.ibl_params.x;
+        var brdf_xy = vec2<f16>(1.0h, 0.0h);
+        var ms_k_h = 0.0h;
+        if ((ibl_intensity > 0.0) || (u.irr_fog.w > 0.5)) {
+            brdf_xy = vec2<f16>(sample_brdf_lut(vec2<f32>(f32(ndotv_h), roughness)).xy);
+            let e_ss = max(brdf_xy.x + brdf_xy.y, 0.05h);
+            ms_k_h = select(0.0h, 1.0h / e_ss - 1.0h, u.irr_fog.w > 0.5);
+        }
+        let surf = build_lean_brdf_surface_h(
+            n_h, v_h, ndotv_h, albedo_h, f0_h, metallic_h, roughness_h, ms_k_h,
+        );
+
+        let env_scale = max(u.env_params.x, 0.0);
+        let rim_global = max(u.env_params.y, 0.0);
+        let bevel_strength = u.env_params.z;
+        let studio_fill = max(u.irr_fog.z, 0.0);
+
+        let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
+        let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
+
+        var pre_hdr = kd_env * albedo * irradiance_volume_light(in.world_pos, n)
+            + albedo * (glow * 1.15);
+        let rim_factor = rim_strength * rim_global * studio_fill;
+        if (rim_factor > 0.0) {
+            pre_hdr += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
+                * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75);
+        }
+
+        var lo = vec3<f32>(0.0);
+        var hemi_extra = vec3<f32>(0.0);
+        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
+        var primary_key_tint = vec3<f32>(1.0);
+        var found_dir = false;
+
+"#;
+
+const LEAN_TEXTURED_FRAGMENT_HEAD_F16_WGSL: &str = r#"
+@fragment
+fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+/*MATERIAL_SAMPLES*/
+/*CLUSTER_MASK*/
+/*ALBEDO*/
+/*CUTOUT*/
+
+/*SHADOW_FADE*/
+
+    let glow = in.emissive_fog_shadow_ao.x;
+    var shaded = albedo;
+
+    if (glow >= 0.0) {
+        let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
+        let metallic_h = f16(metallic);
+        let albedo_h = vec3<f16>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(65504.0)));
+        let base_raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.045, 1.0);
+        let rim_strength = max(in.mat_params.y, 0.0);
+        let normal_scale = in.mat_params.w;
+        let receive_shadow = (shadow_mode >= 0.5) && (u.counts.y > 0.0);
+        let ao_intensity = clamp(in.emissive_fog_shadow_ao.w, 0.0, 1.0);
+        let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
+
+        let face_sign = select(-1.0, 1.0, front_facing);
+        let geom_n = unit_world_n * face_sign;
+/*NORMAL*/
+        let n = mapped_n;
+        let n_h = vec3<f16>(n);
+        let roughness = specular_aa_roughness_f16_safe(base_raw_roughness, dn1, dn2);
+        let roughness_h = f16(roughness);
+
+        let v = normalize(u.camera_pos.xyz - in.world_pos);
+        let v_h = vec3<f16>(v);
+        let ndotv_h = max(dot(n_h, v_h), 1e-3h);
+        let f0_h = mix(vec3<f16>(0.04h), albedo_h, metallic_h);
+
+        let ibl_intensity = u.ibl_params.x;
+        var brdf_xy = vec2<f16>(1.0h, 0.0h);
+        var ms_k_h = 0.0h;
+        if ((ibl_intensity > 0.0) || (u.irr_fog.w > 0.5)) {
+            brdf_xy = vec2<f16>(sample_brdf_lut(vec2<f32>(f32(ndotv_h), roughness)).xy);
+            let e_ss = max(brdf_xy.x + brdf_xy.y, 0.05h);
+            ms_k_h = select(0.0h, 1.0h / e_ss - 1.0h, u.irr_fog.w > 0.5);
+        }
+        let surf = build_lean_brdf_surface_h(
+            n_h, v_h, ndotv_h, albedo_h, f0_h, metallic_h, roughness_h, ms_k_h,
+        );
+
+        let env_scale = max(u.env_params.x, 0.0);
+        let rim_global = max(u.env_params.y, 0.0);
+        let bevel_strength = u.env_params.z;
+        let studio_fill = max(u.irr_fog.z, 0.0);
+
+        let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
+        let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
+
+        var pre_hdr = baked_diffuse(
+            lightmap_sample, kd_env * albedo * ao,
+            in.world_pos, n, geom_n,
+        ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
+        let rim_factor = rim_strength * rim_global * studio_fill;
+        if (rim_factor > 0.0) {
+            pre_hdr += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
+                * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
+        }
+
+        var lo = vec3<f32>(0.0);
+        var hemi_extra = vec3<f32>(0.0);
+        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
+        var primary_key_tint = vec3<f32>(1.0);
+        var found_dir = false;
+
+"#;
+
+const LEAN_FRAGMENT_MID_F16_WGSL: &str = r#"
+        var post_direct = vec3<f32>(0.0);
+        let ms_comp = vec3<f32>(vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
+        if ((rim_global > 0.0) && (env_scale > 0.0) && (studio_fill > 0.0)) {
+            let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
+            let fill_dir_h = vec3<f16>(fill_dir);
+            let fill_ndotl_h = dot(surf.n, fill_dir_h);
+            if (fill_ndotl_h > 0.0h) {
+                let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
+                post_direct += eval_lean_direct_brdf_h(surf, fill_dir_h, fill_ndotl_h, fill_rad);
+            }
+        }
+
+        let refl = reflect(-v, n);
+        var ambient_diff = vec3<f32>(0.0);
+        var env_spec = vec3<f32>(0.0);
+        let f_env = vec3<f32>(f_env_h);
+
+        if (ibl_intensity > 0.0) {
+            let rot_n = rotate_env_y(n, u.ibl_params.y, u.ibl_params.z);
+            let rot_refl = rotate_env_y(refl, u.ibl_params.y, u.ibl_params.z);
+            let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
+            let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
+
+            ambient_diff = kd_env * albedo
+                * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
+            env_spec = prefiltered * (f_env * f32(brdf_xy.x) + vec3<f32>(f32(brdf_xy.y))) * ms_comp * ao;
+        } else {
+            let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
+            ambient_diff = kd_env * albedo
+                * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
+            env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
+                * f_env * ms_comp * env_scale * ao;
+        }
+
+        ambient_diff += pre_hdr;
+
+        var bevel = vec3<f32>(0.0);
+        if (bevel_strength > 0.0001) {
+            let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
+            let ndl = max(dot(n, primary_key_dir), 0.0);
+            let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
+            bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
+        }
+        let non_point_hdr = ambient_diff + env_spec + bevel + post_direct;
+
+"#;
+
+/// Builds the complete WGSL module for [`MeshShadingProfile::LeanUntextured`] (`f32`, non-subgroup).
+#[cfg(test)]
 pub(crate) fn build_lean_untextured_mesh_wgsl(solid: bool) -> String {
+    build_lean_untextured_mesh_wgsl_with(solid, MeshShaderCaps::default())
+}
+
+/// Builds the complete WGSL module for [`MeshShadingProfile::LeanUntextured`] with optional
+/// mixed-precision `enable f16;` BRDF and `subgroupOr` cluster-mask scalarization.
+pub(crate) fn build_lean_untextured_mesh_wgsl_with(solid: bool, caps: MeshShaderCaps) -> String {
     let shadow_fade = if solid {
         LEAN_SOLID_SHADOW_FADE_WGSL
     } else {
@@ -613,17 +831,49 @@ pub(crate) fn build_lean_untextured_mesh_wgsl(solid: bool) -> String {
                 ),
         )
     };
+    let enables = wgsl_enable_directives(caps);
+    let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
+    let (brdf_core, frag_head, light_body, frag_mid, point_body) = if caps.shader_f16 {
+        (
+            LEAN_BRDF_CORE_F16_WGSL,
+            LEAN_UNTEXTURED_FRAGMENT_HEAD_F16_WGSL,
+            LEAN_LIGHT_BODY_F16_WGSL,
+            LEAN_FRAGMENT_MID_F16_WGSL,
+            MESH_PLAIN_POINT_BODY_F16_WGSL,
+        )
+    } else {
+        (
+            LEAN_BRDF_CORE_WGSL,
+            LEAN_UNTEXTURED_FRAGMENT_HEAD_WGSL,
+            LEAN_LIGHT_BODY_WGSL,
+            LEAN_FRAGMENT_MID_WGSL,
+            MESH_PLAIN_POINT_BODY_WGSL,
+        )
+    };
     format!(
-        "{header}\n{helpers}\n{vertex}\n{LEAN_BRDF_CORE_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{LEAN_FRAGMENT_MID_WGSL}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{helpers}\n{vertex}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
         lit_irradiance_volume_wgsl(),
-        LEAN_UNTEXTURED_FRAGMENT_HEAD_WGSL.replace("/*SHADOW_FADE*/", shadow_fade),
-        light_prefix_loop_wgsl(LEAN_LIGHT_BODY_WGSL),
-        lean_light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL),
+        frag_head
+            .replace("/*CLUSTER_MASK*/", cluster_init)
+            .replace("/*SHADOW_FADE*/", shadow_fade),
+        light_prefix_loop_wgsl_with(light_body, caps.subgroups),
+        lean_light_point_tail_loop_wgsl_with(point_body, caps.shader_f16),
     )
 }
 
-/// Builds the complete WGSL module for [`MeshShadingProfile::LeanTextured`].
+/// Builds the complete WGSL module for [`MeshShadingProfile::LeanTextured`] (`f32`, non-subgroup).
+#[cfg(test)]
 pub(crate) fn build_lean_textured_mesh_wgsl(solid: bool, coverage: bool) -> String {
+    build_lean_textured_mesh_wgsl_with(solid, coverage, MeshShaderCaps::default())
+}
+
+/// Builds the complete WGSL module for [`MeshShadingProfile::LeanTextured`] with optional
+/// mixed-precision `enable f16;` BRDF and `subgroupOr` cluster-mask scalarization.
+pub(crate) fn build_lean_textured_mesh_wgsl_with(
+    solid: bool,
+    coverage: bool,
+    caps: MeshShaderCaps,
+) -> String {
     let (cutout, shadow_fade, helpers) = if solid {
         (
             LEAN_TEXTURED_SOLID_ALPHA_WGSL,
@@ -667,17 +917,37 @@ pub(crate) fn build_lean_textured_mesh_wgsl(solid: bool, coverage: bool) -> Stri
                 ),
         )
     };
+    let enables = wgsl_enable_directives(caps);
+    let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
+    let (brdf_core, frag_head, light_body, frag_mid, point_body) = if caps.shader_f16 {
+        (
+            LEAN_BRDF_CORE_F16_WGSL,
+            LEAN_TEXTURED_FRAGMENT_HEAD_F16_WGSL,
+            LEAN_LIGHT_BODY_F16_WGSL,
+            LEAN_FRAGMENT_MID_F16_WGSL,
+            MESH_PLAIN_POINT_BODY_F16_WGSL,
+        )
+    } else {
+        (
+            LEAN_BRDF_CORE_WGSL,
+            LEAN_TEXTURED_FRAGMENT_HEAD_WGSL,
+            LEAN_LIGHT_BODY_WGSL,
+            LEAN_FRAGMENT_MID_WGSL,
+            MESH_PLAIN_POINT_BODY_WGSL,
+        )
+    };
     format!(
-        "{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{LEAN_BRDF_CORE_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{LEAN_FRAGMENT_MID_WGSL}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
         lit_irradiance_volume_wgsl(),
-        LEAN_TEXTURED_FRAGMENT_HEAD_WGSL
+        frag_head
             .replace("/*MATERIAL_SAMPLES*/", BASE_SAMPLES_WGSL)
+            .replace("/*CLUSTER_MASK*/", cluster_init)
             .replace("/*ALBEDO*/", BASE_ALBEDO_WGSL)
             .replace("/*NORMAL*/", BASE_NORMAL_WGSL)
             .replace("/*CUTOUT*/", cutout)
             .replace("/*SHADOW_FADE*/", shadow_fade),
-        light_prefix_loop_wgsl(LEAN_LIGHT_BODY_WGSL),
-        lean_light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL),
+        light_prefix_loop_wgsl_with(light_body, caps.subgroups),
+        lean_light_point_tail_loop_wgsl_with(point_body, caps.shader_f16),
     )
 }
 
@@ -772,6 +1042,136 @@ mod tests {
                     !src.contains(excluded),
                     "lean textured WGSL unexpectedly contains `{excluded}`"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn coated_surface_instance_attrs_and_wgsl_drop_transmission_aniso_and_iridescence() {
+        use super::coated::{COATED_SURFACE_INSTANCE_ATTRS, build_coated_surface_mesh_wgsl_with};
+
+        assert_eq!(COATED_SURFACE_INSTANCE_ATTRS.len(), 10);
+        assert_eq!(
+            COATED_SURFACE_INSTANCE_ATTRS[7].offset,
+            std::mem::offset_of!(InstanceData, physical_params) as u64
+        );
+        assert_eq!(
+            COATED_SURFACE_INSTANCE_ATTRS[8].offset,
+            std::mem::offset_of!(InstanceData, sheen_params) as u64
+        );
+        assert_eq!(
+            COATED_SURFACE_INSTANCE_ATTRS[9].offset,
+            std::mem::offset_of!(InstanceData, lightmap_transform) as u64
+        );
+        for (solid, coverage, detail) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let src = build_coated_surface_mesh_wgsl_with(
+                solid,
+                coverage,
+                detail,
+                MeshShaderCaps::default(),
+            );
+            assert!(!src.contains("/*"), "unreplaced marker in coated WGSL");
+            for required in [
+                "apply_material_wetness",
+                "eval_glint_direct_params",
+                "d_charlie_inv",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "coated WGSL missing `{required}` (detail={detail})"
+                );
+            }
+            for excluded in [
+                "transmission_grab",
+                "iridescent_f0",
+                "aniso_direction",
+                "translucency_of",
+                "inst_volume_iridescence",
+                "inst_aniso_film",
+            ] {
+                assert!(
+                    !src.contains(excluded),
+                    "coated WGSL unexpectedly contains `{excluded}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f16_and_subgroups_permutations_enforce_precision_guards_and_uniform_control_flow() {
+        use super::coated::build_coated_surface_mesh_wgsl_with;
+        use crate::light_clusters::wgsl_enable_directives_for_target;
+        use crate::mesh::wgsl::build_mesh_wgsl_mode_with;
+
+        assert_eq!(
+            wgsl_enable_directives_for_target(MeshShaderCaps::default(), true),
+            ""
+        );
+        let both = MeshShaderCaps {
+            shader_f16: true,
+            subgroups: true,
+        };
+        assert_eq!(
+            wgsl_enable_directives_for_target(both, true),
+            "enable f16;\nenable subgroups;\n"
+        );
+        assert_eq!(
+            wgsl_enable_directives_for_target(both, false),
+            "enable f16;\n"
+        );
+
+        for shader_f16 in [false, true] {
+            for subgroups in [false, true] {
+                let caps = MeshShaderCaps {
+                    shader_f16,
+                    subgroups,
+                };
+                let shaders = [
+                    (
+                        "lean_untextured",
+                        build_lean_untextured_mesh_wgsl_with(false, caps),
+                    ),
+                    (
+                        "lean_textured",
+                        build_lean_textured_mesh_wgsl_with(false, false, caps),
+                    ),
+                    (
+                        "coated_detail",
+                        build_coated_surface_mesh_wgsl_with(false, false, true, caps),
+                    ),
+                    (
+                        "full_physical",
+                        build_mesh_wgsl_mode_with(false, false, true, caps),
+                    ),
+                ];
+                for (name, src) in shaders {
+                    assert!(
+                        !src.contains("/*"),
+                        "{name} (f16={shader_f16}, sg={subgroups}) has unreplaced marker"
+                    );
+                    assert_eq!(src.starts_with("enable f16;\n"), shader_f16, "{name}");
+                    assert_eq!(src.contains("vec3<f16>"), shader_f16, "{name}");
+                    if shader_f16 {
+                        assert!(
+                            src.contains("0.045") && src.contains("var lo = vec3<f32>(0.0);"),
+                            "{name} f16 must clamp roughness >= 0.045 and keep lo in f32"
+                        );
+                    }
+                    assert_eq!(src.contains("subgroupOr("), subgroups, "{name}");
+                    if subgroups {
+                        let sg_pos = src.find("subgroupOr(").unwrap_or(usize::MAX);
+                        let glow_pos = src.find("if (glow >= 0.0)").unwrap_or(usize::MAX);
+                        let discard_pos = src.find("discard;").unwrap_or(usize::MAX);
+                        assert!(
+                            sg_pos < glow_pos && sg_pos < discard_pos,
+                            "{name} subgroupOr must execute in uniform control flow ahead of glow/discard"
+                        );
+                    }
+                }
             }
         }
     }

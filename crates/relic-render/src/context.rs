@@ -33,7 +33,7 @@ pub fn supports_hdr_compact(device: &wgpu::Device) -> bool {
 }
 
 /// Optional [`wgpu::Features`] flag enabling WGSL `enable f16;` half-precision arithmetic
-/// (`f16` / `vecN<f16>`) in Relic's ALU- and register-heavy post-processing shaders.
+/// (`f16` / `vecN<f16>`) in Relic's PBR fragment BRDF inner loops and post-processing shaders.
 pub const SHADER_F16_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16;
 
 /// Returns [`SHADER_F16_FEATURES`] if `adapter` supports WGSL `enable f16;`, or
@@ -44,10 +44,28 @@ pub fn supported_shader_f16_features(adapter: &wgpu::Adapter) -> wgpu::Features 
 }
 
 /// Returns `true` when `device` was created with [`SHADER_F16_FEATURES`] enabled, allowing
-/// `enable f16;` post-processing fast paths.
+/// `enable f16;` PBR BRDF and post-processing fast paths.
 #[inline]
 pub fn supports_shader_f16(device: &wgpu::Device) -> bool {
     device.features().contains(SHADER_F16_FEATURES)
+}
+
+/// Optional [`wgpu::Features`] flag enabling subgroup / SIMDgroup collective operations
+/// (`subgroupOr`) to scalarize Relic's clustered forward light loops across active lanes.
+pub const SUBGROUP_FEATURES: wgpu::Features = wgpu::Features::SUBGROUP;
+
+/// Returns [`SUBGROUP_FEATURES`] if `adapter` supports subgroup collective operations, or
+/// [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_subgroup_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & SUBGROUP_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`SUBGROUP_FEATURES`] enabled, allowing
+/// `subgroupOr`-scalarized clustered forward light loops.
+#[inline]
+pub fn supports_subgroups(device: &wgpu::Device) -> bool {
+    device.features().contains(SUBGROUP_FEATURES)
 }
 
 /// Errors raised by `relic-render`.
@@ -109,6 +127,7 @@ pub struct GpuContextOptions {
     gpu_timings: bool,
     hdr_compact: bool,
     shader_f16: bool,
+    subgroups: bool,
 }
 
 impl GpuContextOptions {
@@ -183,8 +202,10 @@ impl GpuContextOptions {
     }
 
     /// Enables half-precision WGSL `enable f16;` shader execution ([`SHADER_F16_FEATURES`]) when
-    /// the adapter offers it, selecting native `f16` fast paths for post-processing passes while
-    /// preserving full `f32` precision for depth, view-Z, and texture coordinates.
+    /// the adapter offers it, selecting native `f16` fast paths for PBR fragment BRDF inner loops
+    /// and post-processing passes while preserving full `f32` precision for world positions,
+    /// shadow coordinates, depth, view-Z, texture coordinates, and multi-light radiance
+    /// accumulation.
     ///
     /// Nothing is required of the adapter: one without `SHADER_F16` yields a device without the
     /// feature and every pass falls back cleanly to its `f32` WGSL variant.
@@ -202,6 +223,25 @@ impl GpuContextOptions {
         self.shader_f16
     }
 
+    /// Enables subgroup collective operations ([`SUBGROUP_FEATURES`]) when the adapter offers
+    /// them, scalarizing clustered forward point-light loops via `subgroupOr` so all SIMD lanes
+    /// walk the union light mask with uniform constant-buffer loads.
+    ///
+    /// Nothing is required of the adapter: one without `SUBGROUP` yields a device without the
+    /// feature and every forward shader falls back cleanly to per-lane cluster masks.
+    #[inline]
+    #[must_use]
+    pub fn with_subgroups(mut self, subgroups: bool) -> Self {
+        self.subgroups = subgroups;
+        self
+    }
+
+    /// Whether subgroup collective operations are requested ([`Self::with_subgroups`]).
+    #[inline]
+    pub fn subgroups(&self) -> bool {
+        self.subgroups
+    }
+
     /// The optional features these options ask of `adapter`, masked to what it offers.
     fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let mut features = wgpu::Features::empty();
@@ -216,6 +256,9 @@ impl GpuContextOptions {
         }
         if self.shader_f16 {
             features |= supported_shader_f16_features(adapter);
+        }
+        if self.subgroups {
+            features |= supported_subgroup_features(adapter);
         }
         features
     }
@@ -597,6 +640,7 @@ mod tests {
                 && !none.gpu_timings()
                 && !none.hdr_compact()
                 && !none.shader_f16()
+                && !none.subgroups()
         );
         let timed = none.with_gpu_timings(true);
         assert!(timed.gpu_timings() && !timed.compute() && !timed.texture_compression());
@@ -609,6 +653,10 @@ mod tests {
         let f16_opt = none.with_shader_f16(true);
         assert!(f16_opt.shader_f16() && !f16_opt.compute() && !f16_opt.hdr_compact());
         assert_eq!(f16_opt.with_shader_f16(false), none);
+
+        let sg_opt = none.with_subgroups(true);
+        assert!(sg_opt.subgroups() && !sg_opt.shader_f16() && !sg_opt.compute());
+        assert_eq!(sg_opt.with_subgroups(false), none);
 
         let compute = none.with_compute(true);
         assert!(compute.compute() && !compute.texture_compression());
