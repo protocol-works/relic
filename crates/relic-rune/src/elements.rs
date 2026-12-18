@@ -455,6 +455,14 @@ fn attach_retained_scene3d<S: 'static>(base: El, key: Key3d, scene: Scene3d<S>) 
             let factor = (-ev.dy * DEFAULT_ZOOM_WHEEL_SENSITIVITY).exp();
             push_slot_input(slot, SlotInput::Zoom { factor });
             true
+        }))
+        .on_magnify_handler(MagnifyHandler::any(move |ev, tx| {
+            tx.live_only();
+            let factor = pinch_zoom_factor(ev.delta);
+            if (factor - 1.0).abs() > f32::EPSILON {
+                push_slot_input(slot, SlotInput::Zoom { factor });
+            }
+            true
         }));
 
     (slot, configured)
@@ -1014,10 +1022,13 @@ impl<S: 'static> From<ViewportSlot<S>> for El {
     }
 }
 
-/// Absorbs pointer move, drag, and scroll-wheel events on a floating 2D Rune HUD panel so pointer
-/// interaction never falls through to orbit, pan, zoom, or hover the 3D scene behind it.
+/// Absorbs pointer move, drag, scroll-wheel, and pinch-magnify events on a floating 2D Rune HUD
+/// panel so pointer interaction never falls through to orbit, pan, zoom, or hover the 3D scene
+/// behind it.
 ///
-/// State-independent: works in any `App<S>` without generic type annotations.
+/// State-independent: works in any `App<S>` without generic type annotations, and marks every
+/// absorbed event `live_only` so hovering, dragging, or scrolling over a HUD panel never triggers
+/// unnecessary 2D UI tree rebuilds.
 #[must_use]
 pub fn occlude_orbit(panel: El) -> El {
     panel
@@ -1030,19 +1041,39 @@ pub fn occlude_orbit(panel: El) -> El {
             tx.live_only();
             true
         }))
+        .on_magnify_handler(MagnifyHandler::any(|_ev, tx| {
+            tx.live_only();
+            true
+        }))
 }
 
-/// Like [`occlude_orbit`], additionally running `on_occlude(state)` when the pointer moves onto
-/// `panel` (useful for clearing custom hover fields in retained scenes).
+/// Like [`occlude_orbit`], additionally running `on_occlude(state)` once when the pointer enters
+/// `panel` (useful for clearing custom hover fields in retained scenes) while keeping subsequent
+/// pointer moves, drags, wheel scrolls, and pinch gestures `live_only` with zero UI rebuilds.
 #[must_use]
 pub fn occlude_orbit_and_hover<S: 'static>(panel: El, on_occlude: impl Fn(&mut S) + 'static) -> El {
     panel
-        .on_pointer_move_local(move |s: &mut S, _p, _tx| {
-            broadcast_occluder_hover_clear();
-            on_occlude(s);
+        .on_hover_change(move |s: &mut S, inside, tx| {
+            if inside {
+                broadcast_occluder_hover_clear();
+                on_occlude(s);
+            } else {
+                tx.live_only();
+            }
         })
-        .on_drag_any(|_d, _tx| {})
-        .on_wheel_handler(WheelHandler::any(|_ev, _tx| true))
+        .on_pointer_move_any(|_p, tx| {
+            tx.live_only();
+            broadcast_occluder_hover_clear();
+        })
+        .on_drag_any(|_d, tx| tx.live_only())
+        .on_wheel_handler(WheelHandler::any(|_ev, tx| {
+            tx.live_only();
+            true
+        }))
+        .on_magnify_handler(MagnifyHandler::any(|_ev, tx| {
+            tx.live_only();
+            true
+        }))
 }
 
 /// Positions a 2D Rune HUD element at `(proj.screen[0] + offset[0], proj.screen[1] + offset[1])`

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### `relic-rune` — Lean WASM Dependencies, Pinch-to-Zoom Parity, Zero-Rebuild Occlusion & Config Ergonomics
+
+- Switched `crates/relic-rune/Cargo.toml` to `relic = { ..., default-features = false, features = ["physics"] }` with opt-in `postfx-extended`, `postfx-cinematic`, and `wide-lines` feature pass-throughs so slim `wasm32` apps depending on `relic-rune` no longer pull `relic-render/postfx-extended` unconditionally via Cargo feature unification.
+- Added trackpad/touchscreen pinch-to-zoom (`on_magnify_handler`) to retained `Scene3d` / `canvas3d` viewports (`live_only`, zero UI rebuilds), added `on_magnify_handler` absorption to `occlude_orbit` and `occlude_orbit_and_hover`, and fixed missing `tx.live_only()` on `occlude_orbit_and_hover` drag/wheel handlers so floating HUD panels never trigger spurious Rune UI tree rebuilds.
+- Added `RelicConfig::with_hdr_compact(bool)`, `RelicConfig::render_scale(f32)`, and `RelicFrame::{layer_format, supports_hdr_compact, reset_taa_history}` helpers, coalesced consecutive `Orbit`/`Pan`/`Zoom` mailbox events to `O(1)` per frame, and reused a scratch buffer for hovered-key snapshot publishing.
+
 ### Performance — Specialized Tone-Mapping Composite & 4-Mip Linear-Depth Pyramid SSAO
 
 - Specialized `EffectComposer`'s tone-mapping composite shader per `(CompositeAoMode, ToneMapping, bloom, write_luma, vignette, grain)` key (`crates/relic-render/src/post/shaders/composite.rs`, `post/composite.rs`), eliminating an eager `select(..., bilateral_upsample_ao(...), ...)` evaluation that ran full-screen `2×2` bilateral depth upsampling (`9` `textureLoad`s + `4` `exp()`s per pixel) even when native-resolution SSAO was active, dropping unused `ao_tex` / `bloom_tex` / `depth_tex` fetches and dead tone-mapper/VBGI branches, and switching AgX to Horner form (`2.5–2.8×` faster `tone map` pass: `0.459 -> 0.171 ms` at `2560×1440` and `1.009 -> 0.369 ms` at `3456×2234` Retina on Apple M5 Metal, `PSNR > 116 dB`).

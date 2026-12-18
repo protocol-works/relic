@@ -982,6 +982,7 @@ mod tests {
     fn web_config_preset_uses_single_sample_and_lightweight_postfx() {
         let cfg = RelicConfig::<TestApp>::web();
         assert_eq!(cfg.formats, TargetFormats::single_sample());
+        assert_eq!(cfg.features, wgpu::Features::empty());
         let post = cfg
             .default_post_processing
             .expect("web preset enables HDR bloom + FXAA");
@@ -989,5 +990,179 @@ mod tests {
         assert!(post.bloom.enabled);
         assert!(post.fxaa);
         assert!(!post.outline.enabled);
+        assert!(!post.hdr_compact);
+    }
+
+    #[test]
+    fn relic_config_with_hdr_compact_and_render_scale_preserve_portable_defaults() {
+        use relic::render::HDR_COMPACT_FEATURES;
+
+        let default_cfg = RelicConfig::<TestApp>::new();
+        assert_eq!(default_cfg.features, wgpu::Features::empty());
+        assert!(
+            !default_cfg
+                .default_post_processing
+                .expect("default postfx")
+                .hdr_compact
+        );
+
+        let compact_cfg = RelicConfig::<TestApp>::web()
+            .features(TEXTURE_COMPRESSION_FEATURES)
+            .with_hdr_compact(true)
+            .render_scale(0.75);
+        assert!(compact_cfg.features.contains(HDR_COMPACT_FEATURES));
+        assert!(compact_cfg.features.contains(TEXTURE_COMPRESSION_FEATURES));
+        assert!(
+            compact_cfg
+                .default_post_processing
+                .expect("compact postfx")
+                .hdr_compact
+        );
+
+        let comp = RelicCompositor::with_config(compact_cfg);
+        assert!((comp.pool().render_scale() - 0.75).abs() < 1e-6);
+
+        let disabled = RelicConfig::<TestApp>::new()
+            .features(TEXTURE_COMPRESSION_FEATURES)
+            .with_hdr_compact(true)
+            .with_hdr_compact(false);
+        assert!(!disabled.features.contains(HDR_COMPACT_FEATURES));
+        assert!(disabled.features.contains(TEXTURE_COMPRESSION_FEATURES));
+        assert!(
+            !disabled
+                .default_post_processing
+                .expect("disabled compact postfx")
+                .hdr_compact
+        );
+    }
+
+    #[test]
+    fn occlude_orbit_and_hover_drag_skips_ui_rebuilds_and_blocks_camera() {
+        #[derive(Default)]
+        struct OccludeState {
+            rebuilds: Rc<Cell<usize>>,
+            hover_clears: usize,
+        }
+
+        fn ui(s: &OccludeState, _cx: &mut Cx<OccludeState>) -> El {
+            s.rebuilds.set(s.rebuilds.get() + 1);
+            let panel = occlude_orbit_and_hover(
+                el().key("hud-occluder")
+                    .absolute(400.0, 40.0)
+                    .size(200.0, 200.0),
+                |st: &mut OccludeState| st.hover_clears += 1,
+            );
+            canvas3d::<OccludeState>("occlude-vp")
+                .orbit(Vec3::ZERO, 6.0)
+                .init(|cx| {
+                    cx.upsert_mesh(
+                        "orb",
+                        SphereGeometry::new(0.8, 16),
+                        StandardMaterial::gold(),
+                    );
+                })
+                .child(panel)
+                .into_el()
+        }
+
+        let rebuilds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            OccludeState {
+                rebuilds: Rc::clone(&rebuilds),
+                hover_clears: 0,
+            },
+            ui,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.check_live_only(false);
+        let mut comp = RelicCompositor::<OccludeState>::new();
+        comp.step_headless(&mut rt, 0.0);
+        let yaw_before = comp
+            .slot_orbit_rig("occlude-vp")
+            .map_or(0.0, |rig| rig.yaw.target);
+
+        // Entering `occlude_orbit_and_hover` fires `on_occlude` once to clear custom hover state.
+        rt.pointer_move(450.0, 100.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        assert_eq!(rt.state.hover_clears, 1);
+        let after_enter = rebuilds.get();
+
+        // Subsequent pointer moves and drags inside `occlude_orbit_and_hover` must neither orbit
+        // the 3D camera nor rebuild the Rune 2D UI tree.
+        for step in 1..=4 {
+            rt.pointer_move(450.0 + step as f32 * 4.0, 100.0);
+            comp.step_headless(&mut rt, 1.0 / 60.0);
+        }
+        rt.pointer_down(466.0, 100.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+        for step in 1..=5 {
+            rt.pointer_move(466.0 + step as f32 * 12.0, 100.0);
+            comp.step_headless(&mut rt, 1.0 / 60.0);
+        }
+        rt.pointer_up(526.0, 100.0);
+        comp.step_headless(&mut rt, 1.0 / 60.0);
+
+        let yaw_after = comp
+            .slot_orbit_rig("occlude-vp")
+            .map_or(0.0, |rig| rig.yaw.target);
+        assert!((yaw_after - yaw_before).abs() < 1e-6);
+        assert_eq!(rt.state.hover_clears, 1);
+        assert_eq!(
+            rebuilds.get(),
+            after_enter,
+            "moving/dragging inside occlude_orbit_and_hover must not rebuild the Rune UI tree"
+        );
+    }
+
+    #[test]
+    fn mailbox_coalesces_consecutive_orbit_pan_and_zoom_inputs() {
+        use crate::mailbox::{SlotInput, intern_slot_key, pull_slot_frame, push_slot_input};
+
+        let slot = intern_slot_key("coalesce-test".into());
+        push_slot_input(slot, SlotInput::Orbit { dx: 2.0, dy: -1.0 });
+        push_slot_input(slot, SlotInput::Orbit { dx: 3.5, dy: 4.0 });
+        push_slot_input(
+            slot,
+            SlotInput::Pan {
+                dx: 1.0,
+                dy: 2.0,
+                viewport_h: 400.0,
+            },
+        );
+        push_slot_input(
+            slot,
+            SlotInput::Pan {
+                dx: -0.5,
+                dy: 3.0,
+                viewport_h: 600.0,
+            },
+        );
+        push_slot_input(slot, SlotInput::Zoom { factor: 0.9 });
+        push_slot_input(slot, SlotInput::Zoom { factor: 0.8 });
+
+        let pulled = pull_slot_frame::<()>(slot);
+        assert_eq!(pulled.inputs.len(), 3);
+        match pulled.inputs[0] {
+            SlotInput::Orbit { dx, dy } => {
+                assert!((dx - 5.5).abs() < 1e-6);
+                assert!((dy - 3.0).abs() < 1e-6);
+            }
+            other => panic!("expected coalesced Orbit, got {other:?}"),
+        }
+        match pulled.inputs[1] {
+            SlotInput::Pan { dx, dy, viewport_h } => {
+                assert!((dx - 0.5).abs() < 1e-6);
+                assert!((dy - 5.0).abs() < 1e-6);
+                assert!((viewport_h - 600.0).abs() < 1e-6);
+            }
+            other => panic!("expected coalesced Pan, got {other:?}"),
+        }
+        match pulled.inputs[2] {
+            SlotInput::Zoom { factor } => {
+                assert!((factor - 0.72).abs() < 1e-6);
+            }
+            other => panic!("expected coalesced Zoom, got {other:?}"),
+        }
     }
 }
