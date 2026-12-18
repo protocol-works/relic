@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    AntiAliasing, ControlInput, ControlKind, Detail, FeatureDeck, FeatureFroxelFog, FeatureId,
-    FeatureScene, FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
+    AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
+    FeatureFroxelFog, FeatureId, FeatureScene, FeatureToneMapping, FeatureVbgi, Gesture, HostSetup,
+    LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -82,6 +83,25 @@ fn with_froxel_fog(config: PostProcessConfig, fog: Option<FeatureFroxelFog>) -> 
             .with_anisotropy(fog.anisotropy)
             .with_max_distance(fog.max_distance)
             .with_scattering_color(fog.color),
+    )
+}
+
+/// `config` with the opt-in cinematic post-processing a feature scene asks for.
+fn with_cinematic(
+    config: PostProcessConfig,
+    cinematic: Option<FeatureCinematic>,
+) -> PostProcessConfig {
+    let Some(c) = cinematic else {
+        return config;
+    };
+    config.with_cinematic(
+        CinematicPostConfig::new()
+            .with_chromatic_aberration(c.chromatic_aberration)
+            .with_scanline_intensity(c.scanline_intensity)
+            .with_scanline_density(c.scanline_density)
+            .with_phosphor_grid(c.phosphor_grid)
+            .with_crt_curvature(c.crt_curvature)
+            .with_motion_blur(c.motion_blur),
     )
 }
 
@@ -315,7 +335,8 @@ impl AppState {
                 let config = with_anti_aliasing(config, scene.anti_aliasing());
                 let config = with_tone_mapping(config, scene.tone_mapping());
                 let config = with_vbgi(config, scene.vbgi());
-                with_froxel_fog(config, scene.froxel_fog())
+                let config = with_froxel_fog(config, scene.froxel_fog());
+                with_cinematic(config, scene.cinematic())
             }
             _ => config,
         }

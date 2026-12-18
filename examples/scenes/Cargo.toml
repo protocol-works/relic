@@ -7,6 +7,9 @@ rust-version = "1.99"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+wide-lines = ["relic-core/wide-lines"]
+
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }
 relic-physics = { path = "../../crates/relic-physics" }

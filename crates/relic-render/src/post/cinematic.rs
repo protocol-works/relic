@@ -260,7 +260,7 @@ fn sample_aberrated(base_uv: vec2<f32>, ca: f32) -> vec3<f32> {
 }
 
 @fragment
-fn fs_cinematic(in: FullscreenOut) -> @location(0) vec4<f32> {
+fn fs_cinematic(in: FsOut) -> @location(0) vec4<f32> {
     let ca = u.crt_ca.x;
     let scan_int = u.crt_ca.y;
     let scan_dens = u.crt_ca.z;

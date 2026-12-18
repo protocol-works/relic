@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EffectComposer` stage supporting radial 3-tap chromatic aberration, CRT scanlines / RGB phosphor
   triad grid / barrel curvature, and camera/velocity motion blur (reusing `taa_velocity`'s
   `Rg16Float` velocity buffer when TAA is active or depth-reprojected camera motion otherwise).
+- Added the `neon-crt` (**Neon Lines & CRT**) interactive showcase scene to `examples/scenes` and
+  `examples/rune-embed` demonstrating `wide-lines` GPU AA emissive polylines, a single-draw
+  double-sided `ShaderMaterial` hologram (`@builtin(front_facing)`), `postfx-cinematic` controls,
+  and a single-tile octahedral point light with PCSS contact-hardening shadows.
 
 ### Performance — Lean `StandardMaterial` PBR Shader Permutations, On-Demand `HiZPyramid` & `1×` Web Studio Default
 

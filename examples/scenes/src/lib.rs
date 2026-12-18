@@ -44,9 +44,9 @@ pub mod tier4_arena;
 pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
     AntiAliasing, AreaLights, CameraRigs, Control, ControlInput, ControlKind, Detail, FEATURES,
-    FeatureDeck, FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo, FeatureScene,
-    FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, GaussianSplats, Gesture,
-    GltfRoundTrip, HostSetup, LightShaftHall, LightShafts, PbrPapers, Primitives,
+    FeatureCinematic, FeatureDeck, FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo,
+    FeatureScene, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, GaussianSplats, Gesture,
+    GltfRoundTrip, HostSetup, LightShaftHall, LightShafts, NeonCrt, PbrPapers, Primitives,
     ProceduralGeometry, Readout, RigKind, SplatLayer, SurfaceDetail, Typography, VbgiAtmosphere,
     find_system_font,
 };
