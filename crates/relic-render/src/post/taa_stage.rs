@@ -270,6 +270,14 @@ impl TaaStage {
             .flatten()
     }
 
+    /// Velocity and motion-depth targets of the TAA velocity prepass, plus whether moving objects
+    /// were stamped this frame.
+    #[cfg(feature = "postfx-extended")]
+    pub(super) fn motion_views(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView, bool)> {
+        let t = self.targets.as_ref()?;
+        Some((&t.velocity.view, &t.motion_depth.view, self.stamped))
+    }
+
     /// Drops the history when it cannot be reprojected into `camera` (unjittered): first frame,
     /// released targets, a changed sequence length, or a camera cut.
     fn check_continuity(&mut self, camera: &Camera, samples: u32) {

@@ -6,8 +6,8 @@
 
 use glam::Vec3;
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry,
-    Scene, StandardMaterial, Texture2D,
+    AmbientLight, BoxGeometry, Camera, DetailMap, DirectionalLight, Mesh, PerspectiveCamera,
+    PlaneGeometry, Scene, StandardMaterial, Texture2D,
 };
 use relic_render::{
     BloomConfig, ContactShadowConfig, EffectComposer, GpuContext, LightShaftConfig,
@@ -447,5 +447,185 @@ fn contact_shadows_8_tap_darkens_crevice_and_shields_emissive() {
     assert!(
         (e_on - e_off).abs() < 2.0,
         "emissive surface must be shielded from contact shadow darkening: off={e_off:.1}, on={e_on:.1}"
+    );
+}
+
+/// `SsrSurfacePipeline` must apply physical material wetness (`StandardMaterial::with_wetness`),
+/// turning a rough porous dry stone floor (`roughness = 0.82 > max_roughness`) into a glossy
+/// puddle receiver where height cavities pool standing water.
+#[test]
+fn ssr_respects_material_wetness_puddles() {
+    let Some(gpu) = gpu() else { return };
+    let cam = camera();
+    let mirror_point = Vec3::new(0.0, 0.0, 1.0);
+
+    let build_scene = |wetness: f32| {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_ambient_light(AmbientLight::new(0xffffff, 0.15))
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 1.0, 0.4), 0.9));
+        // Flat normal with low height alpha (`a = 25`) marking a recessed puddle cavity.
+        let puddle_normal = scene.add_texture(Texture2D::from_linear_rgba8(
+            2,
+            2,
+            [128, 128, 255, 25].repeat(4),
+        ));
+        let floor_mat = StandardMaterial::dielectric_hex(0x666a73, 0.82)
+            .with_normal_map(puddle_normal)
+            .with_wetness(wetness);
+        scene.add_mesh(Mesh::new(PlaneGeometry::new(12.0, 12.0), floor_mat));
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(1.4, 1.6, 1.0),
+                StandardMaterial::emissive_hex(0xff2410, 2.2),
+            )
+            .with_xyz(0.0, 0.8, -1.1),
+        );
+        scene
+    };
+
+    let mut rig = Rig::new(&gpu, 1);
+
+    // Dry stone (`roughness = 0.82 >= max_roughness = 0.6`): SSR skips the floor.
+    let dry = build_scene(0.0);
+    let dry_off = rig.render(&dry, &cam, bare());
+    let dry_on = rig.render(&dry, &cam, bare().with_ssr(SsrConfig::new()));
+    let (d_off, d_on) = (
+        redness(dry_off.at(&cam, mirror_point, 2)),
+        redness(dry_on.at(&cam, mirror_point, 2)),
+    );
+    assert!(
+        (d_on - d_off).abs() < 2.0,
+        "dry rough floor must receive no SSR reflection: off={d_off:.1}, on={d_on:.1}"
+    );
+
+    // Wet stone (`wetness = 0.85` in a recessed puddle): pooled water sharpens roughness and reflects.
+    let wet = build_scene(0.85);
+    let wet_off = rig.render(&wet, &cam, bare());
+    let wet_on = rig.render(&wet, &cam, bare().with_ssr(SsrConfig::new()));
+    let (w_off, w_on) = (
+        redness(wet_off.at(&cam, mirror_point, 2)),
+        redness(wet_on.at(&cam, mirror_point, 2)),
+    );
+    assert!(
+        w_on > w_off + 18.0,
+        "wetness puddle must enable glossy SSR reflection on rough stone: off={w_off:.1}, on={w_on:.1}"
+    );
+}
+
+/// `SsrSurfacePipeline`'s `@group(2)` surface-detail variant must perturb reflection normals from
+/// a bound [`DetailMap`] even when the base normal map is flat.
+#[test]
+fn ssr_respects_detail_normal_map() {
+    let Some(gpu) = gpu() else { return };
+    let cam = camera();
+    let mirror_point = Vec3::new(0.0, 0.0, 1.0);
+
+    let build_scene = |detail_nx_byte: u8| {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_ambient_light(AmbientLight::new(0xffffff, 0.2))
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.0, 1.0, 0.4), 0.8));
+        let flat_normal = scene.add_texture(Texture2D::from_linear_rgba8(
+            2,
+            2,
+            [128, 128, 255, 255].repeat(4),
+        ));
+        // Packed detail map: R=albedo (128 neutral), G=normal.x, B=normal.y (128 neutral).
+        let detail_tex = scene.add_texture(Texture2D::from_linear_rgba8(
+            2,
+            2,
+            [128, detail_nx_byte, 128, 255].repeat(4),
+        ));
+        let floor_mat = StandardMaterial::metal_hex(0xffffff, 0.08)
+            .with_normal_map(flat_normal)
+            .with_detail_map(
+                DetailMap::new(detail_tex)
+                    .with_albedo_strength(0.0)
+                    .with_normal_strength(1.0),
+            );
+        scene.add_mesh(Mesh::new(PlaneGeometry::new(12.0, 12.0), floor_mat));
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(0.9, 1.6, 0.6),
+                StandardMaterial::emissive_hex(0xff2010, 1.8),
+            )
+            .with_xyz(0.0, 0.8, -1.2),
+        );
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(2.2, 2.2, 0.8),
+                StandardMaterial::emissive_hex(0x1040ff, 2.0),
+            )
+            .with_xyz(1.9, 1.1, -1.1),
+        );
+        scene
+    };
+
+    let mut rig = Rig::new(&gpu, 1);
+    let neutral_rgb = rig
+        .render(&build_scene(128), &cam, bare().with_ssr(SsrConfig::new()))
+        .at(&cam, mirror_point, 2);
+    let tilted_rgb = rig
+        .render(&build_scene(215), &cam, bare().with_ssr(SsrConfig::new()))
+        .at(&cam, mirror_point, 2);
+
+    assert!(
+        redness(neutral_rgb) > 35.0,
+        "neutral detail normal must reflect centered red beacon: {neutral_rgb:?}"
+    );
+    assert!(
+        blueness(tilted_rgb) > redness(tilted_rgb) + 20.0,
+        "tilted detail normal must steer SSR reflection into blue beacon: neutral={neutral_rgb:?}, tilted={tilted_rgb:?}"
+    );
+}
+
+/// Stochastic GGX temporal SSR must smoothly accumulate rough glossy reflections over consecutive
+/// frames and reset cleanly on a camera cut without leaking stale history from the previous view.
+#[test]
+fn ssr_stochastic_ggx_converges_temporally_and_resets_on_camera_cut() {
+    let Some(gpu) = gpu() else { return };
+    let mut scene = Scene::new()
+        .with_background(0x000000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.12))
+        .with_directional_light(DirectionalLight::new(Vec3::new(0.0, 1.0, 0.4), 0.7));
+    scene.add_mesh(Mesh::new(
+        PlaneGeometry::new(24.0, 24.0),
+        StandardMaterial::metal_hex(0xffffff, 0.34),
+    ));
+    // Front (+Z view) has a bright red beacon; opposite (-Z view) has a dark empty horizon.
+    scene.add_mesh(
+        Mesh::new(
+            BoxGeometry::new(1.4, 2.0, 0.8),
+            StandardMaterial::emissive_hex(0xff2010, 2.4),
+        )
+        .with_xyz(0.0, 1.0, -1.3),
+    );
+
+    let cam_front = camera();
+    let cam_cut = PerspectiveCamera::new(0.75, W as f32 / H as f32, 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 2.0, -6.5), Vec3::new(0.0, 0.4, -10.5))
+        .into_camera();
+
+    let cfg = bare().with_ssr(SsrConfig::new().with_temporal(true));
+    let mut rig = Rig::new(&gpu, 1);
+
+    // Accumulate 8 temporal frames looking at the red beacon.
+    let mut settled_front = rig.render(&scene, &cam_front, cfg);
+    for _ in 0..7 {
+        settled_front = rig.render(&scene, &cam_front, cfg);
+    }
+    let front_red = redness(settled_front.at(&cam_front, Vec3::new(0.0, 0.0, 1.0), 3));
+    assert!(
+        front_red > 25.0,
+        "rough glossy floor (r=0.34) must reflect the red beacon across the GGX cone: {front_red:.1}"
+    );
+
+    // Camera cut (>180 deg turn to empty dark floor): history must reset immediately on frame 1.
+    let after_cut = rig.render(&scene, &cam_cut, cfg);
+    let cut_red = redness(after_cut.at(&cam_cut, Vec3::new(0.0, 0.0, -8.5), 3));
+    assert!(
+        cut_red.abs() < 2.0,
+        "camera cut must drop SSR history without ghosting red reflection onto empty floor: {cut_red:.1}"
     );
 }

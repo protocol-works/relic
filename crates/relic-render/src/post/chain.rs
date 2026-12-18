@@ -623,11 +623,18 @@ impl EffectComposer {
                 .prepare(&cx, &color, rc_cfg);
         }
         #[cfg(feature = "postfx-extended")]
-        if ssr
-            && let Some(stage) = &mut self.lazy.ssr
-            && let Some(out) = stage.prepare(&cx, &color)
-        {
-            color = out;
+        if ssr {
+            let taa_motion = self
+                .lazy
+                .taa
+                .as_ref()
+                .and_then(|t| t.motion_views())
+                .map(|(v, d, _)| (v, d));
+            if let Some(stage) = &mut self.lazy.ssr
+                && let Some(out) = stage.prepare(&cx, &color, cfg.ssr.temporal, taa_motion)
+            {
+                color = out;
+            }
         }
         #[cfg(feature = "postfx-extended")]
         if let Some(sources) = &shaft_sources {
@@ -734,10 +741,22 @@ impl EffectComposer {
             stage.encode(&cx, encoder, belt.as_deref_mut(), cfg);
         }
         #[cfg(feature = "postfx-extended")]
-        if mask & SSR_BIT != 0
-            && let Some(stage) = &self.lazy.ssr
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.ssr);
+        if mask & SSR_BIT != 0 {
+            let velocity_stamped = self
+                .lazy
+                .taa
+                .as_ref()
+                .and_then(|t| t.motion_views())
+                .is_some_and(|(_, _, stamped)| stamped);
+            if let Some(stage) = &mut self.lazy.ssr {
+                stage.encode(
+                    &cx,
+                    encoder,
+                    belt.as_deref_mut(),
+                    &self.config.ssr,
+                    velocity_stamped,
+                );
+            }
         }
         #[cfg(feature = "postfx-extended")]
         if mask & SHAFT_BIT != 0

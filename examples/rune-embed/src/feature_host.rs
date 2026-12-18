@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureScene, FeatureToneMapping, FeatureVbgi, Gesture, HostSetup,
-    LightShafts, SceneKind,
+    FeatureFroxelFog, FeatureId, FeatureScene, FeatureSsr, FeatureToneMapping, FeatureVbgi,
+    Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -102,6 +102,21 @@ fn with_cinematic(
             .with_phosphor_grid(c.phosphor_grid)
             .with_crt_curvature(c.crt_curvature)
             .with_motion_blur(c.motion_blur),
+    )
+}
+
+/// `config` with the stochastic screen-space reflections a feature scene asks for.
+fn with_ssr(config: PostProcessConfig, ssr: Option<FeatureSsr>) -> PostProcessConfig {
+    let Some(ssr) = ssr else {
+        return config;
+    };
+    config.with_ssr(
+        SsrConfig::new()
+            .with_enabled(ssr.intensity > 0.0)
+            .with_intensity(ssr.intensity)
+            .with_max_distance(ssr.max_distance)
+            .with_max_roughness(ssr.max_roughness)
+            .with_temporal(ssr.temporal),
     )
 }
 
@@ -336,7 +351,8 @@ impl AppState {
                 let config = with_tone_mapping(config, scene.tone_mapping());
                 let config = with_vbgi(config, scene.vbgi());
                 let config = with_froxel_fog(config, scene.froxel_fog());
-                with_cinematic(config, scene.cinematic())
+                let config = with_cinematic(config, scene.cinematic());
+                with_ssr(config, scene.ssr())
             }
             _ => config,
         }

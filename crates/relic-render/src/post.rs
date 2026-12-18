@@ -49,6 +49,7 @@ mod smaa;
 mod ssao;
 mod ssr;
 mod ssr_surface;
+mod ssr_surface_wgsl;
 mod ssr_wgsl;
 mod stage;
 mod taa;
@@ -80,6 +81,7 @@ pub use shafts::{
 };
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
+pub(crate) use ssr_surface::ActiveSurfaceDrawState;
 pub use ssr_surface::SsrSurfacePipeline;
 #[cfg(feature = "compute")]
 pub(crate) use taa::is_camera_cut;
