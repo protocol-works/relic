@@ -53,7 +53,7 @@ fn menu_item(scene: SceneKind, active: bool, layout: HudLayout, mac: bool) -> El
         })
         .w_full()
         .px(if compact { 12.0 } else { 8.0 })
-        .py(if compact { 10.0 } else { 2.5 })
+        .py(if compact { 10.0 } else { 2.0 })
         .gap(if compact { 5.0 } else { 10.0 })
         .center_y()
         .radius(8.0)
@@ -107,7 +107,10 @@ pub(crate) fn build_scene_menu(s: &AppState, layout: HudLayout) -> El {
 fn scene_menu(s: &AppState, layout: HudLayout, mac: bool) -> El {
     let menu = col().key("scene-menu");
     let mut menu = match layout {
-        HudLayout::Wide => menu.min_w(MIN_MENU_W),
+        HudLayout::Wide => menu
+            .min_w(MIN_MENU_W)
+            .max_h_full()
+            .scroll(rune::ScrollSpec::default()),
         HudLayout::Compact => menu.w(COMPACT_MENU_W),
     }
     .px(5.5)

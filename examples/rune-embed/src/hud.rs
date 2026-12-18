@@ -575,6 +575,8 @@ fn wide_hud(s: &AppState, insets: [f32; 4]) -> El {
             row()
                 .absolute(0.0, 0.0)
                 .h_full()
+                .pt(56.0 + top)
+                .pb(64.0 + bottom)
                 .pl(22.0 + left)
                 .center_y()
                 .child(scene_menu::build_scene_menu(s, layout)),
