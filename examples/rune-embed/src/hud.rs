@@ -7,6 +7,26 @@
 
 use super::*;
 
+/// Occludes 3D hover, drag-orbit, and pinch-zoom on a panel that contains (or is) a Rune
+/// `.scroll(ScrollSpec)` viewport, without attaching an outer `on_wheel_handler` that would
+/// intercept wheel events before Rune's built-in scroll container handles them.
+pub(crate) fn occlude_3d_scrollable(panel: El) -> El {
+    panel
+        .on_hover_change(|s: &mut AppState, inside, tx| {
+            if inside {
+                s.clear_hover();
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_pointer_move_any(|_p, tx| tx.live_only())
+        .on_drag_any(|_d, tx| tx.live_only())
+        .on_magnify_handler(rune::MagnifyHandler::any(|_ev, tx| {
+            tx.live_only();
+            true
+        }))
+}
+
 /// The panel the user opened. A wide window always shows the scene menu and the scene's card,
 /// so only `Settings` changes what it draws; a compact window draws exactly the open panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1029,6 +1049,37 @@ mod tests {
             y >= 40.0 && y + h <= dock_y + 1.0,
             "settings card ({y}..{}) must sit cleanly above dock ({dock_y})",
             y + h
+        );
+        let ([sx, sy, sw, sh], _) = rt
+            .presented("settings-scroll")
+            .expect("settings scroll region is visible");
+        let ([_, reset_y_before, _, _], _) = rt
+            .presented("btn-settings-reset")
+            .expect("reset button is present");
+        let cam_before = rt.state.rig.distance.target;
+        // Overscroll at the top must not zoom the 3D camera.
+        rt.wheel_event(rune::WheelEvent::new(0.0, 240.0).at(sx + sw * 0.5, sy + sh * 0.5));
+        rt.frame(1.0 / 60.0);
+        let cam_overscroll = rt.state.rig.distance.target;
+        assert!(
+            (cam_overscroll - cam_before).abs() < 1e-4,
+            "overscrolling settings must not zoom camera ({cam_before} -> {cam_overscroll})"
+        );
+        // Scrolling down must move the bottom controls upward into view without zooming 3D.
+        rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(sx + sw * 0.5, sy + sh * 0.5));
+        rt.frame(1.0 / 60.0);
+        let ([_, reset_y_after, _, _], _) = rt
+            .presented("btn-settings-reset")
+            .expect("reset button is still present");
+        let cam_after = rt.state.rig.distance.target;
+        assert!(
+            (cam_after - cam_before).abs() < 1e-4,
+            "scrolling settings must not zoom camera ({cam_before} -> {cam_after})"
+        );
+        assert!(
+            reset_y_after < reset_y_before - 10.0,
+            "wheel scroll must move settings content upward (reset y: before={reset_y_before}, after={reset_y_after}, scroll box: {sy}..{})",
+            sy + sh
         );
     }
 

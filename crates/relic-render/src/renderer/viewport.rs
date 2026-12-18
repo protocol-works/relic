@@ -452,6 +452,9 @@ impl EmbeddedViewport {
                 |_| false,
                 custom_draws,
             );
+            self.renderer
+                .staging_belt
+                .finish_and_recall_on_submit(encoder);
             self.renderer.end_timed_frame();
         }
     }

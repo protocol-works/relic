@@ -4,8 +4,8 @@
 use relic_example_scenes::{SceneGroup, SceneKind};
 use relic_rune::prelude::*;
 
-use super::hud::{HudLayout, HudPanel};
-use super::{AppState, font_style, glass_shadow, keycap_pill, occlude_3d, ui_color};
+use super::hud::{HudLayout, HudPanel, occlude_3d_scrollable};
+use super::{AppState, font_style, glass_shadow, keycap_pill, ui_color};
 
 /// The least width of the desktop menu, which otherwise takes the width of its widest entry:
 /// the longest label and keycap differ by platform (`⌘E` against `Ctrl+E`) and by catalog.
@@ -135,7 +135,7 @@ fn scene_menu(s: &AppState, layout: HudLayout, mac: bool) -> El {
             menu = menu.child(menu_item(scene, s.scene == scene, layout, mac));
         }
     }
-    occlude_3d(menu)
+    occlude_3d_scrollable(menu)
 }
 
 #[cfg(test)]
