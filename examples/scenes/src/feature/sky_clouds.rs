@@ -30,7 +30,7 @@ const DEFAULT_SUN_ELEV: f32 = 0.22;
 const DEFAULT_WIND_SPEED: f32 = 24.0;
 
 /// Sunlit overlook and carved stone archway silhouetted against a Rayleigh+Mie golden-hour sky
-/// with drifting temporal 1/16th-pixel volumetric clouds.
+/// with drifting temporal volumetric clouds.
 #[derive(Clone, Debug)]
 pub struct SkyClouds {
     scene: Scene,
@@ -52,8 +52,8 @@ impl SkyClouds {
     pub const INFO: FeatureInfo = FeatureInfo {
         id: "sky-clouds",
         title: "Volumetric Clouds",
-        summary: "Temporal 1/16th-pixel half-resolution procedural volumetric clouds (Perlin-Worley \
-                  billows, Beer-Lambert transmittance, powder attenuation, and dual-lobe \
+        summary: "Temporal half-resolution procedural volumetric clouds (rotated cumulus billows, \
+                  Beer-Lambert transmittance, powder attenuation, and dual-lobe \
                   Henyey-Greenstein silver lining) drifting behind a sunlit limestone overlook.",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {

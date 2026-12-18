@@ -1,4 +1,4 @@
-//! Opt-in temporal 1/16th-pixel (`4×4` Bayer checkerboard) half-resolution procedural volumetric
+//! Opt-in temporal 1/4-pixel (`2×2` Bayer checkerboard) half-resolution procedural volumetric
 //! sky cloud stage (`--features volumetric-clouds`).
 //!
 //! Renders billowy Perlin–Worley / FBM clouds with Beer–Lambert transmittance, Schneider powder
@@ -131,7 +131,7 @@ struct CloudUniforms {
     shell_wind: [f32; 4],
     /// `[frame_index, history_valid, steps, 0.0]`.
     temporal: [f32; 4],
-    /// `[qw, qh, 1/qw, 1/qh]` 1/16th-pixel (`hw/4 × hh/4`) march target.
+    /// `[qw, qh, 1/qw, 1/qh]` 1/4-pixel (`hw/2 × hh/2`) march target.
     quarter_viewport: [f32; 4],
 }
 
@@ -152,7 +152,7 @@ struct CloudPipelines {
 
 #[derive(Debug)]
 struct CloudTargets {
-    /// 1/16th-pixel (`hw/4 × hh/4`) coherent raymarch output (`Rgba16Float`).
+    /// 1/4-pixel (`hw/2 × hh/2`) coherent raymarch output (`Rgba16Float`).
     quarter: Attachment,
     /// Ping-pong half-resolution `(radiance.rgb, transmittance)` buffers (`Rgba16Float`).
     history: [Attachment; 2],
@@ -215,7 +215,7 @@ impl CloudStage {
             self.bind_groups = None;
         }
         let (hw, hh) = (cx.width.div_ceil(2), cx.height.div_ceil(2));
-        let (qw, qh) = (hw.div_ceil(4), hh.div_ceil(4));
+        let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
         let hdr_format = cx.hdr_format;
         let targets = self.targets.get_or_insert_with(|| {
             let half =
