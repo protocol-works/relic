@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`living-water` showcase (`examples/scenes/src/feature/living_water.rs`):**
   - Added a **Camera** (`Poolside` / `Underwater`) view selector and **Refraction** (`0.0..=1.0`) slider to inspect both above-water analytic mosaic floor refraction and underwater Snell's window + TIR.
 
+### Performance — Parallel Native Pipeline Pre-Compilation
+
+- Parallelized cold-start pipeline pre-compilation in `EffectComposer::warm_pipelines` (`crates/relic-render/src/post/warm.rs`) and `Renderer::warm_scene` (`crates/relic-render/src/renderer/warm.rs`) across `std::thread::scope` worker threads capped to `min(available_parallelism, 6)` on native targets (`crates/relic-render/src/parallel_compile.rs`, `#![forbid(unsafe_code)]`, zero new crates), while keeping `wasm32` sequential with zero extra overhead.
+- Batched independent post-processing stage builds (Composite, FXAA, SSAO, VBGI, Bloom wide prefilter, Outline mask/overlay, Contact Shadows, Radiance Cascades, SSR, Light Shafts, Froxel Fog, Bokeh, TAA, SMAA) and mesh/depth/shadow/atmosphere pipelines (`~2.4×` faster uncached Metal cold start, `~2.8×` faster warm Metal cache on Apple M5 Metal).
+
 ### Fixes — Temporal & Spatial Stability Across Volumetric Clouds, SSAO, VBGI, SSR, Light Shafts & Terrain
 
 - **SSAO & VBGI distant-slope diagonal hatching & bilateral depth scaling (`crates/relic-render/src/post/shaders/{ssao,ssao_f16,vbgi,vbgi_f16,composite}.rs`, `post/contact.rs`):**

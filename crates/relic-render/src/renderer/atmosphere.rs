@@ -97,7 +97,7 @@ impl AtmosphereUniforms {
 
 #[cfg(feature = "atmosphere")]
 #[derive(Debug)]
-struct AtmosphereSkyPass {
+pub(super) struct AtmosphereSkyPass {
     formats: TargetFormats,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
@@ -194,7 +194,7 @@ impl AtmosphereSkyPass {
 
 #[cfg(feature = "atmosphere")]
 #[derive(Debug)]
-struct AtmosphereIblBaker {
+pub(super) struct AtmosphereIblBaker {
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -322,21 +322,27 @@ impl AtmosphereState {
         self.sky_pass.as_ref().is_some_and(|p| p.formats == formats)
     }
 
-    pub(super) fn warm_sky(&mut self, device: &wgpu::Device, formats: TargetFormats) {
-        let pass = self
-            .sky_pass
-            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats));
-        pass.ensure_formats(device, formats);
+    pub(super) fn build_sky(device: &wgpu::Device, formats: TargetFormats) -> AtmosphereSkyPass {
+        AtmosphereSkyPass::new(device, formats)
+    }
+
+    pub(super) fn install_sky(&mut self, pass: AtmosphereSkyPass) {
+        self.sky_pass = Some(pass);
     }
 
     pub(super) fn is_ibl_baker_warm(&self) -> bool {
         self.ibl_baker.is_some()
     }
 
-    pub(super) fn warm_ibl_baker(&mut self, device: &wgpu::Device, ibl_cache: &IblCache) {
-        let _ = self
-            .ibl_baker
-            .get_or_insert_with(|| AtmosphereIblBaker::new(device, ibl_cache));
+    pub(super) fn build_ibl_baker(
+        device: &wgpu::Device,
+        ibl_cache: &IblCache,
+    ) -> AtmosphereIblBaker {
+        AtmosphereIblBaker::new(device, ibl_cache)
+    }
+
+    pub(super) fn install_ibl_baker(&mut self, baker: AtmosphereIblBaker) {
+        self.ibl_baker = Some(baker);
     }
 
     pub(super) fn prepare_sky_with(
@@ -463,18 +469,6 @@ impl AtmosphereState {
 #[cfg(not(feature = "atmosphere"))]
 impl AtmosphereState {
     pub(super) fn ensure_formats(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
-
-    pub(super) fn is_sky_warm(&self, _formats: TargetFormats) -> bool {
-        true
-    }
-
-    pub(super) fn warm_sky(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
-
-    pub(super) fn is_ibl_baker_warm(&self) -> bool {
-        true
-    }
-
-    pub(super) fn warm_ibl_baker(&mut self, _device: &wgpu::Device, _ibl_cache: &IblCache) {}
 
     pub(super) fn evict_stale(&mut self, _frame: u64, _max_idle_frames: u64) {}
 

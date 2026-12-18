@@ -4,6 +4,10 @@
 //! [`max_pipelines`](EffectComposer::warm_pipelines) cap so enabling VBGI, SSAO, TAA, Bloom,
 //! Froxel Fog, SSR, Contact Shadows, Light Shafts, Bokeh, SMAA, FXAA, or Selection Outlines does
 //! not hitch mid-frame.
+//!
+//! On native backends (`Metal`, `Vulkan`, `DX12`), multiple missing pipeline groups within the
+//! current budget are compiled concurrently via [`crate::parallel_compile::run_parallel`]; on
+//! `wasm32`, compilation runs sequentially on the calling thread.
 
 #[cfg(feature = "postfx-extended")]
 use super::bokeh::BokehStage;
@@ -25,7 +29,92 @@ use super::ssao::SsaoPipelines;
 use super::ssr::SsrStage;
 use super::taa_stage::TaaStage;
 use super::vbgi::VbgiPipelines;
-use super::{EffectComposer, FXAA_INTERMEDIATE_FORMAT, PostProcessConfig, bloom, sanitize_samples};
+use super::{
+    EffectComposer, FXAA_INTERMEDIATE_FORMAT, PostProcessConfig, bloom, create_fullscreen_pipeline,
+    sanitize_samples,
+};
+use crate::parallel_compile::run_parallel;
+
+enum PostWarmTask {
+    Composite {
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+    },
+    Fxaa {
+        format: wgpu::TextureFormat,
+    },
+    Ssao {
+        multisampled: bool,
+    },
+    Vbgi {
+        multisampled: bool,
+    },
+    BloomWidePrefilter {
+        hdr_format: wgpu::TextureFormat,
+    },
+    OutlineMask,
+    OutlineOverlayNew {
+        multisampled: bool,
+        color_format: wgpu::TextureFormat,
+    },
+    OutlineOverlayFormat {
+        color_format: wgpu::TextureFormat,
+    },
+    Occlusion,
+    #[cfg(feature = "compute")]
+    RadianceCascades {
+        existing: Option<Box<RadianceCascadesStage>>,
+        multisampled: bool,
+        hdr_format: wgpu::TextureFormat,
+    },
+    #[cfg(feature = "postfx-extended")]
+    Ssr,
+    #[cfg(feature = "postfx-extended")]
+    Shafts,
+    #[cfg(feature = "compute")]
+    Froxel,
+    #[cfg(feature = "postfx-extended")]
+    Bokeh,
+    Taa,
+    #[cfg(feature = "postfx-extended")]
+    Smaa,
+}
+
+enum PostWarmResult {
+    Composite {
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+        shader: Option<wgpu::ShaderModule>,
+        pipeline: wgpu::RenderPipeline,
+    },
+    Fxaa {
+        format: wgpu::TextureFormat,
+        pipeline: wgpu::RenderPipeline,
+    },
+    Ssao(SsaoPipelines),
+    Vbgi(VbgiPipelines),
+    BloomWidePrefilter(wgpu::RenderPipeline),
+    OutlineMask(OutlineMaskPipeline),
+    OutlineOverlayNew(OutlineOverlayPipelines),
+    OutlineOverlayFormat {
+        color_format: wgpu::TextureFormat,
+        pipeline: wgpu::RenderPipeline,
+    },
+    Occlusion(Box<OcclusionStage>),
+    #[cfg(feature = "compute")]
+    RadianceCascades(Box<RadianceCascadesStage>),
+    #[cfg(feature = "postfx-extended")]
+    Ssr(Box<SsrStage>),
+    #[cfg(feature = "postfx-extended")]
+    Shafts(Box<ShaftStage>),
+    #[cfg(feature = "compute")]
+    Froxel(Box<FroxelStage>),
+    #[cfg(feature = "postfx-extended")]
+    Bokeh(Box<BokehStage>),
+    Taa(Box<TaaStage>),
+    #[cfg(feature = "postfx-extended")]
+    Smaa(Box<SmaaStage>),
+}
 
 impl EffectComposer {
     /// Incrementally pre-compiles active post-processing pipelines for `cfg` targeting
@@ -67,10 +156,32 @@ impl EffectComposer {
         cfg: &PostProcessConfig,
         max_pipelines: usize,
     ) -> (usize, usize) {
+        self.warm_pipelines_inner(
+            device,
+            color_format,
+            depth_format,
+            sample_count,
+            cfg,
+            max_pipelines,
+            true,
+        )
+    }
+
+    pub(crate) fn warm_pipelines_inner(
+        &mut self,
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        sample_count: u32,
+        cfg: &PostProcessConfig,
+        max_pipelines: usize,
+        parallel: bool,
+    ) -> (usize, usize) {
         let _ = depth_format;
         let multisampled = sanitize_samples(sample_count) > 1;
         let mut compiled = 0_usize;
         let mut remaining = 0_usize;
+        let mut tasks = Vec::new();
 
         // 1. Tone-mapping composite pipeline for the active output format and config key.
         #[cfg(feature = "compute")]
@@ -101,14 +212,19 @@ impl EffectComposer {
         };
         if !composite_warm {
             if compiled < max_pipelines {
-                let comp = if multisampled {
-                    self.composite_msaa
-                        .get_or_insert_with(|| CompositePipelines::new(device, true))
+                if multisampled {
+                    let _ = self
+                        .composite_msaa
+                        .get_or_insert_with(|| CompositePipelines::new(device, true));
                 } else {
-                    self.composite_1x
-                        .get_or_insert_with(|| CompositePipelines::new(device, false))
-                };
-                let _ = comp.pipeline_for(device, composite_format, comp_key);
+                    let _ = self
+                        .composite_1x
+                        .get_or_insert_with(|| CompositePipelines::new(device, false));
+                }
+                tasks.push(PostWarmTask::Composite {
+                    format: composite_format,
+                    key: comp_key,
+                });
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -118,7 +234,9 @@ impl EffectComposer {
         // 2. FXAA pipeline for `color_format`.
         if cfg.fxaa && !cfg.smaa.enabled && !self.fxaa_pipelines.contains_key(&color_format) {
             if compiled < max_pipelines {
-                self.ensure_fxaa_pipeline(device, color_format);
+                tasks.push(PostWarmTask::Fxaa {
+                    format: color_format,
+                });
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -134,7 +252,7 @@ impl EffectComposer {
             };
             if slot.get().is_none() {
                 if compiled < max_pipelines {
-                    let _ = slot.get_or_init(|| SsaoPipelines::new(device, multisampled));
+                    tasks.push(PostWarmTask::Ssao { multisampled });
                     compiled += 1;
                 } else {
                     remaining += 1;
@@ -151,7 +269,7 @@ impl EffectComposer {
             };
             if slot.get().is_none() {
                 if compiled < max_pipelines {
-                    let _ = slot.get_or_init(|| VbgiPipelines::new(device, multisampled));
+                    tasks.push(PostWarmTask::Vbgi { multisampled });
                     compiled += 1;
                 } else {
                     remaining += 1;
@@ -166,9 +284,8 @@ impl EffectComposer {
             && self.bloom_wide_prefilter_pipeline.get().is_none()
         {
             if compiled < max_pipelines {
-                let hdr_format = self.hdr_format();
-                let _ = self.bloom_wide_prefilter_pipeline.get_or_init(|| {
-                    bloom::wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format)
+                tasks.push(PostWarmTask::BloomWidePrefilter {
+                    hdr_format: self.hdr_format(),
                 });
                 compiled += 1;
             } else {
@@ -176,31 +293,30 @@ impl EffectComposer {
             }
         }
 
-        // 6. Selection outline mask + overlay pipelines.
+        // 6. Selection outline mask + overlay pipelines (counted as one budget group, but mask and
+        //    overlay compile as independent tasks on native).
         if cfg.outline.enabled {
-            let outline_warm = self.outline_mask_pipeline.get().is_some()
-                && if multisampled {
-                    self.outline_msaa
-                        .as_ref()
-                        .is_some_and(|o| o.has_format(color_format))
-                } else {
-                    self.outline_1x
-                        .as_ref()
-                        .is_some_and(|o| o.has_format(color_format))
-                };
-            if !outline_warm {
+            let need_mask = self.outline_mask_pipeline.get().is_none();
+            let overlay_ref = if multisampled {
+                self.outline_msaa.as_ref()
+            } else {
+                self.outline_1x.as_ref()
+            };
+            let need_overlay_new = overlay_ref.is_none();
+            let need_overlay_format = overlay_ref.is_some_and(|o| !o.has_format(color_format));
+            if need_mask || need_overlay_new || need_overlay_format {
                 if compiled < max_pipelines {
-                    let _ = self
-                        .outline_mask_pipeline
-                        .get_or_init(|| OutlineMaskPipeline::new(device));
-                    let overlay = if multisampled {
-                        self.outline_msaa
-                            .get_or_insert_with(|| OutlineOverlayPipelines::new(device, true))
-                    } else {
-                        self.outline_1x
-                            .get_or_insert_with(|| OutlineOverlayPipelines::new(device, false))
-                    };
-                    overlay.ensure_format(device, color_format);
+                    if need_mask {
+                        tasks.push(PostWarmTask::OutlineMask);
+                    }
+                    if need_overlay_new {
+                        tasks.push(PostWarmTask::OutlineOverlayNew {
+                            multisampled,
+                            color_format,
+                        });
+                    } else if need_overlay_format {
+                        tasks.push(PostWarmTask::OutlineOverlayFormat { color_format });
+                    }
                     compiled += 1;
                 } else {
                     remaining += 1;
@@ -211,7 +327,7 @@ impl EffectComposer {
         // 7. Lazy opt-in HDR chain & AA stages.
         if cfg.contact_shadows.active() && self.lazy.occlusion.is_none() {
             if compiled < max_pipelines {
-                self.lazy.occlusion = Some(Box::new(OcclusionStage::new(device)));
+                tasks.push(PostWarmTask::Occlusion);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -227,11 +343,11 @@ impl EffectComposer {
                 .is_some_and(|s| s.has_pipelines_for(multisampled))
         {
             if compiled < max_pipelines {
-                let hdr_format = self.hdr_format();
-                self.lazy
-                    .radiance_cascades
-                    .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
-                    .ensure_pipelines(device, multisampled, hdr_format);
+                tasks.push(PostWarmTask::RadianceCascades {
+                    existing: self.lazy.radiance_cascades.take(),
+                    multisampled,
+                    hdr_format: self.hdr_format(),
+                });
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -240,7 +356,7 @@ impl EffectComposer {
         #[cfg(feature = "postfx-extended")]
         if cfg.ssr.active() && self.lazy.ssr.is_none() {
             if compiled < max_pipelines {
-                self.lazy.ssr = Some(Box::new(SsrStage::new(device)));
+                tasks.push(PostWarmTask::Ssr);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -249,7 +365,7 @@ impl EffectComposer {
         #[cfg(feature = "postfx-extended")]
         if cfg.light_shafts.active() && self.lazy.shafts.is_none() {
             if compiled < max_pipelines {
-                self.lazy.shafts = Some(Box::new(ShaftStage::new(device)));
+                tasks.push(PostWarmTask::Shafts);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -261,7 +377,7 @@ impl EffectComposer {
             && self.lazy.froxel.is_none()
         {
             if compiled < max_pipelines {
-                self.lazy.froxel = Some(Box::new(FroxelStage::new(device)));
+                tasks.push(PostWarmTask::Froxel);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -270,7 +386,7 @@ impl EffectComposer {
         #[cfg(feature = "postfx-extended")]
         if cfg.bokeh.active() && self.lazy.bokeh.is_none() {
             if compiled < max_pipelines {
-                self.lazy.bokeh = Some(Box::new(BokehStage::new(device)));
+                tasks.push(PostWarmTask::Bokeh);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -278,7 +394,7 @@ impl EffectComposer {
         }
         if cfg.taa.enabled && self.lazy.taa.is_none() {
             if compiled < max_pipelines {
-                self.lazy.taa = Some(Box::new(TaaStage::new(device)));
+                tasks.push(PostWarmTask::Taa);
                 compiled += 1;
             } else {
                 remaining += 1;
@@ -287,10 +403,219 @@ impl EffectComposer {
         #[cfg(feature = "postfx-extended")]
         if cfg.smaa.enabled && self.lazy.smaa.is_none() {
             if compiled < max_pipelines {
-                self.lazy.smaa = Some(Box::new(SmaaStage::new(device)));
+                tasks.push(PostWarmTask::Smaa);
                 compiled += 1;
             } else {
                 remaining += 1;
+            }
+        }
+
+        if tasks.is_empty() {
+            return (compiled, remaining);
+        }
+
+        let composite_ref = if multisampled {
+            self.composite_msaa.as_ref()
+        } else {
+            self.composite_1x.as_ref()
+        };
+        let outline_ref = if multisampled {
+            self.outline_msaa.as_ref()
+        } else {
+            self.outline_1x.as_ref()
+        };
+        let fxaa_pl = &self.fxaa_pl;
+        let fxaa_shader = &self.fxaa_shader;
+        let bloom_bgl = &self.bloom_bgl;
+
+        let compile_task = |task: PostWarmTask| -> PostWarmResult {
+            match task {
+                PostWarmTask::Composite { format, key } => {
+                    let (shader, pipeline) = if let Some(comp) = composite_ref {
+                        comp.build_pipeline(device, format, key)
+                    } else {
+                        let comp = CompositePipelines::new(device, multisampled);
+                        comp.build_pipeline(device, format, key)
+                    };
+                    PostWarmResult::Composite {
+                        format,
+                        key,
+                        shader,
+                        pipeline,
+                    }
+                }
+                PostWarmTask::Fxaa { format } => {
+                    let pipeline = create_fullscreen_pipeline(
+                        device,
+                        "relic-fxaa-pipeline",
+                        fxaa_pl,
+                        fxaa_shader,
+                        "fs_fxaa",
+                        format,
+                        None,
+                    );
+                    PostWarmResult::Fxaa { format, pipeline }
+                }
+                PostWarmTask::Ssao { multisampled } => {
+                    PostWarmResult::Ssao(SsaoPipelines::new(device, multisampled))
+                }
+                PostWarmTask::Vbgi { multisampled } => {
+                    PostWarmResult::Vbgi(VbgiPipelines::new(device, multisampled))
+                }
+                PostWarmTask::BloomWidePrefilter { hdr_format } => {
+                    PostWarmResult::BloomWidePrefilter(bloom::wide_prefilter_pipeline(
+                        device, bloom_bgl, hdr_format,
+                    ))
+                }
+                PostWarmTask::OutlineMask => {
+                    PostWarmResult::OutlineMask(OutlineMaskPipeline::new(device))
+                }
+                PostWarmTask::OutlineOverlayNew {
+                    multisampled,
+                    color_format,
+                } => {
+                    let mut overlay = OutlineOverlayPipelines::new(device, multisampled);
+                    overlay.ensure_format(device, color_format);
+                    PostWarmResult::OutlineOverlayNew(overlay)
+                }
+                PostWarmTask::OutlineOverlayFormat { color_format } => {
+                    if let Some(overlay) = outline_ref {
+                        PostWarmResult::OutlineOverlayFormat {
+                            color_format,
+                            pipeline: overlay.build_format_pipeline(device, color_format),
+                        }
+                    } else {
+                        let mut overlay = OutlineOverlayPipelines::new(device, multisampled);
+                        overlay.ensure_format(device, color_format);
+                        PostWarmResult::OutlineOverlayNew(overlay)
+                    }
+                }
+                PostWarmTask::Occlusion => {
+                    PostWarmResult::Occlusion(Box::new(OcclusionStage::new(device)))
+                }
+                #[cfg(feature = "compute")]
+                PostWarmTask::RadianceCascades {
+                    existing,
+                    multisampled,
+                    hdr_format,
+                } => {
+                    let mut stage =
+                        existing.unwrap_or_else(|| Box::new(RadianceCascadesStage::new(device)));
+                    stage.ensure_pipelines(device, multisampled, hdr_format);
+                    PostWarmResult::RadianceCascades(stage)
+                }
+                #[cfg(feature = "postfx-extended")]
+                PostWarmTask::Ssr => PostWarmResult::Ssr(Box::new(SsrStage::new(device))),
+                #[cfg(feature = "postfx-extended")]
+                PostWarmTask::Shafts => PostWarmResult::Shafts(Box::new(ShaftStage::new(device))),
+                #[cfg(feature = "compute")]
+                PostWarmTask::Froxel => PostWarmResult::Froxel(Box::new(FroxelStage::new(device))),
+                #[cfg(feature = "postfx-extended")]
+                PostWarmTask::Bokeh => PostWarmResult::Bokeh(Box::new(BokehStage::new(device))),
+                PostWarmTask::Taa => PostWarmResult::Taa(Box::new(TaaStage::new(device))),
+                #[cfg(feature = "postfx-extended")]
+                PostWarmTask::Smaa => PostWarmResult::Smaa(Box::new(SmaaStage::new(device))),
+            }
+        };
+
+        let results = if parallel {
+            run_parallel(tasks, compile_task)
+        } else {
+            tasks.into_iter().map(compile_task).collect()
+        };
+
+        for result in results {
+            match result {
+                PostWarmResult::Composite {
+                    format,
+                    key,
+                    shader,
+                    pipeline,
+                } => {
+                    let comp = if multisampled {
+                        self.composite_msaa
+                            .get_or_insert_with(|| CompositePipelines::new(device, true))
+                    } else {
+                        self.composite_1x
+                            .get_or_insert_with(|| CompositePipelines::new(device, false))
+                    };
+                    comp.insert_pipeline(format, key, shader, pipeline);
+                }
+                PostWarmResult::Fxaa { format, pipeline } => {
+                    self.fxaa_pipelines.entry(format).or_insert(pipeline);
+                }
+                PostWarmResult::Ssao(pipelines) => {
+                    let slot = if multisampled {
+                        &self.ssao_msaa
+                    } else {
+                        &self.ssao_1x
+                    };
+                    let _ = slot.get_or_init(|| pipelines);
+                }
+                PostWarmResult::Vbgi(pipelines) => {
+                    let slot = if multisampled {
+                        &self.vbgi_msaa
+                    } else {
+                        &self.vbgi_1x
+                    };
+                    let _ = slot.get_or_init(|| pipelines);
+                }
+                PostWarmResult::BloomWidePrefilter(pipeline) => {
+                    let _ = self.bloom_wide_prefilter_pipeline.get_or_init(|| pipeline);
+                }
+                PostWarmResult::OutlineMask(mask) => {
+                    let _ = self.outline_mask_pipeline.get_or_init(|| mask);
+                }
+                PostWarmResult::OutlineOverlayNew(overlay) => {
+                    if multisampled {
+                        self.outline_msaa = Some(overlay);
+                    } else {
+                        self.outline_1x = Some(overlay);
+                    }
+                }
+                PostWarmResult::OutlineOverlayFormat {
+                    color_format,
+                    pipeline,
+                } => {
+                    let overlay = if multisampled {
+                        self.outline_msaa
+                            .get_or_insert_with(|| OutlineOverlayPipelines::new(device, true))
+                    } else {
+                        self.outline_1x
+                            .get_or_insert_with(|| OutlineOverlayPipelines::new(device, false))
+                    };
+                    overlay.insert_format_pipeline(color_format, pipeline);
+                }
+                PostWarmResult::Occlusion(stage) => {
+                    self.lazy.occlusion = Some(stage);
+                }
+                #[cfg(feature = "compute")]
+                PostWarmResult::RadianceCascades(stage) => {
+                    self.lazy.radiance_cascades = Some(stage);
+                }
+                #[cfg(feature = "postfx-extended")]
+                PostWarmResult::Ssr(stage) => {
+                    self.lazy.ssr = Some(stage);
+                }
+                #[cfg(feature = "postfx-extended")]
+                PostWarmResult::Shafts(stage) => {
+                    self.lazy.shafts = Some(stage);
+                }
+                #[cfg(feature = "compute")]
+                PostWarmResult::Froxel(stage) => {
+                    self.lazy.froxel = Some(stage);
+                }
+                #[cfg(feature = "postfx-extended")]
+                PostWarmResult::Bokeh(stage) => {
+                    self.lazy.bokeh = Some(stage);
+                }
+                PostWarmResult::Taa(stage) => {
+                    self.lazy.taa = Some(stage);
+                }
+                #[cfg(feature = "postfx-extended")]
+                PostWarmResult::Smaa(stage) => {
+                    self.lazy.smaa = Some(stage);
+                }
             }
         }
 
@@ -346,5 +671,35 @@ mod tests {
         // Subsequent warm call is a zero-work no-op.
         let again = composer.warm_pipelines(&gpu.device, fmt, DEPTH_FORMAT, 4, &cfg, 8);
         assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn warm_pipelines_parallel_batch_warms_all_active_stages() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let cfg = PostProcessConfig::new()
+            .with_ssao(SsaoConfig::default().with_vbgi(true))
+            .with_taa(TaaConfig::new())
+            .with_outline(OutlineConfig::gold(2.0));
+        let mut composer = EffectComposer::with_config(&gpu.device, 32, 32, 4, cfg);
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+
+        let (compiled, rem) = composer.warm_pipelines_with_remaining(
+            &gpu.device,
+            fmt,
+            DEPTH_FORMAT,
+            4,
+            &cfg,
+            usize::MAX,
+        );
+        assert!(compiled >= 3);
+        assert_eq!(rem, 0);
+        assert!(composer.has_vbgi_pipelines());
+        assert!(composer.has_outline_pipelines());
+        assert_eq!(
+            composer.warm_pipelines(&gpu.device, fmt, DEPTH_FORMAT, 4, &cfg, usize::MAX),
+            0
+        );
     }
 }

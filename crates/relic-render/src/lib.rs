@@ -68,6 +68,7 @@ mod irradiance_volume;
 mod light_clusters;
 pub mod line;
 pub mod mesh;
+mod parallel_compile;
 pub mod points;
 pub mod post;
 #[cfg(feature = "reflector")]
