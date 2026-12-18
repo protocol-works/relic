@@ -19,6 +19,8 @@ wide-lines = []
 foliage-wind = []
 # Opt-in underwater caustics & shoreline foam fields on `WaterSurface`.
 water-caustics = []
+# Stereo & XR feature marker forwarded from `relic-render/xr` and `relic/xr`.
+xr = []
 
 [dependencies]
 glam.workspace = true

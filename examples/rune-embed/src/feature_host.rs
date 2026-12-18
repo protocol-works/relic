@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureScene, FeatureSsr, FeatureToneMapping, FeatureVbgi,
-    Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureFroxelFog, FeatureId, FeatureScene, FeatureSsr, FeatureStereoMode, FeatureToneMapping,
+    FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -367,6 +367,21 @@ impl AppState {
             return camera;
         }
         portrait_fit(self.rig.camera(aspect), aspect, framed_aspect(self.scene))
+    }
+
+    /// Stereoscopic XR views and composite mode requested by the active feature scene, if any.
+    pub(crate) fn stereo_view(&self, aspect: f32) -> Option<(XrStereoViews, StereoDisplayMode)> {
+        let SceneKind::Feature(id) = self.scene else {
+            return None;
+        };
+        let stereo = self.features.get(id).stereo(aspect)?;
+        let mode = match stereo.mode {
+            FeatureStereoMode::SideBySide => StereoDisplayMode::SideBySide,
+            FeatureStereoMode::RedCyanAnaglyph => StereoDisplayMode::RedCyanAnaglyph,
+            FeatureStereoMode::LeftEye => StereoDisplayMode::LeftEye,
+            FeatureStereoMode::RightEye => StereoDisplayMode::RightEye,
+        };
+        Some((stereo.views, mode))
     }
 
     /// Tells the active feature scene that the pointer is along `ray`.

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Stereoscopic XR Rendering (`xr`) & OpenXR Runtime Bridge (`relic-xr`)
+
+- Added safe off-axis stereoscopic XR math and input primitives to `relic-core` (`#![forbid(unsafe_code)]`): `XrFov` (OpenXR radian tangent frustum bounds + right-handed `0..=1` depth projection matrix), `Projection::AsymmetricPerspective`, `Camera::from_xr_view`, `XrPose`, `XrEye`, `XrView`, `XrStereoViews`, `XrHand`, `XrButtons`, and `XrControllerState`, plus exact off-axis frustum support in clustered light culling (`LightClusters`) and Hi-Z occlusion culling.
+- Added the opt-in `xr` Cargo feature (default OFF, zero default WASM size impact) across `relic-render`, `relic`, and `relic-rune`, introducing `EyeTarget`, `StereoTarget`, `StereoOffscreenTargets`, `StereoSwapchainAttachments`, `StereoComposer`, `StereoDisplayMode`, `StereoCompositePass` (Side-by-Side and Dubois Red-Cyan Anaglyph), `Renderer::{encode_stereo_into, encode_stereo_with_composer, encode_stereo_with_stereo_composer}`, `EmbeddedViewport::encode_stereo_frame`, `ViewportPool::encode_slot_stereo`, and `RelicFrame::present_stereo_scene` — preparing scene lighting and the `ShadowAtlas` **once per stereo frame** across both eyes inside a single `wgpu::CommandEncoder`.
+- Added the standalone `crates/relic-xr` runtime bridge crate (`XrConfig`, `XrSession`, `XrFrame`, `XrBackend`, `XrReferenceSpace::{Local, Stage}`, `XrActions`), pairing a 100% safe CI-testable `HeadlessXrBackend` / `MockXrSession` with an opt-in `--features openxr` dynamic-loader `OpenXrBackend` (`XR_KHR_vulkan_enable2` + zero-copy `wgpu-hal` Vulkan swapchain wrapping).
+- Added the `stereo-xr` ("Stereo & XR") showcase scene in `examples/scenes` and `examples/rune-embed` with live Rune UI controls for view mode (`Side-by-Side`, `Red-Cyan Anaglyph`, `Left Eye`, `Right Eye`), interpupillary distance (`0..=100 mm`, default `64 mm`), and temporal FOV asymmetry.
+
 ### Performance & Rendering — Roughness- & Normal-Map-Aware 1-spp Stochastic GGX Hi-Z Temporal SSR
 
 - Upgraded `SsrSurfacePipeline` (`crates/relic-render/src/post/ssr_surface.rs`, `post/ssr_surface_wgsl.rs`, `renderer/postfx.rs`) to a compact `4 B/px` `Rgb10a2Unorm` octahedral-normal + roughness target (`-50%` normal-target bandwidth vs `Rgba16Float`) with full material parity (`normal_tex`, `roughness_tex`, `ao_tex`, physical material wetness/puddles `with_wetness`, `clearcoat`, `ior`, dithered `Lod` cross-fade, mip-coverage alpha cutout, backface culling, and a lazy `@group(2)` `DetailMap` / `Parallax` / `hex_tiling` variant), allocating `0 B` VRAM and `0` GPU passes when `ssr.enabled` is `false`.

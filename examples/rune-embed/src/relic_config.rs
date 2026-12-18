@@ -115,24 +115,43 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             let splats_ref = splats.borrow();
             let tier4_ref = &state.tier4;
             let active_scene = state.active_scene();
-            // Particles and cloth carry no motion vectors: marking them keeps TAA from trailing
-            // them, and keeps the slot animating while they move.
-            if let Some(stats) = frame.present_scene_with_reactive_draws(
-                RELIC_SLOT,
-                active_scene,
-                &camera,
-                postfx,
-                |renderer, pass| {
-                    if is_tier4 {
-                        compute_ref.draw_into(queue_ref, renderer, pass, &draw_camera, tier4_ref);
-                    }
-                    splats_ref.draw_into(renderer, pass);
-                },
-                |_, pass| {
-                    is_tier4 && compute_ref.draw_taa_mask(queue_ref, pass, &draw_camera, tier4_ref)
-                },
-            ) {
-                state.render_stats = snapshot_from_gpu_stats(stats);
+            if let Some((stereo_views, display_mode)) = state.stereo_view(aspect) {
+                if let Some(stats) = frame.present_stereo_scene(
+                    RELIC_SLOT,
+                    active_scene,
+                    &stereo_views,
+                    display_mode,
+                    postfx,
+                ) {
+                    state.render_stats = snapshot_from_gpu_stats(stats);
+                }
+            } else {
+                // Particles and cloth carry no motion vectors: marking them keeps TAA from trailing
+                // them, and keeps the slot animating while they move.
+                if let Some(stats) = frame.present_scene_with_reactive_draws(
+                    RELIC_SLOT,
+                    active_scene,
+                    &camera,
+                    postfx,
+                    |renderer, pass| {
+                        if is_tier4 {
+                            compute_ref.draw_into(
+                                queue_ref,
+                                renderer,
+                                pass,
+                                &draw_camera,
+                                tier4_ref,
+                            );
+                        }
+                        splats_ref.draw_into(renderer, pass);
+                    },
+                    |_, pass| {
+                        is_tier4
+                            && compute_ref.draw_taa_mask(queue_ref, pass, &draw_camera, tier4_ref)
+                    },
+                ) {
+                    state.render_stats = snapshot_from_gpu_stats(stats);
+                }
             }
             let slot = frame.pool_mut().viewport(RELIC_SLOT);
             state.gpu_timings = slot.and_then(|v| v.renderer().gpu_timings()).cloned();

@@ -400,6 +400,48 @@ impl ViewportPool {
         }
     }
 
+    /// Stereoscopic counterpart to [`Self::encode_slot`] (`feature = "xr"`): renders `scene` from
+    /// `stereo_views` with shared single-pass lighting and shadows, compositing into `slot`'s
+    /// offscreen surface using `display_mode` ([`crate::StereoDisplayMode`]).
+    #[cfg(feature = "xr")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slot + explicit wgpu device/queue/encoder/scene/stereo_views/display_mode/size/format"
+    )]
+    pub fn encode_slot_stereo(
+        &mut self,
+        slot: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        stereo_views: &relic_core::XrStereoViews,
+        display_mode: crate::StereoDisplayMode,
+        pixel_size: (u32, u32),
+        destination_format: wgpu::TextureFormat,
+    ) {
+        let frame = self.frame;
+        let pixel_size = self.render_size(pixel_size);
+        let render_scale = self.render_scale;
+        let _ = self.viewport_mut(device, slot);
+        if let Some(entry) = self.slots.get_mut(&slot) {
+            entry.last_used_frame = frame;
+            entry.rendered_in_current_frame = true;
+            entry.viewport.set_render_scale(render_scale);
+            entry.viewport.encode_stereo_frame(
+                device,
+                queue,
+                encoder,
+                scene,
+                stereo_views,
+                display_mode,
+                pixel_size.0,
+                pixel_size.1,
+                destination_format,
+            );
+        }
+    }
+
     /// Ensures `slot`'s [`BlitPass`] has a pipeline compiled for `destination_format` (for
     /// example a UI compositor's offscreen layer format in addition to the main swapchain format).
     pub fn prepare_slot_blit(

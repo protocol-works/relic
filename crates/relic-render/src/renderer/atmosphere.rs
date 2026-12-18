@@ -172,9 +172,9 @@ impl AtmosphereSkyPass {
         }
     }
 
-    fn prepare(
+    fn prepare_with(
         &self,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
         config: &AtmosphereConfig,
         sun_dir: Vec3,
@@ -182,7 +182,7 @@ impl AtmosphereSkyPass {
     ) {
         let inv_vp = camera.unclipped_view_proj().inverse();
         let u = AtmosphereUniforms::from_config(inv_vp, config, sun_dir, hdr_output, 1.0);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -339,10 +339,10 @@ impl AtmosphereState {
             .get_or_insert_with(|| AtmosphereIblBaker::new(device, ibl_cache));
     }
 
-    pub(super) fn prepare_sky(
+    pub(super) fn prepare_sky_with(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &mut crate::upload::BufferUploader<'_>,
         formats: TargetFormats,
         camera: &Camera,
         config: &AtmosphereConfig,
@@ -353,7 +353,7 @@ impl AtmosphereState {
             .sky_pass
             .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats));
         pass.ensure_formats(device, formats);
-        pass.prepare(queue, camera, config, sun_dir, hdr_output);
+        pass.prepare_with(uploader, camera, config, sun_dir, hdr_output);
     }
 
     pub(super) fn draw_sky(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -490,10 +490,15 @@ pub(super) struct BackdropView {
     pub(super) frame: u64,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backdrop and IBL resolution takes explicit GPU context, staging belt, view state, scene, camera, and renderer caches"
+)]
 pub(super) fn prepare_backdrop_and_ibl<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    encoder: Option<&mut wgpu::CommandEncoder>,
+    mut encoder: Option<&mut wgpu::CommandEncoder>,
+    belt: &mut wgpu::util::StagingBelt,
     view: BackdropView,
     scene: &Scene,
     camera: &Camera,
@@ -511,7 +516,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         let Some(cache) = ibl_cache.get_mut() else {
             unreachable!();
         };
-        let env = match encoder {
+        let env = match encoder.as_deref_mut() {
             Some(enc) => cache.get_or_encode_bake_stamped(
                 device,
                 queue,
@@ -535,9 +540,10 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         let backdrop = if cfg.render_skybox {
             let pass = skybox.get_or_insert_with(|| SkyboxPass::new(device, formats));
             pass.ensure_formats(device, formats);
-            pass.prepare(
+            let mut uploader = crate::upload::BufferUploader::new(belt, encoder, queue);
+            pass.prepare_with(
                 device,
-                queue,
+                &mut uploader,
                 camera,
                 env,
                 SkyboxParams::new()
@@ -550,9 +556,10 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         } else {
             #[cfg(feature = "atmosphere")]
             if let Some(atmo) = scene.atmosphere() {
-                atmosphere.prepare_sky(
+                let mut uploader = crate::upload::BufferUploader::new(belt, encoder, queue);
+                atmosphere.prepare_sky_with(
                     device,
-                    queue,
+                    &mut uploader,
                     formats,
                     camera,
                     atmo,
@@ -565,7 +572,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
             }
             #[cfg(not(feature = "atmosphere"))]
             {
-                let _ = atmosphere;
+                let _ = (atmosphere, belt);
                 ActiveBackdrop::None
             }
         };
@@ -578,13 +585,25 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
                 unreachable!();
             };
             let sun_dir = scene.directional_light.direction;
-            atmosphere.prepare_sky(device, queue, formats, camera, atmo, sun_dir, hdr_output);
+            {
+                let mut uploader =
+                    crate::upload::BufferUploader::new(belt, encoder.as_deref_mut(), queue);
+                atmosphere.prepare_sky_with(
+                    device,
+                    &mut uploader,
+                    formats,
+                    camera,
+                    atmo,
+                    sun_dir,
+                    hdr_output,
+                );
+            }
             let env =
                 atmosphere.get_or_bake_ibl(device, queue, encoder, cache, atmo, sun_dir, frame);
             return (Some(env), ActiveBackdrop::Atmosphere);
         }
         #[cfg(not(feature = "atmosphere"))]
-        let _ = atmosphere;
+        let _ = (atmosphere, belt);
         (None, ActiveBackdrop::None)
     }
 }

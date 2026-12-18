@@ -146,7 +146,7 @@ impl FroxelFogSources {
 mod compute_impl {
     use bytemuck::{Pod, Zeroable};
     use glam::Mat4;
-    use relic_core::{Camera, Projection};
+    use relic_core::Camera;
 
     use super::{
         FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
@@ -748,14 +748,11 @@ mod compute_impl {
     }
 
     fn camera_near_far(camera: &Camera) -> (f32, f32) {
-        match camera.projection {
-            Projection::Perspective { near, far, .. }
-            | Projection::Orthographic { near, far, .. } => {
-                let n = near.max(1e-4);
-                let f = far.max(n + 0.5);
-                (n, f)
-            }
-        }
+        let near = camera.projection.near();
+        let far = camera.projection.far();
+        let n = near.max(1e-4);
+        let f = far.max(n + 0.5);
+        (n, f)
     }
 
     /// Low-discrepancy base-2 Halton sequence in `[0, 1)` for temporal sub-slice Z jitter.

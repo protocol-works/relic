@@ -1103,6 +1103,18 @@ impl SkyboxPass {
         environment: &IblEnvironment,
         params: SkyboxParams,
     ) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.prepare_with(device, &mut uploader, camera, environment, params);
+    }
+
+    pub(crate) fn prepare_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        environment: &IblEnvironment,
+        params: SkyboxParams,
+    ) {
         // A clip plane skews depth, and the shader finds each pixel's ray between the near and
         // far planes: take them from the plain frustum.
         let inv_vp = camera.unclipped_view_proj().inverse();
@@ -1121,7 +1133,7 @@ impl SkyboxPass {
                 0.0,
             ],
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
         let env_view = environment.prefiltered_view();
         let env_sampler = environment.sampler();
         let cache_hit = self

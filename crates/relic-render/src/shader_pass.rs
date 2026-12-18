@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4};
-use relic_core::{Camera, MeshData, Projection};
+use relic_core::{Camera, MeshData};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
@@ -178,11 +178,7 @@ impl RelicScene {
         fog_far: f32,
         time_secs: f32,
     ) -> Self {
-        let aspect = match camera.projection {
-            Projection::Perspective { aspect, .. } | Projection::Orthographic { aspect, .. } => {
-                aspect
-            }
-        };
+        let aspect = camera.projection.aspect();
         Self::new(camera, fog_color, fog_near, fog_far, time_secs, aspect)
     }
 }

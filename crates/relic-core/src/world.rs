@@ -1318,7 +1318,7 @@ impl Scene {
         ignore_node: Option<NodeId>,
     ) -> bool {
         let (ray, max_ray_dist) = match camera.projection {
-            Projection::Perspective { .. } => {
+            Projection::Perspective { .. } | Projection::AsymmetricPerspective { .. } => {
                 let delta = world_point - camera.eye;
                 let dist = delta.length();
                 if dist <= 1e-4 {

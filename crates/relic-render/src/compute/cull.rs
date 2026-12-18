@@ -1053,7 +1053,9 @@ fn pack_hiz_camera_params(
     let view = camera.view_matrix().to_cols_array_2d();
     let unclipped_proj = camera.unclipped_proj_matrix();
     let (near, is_ortho) = match camera.projection {
-        Projection::Perspective { near, .. } => (near.max(1e-4), false),
+        Projection::Perspective { near, .. } | Projection::AsymmetricPerspective { near, .. } => {
+            (near.max(1e-4), false)
+        }
         Projection::Orthographic { near, .. } => (near, true),
     };
     let hiz_proj = [
@@ -1065,8 +1067,8 @@ fn pack_hiz_camera_params(
     let hiz_proj_ext = [
         unclipped_proj.z_axis.w,
         unclipped_proj.w_axis.w,
-        camera.jitter.x,
-        camera.jitter.y,
+        camera.jitter.x - unclipped_proj.z_axis.x,
+        camera.jitter.y - unclipped_proj.z_axis.y,
     ];
     let hiz_clip = [
         near,

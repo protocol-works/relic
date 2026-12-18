@@ -70,6 +70,7 @@ use scratch::{
     AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SortedItem,
     SortedKind, TransmissiveItem, TransmissiveKind,
 };
+use shadow_cache::PrepareEyeMode;
 #[cfg(feature = "skinned")]
 use skin_cache::SkinCache;
 use texture_cache::TextureCache;
@@ -297,6 +298,10 @@ pub struct Renderer {
     gpu_timer: Option<crate::timing::GpuTimer>,
     staging_belt: wgpu::util::StagingBelt,
     staging_belt_chunk_size: wgpu::BufferAddress,
+    #[cfg(feature = "xr")]
+    last_stereo_lighting_builds: u32,
+    #[cfg(feature = "xr")]
+    last_stereo_shadow_passes: u32,
     stats: RenderStats,
 }
 
@@ -420,6 +425,10 @@ impl Renderer {
                 crate::upload::DEFAULT_STAGING_BELT_CHUNK_SIZE,
             ),
             staging_belt_chunk_size: crate::upload::DEFAULT_STAGING_BELT_CHUNK_SIZE,
+            #[cfg(feature = "xr")]
+            last_stereo_lighting_builds: 0,
+            #[cfg(feature = "xr")]
+            last_stereo_shadow_passes: 0,
             stats: RenderStats::default(),
         }
     }
@@ -593,13 +602,38 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        mut encoder: Option<&mut wgpu::CommandEncoder>,
+        encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
         target_size: Option<[u32; 2]>,
     ) {
-        // Offscreen views are drawn within the frame of the main view that follows them.
-        self.frame += u64::from(self.offscreen.pass.is_none());
+        self.prepare_for_mode(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            target_size,
+            PrepareEyeMode::Monocular,
+        );
+    }
+
+    fn prepare_for_mode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
+        scene: &Scene,
+        camera: &Camera,
+        target_size: Option<[u32; 2]>,
+        eye_mode: PrepareEyeMode<'_>,
+    ) {
+        let (is_stereo, is_secondary_eye) = eye_mode.flags();
+        // Offscreen views are drawn within the frame of the main view that follows them; a stereo
+        // pair shares one frame number across both eyes.
+        if !is_secondary_eye {
+            self.frame += u64::from(self.offscreen.pass.is_none());
+        }
         let frame = self.frame;
         if let Some(enc) = encoder.as_deref_mut() {
             self.shadow_atlas.ensure_dummy_cleared(enc);
@@ -621,8 +655,14 @@ impl Renderer {
                 .write_with(&mut uploader, &SceneUniforms::new(camera, bg, scene.time));
         }
 
+        let saved_shadow_count = self.shadow_count;
         self.reset_frame_state();
-        self.begin_gpu_cull_view(target_size);
+        if is_secondary_eye {
+            self.shadow_count = saved_shadow_count;
+        }
+        if !is_stereo {
+            self.begin_gpu_cull_view(target_size);
+        }
 
         let worlds = scene.graph().world_matrices_slice();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
@@ -1002,7 +1042,7 @@ impl Renderer {
         }
 
         // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
-        let use_gpu_cull = self.use_gpu_cull_for_view(target_size);
+        let use_gpu_cull = !is_stereo && self.use_gpu_cull_for_view(target_size);
         self.collect_instanced(
             (device, queue),
             (scene, camera),
@@ -1304,134 +1344,50 @@ impl Renderer {
         }
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
-        let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-        let (lighting, shadow_frustums, lit) = self.build_lighting(
-            device,
-            queue,
-            encoder.as_deref_mut(),
-            scene,
-            camera,
-            fit,
-            target_size,
-            std::mem::take(&mut scratch.lights),
-        );
-
-        if self.shadow_count > 0 {
-            self.shadow_atlas.ensure_atlas(device);
-            self.shadow_last_used_frame = frame;
-            scratch.offscreen_casters.sort_by_key(|c| c.batch_order);
-            for off in &scratch.offscreen_casters {
-                let any_slot = (0..self.shadow_count).any(|slot| {
-                    !off.frustum_culled
-                        || off
-                            .world_aabb
-                            .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
-                });
-                if !any_slot {
-                    continue;
-                }
-                let Some(batch) = self.batches.get_mut(&off.key) else {
-                    continue;
-                };
-                let inst_idx = batch.instances.len() as u32;
-                batch.instances.push(off.instance);
-                scratch.assigned_casters.push(AssignedCaster {
-                    key: off.key,
-                    batch_order: off.batch_order,
-                    inst_idx,
-                    cutout: off.cutout,
-                    frustum_culled: off.frustum_culled,
-                    world_aabb: off.world_aabb,
-                });
+        let (lighting, lit) = match eye_mode {
+            #[cfg(feature = "xr")]
+            PrepareEyeMode::StereoSecondary {
+                shared_lighting,
+                shared_lit,
+            } => {
+                let lit = self.rebind_shared_lighting_for_right_eye(
+                    device,
+                    queue,
+                    camera,
+                    target_size,
+                    shared_lighting,
+                    shared_lit,
+                );
+                (shared_lighting.clone(), lit)
             }
-
-            scratch
-                .assigned_casters
-                .sort_by_key(|c| (c.batch_order, c.inst_idx));
-            for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
-                let slot_list = &mut self.shadow_draws[slot];
-                for caster in &scratch.assigned_casters {
-                    let visible_in_slot = !caster.frustum_culled
-                        || caster
-                            .world_aabb
-                            .is_none_or(|b| slot_frustum.intersects_aabb(&b));
-                    if !visible_in_slot {
-                        continue;
-                    }
-                    match slot_list.last_mut() {
-                        Some(last)
-                            if last.key == caster.key
-                                && last.cutout == caster.cutout
-                                && last.range.end == caster.inst_idx =>
-                        {
-                            last.range.end = caster.inst_idx + 1;
-                        }
-                        _ => slot_list.push(ShadowBatchDraw {
-                            key: caster.key,
-                            range: caster.inst_idx..caster.inst_idx + 1,
-                            cutout: caster.cutout,
-                        }),
-                    }
+            other => {
+                let shadow_cam = other.shadow_camera(camera);
+                let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
+                let (lighting, shadow_frustums, lit) = self.build_lighting_with_shadow_camera(
+                    device,
+                    queue,
+                    encoder.as_deref_mut(),
+                    scene,
+                    camera,
+                    shadow_cam,
+                    fit,
+                    target_size,
+                    std::mem::take(&mut scratch.lights),
+                );
+                self.populate_shadow_draws_and_cache(
+                    device,
+                    scene,
+                    frame,
+                    &shadow_frustums,
+                    &mut scratch,
+                );
+                #[cfg(feature = "xr")]
+                if let PrepareEyeMode::StereoPrimary { out_shared, .. } = other {
+                    *out_shared = Some((lighting.clone(), lit.clone()));
                 }
+                (lighting, lit)
             }
-
-            // Append off-camera skinned casters after all camera-visible skinned draws so camera
-            // passes never draw them, while shadow passes draw any slot they intersect.
-            #[cfg(feature = "skinned")]
-            {
-                for off_skin in scratch.offscreen_skinned_casters.drain(..) {
-                    let any_slot = (0..self.shadow_count).any(|slot| {
-                        !off_skin.frustum_culled
-                            || off_skin
-                                .world_aabb
-                                .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
-                    });
-                    if any_slot {
-                        scratch.skinned_items.push(off_skin);
-                    }
-                }
-
-                for (slot, slot_frustum) in
-                    shadow_frustums.iter().enumerate().take(self.shadow_count)
-                {
-                    let slot_list = &mut self.skinned_shadow_draws[slot];
-                    for (idx, item) in scratch.skinned_items.iter().enumerate() {
-                        if !item.cast_shadow {
-                            continue;
-                        }
-                        // Transparent skinned items sit in `opaque_skinned_count..` before offscreen
-                        // opaque casters; their `cast_shadow` is gated to opaque items here.
-                        if item.pipeline.blend != GpuBlendMode::Opaque {
-                            continue;
-                        }
-                        let visible_in_slot = !item.frustum_culled
-                            || item
-                                .world_aabb
-                                .is_none_or(|b| slot_frustum.intersects_aabb(&b));
-                        if !visible_in_slot {
-                            continue;
-                        }
-                        match slot_list.last_mut() {
-                            Some(last) if last.end == idx => {
-                                last.end = idx + 1;
-                            }
-                            _ => slot_list.push(idx..idx + 1),
-                        }
-                    }
-                }
-            }
-        }
-        self.assign_instanced_shadow_draws(scene, &shadow_frustums);
-        #[cfg(feature = "vat")]
-        self.assign_vat_shadow_draws(
-            &mut scratch.offscreen_vat_casters,
-            &mut scratch.assigned_vat_casters,
-            &shadow_frustums,
-        );
-        self.evaluate_shadow_cache(
-            #[cfg(feature = "skinned")]
-            &scratch.skinned_items,
-        );
+        };
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
         #[cfg(feature = "vat")]
@@ -1456,6 +1412,7 @@ impl Renderer {
             device,
             queue,
             encoder.as_deref_mut(),
+            &mut self.staging_belt,
             BackdropView {
                 formats,
                 hdr_output,
@@ -1750,9 +1707,15 @@ impl Renderer {
             }
         }
 
-        self.evict_stale();
-        self.prepare_gpu_cull_for_bundle(device, camera, target_size);
-        self.prepare_opaque_bundle(device);
+        if !is_secondary_eye {
+            self.evict_stale();
+        }
+        if is_stereo {
+            self.opaque_bundle.pause_for_view();
+        } else {
+            self.prepare_gpu_cull_for_bundle(device, camera, target_size);
+            self.prepare_opaque_bundle(device);
+        }
 
         // 9. Finalize exact RenderStats across shadow + main passes.
         self.finalize_stats(
@@ -2248,6 +2211,8 @@ mod shadow_cache;
 #[cfg(feature = "skinned")]
 mod skin_cache;
 mod stats;
+#[cfg(feature = "xr")]
+mod stereo;
 mod taa_signature;
 mod texture_cache;
 #[cfg(feature = "vat")]

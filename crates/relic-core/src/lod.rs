@@ -140,6 +140,17 @@ pub fn projected_screen_height(camera: &Camera, world_center: Vec3, world_radius
                 world_radius / denom
             }
         }
+        Projection::AsymmetricPerspective { fov, .. } => {
+            let (_, _, tan_u, tan_d) = fov.tan_bounds();
+            let half_tan = (tan_u - tan_d) * 0.5;
+            let dist = camera.eye.distance(world_center);
+            let denom = dist * half_tan;
+            if !denom.is_finite() || denom <= 1e-6 {
+                f32::INFINITY
+            } else {
+                world_radius / denom
+            }
+        }
         Projection::Orthographic { half_height, .. } => {
             if !half_height.is_finite() || half_height <= 1e-6 {
                 f32::INFINITY

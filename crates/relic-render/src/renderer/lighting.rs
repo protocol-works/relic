@@ -27,6 +27,8 @@ const SPOT_SHADOW_NEAR: f32 = 0.15;
 #[derive(Debug, Default)]
 pub(super) struct LitFrameState {
     clusters: LightClusters,
+    #[cfg(feature = "xr")]
+    stereo_right_clusters: LightClusters,
     irradiance: IrradianceVolumeCache,
     gobo: GoboAtlasCache,
     /// Mip bias of material textures in the main view: negative while TAA upscales a frame
@@ -70,13 +72,18 @@ impl Renderer {
     /// for up to [`MAX_SHADOW_MAPS`] shadow-casting directional (single or `1..=4` CSM cascades),
     /// spot, and 6-face omnidirectional point lights. Rectangular area lights are forwarded
     /// unshadowed.
-    pub(super) fn build_lighting(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lighting extraction takes GPU context, optional encoder, scene, view camera, shadow-fitting camera, bounds, target size, and scratch Vec"
+    )]
+    pub(super) fn build_lighting_with_shadow_camera(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
+        shadow_camera: &Camera,
         fit: Option<(Vec3, f32)>,
         target_size: Option<[u32; 2]>,
         mut lights_buf: Vec<GpuLight>,
@@ -152,7 +159,7 @@ impl Renderer {
                 if light.csm_cascades > 1 && k > 1 {
                     let (matrices, splits) = csm_directional_matrices(
                         light.direction,
-                        camera,
+                        shadow_camera,
                         k,
                         light.csm_max_distance,
                         0.65,
@@ -169,7 +176,7 @@ impl Renderer {
                                 self.frame,
                                 atlas_gen,
                                 light.direction,
-                                camera.eye,
+                                shadow_camera.eye,
                                 light.csm_max_distance,
                                 light.csm_far_cadence,
                                 fresh_vp,
@@ -366,8 +373,8 @@ impl Renderer {
                 // Depth-sort unshadowed point lights along the view axis (stable on ties) so
                 // Z-binned 32-bit/8-bit cluster masks pack active lights into contiguous slots at
                 // each depth while keeping identical accumulation order whether culling is on/off.
-                let eye = camera.eye;
-                let fwd = camera.forward();
+                let eye = shadow_camera.eye;
+                let fwd = shadow_camera.forward();
                 lighting.lights[unshadowed_start..].sort_by(|a, b| {
                     let pa = Vec3::new(a.pos_kind[0], a.pos_kind[1], a.pos_kind[2]);
                     let pb = Vec3::new(b.pos_kind[0], b.pos_kind[1], b.pos_kind[2]);
@@ -480,6 +487,42 @@ impl Renderer {
             },
         };
         (lighting, shadow_frustums, frame)
+    }
+
+    /// Rebinds `shared_lighting` and `shared_lit` (already prepared during the left eye of a
+    /// stereoscopic frame) for the right eye `camera`, binning light clusters into an independent
+    /// cluster-mask texture (`stereo_right_clusters`) so both eyes record safely onto one
+    /// [`wgpu::CommandEncoder`] without rebuilding lights or shadows.
+    #[cfg(feature = "xr")]
+    pub(super) fn rebind_shared_lighting_for_right_eye(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        target_size: Option<[u32; 2]>,
+        shared_lighting: &SceneLighting,
+        shared_lit: &LitFrameBindings,
+    ) -> LitFrameBindings {
+        let clusters = match target_size {
+            Some(size) if self.light_culling => self.lit_frame.stereo_right_clusters.update(
+                device,
+                queue,
+                camera,
+                &shared_lighting.lights,
+                size,
+            ),
+            _ => None,
+        };
+        if clusters.is_some() {
+            self.stats.clustered_lights = cullable_count(&shared_lighting.lights) as u32;
+        }
+        LitFrameBindings {
+            clusters,
+            irradiance: shared_lit.irradiance.clone(),
+            gobo: shared_lit.gobo.clone(),
+            fog_probe_light: shared_lit.fog_probe_light,
+            texture_lod_bias: self.lit_frame.texture_lod_bias,
+        }
     }
 
     fn casts(light: &DirectionalLight) -> bool {

@@ -8,6 +8,8 @@ use std::ops::{Deref, DerefMut};
 use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::xr::{XrFov, XrPose};
+
 /// Camera projection mode.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Projection {
@@ -17,6 +19,16 @@ pub enum Projection {
         fov_y_rad: f32,
         /// Viewport width / height.
         aspect: f32,
+        /// Near clip distance (`> 0`).
+        near: f32,
+        /// Far clip distance.
+        far: f32,
+    },
+    /// Off-axis asymmetric perspective projection parameterized by OpenXR-convention half-angles
+    /// ([`XrFov`]).
+    AsymmetricPerspective {
+        /// Per-side tangent half-angles in radians.
+        fov: XrFov,
         /// Near clip distance (`> 0`).
         near: f32,
         /// Far clip distance.
@@ -33,6 +45,47 @@ pub enum Projection {
         /// Far clip distance.
         far: f32,
     },
+}
+
+impl Projection {
+    /// Near clip distance.
+    #[inline]
+    pub const fn near(&self) -> f32 {
+        match *self {
+            Self::Perspective { near, .. }
+            | Self::AsymmetricPerspective { near, .. }
+            | Self::Orthographic { near, .. } => near,
+        }
+    }
+
+    /// Far clip distance.
+    #[inline]
+    pub const fn far(&self) -> f32 {
+        match *self {
+            Self::Perspective { far, .. }
+            | Self::AsymmetricPerspective { far, .. }
+            | Self::Orthographic { far, .. } => far,
+        }
+    }
+
+    /// Effective horizontal-to-vertical aspect ratio (`width / height`).
+    #[inline]
+    pub fn aspect(&self) -> f32 {
+        match *self {
+            Self::Perspective { aspect, .. } | Self::Orthographic { aspect, .. } => aspect,
+            Self::AsymmetricPerspective { fov, .. } => fov.aspect(),
+        }
+    }
+
+    /// Vertical field of view in radians for perspective projections, or `None` for orthographic.
+    #[inline]
+    pub fn vertical_fov_rad(&self) -> Option<f32> {
+        match *self {
+            Self::Perspective { fov_y_rad, .. } => Some(fov_y_rad),
+            Self::AsymmetricPerspective { fov, .. } => Some(fov.vertical_fov_rad()),
+            Self::Orthographic { .. } => None,
+        }
+    }
 }
 
 /// A look-at camera with either perspective or orthographic projection.
@@ -79,6 +132,43 @@ impl Camera {
             clip_plane: None,
             jitter: Vec2::ZERO,
         }
+    }
+
+    /// Creates an off-axis asymmetric perspective camera from explicit [`XrFov`] half-angles.
+    pub fn asymmetric_perspective(
+        eye: Vec3,
+        target: Vec3,
+        up: Vec3,
+        fov: XrFov,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        Self {
+            eye,
+            target,
+            up,
+            projection: Projection::AsymmetricPerspective {
+                fov: fov.sanitized(),
+                near,
+                far,
+            },
+            clip_plane: None,
+            jitter: Vec2::ZERO,
+        }
+    }
+
+    /// Creates an off-axis asymmetric perspective camera directly from a 6-DoF [`XrPose`] and
+    /// OpenXR [`XrFov`] half-angles.
+    ///
+    /// Preserves full 6-DoF head roll, pitch, and yaw without gimbal lock (`up` rotates with
+    /// `pose.orientation * +Y`, `target = pose.position + pose.orientation * -Z`).
+    pub fn from_xr_view(pose: XrPose, fov: XrFov, near: f32, far: f32) -> Self {
+        let eye = if pose.position.is_finite() {
+            pose.position
+        } else {
+            Vec3::ZERO
+        };
+        Self::asymmetric_perspective(eye, eye + pose.forward(), pose.up(), fov, near, far)
     }
 
     /// Creates an orthographic camera whose view spans `2 * half_height` world units vertically.
@@ -130,6 +220,9 @@ impl Camera {
         match &mut self.projection {
             Projection::Perspective { aspect, .. } | Projection::Orthographic { aspect, .. } => {
                 *aspect = a;
+            }
+            Projection::AsymmetricPerspective { fov, .. } => {
+                *fov = fov.with_aspect(a);
             }
         }
         self
@@ -198,6 +291,9 @@ impl Camera {
                 near,
                 far,
             } => directx::perspective(fov_y_rad, aspect, near, far),
+            Projection::AsymmetricPerspective { fov, near, far } => {
+                fov.projection_matrix(near, far)
+            }
             Projection::Orthographic {
                 half_height,
                 aspect,

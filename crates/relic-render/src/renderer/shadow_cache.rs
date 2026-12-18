@@ -10,12 +10,74 @@
 use std::hash::{Hash, Hasher};
 
 use glam::{Mat4, Vec3};
+use relic_core::{Camera, Frustum, Scene};
 
-use super::Renderer;
 use super::geo_key::GeoKey;
 #[cfg(feature = "skinned")]
 use super::scratch::SkinnedItem;
+use super::scratch::{AssignedCaster, PrepareScratch};
+use super::{Renderer, ShadowBatchDraw};
+#[cfg(feature = "skinned")]
+use crate::mesh::GpuBlendMode;
 use crate::shadow::MAX_SHADOW_MAPS;
+
+/// Controls whether [`Renderer::prepare_for_mode`] runs as a normal monocular view or shares
+/// lighting and shadow-atlas passes across the left and right eyes of a stereoscopic frame.
+pub(super) enum PrepareEyeMode<'a> {
+    /// Standard monocular or offscreen pass: builds lighting and shadows for `camera`.
+    Monocular,
+    /// Primary (left) eye of a stereoscopic pair: fits directional CSM shadow cascades to
+    /// `center_camera`, builds [`crate::SceneLighting`] and [`crate::ShadowAtlas`] draw lists once
+    /// for both eyes, and stores the shared lighting + frame bindings into `out_shared`.
+    #[cfg(feature = "xr")]
+    StereoPrimary {
+        center_camera: &'a Camera,
+        out_shared: &'a mut Option<(
+            crate::mesh::SceneLighting,
+            crate::irradiance_volume::LitFrameBindings,
+        )>,
+    },
+    /// Secondary (right) eye of a stereoscopic pair: reuses `shared_lighting` and the already
+    /// rendered [`crate::ShadowAtlas`] from `StereoPrimary` without rebuilding lights or shadows.
+    #[cfg(feature = "xr")]
+    StereoSecondary {
+        shared_lighting: &'a crate::mesh::SceneLighting,
+        shared_lit: &'a crate::irradiance_volume::LitFrameBindings,
+    },
+    #[cfg(not(feature = "xr"))]
+    #[expect(
+        dead_code,
+        reason = "retains lifetime parameter `'a` when opt-in `xr` feature is disabled"
+    )]
+    Unused(std::marker::PhantomData<&'a ()>),
+}
+
+impl<'a> PrepareEyeMode<'a> {
+    #[inline]
+    pub(super) const fn flags(&self) -> (bool, bool) {
+        match self {
+            Self::Monocular => (false, false),
+            #[cfg(feature = "xr")]
+            Self::StereoPrimary { .. } => (true, false),
+            #[cfg(feature = "xr")]
+            Self::StereoSecondary { .. } => (true, true),
+            #[cfg(not(feature = "xr"))]
+            Self::Unused(_) => (false, false),
+        }
+    }
+
+    #[inline]
+    pub(super) const fn shadow_camera<'c>(&self, view_camera: &'c Camera) -> &'c Camera
+    where
+        'a: 'c,
+    {
+        match self {
+            #[cfg(feature = "xr")]
+            Self::StereoPrimary { center_camera, .. } => center_camera,
+            _ => view_camera,
+        }
+    }
+}
 
 /// Fast, deterministic 64-bit FNV-1a hasher used for shadow-tile and render-bundle signatures.
 #[derive(Clone, Copy, Debug)]
@@ -287,6 +349,127 @@ impl Renderer {
     /// Forces every active shadow-atlas tile to re-render on the next frame.
     pub fn invalidate_shadow_cache(&mut self) {
         self.shadow_cache.invalidate();
+    }
+
+    /// Assigns camera-visible and off-camera shadow casters to each active shadow-atlas slot and
+    /// evaluates the deterministic per-tile shadow cache.
+    pub(super) fn populate_shadow_draws_and_cache(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        frame: u64,
+        shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
+        scratch: &mut PrepareScratch,
+    ) {
+        if self.shadow_count > 0 {
+            self.shadow_atlas.ensure_atlas(device);
+            self.shadow_last_used_frame = frame;
+            scratch.offscreen_casters.sort_by_key(|c| c.batch_order);
+            for off in &scratch.offscreen_casters {
+                let any_slot = (0..self.shadow_count).any(|slot| {
+                    !off.frustum_culled
+                        || off
+                            .world_aabb
+                            .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
+                });
+                if !any_slot {
+                    continue;
+                }
+                let Some(batch) = self.batches.get_mut(&off.key) else {
+                    continue;
+                };
+                let inst_idx = batch.instances.len() as u32;
+                batch.instances.push(off.instance);
+                scratch.assigned_casters.push(AssignedCaster {
+                    key: off.key,
+                    batch_order: off.batch_order,
+                    inst_idx,
+                    cutout: off.cutout,
+                    frustum_culled: off.frustum_culled,
+                    world_aabb: off.world_aabb,
+                });
+            }
+
+            scratch
+                .assigned_casters
+                .sort_by_key(|c| (c.batch_order, c.inst_idx));
+            for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
+                let slot_list = &mut self.shadow_draws[slot];
+                for caster in &scratch.assigned_casters {
+                    let visible_in_slot = !caster.frustum_culled
+                        || caster
+                            .world_aabb
+                            .is_none_or(|b| slot_frustum.intersects_aabb(&b));
+                    if !visible_in_slot {
+                        continue;
+                    }
+                    match slot_list.last_mut() {
+                        Some(last)
+                            if last.key == caster.key
+                                && last.cutout == caster.cutout
+                                && last.range.end == caster.inst_idx =>
+                        {
+                            last.range.end = caster.inst_idx + 1;
+                        }
+                        _ => slot_list.push(ShadowBatchDraw {
+                            key: caster.key,
+                            range: caster.inst_idx..caster.inst_idx + 1,
+                            cutout: caster.cutout,
+                        }),
+                    }
+                }
+            }
+
+            #[cfg(feature = "skinned")]
+            {
+                for off_skin in scratch.offscreen_skinned_casters.drain(..) {
+                    let any_slot = (0..self.shadow_count).any(|slot| {
+                        !off_skin.frustum_culled
+                            || off_skin
+                                .world_aabb
+                                .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
+                    });
+                    if any_slot {
+                        scratch.skinned_items.push(off_skin);
+                    }
+                }
+
+                for (slot, slot_frustum) in
+                    shadow_frustums.iter().enumerate().take(self.shadow_count)
+                {
+                    let slot_list = &mut self.skinned_shadow_draws[slot];
+                    for (idx, item) in scratch.skinned_items.iter().enumerate() {
+                        if !item.cast_shadow || item.pipeline.blend != GpuBlendMode::Opaque {
+                            continue;
+                        }
+                        let visible_in_slot = !item.frustum_culled
+                            || item
+                                .world_aabb
+                                .is_none_or(|b| slot_frustum.intersects_aabb(&b));
+                        if !visible_in_slot {
+                            continue;
+                        }
+                        match slot_list.last_mut() {
+                            Some(last) if last.end == idx => {
+                                last.end = idx + 1;
+                            }
+                            _ => slot_list.push(idx..idx + 1),
+                        }
+                    }
+                }
+            }
+        }
+        self.assign_instanced_shadow_draws(scene, shadow_frustums);
+        #[cfg(feature = "vat")]
+        self.assign_vat_shadow_draws(
+            &mut scratch.offscreen_vat_casters,
+            &mut scratch.assigned_vat_casters,
+            shadow_frustums,
+        );
+        self.evaluate_shadow_cache(
+            #[cfg(feature = "skinned")]
+            &scratch.skinned_items,
+        );
     }
 
     /// Computes deterministic per-slot shadow signatures for the prepared frame and marks each

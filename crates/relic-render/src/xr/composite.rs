@@ -1,0 +1,366 @@
+//! Desktop / viewport stereoscopic display presentation (`StereoDisplayMode` and
+//! `StereoCompositePass`) combining left and right eye views into Side-by-Side, Dubois Red-Cyan
+//! Anaglyph, or single-eye preview targets.
+
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+
+use crate::context::{DEFAULT_COLOR_FORMAT, color_target, uniform_entry};
+use crate::target::OffscreenTarget;
+
+/// Desktop / viewport presentation layout for previewing a stereoscopic
+/// [`super::StereoOffscreenTargets`] pair on a single flat screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StereoDisplayMode {
+    /// Left eye on the left half (`x < 0.5`), right eye on the right half (`x >= 0.5`), separated
+    /// by a subtle hairline divider.
+    #[default]
+    SideBySide,
+    /// Dubois-weighted Red-Cyan 3D anaglyph composite combining left and right eye views across
+    /// the full viewport.
+    RedCyanAnaglyph,
+    /// Full-viewport left-eye asymmetric frustum view.
+    LeftEye,
+    /// Full-viewport right-eye asymmetric frustum view.
+    RightEye,
+}
+
+impl StereoDisplayMode {
+    /// Mode code passed to [`StereoCompositePass`]'s WGSL shader.
+    #[inline]
+    const fn shader_mode(self) -> u32 {
+        match self {
+            Self::SideBySide => 0,
+            Self::RedCyanAnaglyph => 1,
+            Self::LeftEye => 2,
+            Self::RightEye => 3,
+        }
+    }
+
+    /// Per-eye aspect ratio (`eye_width / eye_height`) that avoids horizontal stretching when
+    /// displayed inside a viewport of `viewport_aspect`.
+    #[inline]
+    pub fn eye_aspect(self, viewport_aspect: f32) -> f32 {
+        let a = if viewport_aspect.is_finite() {
+            viewport_aspect.max(1.0e-4)
+        } else {
+            1.0
+        };
+        match self {
+            Self::SideBySide => (a * 0.5).max(1.0e-4),
+            Self::RedCyanAnaglyph | Self::LeftEye | Self::RightEye => a,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct StereoCompositeUniforms {
+    /// `x`: mode (`0` SBS, `1` Dubois anaglyph, `2` left, `3` right); `y`: output width px;
+    /// `z`: output height px; `w`: sRGB output encoding (`1.0` when target is non-sRGB, `0.0` when
+    /// hardware sRGB attachment handles linear-to-sRGB).
+    params: [f32; 4],
+}
+
+/// Fullscreen compositor combining left and right eye [`wgpu::TextureView`]s into a single
+/// viewport target in [`StereoDisplayMode::SideBySide`], [`StereoDisplayMode::RedCyanAnaglyph`],
+/// [`StereoDisplayMode::LeftEye`], or [`StereoDisplayMode::RightEye`] mode.
+#[derive(Debug)]
+pub struct StereoCompositePass {
+    bgl: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+}
+
+impl StereoCompositePass {
+    /// Creates a [`StereoCompositePass`], compiling pipelines lazily per destination format.
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-stereo-composite-shader"),
+            source: wgpu::ShaderSource::Wgsl(STEREO_COMPOSITE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-stereo-composite-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-stereo-composite-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("relic-stereo-composite-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-stereo-composite-ub"),
+            contents: bytemuck::bytes_of(&StereoCompositeUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let mut this = Self {
+            bgl,
+            layout,
+            shader,
+            sampler,
+            uniform_buf,
+            pipeline: None,
+        };
+        this.ensure_format(device, DEFAULT_COLOR_FORMAT);
+        this
+    }
+
+    fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipeline.as_ref().is_some_and(|(f, _)| *f == format) {
+            return;
+        }
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("relic-stereo-composite-pipeline"),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &color_target(format, None),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipeline = Some((format, pipe));
+    }
+
+    /// Composites `(left_view, right_view)` into `dst` (`OffscreenTarget`) using `mode`.
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        left_view: &wgpu::TextureView,
+        right_view: &wgpu::TextureView,
+        mode: StereoDisplayMode,
+        dst: &OffscreenTarget,
+    ) {
+        self.encode_to_view(
+            device,
+            queue,
+            encoder,
+            None,
+            left_view,
+            right_view,
+            mode,
+            dst.resolve_view(),
+            dst.formats().color,
+            dst.width(),
+            dst.height(),
+        );
+    }
+
+    /// Composites `(left_view, right_view)` into an arbitrary `1×` destination `dst_view`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit GPU context, optional staging belt, left/right eye views, mode, and destination view metadata"
+    )]
+    pub fn encode_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
+        left_view: &wgpu::TextureView,
+        right_view: &wgpu::TextureView,
+        mode: StereoDisplayMode,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        self.ensure_format(device, dst_format);
+        let u = StereoCompositeUniforms {
+            params: [
+                mode.shader_mode() as f32,
+                width.max(1) as f32,
+                height.max(1) as f32,
+                if dst_format.is_srgb() { 0.0 } else { 1.0 },
+            ],
+        };
+        crate::upload::write_buffer_maybe_belt(
+            queue,
+            encoder,
+            belt,
+            &self.uniform_buf,
+            0,
+            bytemuck::bytes_of(&u),
+        );
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-stereo-composite-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(left_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(right_view),
+                },
+            ],
+        });
+        let Some((_, pipe)) = &self.pipeline else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-stereo-composite-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+const STEREO_COMPOSITE_WGSL: &str = r#"
+struct CompositeUniforms {
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: CompositeUniforms;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var left_tex: texture_2d<f32>;
+@group(0) @binding(3) var right_tex: texture_2d<f32>;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid >> 1u) * 4 - 1);
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+
+fn linear_to_srgb_vec3(c: vec3<f32>) -> vec3<f32> {
+    let v = max(c, vec3<f32>(0.0));
+    let lo = v * 12.92;
+    let hi = 1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(lo, hi, v > vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let mode = u32(round(u.params.x));
+    var rgb: vec3<f32>;
+
+    if (mode == 0u) {
+        // Side-by-Side stereo with a subtle center viewport divider.
+        let seam_px = abs(in.uv.x - 0.5) * u.params.y;
+        if (seam_px < 1.0) {
+            rgb = vec3<f32>(0.18, 0.24, 0.34);
+        } else if (in.uv.x < 0.5) {
+            let luv = vec2<f32>(in.uv.x * 2.0, in.uv.y);
+            rgb = textureSampleLevel(left_tex, samp, luv, 0.0).rgb;
+        } else {
+            let ruv = vec2<f32>((in.uv.x - 0.5) * 2.0, in.uv.y);
+            rgb = textureSampleLevel(right_tex, samp, ruv, 0.0).rgb;
+        }
+    } else if (mode == 1u) {
+        // Dubois least-squares Red-Cyan anaglyph matrix evaluated in perceptual sRGB space and
+        // converted back to linear for sRGB render targets.
+        let l_lin = textureSampleLevel(left_tex, samp, in.uv, 0.0).rgb;
+        let r_lin = textureSampleLevel(right_tex, samp, in.uv, 0.0).rgb;
+        let l = linear_to_srgb_vec3(l_lin);
+        let r = linear_to_srgb_vec3(r_lin);
+        let out_srgb = clamp(
+            vec3<f32>(
+                dot(l, vec3<f32>(0.4561, 0.500484, 0.176381))
+                    + dot(r, vec3<f32>(-0.0434706, -0.0879388, -0.00155529)),
+                dot(l, vec3<f32>(-0.0400822, -0.0378246, -0.0157589))
+                    + dot(r, vec3<f32>(0.378476, 0.73364, -0.0184503)),
+                dot(l, vec3<f32>(-0.0152161, -0.0205971, -0.00546856))
+                    + dot(r, vec3<f32>(-0.0721527, -0.112961, 1.2264))
+            ),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0)
+        );
+        // Decode back to linear so hardware sRGB attachments (or manual non-sRGB branch below)
+        // store exact perceptual Dubois colors without double-gamma.
+        rgb = pow(out_srgb, vec3<f32>(2.2));
+    } else if (mode == 2u) {
+        rgb = textureSampleLevel(left_tex, samp, in.uv, 0.0).rgb;
+    } else {
+        rgb = textureSampleLevel(right_tex, samp, in.uv, 0.0).rgb;
+    }
+
+    if (u.params.w > 0.5) {
+        rgb = linear_to_srgb_vec3(rgb);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+"#;

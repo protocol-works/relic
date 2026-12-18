@@ -60,6 +60,29 @@ impl Renderer {
         let Some(mut pass) = target.begin_depth_prepass(encoder, timestamps) else {
             return false;
         };
+        self.record_depth_prepass_draws(&mut pass);
+        true
+    }
+
+    #[cfg(feature = "xr")]
+    pub(super) fn encode_depth_prepass_eye(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: crate::xr::EyeTarget<'_>,
+    ) -> bool {
+        if !self.depth_prepass || !target.has_depth() || !self.opaque_draws.iter().any(|d| d.solid)
+        {
+            return false;
+        }
+        let timestamps = self.pass_timestamps("depth prepass");
+        let Some(mut pass) = target.begin_depth_prepass(encoder, timestamps) else {
+            return false;
+        };
+        self.record_depth_prepass_draws(&mut pass);
+        true
+    }
+
+    fn record_depth_prepass_draws(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_bind_group(0, &self.depth_camera_bg, &[]);
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
@@ -75,13 +98,10 @@ impl Renderer {
                 pass.set_pipeline(self.mesh_shared.depth_pipeline(ds));
                 active_double_sided = Some(ds);
             }
-            batch.pass.draw_depth_prepass_tracked(
-                &mut pass,
-                draw.range.clone(),
-                &mut active_batch_ptr,
-            );
+            batch
+                .pass
+                .draw_depth_prepass_tracked(pass, draw.range.clone(), &mut active_batch_ptr);
         }
-        true
     }
 
     /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when

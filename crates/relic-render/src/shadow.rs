@@ -20,7 +20,7 @@ use std::f32::consts::FRAC_PI_2;
 use bytemuck::{Pod, Zeroable};
 use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3, Vec4};
-use relic_core::{Camera, Projection};
+use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, uniform_entry};
@@ -133,11 +133,7 @@ pub fn csm_directional_matrices(
     lambda: f32,
 ) -> (Vec<Mat4>, [f32; 4]) {
     let k = cascades.clamp(1, 4);
-    let (raw_near, raw_far) = match camera.projection {
-        Projection::Perspective { near, far, .. } | Projection::Orthographic { near, far, .. } => {
-            (near, far)
-        }
-    };
+    let (raw_near, raw_far) = (camera.projection.near(), camera.projection.far());
     let safe_near = raw_near.max(0.05);
     let safe_cam_far = raw_far.max(safe_near + 0.5);
     let effective_max = if max_distance > safe_near + 0.1 {

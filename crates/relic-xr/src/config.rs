@@ -1,0 +1,406 @@
+//! Safe configuration, session state machine, action bindings, frame descriptors, and errors for
+//! `relic-xr`.
+
+use std::fmt;
+
+use relic_core::{
+    DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Ray, XrControllerState, XrHand, XrPose,
+    XrStereoViews,
+};
+use relic_render::{DEFAULT_COLOR_FORMAT, RenderError};
+
+/// Default per-eye swapchain resolution (`1440 × 1584`) used by [`crate::HeadlessXrBackend`] when
+/// no physical headset dictates a recommended view extent.
+pub const DEFAULT_HEADLESS_EYE_EXTENT: [u32; 2] = [1440, 1584];
+
+/// Errors raised by XR session creation, runtime polling, swapchain acquisition, or rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XrError {
+    /// No OpenXR loader library or active runtime was found on this host.
+    NoRuntime(String),
+    /// A required OpenXR extension (such as `XR_KHR_vulkan_enable2`) is unsupported by the runtime.
+    UnsupportedExtension(String),
+    /// An OpenXR API call returned an error.
+    Runtime(String),
+    /// Vulkan / `wgpu-hal` graphics device or swapchain interop failed.
+    Vulkan(String),
+    /// Underlying `relic-render` GPU error.
+    Render(RenderError),
+    /// Attempted to render while the XR session was not in a running state.
+    SessionNotRunning,
+}
+
+impl fmt::Display for XrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRuntime(e) => write!(f, "no OpenXR runtime available: {e}"),
+            Self::UnsupportedExtension(ext) => {
+                write!(f, "OpenXR runtime lacks required extension {ext}")
+            }
+            Self::Runtime(e) => write!(f, "OpenXR runtime error: {e}"),
+            Self::Vulkan(e) => write!(f, "OpenXR Vulkan / wgpu-hal interop error: {e}"),
+            Self::Render(e) => write!(f, "XR render error: {e}"),
+            Self::SessionNotRunning => write!(f, "XR session is not currently running"),
+        }
+    }
+}
+
+impl std::error::Error for XrError {}
+
+impl From<RenderError> for XrError {
+    #[inline]
+    fn from(err: RenderError) -> Self {
+        Self::Render(err)
+    }
+}
+
+/// Tracking reference space used to locate headset eyes and motion controllers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrReferenceSpace {
+    /// Seated or standing origin anchored near the headset's initial pose
+    /// (`XR_REFERENCE_SPACE_TYPE_LOCAL`).
+    Local,
+    /// Room-scale floor-level origin aligned with guardian bounds
+    /// (`XR_REFERENCE_SPACE_TYPE_STAGE`, falling back gracefully to [`Self::Local`] on runtimes
+    /// without a configured stage floor).
+    #[default]
+    Stage,
+}
+
+/// Composition environment blend mode requested from the XR runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrBlendMode {
+    /// Fully opaque virtual reality (`XR_ENVIRONMENT_BLEND_MODE_OPAQUE`).
+    #[default]
+    Opaque,
+    /// Optical see-through additive display (`XR_ENVIRONMENT_BLEND_MODE_ADDITIVE`).
+    Additive,
+    /// Camera passthrough alpha compositing (`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`).
+    AlphaBlend,
+}
+
+/// Standard OpenXR controller interaction profile bindings enabled for [`XrActions`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrActionProfile {
+    /// Binds Oculus / Meta Touch (`/interaction_profiles/oculus/touch_controller`), Valve Index
+    /// (`/interaction_profiles/valve/index_controller`), and Khronos Simple Controller
+    /// (`/interaction_profiles/khr/simple_controller`) fallback bindings together.
+    #[default]
+    UniversalTouchAndSimple,
+    /// Minimal Khronos Simple Controller profile only (`/interaction_profiles/khr/simple_controller`).
+    SimpleOnly,
+}
+
+/// Lifecycle state machine of an XR session (mirroring OpenXR `XrSessionState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrSessionState {
+    /// Session created; waiting for runtime readiness.
+    #[default]
+    Idle,
+    /// Runtime is ready for `xrBeginSession`.
+    Ready,
+    /// Session is synchronized with the compositor; frame loop ticks with `should_render = false`.
+    Synchronized,
+    /// Session renders visible frames (`should_render = true`), without input focus yet.
+    Visible,
+    /// Session renders visible frames and receives active controller action inputs.
+    Focused,
+    /// Runtime requested `xrEndSession`.
+    Stopping,
+    /// Session has exited or was lost; the host loop should terminate XR rendering.
+    Exiting,
+}
+
+impl XrSessionState {
+    /// Whether the session's frame loop (`xrWaitFrame` / `xrBeginFrame` / `xrEndFrame`) is active.
+    #[inline]
+    pub const fn is_running(self) -> bool {
+        matches!(self, Self::Synchronized | Self::Visible | Self::Focused)
+    }
+
+    /// Whether the session has reached a terminal [`Self::Exiting`] state.
+    #[inline]
+    pub const fn is_exiting(self) -> bool {
+        matches!(self, Self::Exiting)
+    }
+}
+
+/// Configuration builder for creating an [`crate::XrSession`] (either a real OpenXR headset
+/// session or a headless [`crate::MockXrSession`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct XrConfig {
+    /// Application name reported to the OpenXR runtime.
+    pub app_name: String,
+    /// Application version integer reported to the OpenXR runtime.
+    pub app_version: u32,
+    /// Tracking reference space (`Stage` by default, with `Local` fallback).
+    pub reference_space: XrReferenceSpace,
+    /// Environment composition blend mode (`Opaque` VR by default).
+    pub blend_mode: XrBlendMode,
+    /// Controller interaction profile set bound for [`XrActions`].
+    pub action_profile: XrActionProfile,
+    /// MSAA sample count for per-eye rendering (`1` or `4`).
+    pub samples: u32,
+    /// Near clip distance in meters (`> 0`).
+    pub near: f32,
+    /// Far clip distance in meters (`> near`).
+    pub far: f32,
+    /// Fallback per-eye pixel extent `[width, height]` used by [`crate::HeadlessXrBackend`].
+    pub fallback_eye_extent: [u32; 2],
+    /// Simulated interpupillary distance in meters used by [`crate::HeadlessXrBackend`].
+    pub ipd_meters: f32,
+    /// Simulated horizontal outward frustum asymmetry (`-0.85..=0.85`) used by
+    /// [`crate::HeadlessXrBackend`].
+    pub fov_asymmetry: f32,
+}
+
+impl Default for XrConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XrConfig {
+    /// Default VR configuration: `"Relic XR"`, [`XrReferenceSpace::Stage`], [`XrBlendMode::Opaque`],
+    /// `1×` MSAA (or `4×` via [`Self::with_samples`]), `0.05..=200.0 m` clip planes, `64 mm` IPD.
+    pub fn new() -> Self {
+        Self {
+            app_name: String::from("Relic XR"),
+            app_version: 1,
+            reference_space: XrReferenceSpace::Stage,
+            blend_mode: XrBlendMode::Opaque,
+            action_profile: XrActionProfile::UniversalTouchAndSimple,
+            samples: 1,
+            near: DEFAULT_XR_NEAR,
+            far: DEFAULT_XR_FAR,
+            fallback_eye_extent: DEFAULT_HEADLESS_EYE_EXTENT,
+            ipd_meters: DEFAULT_XR_IPD_METERS,
+            fov_asymmetry: 0.12,
+        }
+    }
+
+    /// Sets the application name reported to OpenXR.
+    #[must_use]
+    pub fn with_app_name(mut self, name: impl Into<String>) -> Self {
+        self.app_name = name.into();
+        self
+    }
+
+    /// Sets the application version number reported to OpenXR.
+    #[inline]
+    #[must_use]
+    pub const fn with_app_version(mut self, version: u32) -> Self {
+        self.app_version = version;
+        self
+    }
+
+    /// Selects [`XrReferenceSpace::Local`] or [`XrReferenceSpace::Stage`].
+    #[inline]
+    #[must_use]
+    pub const fn with_reference_space(mut self, space: XrReferenceSpace) -> Self {
+        self.reference_space = space;
+        self
+    }
+
+    /// Selects the environment [`XrBlendMode`].
+    #[inline]
+    #[must_use]
+    pub const fn with_blend_mode(mut self, blend_mode: XrBlendMode) -> Self {
+        self.blend_mode = blend_mode;
+        self
+    }
+
+    /// Selects the controller [`XrActionProfile`].
+    #[inline]
+    #[must_use]
+    pub const fn with_action_profile(mut self, profile: XrActionProfile) -> Self {
+        self.action_profile = profile;
+        self
+    }
+
+    /// Sets per-eye MSAA sample count (`4` enables `4×` MSAA; values `< 4` use `1×`).
+    #[inline]
+    #[must_use]
+    pub const fn with_samples(mut self, samples: u32) -> Self {
+        self.samples = if samples >= 4 { 4 } else { 1 };
+        self
+    }
+
+    /// Sets near and far clip distances in meters.
+    #[inline]
+    #[must_use]
+    pub fn with_clip_planes(mut self, near: f32, far: f32) -> Self {
+        let n = if near.is_finite() {
+            near.max(1.0e-4)
+        } else {
+            DEFAULT_XR_NEAR
+        };
+        let f = if far.is_finite() {
+            far.max(n + 1.0e-2)
+        } else {
+            DEFAULT_XR_FAR
+        };
+        self.near = n;
+        self.far = f;
+        self
+    }
+
+    /// Sets the per-eye resolution `[width, height]` used by [`crate::HeadlessXrBackend`].
+    #[inline]
+    #[must_use]
+    pub fn with_eye_resolution(mut self, width: u32, height: u32) -> Self {
+        self.fallback_eye_extent = [width.max(1), height.max(1)];
+        self
+    }
+
+    /// Sets the simulated interpupillary distance in meters used by [`crate::HeadlessXrBackend`].
+    #[inline]
+    #[must_use]
+    pub fn with_ipd_meters(mut self, ipd_meters: f32) -> Self {
+        self.ipd_meters = if ipd_meters.is_finite() {
+            ipd_meters.clamp(0.0, 0.150)
+        } else {
+            DEFAULT_XR_IPD_METERS
+        };
+        self
+    }
+
+    /// Sets the simulated outward horizontal frustum asymmetry (`-0.85..=0.85`) used by
+    /// [`crate::HeadlessXrBackend`].
+    #[inline]
+    #[must_use]
+    pub fn with_fov_asymmetry(mut self, asymmetry: f32) -> Self {
+        self.fov_asymmetry = if asymmetry.is_finite() {
+            asymmetry.clamp(-0.85, 0.85)
+        } else {
+            0.0
+        };
+        self
+    }
+}
+
+/// Synchronized left and right motion controller action states for one [`XrFrame`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XrActions {
+    /// Left hand controller state.
+    pub left: XrControllerState,
+    /// Right hand controller state.
+    pub right: XrControllerState,
+}
+
+impl Default for XrActions {
+    fn default() -> Self {
+        Self {
+            left: XrControllerState::inactive(XrHand::Left),
+            right: XrControllerState::inactive(XrHand::Right),
+        }
+    }
+}
+
+impl XrActions {
+    /// Creates an [`XrActions`] pair from `left` and `right` controller states.
+    #[inline]
+    pub const fn new(left: XrControllerState, right: XrControllerState) -> Self {
+        Self { left, right }
+    }
+
+    /// Returns the controller state for `hand`.
+    #[inline]
+    pub const fn controller(&self, hand: XrHand) -> &XrControllerState {
+        match hand {
+            XrHand::Left => &self.left,
+            XrHand::Right => &self.right,
+        }
+    }
+
+    /// Mutable controller state for `hand`.
+    #[inline]
+    pub fn controller_mut(&mut self, hand: XrHand) -> &mut XrControllerState {
+        match hand {
+            XrHand::Left => &mut self.left,
+            XrHand::Right => &mut self.right,
+        }
+    }
+
+    /// World- or tracking-space pointing [`Ray`] for `hand`, when active and tracked.
+    #[inline]
+    pub fn aim_ray(&self, hand: XrHand) -> Option<Ray> {
+        self.controller(hand).aim_ray()
+    }
+
+    /// Transforms both hands' aim and grip poses from tracking space into world space via `origin`.
+    #[inline]
+    #[must_use]
+    pub fn transformed_by(self, origin: XrPose) -> Self {
+        Self {
+            left: self.left.transformed_by(origin),
+            right: self.right.transformed_by(origin),
+        }
+    }
+}
+
+/// Per-frame timing, stereo eye views, and controller inputs produced by [`crate::XrBackend::begin_frame`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XrFrame {
+    /// Zero-based monotonic frame index since session start.
+    pub frame_index: u64,
+    /// Runtime-predicted photon display timestamp in nanoseconds.
+    pub predicted_display_time_nanos: i64,
+    /// Runtime-predicted display refresh period in nanoseconds (e.g. `11_111_111` for 90 Hz).
+    pub predicted_display_period_nanos: i64,
+    /// Whether the compositor expects stereo eye layers to be rendered this frame.
+    pub should_render: bool,
+    /// Located left and right eye views (`XrPose` + asymmetric `XrFov` + clip planes) in tracking
+    /// space (or transformed into world space by [`crate::XrSession::step_and_render`]).
+    pub views: XrStereoViews,
+    /// Sampled left and right hand controller states.
+    pub actions: XrActions,
+    /// Per-eye swapchain dimensions `[width, height]` in pixels.
+    pub eye_extent: [u32; 2],
+    /// Per-eye color attachment format.
+    pub color_format: wgpu::TextureFormat,
+}
+
+impl XrFrame {
+    /// Predicted frame delta time in seconds (`predicted_display_period_nanos * 1e-9`, defaulting
+    /// to `1 / 90` s when non-positive).
+    #[inline]
+    pub fn dt_seconds(&self) -> f32 {
+        if self.predicted_display_period_nanos > 0 {
+            (self.predicted_display_period_nanos as f64 * 1.0e-9) as f32
+        } else {
+            1.0 / 90.0
+        }
+    }
+
+    /// Returns a copy whose eye views and controller poses are transformed by `stage_origin`.
+    #[inline]
+    #[must_use]
+    pub fn transformed_by(mut self, stage_origin: XrPose) -> Self {
+        self.views = self.views.transformed_by(stage_origin);
+        self.actions = self.actions.transformed_by(stage_origin);
+        self
+    }
+
+    /// Constructs a synthetic frame (used by [`crate::HeadlessXrBackend`] and unit tests).
+    pub fn synthetic(
+        frame_index: u64,
+        period_nanos: i64,
+        views: XrStereoViews,
+        actions: XrActions,
+        eye_extent: [u32; 2],
+    ) -> Self {
+        let period = period_nanos.max(1_000_000);
+        Self {
+            frame_index,
+            predicted_display_time_nanos: (frame_index.saturating_add(1) as i64)
+                .saturating_mul(period),
+            predicted_display_period_nanos: period,
+            should_render: true,
+            views,
+            actions,
+            eye_extent,
+            color_format: DEFAULT_COLOR_FORMAT,
+        }
+    }
+}

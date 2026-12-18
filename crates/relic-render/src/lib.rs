@@ -89,6 +89,8 @@ pub mod vat;
 mod water;
 #[cfg(feature = "wide-lines")]
 pub mod wide_lines;
+#[cfg(feature = "xr")]
+pub mod xr;
 
 pub use blit::{BlitPass, BlitSource};
 #[cfg(feature = "compute")]
@@ -180,6 +182,11 @@ pub const MAX_WATER_REFLECTIONS: usize = 2;
 #[cfg(feature = "wide-lines")]
 pub use wide_lines::{
     WideLinePass, WideLineSegment, WideLineUniforms, push_wide_polyline, push_wide_polyline_world,
+};
+#[cfg(feature = "xr")]
+pub use xr::{
+    EyeTarget, StereoComposer, StereoCompositePass, StereoDisplayMode, StereoOffscreenTargets,
+    StereoSwapchainAttachments, StereoTarget,
 };
 
 /// Re-export of the `wgpu` version Relic is built against.

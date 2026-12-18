@@ -220,10 +220,16 @@ pub(crate) fn reprojection_matrix(
 /// jump of more than half the distance to the look-at target, all within one frame.
 #[must_use]
 pub(crate) fn is_camera_cut(previous: &Camera, current: &Camera) -> bool {
-    use relic_core::Projection::{Orthographic, Perspective};
+    use relic_core::Projection::{AsymmetricPerspective, Orthographic, Perspective};
     let lens_changed = match (previous.projection, current.projection) {
         (Perspective { fov_y_rad: a, .. }, Perspective { fov_y_rad: b, .. }) => {
             (a - b).abs() > 0.25 * a.abs().max(1e-4)
+        }
+        (AsymmetricPerspective { fov: a, .. }, AsymmetricPerspective { fov: b, .. }) => {
+            let (av, bv) = (a.vertical_fov_rad(), b.vertical_fov_rad());
+            let (ah, bh) = (a.horizontal_fov_rad(), b.horizontal_fov_rad());
+            (av - bv).abs() > 0.25 * av.abs().max(1e-4)
+                || (ah - bh).abs() > 0.25 * ah.abs().max(1e-4)
         }
         (Orthographic { half_height: a, .. }, Orthographic { half_height: b, .. }) => {
             (a - b).abs() > 0.25 * a.abs().max(1e-4)

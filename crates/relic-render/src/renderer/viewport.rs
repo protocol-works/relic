@@ -22,13 +22,15 @@ use super::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
 pub struct EmbeddedViewport {
     formats: TargetFormats,
     hdr_compact_supported: bool,
-    renderer: Renderer,
+    pub(super) renderer: Renderer,
     blit: BlitPass,
     post_config: Option<PostProcessConfig>,
     composer: Option<EffectComposer>,
-    surface: Option<(OffscreenTarget, BlitSource)>,
+    pub(super) surface: Option<(OffscreenTarget, BlitSource)>,
     /// [`EffectComposer::set_render_scale`] of the composer.
     render_scale: f32,
+    #[cfg(feature = "xr")]
+    pub(super) stereo_state: Option<super::stereo::StereoViewportState>,
 }
 
 impl EmbeddedViewport {
@@ -76,11 +78,13 @@ impl EmbeddedViewport {
             composer: None,
             surface: None,
             render_scale: 1.0,
+            #[cfg(feature = "xr")]
+            stereo_state: None,
         }
     }
 
     #[inline]
-    fn active_post_config(&self) -> Option<PostProcessConfig> {
+    pub(super) fn active_post_config(&self) -> Option<PostProcessConfig> {
         self.post_config.filter(|cfg| !cfg.is_noop())
     }
 
@@ -122,6 +126,13 @@ impl EmbeddedViewport {
     /// on this viewport, so the host should draw another frame before resting. A viewport whose
     /// TAA was enabled but has not drawn with it yet is settling too.
     pub fn taa_settling(&self) -> bool {
+        #[cfg(feature = "xr")]
+        if let Some(stereo) = &self.stereo_state {
+            return stereo
+                .composers
+                .as_ref()
+                .is_some_and(crate::StereoComposer::taa_settling);
+        }
         self.post_config.is_some_and(|config| config.taa.enabled)
             && self
                 .composer
@@ -135,6 +146,12 @@ impl EmbeddedViewport {
     pub fn reset_taa_history(&mut self) {
         if let Some(composer) = &mut self.composer {
             composer.reset_taa_history();
+        }
+        #[cfg(feature = "xr")]
+        if let Some(stereo) = &mut self.stereo_state
+            && let Some(composers) = &mut stereo.composers
+        {
+            composers.reset_taa_history();
         }
     }
 
@@ -266,6 +283,10 @@ impl EmbeddedViewport {
     /// pipelines warm for zero-stall re-entry on the next [`Self::encode_frame`].
     pub fn release_targets(&mut self) {
         self.surface = None;
+        #[cfg(feature = "xr")]
+        {
+            self.stereo_state = None;
+        }
         if let Some(composer) = &mut self.composer {
             composer.release_targets();
         }
@@ -389,6 +410,10 @@ impl EmbeddedViewport {
         custom_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>),
         reactive_draws: impl FnOnce(&mut Renderer, &mut wgpu::RenderPass<'_>) -> bool,
     ) {
+        #[cfg(feature = "xr")]
+        {
+            self.stereo_state = None;
+        }
         let (w, h) = (size.0.max(1), size.1.max(1));
         self.ensure_target(device, w, h);
         self.blit.prepare(device, destination_format);

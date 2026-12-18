@@ -102,6 +102,7 @@ pub mod water;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
 pub mod world;
+pub mod xr;
 
 pub use animation::{
     ActionId, AnimationAction, AnimationClip, AnimationMixer, ClipId, CubicKeyframes,
@@ -224,6 +225,10 @@ pub use world::{
     AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
     LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,
     Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry, VatSource,
+};
+pub use xr::{
+    DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, XrButtons, XrControllerState, XrEye,
+    XrFov, XrHand, XrPose, XrStereoViews, XrView,
 };
 
 /// Re-export of the math library used throughout Relic's public API.
