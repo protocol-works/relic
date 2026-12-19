@@ -140,8 +140,9 @@ impl EmbeddedViewport {
                 .is_none_or(|c| !c.config().taa.enabled || c.taa_settling())
     }
 
-    /// Drops the temporal anti-aliasing history, so the next frame starts accumulating from
-    /// scratch. Call it when the content switches to an unrelated scene that the automatic
+    /// Drops the history of temporal anti-aliasing and of every other effect that accumulates over
+    /// frames ([`EffectComposer::reset_taa_history`]), so the next frame starts from scratch. Call
+    /// it when the content switches to an unrelated scene that the automatic
     /// camera-cut check cannot see, such as a scene switch under a camera that did not move.
     pub fn reset_taa_history(&mut self) {
         if let Some(composer) = &mut self.composer {

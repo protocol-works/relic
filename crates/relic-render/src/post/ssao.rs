@@ -563,6 +563,15 @@ impl EffectComposer {
         self.attachments.composite_bg_dirty = true;
     }
 
+    /// Forgets the occlusion accumulated so far: the next frame starts it over.
+    pub(super) fn reset_ssao_history(&mut self) {
+        let ssao = self.attachments.ssao.as_mut();
+        if let Some(t) = ssao.and_then(|a| a.temporal.as_mut()) {
+            t.prev_camera = None;
+            t.frame_index = 0;
+        }
+    }
+
     pub(super) fn encode_ssao(
         &mut self,
         device: &wgpu::Device,
