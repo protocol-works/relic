@@ -438,8 +438,14 @@ mod compute_impl {
         pub(crate) fn release(&mut self) {
             self.targets = None;
             self.bind_groups = None;
+            self.reset_history();
+        }
+
+        /// Forgets the fog accumulated so far: the next frame starts it over.
+        pub(crate) fn reset_history(&mut self) {
             self.history_valid = false;
             self.prev_bounds = None;
+            self.frame_index = 0;
             self.write_idx = 0;
         }
 

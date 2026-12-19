@@ -164,7 +164,8 @@ Custom draws carry no motion vectors, so TAA neither reprojects nor anti-aliases
 app marks moving content in the reactive mask pass (`Renderer::encode_with_composer_and_reactive_draws`,
 with `GpuParticleSystem::draw_taa_mask` / `GpuSpringCloth::draw_taa_mask`) or calls
 `EffectComposer::note_taa_content_changed`. Hosts call `reset_taa_history` on cuts the camera check
-cannot see, such as a scene switch.
+cannot see, such as a scene switch; it starts every effect that accumulates over frames over, not
+only TAA, so it matters with TAA off too.
 
 #### Temporal upscaling
 

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `reset_taa_history` (`EffectComposer`, `EmbeddedViewport`, `ViewportPool`, `RelicFrame`) now also
+  starts temporal SSAO, VBGI, light shafts, froxel fog and volumetric clouds over, with TAA on or
+  off. It used to drop only the TAA and SSR histories, so after a scene switch under a camera that
+  did not move, occlusion, beams and fog from the frames before still showed.
+
 ### Performance — Mixed-Precision `f16` PBR BRDF, `subgroupOr` Scalarized Light Loop & `CoatedSurface` Profile
 
 - Extended adapter-masked `SHADER_F16` (`enable f16;`) into all four forward PBR fragment profiles (`mesh/lean_brdf_wgsl.rs`, `mesh/coated_f16_wgsl.rs`, `mesh/wgsl_f16.rs`), keeping `world_pos`, shadow coords, UVs, and the multi-light radiance accumulator in `f32` (`51.3–56.0 dB` PSNR parity vs `f32`).

@@ -438,9 +438,15 @@ impl CloudStage {
     pub(super) fn release(&mut self) {
         self.targets = None;
         self.bind_groups = None;
+        self.reset_history();
+    }
+
+    /// Forgets the clouds accumulated so far: the next frame starts them over.
+    pub(super) fn reset_history(&mut self) {
         self.prev_camera = None;
         self.prev_config = None;
         self.prev_sun_dir = None;
+        self.frame_index = 0;
         self.history_valid = false;
         self.history_idx = 0;
     }

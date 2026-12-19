@@ -68,18 +68,35 @@ impl EffectComposer {
         }
     }
 
-    /// Drops the TAA history, so the next frame starts accumulating from scratch. Call it on a
-    /// cut the automatic check misses, such as switching to an unrelated scene under a camera
-    /// that did not move.
+    /// Drops the TAA history and that of every other effect that accumulates over frames (ambient
+    /// occlusion, VBGI, reflections, light shafts, froxel fog, clouds), so the next frame starts
+    /// from scratch and shows nothing of the ones before, with TAA on or off. Call it on a cut
+    /// the automatic check misses, such as switching to an unrelated scene under a camera that
+    /// did not move.
     pub fn reset_taa_history(&mut self) {
         if let Some(stage) = &mut self.lazy.taa {
             stage.history.reset();
             stage.prev_camera = None;
             stage.watch.reset();
         }
+        self.reset_ssao_history();
+        self.reset_vbgi_history();
         #[cfg(feature = "postfx-extended")]
-        if let Some(ssr) = &mut self.lazy.ssr {
-            ssr.reset_history();
+        {
+            if let Some(ssr) = &mut self.lazy.ssr {
+                ssr.reset_history();
+            }
+            if let Some(shafts) = &mut self.lazy.shafts {
+                shafts.reset_history();
+            }
+        }
+        #[cfg(feature = "compute")]
+        if let Some(froxel) = &mut self.lazy.froxel {
+            froxel.reset_history();
+        }
+        #[cfg(feature = "volumetric-clouds")]
+        if let Some(clouds) = &mut self.lazy.clouds {
+            clouds.reset_history();
         }
     }
 

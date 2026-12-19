@@ -694,6 +694,15 @@ impl EffectComposer {
         self.attachments.composite_bg_dirty = true;
     }
 
+    /// Forgets the occlusion and bounce light accumulated so far: the next frame starts them over.
+    pub(super) fn reset_vbgi_history(&mut self) {
+        let vbgi = self.attachments.vbgi.as_mut();
+        if let Some(t) = vbgi.and_then(|a| a.temporal.as_mut()) {
+            t.prev_camera = None;
+            t.frame_index = 0;
+        }
+    }
+
     pub(super) fn encode_vbgi(
         &mut self,
         device: &wgpu::Device,
