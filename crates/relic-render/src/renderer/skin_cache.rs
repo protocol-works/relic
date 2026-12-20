@@ -31,6 +31,9 @@ pub(super) enum SkinUpload {
 pub(super) struct SkinSlot {
     /// Skinned-pass mesh id of the entry's buffers.
     pub(super) mesh_id: u64,
+    /// Number of the upload the buffers hold once [`Self::upload`] is done. Every upload gets a
+    /// new one, so equal revisions mean equal vertices.
+    pub(super) revision: u64,
     /// Triangles in the entry's base mesh.
     pub(super) tri_count: u64,
     /// Upload owed before the buffers are drawn.
@@ -41,11 +44,24 @@ pub(super) struct SkinSlot {
 #[derive(Debug)]
 struct Uploaded {
     mesh_id: u64,
+    revision: u64,
     /// The mesh the buffers were built from. Holding it keeps its address taken, so a
-    /// replacement mesh can never be mistaken for it by landing in the same allocation.
+    /// replacement mesh can never be mistaken for it by landing in the same allocation. The same
+    /// goes for the skin.
     base_mesh: Arc<MeshData>,
+    joints: Arc<[[u16; 4]]>,
+    weights: Arc<[[f32; 4]]>,
     morph_generation: u64,
     last_used: u64,
+}
+
+impl Uploaded {
+    /// Whether the buffers were built from the mesh and skin of `entry`, whatever its morphs.
+    fn is_mesh_of(&self, entry: &SkinnedMeshEntry) -> bool {
+        Arc::ptr_eq(&self.base_mesh, &entry.base_mesh)
+            && Arc::ptr_eq(&self.joints, &entry.joints)
+            && Arc::ptr_eq(&self.weights, &entry.weights)
+    }
 }
 
 /// Cache of skinned-pass mesh ids keyed by the node a [`SkinnedMeshEntry`] is attached to.
@@ -53,6 +69,7 @@ struct Uploaded {
 pub(super) struct SkinCache {
     entries: HashMap<NodeId, Uploaded>,
     next_mesh_id: u64,
+    next_revision: u64,
 }
 
 impl Default for SkinCache {
@@ -60,6 +77,7 @@ impl Default for SkinCache {
         Self {
             entries: HashMap::new(),
             next_mesh_id: 1,
+            next_revision: 1,
         }
     }
 }
@@ -68,7 +86,7 @@ impl SkinCache {
     /// Returns `true` if `entry` is already uploaded and up to date (stamping `last_used = frame`).
     pub(super) fn touch_current(&mut self, entry: &SkinnedMeshEntry, frame: u64) -> bool {
         if let Some(uploaded) = self.entries.get_mut(&entry.node)
-            && Arc::ptr_eq(&uploaded.base_mesh, &entry.base_mesh)
+            && uploaded.is_mesh_of(entry)
             && uploaded.morph_generation == entry.morph_generation
         {
             uploaded.last_used = frame;
@@ -83,8 +101,10 @@ impl SkinCache {
         let tri_count = (entry.base_mesh.indices.len() / 3) as u64;
         if let Some(uploaded) = self.entries.get_mut(&entry.node) {
             uploaded.last_used = frame;
-            let upload = if !Arc::ptr_eq(&uploaded.base_mesh, &entry.base_mesh) {
+            let upload = if !uploaded.is_mesh_of(entry) {
                 uploaded.base_mesh = Arc::clone(&entry.base_mesh);
+                uploaded.joints = Arc::clone(&entry.joints);
+                uploaded.weights = Arc::clone(&entry.weights);
                 SkinUpload::Mesh
             } else if uploaded.morph_generation != entry.morph_generation {
                 SkinUpload::Vertices
@@ -92,8 +112,13 @@ impl SkinCache {
                 SkinUpload::None
             };
             uploaded.morph_generation = entry.morph_generation;
+            if upload != SkinUpload::None {
+                uploaded.revision = self.next_revision;
+                self.next_revision += 1;
+            }
             return SkinSlot {
                 mesh_id: uploaded.mesh_id,
+                revision: uploaded.revision,
                 tri_count,
                 upload,
             };
@@ -101,17 +126,23 @@ impl SkinCache {
 
         let mesh_id = self.next_mesh_id;
         self.next_mesh_id += 1;
+        let revision = self.next_revision;
+        self.next_revision += 1;
         self.entries.insert(
             entry.node,
             Uploaded {
                 mesh_id,
+                revision,
                 base_mesh: Arc::clone(&entry.base_mesh),
+                joints: Arc::clone(&entry.joints),
+                weights: Arc::clone(&entry.weights),
                 morph_generation: entry.morph_generation,
                 last_used: frame,
             },
         );
         SkinSlot {
             mesh_id,
+            revision,
             tri_count,
             upload: SkinUpload::Mesh,
         }
@@ -194,8 +225,7 @@ impl Renderer {
                     if let Some(wb) = world_aabb {
                         caster_bounds.add_aabb(wb);
                     }
-                    let (mesh_id, tri_count) =
-                        self.ensure_skinned_mesh(device, queue, entry, frame);
+                    let slot = self.ensure_skinned_mesh(device, queue, entry, frame);
                     let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
                     let uniforms = SkinnedDrawUniforms::from_standard_material(
                         &joint_matrices,
@@ -203,8 +233,9 @@ impl Renderer {
                     )
                     .with_receive_shadow(entry.receive_shadow);
                     scratch.offscreen_skinned_casters.push(SkinnedItem {
-                        mesh_id,
-                        tri_count,
+                        mesh_id: slot.mesh_id,
+                        revision: slot.revision,
+                        tri_count: slot.tri_count,
                         uniforms,
                         pipeline: mesh_pipeline_key(&entry.material),
                         tex: NO_TEXTURES,
@@ -229,13 +260,15 @@ impl Renderer {
             }
 
             self.stats.instances += 1;
-            let (mesh_id, tri_count) = self.ensure_skinned_mesh(device, queue, entry, frame);
+            let slot = self.ensure_skinned_mesh(device, queue, entry, frame);
+            let mesh_id = slot.mesh_id;
             let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
             let (uniforms, tex) =
                 self.skinned_surface(device, queue, scene, entry, &joint_matrices, mesh_id, frame);
             let item = SkinnedItem {
                 mesh_id,
-                tri_count,
+                revision: slot.revision,
+                tri_count: slot.tri_count,
                 uniforms,
                 pipeline: mesh_pipeline_key(&entry.material),
                 tex,
@@ -300,7 +333,7 @@ impl Renderer {
         queue: &wgpu::Queue,
         entry: &SkinnedMeshEntry,
         frame: u64,
-    ) -> (u64, u64) {
+    ) -> SkinSlot {
         let slot = self.skinned_meshes.sync(entry, frame);
         if slot.upload != SkinUpload::None {
             let formats = self.formats;
@@ -321,7 +354,7 @@ impl Renderer {
                 }
             }
         }
-        (slot.mesh_id, slot.tri_count)
+        slot
     }
 }
 
@@ -377,6 +410,7 @@ mod tests {
         entry.map_or(
             SkinSlot {
                 mesh_id: 0,
+                revision: 0,
                 tri_count: 0,
                 upload: SkinUpload::None,
             },
@@ -408,6 +442,51 @@ mod tests {
             SkinUpload::Vertices
         );
         assert_eq!(sync(&mut cache, &scene, node, 2).upload, SkinUpload::None);
+    }
+
+    /// The revision is what a shadow tile knows the vertices by.
+    #[test]
+    fn every_upload_has_a_revision_of_its_own() {
+        let (mut scene, node) = scene_with(strip(3));
+        let other = add_skin(&mut scene, strip(3));
+        let mut cache = SkinCache::default();
+        let first = sync(&mut cache, &scene, node, 0);
+        let second = sync(&mut cache, &scene, other, 0);
+        assert_eq!(sync(&mut cache, &scene, node, 1).revision, first.revision);
+
+        if let Some(entry) = scene.skinned_mesh_mut(node) {
+            entry.morph_generation += 1;
+        }
+        let morphed = sync(&mut cache, &scene, node, 2);
+        if let Some(entry) = scene.skinned_mesh_mut(node) {
+            entry.base_mesh = Arc::new(strip(3));
+        }
+        let replaced = sync(&mut cache, &scene, node, 3);
+        let mut revisions = [first, second, morphed, replaced].map(|slot| slot.revision);
+        revisions.sort_unstable();
+        assert!(revisions.is_sorted_by(|a, b| a < b), "{revisions:?}");
+    }
+
+    /// The vertex buffer holds the joints and weights as well, so a mesh bound to another
+    /// skin is uploaded again even if its shape is shared.
+    #[test]
+    fn another_skin_on_the_same_mesh_is_uploaded() {
+        let (mut scene, node) = scene_with(strip(3));
+        let mut cache = SkinCache::default();
+        sync(&mut cache, &scene, node, 0);
+        let vertex_count = strip(3).vertices.len();
+        let changes: [fn(&mut SkinnedMeshEntry, usize); 2] = [
+            |entry, count| entry.joints = vec![[1, 0, 0, 0]; count].into(),
+            |entry, count| entry.weights = vec![[0.5, 0.5, 0.0, 0.0]; count].into(),
+        ];
+        for change in changes {
+            if let Some(entry) = scene.skinned_mesh_mut(node) {
+                change(entry, vertex_count);
+                assert!(!cache.touch_current(entry, 1));
+            }
+            assert_eq!(sync(&mut cache, &scene, node, 1).upload, SkinUpload::Mesh);
+            assert_eq!(sync(&mut cache, &scene, node, 2).upload, SkinUpload::None);
+        }
     }
 
     #[test]

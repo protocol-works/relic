@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts temporal SSAO, VBGI, light shafts, froxel fog and volumetric clouds over, with TAA on or
   off. It used to drop only the TAA and SSR histories, so after a scene switch under a camera that
   did not move, occlusion, beams and fog from the frames before still showed.
+- The shadow of a skinned mesh follows its morph weights, and that of a `VatMesh` follows its
+  geometry video: shadow caching used to keep the old shadow while the light and the joints or
+  transform held still. The same two no longer keep the shadow of another scene's mesh when one
+  renderer draws both, and a skinned mesh given other joints or weights is uploaded again.
 - Instanced meshes no longer vanish, keep an old camera or show another scene's geometry when a
   scene drawn or warmed (`Renderer::warm_scene`) by the same renderer holds a different mesh under
   the same `NodeId`. The GPU culler now writes a batch's instances again when its instance buffer
