@@ -10,8 +10,9 @@ pub(crate) use super::lighting_ext_wgsl::LIGHTING_EXT_WGSL;
 pub(crate) use super::lightmap_wgsl::LIGHTMAP_WGSL;
 pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
 pub(crate) use super::shadow_wgsl::SHADOW_SAMPLING_WGSL;
+pub(crate) use super::surface_detail_wgsl::BASE_SAMPLES_WGSL;
 use super::surface_detail_wgsl::{
-    BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, BASE_SAMPLES_WGSL, DETAIL_ALBEDO_WGSL, DETAIL_NORMAL_WGSL,
+    BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, DETAIL_ALBEDO_WGSL, DETAIL_NORMAL_WGSL,
     DETAIL_SAMPLES_WGSL, SURFACE_DETAIL_WGSL,
 };
 pub(crate) use super::translucency_wgsl::TRANSLUCENCY_WGSL;

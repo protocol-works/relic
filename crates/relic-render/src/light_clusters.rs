@@ -60,6 +60,10 @@ const Z_BIN_PAD: f32 = (Z_BINS_PER_SLICE as f32) * SLICE_PAD + 0.02;
 const KEY_ERROR_STEPS: f32 = 8.0;
 /// `@group(0)` binding of the cluster-mask texture in the lit forward shaders.
 pub(crate) const LIGHT_CLUSTER_BINDING: u32 = 8;
+/// Minimum number of bounded point/spot lights required before CPU cluster binning, `70 KB`
+/// `Rgba32Uint` mask upload, and per-fragment `2× textureLoad + log2` lookup pay off over
+/// evaluating the lights directly in ALU.
+pub(crate) const MIN_CLUSTERED_LIGHTS: usize = 5;
 
 /// Maps view depth to a slice: `floor(key(depth) * scale + bias)`, where `key` is `log2` for
 /// perspective cameras and the identity for orthographic ones.
@@ -843,7 +847,7 @@ impl LightClusters {
         target_size: [u32; 2],
     ) -> Option<LightClusterBinding> {
         let lights = &lights[..lights.len().min(MAX_LIGHTS)];
-        if cullable_count(lights) == 0 {
+        if cullable_count(lights) < MIN_CLUSTERED_LIGHTS {
             return None;
         }
         let (width, height) = (TILES_X as u32, (TILES_Y * SLICES + Z_BIN_ROWS) as u32);

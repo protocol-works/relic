@@ -993,29 +993,14 @@ impl Renderer {
                 Self::push_mesh_draw(opaque_draws, draw);
             }
         }
-        if !self.depth_prepass || self.multiview_mask.is_some() {
-            // Without a separate depth pre-pass, sort into coarse logarithmic front-to-back depth
-            // bands within each pipeline before grouping by material texture so nearby opaque walls
-            // populate TBDR / Adreno LRZ before distant rooms and terrain shade.
-            self.opaque_draws.sort_unstable_by_key(|draw| {
-                (
-                    pipeline_bucket(draw.pipeline, draw.profile, samples),
-                    draw.depth_bucket >> 4,
-                    draw.tex,
-                    draw.depth_bucket,
-                    draw.range.start,
-                )
-            });
-        } else {
-            self.opaque_draws.sort_unstable_by_key(|draw| {
-                (
-                    pipeline_bucket(draw.pipeline, draw.profile, samples),
-                    draw.tex,
-                    draw.depth_bucket,
-                    draw.range.start,
-                )
-            });
-        }
+        self.opaque_draws.sort_unstable_by_key(|draw| {
+            (
+                pipeline_bucket(draw.pipeline, draw.profile, samples),
+                draw.tex,
+                draw.depth_bucket,
+                draw.range.start,
+            )
+        });
         #[cfg(feature = "vat")]
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 

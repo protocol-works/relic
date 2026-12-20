@@ -344,11 +344,28 @@ mod tests {
             1
         );
         assert_eq!(cfg.performance_level, XrPerformanceLevel::SustainedHigh);
+        assert_eq!(cfg.gpu_performance_level, XrPerformanceLevel::SustainedHigh);
+        assert_eq!(
+            cfg.domain_performance_levels(),
+            (
+                XrPerformanceLevel::SustainedHigh,
+                XrPerformanceLevel::SustainedHigh,
+            )
+        );
         assert_eq!(
             cfg.clone()
                 .with_performance_level(XrPerformanceLevel::Boost)
-                .performance_level,
-            XrPerformanceLevel::Boost
+                .domain_performance_levels(),
+            (XrPerformanceLevel::Boost, XrPerformanceLevel::Boost)
+        );
+        assert_eq!(
+            cfg.clone()
+                .with_domain_performance_levels(
+                    XrPerformanceLevel::SustainedHigh,
+                    XrPerformanceLevel::Boost,
+                )
+                .domain_performance_levels(),
+            (XrPerformanceLevel::SustainedHigh, XrPerformanceLevel::Boost)
         );
         assert_eq!(cfg.refresh_rate_hz, None);
         assert_eq!(

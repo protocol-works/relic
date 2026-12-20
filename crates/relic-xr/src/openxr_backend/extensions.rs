@@ -67,42 +67,56 @@ pub(super) fn layer_sharpening_settings(
     })
 }
 
-/// Applies the configured [`XrPerformanceLevel`] hint to both CPU and GPU domains via
-/// `XR_EXT_performance_settings` when enabled.
-pub(super) fn apply_performance_level(
+fn to_raw_perf_level(level: XrPerformanceLevel) -> Option<sys::PerfSettingsLevelEXT> {
+    match level {
+        XrPerformanceLevel::RuntimeDefault => None,
+        XrPerformanceLevel::PowerSavings => Some(sys::PerfSettingsLevelEXT::POWER_SAVINGS),
+        XrPerformanceLevel::SustainedLow => Some(sys::PerfSettingsLevelEXT::SUSTAINED_LOW),
+        XrPerformanceLevel::SustainedHigh => Some(sys::PerfSettingsLevelEXT::SUSTAINED_HIGH),
+        XrPerformanceLevel::Boost => Some(sys::PerfSettingsLevelEXT::BOOST),
+    }
+}
+
+/// Applies independent `(cpu, gpu)` [`XrPerformanceLevel`] hints to the `CPU` and `GPU` domains via
+/// `XR_EXT_performance_settings` when enabled. Domains set to
+/// [`XrPerformanceLevel::RuntimeDefault`] are left untouched.
+pub(super) fn apply_domain_performance_levels(
     instance: &openxr::Instance,
     session: &openxr::Session<openxr::Vulkan>,
-    level: XrPerformanceLevel,
+    cpu: XrPerformanceLevel,
+    gpu: XrPerformanceLevel,
 ) {
-    let raw_level = match level {
-        XrPerformanceLevel::RuntimeDefault => return,
-        XrPerformanceLevel::PowerSavings => sys::PerfSettingsLevelEXT::POWER_SAVINGS,
-        XrPerformanceLevel::SustainedLow => sys::PerfSettingsLevelEXT::SUSTAINED_LOW,
-        XrPerformanceLevel::SustainedHigh => sys::PerfSettingsLevelEXT::SUSTAINED_HIGH,
-        XrPerformanceLevel::Boost => sys::PerfSettingsLevelEXT::BOOST,
-    };
+    let raw_cpu = to_raw_perf_level(cpu);
+    let raw_gpu = to_raw_perf_level(gpu);
+    if raw_cpu.is_none() && raw_gpu.is_none() {
+        return;
+    }
     let Some(ext) = instance.exts().ext_performance_settings.as_ref() else {
         return;
     };
-    // SAFETY: `session.as_raw()` is a live `XrSession` created from `instance`, which enabled
-    // `XR_EXT_performance_settings` and loaded `perf_settings_set_performance_level`.
-    let cpu_res = unsafe {
-        (ext.perf_settings_set_performance_level)(
-            session.as_raw(),
-            sys::PerfSettingsDomainEXT::CPU,
-            raw_level,
-        )
-    };
-    // SAFETY: Same live session and loaded function pointer for the GPU domain.
-    let gpu_res = unsafe {
-        (ext.perf_settings_set_performance_level)(
-            session.as_raw(),
-            sys::PerfSettingsDomainEXT::GPU,
-            raw_level,
-        )
-    };
+    let cpu_res = raw_cpu.map(|level| {
+        // SAFETY: `session.as_raw()` is a live `XrSession` created from `instance`, which enabled
+        // `XR_EXT_performance_settings` and loaded `perf_settings_set_performance_level`.
+        unsafe {
+            (ext.perf_settings_set_performance_level)(
+                session.as_raw(),
+                sys::PerfSettingsDomainEXT::CPU,
+                level,
+            )
+        }
+    });
+    let gpu_res = raw_gpu.map(|level| {
+        // SAFETY: Same live session and loaded function pointer for the GPU domain.
+        unsafe {
+            (ext.perf_settings_set_performance_level)(
+                session.as_raw(),
+                sys::PerfSettingsDomainEXT::GPU,
+                level,
+            )
+        }
+    });
     eprintln!(
-        "relic-xr: XR_EXT_performance_settings level={level:?} (cpu={cpu_res:?}, gpu={gpu_res:?})"
+        "relic-xr: XR_EXT_performance_settings cpu={cpu:?} ({cpu_res:?}) gpu={gpu:?} ({gpu_res:?})"
     );
 }
 

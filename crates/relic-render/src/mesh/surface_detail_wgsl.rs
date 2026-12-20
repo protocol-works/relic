@@ -10,10 +10,11 @@
 pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sample bound material textures and compute screen-space derivatives
     // unconditionally in uniform control flow BEFORE any discard or per-instance branch.
     // `lightmap_params.z` bits `1..=5` encode which of `[albedo, normal, roughness, emissive, ao]`
-    // are unbound 1×1 fallbacks (uniform across the draw call), skipping wasted texture fetches.
+    // are unbound 1×1 fallbacks and bit `6` (`64u`) marks `emissive_tex == albedo_tex` (uniform
+    // across the draw call), skipping wasted or duplicate texture fetches.
     let mat_skip = u32(lightmap_params.z + 0.5);
     var albedo_sample = vec4<f32>(1.0);
-    var normal_sample = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    var normal_sample = vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
     var roughness_sample = vec4<f32>(1.0);
     var emissive_sample = vec4<f32>(1.0);
     var ao_sample = vec4<f32>(1.0);
@@ -22,15 +23,16 @@ pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sampl
         if ((mat_skip & 2u) == 0u) { albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv); }
         if ((mat_skip & 4u) == 0u) { normal_sample = textureSample(normal_tex, mat_sampler, in.uv); }
         if ((mat_skip & 8u) == 0u) { roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv); }
-        if ((mat_skip & 16u) == 0u) { emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv); }
         if ((mat_skip & 32u) == 0u) { ao_sample = textureSample(ao_tex, mat_sampler, in.uv); }
     } else {
         if ((mat_skip & 2u) == 0u) { albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias); }
         if ((mat_skip & 4u) == 0u) { normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias); }
         if ((mat_skip & 8u) == 0u) { roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias); }
-        if ((mat_skip & 16u) == 0u) { emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias); }
         if ((mat_skip & 32u) == 0u) { ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias); }
     }
+    if ((mat_skip & 64u) != 0u) { emissive_sample = albedo_sample; }
     let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
@@ -69,25 +71,27 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let lod_scale = exp2(u.irr_fog.y);
     let gx = duv1 * lod_scale;
     let gy = duv2 * lod_scale;
-    var albedo_sample: vec4<f32>;
-    var normal_sample: vec4<f32>;
-    var roughness_sample: vec4<f32>;
-    var emissive_sample: vec4<f32>;
-    var ao_sample: vec4<f32>;
+    let mat_skip = u32(lightmap_params.z + 0.5);
+    var albedo_sample = vec4<f32>(1.0);
+    var normal_sample = vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+    var roughness_sample = vec4<f32>(1.0);
+    var emissive_sample = vec4<f32>(1.0);
+    var ao_sample = vec4<f32>(1.0);
     if surface_detail.parallax.w > 0.5 {
         let ht = hex_tile_setup(surface_uv, gx, gy);
-        albedo_sample = hex_sample_rgba(albedo_tex, mat_sampler, ht);
-        normal_sample = hex_sample_normal(normal_tex, mat_sampler, ht);
-        roughness_sample = hex_sample_rgba(roughness_tex, mat_sampler, ht);
-        emissive_sample = hex_sample_rgba(emissive_tex, mat_sampler, ht);
-        ao_sample = hex_sample_rgba(ao_tex, mat_sampler, ht);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = hex_sample_rgba(albedo_tex, mat_sampler, ht); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = hex_sample_normal(normal_tex, mat_sampler, ht); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = hex_sample_rgba(roughness_tex, mat_sampler, ht); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = hex_sample_rgba(emissive_tex, mat_sampler, ht); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = hex_sample_rgba(ao_tex, mat_sampler, ht); }
     } else {
-        albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy);
-        normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy);
-        roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy);
-        emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy);
-        ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy); }
     }
+    if ((mat_skip & 64u) != 0u) { emissive_sample = albedo_sample; }
     let detail_sample = sample_detail(surface_uv, gx, gy);
     let detail_mask = select(1.0, roughness_sample.a, surface_detail.detail.z > 0.5);"#;
 

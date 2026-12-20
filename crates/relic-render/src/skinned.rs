@@ -22,6 +22,7 @@ use relic_core::{Camera, MeshData};
 use wgpu::util::DeviceExt;
 
 pub use uniforms::SkinnedDrawUniforms;
+pub(crate) use uniforms::SkinnedFragmentProfile;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
@@ -261,6 +262,7 @@ struct PooledSkinSlot {
 struct PreparedSkinDraw {
     mesh_id: u64,
     key: MeshPipelineKey,
+    profile: SkinnedFragmentProfile,
     pool_slot: usize,
     material_bg: Option<wgpu::BindGroup>,
     cast_shadow: bool,
@@ -281,7 +283,7 @@ pub struct SkinnedMeshPass {
     shader: OnceLock<wgpu::ShaderModule>,
     shadow_shader: OnceLock<wgpu::ShaderModule>,
     octa_shadow_shader: OnceLock<wgpu::ShaderModule>,
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
+    pipelines: [[OnceLock<wgpu::RenderPipeline>; 12]; SkinnedFragmentProfile::COUNT],
     shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     octa_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     shared: Arc<SharedMeshResources>,
@@ -398,7 +400,7 @@ impl SkinnedMeshPass {
             shader: OnceLock::new(),
             shadow_shader: OnceLock::new(),
             octa_shadow_shader: OnceLock::new(),
-            pipelines: std::array::from_fn(|_| OnceLock::new()),
+            pipelines: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             shadow_pipeline: OnceLock::new(),
             octa_shadow_pipeline: OnceLock::new(),
             shared,
@@ -425,10 +427,14 @@ impl SkinnedMeshPass {
         })
     }
 
-    /// Number of lazily-compiled render pipelines (out of 12 PBR permutations + 1 shadow pipeline).
+    /// Number of lazily-compiled render pipelines (across PBR/lean/unlit permutations + shadow).
     #[inline]
     pub fn compiled_pipeline_count(&self) -> usize {
-        self.pipelines.iter().filter(|p| p.get().is_some()).count()
+        self.pipelines
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|p| p.get().is_some())
+            .count()
             + usize::from(self.shadow_pipeline.get().is_some())
     }
 
@@ -457,7 +463,7 @@ impl SkinnedMeshPass {
         if multiview_changed {
             self.shader = OnceLock::new();
         }
-        self.pipelines = std::array::from_fn(|_| OnceLock::new());
+        self.pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
     }
 
     fn pbr_shader(&self) -> &wgpu::ShaderModule {
@@ -471,20 +477,30 @@ impl SkinnedMeshPass {
         })
     }
 
-    /// Whether the PBR pipeline permutation for `key` has already been compiled.
+    /// Whether the skinned pipeline permutation for `(key, profile)` has already been compiled.
     #[inline]
-    pub(crate) fn has_pipeline(&self, key: MeshPipelineKey) -> bool {
-        self.pipelines[key.index()].get().is_some()
+    pub(crate) fn has_pipeline_for(
+        &self,
+        key: MeshPipelineKey,
+        profile: SkinnedFragmentProfile,
+    ) -> bool {
+        self.pipelines[profile as usize][key.index()]
+            .get()
+            .is_some()
     }
 
-    /// Eagerly compiles and caches the PBR pipeline permutation for `key`.
+    /// Eagerly compiles and caches the skinned pipeline permutation for `(key, profile)`.
     #[inline]
-    pub(crate) fn warm_pipeline(&self, key: MeshPipelineKey) {
-        let _ = self.pipeline(key);
+    pub(crate) fn warm_pipeline_for(&self, key: MeshPipelineKey, profile: SkinnedFragmentProfile) {
+        let _ = self.pipeline_for(key, profile);
     }
 
-    fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
-        self.pipelines[key.index()].get_or_init(|| {
+    fn pipeline_for(
+        &self,
+        key: MeshPipelineKey,
+        profile: SkinnedFragmentProfile,
+    ) -> &wgpu::RenderPipeline {
+        self.pipelines[profile as usize][key.index()].get_or_init(|| {
             let shader = self.pbr_shader();
             let buffers = lightmap::lit_vertex_buffers();
             let compare = wgpu::CompareFunction::LessEqual;
@@ -505,7 +521,7 @@ impl SkinnedMeshPass {
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: shader,
-                        entry_point: Some("fs_main"),
+                        entry_point: Some(profile.entry_point()),
                         compilation_options: Default::default(),
                         targets: &color_target(self.formats.color, key.blend.to_blend_state()),
                     }),
@@ -789,6 +805,7 @@ impl SkinnedMeshPass {
             self.prepared.push(PreparedSkinDraw {
                 mesh_id: call.mesh_id,
                 key: call.key,
+                profile: call.uniforms.fragment_profile(call.key),
                 pool_slot: slot_idx,
                 material_bg: call.material_bg.cloned(),
                 cast_shadow: call.cast_shadow,
@@ -1027,7 +1044,7 @@ impl SkinnedMeshPass {
                 .as_ref()
                 .unwrap_or_else(|| self.shared.defaults.bind_group());
 
-            pass.set_pipeline(self.pipeline(item.key));
+            pass.set_pipeline(self.pipeline_for(item.key, item.profile));
             pass.set_bind_group(0, scene_bg, &[]);
             pass.set_bind_group(1, mat_bg, &[]);
             pass.set_bind_group(2, &self.draw_pool[item.pool_slot].bind_group, &[]);
@@ -1638,7 +1655,107 @@ mod tests {
                 std::num::NonZeroU32::new(0b11),
                 shared,
             );
-            let _ = pass.pipeline(MeshPipelineKey::OPAQUE);
+            for profile in [
+                SkinnedFragmentProfile::Full,
+                SkinnedFragmentProfile::PhysicalSolid,
+                SkinnedFragmentProfile::LeanSolid,
+                SkinnedFragmentProfile::UnlitSolid,
+            ] {
+                let _ = pass.pipeline_for(MeshPipelineKey::OPAQUE, profile);
+            }
         }
+    }
+
+    #[test]
+    fn skinned_fragment_profiles_classify_materials_and_match_full_shader_output() {
+        let key = MeshPipelineKey::OPAQUE;
+        let std_mat = StandardMaterial::dielectric_hex(0x4488cc, 0.45);
+        assert_eq!(
+            SkinnedFragmentProfile::from_standard_material(&std_mat, key),
+            SkinnedFragmentProfile::LeanSolid
+        );
+        let unlit_mat = StandardMaterial::dielectric_hex(0x22cc88, 0.5).with_emissive(-1.0);
+        let unlit_u = SkinnedDrawUniforms::from_standard_material(&[Mat4::IDENTITY], &unlit_mat);
+        assert!(unlit_u.emissive_fog_shadow[0] < 0.0);
+        assert_eq!(
+            unlit_u.fragment_profile(key),
+            SkinnedFragmentProfile::UnlitSolid
+        );
+        let coated_mat = StandardMaterial::clearcoat_paint(0xaa3344, 0.4, 0.08);
+        assert_eq!(
+            SkinnedFragmentProfile::from_standard_material(&coated_mat, key),
+            SkinnedFragmentProfile::PhysicalSolid
+        );
+        let cutout_mat = std_mat.with_alpha_cutoff(0.5);
+        assert_eq!(
+            SkinnedFragmentProfile::from_standard_material(&cutout_mat, key),
+            SkinnedFragmentProfile::Full
+        );
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats::single_sample();
+        let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
+        let atlas = ShadowAtlas::new_lazy(&gpu.device);
+        let cam = PerspectiveCamera::new(0.8, 1.0, 0.1, 20.0)
+            .look_at(Vec3::new(0.0, 1.0, 2.2), Vec3::new(0.0, 1.0, 0.0));
+        let mut pass = SkinnedMeshPass::new(&gpu.device, formats);
+        let (verts, indices) = build_two_bone_segmented_bar(0.6, 2.0, 4);
+        pass.upload_mesh(&gpu.device, 1, &verts, &indices);
+        let lighting = SceneLighting {
+            lights: vec![GpuLight::directional(
+                Vec3::new(0.3, 0.7, 0.6),
+                [1.0, 0.95, 0.9],
+                1.4,
+            )],
+            ..SceneLighting::default()
+        };
+
+        let render_with = |pass: &mut SkinnedMeshPass, u: SkinnedDrawUniforms| -> [u8; 4] {
+            let calls = [SkinnedDrawCall::new(1, u)];
+            pass.prepare_lit(
+                &gpu.device,
+                &gpu.queue,
+                &cam,
+                &lighting,
+                atlas.dummy_view(),
+                atlas.sampler(),
+                &calls,
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut rpass = target.begin(&mut enc, wgpu::Color::BLACK);
+                pass.draw(&mut rpass);
+            }
+            gpu.queue.submit([enc.finish()]);
+            let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+            let idx = (32 * 64 + 32) * 4;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+        };
+
+        // Compare LeanSolid against Full (forced via tiny alpha_cutoff = 1e-4 on opaque alpha=1.0).
+        let base_u = SkinnedDrawUniforms::from_standard_material(&[Mat4::IDENTITY; 2], &std_mat)
+            .unfogged();
+        assert_eq!(base_u.fragment_profile(key), SkinnedFragmentProfile::LeanSolid);
+        let full_u = base_u.with_alpha_cutoff(1.0e-4);
+        assert_eq!(full_u.fragment_profile(key), SkinnedFragmentProfile::Full);
+        let px_lean = render_with(&mut pass, base_u);
+        let px_full = render_with(&mut pass, full_u);
+        for c in 0..3 {
+            assert!(
+                px_lean[c].abs_diff(px_full[c]) <= 1,
+                "LeanSolid {px_lean:?} must match Full {px_full:?}"
+            );
+        }
+
+        // Compare UnlitSolid against Full unlit early-out.
+        let unlit_solid =
+            SkinnedDrawUniforms::from_standard_material(&[Mat4::IDENTITY; 2], &unlit_mat)
+                .unfogged();
+        let unlit_cutout = unlit_solid.with_alpha_cutoff(1.0e-4);
+        let px_unlit_solid = render_with(&mut pass, unlit_solid);
+        let px_unlit_full = render_with(&mut pass, unlit_cutout);
+        assert_eq!(px_unlit_solid, px_unlit_full);
     }
 }

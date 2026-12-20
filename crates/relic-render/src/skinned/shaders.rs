@@ -5,10 +5,13 @@ use crate::light_clusters::{
     LIGHT_CLUSTER_WGSL, light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
 };
 use crate::mesh::wgsl::{
-    LIGHTING_EXT_WGSL, LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL, MESH_PLAIN_POINT_BODY_WGSL,
-    MESH_UNSHADOWED_POINT_BODY_WGSL, PHYSICAL_EXT_WGSL, SHADOW_SAMPLING_WGSL,
-    SURFACE_TRANSLUCENCY_WGSL, TRANSLUCENCY_WGSL, TRANSLUCENT_AMBIENT_WGSL,
+    BASE_SAMPLES_WGSL, LIGHTING_EXT_WGSL, LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL,
+    MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL, PHYSICAL_EXT_WGSL,
+    SHADOW_SAMPLING_WGSL, SURFACE_TRANSLUCENCY_WGSL, TRANSLUCENCY_WGSL, TRANSLUCENT_AMBIENT_WGSL,
 };
+
+#[path = "lean_shaders.rs"]
+mod lean_shaders;
 
 /// The lit skinned shader up to the light loop, which [`build_skinned_wgsl`] splices in.
 const SKINNED_HEAD_WGSL: &str = r#"
@@ -367,62 +370,57 @@ fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> 
     return clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.04, 1.0);
 }
 
-@fragment
-fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    // CRITICAL PORTABILITY: sample all 6 material textures and compute derivatives unconditionally
-    // in uniform control flow at the top of `fs_main`.
-    // `u.irr_fog.y` is the mip bias of material textures: negative while TAA upscales a frame
-    // rendered below the output size, so they keep the sharpness of the output resolution. The
-    // branch is on a uniform, so both arms stay in uniform control flow; without a bias the
-    // plain `textureSample` runs, which is measurably cheaper than a zero bias on some GPUs.
-    var albedo_sample: vec4<f32>;
-    var normal_sample: vec4<f32>;
-    var roughness_sample: vec4<f32>;
-    var emissive_sample: vec4<f32>;
-    var ao_sample: vec4<f32>;
-    let lod_bias = u.irr_fog.y;
-    if (lod_bias == 0.0) {
-        albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-        normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-        roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-        emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-        ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
-    } else {
-        albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias);
-        normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias);
-        roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias);
-        emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias);
-        ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias);
+fn apply_skinned_unlit_tonemap_and_fog(
+    world_pos: vec3<f32>,
+    fog_flag: f32,
+    base_rgb: vec3<f32>,
+    alpha: f32,
+) -> vec4<f32> {
+    var shaded = base_rgb;
+    if (u.fog_color.w < 0.5) {
+        let exposed = max(
+            shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
+            vec3<f32>(0.0),
+        );
+        let peak = max(exposed.r, max(exposed.g, exposed.b));
+        if (peak > 0.85) {
+            let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) / 0.15));
+            shaded = exposed * (compressed / peak);
+        } else {
+            shaded = exposed;
+        }
     }
-    let lightmap_sample = sample_lightmap(in.lightmap_uv);
-    let dp1 = dpdx(in.world_pos);
-    let dp2 = dpdy(in.world_pos);
-    let duv1 = dpdx(in.uv);
-    let duv2 = dpdy(in.uv);
-    let unit_world_n = normalize(in.world_normal);
-    let dn1 = dpdx(unit_world_n);
-    let dn2 = dpdy(unit_world_n);
+    var rgb = shaded;
+    let fog_near = u.env_params.w;
+    let fog_range = u.counts.w;
+    if (fog_range > 0.0001 && fog_flag > 0.5) {
+        let dist = length(world_pos - u.camera_pos.xyz);
+        let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
+        rgb = mix(shaded, fog_color_at(world_pos), fog);
+    }
+    return vec4<f32>(rgb, alpha);
+}
 
+fn shade_skinned_physical(
+    in: VertOut,
+    front_facing: bool,
+    mat_skip: u32,
+    albedo_sample: vec4<f32>,
+    normal_sample: vec4<f32>,
+    roughness_sample: vec4<f32>,
+    emissive_sample: vec4<f32>,
+    ao_sample: vec4<f32>,
+    lightmap_sample: LightmapSample,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    unit_world_n: vec3<f32>,
+    dn1: vec3<f32>,
+    dn2: vec3<f32>,
+    alpha: f32,
+) -> vec4<f32> {
     var albedo = in.color_metallic.rgb * albedo_sample.rgb;
-    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let raw_cutoff = skin.extra_params.y;
-    var alpha_cutoff = raw_cutoff;
-    var mip_scale = 0.0;
-    if raw_cutoff < 0.0 {
-        let packed = -raw_cutoff;
-        let q = floor((packed - 1e-5) * 0.5);
-        alpha_cutoff = clamp(packed - q * 2.0, 0.0, 1.0);
-        mip_scale = q * (1.0 / 512.0);
-    }
-    let alb_size = vec2<f32>(textureDimensions(albedo_tex, 0));
-    let alb_texels = max(dot(duv1 * alb_size, duv1 * alb_size), dot(duv2 * alb_size, duv2 * alb_size));
-    let alb_mip = max(0.5 * log2(max(alb_texels, 1e-8)) + lod_bias, 0.0);
-    let kept_alpha = alpha * (1.0 + mip_scale * alb_mip);
-    let sharp_alpha = clamp((kept_alpha - alpha_cutoff) / max(fwidth(kept_alpha), 1e-4) + 0.5, 0.0, 1.0);
-    if alpha_cutoff > 0.0 && sharp_alpha < 0.5 {
-        discard;
-    }
-
     let glow = in.emissive_fog_shadow.x;
     var shaded = albedo;
     // Written by the shared light loop; only instanced meshes draw shadow catchers.
@@ -448,28 +446,46 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         let face_sign = select(-1.0, 1.0, front_facing);
         let geom_n = unit_world_n * face_sign;
-        let mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
+        var mapped_n = geom_n;
+        if ((mat_skip & 4u) == 0u) {
+            mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
+        }
         let ior_ratio = (ior - 1.0) / (ior + 1.0);
         let base_dielec_f0 = clamp(ior_ratio * ior_ratio, 0.0, 0.25);
-        let wet = apply_material_wetness(
-            clamp(skin.extra_params.w, 0.0, 1.0),
-            albedo,
-            metallic,
-            base_raw_roughness,
-            mapped_n,
-            geom_n,
-            normal_sample.a,
-            ao,
-            base_dielec_f0,
-            base_clearcoat,
+        var wet_n = mapped_n;
+        var wet_raw_rough = base_raw_roughness;
+        var clearcoat = base_clearcoat;
+        var wet_cc_rough = base_cc_rough;
+        var dielec_f0 = base_dielec_f0;
+        let wetness = clamp(skin.extra_params.w, 0.0, 1.0);
+        if (wetness > 1e-4) {
+            let wet = apply_material_wetness(
+                wetness,
+                albedo,
+                metallic,
+                base_raw_roughness,
+                mapped_n,
+                geom_n,
+                normal_sample.a,
+                ao,
+                base_dielec_f0,
+                base_clearcoat,
+                base_cc_rough,
+            );
+            albedo = wet.albedo;
+            wet_n = wet.n;
+            wet_raw_rough = wet.raw_roughness;
+            clearcoat = wet.clearcoat;
+            wet_cc_rough = wet.cc_raw_roughness;
+            dielec_f0 = wet.dielec_f0;
+        }
+        let n = wet_n;
+        let roughness = specular_aa_roughness(wet_raw_rough, dn1, dn2);
+        let cc_rough = select(
             base_cc_rough,
+            specular_aa_roughness(wet_cc_rough, dn1, dn2),
+            clearcoat > 1e-4,
         );
-        albedo = wet.albedo;
-        let n = wet.n;
-        let roughness = specular_aa_roughness(wet.raw_roughness, dn1, dn2);
-        let clearcoat = wet.clearcoat;
-        let cc_rough = specular_aa_roughness(wet.cc_raw_roughness, dn1, dn2);
-        let dielec_f0 = wet.dielec_f0;
 
         let v = normalize(u.camera_pos.xyz - in.world_pos);
         let ndotv = max(dot(n, v), 1e-4);
@@ -664,6 +680,89 @@ const SKINNED_TAIL_WGSL: &str = r#"
     }
     return vec4<f32>(rgb, alpha);
 }
+
+@fragment
+fn fs_solid_physical(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+/*MATERIAL_SAMPLES*/
+    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+    return shade_skinned_physical(
+        in, front_facing, mat_skip,
+        albedo_sample, normal_sample, roughness_sample, emissive_sample, ao_sample,
+        lightmap_sample, dp1, dp2, duv1, duv2, unit_world_n, dn1, dn2, alpha,
+    );
+}
+
+@fragment
+fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    // Uniform unlit early-out (`skin` and `lightmap_params` are `@group(2)` / `@group(1)` uniforms):
+    // skips normal, roughness, emissive, AO, and lightmap fetches plus all PBR/light/shadow ALU.
+    if (skin.emissive_fog_shadow.x < 0.0) {
+        let mat_skip_u = u32(lightmap_params.z + 0.5);
+        var albedo_u = vec4<f32>(1.0);
+        let lod_bias_u = u.irr_fog.y;
+        if ((mat_skip_u & 2u) == 0u) {
+            if (lod_bias_u == 0.0) {
+                albedo_u = textureSample(albedo_tex, mat_sampler, in.uv);
+            } else {
+                albedo_u = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias_u);
+            }
+        }
+        let duv1_u = dpdx(in.uv);
+        let duv2_u = dpdy(in.uv);
+        let alpha_u = clamp(in.mat_params.z * albedo_u.a, 0.0, 1.0);
+        let raw_cutoff_u = skin.extra_params.y;
+        var cutoff_u = raw_cutoff_u;
+        var mip_scale_u = 0.0;
+        if (raw_cutoff_u < 0.0) {
+            let packed = -raw_cutoff_u;
+            let q = floor((packed - 1e-5) * 0.5);
+            cutoff_u = clamp(packed - q * 2.0, 0.0, 1.0);
+            mip_scale_u = q * (1.0 / 512.0);
+        }
+        let alb_size_u = vec2<f32>(textureDimensions(albedo_tex, 0));
+        let alb_texels_u = max(
+            dot(duv1_u * alb_size_u, duv1_u * alb_size_u),
+            dot(duv2_u * alb_size_u, duv2_u * alb_size_u),
+        );
+        let alb_mip_u = max(0.5 * log2(max(alb_texels_u, 1e-8)) + lod_bias_u, 0.0);
+        let kept_u = alpha_u * (1.0 + mip_scale_u * alb_mip_u);
+        let sharp_u = clamp((kept_u - cutoff_u) / max(fwidth(kept_u), 1e-4) + 0.5, 0.0, 1.0);
+        if (cutoff_u > 0.0 && sharp_u < 0.5) {
+            discard;
+        }
+        return apply_skinned_unlit_tonemap_and_fog(
+            in.world_pos,
+            in.emissive_fog_shadow.y,
+            in.color_metallic.rgb * albedo_u.rgb,
+            alpha_u,
+        );
+    }
+
+/*MATERIAL_SAMPLES*/
+    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+    let raw_cutoff = skin.extra_params.y;
+    var alpha_cutoff = raw_cutoff;
+    var mip_scale = 0.0;
+    if (raw_cutoff < 0.0) {
+        let packed = -raw_cutoff;
+        let q = floor((packed - 1e-5) * 0.5);
+        alpha_cutoff = clamp(packed - q * 2.0, 0.0, 1.0);
+        mip_scale = q * (1.0 / 512.0);
+    }
+    let alb_size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let alb_texels = max(dot(duv1 * alb_size, duv1 * alb_size), dot(duv2 * alb_size, alb_size * duv2));
+    let alb_mip = max(0.5 * log2(max(alb_texels, 1e-8)) + lod_bias, 0.0);
+    let kept_alpha = alpha * (1.0 + mip_scale * alb_mip);
+    let sharp_alpha = clamp((kept_alpha - alpha_cutoff) / max(fwidth(kept_alpha), 1e-4) + 0.5, 0.0, 1.0);
+    if (alpha_cutoff > 0.0 && sharp_alpha < 0.5) {
+        discard;
+    }
+    return shade_skinned_physical(
+        in, front_facing, mat_skip,
+        albedo_sample, normal_sample, roughness_sample, emissive_sample, ao_sample,
+        lightmap_sample, dp1, dp2, duv1, duv2, unit_world_n, dn1, dn2, alpha,
+    );
+}
 "#;
 
 /// Transforms the monocular skinned-mesh WGSL module into its `VK_KHR_multiview` stereo variant.
@@ -689,22 +788,23 @@ pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
             "if (view_index == 0u) {\n        out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);\n    } else {\n        out.clip_pos = u.view_proj_right * vec4<f32>(world_pos, 1.0);\n    }\n    out.view_index = view_index;",
             1,
         )
-        .replacen(
-            "fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {",
-            "fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {\n    _skinned_view_index = in.view_index;",
-            1,
+        .replace(
+            "(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {",
+            "(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {\n    _skinned_view_index = in.view_index;",
         );
-    if let Some(frag_idx) = patched.find("@fragment") {
+    let split_idx = patched
+        .find("fn light_cluster_mask")
+        .or_else(|| patched.find("@fragment"));
+    if let Some(frag_idx) = split_idx {
         let (head, tail) = patched.split_at(frag_idx);
         let tail_patched = tail
             .replace(
                 "u.camera_pos.xyz",
                 "select(u.camera_pos.xyz, u.camera_pos_right.xyz, _skinned_view_index != 0u)",
             )
-            .replacen(
+            .replace(
                 "let refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);",
                 "var refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);\n            if (_skinned_view_index != 0u) {\n                refr_clip = u.view_proj_right * vec4<f32>(exit_pos, 1.0);\n            }",
-                1,
             );
         format!("{head}{tail_patched}")
     } else {
@@ -713,22 +813,24 @@ pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
 }
 
 /// The lit skinned shader: its own vertex stage around the light loops and cluster lookup it
-/// shares with the instanced mesh shader.
+/// shares with the instanced mesh shader, plus `discard`-free `fs_unlit_solid`, `fs_lean_solid`,
+/// and `fs_solid_physical` entry points.
 pub(super) fn build_skinned_wgsl_for(multiview: bool) -> String {
     let head = SKINNED_HEAD_WGSL
         .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
         .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL)
         .replacen(
-            "@fragment\nfn fs_main",
-            &format!("{LIGHT_CLUSTER_WGSL}\n@fragment\nfn fs_main"),
+            "fn apply_skinned_unlit_tonemap_and_fog(",
+            &format!("{LIGHT_CLUSTER_WGSL}\nfn apply_skinned_unlit_tonemap_and_fog("),
             1,
         );
+    let tail = SKINNED_TAIL_WGSL.replace("/*MATERIAL_SAMPLES*/", BASE_SAMPLES_WGSL);
+    let fast_entries = lean_shaders::build_skinned_fast_entry_points_wgsl();
     let base = format!(
-        "{head}{}{}{}{}\n{}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
+        "{head}{}{}{}{tail}\n{fast_entries}\n{}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
         SKINNED_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),
-        SKINNED_TAIL_WGSL,
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl()
     );

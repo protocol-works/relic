@@ -556,23 +556,48 @@ impl OpenXrBackend {
         self.current_refresh_rate_hz
     }
 
-    /// Active [`XrPerformanceLevel`] hint configured on this session.
+    /// Active CPU [`XrPerformanceLevel`] hint configured on this session (for independent
+    /// `(cpu, gpu)` domain inspection, see [`Self::domain_performance_levels`]).
     #[inline]
     pub const fn performance_level(&self) -> XrPerformanceLevel {
         self.config.performance_level
     }
 
-    /// Dynamically updates the CPU and GPU [`XrPerformanceLevel`] hint via
-    /// `XR_EXT_performance_settings` (for example using [`XrPerformanceLevel::Boost`] during
-    /// startup asset loading and switching to [`XrPerformanceLevel::SustainedHigh`] once gameplay
-    /// begins so steady-state clocks do not expire back to baseline).
+    /// Active `(cpu, gpu)` [`XrPerformanceLevel`] hints configured on this session.
+    #[inline]
+    pub const fn domain_performance_levels(&self) -> (XrPerformanceLevel, XrPerformanceLevel) {
+        self.config.domain_performance_levels()
+    }
+
+    /// Dynamically updates both the CPU and GPU [`XrPerformanceLevel`] hints to `level` via
+    /// `XR_EXT_performance_settings`.
     ///
-    /// Also updates the stored session level so subsequent `READY` / `FOCUSED` transitions
+    /// Also updates the stored session levels so subsequent `READY` / `FOCUSED` transitions
     /// re-apply `level` automatically.
     pub fn set_performance_level(&mut self, level: XrPerformanceLevel) {
-        self.config.performance_level = level;
+        self.set_domain_performance_levels(level, level);
+    }
+
+    /// Dynamically updates the independent `(cpu, gpu)` [`XrPerformanceLevel`] hints via
+    /// `XR_EXT_performance_settings` (for example `(SustainedHigh, Boost)` during steady-state
+    /// rendering on standalone mobile headsets after `(Boost, Boost)` startup loading).
+    ///
+    /// Also updates the stored session levels so subsequent `READY` / `FOCUSED` transitions
+    /// re-apply `(cpu, gpu)` automatically.
+    pub fn set_domain_performance_levels(
+        &mut self,
+        cpu: XrPerformanceLevel,
+        gpu: XrPerformanceLevel,
+    ) {
+        self.config.performance_level = cpu;
+        self.config.gpu_performance_level = gpu;
         if self.session_running && self.active_exts.performance_settings {
-            extensions::apply_performance_level(&self.xr_instance, &self.session, level);
+            extensions::apply_domain_performance_levels(
+                &self.xr_instance,
+                &self.session,
+                cpu,
+                gpu,
+            );
         }
     }
 
@@ -1012,10 +1037,11 @@ impl XrBackend for OpenXrBackend {
                         self.session_running = true;
                         self.state = XrSessionState::Ready;
                         if self.active_exts.performance_settings {
-                            extensions::apply_performance_level(
+                            extensions::apply_domain_performance_levels(
                                 &self.xr_instance,
                                 &self.session,
                                 self.config.performance_level,
+                                self.config.gpu_performance_level,
                             );
                         }
                         if self.active_exts.display_refresh_rate
@@ -1047,10 +1073,11 @@ impl XrBackend for OpenXrBackend {
                     openxr::SessionState::FOCUSED => {
                         self.state = XrSessionState::Focused;
                         if self.active_exts.performance_settings {
-                            extensions::apply_performance_level(
+                            extensions::apply_domain_performance_levels(
                                 &self.xr_instance,
                                 &self.session,
                                 self.config.performance_level,
+                                self.config.gpu_performance_level,
                             );
                         }
                     }

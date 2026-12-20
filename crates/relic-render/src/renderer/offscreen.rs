@@ -638,6 +638,8 @@ impl Renderer {
                             renderer
                         });
                         nested.set_hdr_output(self.hdr_output);
+                        nested.set_depth_prepass(self.depth_prepass);
+                        nested.set_shadow_quality(self.shadow_quality);
                         if let Some(encoder) = frame_encoder.as_deref_mut() {
                             nested.encode_into(
                                 device,

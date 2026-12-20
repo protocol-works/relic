@@ -299,11 +299,13 @@ impl Renderer {
                 .and_then(|id| self.textures.resolve(device, queue, scene, Some(id), frame));
             // Whether a direction is bound is part of the key, so it never changes for a uniform.
             let directional = tex.lightmap_direction.is_some();
+            let same_emissive_albedo = tex.maps[0].is_some() && tex.maps[3] == tex.maps[0];
             let skip_mask = (u32::from(tex.maps[0].is_none()))
                 | (u32::from(tex.maps[1].is_none()) << 1)
                 | (u32::from(tex.maps[2].is_none()) << 2)
                 | (u32::from(tex.maps[3].is_none()) << 3)
-                | (u32::from(tex.maps[4].is_none()) << 4);
+                | (u32::from(tex.maps[4].is_none()) << 4)
+                | (u32::from(same_emissive_albedo) << 5);
             let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
                 let params = LightmapParams::new(device, lightmap.intensity);
                 params.set_filter_and_skip_mask(queue, uniform.filter, skip_mask);

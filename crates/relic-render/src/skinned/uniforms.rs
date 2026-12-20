@@ -6,10 +6,52 @@ use glam::Mat4;
 use relic_core::{Material, StandardMaterial};
 
 use super::MAX_GPU_JOINTS;
+use crate::mesh::MeshPipelineKey;
 use crate::mesh::instance_ext::{
     TRANSLUCENT_THICKNESS, pack_absorption, pack_alpha_cutoff, pack_anisotropy, pack_iridescence,
     pack_translucency,
 };
+
+/// Internal fragment entry-point permutation selected automatically per skinned draw from its
+/// [`SkinnedDrawUniforms`] and [`MeshPipelineKey`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SkinnedFragmentProfile {
+    /// General skinned fragment shader (`fs_main`): supports alpha-cutout `discard` /
+    /// alpha-to-coverage, full physical lobes, `mat_skip`, and uniform `emissive < 0.0` early-out.
+    #[default]
+    Full = 0,
+    /// Solid (`alpha_cutoff == 0.0`) physical skinned fragment shader (`fs_solid_physical`):
+    /// omits `discard` so hardware Early-Z and TBDR LRZ writes stay active on opaque coated, wet,
+    /// sheen, translucent, or refractive skinned meshes.
+    PhysicalSolid = 1,
+    /// Solid (`alpha_cutoff == 0.0`) isotropic `StandardMaterial` skinned fragment shader
+    /// (`fs_lean_solid`): omits `discard` (hardware Early-Z + TBDR LRZ writes) and shades with the
+    /// `17`-float `LeanBrdfSurface` without `transmission_grab` or extended physical lobes.
+    LeanSolid = 2,
+    /// Solid (`alpha_cutoff == 0.0`) unlit (`emissive < 0.0`) skinned fragment shader
+    /// (`fs_unlit_solid`): omits `discard` (hardware Early-Z + TBDR LRZ writes), reads only
+    /// `albedo_tex` when bound, and skips normals, lightmaps, IBL, shadows, and dynamic lights.
+    UnlitSolid = 3,
+}
+
+impl SkinnedFragmentProfile {
+    pub(crate) const COUNT: usize = 4;
+
+    #[inline]
+    pub(crate) const fn entry_point(self) -> &'static str {
+        match self {
+            Self::Full => "fs_main",
+            Self::PhysicalSolid => "fs_solid_physical",
+            Self::LeanSolid => "fs_lean_solid",
+            Self::UnlitSolid => "fs_unlit_solid",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_standard_material(material: &StandardMaterial, key: MeshPipelineKey) -> Self {
+        SkinnedDrawUniforms::from_standard_material(&[], material).fragment_profile(key)
+    }
+}
 
 /// Per-skinned-mesh GPU uniform block holding [`MAX_GPU_JOINTS`] `4 × 4` joint matrices and PBR
 /// surface parameters (4,256 bytes, 16-byte aligned, well below WebGPU's `16,384`-byte limit).
@@ -78,7 +120,7 @@ impl SkinnedDrawUniforms {
 
     /// Builds [`SkinnedDrawUniforms`] directly from joint matrices and a [`StandardMaterial`].
     pub fn from_standard_material(joint_matrices: &[Mat4], material: &StandardMaterial) -> Self {
-        Self::new(joint_matrices, material.color)
+        let uniforms = Self::new(joint_matrices, material.color)
             .with_material(Material::from(*material))
             .with_opacity(material.opacity)
             .with_normal_scale(if material.normal_map.is_some() {
@@ -107,7 +149,42 @@ impl SkinnedDrawUniforms {
                 material.iridescence_thickness(),
             )
             .with_translucency(material.translucency_through())
-            .with_wetness(material.wetness)
+            .with_wetness(material.wetness);
+        if material.emissive < 0.0 {
+            uniforms.emissive()
+        } else {
+            uniforms
+        }
+    }
+
+    /// Whether any extended physical lobe (`clearcoat`, refractive `transmission`, thin-surface
+    /// `translucency`, `wetness`, `iridescence`, `sheen`, or `anisotropy`) is active on this draw.
+    #[inline]
+    pub(crate) fn has_extended_physical_lobes(&self) -> bool {
+        self.physical_params[0] > 1.0e-4
+            || self.physical_params[2] > 1.0e-4
+            || self.extra_params[2] < 0.0
+            || self.extra_params[3] > 1.0e-4
+            || self.volume_iridescence[3] > 1.0e-4
+            || self.sheen_params[0]
+                .max(self.sheen_params[1])
+                .max(self.sheen_params[2])
+                > 1.0e-4
+            || self.aniso_film[0].abs().max(self.aniso_film[1].abs()) > 1.0e-4
+    }
+
+    /// Selects the specialized `discard`-free solid or full cutout fragment entry point for `key`.
+    #[inline]
+    pub(crate) fn fragment_profile(&self, key: MeshPipelineKey) -> SkinnedFragmentProfile {
+        if key.alpha_to_coverage || self.extra_params[1] != 0.0 {
+            SkinnedFragmentProfile::Full
+        } else if self.emissive_fog_shadow[0] < 0.0 {
+            SkinnedFragmentProfile::UnlitSolid
+        } else if !self.has_extended_physical_lobes() {
+            SkinnedFragmentProfile::LeanSolid
+        } else {
+            SkinnedFragmentProfile::PhysicalSolid
+        }
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).

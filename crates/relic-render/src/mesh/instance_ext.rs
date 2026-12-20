@@ -259,6 +259,11 @@ impl InstanceData {
             .with_wetness(m.wetness);
         #[cfg(feature = "foliage-wind")]
         let instance = instance.with_wind_sway(m.wind_sway);
+        let instance = if m.emissive < 0.0 {
+            instance.emissive()
+        } else {
+            instance
+        };
         let instance = if m.is_translucent() {
             instance.with_translucency(m.translucency_through())
         } else {

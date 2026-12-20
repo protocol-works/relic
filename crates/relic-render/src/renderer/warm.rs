@@ -404,7 +404,10 @@ impl Renderer {
 
         // 5. Skinned meshes.
         #[cfg(feature = "skinned")]
-        let mut pending_skinned_pipes: HashSet<MeshPipelineKey> = HashSet::new();
+        let mut pending_skinned_pipes: HashSet<(
+            MeshPipelineKey,
+            crate::skinned::SkinnedFragmentProfile,
+        )> = HashSet::new();
         #[cfg(feature = "skinned")]
         for entry in scene.skinned_meshes() {
             if entry.base_mesh.is_empty() || entry.material.wireframe {
@@ -430,6 +433,10 @@ impl Renderer {
                 }
             }
             let skin_key = mesh_pipeline_key(&entry.material);
+            let skin_profile = crate::skinned::SkinnedFragmentProfile::from_standard_material(
+                &entry.material,
+                skin_key,
+            );
             let formats = self.formats;
             let multiview_mask = self.multiview_mask;
             let shared = Arc::clone(self.mesh_shared.resources());
@@ -442,11 +449,11 @@ impl Renderer {
                 )
             });
             pass.ensure_formats_with_multiview(formats, multiview_mask);
-            if !pass.has_pipeline(skin_key) {
+            if !pass.has_pipeline_for(skin_key, skin_profile) {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    pass.warm_pipeline(skin_key);
+                    pass.warm_pipeline_for(skin_key, skin_profile);
                     tracker.compiled_pipelines += 1;
-                } else if pending_skinned_pipes.insert(skin_key) {
+                } else if pending_skinned_pipes.insert((skin_key, skin_profile)) {
                     tracker.pending_extra_pipelines += 1;
                 }
             }
@@ -1054,27 +1061,25 @@ mod tests {
         assert!(quantized_front_to_back_depth(2.0) < quantized_front_to_back_depth(10.0));
         assert!(quantized_front_to_back_depth(10.0) < quantized_front_to_back_depth(50.0));
 
-        // When `depth_prepass` is disabled (TBDR / Adreno LRZ single-pass mode), coarse depth bands
-        // (`depth_bucket >> 4`) sort ahead of `mat_tex_key` within each pipeline so near walls draw
-        // before distant geometry regardless of texture registration order.
+        // Material-first sort holds both with and without a separate depth pre-pass so ASTC
+        // `@group(1)` bind-group switches are minimized while TBDR visibility binning builds LRZ.
         renderer.set_depth_prepass(false);
         renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
-        let lrz_keys: Vec<_> = renderer
+        let no_prepass_keys: Vec<_> = renderer
             .opaque_draws
             .iter()
             .map(|d| {
                 (
                     pipeline_bucket(d.pipeline, d.profile, samples),
-                    d.depth_bucket >> 4,
                     d.tex,
                     d.depth_bucket,
                 )
             })
             .collect();
-        for pair in lrz_keys.windows(2) {
+        for pair in no_prepass_keys.windows(2) {
             assert!(
                 pair[0] <= pair[1],
-                "no-prepass opaque draws must sort by (pipeline_bucket, depth_bucket >> 4, tex): {:?} > {:?}",
+                "no-prepass opaque draws must sort by (pipeline_bucket, tex, depth_bucket): {:?} > {:?}",
                 pair[0],
                 pair[1]
             );

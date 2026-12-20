@@ -206,8 +206,13 @@ pub struct XrConfig {
     pub far: f32,
     /// Fraction of the runtime's recommended eye resolution to render at, on each axis.
     pub render_scale: f32,
-    /// CPU/GPU performance level hint requested via `XR_EXT_performance_settings` when supported.
+    /// CPU domain performance level hint requested via `XR_EXT_performance_settings` when
+    /// supported ([`Self::with_performance_level`] sets both CPU and GPU to the same level;
+    /// [`Self::with_domain_performance_levels`] configures them independently).
     pub performance_level: XrPerformanceLevel,
+    /// GPU domain performance level hint requested via `XR_EXT_performance_settings` when
+    /// supported.
+    pub gpu_performance_level: XrPerformanceLevel,
     /// Preferred headset display refresh rate in Hz requested via `XR_FB_display_refresh_rate`
     /// when supported (`None` leaves the runtime's default refresh rate unchanged).
     pub refresh_rate_hz: Option<f32>,
@@ -253,6 +258,7 @@ impl XrConfig {
             far: DEFAULT_XR_FAR,
             render_scale: 1.0,
             performance_level: XrPerformanceLevel::SustainedHigh,
+            gpu_performance_level: XrPerformanceLevel::SustainedHigh,
             refresh_rate_hz: None,
             space_warp: false,
             layer_sharpening: false,
@@ -343,13 +349,36 @@ impl XrConfig {
         self
     }
 
-    /// Sets the CPU/GPU [`XrPerformanceLevel`] hint requested via `XR_EXT_performance_settings`
-    /// when the runtime supports it.
+    /// Sets both the CPU and GPU [`XrPerformanceLevel`] hints requested via
+    /// `XR_EXT_performance_settings` when the runtime supports it.
     #[inline]
     #[must_use]
     pub const fn with_performance_level(mut self, level: XrPerformanceLevel) -> Self {
         self.performance_level = level;
+        self.gpu_performance_level = level;
         self
+    }
+
+    /// Sets independent `(cpu, gpu)` [`XrPerformanceLevel`] hints requested via
+    /// `XR_EXT_performance_settings` when the runtime supports it (for example
+    /// `(XrPerformanceLevel::SustainedHigh, XrPerformanceLevel::Boost)` on standalone mobile
+    /// headsets whose sustained thermal envelope budgets CPU and GPU domains jointly).
+    #[inline]
+    #[must_use]
+    pub const fn with_domain_performance_levels(
+        mut self,
+        cpu: XrPerformanceLevel,
+        gpu: XrPerformanceLevel,
+    ) -> Self {
+        self.performance_level = cpu;
+        self.gpu_performance_level = gpu;
+        self
+    }
+
+    /// Configured `(cpu, gpu)` [`XrPerformanceLevel`] hints.
+    #[inline]
+    pub const fn domain_performance_levels(&self) -> (XrPerformanceLevel, XrPerformanceLevel) {
+        (self.performance_level, self.gpu_performance_level)
     }
 
     /// Requests a preferred display refresh rate in Hz (for example `Some(72.0)`, `Some(80.0)`, or

@@ -533,3 +533,35 @@ fn stereo_multiview_clusters_cover_both_asymmetric_and_canted_eyes() {
         );
     }
 }
+
+#[test]
+fn light_clusters_skip_upload_below_min_clustered_lights_threshold() {
+    let Ok(gpu) = crate::GpuContext::headless() else {
+        return;
+    };
+    let cam = Camera::perspective(
+        Vec3::new(0.0, 1.6, 5.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        0.9,
+        1.0,
+        0.1,
+        50.0,
+    );
+    let lights: Vec<GpuLight> = (0..5)
+        .map(|i| point(Vec3::new(i as f32 - 2.0, 1.5, 0.0), 4.0))
+        .collect();
+    let mut clusters = LightClusters::default();
+    assert!(
+        clusters
+            .update_with_right(&gpu.device, &gpu.queue, &cam, None, &lights[..4], [512, 512])
+            .is_none(),
+        "fewer than MIN_CLUSTERED_LIGHTS (5) cullable lights must skip cluster upload"
+    );
+    assert!(
+        clusters
+            .update_with_right(&gpu.device, &gpu.queue, &cam, None, &lights, [512, 512])
+            .is_some(),
+        "5 or more cullable lights must produce a LightClusterBinding"
+    );
+}
