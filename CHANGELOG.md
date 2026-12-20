@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a cut from one scene to another that one renderer draws, water starts from still instead of
+  carrying on with the waves of the scene before, and a mirror or water surface with a
+  `redraw_interval` above 1 is drawn at once instead of showing that scene until its turn comes.
+  The new `Scene::id` tells the scenes apart; clones share it, and `Scene::clear` keeps it.
 - A morphed mesh is no longer drawn with the geometry, shadow or weights of another scene's mesh
   under the same `NodeId` when one renderer draws both. `MeshEntry::morph_generation` and
   `SkinnedMeshEntry::morph_generation` now come from one process-wide counter: compare them for

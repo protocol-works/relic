@@ -40,6 +40,7 @@ pub type Group = NodeId;
 
 mod bounds;
 mod decal;
+mod identity;
 mod instanced;
 mod keyed;
 mod lights;
@@ -73,6 +74,8 @@ pub use vat::{VatMesh, VatMeshEntry, VatSource};
 /// [`RectAreaLight`]s), and optional [`Fog`].
 #[derive(Clone, Debug)]
 pub struct Scene {
+    /// See [`Self::id`].
+    id: u64,
     graph: SceneGraph,
     meshes: Vec<MeshEntry>,
     pub(crate) instanced_meshes: Vec<InstancedMeshEntry>,
@@ -154,6 +157,7 @@ impl Scene {
     /// Creates an empty scene with dark studio background (`0x07080b`) and balanced studio lights.
     pub fn new() -> Self {
         Self {
+            id: identity::next_scene_id(),
             graph: SceneGraph::new(),
             meshes: Vec::new(),
             instanced_meshes: Vec::new(),
