@@ -29,52 +29,39 @@ const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The probe lookup, with `{U}` for the uniform that holds `irr_origin`, `irr_inv_size` and
 /// `irr_counts`, and `{S}` for a filtering sampler. It reads `irradiance_volume_atlas`.
 const IRRADIANCE_VOLUME_CORE_WGSL: &str = r#"
-// Faces stacked per `Z` slice: 7 when the precomputed mean face (`face == 6.0`) was uploaded
-// (`irr_inv_size.w > 0.0`), 6 otherwise (`irr_inv_size.w < 0.0`).
-fn irradiance_volume_faces_per_slice() -> f32 {
-    return select(6.0, 7.0, {U}.irr_inv_size.w > 0.0);
-}
-
-// `origin` is the texel where face 0 of a slice starts, `cell` the position inside the slice.
-fn irradiance_volume_face(origin: vec2<f32>, cell: vec2<f32>, face: f32) -> vec3<f32> {
-    let counts = {U}.irr_counts.xyz;
-    let faces = irradiance_volume_faces_per_slice();
-    let size = vec2<f32>(
-        counts.x * {U}.irr_counts.w,
-        counts.y * faces * abs({U}.irr_inv_size.w),
-    );
-    let uv = (origin + vec2<f32>(cell.x, face * counts.y + cell.y)) / size;
+// `origin` is the texel where face 0 of a slice starts, `cell` the position inside the slice,
+// and `inv_atlas_size` is the reciprocal of the uploaded atlas dimensions in texels.
+fn irradiance_volume_face(
+    origin: vec2<f32>,
+    cell: vec2<f32>,
+    face: f32,
+    counts_y: f32,
+    inv_atlas_size: vec2<f32>,
+) -> vec3<f32> {
+    let uv = (origin + vec2<f32>(cell.x, face * counts_y + cell.y)) * inv_atlas_size;
     return textureSampleLevel(irradiance_volume_atlas, {S}, uv, 0.0).rgb;
 }
 
 // The texel where `slice` starts. Slices fill the atlas row by row, `irr_counts.w` to a row.
-fn irradiance_volume_slice_origin(slice: f32) -> vec2<f32> {
+fn irradiance_volume_slice_origin(slice: f32, faces: f32) -> vec2<f32> {
     let slice_row = floor((slice + 0.5) / {U}.irr_counts.w);
     let slice_column = slice - slice_row * {U}.irr_counts.w;
-    let faces = irradiance_volume_faces_per_slice();
     return vec2<f32>(slice_column * {U}.irr_counts.x, slice_row * faces * {U}.irr_counts.y);
 }
 
-fn irradiance_volume_slice(cell: vec2<f32>, slice: f32, n: vec3<f32>) -> vec3<f32> {
-    let origin = irradiance_volume_slice_origin(slice);
-    let weight = n * n;
-    let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
-    return weight.x * irradiance_volume_face(origin, cell, face.x)
-        + weight.y * irradiance_volume_face(origin, cell, face.y)
-        + weight.z * irradiance_volume_face(origin, cell, face.z);
-}
-
-// The mean of the six faces of a slice: light from all directions at once.
-fn irradiance_volume_slice_mean(cell: vec2<f32>, slice: f32) -> vec3<f32> {
-    let origin = irradiance_volume_slice_origin(slice);
-    if ({U}.irr_inv_size.w > 0.0) {
-        return irradiance_volume_face(origin, cell, 6.0);
-    }
-    var sum = vec3<f32>(0.0);
-    for (var face = 0.0; face < 5.5; face += 1.0) {
-        sum += irradiance_volume_face(origin, cell, face);
-    }
-    return sum / 6.0;
+fn irradiance_volume_slice(
+    cell: vec2<f32>,
+    slice: f32,
+    weight: vec3<f32>,
+    face: vec3<f32>,
+    faces: f32,
+    counts_y: f32,
+    inv_atlas_size: vec2<f32>,
+) -> vec3<f32> {
+    let origin = irradiance_volume_slice_origin(slice, faces);
+    return weight.x * irradiance_volume_face(origin, cell, face.x, counts_y, inv_atlas_size)
+        + weight.y * irradiance_volume_face(origin, cell, face.y, counts_y, inv_atlas_size)
+        + weight.z * irradiance_volume_face(origin, cell, face.z, counts_y, inv_atlas_size);
 }
 
 // Position of `world_pos` in the probe grid, clamped to the box.
@@ -89,20 +76,22 @@ fn irradiance_volume_light(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (intensity <= 0.0) {
         return vec3<f32>(0.0);
     }
+    let counts = {U}.irr_counts;
+    let faces = select(6.0, 7.0, {U}.irr_inv_size.w > 0.0);
+    let inv_atlas_size = 1.0 / vec2<f32>(
+        counts.x * counts.w,
+        counts.y * faces * abs({U}.irr_inv_size.w),
+    );
     let grid = irradiance_volume_grid(world_pos);
     // Texel centres: half a texel inside the slice, so the filter never reads a neighbour slice.
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
-    let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
+    let z1 = min(z0 + 1.0, counts.z - 1.0);
     let fz = grid.z - z0;
-    if (z1 <= z0 || fz <= 1e-3) {
-        return irradiance_volume_slice(cell, z0, n) * intensity;
-    }
-    if (fz >= 0.999) {
-        return irradiance_volume_slice(cell, z1, n) * intensity;
-    }
-    let near = irradiance_volume_slice(cell, z0, n);
-    let far = irradiance_volume_slice(cell, z1, n);
+    let weight = n * n;
+    let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
+    let near = irradiance_volume_slice(cell, z0, weight, face, faces, counts.y, inv_atlas_size);
+    let far = irradiance_volume_slice(cell, z1, weight, face, faces, counts.y, inv_atlas_size);
     return mix(near, far, fz) * intensity;
 }
 
@@ -112,20 +101,32 @@ fn irradiance_volume_ambient(world_pos: vec3<f32>) -> vec3<f32> {
     if (intensity <= 0.0) {
         return vec3<f32>(0.0);
     }
+    let counts = {U}.irr_counts;
+    let has_mean = {U}.irr_inv_size.w > 0.0;
+    let faces = select(6.0, 7.0, has_mean);
+    let inv_atlas_size = 1.0 / vec2<f32>(
+        counts.x * counts.w,
+        counts.y * faces * abs({U}.irr_inv_size.w),
+    );
     let grid = irradiance_volume_grid(world_pos);
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
-    let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
+    let z1 = min(z0 + 1.0, counts.z - 1.0);
     let fz = grid.z - z0;
-    if (z1 <= z0 || fz <= 1e-3) {
-        return irradiance_volume_slice_mean(cell, z0) * intensity;
+    let origin0 = irradiance_volume_slice_origin(z0, faces);
+    let origin1 = irradiance_volume_slice_origin(z1, faces);
+    if (has_mean) {
+        let near = irradiance_volume_face(origin0, cell, 6.0, counts.y, inv_atlas_size);
+        let far = irradiance_volume_face(origin1, cell, 6.0, counts.y, inv_atlas_size);
+        return mix(near, far, fz) * intensity;
     }
-    if (fz >= 0.999) {
-        return irradiance_volume_slice_mean(cell, z1) * intensity;
+    var near = vec3<f32>(0.0);
+    var far = vec3<f32>(0.0);
+    for (var face = 0.0; face < 5.5; face += 1.0) {
+        near += irradiance_volume_face(origin0, cell, face, counts.y, inv_atlas_size);
+        far += irradiance_volume_face(origin1, cell, face, counts.y, inv_atlas_size);
     }
-    let near = irradiance_volume_slice_mean(cell, z0);
-    let far = irradiance_volume_slice_mean(cell, z1);
-    return mix(near, far, fz) * intensity;
+    return mix(near, far, fz) * (intensity / 6.0);
 }
 "#;
 

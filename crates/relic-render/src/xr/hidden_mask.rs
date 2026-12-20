@@ -2,8 +2,9 @@
 //! rendering.
 //!
 //! Draws each eye's tangent-space hidden-area triangle mesh at the near plane (`z = 0.0`,
-//! `ColorWrites::EMPTY`, `CompareFunction::Always`, `depth_write_enabled: true`) at the very
-//! beginning of the stereo render pass so TBDR GPUs (such as Adreno 740 on Quest 3) reject all
+//! `ColorWrites::EMPTY`, `CompareFunction::LessEqual`, `depth_write_enabled: true`) at the very
+//! beginning of the stereo render pass so TBDR GPUs (such as Adreno 740 on Quest 3) keep
+//! monotonic `LessEqual` Low-Resolution Z (LRZ) direction from Draw #0 while rejecting all
 //! subsequent fragment shading in the occluded lens corners via early-Z / LRZ.
 
 use std::num::NonZeroU32;
@@ -90,7 +91,7 @@ impl HiddenMaskPipeline {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: formats.depth_state(true, wgpu::CompareFunction::Always),
+            depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),
             multisample: formats.multisample(),
             multiview_mask,
             cache: None,
@@ -383,7 +384,9 @@ mod tests {
             [0.0, 4.0],
             [-4.0, 4.0],
         ];
-        let quad_indices = [0_u32, 1, 2, 0, 2, 3];
+        // Include an overlapping triangle (`0, 1, 3`) to verify `LessEqual` (`0.0 <= 0.0`) passes
+        // cleanly across overlapping hidden-area mask polygons while preserving monotonic LRZ.
+        let quad_indices = [0_u32, 1, 2, 0, 2, 3, 0, 1, 3];
         renderer.set_hidden_area_masks(Some((&left_half_verts, &quad_indices)), None);
 
         let stereo = XrStereoViews::from_head_pose(
