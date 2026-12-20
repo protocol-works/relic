@@ -121,6 +121,8 @@ fn timed_frames_report_every_pass_by_name_with_non_negative_times() {
     viewport.set_post_processing(Some(post));
     assert!(viewport.renderer_mut().set_gpu_timings(&gpu.queue, true));
     assert!(viewport.renderer().gpu_timings_enabled());
+    // The scene never changes, so with shadow caching on only the first frame runs the shadow pass.
+    viewport.renderer_mut().set_shadow_caching(false);
     draw(&gpu, &mut viewport, &scene(), 6);
 
     let timings = viewport
