@@ -22,7 +22,7 @@ use self::vulkan::{
     StereoSwapchain, create_reference_space, create_stereo_swapchain, init_shared_vulkan_wgpu,
     select_blend_mode, select_swapchain_format, swapchain_target_formats,
 };
-use crate::XrBackend;
+use crate::{XrBackend, XrPerformanceLevel};
 use crate::config::{
     VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFoveationLevel, XrFrame,
     XrSessionState, sanitize_sub_extent,
@@ -554,6 +554,26 @@ impl OpenXrBackend {
     #[inline]
     pub const fn refresh_rate_hz(&self) -> Option<f32> {
         self.current_refresh_rate_hz
+    }
+
+    /// Active [`XrPerformanceLevel`] hint configured on this session.
+    #[inline]
+    pub const fn performance_level(&self) -> XrPerformanceLevel {
+        self.config.performance_level
+    }
+
+    /// Dynamically updates the CPU and GPU [`XrPerformanceLevel`] hint via
+    /// `XR_EXT_performance_settings` (for example using [`XrPerformanceLevel::Boost`] during
+    /// startup asset loading and switching to [`XrPerformanceLevel::SustainedHigh`] once gameplay
+    /// begins so steady-state clocks do not expire back to baseline).
+    ///
+    /// Also updates the stored session level so subsequent `READY` / `FOCUSED` transitions
+    /// re-apply `level` automatically.
+    pub fn set_performance_level(&mut self, level: XrPerformanceLevel) {
+        self.config.performance_level = level;
+        if self.session_running && self.active_exts.performance_settings {
+            extensions::apply_performance_level(&self.xr_instance, &self.session, level);
+        }
     }
 
     /// Whether this session uses a single 2-layer `D2Array` swapchain (`array_size = 2`) suitable

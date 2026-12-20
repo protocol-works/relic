@@ -554,4 +554,173 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "skinned")]
+    #[test]
+    fn multiview_supports_skinned_meshes_and_offscreen_render_targets() {
+        use relic_core::{Camera, RenderTarget, Skeleton, SkinnedMesh};
+
+        let Ok(gpu) = GpuContext::headless_with(GpuContextOptions::new().with_multiview(true))
+        else {
+            return;
+        };
+        if !supports_multiview(&gpu.device) {
+            return;
+        }
+
+        let mut studio = Scene::new()
+            .with_background(0xf05020)
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.0, 0.2, 1.0), 3.0));
+        let _ = studio.add_mesh(Mesh::new(
+            BoxGeometry::cube(2.0),
+            StandardMaterial::from_hex(0xffa040).with_emissive(1.5),
+        ));
+        let rt_cam = Camera::perspective(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            1.0,
+            1.0,
+            0.1,
+            20.0,
+        );
+
+        let mut scene = Scene::new()
+            .with_background(0x060a10)
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.3, 0.8, 0.5), 2.5));
+        let rt = scene.add_render_target(RenderTarget::new(32, 32, rt_cam).with_scene(studio));
+        let cube_mesh = BoxGeometry::cube(1.3).to_mesh_data();
+        let vcount = cube_mesh.vertices.len();
+        let _ = scene.add_skinned_mesh(SkinnedMesh::new(
+            cube_mesh,
+            vec![[0; 4]; vcount],
+            vec![[1.0, 0.0, 0.0, 0.0]; vcount],
+            Skeleton::new(Vec::new(), Vec::new()),
+            StandardMaterial::from_hex(0xffffff)
+                .with_albedo_map(rt.texture())
+                .with_roughness(0.4),
+        ));
+
+        let (w, h) = (64_u32, 64_u32);
+        let formats = TargetFormats::single_sample();
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        assert!(
+            renderer.can_encode_stereo_multiview(&gpu.device, &scene),
+            "scenes with SkinnedMesh and RenderTarget must stay on single-pass multiview"
+        );
+
+        let color_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-mv-skin-rt-color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: formats.color,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_array_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(2),
+            ..Default::default()
+        });
+        let attachments = StereoMultiviewAttachments::new(&gpu.device, w, h, formats);
+        let stereo_views = XrStereoViews::from_head_pose(
+            XrPose::from_position(Vec3::new(0.0, 0.0, 3.0)),
+            0.5,
+            1.0,
+            1.0,
+        );
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-mv-skin-rt-encoder"),
+            });
+        renderer.encode_stereo_multiview_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &stereo_views,
+            attachments.target(&color_array_view),
+        );
+        let bpr = 256_u32;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-mv-skin-rt-readback"),
+            size: u64::from(bpr * h * 2),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        for layer in 0..2_u32 {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: u64::from(layer * bpr * h),
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        gpu.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            tx.send(res).expect("send map result");
+        });
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll device");
+        rx.recv().expect("map channel").expect("map buffer");
+        let mapped = slice.get_mapped_range().expect("mapped range");
+        let layer_bytes = (bpr * h) as usize;
+        let left = &mapped[..layer_bytes];
+        let right = &mapped[layer_bytes..layer_bytes * 2];
+
+        let count_warm = |buf: &[u8]| {
+            (0..h as usize)
+                .flat_map(|y| (0..w as usize).map(move |x| y * bpr as usize + x * 4))
+                .filter(|&o| buf[o] > 80 && buf[o] > buf[o + 2] + 30)
+                .count()
+        };
+        assert!(
+            count_warm(left) > 50,
+            "left multiview layer must render warm RenderTarget-textured SkinnedMesh"
+        );
+        assert!(
+            count_warm(right) > 50,
+            "right multiview layer must render warm RenderTarget-textured SkinnedMesh"
+        );
+        let diff_pixels = (0..h as usize)
+            .flat_map(|y| (0..w as usize).map(move |x| y * bpr as usize + x * 4))
+            .filter(|&o| left[o].abs_diff(right[o]) > 20)
+            .count();
+        assert!(
+            diff_pixels > 30,
+            "multiview SkinnedMesh layers must exhibit stereo parallax (diff_pixels={diff_pixels})"
+        );
+    }
 }

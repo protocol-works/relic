@@ -173,7 +173,7 @@ impl SkinCache {
         });
     }
 
-    /// Forgets every entry without reporting it (the skinned pass itself was dropped).
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -344,9 +344,15 @@ impl Renderer {
         let slot = self.skinned_meshes.sync(entry, frame);
         if slot.upload != SkinUpload::None {
             let formats = self.formats;
+            let multiview_mask = self.multiview_mask;
             let shared = Arc::clone(self.mesh_shared.resources());
             let pass = self.skinned_pass.get_or_insert_with(|| {
-                SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                SkinnedMeshPass::with_shared_resources_multiview(
+                    device,
+                    formats,
+                    multiview_mask,
+                    shared,
+                )
             });
             let mesh = &entry.base_mesh;
             if slot.upload == SkinUpload::Mesh && !entry.has_active_morphs() {

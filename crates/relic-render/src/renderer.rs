@@ -588,8 +588,8 @@ impl Renderer {
         self.atmosphere
             .ensure_formats(device, formats, multiview_mask);
         #[cfg(feature = "skinned")]
-        if self.skinned_pass.take().is_some() {
-            self.skinned_meshes.clear();
+        if let Some(skinned_pass) = &mut self.skinned_pass {
+            skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
         }
         #[cfg(feature = "vat")]
         {
@@ -1480,14 +1480,22 @@ impl Renderer {
                     })
                     .collect();
                 let shared = Arc::clone(self.mesh_shared.resources());
+                let multiview_mask = self.multiview_mask;
                 let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
-                    SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                    SkinnedMeshPass::with_shared_resources_multiview(
+                        device,
+                        formats,
+                        multiview_mask,
+                        shared,
+                    )
                 });
+                skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
                 skinned_pass.set_frame_bindings(&lit);
-                skinned_pass.prepare_lit_ibl_with(
+                skinned_pass.prepare_lit_ibl_with_right(
                     device,
                     &mut uploader,
                     camera,
+                    right_camera,
                     &lighting,
                     shadow_view,
                     shadow_sampler,
@@ -1496,10 +1504,11 @@ impl Renderer {
                     &skin_calls,
                 );
             } else if let Some(skinned_pass) = &mut self.skinned_pass {
-                skinned_pass.prepare_lit_ibl_with(
+                skinned_pass.prepare_lit_ibl_with_right(
                     device,
                     &mut uploader,
                     camera,
+                    right_camera,
                     &lighting,
                     shadow_view,
                     shadow_sampler,

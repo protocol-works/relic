@@ -10,18 +10,18 @@
 mod lightmap;
 mod shaders;
 mod shadow_shader;
+mod uniforms;
 
-use crate::mesh::instance_ext::{
-    TRANSLUCENT_THICKNESS, pack_absorption, pack_anisotropy, pack_iridescence, pack_translucency,
-};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Material, MeshData, StandardMaterial};
+use relic_core::{Camera, MeshData};
 use wgpu::util::DeviceExt;
+
+pub use uniforms::SkinnedDrawUniforms;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
@@ -172,355 +172,6 @@ fn quantize_weights_unorm16(weights: [f32; 4]) -> [u16; 4] {
     q
 }
 
-/// Per-skinned-mesh GPU uniform block holding [`MAX_GPU_JOINTS`] `4 × 4` joint matrices and PBR
-/// surface parameters (4,256 bytes, 16-byte aligned, well below WebGPU's `16,384`-byte limit).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct SkinnedDrawUniforms {
-    /// Column-major `4 × 4` joint matrices (`joint_world * inverse_bind_matrix` per bone).
-    pub joints: [[[f32; 4]; 4]; MAX_GPU_JOINTS],
-    /// **Linear** RGB base color in `xyz`; `w` = `metallic` (`0.0..=1.0`).
-    pub color_metallic: [f32; 4],
-    /// `[roughness, rim, opacity, normal_scale]`.
-    pub material_params: [f32; 4],
-    /// `[emissive, fog_weight, receive_shadow, 0.0]` (`emissive < 0.0` draws flat unlit).
-    pub emissive_fog_shadow: [f32; 4],
-    /// UV tiling and offset `[scale_x, scale_y, offset_x, offset_y]`.
-    pub uv_transform: [f32; 4],
-    /// Physical dielectric / coat parameters `[clearcoat, clearcoat_roughness, transmission, ior]`
-    /// (default `[0.0, 0.08, 0.0, 1.5]`).
-    pub physical_params: [f32; 4],
-    /// Cloth / velvet sheen parameters `[sheen_r * sheen, sheen_g * sheen, sheen_b * sheen, sheen_roughness]`
-    /// (default `[0.0, 0.0, 0.0, 0.5]`).
-    pub sheen_params: [f32; 4],
-    /// `[ao_intensity, alpha_cutoff, thickness, wetness]` (default `[1.0, 0.0, 0.5, 0.0]`).
-    pub extra_params: [f32; 4],
-    /// `xyz` = Beer–Lambert absorption coefficient per world unit of the transmissive volume,
-    /// `w` = thin-film `iridescence` strength (default all zero).
-    pub volume_iridescence: [f32; 4],
-    /// `xy` = `anisotropy × (cos, sin)` of the anisotropy rotation, `z` = thin-film index of
-    /// refraction, `w` = thin-film thickness in nanometres (default `[0.0, 0.0, 1.3, 400.0]`).
-    pub aniso_film: [f32; 4],
-    /// Lightmap UV transform `[scale_u, scale_v, offset_u, offset_v]` (default
-    /// `[1.0, 1.0, 0.0, 0.0]`).
-    pub lightmap_transform: [f32; 4],
-}
-
-impl Default for SkinnedDrawUniforms {
-    fn default() -> Self {
-        Self::new(&[], [1.0, 1.0, 1.0])
-    }
-}
-
-impl SkinnedDrawUniforms {
-    /// Builds [`SkinnedDrawUniforms`] from up to [`MAX_GPU_JOINTS`] joint matrices (padding unused
-    /// slots with [`Mat4::IDENTITY`]) and a **linear** RGB base color.
-    pub fn new(joint_matrices: &[Mat4], linear_rgb: [f32; 3]) -> Self {
-        let ident = Mat4::IDENTITY.to_cols_array_2d();
-        let mut joints = [ident; MAX_GPU_JOINTS];
-        let count = joint_matrices.len().min(MAX_GPU_JOINTS);
-        for (dst, src) in joints[..count].iter_mut().zip(&joint_matrices[..count]) {
-            *dst = src.to_cols_array_2d();
-        }
-        Self {
-            joints,
-            color_metallic: [linear_rgb[0], linear_rgb[1], linear_rgb[2], 0.1],
-            material_params: [0.38, 0.25, 1.0, 0.0],
-            emissive_fog_shadow: [0.0, 1.0, 1.0, 0.0],
-            uv_transform: [1.0, 1.0, 0.0, 0.0],
-            physical_params: [0.0, 0.08, 0.0, 1.5],
-            sheen_params: [0.0, 0.0, 0.0, 0.5],
-            extra_params: [1.0, 0.0, 0.5, 0.0],
-            volume_iridescence: [0.0; 4],
-            aniso_film: [0.0, 0.0, 1.3, 400.0],
-            lightmap_transform: [1.0, 1.0, 0.0, 0.0],
-        }
-    }
-
-    /// Builds [`SkinnedDrawUniforms`] directly from joint matrices and a [`StandardMaterial`].
-    pub fn from_standard_material(joint_matrices: &[Mat4], material: &StandardMaterial) -> Self {
-        Self::new(joint_matrices, material.color)
-            .with_material(Material::from(*material))
-            .with_opacity(material.opacity)
-            .with_normal_scale(if material.normal_map.is_some() {
-                material.normal_scale
-            } else {
-                0.0
-            })
-            .with_uv_transform(material.uv_scale, material.uv_offset)
-            .with_clearcoat(material.clearcoat, material.clearcoat_roughness)
-            .with_transmission(material.transmission, material.ior, material.thickness)
-            .with_sheen(
-                material.sheen,
-                material.sheen_roughness,
-                material.sheen_color,
-            )
-            .with_ao_intensity(material.ao_intensity)
-            .with_alpha_cutoff_and_mip_scale(
-                material.alpha_cutoff,
-                material.effective_alpha_mip_scale(),
-            )
-            .with_volume_absorption(material.attenuation_coefficient())
-            .with_anisotropy(material.anisotropy, material.anisotropy_rotation)
-            .with_iridescence(
-                material.iridescence,
-                material.iridescence_ior,
-                material.iridescence_thickness(),
-            )
-            .with_translucency(material.translucency_through())
-            .with_wetness(material.wetness)
-    }
-
-    /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
-    #[inline]
-    #[must_use]
-    pub fn with_material(mut self, material: Material) -> Self {
-        self.color_metallic = [
-            material.color[0],
-            material.color[1],
-            material.color[2],
-            material.metallic.clamp(0.0, 1.0),
-        ];
-        self.material_params[0] = material.roughness.clamp(0.04, 1.0);
-        self.material_params[1] = material.rim.clamp(0.0, 2.0);
-        self.emissive_fog_shadow[0] = material.emissive.max(0.0);
-        self.with_wetness(material.wetness)
-    }
-
-    /// Sets surface wetness / puddle saturation (`0.0..=1.0`).
-    #[inline]
-    #[must_use]
-    pub fn with_wetness(mut self, wetness: f32) -> Self {
-        self.extra_params[3] = if wetness.is_finite() {
-            wetness.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self
-    }
-
-    /// Sets the metallic factor (`0.0..=1.0`).
-    #[inline]
-    #[must_use]
-    pub fn with_metallic(mut self, metallic: f32) -> Self {
-        self.color_metallic[3] = metallic.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Sets perceptual roughness (`0.04..=1.0`).
-    #[inline]
-    #[must_use]
-    pub fn with_roughness(mut self, roughness: f32) -> Self {
-        self.material_params[0] = roughness.clamp(0.04, 1.0);
-        self
-    }
-
-    /// Sets grazing-angle Fresnel rim strength (`0.0..=2.0`).
-    #[inline]
-    #[must_use]
-    pub fn with_rim(mut self, rim: f32) -> Self {
-        self.material_params[1] = rim.clamp(0.0, 2.0);
-        self
-    }
-
-    /// Sets surface opacity (`0.0..=1.0`).
-    #[inline]
-    #[must_use]
-    pub fn with_opacity(mut self, opacity: f32) -> Self {
-        self.material_params[2] = opacity.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Sets tangent-space normal-map scale (`0.0` disables perturbation).
-    #[inline]
-    #[must_use]
-    pub fn with_normal_scale(mut self, normal_scale: f32) -> Self {
-        self.material_params[3] = normal_scale;
-        self
-    }
-
-    /// Sets UV tiling `scale` and `offset`.
-    #[inline]
-    #[must_use]
-    pub fn with_uv_transform(mut self, scale: [f32; 2], offset: [f32; 2]) -> Self {
-        self.uv_transform = [scale[0], scale[1], offset[0], offset[1]];
-        self
-    }
-
-    /// Controls whether this skinned mesh receives PCF shadows from shadow-casting lights.
-    #[inline]
-    #[must_use]
-    pub fn with_receive_shadow(mut self, receive_shadow: bool) -> Self {
-        self.emissive_fog_shadow[2] = if receive_shadow { 1.0 } else { 0.0 };
-        self
-    }
-
-    /// Draws flat unlit at full base color.
-    #[inline]
-    #[must_use]
-    pub fn emissive(mut self) -> Self {
-        self.emissive_fog_shadow[0] = -1.0;
-        self
-    }
-
-    /// Adds self-illumination / glow boost (`>= 0.0`). Ignored if flat [`Self::emissive`].
-    #[inline]
-    #[must_use]
-    pub fn with_glow(mut self, glow: f32) -> Self {
-        if self.emissive_fog_shadow[0] >= 0.0 {
-            self.emissive_fog_shadow[0] = glow.max(0.0);
-        }
-        self
-    }
-
-    /// Excludes this skinned mesh from distance fog.
-    #[inline]
-    #[must_use]
-    pub fn unfogged(mut self) -> Self {
-        self.emissive_fog_shadow[1] = 0.0;
-        self
-    }
-
-    /// Configures a secondary dielectric lacquer clearcoat layer (`clearcoat` in `0.0..=1.0`,
-    /// `clearcoat_roughness` in `0.04..=1.0`, `F0 = 0.04`).
-    #[inline]
-    #[must_use]
-    pub fn with_clearcoat(mut self, clearcoat: f32, clearcoat_roughness: f32) -> Self {
-        self.physical_params[0] = clearcoat.clamp(0.0, 1.0);
-        self.physical_params[1] = clearcoat_roughness.clamp(0.04, 1.0);
-        self
-    }
-
-    /// Configures screen-space optical refractive transmission (`transmission` in `0.0..=1.0`,
-    /// `ior` in `1.0..=2.5`, and world refraction `thickness >= 0.0`). Ends any
-    /// [`Self::with_translucency`].
-    #[inline]
-    #[must_use]
-    pub fn with_transmission(mut self, transmission: f32, ior: f32, thickness: f32) -> Self {
-        self.clear_translucency();
-        self.physical_params[2] = transmission.clamp(0.0, 1.0);
-        self.physical_params[3] = ior.clamp(1.0, 2.5);
-        self.extra_params[2] = thickness.max(0.0);
-        self
-    }
-
-    /// Sets the dielectric index of refraction (`1.0..=2.5`).
-    #[inline]
-    #[must_use]
-    pub fn with_ior(mut self, ior: f32) -> Self {
-        self.physical_params[3] = ior.clamp(1.0, 2.5);
-        self
-    }
-
-    /// Sets the world-space refraction ray thickness (`>= 0.0`). Ends any
-    /// [`Self::with_translucency`].
-    #[inline]
-    #[must_use]
-    pub fn with_thickness(mut self, thickness: f32) -> Self {
-        self.clear_translucency();
-        self.extra_params[2] = thickness.max(0.0);
-        self
-    }
-
-    /// Configures Charlie / Estevez grazing cloth sheen (`sheen` in `0.0..=1.0`,
-    /// `sheen_roughness` in `0.04..=1.0`, and **linear** RGB `sheen_color`).
-    #[inline]
-    #[must_use]
-    pub fn with_sheen(mut self, sheen: f32, sheen_roughness: f32, linear_rgb: [f32; 3]) -> Self {
-        let s = sheen.clamp(0.0, 1.0);
-        self.sheen_params = [
-            linear_rgb[0].max(0.0) * s,
-            linear_rgb[1].max(0.0) * s,
-            linear_rgb[2].max(0.0) * s,
-            sheen_roughness.clamp(0.04, 1.0),
-        ];
-        self
-    }
-
-    /// Sets the red-channel ambient occlusion map blend strength (`0.0..=1.0`).
-    #[inline]
-    #[must_use]
-    pub fn with_ao_intensity(mut self, ao_intensity: f32) -> Self {
-        self.extra_params[0] = ao_intensity.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Sets the alpha-mask cutout threshold (`0.0` disables discard; `> 0.0` discards fragments
-    /// with `alpha < alpha_cutoff`).
-    #[inline]
-    #[must_use]
-    pub fn with_alpha_cutoff(mut self, alpha_cutoff: f32) -> Self {
-        self.extra_params[1] = alpha_cutoff.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Sets the alpha-mask cutout threshold (`0.0..=1.0`) paired with a screen-space mip-coverage
-    /// boost factor (`0.0..=2.0`; see [`relic_core::StandardMaterial::with_alpha_mip_scale`]).
-    #[inline]
-    #[must_use]
-    pub fn with_alpha_cutoff_and_mip_scale(mut self, cutoff: f32, mip_scale: f32) -> Self {
-        self.extra_params[1] = crate::mesh::instance_ext::pack_alpha_cutoff(cutoff, mip_scale);
-        self
-    }
-
-    /// Makes the transmissive volume absorb light with the Beer–Lambert coefficient
-    /// `absorption` per world unit and colour channel; zero keeps it clear. Ends any
-    /// [`Self::with_translucency`].
-    #[inline]
-    #[must_use]
-    pub fn with_volume_absorption(mut self, absorption: [f32; 3]) -> Self {
-        self.clear_translucency();
-        self.volume_iridescence[..3].copy_from_slice(&pack_absorption(absorption));
-        self
-    }
-
-    /// Makes the mesh a thin translucent surface that lets `through` of the diffuse light cross
-    /// it per **linear** RGB channel (see [`crate::InstanceData::with_translucency`], whose
-    /// caveats apply); all zero keeps it opaque.
-    #[inline]
-    #[must_use]
-    pub fn with_translucency(mut self, through: [f32; 3]) -> Self {
-        let through = pack_translucency(through);
-        if through.iter().any(|share| *share > 0.0) {
-            self.physical_params[2] = 0.0;
-            self.volume_iridescence[..3].copy_from_slice(&through);
-            self.extra_params[2] = TRANSLUCENT_THICKNESS;
-        }
-        self
-    }
-
-    /// Turns a translucent mesh back into a clear, zero-thickness volume, so the volume builders
-    /// never read translucency as absorption or a negative thickness.
-    #[inline]
-    fn clear_translucency(&mut self) {
-        if self.extra_params[2] < 0.0 {
-            self.extra_params[2] = 0.0;
-            self.volume_iridescence[..3].fill(0.0);
-        }
-    }
-
-    /// Stretches the specular highlight by `anisotropy` (`0.0..=1.0`) along the UV tangent
-    /// turned `rotation` radians counter-clockwise.
-    #[inline]
-    #[must_use]
-    pub fn with_anisotropy(mut self, anisotropy: f32, rotation: f32) -> Self {
-        self.aniso_film[..2].copy_from_slice(&pack_anisotropy(anisotropy, rotation));
-        self
-    }
-
-    /// Lays a thin film of strength `iridescence` (`0.0..=1.0`), index of refraction `ior`
-    /// (`1.0..=2.5`), and `thickness_nm` nanometres over the surface.
-    #[inline]
-    #[must_use]
-    pub fn with_iridescence(mut self, iridescence: f32, ior: f32, thickness_nm: f32) -> Self {
-        let [strength, ior, thickness_nm] = pack_iridescence(iridescence, ior, thickness_nm);
-        self.volume_iridescence[3] = strength;
-        self.aniso_film[2] = ior;
-        self.aniso_film[3] = thickness_nm;
-        self
-    }
-}
-
 /// One per-frame skinned mesh draw descriptor passed to [`SkinnedMeshPass::prepare`] or
 /// [`SkinnedMeshPass::prepare_lit`].
 #[derive(Clone, Debug)]
@@ -623,6 +274,7 @@ struct PreparedSkinDraw {
 pub struct SkinnedMeshPass {
     device: wgpu::Device,
     formats: TargetFormats,
+    multiview_mask: Option<std::num::NonZeroU32>,
     pipeline_layout: wgpu::PipelineLayout,
     shadow_pl: wgpu::PipelineLayout,
     octa_shadow_pl: wgpu::PipelineLayout,
@@ -661,6 +313,15 @@ impl SkinnedMeshPass {
     pub(crate) fn with_shared_resources(
         device: &wgpu::Device,
         formats: TargetFormats,
+        shared: Arc<SharedMeshResources>,
+    ) -> Self {
+        Self::with_shared_resources_multiview(device, formats, None, shared)
+    }
+
+    pub(crate) fn with_shared_resources_multiview(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
         shared: Arc<SharedMeshResources>,
     ) -> Self {
         let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -730,6 +391,7 @@ impl SkinnedMeshPass {
         Self {
             device: device.clone(),
             formats,
+            multiview_mask,
             pipeline_layout,
             shadow_pl,
             octa_shadow_pl,
@@ -778,12 +440,33 @@ impl SkinnedMeshPass {
         })]
     }
 
+    /// Reconfigures color/depth/MSAA target formats and optional `VK_KHR_multiview` mask in place,
+    /// invalidating cached render pipelines while keeping all uploaded skeletal meshes and joint
+    /// uniform pool buffers intact.
+    pub(crate) fn ensure_formats_with_multiview(
+        &mut self,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) {
+        if self.formats == formats && self.multiview_mask == multiview_mask {
+            return;
+        }
+        let multiview_changed = self.multiview_mask != multiview_mask;
+        self.formats = formats;
+        self.multiview_mask = multiview_mask;
+        if multiview_changed {
+            self.shader = OnceLock::new();
+        }
+        self.pipelines = std::array::from_fn(|_| OnceLock::new());
+    }
+
     fn pbr_shader(&self) -> &wgpu::ShaderModule {
         self.shader.get_or_init(|| {
+            let wgsl = shaders::build_skinned_wgsl_for(self.multiview_mask.is_some());
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("relic-skinned-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(shaders::build_skinned_wgsl().into()),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
                 })
         })
     }
@@ -822,7 +505,7 @@ impl SkinnedMeshPass {
                     },
                     depth_stencil: self.formats.depth_state(key.depth_write, compare),
                     multisample: self.formats.multisample(),
-                    multiview_mask: None,
+                    multiview_mask: self.multiview_mask,
                     cache: None,
                 })
         })
@@ -1202,12 +885,46 @@ impl SkinnedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         calls: &[SkinnedDrawCall<'_>],
     ) {
-        let _ = self.shared.update_lit_scene_bg(
+        self.prepare_lit_ibl_with_right(
+            device,
+            uploader,
+            camera,
+            None,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            calls,
+        );
+    }
+
+    /// Like [`Self::prepare_lit_ibl_with`], also uploading an optional secondary (right-eye)
+    /// [`Camera`] for single-pass stereoscopic (`VK_KHR_multiview`) rendering.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "low-level skinned preparation binds stereo cameras, lighting, shadow atlas, IBL environment, and transmission grab explicitly"
+    )]
+    pub(crate) fn prepare_lit_ibl_with_right(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        calls: &[SkinnedDrawCall<'_>],
+    ) {
+        let _ = self.shared.update_lit_scene_bg_with_right(
             device,
             uploader,
             &self.uniform_buf,
             &mut self.cached_lit_scene_bg,
             camera,
+            right_camera,
             scene_lighting,
             shadow_view,
             shadow_sampler,
@@ -1449,9 +1166,10 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
 
     use glam::{Quat, Vec3};
-    use relic_core::{PerspectiveCamera, Vertex};
+    use relic_core::{PerspectiveCamera, StandardMaterial, Vertex};
 
     use super::*;
+    use crate::mesh::instance_ext::TRANSLUCENT_THICKNESS;
     use crate::{
         DEFAULT_SHADOW_BIAS, GpuContext, GpuLight, GpuShadowSlot, InstanceData, InstancedMeshPass,
         OffscreenTarget, ShadowAtlas, ShadowPass, directional_shadow_matrix,
@@ -1844,5 +1562,56 @@ mod tests {
             right_px[2] > 220 && right_px[2] > right_px[1] + 80 && right_px[2] > right_px[0] + 120,
             "second pooled skinned draw must keep its blue color & morphed +X bent pose, got {right_px:?}"
         );
+    }
+
+    #[test]
+    fn skinned_multiview_wgsl_has_unique_locations_and_compiles() {
+        let mv = shaders::build_skinned_wgsl_for(true);
+        assert!(
+            mv.contains("@builtin(view_index) view_index: u32"),
+            "missing @builtin(view_index)"
+        );
+        assert!(
+            mv.contains("@location(7) @interpolate(flat) view_index: u32"),
+            "missing @location(7) view_index in VertOut"
+        );
+        assert!(mv.contains("u.view_proj_right"));
+        assert!(mv.contains("u.camera_pos_right.xyz"));
+        assert!(mv.contains("tonemap_agx"));
+
+        let vert_out = mv
+            .split("struct VertOut {")
+            .nth(1)
+            .and_then(|s| s.split("};").next())
+            .expect("VertOut block");
+        let mut seen = std::collections::HashSet::new();
+        for part in vert_out.split("@location(").skip(1) {
+            let loc: u32 = part
+                .split(')')
+                .next()
+                .expect("closed @location")
+                .parse()
+                .expect("integer @location");
+            assert!(
+                seen.insert(loc),
+                "duplicate @location({loc}) in SkinnedMeshPass VertOut:\n{vert_out}"
+            );
+        }
+
+        let Ok(gpu) = crate::GpuContext::headless_with(
+            crate::GpuContextOptions::new().with_multiview(true),
+        ) else {
+            return;
+        };
+        if crate::supports_multiview(&gpu.device) {
+            let shared = Arc::new(SharedMeshResources::new(&gpu.device));
+            let pass = SkinnedMeshPass::with_shared_resources_multiview(
+                &gpu.device,
+                TargetFormats::single_sample(),
+                std::num::NonZeroU32::new(0b11),
+                shared,
+            );
+            let _ = pass.pipeline(MeshPipelineKey::OPAQUE);
+        }
     }
 }

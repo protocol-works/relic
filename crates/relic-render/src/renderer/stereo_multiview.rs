@@ -192,9 +192,6 @@ impl Renderer {
         if scene.box_bevel.abs() > 1e-6 {
             return false;
         }
-        if scene.render_targets().next().is_some() {
-            return false;
-        }
         if scene.cube_cameras().next().is_some() {
             return false;
         }
@@ -251,7 +248,7 @@ impl Renderer {
         if scene
             .skinned_meshes()
             .iter()
-            .any(|m| scene.graph().world_visible(m.node))
+            .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
         {
             return false;
         }
@@ -298,6 +295,7 @@ impl Renderer {
         self.ensure_formats_with_multiview(device, target.formats, STEREO_MULTIVIEW_MASK);
         let active_size = target.active_extent();
         self.set_viewport_size(active_size[0], active_size[1]);
+        self.render_offscreen_views(device, queue, Some(encoder), scene, &center_cam);
 
         self.prepare_for_mode(
             device,

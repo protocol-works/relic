@@ -454,10 +454,10 @@ impl Renderer {
         }
         let frame = self.frame + 1;
         // Nested-scene render targets can share the frame's command encoder only when no later
-        // mid-frame submit (probes, mirrors, or water reflections) could sample them first.
+        // mid-frame submit (probes, mirrors, or planar water reflections) could sample them first.
         let targets_can_share = scene.cube_cameras().next().is_none()
             && scene.reflectors().is_empty()
-            && scene.waters().is_empty();
+            && !scene.waters().iter().any(|w| w.surface.planar_reflection);
         let target_encoder = if targets_can_share {
             frame_encoder
         } else {
@@ -614,7 +614,7 @@ impl Renderer {
                 .is_some_and(|s| s.matches(&camera, desc));
             if desc.refresh.is_due(since) || changed {
                 match &desc.scene {
-                    None => {
+                    None if self.multiview_mask.is_none() => {
                         slot.nested = None;
                         self.draw_view(
                             device,
@@ -629,7 +629,8 @@ impl Renderer {
                             |_, _| {},
                         );
                     }
-                    Some(other) => {
+                    other_opt => {
+                        let other = other_opt.as_deref().unwrap_or(scene);
                         let depth = self.offscreen.depth + 1;
                         let nested = slot.nested.get_or_insert_with(|| {
                             let mut renderer = Box::new(Self::new(device, formats));

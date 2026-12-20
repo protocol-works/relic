@@ -640,6 +640,18 @@ const SKINNED_TAIL_WGSL: &str = r#"
             let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
+    } else if u.fog_color.w < 0.5 {
+        let exposed = max(
+            shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
+            vec3<f32>(0.0),
+        );
+        let peak = max(exposed.r, max(exposed.g, exposed.b));
+        if peak > 0.85 {
+            let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) / 0.15));
+            shaded = exposed * (compressed / peak);
+        } else {
+            shaded = exposed;
+        }
     }
 
     var rgb = shaded;
@@ -654,10 +666,46 @@ const SKINNED_TAIL_WGSL: &str = r#"
 }
 "#;
 
+/// Transforms the monocular skinned-mesh WGSL module into its `VK_KHR_multiview` stereo variant.
+pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
+    let patched = src
+        .replacen(
+            "    @location(6) lightmap_uv: vec2<f32>,",
+            "    @location(6) lightmap_uv: vec2<f32>,\n    @location(7) @interpolate(flat) view_index: u32,",
+            1,
+        )
+        .replacen(
+            "fn vs_main(v: VertIn) -> VertOut",
+            "fn vs_main(v: VertIn, @builtin(view_index) view_index: u32) -> VertOut",
+            1,
+        )
+        .replacen(
+            "out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);",
+            "if (view_index == 0u) {\n        out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);\n    } else {\n        out.clip_pos = u.view_proj_right * vec4<f32>(world_pos, 1.0);\n    }\n    out.view_index = view_index;",
+            1,
+        );
+    if let Some(frag_idx) = patched.find("@fragment") {
+        let (head, tail) = patched.split_at(frag_idx);
+        let tail_patched = tail
+            .replace(
+                "u.camera_pos.xyz",
+                "select(u.camera_pos.xyz, u.camera_pos_right.xyz, in.view_index != 0u)",
+            )
+            .replacen(
+                "let refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);",
+                "let refr_vp = select(u.view_proj, u.view_proj_right, in.view_index != 0u);\n            let refr_clip = refr_vp * vec4<f32>(exit_pos, 1.0);",
+                1,
+            );
+        format!("{head}{tail_patched}")
+    } else {
+        patched
+    }
+}
+
 /// The lit skinned shader: its own vertex stage around the light loops and cluster lookup it
 /// shares with the instanced mesh shader.
-pub(super) fn build_skinned_wgsl() -> String {
-    format!(
+pub(super) fn build_skinned_wgsl_for(multiview: bool) -> String {
+    let base = format!(
         "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         SKINNED_HEAD_WGSL
             .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
@@ -668,5 +716,10 @@ pub(super) fn build_skinned_wgsl() -> String {
         SKINNED_TAIL_WGSL,
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl()
-    )
+    );
+    if multiview {
+        patch_skinned_wgsl_for_multiview(&base)
+    } else {
+        base
+    }
 }
