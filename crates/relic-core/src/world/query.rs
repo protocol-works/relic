@@ -10,6 +10,7 @@ use crate::cull::transform_aabb;
 use crate::geometry::{Geometry, MeshData};
 use crate::raycast::{Aabb, Collider, ColliderShape, Raycaster, raycast_aabb};
 use crate::scene::{NodeId, SceneGraph};
+use crate::skin::next_morph_generation;
 
 use super::{MeshEntry, Scene};
 
@@ -240,7 +241,7 @@ pub(super) fn apply_morph_weights_update(
             let raw = src.get(i).copied().unwrap_or(0.0);
             dst.push(if raw.is_finite() { raw + 0.0 } else { 0.0 });
         }
-        *generation = generation.wrapping_add(1);
+        *generation = next_morph_generation();
     }
 }
 
