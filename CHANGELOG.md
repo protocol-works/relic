@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scene drawn or warmed (`Renderer::warm_scene`) by the same renderer holds a different mesh under
   the same `NodeId`. The GPU culler now writes a batch's instances again when its instance buffer
   was replaced, and an opaque render bundle recorded with a batch that is gone is never replayed.
+- With GPU culling on (`compute`), an instanced or batched mesh that was drawn on the CPU path for
+  a while, as a translucent one is, gets its own color and placement back when it is opaque again.
+  It used to keep the instances written in between, or those of another scene's mesh.
 
 ### Performance — Mixed-Precision `f16` PBR BRDF, `subgroupOr` Scalarized Light Loop & `CoatedSurface` Profile
 

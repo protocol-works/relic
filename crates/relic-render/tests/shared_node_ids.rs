@@ -142,3 +142,25 @@ fn a_scene_after_a_cut_is_not_drawn_from_the_bundle_of_the_one_before() {
         }
     }
 }
+
+/// Two scenes with a box batch under one node share its instance buffer. The scene drawn without
+/// GPU culling writes its own instances into it, so the other's have to be composed again.
+#[test]
+fn a_batch_is_written_again_after_a_scene_drawn_without_gpu_culling() {
+    let Some(rig) = Rig::new() else { return };
+    let first = row_of(BoxGeometry::cube(0.8));
+    let second = row_of(BoxGeometry::cube(0.4));
+    let mut plain = rig.renderer(true);
+    let mut renderer = rig.renderer(true);
+    for frame in 0..8 {
+        let x = 0.04 * frame as f32;
+        if frame == 3 {
+            renderer.set_gpu_culling(false);
+            rig.draw(&mut renderer, &second, x);
+            renderer.set_gpu_culling(true);
+        }
+        let want = rig.draw(&mut plain, &first, x);
+        let got = rig.draw(&mut renderer, &first, x);
+        assert_same_picture(&format!("frame {frame}"), &got, &want);
+    }
+}

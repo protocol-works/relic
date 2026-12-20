@@ -120,6 +120,16 @@ pub(super) struct GpuBatchSyncState {
     pub(super) world_aabb: Option<Aabb>,
 }
 
+/// What the retained instance buffer of a batch holds before the culler writes to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedInstances {
+    /// Instances composed with this frame's geometry, world matrix and material.
+    Current,
+    /// Anything else. The CPU path writes the same buffer, for this batch or for one of another
+    /// scene, and the culler does not see it do so.
+    Outdated,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GpuSyncPlan {
     Nothing,
