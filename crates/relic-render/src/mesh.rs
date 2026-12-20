@@ -10,6 +10,7 @@
 //! draw call.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
@@ -687,6 +688,12 @@ pub struct InstancedMeshPass {
     retained: bool,
 }
 
+/// A buffer generation no pass has had before.
+fn next_buffer_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl InstancedMeshPass {
     /// Builds an instanced pass over `mesh` for `formats` with room for `capacity` instances.
     pub fn new(
@@ -754,7 +761,7 @@ impl InstancedMeshPass {
             default_scene_bg: OnceLock::new(),
             cached_lit_scene_bg: None,
             scene_bg_generation: 0,
-            buffer_generation: 1,
+            buffer_generation: next_buffer_generation(),
             use_lit_scene_bg: false,
             frame: LitFrameBindings::default(),
             capacity,
@@ -874,7 +881,7 @@ impl InstancedMeshPass {
                 usage: wgpu::BufferUsages::INDEX,
             });
             self.index_count = mesh.indices.len() as u32;
-            self.buffer_generation = self.buffer_generation.wrapping_add(1);
+            self.buffer_generation = next_buffer_generation();
         }
         let capacity = self.vertex_capacity;
         if lightmap_uv::sync(
@@ -884,7 +891,7 @@ impl InstancedMeshPass {
             mesh,
             capacity,
         ) {
-            self.buffer_generation = self.buffer_generation.wrapping_add(1);
+            self.buffer_generation = next_buffer_generation();
         }
     }
 
@@ -896,7 +903,7 @@ impl InstancedMeshPass {
         if self.lightmap_uv_buf.is_none() {
             let capacity = self.vertex_capacity;
             self.lightmap_uv_buf = Some(lightmap_uv::create_buffer(device, mesh, capacity));
-            self.buffer_generation = self.buffer_generation.wrapping_add(1);
+            self.buffer_generation = next_buffer_generation();
         }
     }
 
@@ -919,11 +926,12 @@ impl InstancedMeshPass {
             mapped_at_creation: false,
         });
         self.capacity = new_cap;
-        self.buffer_generation = self.buffer_generation.wrapping_add(1);
+        self.buffer_generation = next_buffer_generation();
     }
 
-    /// Monotonic generation incremented whenever any GPU vertex, index, instance, or lightmap UV
-    /// buffer owned by this pass is reallocated.
+    /// Generation renewed whenever any GPU vertex, index, instance, or lightmap UV buffer owned by
+    /// this pass is reallocated. No two passes share one, so a pass that takes the place of another
+    /// is told apart from it.
     #[inline]
     pub(crate) fn buffer_generation(&self) -> u64 {
         self.buffer_generation
