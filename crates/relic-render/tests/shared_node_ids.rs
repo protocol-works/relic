@@ -4,8 +4,8 @@
 
 use relic_core::glam::Vec3;
 use relic_core::{
-    AmbientLight, BoxGeometry, Camera, CylinderGeometry, Geometry, InstancedMesh, Scene,
-    SphereGeometry, StandardMaterial, Transform,
+    AmbientLight, BatchedMesh, BoxGeometry, Camera, CylinderGeometry, Geometry, InstancedMesh,
+    Scene, Skeleton, SkinnedMesh, SphereGeometry, StandardMaterial, Transform,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats, WarmBudget};
 
@@ -66,6 +66,37 @@ fn row_of(geometry: impl Into<Geometry>) -> Scene {
     scene
 }
 
+/// `count` rows of instances, as many batched meshes of two parts and as many skinned meshes, all
+/// of `geometry`.
+fn crowd_of(geometry: impl Into<Geometry>, count: usize) -> Scene {
+    let geometry = geometry.into();
+    let paint = StandardMaterial::dielectric_hex(0x4ea8de, 0.4);
+    let mesh = geometry.to_mesh_data();
+    let vertices = mesh.vertices.len();
+    let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xffffff, 0.8));
+    for i in 0..count {
+        let at = |x: f32| Transform::from_xyz(x, i as f32 * 0.4 - 1.8, -6.0);
+        scene.add_instanced_mesh(InstancedMesh::from_transforms(
+            geometry.clone(),
+            paint,
+            [at(-2.2), at(-1.1)],
+        ));
+        let mut batch = BatchedMesh::new(paint);
+        for x in [0.0, 1.1] {
+            let part = batch.add_geometry(geometry.clone());
+            batch.add_instance(part, at(x).local_matrix());
+        }
+        scene.add_batched_mesh(batch);
+        let skeleton = Skeleton::new(Vec::new(), Vec::new());
+        let (joints, weights) = (vec![[0; 4]; vertices], vec![[1.0, 0.0, 0.0, 0.0]; vertices]);
+        scene.add_skinned_mesh(
+            SkinnedMesh::new(mesh.clone(), joints, weights, skeleton, paint)
+                .with_transform(at(2.2)),
+        );
+    }
+    scene
+}
+
 fn assert_same_picture(label: &str, got: &[u8], want: &[u8]) {
     let wrong = got
         .as_chunks::<4>()
@@ -77,16 +108,17 @@ fn assert_same_picture(label: &str, got: &[u8], want: &[u8]) {
     assert_eq!(wrong, 0, "{label}: {wrong} pixels are wrong");
 }
 
-/// The scene warmed ahead of a cut takes the instance buffer of the batch on screen away. The
+/// A scene warmed while a batch is off screen for a frame takes its instance buffer away. The
 /// batch drawn next has a new, empty one, and its instances have to be written to it again.
 #[test]
-fn warming_another_scene_keeps_the_batch_on_screen() {
+fn a_batch_replaced_by_warming_is_written_again() {
     let Some(rig) = Rig::new() else { return };
     let on_screen = row_of(BoxGeometry::cube(0.8));
     let ahead = row_of(SphereGeometry::new(0.4, 12));
     for gpu_culling in [false, true] {
         let mut renderer = rig.renderer(gpu_culling);
         let before = rig.draw(&mut renderer, &on_screen, 0.0);
+        rig.draw(&mut renderer, &Scene::new(), 0.0);
         rig.warm(&mut renderer, &ahead);
         let after = rig.draw(&mut renderer, &on_screen, 0.0);
         assert_same_picture(&format!("GPU culling {gpu_culling}"), &after, &before);
@@ -107,6 +139,7 @@ fn a_batch_replaced_by_warming_is_not_drawn_from_the_old_render_bundle() {
             if frame == 3 {
                 let replays = warmed.stats().render_bundle_replays;
                 assert_eq!(replays, 1, "a recorded bundle is what this is about");
+                rig.draw(&mut warmed, &Scene::new(), 0.0);
                 rig.warm(&mut warmed, &ahead);
             }
             let x = 0.04 * frame as f32;
@@ -162,5 +195,39 @@ fn a_batch_is_written_again_after_a_scene_drawn_without_gpu_culling() {
         let want = rig.draw(&mut plain, &first, x);
         let got = rig.draw(&mut renderer, &first, x);
         assert_same_picture(&format!("frame {frame}"), &got, &want);
+    }
+}
+
+/// Warming is called once per frame, with a budget, until it reports that it is complete. A scene
+/// on screen with more meshes under the same nodes than the budget allows must not keep it from
+/// getting there, nor have its own meshes uploaded again every frame meanwhile.
+#[test]
+fn warming_ends_while_another_scene_is_on_screen() {
+    let Some(rig) = Rig::new() else { return };
+    let budget = WarmBudget::default();
+    let on_screen = crowd_of(BoxGeometry::cube(0.3), 10);
+    let ahead = crowd_of(SphereGeometry::new(0.2, 12), 10);
+    for gpu_culling in [false, true] {
+        let label = format!("GPU culling {gpu_culling}");
+        let mut renderer = rig.renderer(gpu_culling);
+        let mut before = Vec::new();
+        for _ in 0..3 {
+            before = rig.draw(&mut renderer, &on_screen, 0.0);
+        }
+        let complete = (0..8).any(|_| {
+            let progress = renderer.warm_scene(&rig.ctx.device, &rig.ctx.queue, &ahead, budget);
+            let picture = rig.draw(&mut renderer, &on_screen, 0.0);
+            assert_same_picture(&label, &picture, &before);
+            assert_eq!(renderer.stats().uploaded_instances, 0, "{label}: at rest");
+            progress.complete
+        });
+        assert!(complete, "{label}: still not warm after 8 frames");
+
+        let mut fresh = rig.renderer(gpu_culling);
+        for frame in 0..2 {
+            let want = rig.draw(&mut fresh, &ahead, 0.0);
+            let got = rig.draw(&mut renderer, &ahead, 0.0);
+            assert_same_picture(&format!("{label}, frame {frame} of the cut"), &got, &want);
+        }
     }
 }
