@@ -1550,17 +1550,17 @@ mod tests {
         let clip_id = mixer.add_clip(clip);
         mixer.play_once(clip_id);
 
+        let generation = |scene: &Scene| {
+            let skinned = scene.skinned_mesh(skinned_id).expect("skinned");
+            skinned.morph_generation
+        };
+        let at_rest = generation(&scene);
         mixer.update(0.5, &mut scene);
+        let halfway = generation(&scene);
         mixer.update(0.5, &mut scene);
 
         assert_eq!(scene.morph_weights(skinned_id), Some([1.0_f32].as_slice()));
-        assert_eq!(
-            scene
-                .skinned_mesh(skinned_id)
-                .expect("skinned")
-                .morph_generation,
-            2
-        );
+        assert!(at_rest < halfway && halfway < generation(&scene));
 
         // After bending 90 deg to +X (with +0.2 lengthened tip -> x reaches 1.2 along y ≈ 1.0):
         // 1. Unbent tip (0, 1.85) is now completely empty -> raycast misses!

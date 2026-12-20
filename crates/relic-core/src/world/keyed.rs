@@ -15,7 +15,7 @@ use crate::material::{
     AmbientLight, DirectionalLight, Fog, HemisphereLight, ShaderMaterial, StandardMaterial,
 };
 use crate::scene::{NodeId, Transform};
-use crate::skin::MorphTarget;
+use crate::skin::{MorphTarget, next_morph_generation};
 use crate::texture::TextureId;
 use crate::view::Key3d;
 
@@ -60,7 +60,7 @@ impl Scene {
     }
 
     /// Removes any renderable attachment currently bound to `id` in `O(1)` via `swap_remove`,
-    /// preserving the dense `node_attachments` index invariant and morph removal epoch.
+    /// preserving the dense `node_attachments` index invariant.
     pub(crate) fn detach_node_attachment(&mut self, id: NodeId) {
         let Some(att) = self.node_attachment(id) else {
             return;
@@ -69,14 +69,7 @@ impl Scene {
         match att {
             NodeAttachment::Mesh(i) => {
                 if i < self.meshes.len() {
-                    let removed = self.meshes.swap_remove(i);
-                    if !removed.morph_targets.is_empty() {
-                        self.removed_morph_epoch = self
-                            .removed_morph_epoch
-                            .max(removed.morph_generation)
-                            .wrapping_add(1)
-                            .max(1);
-                    }
+                    let _ = self.meshes.swap_remove(i);
                     if let Some(swapped) = self.meshes.get(i) {
                         self.set_node_attachment(swapped.node, Some(NodeAttachment::Mesh(i)));
                     }
@@ -197,15 +190,6 @@ impl Scene {
     /// render target, and cube camera from the scene while preserving registered
     /// [`crate::Texture2D`] slots and global lighting / environment settings.
     pub fn clear(&mut self) {
-        let max_morph = self
-            .meshes
-            .iter()
-            .filter(|m| !m.morph_targets.is_empty())
-            .map(|m| m.morph_generation)
-            .max();
-        if let Some(epoch) = max_morph {
-            self.removed_morph_epoch = self.removed_morph_epoch.max(epoch).wrapping_add(1).max(1);
-        }
         self.graph.clear();
         self.meshes.clear();
         self.instanced_meshes.clear();
@@ -518,7 +502,7 @@ impl Scene {
             entry.material = material;
             entry.shader = shader;
             if !geom_same && !entry.morph_targets.is_empty() {
-                entry.morph_generation = entry.morph_generation.wrapping_add(1);
+                entry.morph_generation = next_morph_generation();
             }
             return NodeMut { scene: self, id };
         }
@@ -1273,7 +1257,7 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Replaces the [`Geometry`] on an attached mesh (bumping `morph_generation` if morphed) or
+    /// Replaces the [`Geometry`] on an attached mesh (renewing `morph_generation` if morphed) or
     /// instanced mesh.
     #[inline]
     pub fn set_geometry(&mut self, geometry: impl Into<Geometry>) -> &mut Self {
@@ -1286,7 +1270,7 @@ impl NodeMut<'_> {
             let same = mesh.geometry == geometry;
             mesh.geometry = geometry;
             if !same && !mesh.morph_targets.is_empty() {
-                mesh.morph_generation = mesh.morph_generation.wrapping_add(1);
+                mesh.morph_generation = next_morph_generation();
             }
         }
         self
@@ -1307,7 +1291,7 @@ impl NodeMut<'_> {
                 Arc::ptr_eq(&mesh.morph_targets, &targets) || mesh.morph_targets == targets;
             if !targets_same {
                 mesh.morph_targets = targets;
-                mesh.morph_generation = mesh.morph_generation.wrapping_add(1);
+                mesh.morph_generation = next_morph_generation();
             }
         }
         let _ = self.scene.set_morph_weights(self.id, &weights);

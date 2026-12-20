@@ -13,7 +13,7 @@ use {
     super::{GeoBatch, GeoKey, MeshDraw, base_mesh, base_scale},
     crate::compute::cull::{
         EARLY_INDIRECT_OFFSET, GpuCullMode, GpuCullReadback, GpuCulledBatch, GpuInstanceCuller,
-        LATE_INDIRECT_OFFSET,
+        LATE_INDIRECT_OFFSET, RetainedInstances,
     },
     crate::mesh::InstancedMeshPass,
     glam::Mat4,
@@ -255,6 +255,11 @@ impl Renderer {
             geometry.local_aabb(),
             index_count,
             &retained_buf,
+            if retained_plan == Sync::Everything {
+                RetainedInstances::Outdated
+            } else {
+                RetainedInstances::Current
+            },
             frame,
         );
 

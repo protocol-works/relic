@@ -832,6 +832,68 @@ fn gpu_and_cpu_culling_match_across_msaa_composer_nonuniform_transforms_cutout_a
     assert!(pollster::block_on(err_scope.pop()).is_none());
 }
 
+/// A translucent batch is drawn on the CPU path, which writes its instances into the buffer the
+/// GPU culler composes into. Opaque again, with or without instances edited in between, the
+/// culler has to compose all of them again.
+#[cfg(feature = "compute")]
+#[test]
+fn a_batch_that_was_translucent_for_a_while_is_drawn_opaque_again() {
+    let Some(ctx) = gpu() else { return };
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&ctx.device, 160, 120, formats);
+    let opaque = StandardMaterial::dielectric_hex(0xffffff, 0.4);
+    let mut faded = StandardMaterial::dielectric_hex(0xff2020, 0.4);
+    faded.opacity = 0.5;
+    assert!(faded.is_transparent());
+    // More than one chunk of instances, so that an edit leaves some of them alone.
+    let place = |i: usize, z: f32| {
+        Transform::from_xyz((i % 8) as f32 * 0.8 - 2.8, (i / 8) as f32 * 0.8 - 1.6, z)
+    };
+    let count = 40;
+    assert!(count > relic_core::InstanceBvh::CHUNK);
+
+    for edited in [false, true] {
+        let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xffffff, 0.8));
+        let node = scene.add_instanced_mesh(InstancedMesh::from_transforms(
+            BoxGeometry::cube(0.6),
+            opaque,
+            (0..count).map(|i| place(i, -6.0)),
+        ));
+        let mut gpu_renderer = Renderer::new(&ctx.device, formats);
+        let mut cpu_renderer = Renderer::new(&ctx.device, formats);
+        cpu_renderer.set_gpu_culling(false);
+        let mut uploads = Vec::new();
+        for frame in 0..9 {
+            let mesh = scene.instanced_mesh_mut(node).expect("the batch");
+            mesh.material = if (3..5).contains(&frame) {
+                faded
+            } else {
+                opaque
+            };
+            if edited && frame == 4 {
+                mesh.set_transform_at(0, place(0, -5.5));
+            }
+            let eye = Vec3::X * (0.04 * frame as f32);
+            let camera =
+                Camera::perspective(eye, eye + Vec3::NEG_Z, Vec3::Y, 0.9, 4.0 / 3.0, 0.1, 50.0);
+            let [got, want] = [&mut gpu_renderer, &mut cpu_renderer].map(|renderer| {
+                renderer.render(&ctx.device, &ctx.queue, &scene, &camera, &target);
+                target
+                    .read_rgba(&ctx.device, &ctx.queue)
+                    .expect("readback target")
+            });
+            let label = format!("frame {frame}, edited while translucent: {edited}");
+            assert_pixel_equivalent(&label, &got, &want);
+            uploads.push(gpu_renderer.stats().uploaded_instances);
+        }
+        assert_eq!(
+            uploads[5], count as u32,
+            "every instance is composed again, once"
+        );
+        assert_eq!(uploads[6..], [0, 0, 0], "a batch at rest writes nothing");
+    }
+}
+
 #[cfg(feature = "compute")]
 #[test]
 fn fifty_thousand_instanced_scene_benchmarks_cpu_vs_gpu_hiz_culling() {
