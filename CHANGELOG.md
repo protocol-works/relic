@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Android Headsets & Mobile XR Performance in `relic-xr` (`openxr`)
+
+- `OpenXrBackend` runs on Android headsets (Meta Quest): it initializes the Android OpenXR loader with the JVM and activity registered in `ndk-context`, enables `XR_KHR_android_create_instance` where available, and holds last-tracked eye poses across brief tracking losses (`openxr_backend/poses.rs`).
+- Added `XrConfig::with_render_scale(f32)` (`0.25..=2.0` of the runtime's recommended eye resolution, default `1.0`) and `XrConfig::with_optional_features(wgpu::Features)` (default none, masked by what the adapter offers) for `SHADER_F16_FEATURES` / `HDR_COMPACT_FEATURES` / `SUBGROUP_FEATURES` / `MULTIVIEW_FEATURES`.
+- Added optional OpenXR extensions when supported by the runtime (`openxr_backend/{extensions,space_warp,visibility_mask}.rs`): `XR_EXT_performance_settings` (`XrPerformanceLevel`, `XrConfig::with_performance_level`, default `SustainedHigh`, `Boost` option), `XR_FB_display_refresh_rate` (`XrConfig::with_refresh_rate`, `OpenXrBackend::refresh_rate_hz`), `XR_FB_color_space` (`REC709` sRGB gamut), `XR_KHR_visibility_mask` (`VisibilityMaskMesh`, `OpenXrBackend::hidden_area_mask`), `XR_FB_composition_layer_settings` (`XrConfig::with_layer_sharpening`, single `QUALITY_SHARPENING` flag when SpaceWarp is inactive), and `XR_FB_space_warp` (`XrConfig::with_space_warp`, `SpaceWarpTarget`, `render_frame_with_space_warp`, `render_multiview_frame_with_space_warp`).
+- Switched `OpenXrBackend` to a single 2-layer `D2Array` stereo swapchain (`array_size = 2`, falling back to paired swapchains when eye extents differ) with `COLOR_ATTACHMENT`-only usage, `OpenXrBackend::is_array_swapchain`, `render_multiview_frame_with`, `end_empty_frame` (0-layer submission during background loading), `max_multiview_view_count` limit propagation, and a zero-patch Vulkan `SHADER_F16` unlock on mobile GPUs exposing `shaderFloat16` + `storageBuffer16BitAccess` without 16-bit uniform buffers (such as Adreno 740).
+- Fixed `XrSessionState::Ready` not counting as running: OpenXR leaves `READY` only once frames are submitted, so `XrSession::step_and_render` on a live runtime waited forever.
+
+### Performance & Rendering — Single-Pass Multiview, Mobile VR Shading Profiles, SpaceWarp Motion & Direct AgX (`relic-render`)
+
+- Added single-pass stereo `VK_KHR_multiview` rendering (`StereoMultiviewAttachments`, `MultiviewTarget`, `MULTIVIEW_FEATURES`, `GpuContextOptions::with_multiview`, `Renderer::can_encode_stereo_multiview`, `Renderer::encode_stereo_multiview_into`) across all 6 mesh shading profiles, skybox, atmosphere, and water, with automatic 2-pass fallback when unsupported or `samples > 1`.
+- Added dedicated `Unlit` (`mesh/unlit_wgsl.rs`) and `LeanTranslucent` (`mesh/lean_translucent_wgsl.rs`) mesh shading profiles so unlit/additive meshes skip PBR/light-cluster/shadow work and backlit translucent foliage avoids promotion to `FullPhysical`; added a uniform 5-bit unbound-texture skip mask to bypass dummy 1×1 texture fetches and cotangent-frame ALU when maps are absent.
+- Added `Renderer::set_hidden_area_masks` (`xr/hidden_mask.rs`, early-Z depth pre-fill for lens-occluded corners), `Renderer::encode_space_warp_motion_into` + `reset_space_warp_history` (`xr/space_warp.rs`, quarter-res `SpaceWarpMotionTarget` motion-vector + depth pass with far-plane sky motion), `ShadowQuality` (`Low` 4-tap PCF / `High` 9-tap PCSS), `ShadowAtlas::set_size` / `Renderer::set_shadow_atlas_size`, `Renderer::set_water_scene_capture`, `Renderer::set_direct_exposure`, cyclopean union-frustum stereo CPU preparation, 1× MSAA planar reflector targets, and in-shader AgX filmic tone mapping on the `Direct` (`hdr_output == false`) output path.
+
 ### Fixed
 
 - After a cut from one scene to another that one renderer draws, water starts from still instead of

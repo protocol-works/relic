@@ -47,7 +47,7 @@ use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
-use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass};
+use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, ShadowQuality};
 #[cfg(feature = "skinned")]
 use crate::skinned::{SkinnedDrawCall, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
@@ -206,6 +206,7 @@ enum SortedDraw {
 pub struct Renderer {
     device: wgpu::Device,
     formats: TargetFormats,
+    multiview_mask: Option<std::num::NonZeroU32>,
     formats_generation: u64,
     hdr_output: bool,
     frame: u64,
@@ -213,6 +214,9 @@ pub struct Renderer {
     lit_frame: lighting::LitFrameState,
     light_culling: bool,
     depth_prepass: bool,
+    shadow_quality: ShadowQuality,
+    direct_exposure: f32,
+    water_scene_capture: bool,
     box_capacity: usize,
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
@@ -306,6 +310,10 @@ pub struct Renderer {
     last_stereo_lighting_builds: u32,
     #[cfg(feature = "xr")]
     last_stereo_shadow_passes: u32,
+    #[cfg(feature = "xr")]
+    hidden_area_mask: crate::xr::HiddenAreaMaskState,
+    #[cfg(feature = "xr")]
+    space_warp: crate::xr::SpaceWarpMotionState,
     stats: RenderStats,
 }
 
@@ -335,6 +343,7 @@ impl Renderer {
         Self {
             device: device.clone(),
             formats,
+            multiview_mask: None,
             formats_generation: 0,
             hdr_output: false,
             frame: 0,
@@ -342,6 +351,9 @@ impl Renderer {
             lit_frame: lighting::LitFrameState::default(),
             light_culling: true,
             depth_prepass: true,
+            shadow_quality: ShadowQuality::High,
+            direct_exposure: 1.0,
+            water_scene_capture: true,
             box_capacity,
             sphere_capacity,
             ribbon_vertex_capacity,
@@ -438,6 +450,10 @@ impl Renderer {
             last_stereo_lighting_builds: 0,
             #[cfg(feature = "xr")]
             last_stereo_shadow_passes: 0,
+            #[cfg(feature = "xr")]
+            hidden_area_mask: crate::xr::HiddenAreaMaskState::default(),
+            #[cfg(feature = "xr")]
+            space_warp: crate::xr::SpaceWarpMotionState::default(),
             stats: RenderStats::default(),
         }
     }
@@ -537,24 +553,38 @@ impl Renderer {
     /// preserving format-independent caches (`ibl_cache`, `shadow_atlas`, `shadow_pass`,
     /// `transmission_grab`, `video_vat_cache`, `textures`, and mesh geometry buffers).
     fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
-        if self.formats == formats {
+        self.ensure_formats_with_multiview(device, formats, None);
+    }
+
+    /// Rebuilds internal render pipelines in place when `formats` or `multiview_mask` differs from
+    /// the currently active configuration.
+    pub(super) fn ensure_formats_with_multiview(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) {
+        if self.formats == formats && self.multiview_mask == multiview_mask {
             return;
         }
         self.formats = formats;
+        self.multiview_mask = multiview_mask;
         self.formats_generation = self.formats_generation.wrapping_add(1);
         self.opaque_bundle.invalidate();
         self.offscreen.release(&mut self.textures);
-        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources(
+        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources_multiview(
             Arc::clone(self.mesh_shared.resources()),
             formats,
+            multiview_mask,
         ));
         for batch in self.batches.values_mut() {
             batch.pass.set_shared(Arc::clone(&self.mesh_shared));
         }
         if let Some(skybox) = &mut self.skybox {
-            skybox.ensure_formats(device, formats);
+            skybox.ensure_formats_with_multiview(device, formats, multiview_mask);
         }
-        self.atmosphere.ensure_formats(device, formats);
+        self.atmosphere
+            .ensure_formats(device, formats, multiview_mask);
         #[cfg(feature = "skinned")]
         if self.skinned_pass.take().is_some() {
             self.skinned_meshes.clear();
@@ -647,6 +677,7 @@ impl Renderer {
     ) {
         let t_prepare = stats::FrameClock::start();
         let (is_stereo, is_secondary_eye) = eye_mode.flags();
+        let right_camera = eye_mode.right_camera();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
         if !is_secondary_eye {
@@ -688,7 +719,15 @@ impl Renderer {
         let eye = camera.eye;
         let forward = camera.forward();
         let view_depth = |p: Vec3| (p - eye).dot(forward);
-        let camera_frustum = Frustum::from_camera(camera);
+        let camera_frustum = match &eye_mode {
+            #[cfg(feature = "xr")]
+            PrepareEyeMode::StereoPrimary { center_camera, .. }
+            | PrepareEyeMode::StereoMultiview { center_camera, .. } => {
+                let cull_cam = stereo::stereo_union_cull_camera(camera, center_camera);
+                Frustum::from_camera(&cull_cam)
+            }
+            _ => Frustum::from_camera(camera),
+        };
 
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
@@ -1217,6 +1256,13 @@ impl Renderer {
             other => {
                 let shadow_cam = other.shadow_camera(camera);
                 let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
+                // Light clusters are binned against one camera's frustum; in single-pass stereo
+                // multiview, both eyes share the shader pass so skip clustering and shade directly.
+                let cluster_size = if right_camera.is_some() {
+                    None
+                } else {
+                    target_size
+                };
                 let (lighting, shadow_frustums, lit) = self.build_lighting_with_shadow_camera(
                     device,
                     queue,
@@ -1225,7 +1271,7 @@ impl Renderer {
                     camera,
                     shadow_cam,
                     fit,
-                    target_size,
+                    cluster_size,
                     std::mem::take(&mut scratch.lights),
                 );
                 self.populate_shadow_draws_and_cache(
@@ -1271,6 +1317,8 @@ impl Renderer {
             &mut self.staging_belt,
             BackdropView {
                 formats,
+                multiview_mask: self.multiview_mask,
+                right_camera,
                 hdr_output,
                 frame,
             },
@@ -1298,6 +1346,7 @@ impl Renderer {
             environment: ibl_env,
             grab: self.transmission_grab.as_ref(),
             textures: &self.textures,
+            right_camera,
             hdr_output,
             frame,
         };
@@ -1347,11 +1396,12 @@ impl Renderer {
                 let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
                 if !needs_bevel && probe_env.is_none() {
                     if !shared_scene_prepared {
-                        self.shared_lit_scene.prepare(
+                        self.shared_lit_scene.prepare_with_right(
                             device,
                             &mut uploader,
                             self.mesh_shared.resources(),
                             camera,
+                            right_camera,
                             &lighting,
                             shadow_view,
                             shadow_sampler,

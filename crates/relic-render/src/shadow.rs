@@ -38,6 +38,33 @@ pub const SHADOW_ATLAS_SIZE: u32 = 4096;
 /// Default receiver depth bias in `[0..1]` clip depth units.
 pub const DEFAULT_SHADOW_BIAS: f32 = 0.002;
 
+/// Shadow-map receiver filtering tier for [`crate::Renderer`].
+///
+/// Controls the per-fragment PCF kernel and PCSS contact-hardening blocker search in the lit
+/// fragment shaders without recompiling pipelines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShadowQuality {
+    /// Full 9-tap IGN-rotated Poisson-disk PCF plus optional 8-tap PCSS blocker search (default).
+    #[default]
+    High,
+    /// Fast 4-tap IGN-rotated Poisson-disk PCF with PCSS blocker search disabled (mobile / VR).
+    Medium,
+    /// Single hardware bilinear comparison tap (`textureSampleCompareLevel`) with PCSS disabled.
+    Low,
+}
+
+impl ShadowQuality {
+    /// Sentinel value packed into `shadow_pcss_radii` when a lower shadow tier overrides PCSS.
+    #[inline]
+    pub(crate) const fn encode_pcss_radius(self, pcss_uv_radius: f32) -> f32 {
+        match self {
+            Self::High => pcss_uv_radius,
+            Self::Medium => -1.0,
+            Self::Low => -2.0,
+        }
+    }
+}
+
 /// GPU uniform record describing one shadow-map tile in the [`ShadowAtlas`] (80 bytes,
 /// 16-byte aligned).
 #[repr(C)]
@@ -410,6 +437,20 @@ impl ShadowAtlas {
                 "relic-shadow-atlas",
                 self.size,
             ));
+            self.atlas_generation = self.atlas_generation.wrapping_add(1);
+        }
+    }
+
+    /// Updates the square pixel dimension of the shadow atlas (clamped to `2..=max_dim`, rounded
+    /// up to an even pixel count), dropping any existing resident atlas texture so it reallocates
+    /// lazily at the new size on the next shadowed frame.
+    pub fn set_size(&mut self, device: &wgpu::Device, size: u32) {
+        let max_dim = device.limits().max_texture_dimension_2d.max(2);
+        let clamped = size.clamp(2, max_dim);
+        let even_size = (clamped + (clamped & 1)).min(max_dim);
+        if self.size != even_size {
+            self.size = even_size;
+            self.atlas = None;
             self.atlas_generation = self.atlas_generation.wrapping_add(1);
         }
     }

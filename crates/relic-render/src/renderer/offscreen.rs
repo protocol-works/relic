@@ -493,12 +493,16 @@ impl Renderer {
             self.viewport,
             self.hdr_output,
             self.light_culling,
+            self.depth_prepass,
             self.transmission_last_used_frame,
         );
         std::mem::swap(&mut self.transmission_grab, grab);
         self.hdr_output |= linear;
         // Clusters are binned for one camera; the views shade every light instead.
         self.light_culling = false;
+        // Skip the separate depth pre-pass in offscreen reflection/probe views to avoid
+        // storing and reloading multisampled depth on TBDR GPUs.
+        self.depth_prepass = false;
         self.offscreen.pass = Some(pass);
         self.textures.hide_target(hide_target);
 
@@ -526,6 +530,7 @@ impl Renderer {
             self.viewport,
             self.hdr_output,
             self.light_culling,
+            self.depth_prepass,
             self.transmission_last_used_frame,
         ) = saved;
     }

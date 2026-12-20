@@ -848,7 +848,8 @@ pub(super) fn build_full_physical_f16_fragment_wgsl(
 ) -> String {
     let cluster_init = light_cluster_uniform_init_wgsl(subgroups);
     format!(
-        "{LEAN_SHARED_LTC_ENV_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{FULL_PHYSICAL_EXT_F16_WGSL}\n{}\n{}{FULL_PHYSICAL_MID_F16_WGSL}{}{tail}\n{LIGHT_CLUSTER_WGSL}\n{}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHTMAP_WGSL}{helpers}{detail_helpers}",
+        "{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{FULL_PHYSICAL_EXT_F16_WGSL}\n{}\n{}{FULL_PHYSICAL_MID_F16_WGSL}{}{tail}\n{LIGHT_CLUSTER_WGSL}\n{}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHTMAP_WGSL}{helpers}{detail_helpers}",
+        crate::post::TONEMAP_AGX_WGSL,
         FULL_PHYSICAL_HEAD_F16_WGSL
             .replace("/*MATERIAL_SAMPLES*/", samples)
             .replace("/*CLUSTER_MASK*/", cluster_init)

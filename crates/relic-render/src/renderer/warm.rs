@@ -14,7 +14,8 @@ use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId}
 use super::atmosphere::{AtmosphereIblBaker, AtmosphereSkyPass, AtmosphereState};
 use super::geo_key::{GeoKey, base_mesh};
 use super::pipeline_key::{
-    is_coated_surface_material, is_lean_standard_material, is_solid_opaque, mesh_pipeline_key,
+    is_coated_surface_material, is_lean_standard_material, is_lean_translucent_material,
+    is_solid_opaque, is_unlit_material, mesh_pipeline_key,
 };
 use super::{GeoBatch, Renderer};
 use crate::mesh::{
@@ -706,12 +707,16 @@ impl Renderer {
             || material.roughness_map.is_some()
             || material.emissive_map.is_some()
             || material.ao_map.is_some();
-        let profile = if is_lean_standard_material(material) {
+        let profile = if is_unlit_material(material) {
+            MeshShadingProfile::Unlit
+        } else if is_lean_standard_material(material) {
             if !any_map && !key.alpha_to_coverage && !material.is_alpha_masked() {
                 MeshShadingProfile::LeanUntextured
             } else {
                 MeshShadingProfile::LeanTextured
             }
+        } else if is_lean_translucent_material(material) {
+            MeshShadingProfile::LeanTranslucent
         } else if is_coated_surface_material(material) {
             MeshShadingProfile::CoatedSurface
         } else {

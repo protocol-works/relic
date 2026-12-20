@@ -1,6 +1,7 @@
 //! Analytical Rayleigh + Mie procedural sky dome pass and cached GPU PMREM/IBL cubemap baker for
 //! [`relic_core::AtmosphereConfig`].
 
+use std::num::NonZeroU32;
 use std::sync::OnceLock;
 
 #[cfg(feature = "atmosphere")]
@@ -54,6 +55,8 @@ impl ActiveBackdrop {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct AtmosphereUniforms {
     inv_view_proj: [[f32; 4]; 4],
+    /// Right-eye inverse view-projection matrix used when multiview is active.
+    inv_view_proj_right: [[f32; 4]; 4],
     /// `[sun_dir.x, sun_dir.y, sun_dir.z, sun_intensity]`.
     sun_dir_intensity: [f32; 4],
     /// `[turbidity, rayleigh, mie_coefficient, mie_directional_g]`.
@@ -68,6 +71,7 @@ struct AtmosphereUniforms {
 impl AtmosphereUniforms {
     fn from_config(
         inv_view_proj: Mat4,
+        inv_view_proj_right: Mat4,
         config: &AtmosphereConfig,
         sun_dir: Vec3,
         hdr_output: bool,
@@ -77,6 +81,7 @@ impl AtmosphereUniforms {
         let sun = sun_dir.normalize_or(Vec3::Y);
         Self {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            inv_view_proj_right: inv_view_proj_right.to_cols_array_2d(),
             sun_dir_intensity: [sun.x, sun.y, sun.z, cfg.sun_intensity],
             scatter_params: [
                 cfg.turbidity,
@@ -99,6 +104,7 @@ impl AtmosphereUniforms {
 #[derive(Debug)]
 pub(super) struct AtmosphereSkyPass {
     formats: TargetFormats,
+    multiview_mask: Option<NonZeroU32>,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -106,10 +112,39 @@ pub(super) struct AtmosphereSkyPass {
 
 #[cfg(feature = "atmosphere")]
 impl AtmosphereSkyPass {
-    fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> Self {
+        let shader_src = format!(
+            "{}\n{}",
+            crate::post::TONEMAP_AGX_WGSL,
+            if multiview_mask.is_some() {
+                ATMOSPHERE_WGSL
+                    .replace(
+                        "struct SkyOut {\n    @builtin(position) position: vec4<f32>,\n    @location(0) ndc: vec2<f32>,\n};",
+                        "struct SkyOut {\n    @builtin(position) position: vec4<f32>,\n    @location(0) ndc: vec2<f32>,\n    @location(1) @interpolate(flat) view_index: u32,\n};",
+                    )
+                    .replace(
+                        "fn vs_sky_dome(@builtin(vertex_index) vi: u32) -> SkyOut {",
+                        "fn vs_sky_dome(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> SkyOut {",
+                    )
+                    .replace(
+                        "    out.ndc = ndc;\n    return out;",
+                        "    out.ndc = ndc;\n    out.view_index = view_index;\n    return out;",
+                    )
+                    .replace(
+                        "    let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
+                        "    var inv_vp = u.inv_view_proj;\n    if (in.view_index != 0u) {\n        inv_vp = u.inv_view_proj_right;\n    }\n    let near_h = inv_vp * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = inv_vp * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
+                    )
+            } else {
+                ATMOSPHERE_WGSL.to_owned()
+            }
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-atmosphere-sky-shader"),
-            source: wgpu::ShaderSource::Wgsl(ATMOSPHERE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-atmosphere-sky-bgl"),
@@ -142,7 +177,7 @@ impl AtmosphereSkyPass {
             },
             depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
             multisample: formats.multisample(),
-            multiview_mask: None,
+            multiview_mask,
             cache: None,
         });
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -160,15 +195,21 @@ impl AtmosphereSkyPass {
         });
         Self {
             formats,
+            multiview_mask,
             pipeline,
             uniform_buf,
             bind_group,
         }
     }
 
-    fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
-        if self.formats != formats {
-            *self = Self::new(device, formats);
+    fn ensure_formats(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) {
+        if self.formats != formats || self.multiview_mask != multiview_mask {
+            *self = Self::new(device, formats, multiview_mask);
         }
     }
 
@@ -176,12 +217,17 @@ impl AtmosphereSkyPass {
         &self,
         uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         config: &AtmosphereConfig,
         sun_dir: Vec3,
         hdr_output: bool,
     ) {
         let inv_vp = camera.unclipped_view_proj().inverse();
-        let u = AtmosphereUniforms::from_config(inv_vp, config, sun_dir, hdr_output, 1.0);
+        let inv_vp_right = right_camera
+            .map(|c| c.unclipped_view_proj().inverse())
+            .unwrap_or(inv_vp);
+        let u =
+            AtmosphereUniforms::from_config(inv_vp, inv_vp_right, config, sun_dir, hdr_output, 1.0);
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
 
@@ -206,9 +252,10 @@ pub(super) struct AtmosphereIblBaker {
 #[cfg(feature = "atmosphere")]
 impl AtmosphereIblBaker {
     fn new(device: &wgpu::Device, ibl_cache: &IblCache) -> Self {
+        let equirect_src = format!("{}\n{}", crate::post::TONEMAP_AGX_WGSL, ATMOSPHERE_WGSL);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-atmosphere-equirect-shader"),
-            source: wgpu::ShaderSource::Wgsl(ATMOSPHERE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(equirect_src.into()),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-atmosphere-equirect-bgl"),
@@ -312,18 +359,25 @@ pub(super) struct AtmosphereState {}
 
 #[cfg(feature = "atmosphere")]
 impl AtmosphereState {
-    pub(super) fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
+    pub(super) fn ensure_formats(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) {
         if let Some(sky) = &mut self.sky_pass {
-            sky.ensure_formats(device, formats);
+            sky.ensure_formats(device, formats, multiview_mask);
         }
     }
 
     pub(super) fn is_sky_warm(&self, formats: TargetFormats) -> bool {
-        self.sky_pass.as_ref().is_some_and(|p| p.formats == formats)
+        self.sky_pass
+            .as_ref()
+            .is_some_and(|p| p.formats == formats && p.multiview_mask.is_none())
     }
 
     pub(super) fn build_sky(device: &wgpu::Device, formats: TargetFormats) -> AtmosphereSkyPass {
-        AtmosphereSkyPass::new(device, formats)
+        AtmosphereSkyPass::new(device, formats, None)
     }
 
     pub(super) fn install_sky(&mut self, pass: AtmosphereSkyPass) {
@@ -345,21 +399,27 @@ impl AtmosphereState {
         self.ibl_baker = Some(baker);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "atmosphere sky preparation takes explicit GPU context, uploader, formats, multiview mask, stereo cameras, config, and lighting"
+    )]
     pub(super) fn prepare_sky_with(
         &mut self,
         device: &wgpu::Device,
         uploader: &mut crate::upload::BufferUploader<'_>,
         formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         config: &AtmosphereConfig,
         sun_dir: Vec3,
         hdr_output: bool,
     ) {
         let pass = self
             .sky_pass
-            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats));
-        pass.ensure_formats(device, formats);
-        pass.prepare_with(uploader, camera, config, sun_dir, hdr_output);
+            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats, multiview_mask));
+        pass.ensure_formats(device, formats, multiview_mask);
+        pass.prepare_with(uploader, camera, right_camera, config, sun_dir, hdr_output);
     }
 
     pub(super) fn draw_sky(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -394,7 +454,14 @@ impl AtmosphereState {
             .get_or_insert_with(|| AtmosphereIblBaker::new(device, ibl_cache));
 
         let quantized_sun = AtmosphereConfig::quantized_sun_vector(sun_dir);
-        let u = AtmosphereUniforms::from_config(Mat4::IDENTITY, config, quantized_sun, true, 2.0);
+        let u = AtmosphereUniforms::from_config(
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            config,
+            quantized_sun,
+            true,
+            2.0,
+        );
         queue.write_buffer(&baker.uniform_buf, 0, bytemuck::bytes_of(&u));
 
         let slot_idx = if self.cached_ibls.len() < MAX_CACHED_ATMOSPHERE_IBLS {
@@ -468,7 +535,13 @@ impl AtmosphereState {
 
 #[cfg(not(feature = "atmosphere"))]
 impl AtmosphereState {
-    pub(super) fn ensure_formats(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
+    pub(super) fn ensure_formats(
+        &mut self,
+        _device: &wgpu::Device,
+        _formats: TargetFormats,
+        _multiview_mask: Option<NonZeroU32>,
+    ) {
+    }
 
     pub(super) fn evict_stale(&mut self, _frame: u64, _max_idle_frames: u64) {}
 
@@ -478,8 +551,10 @@ impl AtmosphereState {
     }
 }
 
-pub(super) struct BackdropView {
+pub(super) struct BackdropView<'a> {
     pub(super) formats: TargetFormats,
+    pub(super) multiview_mask: Option<NonZeroU32>,
+    pub(super) right_camera: Option<&'a Camera>,
     pub(super) hdr_output: bool,
     pub(super) frame: u64,
 }
@@ -493,7 +568,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
     queue: &wgpu::Queue,
     mut encoder: Option<&mut wgpu::CommandEncoder>,
     belt: &mut wgpu::util::StagingBelt,
-    view: BackdropView,
+    view: BackdropView<'_>,
     scene: &Scene,
     camera: &Camera,
     ibl_cache: &'a mut OnceLock<IblCache>,
@@ -502,6 +577,8 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
 ) -> (Option<&'a IblEnvironment>, ActiveBackdrop) {
     let BackdropView {
         formats,
+        multiview_mask,
+        right_camera,
         hdr_output,
         frame,
     } = view;
@@ -532,13 +609,15 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
             ),
         };
         let backdrop = if cfg.render_skybox {
-            let pass = skybox.get_or_insert_with(|| SkyboxPass::new(device, formats));
-            pass.ensure_formats(device, formats);
+            let pass = skybox
+                .get_or_insert_with(|| SkyboxPass::new_with_multiview(device, formats, multiview_mask));
+            pass.ensure_formats_with_multiview(device, formats, multiview_mask);
             let mut uploader = crate::upload::BufferUploader::new(belt, encoder, queue);
-            pass.prepare_with(
+            pass.prepare_with_right(
                 device,
                 &mut uploader,
                 camera,
+                right_camera,
                 env,
                 SkyboxParams::new()
                     .with_rotation_yaw(cfg.rotation_yaw)
@@ -555,7 +634,9 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
                     device,
                     &mut uploader,
                     formats,
+                    multiview_mask,
                     camera,
+                    right_camera,
                     atmo,
                     scene.directional_light.direction,
                     hdr_output,
@@ -586,7 +667,9 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
                     device,
                     &mut uploader,
                     formats,
+                    multiview_mask,
                     camera,
+                    right_camera,
                     atmo,
                     sun_dir,
                     hdr_output,
@@ -629,6 +712,7 @@ const SUN_STEEPNESS: f32 = 1.5;
 
 struct AtmosphereUniforms {
     inv_view_proj: mat4x4<f32>,
+    inv_view_proj_right: mat4x4<f32>,
     sun_dir_intensity: vec4<f32>,
     scatter_params: vec4<f32>,
     ground_exposure: vec4<f32>,
@@ -773,7 +857,7 @@ fn fs_sky_dome(in: SkyOut) -> @location(0) vec4<f32> {
     let world_dir = normalize(far_p - near_p);
 
     let hdr = eval_atmosphere_sky(world_dir);
-    let ldr = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+    let ldr = tonemap_agx(max(hdr, vec3<f32>(0.0)));
     let out_rgb = select(ldr, hdr, u.mode.x >= 0.5);
     return vec4<f32>(out_rgb, 1.0);
 }
@@ -800,7 +884,7 @@ mod tests {
 
     #[test]
     fn atmosphere_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 192);
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>() % 16, 0);
     }
 

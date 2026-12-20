@@ -47,12 +47,12 @@ pub mod mock;
 pub mod openxr_backend;
 
 pub use config::{
-    DEFAULT_HEADLESS_EYE_EXTENT, XrActionProfile, XrActions, XrBlendMode, XrConfig, XrError,
-    XrFrame, XrReferenceSpace, XrSessionState,
+    DEFAULT_HEADLESS_EYE_EXTENT, VisibilityMaskMesh, XrActionProfile, XrActions, XrBlendMode,
+    XrConfig, XrError, XrFrame, XrPerformanceLevel, XrReferenceSpace, XrSessionState,
 };
 pub use mock::HeadlessXrBackend;
 #[cfg(feature = "openxr")]
-pub use openxr_backend::OpenXrBackend;
+pub use openxr_backend::{OpenXrBackend, SpaceWarpTarget};
 pub use relic_core::{
     DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, XrButtons, XrControllerState, XrEye,
     XrFov, XrHand, XrPose, XrStereoViews, XrView,
@@ -330,7 +330,57 @@ mod tests {
         assert!((cfg.ipd_meters - 0.068).abs() < 1.0e-6);
         assert!((cfg.fov_asymmetry - 0.16).abs() < 1.0e-6);
 
+        assert_eq!(
+            cfg.clone().with_render_scale(0.5).scaled_extent(1680, 4096),
+            840
+        );
+        assert_eq!(
+            cfg.clone().with_render_scale(2.0).scaled_extent(1680, 2048),
+            2048
+        );
+        assert_eq!(
+            cfg.clone().with_render_scale(f32::NAN).scaled_extent(0, 0),
+            1
+        );
+        assert_eq!(cfg.performance_level, XrPerformanceLevel::SustainedHigh);
+        assert_eq!(
+            cfg.clone()
+                .with_performance_level(XrPerformanceLevel::Boost)
+                .performance_level,
+            XrPerformanceLevel::Boost
+        );
+        assert_eq!(cfg.refresh_rate_hz, None);
+        assert_eq!(
+            cfg.clone().with_refresh_rate(Some(90.0)).refresh_rate_hz,
+            Some(90.0)
+        );
+        assert_eq!(cfg.clone().with_refresh_rate(Some(0.0)).refresh_rate_hz, None);
+        assert_eq!(
+            cfg.clone().with_refresh_rate(Some(-72.0)).refresh_rate_hz,
+            None
+        );
+        assert_eq!(
+            cfg.clone().with_refresh_rate(Some(f32::NAN)).refresh_rate_hz,
+            None
+        );
+        assert!(!cfg.space_warp);
+        assert!(cfg.clone().with_space_warp(true).space_warp);
+        assert!(!cfg.layer_sharpening);
+        assert!(cfg.clone().with_layer_sharpening(true).layer_sharpening);
+        assert!(!VisibilityMaskMesh::default().is_non_empty());
+        assert!(
+            VisibilityMaskMesh {
+                vertices: vec![[-1.0, -1.0], [1.0, -1.0], [0.0, 1.0]],
+                indices: vec![0, 1, 2],
+            }
+            .is_non_empty()
+        );
+        assert!(cfg.optional_features.is_empty());
+
+        // A begun session must submit frames to leave `Ready`.
+        assert!(XrSessionState::Ready.is_running());
         assert!(!XrSessionState::Idle.is_running());
+        assert!(!XrSessionState::Stopping.is_running());
         assert!(XrSessionState::Synchronized.is_running());
         assert!(XrSessionState::Visible.is_running());
         assert!(XrSessionState::Focused.is_running());

@@ -243,6 +243,7 @@ fn fs_irradiance(in: FsOut) -> @location(0) vec4<f32> {
 pub(super) const SKYBOX_WGSL: &str = r#"
 struct SkyboxUniforms {
     inv_view_proj: mat4x4<f32>,
+    inv_view_proj_right: mat4x4<f32>,
     params: vec4<f32>,
     rotation: vec4<f32>,
 };
@@ -291,7 +292,7 @@ fn fs_skybox(in: SkyOut) -> @location(0) vec4<f32> {
         vec3<f32>(0.0),
     ) * intensity;
 
-    let ldr = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+    let ldr = tonemap_agx(max(hdr, vec3<f32>(0.0)));
     let out_rgb = select(ldr, hdr, u.params.z >= 0.5);
     return vec4<f32>(out_rgb, 1.0);
 }

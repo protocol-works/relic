@@ -236,7 +236,8 @@ impl GpuLight {
     }
 }
 
-/// Packs per-slot PCSS UV radii into 4 `vec4<f32>` uniform lanes (`0.0` for non-finite/negative).
+/// Packs per-slot PCSS UV radii (or negative [`crate::ShadowQuality`] fast-PCF sentinels `-1.0` /
+/// `-2.0`) into 4 `vec4<f32>` uniform lanes (`0.0` for non-finite values).
 #[inline]
 pub(crate) fn pack_shadow_pcss_radii(
     radii: &[f32; MAX_SHADOW_MAPS],
@@ -244,7 +245,13 @@ pub(crate) fn pack_shadow_pcss_radii(
     std::array::from_fn(|g| {
         std::array::from_fn(|k| {
             let r = radii[g * 4 + k];
-            if r.is_finite() { r.max(0.0) } else { 0.0 }
+            if !r.is_finite() {
+                0.0
+            } else if r <= -0.5 {
+                r
+            } else {
+                r.max(0.0)
+            }
         })
     })
 }

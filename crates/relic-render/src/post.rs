@@ -79,6 +79,7 @@ pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
 };
+pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
 pub use froxel::{

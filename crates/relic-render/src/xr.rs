@@ -6,12 +6,20 @@
 //! [`wgpu::Limits::downlevel_defaults()`], with `#![forbid(unsafe_code)]`.
 
 mod composite;
+mod hidden_mask;
+mod multiview;
+mod space_warp;
 
 use crate::context::{DEPTH_FORMAT, RenderError, TargetFormats};
 use crate::post::{EffectComposer, PostProcessConfig};
 use crate::target::OffscreenTarget;
 
 pub use self::composite::{StereoCompositePass, StereoDisplayMode};
+pub(crate) use self::hidden_mask::HiddenAreaMaskState;
+pub(crate) use self::multiview::STEREO_MULTIVIEW_MASK;
+pub use self::multiview::{MultiviewTarget, StereoMultiviewAttachments};
+pub use self::space_warp::SpaceWarpMotionTarget;
+pub(crate) use self::space_warp::{SpaceWarpMotionState, begin_space_warp_pass};
 
 /// Destination attachments for one eye of a stereoscopic frame.
 #[derive(Clone, Copy, Debug)]

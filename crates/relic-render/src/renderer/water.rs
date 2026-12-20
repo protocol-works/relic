@@ -130,6 +130,7 @@ pub(super) struct WaterFrame<'a> {
     pub(super) environment: Option<&'a IblEnvironment>,
     pub(super) grab: Option<&'a TransmissionGrabChain>,
     pub(super) textures: &'a TextureCache,
+    pub(super) right_camera: Option<&'a Camera>,
     pub(super) hdr_output: bool,
     pub(super) frame: u64,
 }
@@ -304,8 +305,11 @@ impl WaterState {
                 views.sim_ripples = sim.current_view().clone();
                 inputs.ripples_sim = true;
             }
-            let uniforms =
+            let mut uniforms =
                 WaterUniforms::new(entry, scene.world_matrix(*node), scene, camera, inputs);
+            if let Some(right_cam) = frame.right_camera {
+                uniforms = uniforms.with_right_eye(right_cam);
+            }
             let slot = self.surfaces.entry(*node).or_insert_with(|| SurfaceSlot {
                 gpu: pass.create_surface(device),
                 last_used: frame.frame,
@@ -537,9 +541,13 @@ impl Renderer {
         if !water
             .pass
             .as_ref()
-            .is_some_and(|pass| pass.draws_into(formats))
+            .is_some_and(|pass| pass.draws_into(formats, self.multiview_mask))
         {
-            water.pass = Some(WaterPass::new(device, formats));
+            water.pass = Some(WaterPass::new_with_multiview(
+                device,
+                formats,
+                self.multiview_mask,
+            ));
         }
         if water.ripples.is_none() {
             water.ripples = Some(self.textures.upload(
@@ -549,7 +557,7 @@ impl Renderer {
                 &relic_core::ripple_normal_map(RIPPLE_MAP_SIZE),
             ));
         }
-        if capture && main_view {
+        if capture && main_view && self.water_scene_capture {
             let width = (self.viewport[0].round() as u32).max(1);
             let height = (self.viewport[1].round() as u32).max(1);
             let samples = formats.samples.max(1);

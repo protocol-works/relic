@@ -44,6 +44,14 @@ pub(super) enum PrepareEyeMode<'a> {
         shared_lighting: &'a crate::mesh::SceneLighting,
         shared_lit: &'a crate::irradiance_volume::LitFrameBindings,
     },
+    /// Single-pass stereo multiview (`VK_KHR_multiview`): fits shadows to `center_camera`, culls
+    /// with the union stereo frustum, and uploads both left (`camera`) and `right_camera` matrices
+    /// into shared uniforms so one render pass outputs both eyes simultaneously.
+    #[cfg(feature = "xr")]
+    StereoMultiview {
+        center_camera: &'a Camera,
+        right_camera: &'a Camera,
+    },
     #[cfg(not(feature = "xr"))]
     #[expect(
         dead_code,
@@ -58,7 +66,7 @@ impl<'a> PrepareEyeMode<'a> {
         match self {
             Self::Monocular => (false, false),
             #[cfg(feature = "xr")]
-            Self::StereoPrimary { .. } => (true, false),
+            Self::StereoPrimary { .. } | Self::StereoMultiview { .. } => (true, false),
             #[cfg(feature = "xr")]
             Self::StereoSecondary { .. } => (true, true),
             #[cfg(not(feature = "xr"))]
@@ -73,8 +81,18 @@ impl<'a> PrepareEyeMode<'a> {
     {
         match self {
             #[cfg(feature = "xr")]
-            Self::StereoPrimary { center_camera, .. } => center_camera,
+            Self::StereoPrimary { center_camera, .. }
+            | Self::StereoMultiview { center_camera, .. } => center_camera,
             _ => view_camera,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn right_camera(&self) -> Option<&'a Camera> {
+        match self {
+            #[cfg(feature = "xr")]
+            Self::StereoMultiview { right_camera, .. } => Some(right_camera),
+            _ => None,
         }
     }
 }

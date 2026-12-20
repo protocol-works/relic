@@ -7,7 +7,7 @@ use relic_core::{
     DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Ray, XrControllerState, XrHand, XrPose,
     XrStereoViews,
 };
-use relic_render::{DEFAULT_COLOR_FORMAT, RenderError};
+use relic_render::{DEFAULT_COLOR_FORMAT, RenderError, wgpu};
 
 /// Default per-eye swapchain resolution (`1440 × 1584`) used by [`crate::HeadlessXrBackend`] when
 /// no physical headset dictates a recommended view extent.
@@ -91,13 +91,48 @@ pub enum XrActionProfile {
     SimpleOnly,
 }
 
+/// Triangle mesh describing the hidden (lens-occluded) periphery of one stereo eye in tangent
+/// space (`[tan_x, tan_y]` at `z = -1`), queried from `XR_KHR_visibility_mask`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisibilityMaskMesh {
+    /// 2D tangent-space vertex positions (`[x, y]`).
+    pub vertices: Vec<[f32; 2]>,
+    /// Triangle-list vertex indices into [`Self::vertices`].
+    pub indices: Vec<u32>,
+}
+
+impl VisibilityMaskMesh {
+    /// Returns `true` when the mask contains at least one triangle.
+    #[inline]
+    pub fn is_non_empty(&self) -> bool {
+        !self.vertices.is_empty() && self.indices.len() >= 3
+    }
+}
+
+/// CPU/GPU clock performance hint requested from the XR runtime via `XR_EXT_performance_settings`
+/// when supported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrPerformanceLevel {
+    /// Leave CPU and GPU clock selection entirely to the runtime.
+    RuntimeDefault,
+    /// Prioritize battery and thermal savings (`XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT`).
+    PowerSavings,
+    /// Low, stable scene complexity (`XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT`).
+    SustainedLow,
+    /// Thermally sustainable high performance (`XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT`).
+    #[default]
+    SustainedHigh,
+    /// Maximum clock boost above the thermally sustainable range (`XR_PERF_SETTINGS_LEVEL_BOOST_EXT`).
+    Boost,
+}
+
 /// Lifecycle state machine of an XR session (mirroring OpenXR `XrSessionState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum XrSessionState {
     /// Session created; waiting for runtime readiness.
     #[default]
     Idle,
-    /// Runtime is ready for `xrBeginSession`.
+    /// The session has begun; the runtime leaves this state only once the frame loop submits.
     Ready,
     /// Session is synchronized with the compositor; frame loop ticks with `should_render = false`.
     Synchronized,
@@ -113,9 +148,15 @@ pub enum XrSessionState {
 
 impl XrSessionState {
     /// Whether the session's frame loop (`xrWaitFrame` / `xrBeginFrame` / `xrEndFrame`) is active.
+    ///
+    /// Includes [`Self::Ready`]: OpenXR moves a begun session on to `SYNCHRONIZED` only after the
+    /// application submits frames, so a loop that waits for `SYNCHRONIZED` first never starts.
     #[inline]
     pub const fn is_running(self) -> bool {
-        matches!(self, Self::Synchronized | Self::Visible | Self::Focused)
+        matches!(
+            self,
+            Self::Ready | Self::Synchronized | Self::Visible | Self::Focused
+        )
     }
 
     /// Whether the session has reached a terminal [`Self::Exiting`] state.
@@ -145,6 +186,22 @@ pub struct XrConfig {
     pub near: f32,
     /// Far clip distance in meters (`> near`).
     pub far: f32,
+    /// Fraction of the runtime's recommended eye resolution to render at, on each axis.
+    pub render_scale: f32,
+    /// CPU/GPU performance level hint requested via `XR_EXT_performance_settings` when supported.
+    pub performance_level: XrPerformanceLevel,
+    /// Preferred headset display refresh rate in Hz requested via `XR_FB_display_refresh_rate`
+    /// when supported (`None` leaves the runtime's default refresh rate unchanged).
+    pub refresh_rate_hz: Option<f32>,
+    /// Whether to allocate `XR_FB_space_warp` (Application SpaceWarp) motion-vector and depth
+    /// swapchains when the runtime supports it (`false` by default).
+    pub space_warp: bool,
+    /// Whether to request hardware compositor quality sharpening via
+    /// `XR_FB_composition_layer_settings` when supported and SpaceWarp is inactive (`false` by
+    /// default).
+    pub layer_sharpening: bool,
+    /// Optional [`wgpu::Features`] to enable where the adapter has them (none by default).
+    pub optional_features: wgpu::Features,
     /// Fallback per-eye pixel extent `[width, height]` used by [`crate::HeadlessXrBackend`].
     pub fallback_eye_extent: [u32; 2],
     /// Simulated interpupillary distance in meters used by [`crate::HeadlessXrBackend`].
@@ -173,6 +230,12 @@ impl XrConfig {
             samples: 1,
             near: DEFAULT_XR_NEAR,
             far: DEFAULT_XR_FAR,
+            render_scale: 1.0,
+            performance_level: XrPerformanceLevel::SustainedHigh,
+            refresh_rate_hz: None,
+            space_warp: false,
+            layer_sharpening: false,
+            optional_features: wgpu::Features::empty(),
             fallback_eye_extent: DEFAULT_HEADLESS_EYE_EXTENT,
             ipd_meters: DEFAULT_XR_IPD_METERS,
             fov_asymmetry: 0.12,
@@ -243,6 +306,74 @@ impl XrConfig {
         self.near = n;
         self.far = f;
         self
+    }
+
+    /// Renders each eye at `scale` (`0.25..=2.0`) of the runtime's recommended resolution, for GPUs
+    /// that cannot fill it. The runtime resamples the result.
+    #[inline]
+    #[must_use]
+    pub const fn with_render_scale(mut self, scale: f32) -> Self {
+        self.render_scale = if scale.is_finite() {
+            scale.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Sets the CPU/GPU [`XrPerformanceLevel`] hint requested via `XR_EXT_performance_settings`
+    /// when the runtime supports it.
+    #[inline]
+    #[must_use]
+    pub const fn with_performance_level(mut self, level: XrPerformanceLevel) -> Self {
+        self.performance_level = level;
+        self
+    }
+
+    /// Requests a preferred display refresh rate in Hz (for example `Some(72.0)`, `Some(80.0)`, or
+    /// `Some(90.0)`) via `XR_FB_display_refresh_rate` when supported. Non-finite or non-positive
+    /// values clear the request back to `None` (runtime default).
+    #[inline]
+    #[must_use]
+    pub fn with_refresh_rate(mut self, hz: Option<f32>) -> Self {
+        self.refresh_rate_hz = hz.filter(|v| v.is_finite() && *v > 0.0);
+        self
+    }
+
+    /// Enables or disables `XR_FB_space_warp` (Application SpaceWarp) motion-vector and depth
+    /// swapchain allocation when supported by the runtime (`false` by default).
+    #[inline]
+    #[must_use]
+    pub const fn with_space_warp(mut self, enabled: bool) -> Self {
+        self.space_warp = enabled;
+        self
+    }
+
+    /// Enables or disables hardware compositor super-sampling and quality sharpening via
+    /// `XR_FB_composition_layer_settings` (`NORMAL_SUPER_SAMPLING | QUALITY_SHARPENING`) when
+    /// supported by the runtime (`true` by default).
+    #[inline]
+    #[must_use]
+    pub const fn with_layer_sharpening(mut self, enabled: bool) -> Self {
+        self.layer_sharpening = enabled;
+        self
+    }
+
+    /// Asks for optional [`wgpu::Features`] (for example [`relic_render::SHADER_F16_FEATURES`]).
+    /// The request is masked by what the adapter offers, so it never makes session creation fail.
+    #[inline]
+    #[must_use]
+    pub const fn with_optional_features(mut self, features: wgpu::Features) -> Self {
+        self.optional_features = features;
+        self
+    }
+
+    /// Eye resolution for a runtime that recommends `recommended` pixels on one axis and accepts
+    /// at most `max`.
+    #[cfg(any(feature = "openxr", test))]
+    pub(crate) fn scaled_extent(&self, recommended: u32, max: u32) -> u32 {
+        let scaled = (f64::from(recommended) * f64::from(self.render_scale)).round() as u32;
+        scaled.clamp(1, max.max(1))
     }
 
     /// Sets the per-eye resolution `[width, height]` used by [`crate::HeadlessXrBackend`].

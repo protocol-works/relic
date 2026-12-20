@@ -114,6 +114,7 @@ impl Renderer {
             lights: lights_buf,
             shadow_atlas_size: self.shadow_atlas.size() as f32,
             hdr_output: self.hdr_output,
+            direct_exposure: self.direct_exposure,
             #[cfg(feature = "foliage-wind")]
             wind: scene.wind,
             #[cfg(feature = "foliage-wind")]
@@ -398,7 +399,8 @@ impl Renderer {
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));
             for (slot, a) in assignments[..count].iter().enumerate() {
-                lighting.shadow_light_radii[slot] = a.pcss_uv_radius;
+                lighting.shadow_light_radii[slot] =
+                    self.shadow_quality.encode_pcss_radius(a.pcss_uv_radius);
                 if let Some((pos, far)) = a.octa_point {
                     self.shadow_is_octa[slot] = true;
                     lighting.shadows[slot] = self

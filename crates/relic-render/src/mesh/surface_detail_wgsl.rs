@@ -7,30 +7,29 @@
 
 /// The material reads of the base shader: every map at the interpolated UV, in uniform control
 /// flow before any `discard` or per-instance branch.
-pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sample all 6 material textures and compute screen-space derivatives
+pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sample bound material textures and compute screen-space derivatives
     // unconditionally in uniform control flow BEFORE any discard or per-instance branch.
-    // `u.irr_fog.y` is the mip bias of material textures: negative while TAA upscales a frame
-    // rendered below the output size, so they keep the sharpness of the output resolution. The
-    // branch is on a uniform, so both arms stay in uniform control flow; without a bias the
-    // plain `textureSample` runs, which is measurably cheaper than a zero bias on some GPUs.
-    var albedo_sample: vec4<f32>;
-    var normal_sample: vec4<f32>;
-    var roughness_sample: vec4<f32>;
-    var emissive_sample: vec4<f32>;
-    var ao_sample: vec4<f32>;
+    // `lightmap_params.z` bits `1..=5` encode which of `[albedo, normal, roughness, emissive, ao]`
+    // are unbound 1×1 fallbacks (uniform across the draw call), skipping wasted texture fetches.
+    let mat_skip = u32(lightmap_params.z + 0.5);
+    var albedo_sample = vec4<f32>(1.0);
+    var normal_sample = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    var roughness_sample = vec4<f32>(1.0);
+    var emissive_sample = vec4<f32>(1.0);
+    var ao_sample = vec4<f32>(1.0);
     let lod_bias = u.irr_fog.y;
     if (lod_bias == 0.0) {
-        albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-        normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-        roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-        emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-        ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = textureSample(normal_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 16u) == 0u) { emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = textureSample(ao_tex, mat_sampler, in.uv); }
     } else {
-        albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias);
-        normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias);
-        roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias);
-        emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias);
-        ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 16u) == 0u) { emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias); }
     }
     let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
@@ -45,8 +44,11 @@ pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sampl
 pub(crate) const BASE_ALBEDO_WGSL: &str =
     "    var albedo = in.color_metallic.rgb * albedo_sample.rgb;";
 
-/// The base shading normal.
-pub(crate) const BASE_NORMAL_WGSL: &str = "        let mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);";
+/// The base shading normal (skips cotangent-frame construction when no normal map is bound).
+pub(crate) const BASE_NORMAL_WGSL: &str = r#"        var mapped_n = geom_n;
+        if ((mat_skip & 4u) == 0u) {
+            mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
+        }"#;
 
 /// The surface-detail reads: derivatives and the lightmap first, in uniform control flow; then
 /// the parallax march, which only uses explicit-gradient reads; then every map at the shifted

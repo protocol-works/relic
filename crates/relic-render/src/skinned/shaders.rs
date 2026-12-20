@@ -52,6 +52,8 @@ struct Uniforms {
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
     gobos: array<SpotGoboSlot, 8>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -635,7 +637,8 @@ const SKINNED_TAIL_WGSL: &str = r#"
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
-            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+            let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
     }
 
@@ -655,7 +658,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
 /// shares with the instanced mesh shader.
 pub(super) fn build_skinned_wgsl() -> String {
     format!(
-        "{}{}{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
+        "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         SKINNED_HEAD_WGSL
             .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
             .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
@@ -663,6 +666,7 @@ pub(super) fn build_skinned_wgsl() -> String {
         SKINNED_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),
         SKINNED_TAIL_WGSL,
+        crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl()
     )
 }

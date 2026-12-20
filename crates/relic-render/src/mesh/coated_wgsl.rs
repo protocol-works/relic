@@ -132,6 +132,8 @@ struct Uniforms {
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
     gobos: array<SpotGoboSlot, 8>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -837,7 +839,8 @@ const COATED_FRAGMENT_TAIL_WGSL: &str = r#"
         if (u.fog_color.w >= 0.5) {
             shaded = hdr;
         } else {
-            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+            let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
     }
 
@@ -932,7 +935,8 @@ pub(crate) fn build_coated_surface_mesh_wgsl_with(
             )
         };
     format!(
-        "{enables}{header}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{cutout_helpers}{detail_helpers}\n{}{}{frag_mid}{}{COATED_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{cutout_helpers}{detail_helpers}\n{}{}{frag_mid}{}{COATED_FRAGMENT_TAIL_WGSL}",
+        crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head
             .replace("/*MATERIAL_SAMPLES*/", samples)

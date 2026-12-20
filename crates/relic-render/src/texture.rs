@@ -707,12 +707,13 @@ impl LightmapParams {
         Self { buffer }
     }
 
-    /// The uniform of a bind group with no lightmap: its mesh may read the scene's irradiance
-    /// volume instead.
-    fn unbound(device: &wgpu::Device) -> Self {
+    /// The uniform of a bind group with no lightmap and a 5-bit material-map skip mask
+    /// (`bit 0 = albedo, 1 = normal, 2 = roughness, 3 = emissive, 4 = ao`).
+    fn unbound_with_skip_mask(device: &wgpu::Device, skip_mask: u32) -> Self {
+        let z = ((skip_mask & 0x1f) << 1) as f32;
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-no-lightmap-params"),
-            contents: bytemuck::cast_slice(&[0.0_f32; 4]),
+            contents: bytemuck::cast_slice(&[0.0_f32, 0.0, z, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         Self { buffer }
@@ -736,11 +737,23 @@ impl LightmapParams {
     /// Sets how the lightmap is read between its texels. [`LightmapFilter::Bicubic`] assumes
     /// the bound sampler filters linearly.
     pub fn set_filter(&self, queue: &wgpu::Queue, filter: LightmapFilter) {
+        self.set_filter_and_skip_mask(queue, filter, 0);
+    }
+
+    /// Sets both the lightmap filter (bit 0) and the 5-bit unbound-material-map skip mask
+    /// (`bits 1..=5`: albedo, normal, roughness, emissive, ao) in `lightmap_params.z`.
+    pub(crate) fn set_filter_and_skip_mask(
+        &self,
+        queue: &wgpu::Queue,
+        filter: LightmapFilter,
+        skip_mask: u32,
+    ) {
         let bicubic = match filter {
-            LightmapFilter::Texture => 0.0_f32,
-            LightmapFilter::Bicubic => 1.0,
+            LightmapFilter::Texture => 0_u32,
+            LightmapFilter::Bicubic => 1_u32,
         };
-        queue.write_buffer(&self.buffer, 8, bytemuck::bytes_of(&bicubic));
+        let packed = (bicubic | ((skip_mask & 0x1f) << 1)) as f32;
+        queue.write_buffer(&self.buffer, 8, bytemuck::bytes_of(&packed));
     }
 
     fn contents(intensity: f32) -> [f32; 4] {
@@ -830,7 +843,7 @@ pub struct DefaultTextures {
     /// Pre-built `@group(1)` bind group binding every default fallback map and no lightmap.
     pub default_bind_group: wgpu::BindGroup,
     /// Lightmap uniform of every bind group without a lightmap (presence flag `0.0`).
-    no_lightmap: LightmapParams,
+    no_lightmap_masks: [LightmapParams; 32],
     uploaded: AtomicBool,
 }
 
@@ -883,7 +896,8 @@ impl DefaultTextures {
             device,
             GpuTextureDesc::linear(1, 1).with_label("relic-default-white-linear"),
         );
-        let no_lightmap = LightmapParams::unbound(device);
+        let no_lightmap_masks: [LightmapParams; 32] =
+            std::array::from_fn(|m| LightmapParams::unbound_with_skip_mask(device, m as u32));
         let default_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-default-material-bg"),
             layout: &layout,
@@ -918,7 +932,7 @@ impl DefaultTextures {
                 },
                 wgpu::BindGroupEntry {
                     binding: LIGHTMAP_PARAMS_BINDING,
-                    resource: no_lightmap.buffer.as_entire_binding(),
+                    resource: no_lightmap_masks[0x1f].buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: LIGHTMAP_SAMPLER_BINDING,
@@ -936,7 +950,7 @@ impl DefaultTextures {
             flat_normal,
             white_linear,
             default_bind_group,
-            no_lightmap,
+            no_lightmap_masks,
             uploaded: AtomicBool::new(false),
         }
     }
@@ -1017,7 +1031,12 @@ impl DefaultTextures {
         lightmap: Option<LightmapBinding<'_>>,
     ) -> wgpu::BindGroup {
         let [albedo, normal, roughness, emissive, ao] = maps;
-        let lightmap_params = lightmap.map_or(&self.no_lightmap, |l| l.params);
+        let skip_mask = (usize::from(albedo.is_none()))
+            | (usize::from(normal.is_none()) << 1)
+            | (usize::from(roughness.is_none()) << 2)
+            | (usize::from(emissive.is_none()) << 3)
+            | (usize::from(ao.is_none()) << 4);
+        let lightmap_params = lightmap.map_or(&self.no_lightmap_masks[skip_mask], |l| l.params);
         let lightmap_view = lightmap.map_or_else(|| self.white_linear.view(), |l| l.view);
         let lightmap_sampler = lightmap.map_or_else(|| self.white_linear.sampler(), |l| l.sampler);
         let direction_view = lightmap

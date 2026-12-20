@@ -66,6 +66,8 @@ struct Uniforms {
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
     gobos: array<SpotGoboSlot, 8>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -990,7 +992,8 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
-            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+            let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
     }
 
@@ -1078,7 +1081,7 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
     }
     let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
     format!(
-        "{}{}{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
+        "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
         MESH_FRAGMENT_HEAD_WGSL
             .replace("/*MATERIAL_SAMPLES*/", samples)
             .replace("/*CLUSTER_MASK*/", cluster_init)
@@ -1096,6 +1099,7 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
             false,
         ),
         MESH_FRAGMENT_TAIL_WGSL,
+        crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl()
     )
 }

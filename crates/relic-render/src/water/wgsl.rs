@@ -35,6 +35,9 @@ struct Uniforms {
     env: vec4<f32>,
     // rgb = colour reflected where there is neither a planar reflection nor an environment.
     background: vec4<f32>,
+    // Right-eye view-projection and eye position for single-pass stereo multiview.
+    view_proj_right: mat4x4<f32>,
+    camera_right: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -313,7 +316,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         var lit_uw = window_lit * (1.0 - fresnel_uw) + tir_lit * fresnel_uw;
         if u.fog_hdr.w < 0.5 {
-            lit_uw = lit_uw / (vec3<f32>(1.0) + lit_uw * 0.22);
+            lit_uw = tonemap_agx(max(lit_uw, vec3<f32>(0.0)));
         }
         var rgb = lit_uw + window_seen * (1.0 - fresnel_uw) + tir_seen * fresnel_uw;
 
@@ -323,7 +326,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let eye_tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-eye_path * 2.2));
         var uw_scatter = u.deep_shore.rgb * body_light;
         if u.fog_hdr.w < 0.5 {
-            uw_scatter = uw_scatter / (vec3<f32>(1.0) + uw_scatter * 0.22);
+            uw_scatter = tonemap_agx(max(uw_scatter, vec3<f32>(0.0)));
         }
         rgb = mix(uw_scatter, rgb * eye_tint, eye_clear);
         return vec4<f32>(rgb, 1.0);
@@ -422,7 +425,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     // scene already has.
     var lit = lit_reflection * fresnel + glitter + scattered * (1.0 - fresnel);
     if u.fog_hdr.w < 0.5 {
-        lit = lit / (vec3<f32>(1.0) + lit * 0.22);
+        lit = tonemap_agx(max(lit, vec3<f32>(0.0)));
     }
     var rgb = lit + seen_reflection * fresnel + seen_through * (1.0 - fresnel);
 

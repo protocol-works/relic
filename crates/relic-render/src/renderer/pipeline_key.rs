@@ -58,6 +58,35 @@ pub(super) fn line_blend(mode: BlendMode) -> LineBlend {
     }
 }
 
+/// Whether `material` draws flat unlit (`emissive < 0.0`) without surface detail, shadow-catcher
+/// compositing, or refractive transmission, qualifying for [`MeshShadingProfile::Unlit`].
+#[inline]
+pub(super) fn is_unlit_material(material: &StandardMaterial) -> bool {
+    material.emissive < 0.0
+        && !material.has_surface_detail()
+        && !material.shadow_catcher
+        && material.transmission <= 0.0
+}
+
+/// Whether `material` uses standard metallic-roughness PBR plus thin-surface translucency
+/// without other extended physical lobes (`clearcoat`, `sheen`, `transmission`, custom `ior`,
+/// `anisotropy`, `iridescence`, `wetness`, `glints`, `shadow_catcher`, or `surface_detail`),
+/// qualifying for [`MeshShadingProfile::LeanTranslucent`].
+#[inline]
+pub(super) fn is_lean_translucent_material(material: &StandardMaterial) -> bool {
+    !material.has_surface_detail()
+        && !material.shadow_catcher
+        && (material.is_translucent() || material.translucency > 0.0)
+        && material.clearcoat <= 0.0
+        && material.transmission <= 0.0
+        && material.ior.to_bits() == 1.5_f32.to_bits()
+        && material.sheen <= 0.0
+        && material.anisotropy <= 0.0
+        && material.iridescence <= 0.0
+        && material.wetness <= 0.0
+        && material.glint_strength <= 0.0
+}
+
 /// Whether `material` uses pure standard metallic-roughness PBR shading without extended physical
 /// lobes, shadow-catcher compositing, or `@group(2)` surface detail.
 #[inline]
@@ -97,7 +126,9 @@ pub(super) fn mesh_shading_profile(
     pipeline: MeshPipelineKey,
     tex: MatTexKey,
 ) -> MeshShadingProfile {
-    if is_lean_standard_material(material) {
+    if is_unlit_material(material) {
+        MeshShadingProfile::Unlit
+    } else if is_lean_standard_material(material) {
         if tex == NO_TEXTURES
             && material.normal_map.is_none()
             && !pipeline.alpha_to_coverage
@@ -107,6 +138,8 @@ pub(super) fn mesh_shading_profile(
         } else {
             MeshShadingProfile::LeanTextured
         }
+    } else if is_lean_translucent_material(material) {
+        MeshShadingProfile::LeanTranslucent
     } else if is_coated_surface_material(material) {
         MeshShadingProfile::CoatedSurface
     } else {
@@ -115,24 +148,25 @@ pub(super) fn mesh_shading_profile(
 }
 
 /// Compact sort bucket identifying the exact [`wgpu::RenderPipeline`] permutation used for
-/// `(key, profile)` at `samples`, ordering lean untextured draws first, then lean textured draws,
-/// then coated-surface draws, then full physical / transmission / translucency / anisotropy /
-/// iridescence variants.
+/// `(key, profile)` at `samples`, ordering unlit draws first, then lean untextured, lean textured,
+/// lean translucent, coated-surface, and full physical variants.
 #[inline]
 pub(super) const fn pipeline_bucket(
     key: MeshPipelineKey,
     profile: MeshShadingProfile,
     samples: u32,
-) -> u8 {
+) -> u16 {
     let prof = match profile {
-        MeshShadingProfile::LeanUntextured => 0_u8,
-        MeshShadingProfile::LeanTextured => 1_u8,
-        MeshShadingProfile::CoatedSurface => 2_u8,
-        MeshShadingProfile::FullPhysical => 3_u8,
+        MeshShadingProfile::Unlit => 0_u16,
+        MeshShadingProfile::LeanUntextured => 1_u16,
+        MeshShadingProfile::LeanTextured => 2_u16,
+        MeshShadingProfile::LeanTranslucent => 3_u16,
+        MeshShadingProfile::CoatedSurface => 4_u16,
+        MeshShadingProfile::FullPhysical => 5_u16,
     };
-    let coverage = if key.covers(samples) { 1_u8 } else { 0_u8 };
-    let detail = if key.surface_detail { 1_u8 } else { 0_u8 };
-    (prof << 6) | (coverage << 5) | (detail << 4) | (key.index() as u8)
+    let coverage = if key.covers(samples) { 1_u16 } else { 0_u16 };
+    let detail = if key.surface_detail { 1_u16 } else { 0_u16 };
+    (prof << 6) | (coverage << 5) | (detail << 4) | (key.index() as u16)
 }
 
 /// Quantizes view-space front-to-back `depth` into a monotonic `u16` bucket so nearby opaque
@@ -219,14 +253,30 @@ mod tests {
             assert_eq!(check(&coated), MeshShadingProfile::CoatedSurface);
         }
 
-        // FullPhysical materials: transmission, translucency, anisotropy, iridescence, shadow_catcher.
+        // Unlit materials (`emissive < 0.0` without detail / shadow_catcher / transmission).
+        assert_eq!(
+            check(&StandardMaterial::dielectric_hex(0xffddaa, 1.0).with_emissive(-1.0)),
+            MeshShadingProfile::Unlit
+        );
+
+        // LeanTranslucent materials: thin-surface translucency without extended coatings.
+        assert_eq!(
+            check(
+                &StandardMaterial::dielectric_hex(0x66aa44, 0.55).with_translucency(0.5, 0x88dd66)
+            ),
+            MeshShadingProfile::LeanTranslucent
+        );
+
+        // FullPhysical materials: transmission, anisotropy, iridescence, shadow_catcher, or
+        // translucency combined with coatings.
         let catcher = StandardMaterial {
             shadow_catcher: true,
             ..StandardMaterial::default()
         };
         for full in [
             StandardMaterial::refractive_glass(0xcceeff, 1.52, 0.06),
-            StandardMaterial::dielectric_hex(0x66aa44, 0.55).with_translucency(0.5, 0x88dd66),
+            StandardMaterial::clearcoat_paint(0x66aa44, 0.55, 0.08)
+                .with_translucency(0.5, 0x88dd66),
             StandardMaterial::brushed_metal(0xd8dde8, 0.22, 0.75),
             StandardMaterial::metal_hex(0xaabbcc, 0.2).with_iridescence(0.8, 1.3),
             catcher,

@@ -68,6 +68,23 @@ pub fn supports_subgroups(device: &wgpu::Device) -> bool {
     device.features().contains(SUBGROUP_FEATURES)
 }
 
+/// Optional [`wgpu::Features`] flag enabling single-pass stereoscopic multiview rendering
+/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`).
+pub const MULTIVIEW_FEATURES: wgpu::Features = wgpu::Features::MULTIVIEW;
+
+/// Returns [`MULTIVIEW_FEATURES`] if `adapter` supports multiview rendering, or
+/// [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_multiview_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & MULTIVIEW_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`MULTIVIEW_FEATURES`] enabled.
+#[inline]
+pub fn supports_multiview(device: &wgpu::Device) -> bool {
+    device.features().contains(MULTIVIEW_FEATURES)
+}
+
 /// Errors raised by `relic-render`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderError {
@@ -128,6 +145,7 @@ pub struct GpuContextOptions {
     hdr_compact: bool,
     shader_f16: bool,
     subgroups: bool,
+    multiview: bool,
 }
 
 impl GpuContextOptions {
@@ -242,6 +260,24 @@ impl GpuContextOptions {
         self.subgroups
     }
 
+    /// Enables hardware multiview rendering ([`MULTIVIEW_FEATURES`]) when the adapter offers it,
+    /// allowing single-pass stereoscopic rendering into 2-layer `D2Array` targets.
+    ///
+    /// Nothing is required of the adapter: one without `MULTIVIEW` yields a device without the
+    /// feature and stereoscopic callers fall back cleanly to two-pass stereo.
+    #[inline]
+    #[must_use]
+    pub fn with_multiview(mut self, multiview: bool) -> Self {
+        self.multiview = multiview;
+        self
+    }
+
+    /// Whether hardware multiview rendering is requested ([`Self::with_multiview`]).
+    #[inline]
+    pub fn multiview(&self) -> bool {
+        self.multiview
+    }
+
     /// The optional features these options ask of `adapter`, masked to what it offers.
     fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let mut features = wgpu::Features::empty();
@@ -259,6 +295,9 @@ impl GpuContextOptions {
         }
         if self.subgroups {
             features |= supported_subgroup_features(adapter);
+        }
+        if self.multiview {
+            features |= supported_multiview_features(adapter);
         }
         features
     }

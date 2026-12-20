@@ -78,6 +78,9 @@ pub struct SceneLighting {
     /// When `true`, outputs raw linear HDR radiance without the built-in LDR highlight rolloff
     /// (intended for rendering into [`crate::EffectComposer`]'s `Rgba16Float` HDR target).
     pub hdr_output: bool,
+    /// Linear exposure multiplier applied before the built-in LDR highlight rolloff when
+    /// [`Self::hdr_output`] is `false` (default `1.0`).
+    pub(crate) direct_exposure: f32,
     /// Split-sum Image-Based Lighting multiplier when an [`IblEnvironment`] is bound via
     /// [`InstancedMeshPass::upload_lit_ibl`] (`0.0` falls back to [`Self::environment_intensity`]
     /// when an [`IblEnvironment`] is supplied, or analytic `studio_env` when none is bound).
@@ -130,6 +133,7 @@ impl SceneLighting {
             shadow_count: 0,
             shadow_atlas_size: SHADOW_ATLAS_SIZE as f32,
             hdr_output: false,
+            direct_exposure: 1.0,
             ibl_intensity: 0.0,
             ibl_rotation_yaw: 0.0,
             csm_splits: [0.0; 4],
@@ -587,6 +591,8 @@ pub(crate) mod lean_wgsl;
 pub(crate) mod lighting_ext_wgsl;
 pub(crate) mod lightmap_uv;
 pub(crate) mod lightmap_wgsl;
+#[cfg(any(feature = "xr", test))]
+pub(crate) mod multiview_wgsl;
 pub(crate) mod physical_wgsl;
 mod pipeline_key;
 mod retained;
@@ -1379,9 +1385,9 @@ mod tests {
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
         #[cfg(not(feature = "foliage-wind"))]
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 10_976);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_056);
         #[cfg(feature = "foliage-wind")]
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_008);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_088);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 
