@@ -480,7 +480,11 @@ impl Renderer {
             let mesh = part.instances;
             let count = mesh.count();
             let (key, material) = (part.key, part.material);
-            if count == 0 || material.wireframe || !scene.graph().world_visible(part.node) {
+            if count == 0
+                || material.wireframe
+                || !scene.graph().world_visible(part.node)
+                || (part.instanced_lod.is_none() && mesh.geometry.is_empty())
+            {
                 continue;
             }
             let world = worlds

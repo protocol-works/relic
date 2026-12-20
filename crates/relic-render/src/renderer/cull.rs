@@ -108,6 +108,7 @@ impl Renderer {
                 if (mirror_pass && !entry.reflect_in_mirrors)
                     || !graph.world_visible(entry.node)
                     || self.offscreen.hides(probe)
+                    || entry.geometry.is_empty()
                 {
                     active[slot] = false;
                     continue;
@@ -466,5 +467,56 @@ pub(super) fn append_shadow_draws_simd(
         }
 
         tile_base += tile_len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+    use relic_core::{
+        Geometry, InstancedMesh, Mesh, MeshData, PerspectiveCamera, Scene, StandardMaterial,
+        Transform,
+    };
+
+    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+
+    #[test]
+    fn zero_triangle_custom_meshes_are_skipped_without_batches_or_draws() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut empty_with_verts = MeshData::default();
+        empty_with_verts.vertices.push(relic_core::Vertex::new(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0],
+        ));
+
+        let mut scene = Scene::new();
+        scene.add_mesh(Mesh::new(
+            Geometry::custom(MeshData::default()),
+            StandardMaterial::default(),
+        ));
+        scene.add_mesh(Mesh::new(
+            Geometry::custom(empty_with_verts),
+            StandardMaterial::default(),
+        ));
+        scene.add_instanced_mesh(InstancedMesh::from_transforms(
+            Geometry::custom(MeshData::default()),
+            StandardMaterial::default(),
+            vec![Transform::IDENTITY],
+        ));
+
+        let cam = PerspectiveCamera::new(1.0, 1.0, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO)
+            .into_camera();
+        let target = OffscreenTarget::new(&gpu.device, 32, 32, TargetFormats::single_sample());
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::single_sample());
+        renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+
+        let stats = renderer.stats();
+        assert_eq!(stats.instances, 0);
+        assert_eq!(stats.draw_calls, 0);
+        assert_eq!(stats.cached_batches, 0);
     }
 }
