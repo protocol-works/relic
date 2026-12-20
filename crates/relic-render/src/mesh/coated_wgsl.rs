@@ -850,7 +850,9 @@ const COATED_FRAGMENT_TAIL_WGSL: &str = r#"
     if ((fog_range > 0.0001) && (in.emissive_fog_shadow_ao.y > 0.5)) {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        if (fog > 0.0) {
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        }
     }
     return vec4<f32>(rgb, alpha);
 }

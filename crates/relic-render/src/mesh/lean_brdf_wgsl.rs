@@ -533,7 +533,7 @@ fn eval_lean_rect_area_light_h(
 }
 "#;
 
-pub(super) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lights[i];
+pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 

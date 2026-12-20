@@ -163,7 +163,12 @@ impl Renderer {
                 let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
                 let k = requested_csm.min(avail);
                 let first_slot = assignment_count;
-                if light.csm_cascades > 1 && k > 1 {
+                let use_csm_frustum = (light.csm_cascades > 1 && k > 1)
+                    || (k == 1
+                        && light.shadow_extent <= 0.0
+                        && light.csm_max_distance > 0.0
+                        && radius > light.csm_max_distance);
+                if use_csm_frustum {
                     let (matrices, splits) = csm_directional_matrices(
                         light.direction,
                         shadow_camera,
@@ -206,7 +211,11 @@ impl Renderer {
                         };
                         assignment_count += 1;
                     }
-                    gpu_light = gpu_light.with_csm_shadow_slots(first_slot, k);
+                    gpu_light = if k > 1 {
+                        gpu_light.with_csm_shadow_slots(first_slot, k)
+                    } else {
+                        gpu_light.with_shadow_slot(first_slot)
+                    };
                 } else {
                     let radius = if light.shadow_extent > 0.0 {
                         light.shadow_extent
@@ -540,5 +549,55 @@ impl Renderer {
 
     fn casts(light: &DirectionalLight) -> bool {
         light.cast_shadow && light.intensity > 0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+    use relic_core::{
+        BoxGeometry, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry, Scene,
+        StandardMaterial,
+    };
+
+    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+
+    #[test]
+    fn single_cascade_csm_max_distance_clamps_wide_scene_shadow_frustum_around_camera() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats::single_sample();
+        let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        let cam = PerspectiveCamera::new(0.8, 1.0, 0.1, 500.0)
+            .look_at(Vec3::new(0.0, 2.5, 5.0), Vec3::new(0.0, 0.5, 0.0));
+
+        let sun = DirectionalLight::new(Vec3::new(0.2, 1.0, 0.3), 1.8)
+            .with_cast_shadow(true)
+            .with_csm(1, 26.0);
+        let mut scene = Scene::new().with_directional_light(sun);
+        scene.add_mesh(
+            Mesh::new(PlaneGeometry::new(20.0, 20.0), StandardMaterial::obsidian())
+                .with_cast_shadow(false),
+        );
+        // Near caster right in front of the camera (must cast shadow).
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::cube(1.2), StandardMaterial::gold()).with_xyz(0.0, 1.0, 0.0),
+        );
+        // Distant valley caster 300 m away (`caster_bounds` radius > 150 m >> 26 m):
+        // must be excluded from the 26 m camera-fitted single shadow map.
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(2.0, 3.0, 2.0), StandardMaterial::ceramic())
+                .with_xyz(180.0, 1.5, -260.0),
+        );
+
+        renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+        assert_eq!(renderer.stats().shadow_tiles, 1);
+        assert_eq!(
+            renderer.shadow_draws[0].len(),
+            1,
+            "26 m single-cascade frustum fit must cull the 300 m valley caster from the shadow pass"
+        );
     }
 }

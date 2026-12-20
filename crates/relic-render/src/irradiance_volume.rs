@@ -46,9 +46,17 @@ fn irradiance_volume_slice(cell: vec2<f32>, slice: f32, n: vec3<f32>) -> vec3<f3
     let origin = irradiance_volume_slice_origin(slice);
     let weight = n * n;
     let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
-    return weight.x * irradiance_volume_face(origin, cell, face.x)
-        + weight.y * irradiance_volume_face(origin, cell, face.y)
-        + weight.z * irradiance_volume_face(origin, cell, face.z);
+    var acc = vec3<f32>(0.0);
+    if (weight.x > 1e-4) {
+        acc += weight.x * irradiance_volume_face(origin, cell, face.x);
+    }
+    if (weight.y > 1e-4) {
+        acc += weight.y * irradiance_volume_face(origin, cell, face.y);
+    }
+    if (weight.z > 1e-4) {
+        acc += weight.z * irradiance_volume_face(origin, cell, face.z);
+    }
+    return acc;
 }
 
 // The mean of the six faces of a slice: light from all directions at once.
@@ -70,7 +78,7 @@ fn irradiance_volume_grid(world_pos: vec3<f32>) -> vec3<f32> {
 // Baked light received at `world_pos` by a surface with unit normal `n`; zero with no volume.
 fn irradiance_volume_light(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let intensity = {U}.irr_origin.w;
-    if intensity <= 0.0 {
+    if (intensity <= 0.0) {
         return vec3<f32>(0.0);
     }
     let grid = irradiance_volume_grid(world_pos);
@@ -78,24 +86,38 @@ fn irradiance_volume_light(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
     let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
+    let fz = grid.z - z0;
+    if (z1 <= z0 || fz <= 1e-3) {
+        return irradiance_volume_slice(cell, z0, n) * intensity;
+    }
+    if (fz >= 0.999) {
+        return irradiance_volume_slice(cell, z1, n) * intensity;
+    }
     let near = irradiance_volume_slice(cell, z0, n);
     let far = irradiance_volume_slice(cell, z1, n);
-    return mix(near, far, grid.z - z0) * intensity;
+    return mix(near, far, fz) * intensity;
 }
 
 // Baked light received at `world_pos` from all directions at once; zero with no volume.
 fn irradiance_volume_ambient(world_pos: vec3<f32>) -> vec3<f32> {
     let intensity = {U}.irr_origin.w;
-    if intensity <= 0.0 {
+    if (intensity <= 0.0) {
         return vec3<f32>(0.0);
     }
     let grid = irradiance_volume_grid(world_pos);
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
     let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
+    let fz = grid.z - z0;
+    if (z1 <= z0 || fz <= 1e-3) {
+        return irradiance_volume_slice_mean(cell, z0) * intensity;
+    }
+    if (fz >= 0.999) {
+        return irradiance_volume_slice_mean(cell, z1) * intensity;
+    }
     let near = irradiance_volume_slice_mean(cell, z0);
     let far = irradiance_volume_slice_mean(cell, z1);
-    return mix(near, far, grid.z - z0) * intensity;
+    return mix(near, far, fz) * intensity;
 }
 "#;
 

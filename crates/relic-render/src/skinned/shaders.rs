@@ -2,7 +2,8 @@
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
 use crate::light_clusters::{
-    LIGHT_CLUSTER_WGSL, light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
+    LIGHT_CLUSTER_WGSL, MeshShaderCaps, light_point_tail_loop_wgsl, light_prefix_loop_wgsl,
+    wgsl_enable_directives,
 };
 use crate::mesh::wgsl::{
     BASE_SAMPLES_WGSL, LIGHTING_EXT_WGSL, LIGHTMAP_WGSL, MESH_LIGHT_BODY_WGSL,
@@ -396,7 +397,9 @@ fn apply_skinned_unlit_tonemap_and_fog(
     if (fog_range > 0.0001 && fog_flag > 0.5) {
         let dist = length(world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(shaded, fog_color_at(world_pos), fog);
+        if (fog > 0.0) {
+            rgb = mix(shaded, fog_color_at(world_pos), fog);
+        }
     }
     return vec4<f32>(rgb, alpha);
 }
@@ -676,7 +679,9 @@ const SKINNED_TAIL_WGSL: &str = r#"
     if fog_range > 0.0001 && in.emissive_fog_shadow.y > 0.5 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        if (fog > 0.0) {
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        }
     }
     return vec4<f32>(rgb, alpha);
 }
@@ -813,9 +818,13 @@ pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
 }
 
 /// The lit skinned shader: its own vertex stage around the light loops and cluster lookup it
-/// shares with the instanced mesh shader, plus `discard`-free `fs_unlit_solid`, `fs_lean_solid`,
-/// and `fs_solid_physical` entry points.
-pub(super) fn build_skinned_wgsl_for(multiview: bool) -> String {
+/// shares with the instanced mesh shader, plus `discard`-free `fs_unlit_solid`, `fs_lean_solid`
+/// (mixed-precision `enable f16;` when `shader_f16` is `true`), and `fs_solid_physical` entry points.
+pub(super) fn build_skinned_wgsl_for(multiview: bool, shader_f16: bool) -> String {
+    let enables = wgsl_enable_directives(MeshShaderCaps {
+        shader_f16,
+        subgroups: false,
+    });
     let head = SKINNED_HEAD_WGSL
         .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
         .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL)
@@ -825,9 +834,9 @@ pub(super) fn build_skinned_wgsl_for(multiview: bool) -> String {
             1,
         );
     let tail = SKINNED_TAIL_WGSL.replace("/*MATERIAL_SAMPLES*/", BASE_SAMPLES_WGSL);
-    let fast_entries = lean_shaders::build_skinned_fast_entry_points_wgsl();
+    let fast_entries = lean_shaders::build_skinned_fast_entry_points_wgsl(shader_f16);
     let base = format!(
-        "{head}{}{}{}{tail}\n{fast_entries}\n{}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
+        "{enables}{head}{}{}{}{tail}\n{fast_entries}\n{}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
         SKINNED_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),

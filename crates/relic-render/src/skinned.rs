@@ -468,7 +468,10 @@ impl SkinnedMeshPass {
 
     fn pbr_shader(&self) -> &wgpu::ShaderModule {
         self.shader.get_or_init(|| {
-            let wgsl = shaders::build_skinned_wgsl_for(self.multiview_mask.is_some());
+            let wgsl = shaders::build_skinned_wgsl_for(
+                self.multiview_mask.is_some(),
+                crate::context::supports_shader_f16(&self.device),
+            );
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("relic-skinned-mesh-shader"),
@@ -1598,30 +1601,40 @@ mod tests {
         use wgpu::naga::front::wgsl;
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 
-        let mono = shaders::build_skinned_wgsl_for(false);
-        let mono_mod = wgsl::parse_str(&mono).expect("parse mono skinned WGSL");
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&mono_mod)
-            .expect("validate mono skinned WGSL");
+        for shader_f16 in [false, true] {
+            let caps = if shader_f16 {
+                Capabilities::SHADER_FLOAT16
+            } else {
+                Capabilities::empty()
+            };
+            let mono = shaders::build_skinned_wgsl_for(false, shader_f16);
+            assert_eq!(mono.starts_with("enable f16;"), shader_f16);
+            let mono_mod = wgsl::parse_str(&mono).expect("parse mono skinned WGSL");
+            Validator::new(ValidationFlags::all(), caps)
+                .validate(&mono_mod)
+                .expect("validate mono skinned WGSL");
 
-        let mv = shaders::build_skinned_wgsl_for(true);
-        assert!(
-            mv.contains("@builtin(view_index) view_index: u32"),
-            "missing @builtin(view_index)"
-        );
-        assert!(
-            mv.contains("@location(7) @interpolate(flat) view_index: u32"),
-            "missing @location(7) view_index in VertOut"
-        );
-        assert!(mv.contains("_skinned_view_index = in.view_index;"));
-        assert!(mv.contains("u.view_proj_right"));
-        assert!(mv.contains("u.camera_pos_right.xyz"));
-        assert!(mv.contains("tonemap_agx"));
+            let mv = shaders::build_skinned_wgsl_for(true, shader_f16);
+            assert_eq!(mv.starts_with("enable f16;"), shader_f16);
+            assert!(
+                mv.contains("@builtin(view_index) view_index: u32"),
+                "missing @builtin(view_index)"
+            );
+            assert!(
+                mv.contains("@location(7) @interpolate(flat) view_index: u32"),
+                "missing @location(7) view_index in VertOut"
+            );
+            assert!(mv.contains("_skinned_view_index = in.view_index;"));
+            assert!(mv.contains("u.view_proj_right"));
+            assert!(mv.contains("u.camera_pos_right.xyz"));
+            assert!(mv.contains("tonemap_agx"));
 
-        let mv_mod = wgsl::parse_str(&mv).expect("parse multiview skinned WGSL");
-        Validator::new(ValidationFlags::all(), Capabilities::MULTIVIEW)
-            .validate(&mv_mod)
-            .expect("validate multiview skinned WGSL with Capabilities::MULTIVIEW");
+            let mv_mod = wgsl::parse_str(&mv).expect("parse multiview skinned WGSL");
+            Validator::new(ValidationFlags::all(), caps | Capabilities::MULTIVIEW)
+                .validate(&mv_mod)
+                .expect("validate multiview skinned WGSL");
+        }
+        let mv = shaders::build_skinned_wgsl_for(true, false);
 
         let vert_out = mv
             .split("struct VertOut {")
