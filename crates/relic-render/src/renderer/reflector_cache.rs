@@ -46,6 +46,8 @@ impl ReflectionCachePolicy {
 /// Snapshot of the current frame's reflection request for one mirror or water slot.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReflectionKey {
+    /// [`Scene::id`] of the scene reflected.
+    pub(super) scene: u64,
     pub(super) mirrored: Camera,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -61,6 +63,7 @@ pub(super) struct ReflectionKey {
 /// Last rendered state of a planar reflection slot.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReflectionCacheState {
+    scene: u64,
     mirrored: Camera,
     width: u32,
     height: u32,
@@ -78,6 +81,7 @@ impl ReflectionCacheState {
     /// Records a newly rendered reflection pass.
     pub(super) fn from_key(key: &ReflectionKey) -> Self {
         Self {
+            scene: key.scene,
             mirrored: key.mirrored,
             width: key.width,
             height: key.height,
@@ -115,9 +119,11 @@ impl ReflectionCacheState {
         if policy.needs_scene_signature() && self.scene_sig.is_none() {
             return false;
         }
-        // Hard invalidation: target size/format, mip-pyramid presence, projection, plane, or
-        // reflection pass config changed.
-        if self.width != key.width
+        // Hard invalidation: another scene (slots are kept per node, and scenes share node ids),
+        // or a changed target size/format, mip-pyramid presence, projection, plane, or
+        // reflection pass config.
+        if self.scene != key.scene
+            || self.width != key.width
             || self.height != key.height
             || self.formats != key.formats
             || self.has_pyramid != key.has_pyramid
@@ -533,6 +539,7 @@ mod tests {
 
     fn key_for(camera: Camera, scene_sig: Option<u64>) -> ReflectionKey {
         ReflectionKey {
+            scene: 1,
             mirrored: camera,
             width: 320,
             height: 240,
@@ -609,6 +616,23 @@ mod tests {
         let mut state = ReflectionCacheState::from_key(&key_for(cam2, None));
         let teleport = test_camera(Vec3::new(5.0, -2.0, 5.0), Vec3::ZERO);
         assert!(!state.should_reuse(&key_for(teleport, None), policy));
+    }
+
+    #[test]
+    fn a_reflection_of_another_scene_is_never_reused() {
+        let cam = test_camera(Vec3::new(0.0, -2.0, 5.0), Vec3::ZERO);
+        let key = key_for(cam, Some(42));
+        let other = ReflectionKey { scene: 2, ..key };
+        let still = Some((0.05, 0.01));
+        for (motion_threshold, redraw_interval) in [(None, 4), (still, 1), (still, 4)] {
+            let policy = ReflectionCachePolicy {
+                motion_threshold,
+                redraw_interval,
+            };
+            let mut state = ReflectionCacheState::from_key(&key);
+            assert!(!state.should_reuse(&other, policy), "{policy:?}");
+            assert!(state.should_reuse(&key, policy), "{policy:?}");
+        }
     }
 
     #[test]

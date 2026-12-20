@@ -845,6 +845,7 @@ impl Renderer {
                 .needs_scene_signature()
                 .then(|| self.offscreen.scene_reflection_signature(scene));
             let key = ReflectionKey {
+                scene: scene.id(),
                 mirrored,
                 width,
                 height,

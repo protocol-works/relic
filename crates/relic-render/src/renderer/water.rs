@@ -234,10 +234,19 @@ impl WaterState {
             let sim = self
                 .ripple_sims
                 .entry(*node)
-                .or_insert_with(|| sim_pass.create_sim(device, frame));
+                .or_insert_with(|| sim_pass.create_sim(device, scene.id(), frame));
             let world = scene.world_matrix(*node);
             sim.advance(
-                belt, encoder, sim_pass, entry, world, scene_time, latest_seq, pending, frame,
+                belt,
+                encoder,
+                sim_pass,
+                entry,
+                world,
+                scene.id(),
+                scene_time,
+                latest_seq,
+                pending,
+                frame,
             );
         }
     }
@@ -438,6 +447,7 @@ impl Renderer {
                 ..formats
             };
             let key = ReflectionKey {
+                scene: scene.id(),
                 mirrored,
                 width,
                 height,

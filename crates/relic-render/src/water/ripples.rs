@@ -193,8 +193,14 @@ impl WaterRippleSimPass {
         Self { bgl, pipeline }
     }
 
-    /// Allocates a ping-pong `256 × 256` `Rgba16Float` simulation state for one water surface.
-    pub(crate) fn create_sim(&self, device: &wgpu::Device, frame: u64) -> WaterRippleSim {
+    /// Allocates a ping-pong `256 × 256` `Rgba16Float` simulation state for one water surface of
+    /// the scene with the id `scene` ([`relic_core::Scene::id`]).
+    pub(crate) fn create_sim(
+        &self,
+        device: &wgpu::Device,
+        scene: u64,
+        frame: u64,
+    ) -> WaterRippleSim {
         let make_tex = |label| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -246,6 +252,7 @@ impl WaterRippleSimPass {
             uniforms,
             bind_groups: [bg_a, bg_b],
             current: 0,
+            scene,
             last_impulse_seq: 0,
             last_scene_time: None,
             last_used: frame,
@@ -268,6 +275,8 @@ pub(crate) struct WaterRippleSim {
     uniforms: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
     current: usize,
+    /// The scene whose waves these are. Surfaces are told apart by node, which scenes share.
+    scene: u64,
     last_impulse_seq: u64,
     last_scene_time: Option<f32>,
     pub(crate) last_used: u64,
@@ -286,7 +295,8 @@ impl WaterRippleSim {
     }
 
     /// Advances this surface's shallow-water wave simulation to `scene_time`, injecting any new
-    /// [`WaterRippleImpulse`]s from `scene_impulses`.
+    /// [`WaterRippleImpulse`]s from `pending_impulses`. Starts over from still water when `scene`
+    /// is not the one stepped last.
     #[expect(
         clippy::too_many_arguments,
         reason = "GPU pass encoding requires device, staging belt, encoder, pass, entry, world, and scene queue"
@@ -298,6 +308,7 @@ impl WaterRippleSim {
         pass: &WaterRippleSimPass,
         entry: &WaterEntry,
         world: Mat4,
+        scene: u64,
         scene_time: f32,
         latest_seq: u64,
         pending_impulses: &[(u64, f32, WaterRippleImpulse)],
@@ -305,7 +316,8 @@ impl WaterRippleSim {
     ) {
         self.last_used = frame;
         let mut reset_prior = false;
-        if self.last_impulse_seq > latest_seq {
+        if self.scene != scene || self.last_impulse_seq > latest_seq {
+            self.scene = scene;
             self.last_impulse_seq = 0;
             self.last_scene_time = None;
             reset_prior = true;
@@ -569,7 +581,7 @@ mod tests {
         let device = &gpu.device;
         let queue = &gpu.queue;
         let pass = WaterRippleSimPass::new(device);
-        let mut sim = pass.create_sim(device, 0);
+        let mut sim = pass.create_sim(device, 1, 0);
         let mut belt = StagingBelt::new(device.clone(), 64 * 1024);
 
         let mut scene = Scene::new();
@@ -589,6 +601,7 @@ mod tests {
             &pass,
             &entry,
             Mat4::IDENTITY,
+            1,
             0.0,
             1,
             &[(1, 0.0, impulse)],
@@ -601,6 +614,7 @@ mod tests {
                 &pass,
                 &entry,
                 Mat4::IDENTITY,
+                1,
                 step as f32 / 60.0,
                 1,
                 &[],
