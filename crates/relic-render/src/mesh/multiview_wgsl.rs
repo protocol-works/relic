@@ -12,6 +12,11 @@
 pub(crate) fn patch_mesh_wgsl_for_multiview(src: &str) -> String {
     let patched = src
         .replacen(
+            "struct VertOut {",
+            "var<private> _mesh_view_index: u32 = 0u;\n\nstruct VertOut {",
+            1,
+        )
+        .replacen(
             "@invariant @builtin(position) clip_pos: vec4<f32>,",
             "@invariant @builtin(position) clip_pos: vec4<f32>,\n    @location(13) @interpolate(flat) view_index: u32,",
             1,
@@ -28,10 +33,23 @@ pub(crate) fn patch_mesh_wgsl_for_multiview(src: &str) -> String {
         );
     if let Some(frag_idx) = patched.find("@fragment") {
         let (head, tail) = patched.split_at(frag_idx);
-        let tail_patched = tail.replace(
-            "u.camera_pos.xyz",
-            "select(u.camera_pos.xyz, u.camera_pos_right.xyz, in.view_index != 0u)",
-        );
+        let tail_with_init = if let Some(brace) = tail.find('{') {
+            let (sig, body) = tail.split_at(brace + 1);
+            format!("{sig}\n    _mesh_view_index = in.view_index;{body}")
+        } else {
+            tail.to_owned()
+        };
+        let tail_patched = tail_with_init
+            .replace(
+                "u.camera_pos.xyz",
+                "select(u.camera_pos.xyz, u.camera_pos_right.xyz, _mesh_view_index != 0u)",
+            )
+            // Keep `light_cluster_mask` depth addressed along `left_camera` (`u.camera_pos.xyz`)
+            // across all mesh profiles so `LightClusterGrid::bin_stereo` matches every shader.
+            .replace(
+                "let depth = dot(world_pos - select(u.camera_pos.xyz, u.camera_pos_right.xyz, _mesh_view_index != 0u), u.camera_forward.xyz);",
+                "let depth = dot(world_pos - u.camera_pos.xyz, u.camera_forward.xyz);",
+            );
         format!("{head}{tail_patched}")
     } else {
         patched
@@ -51,48 +69,71 @@ mod tests {
 
     #[test]
     fn multiview_patch_transforms_every_mesh_shading_profile() {
-        let caps = MeshShaderCaps::default();
-        let modules = [
-            ("unlit", build_unlit_mesh_wgsl(true, false)),
-            (
-                "lean_untextured",
-                build_lean_untextured_mesh_wgsl_with(true, caps),
-            ),
-            (
-                "lean_textured",
-                build_lean_textured_mesh_wgsl_with(true, false, caps),
-            ),
-            (
-                "lean_translucent",
-                build_lean_translucent_mesh_wgsl_with(false, false, caps),
-            ),
-            (
-                "coated",
-                build_coated_surface_mesh_wgsl_with(true, false, false, caps),
-            ),
-            (
-                "full_physical",
-                build_mesh_wgsl_mode_with(true, false, false, caps),
-            ),
-        ];
-        for (name, src) in modules {
-            let mv = patch_mesh_wgsl_for_multiview(&src);
-            assert!(
-                mv.contains("@builtin(view_index) view_index: u32"),
-                "{name}: missing @builtin(view_index)"
-            );
-            assert!(
-                mv.contains("@location(13) @interpolate(flat) view_index: u32"),
-                "{name}: missing VertOut view_index"
-            );
-            assert!(
-                mv.contains("u.view_proj_right"),
-                "{name}: missing u.view_proj_right"
-            );
-            assert!(
-                mv.contains("u.camera_pos_right.xyz"),
-                "{name}: missing u.camera_pos_right.xyz in fragment stage"
-            );
+        for caps in [
+            MeshShaderCaps::default(),
+            MeshShaderCaps {
+                shader_f16: true,
+                subgroups: true,
+            },
+        ] {
+            let modules = [
+                ("unlit", build_unlit_mesh_wgsl(true, false)),
+                (
+                    "lean_untextured",
+                    build_lean_untextured_mesh_wgsl_with(true, caps),
+                ),
+                (
+                    "lean_textured",
+                    build_lean_textured_mesh_wgsl_with(true, false, caps),
+                ),
+                (
+                    "lean_translucent",
+                    build_lean_translucent_mesh_wgsl_with(false, false, caps),
+                ),
+                (
+                    "coated",
+                    build_coated_surface_mesh_wgsl_with(true, false, true, caps),
+                ),
+                (
+                    "full_physical",
+                    build_mesh_wgsl_mode_with(true, false, true, caps),
+                ),
+            ];
+            let naga_caps = wgpu::naga::valid::Capabilities::MULTIVIEW
+                | wgpu::naga::valid::Capabilities::SHADER_FLOAT16
+                | wgpu::naga::valid::Capabilities::SUBGROUP;
+            for (name, src) in modules {
+                let mv = patch_mesh_wgsl_for_multiview(&src);
+                assert!(
+                    mv.contains("@builtin(view_index) view_index: u32"),
+                    "{name}: missing @builtin(view_index)"
+                );
+                assert!(
+                    mv.contains("@location(13) @interpolate(flat) view_index: u32"),
+                    "{name}: missing VertOut view_index"
+                );
+                assert!(
+                    mv.contains("u.view_proj_right"),
+                    "{name}: missing u.view_proj_right"
+                );
+                if name != "unlit" {
+                    assert!(
+                        mv.contains("u.camera_pos_right.xyz"),
+                        "{name}: missing u.camera_pos_right.xyz in fragment stage"
+                    );
+                }
+                let module = wgpu::naga::front::wgsl::parse_str(&mv).unwrap_or_else(|e| {
+                    panic!("{name} (caps={caps:?}): failed to parse multiview WGSL: {e:?}")
+                });
+                wgpu::naga::valid::Validator::new(
+                    wgpu::naga::valid::ValidationFlags::all(),
+                    naga_caps,
+                )
+                .validate(&module)
+                .unwrap_or_else(|e| {
+                    panic!("{name} (caps={caps:?}): failed to validate multiview WGSL: {e:?}")
+                });
+            }
         }
     }
 }

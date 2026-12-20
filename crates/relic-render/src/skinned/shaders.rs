@@ -670,6 +670,11 @@ const SKINNED_TAIL_WGSL: &str = r#"
 pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
     let patched = src
         .replacen(
+            "struct VertOut {",
+            "var<private> _skinned_view_index: u32 = 0u;\n\nstruct VertOut {",
+            1,
+        )
+        .replacen(
             "    @location(6) lightmap_uv: vec2<f32>,",
             "    @location(6) lightmap_uv: vec2<f32>,\n    @location(7) @interpolate(flat) view_index: u32,",
             1,
@@ -683,17 +688,22 @@ pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
             "out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);",
             "if (view_index == 0u) {\n        out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);\n    } else {\n        out.clip_pos = u.view_proj_right * vec4<f32>(world_pos, 1.0);\n    }\n    out.view_index = view_index;",
             1,
+        )
+        .replacen(
+            "fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {",
+            "fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {\n    _skinned_view_index = in.view_index;",
+            1,
         );
     if let Some(frag_idx) = patched.find("@fragment") {
         let (head, tail) = patched.split_at(frag_idx);
         let tail_patched = tail
             .replace(
                 "u.camera_pos.xyz",
-                "select(u.camera_pos.xyz, u.camera_pos_right.xyz, in.view_index != 0u)",
+                "select(u.camera_pos.xyz, u.camera_pos_right.xyz, _skinned_view_index != 0u)",
             )
             .replacen(
                 "let refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);",
-                "let refr_vp = select(u.view_proj, u.view_proj_right, in.view_index != 0u);\n            let refr_clip = refr_vp * vec4<f32>(exit_pos, 1.0);",
+                "var refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);\n            if (_skinned_view_index != 0u) {\n                refr_clip = u.view_proj_right * vec4<f32>(exit_pos, 1.0);\n            }",
                 1,
             );
         format!("{head}{tail_patched}")
@@ -705,11 +715,16 @@ pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
 /// The lit skinned shader: its own vertex stage around the light loops and cluster lookup it
 /// shares with the instanced mesh shader.
 pub(super) fn build_skinned_wgsl_for(multiview: bool) -> String {
+    let head = SKINNED_HEAD_WGSL
+        .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
+        .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL)
+        .replacen(
+            "@fragment\nfn fs_main",
+            &format!("{LIGHT_CLUSTER_WGSL}\n@fragment\nfn fs_main"),
+            1,
+        );
     let base = format!(
-        "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
-        SKINNED_HEAD_WGSL
-            .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
-            .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
+        "{head}{}{}{}{}\n{}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
         SKINNED_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),

@@ -1075,5 +1075,53 @@ mod tests {
             m4[0] > 0.04 && m4[1] > 0.02,
             "moving object with stationary camera must emit positive +X/+Y NDC motion, got {m4:?}"
         );
+
+        // Frame 5: place an alpha-cutout (`!draw.solid`) foliage card directly in front of the
+        // camera and move ONLY that cutout card in -X while keeping the solid cube and camera
+        // stationary -> SpaceWarp must skip `!draw.solid` cutouts and emit ~0 motion on the solid
+        // cube behind it rather than stamping a solid bounding box for the cutout card!
+        let cutout_card = scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::cube(2.0),
+                StandardMaterial::from_hex(0x40a040).with_alpha_cutoff(0.5),
+            )
+            .with_xyz(0.0, 0.0, 1.5),
+        );
+        for dx in [0.0_f32, -0.45_f32] {
+            if let Some(t) = scene.graph_mut().transform_mut(cutout_card) {
+                t.position.x = dx;
+            }
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sw-cutout"),
+                });
+            renderer.encode_stereo_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &scene,
+                &stereo_3,
+                StereoTarget::from_offscreen(&left_color, &right_color),
+            );
+            renderer.encode_space_warp_motion_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &stereo_3,
+                SpaceWarpMotionTarget::Stereo {
+                    left_motion: &lm_view,
+                    right_motion: &rm_view,
+                    left_depth: &ld_view,
+                    right_depth: &rd_view,
+                },
+            );
+            gpu.queue.submit([enc.finish()]);
+        }
+        let m5 = read_center_motion(&left_motion_tex);
+        assert!(
+            m5[0].abs() < 1.0e-3 && m5[1].abs() < 1.0e-3,
+            "moving alpha-cutout card must be skipped by SpaceWarp motion pass, got {m5:?}"
+        );
     }
 }

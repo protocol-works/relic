@@ -370,14 +370,22 @@ impl AtmosphereState {
         }
     }
 
-    pub(super) fn is_sky_warm(&self, formats: TargetFormats) -> bool {
+    pub(super) fn is_sky_warm(
+        &self,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> bool {
         self.sky_pass
             .as_ref()
-            .is_some_and(|p| p.formats == formats && p.multiview_mask.is_none())
+            .is_some_and(|p| p.formats == formats && p.multiview_mask == multiview_mask)
     }
 
-    pub(super) fn build_sky(device: &wgpu::Device, formats: TargetFormats) -> AtmosphereSkyPass {
-        AtmosphereSkyPass::new(device, formats, None)
+    pub(super) fn build_sky(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> AtmosphereSkyPass {
+        AtmosphereSkyPass::new(device, formats, multiview_mask)
     }
 
     pub(super) fn install_sky(&mut self, pass: AtmosphereSkyPass) {

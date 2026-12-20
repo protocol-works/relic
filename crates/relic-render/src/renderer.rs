@@ -993,14 +993,29 @@ impl Renderer {
                 Self::push_mesh_draw(opaque_draws, draw);
             }
         }
-        self.opaque_draws.sort_unstable_by_key(|draw| {
-            (
-                pipeline_bucket(draw.pipeline, draw.profile, samples),
-                draw.tex,
-                draw.depth_bucket,
-                draw.range.start,
-            )
-        });
+        if !self.depth_prepass || self.multiview_mask.is_some() {
+            // Without a separate depth pre-pass, sort into coarse logarithmic front-to-back depth
+            // bands within each pipeline before grouping by material texture so nearby opaque walls
+            // populate TBDR / Adreno LRZ before distant rooms and terrain shade.
+            self.opaque_draws.sort_unstable_by_key(|draw| {
+                (
+                    pipeline_bucket(draw.pipeline, draw.profile, samples),
+                    draw.depth_bucket >> 4,
+                    draw.tex,
+                    draw.depth_bucket,
+                    draw.range.start,
+                )
+            });
+        } else {
+            self.opaque_draws.sort_unstable_by_key(|draw| {
+                (
+                    pipeline_bucket(draw.pipeline, draw.profile, samples),
+                    draw.tex,
+                    draw.depth_bucket,
+                    draw.range.start,
+                )
+            });
+        }
         #[cfg(feature = "vat")]
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 
@@ -1258,22 +1273,16 @@ impl Renderer {
             other => {
                 let shadow_cam = other.shadow_camera(camera);
                 let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-                // Light clusters are binned against one camera's frustum; in single-pass stereo
-                // multiview, both eyes share the shader pass so skip clustering and shade directly.
-                let cluster_size = if right_camera.is_some() {
-                    None
-                } else {
-                    target_size
-                };
                 let (lighting, shadow_frustums, lit) = self.build_lighting_with_shadow_camera(
                     device,
                     queue,
                     encoder.as_deref_mut(),
                     scene,
                     camera,
+                    right_camera,
                     shadow_cam,
                     fit,
-                    cluster_size,
+                    target_size,
                     std::mem::take(&mut scratch.lights),
                 );
                 self.populate_shadow_draws_and_cache(

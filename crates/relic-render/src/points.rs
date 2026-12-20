@@ -941,6 +941,9 @@ mod tests {
 
     #[test]
     fn points_multiview_wgsl_variants_have_unique_locations_and_compile() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
         for probe in [false, true] {
             let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
             let mv = patch_points_wgsl_for_multiview(&base);
@@ -952,6 +955,10 @@ mod tests {
                 mv.contains("@builtin(view_index) view_index: u32"),
                 "probe={probe}: missing @builtin(view_index)"
             );
+            let mv_mod = wgsl::parse_str(&mv).expect("parse multiview points WGSL");
+            Validator::new(ValidationFlags::all(), Capabilities::MULTIVIEW)
+                .validate(&mv_mod)
+                .expect("validate multiview points WGSL");
             let vert_out = mv
                 .split("struct VertOut {")
                 .nth(1)

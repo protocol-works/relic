@@ -745,6 +745,15 @@ mod tests {
         assert!(patched.contains(
             "select(u.camera_right.xyz, u.camera_distortion.xyz, in.view_index == 0u)"
         ));
+        let full_wgsl = format!("{}\n{patched}", crate::post::TONEMAP_AGX_WGSL);
+        let module =
+            wgpu::naga::front::wgsl::parse_str(&full_wgsl).expect("parse water multiview");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::MULTIVIEW,
+        )
+        .validate(&module)
+        .expect("validate water multiview WGSL");
         #[cfg(feature = "xr")]
         if let Ok(gpu) = crate::GpuContext::headless_with(
             crate::GpuContextOptions::new().with_multiview(true),

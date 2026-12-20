@@ -66,6 +66,9 @@ impl Renderer {
             let mut active_batch_ptr: usize = 0;
             pass.set_bind_group(0, bg, &[]);
             for draw in &self.opaque_draws {
+                if !draw.solid {
+                    continue;
+                }
                 let ds = draw.pipeline.double_sided;
                 if active_ds != Some(ds) {
                     pass.set_pipeline(&pipes[usize::from(ds)]);
@@ -83,6 +86,9 @@ impl Renderer {
                 let mut dyn_ds: Option<bool> = None;
                 let mut dyn_batch_ptr: usize = 0;
                 for draw in &self.opaque_draws {
+                    if !draw.solid {
+                        continue;
+                    }
                     let (Some(batch), Some((prev_buf, moved))) = (
                         self.batches.get(&draw.key),
                         self.motion.moved_batch(&draw.key),
@@ -175,6 +181,30 @@ impl Renderer {
         right: Option<(&[[f32; 2]], &[u32])>,
     ) {
         self.hidden_area_mask.set_masks(left, right);
+    }
+
+    /// Pre-configures internal pipeline caches (`SharedMeshPipelines`, `SkyboxPass`,
+    /// `AtmosphereState`, `SkinnedMeshPass`, `ShaderPass`) for single-pass stereoscopic
+    /// `VK_KHR_multiview` (`multiview_mask = 0b11`) targeting `formats`.
+    ///
+    /// Call this (alongside [`Self::set_hdr_output`]`(false)` / [`Self::set_direct_exposure`] when
+    /// rendering Direct LDR) before [`Self::warm_scene`] so startup and transition pre-warming
+    /// compiles the exact multiview pipelines used by [`Self::encode_stereo_multiview_into`] rather
+    /// than monocular pipelines that would be discarded on the first stereo frame.
+    pub fn configure_stereo_multiview(
+        &mut self,
+        device: &wgpu::Device,
+        formats: crate::context::TargetFormats,
+    ) {
+        if crate::supports_multiview(device) {
+            let single_sample = crate::context::TargetFormats {
+                samples: 1,
+                ..formats
+            };
+            self.ensure_formats_with_multiview(device, single_sample, STEREO_MULTIVIEW_MASK);
+        } else {
+            self.ensure_formats(device, formats);
+        }
     }
 
     /// Returns `true` when `device` supports [`wgpu::Features::MULTIVIEW`], the renderer's active

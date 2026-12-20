@@ -88,6 +88,7 @@ impl Renderer {
         mut encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         shadow_camera: &Camera,
         fit: Option<(Vec3, f32)>,
         target_size: Option<[u32; 2]>,
@@ -450,11 +451,14 @@ impl Renderer {
 
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {
-            Some(size) if self.light_culling => {
-                self.lit_frame
-                    .clusters
-                    .update(device, queue, camera, &lighting.lights, size)
-            }
+            Some(size) if self.light_culling => self.lit_frame.clusters.update_with_right(
+                device,
+                queue,
+                camera,
+                right_camera,
+                &lighting.lights,
+                size,
+            ),
             _ => None,
         };
         if clusters.is_some() {

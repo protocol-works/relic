@@ -239,6 +239,8 @@ impl Renderer {
         let mut tracker = WarmTracker::new(budget);
 
         // 1. Regular meshes (textures, geometry batches, pipelines).
+        let direct_shader = !self.hdr_output && self.direct_exposure_configured;
+        let mut pending_custom_shaders: HashSet<(u64, bool, MeshPipelineKey)> = HashSet::new();
         for entry in scene.meshes() {
             if let Some(shader) = &entry.shader {
                 for id in shader.textures.into_iter().flatten() {
@@ -251,6 +253,33 @@ impl Renderer {
                         frame,
                         &mut tracker,
                     );
+                }
+                let key = mesh_pipeline_key(&entry.material);
+                let formats = self.formats;
+                let multiview_mask = self.multiview_mask;
+                let pass = self
+                    .shader_pass
+                    .get_or_insert_with(|| crate::ShaderPass::new_with_multiview(device, formats, multiview_mask));
+                pass.ensure_formats_with_multiview(formats, multiview_mask);
+                if !pass.has_warm_pipeline(&shader.wgsl, shader.is_fragment_only, key, direct_shader) {
+                    if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                        pass.warm_pipeline(
+                            device,
+                            &shader.wgsl,
+                            shader.is_fragment_only,
+                            key,
+                            direct_shader,
+                            frame,
+                        );
+                        tracker.compiled_pipelines += 1;
+                    } else {
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hash::hash(&shader.wgsl, &mut hasher);
+                        let h = std::hash::Hasher::finish(&hasher);
+                        if pending_custom_shaders.insert((h, shader.is_fragment_only, key)) {
+                            tracker.pending_extra_pipelines += 1;
+                        }
+                    }
                 }
                 continue;
             }
@@ -375,6 +404,8 @@ impl Renderer {
 
         // 5. Skinned meshes.
         #[cfg(feature = "skinned")]
+        let mut pending_skinned_pipes: HashSet<MeshPipelineKey> = HashSet::new();
+        #[cfg(feature = "skinned")]
         for entry in scene.skinned_meshes() {
             if entry.base_mesh.is_empty() || entry.material.wireframe {
                 continue;
@@ -396,6 +427,27 @@ impl Renderer {
                     tracker.uploaded_meshes += 1;
                 } else {
                     tracker.pending_skinned.insert(entry.node);
+                }
+            }
+            let skin_key = mesh_pipeline_key(&entry.material);
+            let formats = self.formats;
+            let multiview_mask = self.multiview_mask;
+            let shared = Arc::clone(self.mesh_shared.resources());
+            let pass = self.skinned_pass.get_or_insert_with(|| {
+                crate::SkinnedMeshPass::with_shared_resources_multiview(
+                    device,
+                    formats,
+                    multiview_mask,
+                    shared,
+                )
+            });
+            pass.ensure_formats_with_multiview(formats, multiview_mask);
+            if !pass.has_pipeline(skin_key) {
+                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                    pass.warm_pipeline(skin_key);
+                    tracker.compiled_pipelines += 1;
+                } else if pending_skinned_pipes.insert(skin_key) {
+                    tracker.pending_extra_pipelines += 1;
                 }
             }
         }
@@ -431,7 +483,7 @@ impl Renderer {
         // 7. Procedural atmosphere sky dome & IBL baker pipelines.
         #[cfg(feature = "atmosphere")]
         if scene.atmosphere.is_some() {
-            if !self.atmosphere.is_sky_warm(self.formats) {
+            if !self.atmosphere.is_sky_warm(self.formats, self.multiview_mask) {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
                     tracker
                         .queued_pipelines
@@ -470,6 +522,8 @@ impl Renderer {
             #[cfg(feature = "atmosphere")]
             let formats = self.formats;
             #[cfg(feature = "atmosphere")]
+            let multiview_mask = self.multiview_mask;
+            #[cfg(feature = "atmosphere")]
             let ibl_cache = &self.ibl_cache;
             let compile_task = |task: WarmPipelineTask| -> WarmPipelineResult {
                 match task {
@@ -486,7 +540,7 @@ impl Renderer {
                     }
                     #[cfg(feature = "atmosphere")]
                     WarmPipelineTask::AtmosphereSky => WarmPipelineResult::AtmosphereSky(
-                        AtmosphereState::build_sky(device, formats),
+                        AtmosphereState::build_sky(device, formats, multiview_mask),
                     ),
                     #[cfg(feature = "atmosphere")]
                     WarmPipelineTask::AtmosphereIblBaker => {
@@ -723,7 +777,7 @@ impl Renderer {
             MeshShadingProfile::FullPhysical
         };
         if is_solid_opaque(material, key, 0.0) {
-            if self.depth_prepass {
+            if self.depth_prepass && self.multiview_mask.is_none() {
                 self.warm_depth_pipeline(key.double_sided, tracker);
                 self.warm_mesh_pipeline_mode(
                     key,
@@ -999,6 +1053,32 @@ mod tests {
         assert_eq!(quantized_front_to_back_depth(f32::NAN), 0);
         assert!(quantized_front_to_back_depth(2.0) < quantized_front_to_back_depth(10.0));
         assert!(quantized_front_to_back_depth(10.0) < quantized_front_to_back_depth(50.0));
+
+        // When `depth_prepass` is disabled (TBDR / Adreno LRZ single-pass mode), coarse depth bands
+        // (`depth_bucket >> 4`) sort ahead of `mat_tex_key` within each pipeline so near walls draw
+        // before distant geometry regardless of texture registration order.
+        renderer.set_depth_prepass(false);
+        renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+        let lrz_keys: Vec<_> = renderer
+            .opaque_draws
+            .iter()
+            .map(|d| {
+                (
+                    pipeline_bucket(d.pipeline, d.profile, samples),
+                    d.depth_bucket >> 4,
+                    d.tex,
+                    d.depth_bucket,
+                )
+            })
+            .collect();
+        for pair in lrz_keys.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "no-prepass opaque draws must sort by (pipeline_bucket, depth_bucket >> 4, tex): {:?} > {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 
     #[test]

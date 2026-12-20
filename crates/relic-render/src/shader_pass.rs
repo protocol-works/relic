@@ -589,6 +589,47 @@ impl ShaderPass {
         self.pipelines.len()
     }
 
+    /// Returns `true` if a compiled pipeline is already cached for
+    /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
+    /// [`Self::multiview_mask`].
+    pub(crate) fn has_warm_pipeline(
+        &self,
+        wgsl: &str,
+        is_fragment_only: bool,
+        key: MeshPipelineKey,
+        direct_enabled: bool,
+    ) -> bool {
+        let is_multiview = self.multiview_mask.is_some();
+        let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
+        let slot = direct_mode.module_cache_slot(is_fragment_only, is_multiview);
+        let Some(module) = self.modules[slot].get(wgsl) else {
+            return false;
+        };
+        let cache_key = PipelineCacheKey {
+            module_id: module.id,
+            pipeline_key: key,
+            formats: self.formats,
+            multiview_mask: self.multiview_mask,
+        };
+        self.pipelines.contains_key(&cache_key)
+    }
+
+    /// Pre-compiles and caches the shader module and pipeline for
+    /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
+    /// [`Self::multiview_mask`].
+    pub(crate) fn warm_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        wgsl: &str,
+        is_fragment_only: bool,
+        key: MeshPipelineKey,
+        direct_enabled: bool,
+        frame: u64,
+    ) {
+        let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
+        let _ = self.ensure_pipeline(device, wgsl, is_fragment_only, key, direct_mode, frame);
+    }
+
     /// Number of uploaded GPU mesh buffer pairs currently cached.
     #[inline]
     pub fn cached_mesh_count(&self) -> usize {
