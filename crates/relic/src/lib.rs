@@ -397,7 +397,8 @@ pub mod prelude {
         MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
         MAX_LIGHTS, MAX_RADIANCE_CASCADES, MAX_SHADOW_MAPS, MAX_SMAA_SEARCH_STEPS, MAX_SPOT_GOBOS,
         MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES,
-        MULTIVIEW_FEATURES, MaterialBindGroup, MeshPipelineKey, MipGenerator, OUTLINE_MASK_FORMAT,
+        MULTISAMPLE_ARRAY_FEATURES, MULTIVIEW_FEATURES, MaterialBindGroup, MeshPipelineKey,
+        MipGenerator, OUTLINE_MASK_FORMAT,
         OffscreenTarget,
         OutlineConfig, OutlineMaskPipeline, PointInstance, PointsPass, PointsUniforms,
         PostProcessConfig, PrimBlendMode, RadianceCascadesConfig, RelicModel, RelicScene,
@@ -409,11 +410,13 @@ pub mod prelude {
         SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES,
         TRANSMISSION_GRAB_MIPS, TaaConfig, TargetFormats, TextureBudget, ToneMapping,
         TransmissionGrabChain, ViewportPool, VignetteConfig, WarmBudget, WarmProgress,
-        csm_directional_matrices, directional_shadow_matrix, point_light_shadow_matrices,
+        csm_directional_matrices, directional_shadow_matrix, normalize_multiview_samples,
+        point_light_shadow_matrices,
         push_polyline_ribbon, push_ribbon, push_transformed_segments, spot_shadow_matrix,
-        supported_gpu_timing_features, supported_multiview_features,
+        supported_gpu_timing_features, supported_multisample_array_features,
+        supported_multiview_features,
         supported_texture_compression, supports_compressed_format, supports_gpu_timings,
-        supports_multiview,
+        supports_multisample_array, supports_multiview, supports_multiview_samples,
     };
     #[cfg(feature = "postfx-cinematic")]
     pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};

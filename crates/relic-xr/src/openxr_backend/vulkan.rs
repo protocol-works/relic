@@ -355,7 +355,14 @@ pub(super) fn init_shared_vulkan_wgpu(
         .ok_or_else(|| XrError::Vulkan(String::from("no Vulkan GRAPHICS queue family found")))?
         as u32;
 
-    let base_features = config.optional_features & hal_exposed.features;
+    let wanted_features = config.optional_features
+        | if config.optional_features.contains(wgpu::Features::MULTIVIEW) || config.samples > 1 {
+            wgpu::Features::MULTISAMPLE_ARRAY
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        } else {
+            wgpu::Features::empty()
+        };
+    let base_features = wanted_features & hal_exposed.features;
     let unlock_alu_f16 = config.optional_features.contains(wgpu::Features::SHADER_F16)
         && !base_features.contains(wgpu::Features::SHADER_F16)
         && supports_alu_f16(&vk_instance, vk_phys);

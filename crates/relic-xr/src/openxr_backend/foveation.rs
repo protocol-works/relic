@@ -59,13 +59,6 @@ pub(super) fn should_enable_openxr_exts(
     }
     #[cfg(feature = "openxr-foveation")]
     {
-        if config.samples > 1 {
-            eprintln!(
-                "relic-xr: skipping XR_FB_foveation_vulkan because MSAA samples={} > 1",
-                config.samples
-            );
-            return false;
-        }
         let supported = available.fb_foveation
             && available.fb_foveation_configuration
             && available.fb_foveation_vulkan

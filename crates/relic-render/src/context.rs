@@ -68,21 +68,85 @@ pub fn supports_subgroups(device: &wgpu::Device) -> bool {
     device.features().contains(SUBGROUP_FEATURES)
 }
 
-/// Optional [`wgpu::Features`] flag enabling single-pass stereoscopic multiview rendering
-/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`).
-pub const MULTIVIEW_FEATURES: wgpu::Features = wgpu::Features::MULTIVIEW;
+/// Optional [`wgpu::Features`] flags enabling multisampled `D2Array` color/depth attachments
+/// (`2×` and `4×` MSAA on `2`-layer multiview targets via [`wgpu::Features::MULTISAMPLE_ARRAY`]
+/// plus [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] for `2×` MSAA format
+/// capabilities).
+pub const MULTISAMPLE_ARRAY_FEATURES: wgpu::Features = wgpu::Features::MULTISAMPLE_ARRAY
+    .union(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
 
-/// Returns [`MULTIVIEW_FEATURES`] if `adapter` supports multiview rendering, or
-/// [`wgpu::Features::empty()`] otherwise.
+/// Returns the subset of [`MULTISAMPLE_ARRAY_FEATURES`] supported by `adapter`.
+#[inline]
+pub fn supported_multisample_array_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & MULTISAMPLE_ARRAY_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`wgpu::Features::MULTISAMPLE_ARRAY`] enabled,
+/// allowing multisampled `D2Array` attachments (`4×` MSAA, and `2×` MSAA when
+/// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is also enabled).
+#[inline]
+pub fn supports_multisample_array(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::MULTISAMPLE_ARRAY)
+}
+
+/// Optional [`wgpu::Features`] flags enabling single-pass stereoscopic multiview rendering
+/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`) together
+/// with multisampled `2`-layer `D2Array` (`2×`/`4×` MSAA) support where offered by the adapter.
+pub const MULTIVIEW_FEATURES: wgpu::Features =
+    wgpu::Features::MULTIVIEW.union(MULTISAMPLE_ARRAY_FEATURES);
+
+/// Returns the subset of [`MULTIVIEW_FEATURES`] supported by `adapter` (always masked by
+/// `adapter.features()`, so adapters offering `MULTIVIEW` without `MULTISAMPLE_ARRAY` still enable
+/// `1×` multiview cleanly).
 #[inline]
 pub fn supported_multiview_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & MULTIVIEW_FEATURES
 }
 
-/// Returns `true` when `device` was created with [`MULTIVIEW_FEATURES`] enabled.
+/// Returns `true` when `device` was created with [`wgpu::Features::MULTIVIEW`] enabled.
 #[inline]
 pub fn supports_multiview(device: &wgpu::Device) -> bool {
-    device.features().contains(MULTIVIEW_FEATURES)
+    device.features().contains(wgpu::Features::MULTIVIEW)
+}
+
+/// Normalizes a requested MSAA `samples` count (`1`, `2`, `4`) to the nearest sample count
+/// supported on `2`-layer `D2Array` multiview targets by `device`.
+///
+/// Falls back to `1` when [`supports_multisample_array`] is `false`, to `2` when `samples == 2`
+/// and [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is enabled, and to `4` for
+/// `samples >= 3` (or `samples == 2` without adapter-specific format features).
+#[inline]
+pub fn normalize_multiview_samples(device: &wgpu::Device, samples: u32) -> u32 {
+    if samples <= 1 || !supports_multisample_array(device) {
+        return 1;
+    }
+    if samples == 2
+        && device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        2
+    } else {
+        4
+    }
+}
+
+/// Returns `true` when `device` supports single-pass multiview rendering at the exact requested
+/// MSAA `samples` count (`0`/`1` = single-sample, `2` = `2×` MSAA, `4` = `4×` MSAA).
+#[inline]
+pub fn supports_multiview_samples(device: &wgpu::Device, samples: u32) -> bool {
+    supports_multiview(device)
+        && match samples {
+            0 | 1 => true,
+            2 => {
+                supports_multisample_array(device)
+                    && device
+                        .features()
+                        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            }
+            4 => supports_multisample_array(device),
+            _ => false,
+        }
 }
 
 /// Errors raised by `relic-render`.

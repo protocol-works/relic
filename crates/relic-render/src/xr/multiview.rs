@@ -118,15 +118,18 @@ pub struct StereoMultiviewAttachments {
 }
 
 impl StereoMultiviewAttachments {
-    /// Allocates a `2`-layer `D2Array` depth texture for per-eye dimensions `(width, height)`.
+    /// Allocates a `2`-layer `D2Array` depth texture (plus a transient `2`-layer `D2Array` MSAA
+    /// color texture when `formats.samples > 1` and [`crate::supports_multisample_array`] is
+    /// enabled on `device`) for per-eye dimensions `(width, height)`.
     ///
-    /// Note: WebGPU / `wgpu` forbids `sample_count > 1` on `D2Array` (`depth_or_array_layers > 1`)
-    /// textures, so `samples` is clamped to `1` here (`formats.samples` is normalized to `1`).
-    /// Callers requesting hardware MSAA (`samples > 1`) should fall back to two-pass
-    /// [`crate::Renderer::encode_stereo_into`].
+    /// Both the transient MSAA color attachment (`resolve_target = color_view`) and MSAA depth
+    /// attachment use [`wgpu::StoreOp::Discard`] inside [`MultiviewTarget::begin_clear_pass`] so
+    /// tile-based mobile GPUs (such as Adreno 740 on Quest 3) resolve `2×`/`4×` MSAA entirely in
+    /// on-chip GMEM without flushing multisampled tiles to DRAM. When `device` lacks
+    /// [`wgpu::Features::MULTISAMPLE_ARRAY`], `samples` degrades gracefully to `1`.
     pub fn new(device: &wgpu::Device, width: u32, height: u32, formats: TargetFormats) -> Self {
         let (width, height) = (width.max(1), height.max(1));
-        let samples = 1_u32;
+        let samples = crate::normalize_multiview_samples(device, formats.samples);
         let size = wgpu::Extent3d {
             width,
             height,
@@ -138,6 +141,20 @@ impl StereoMultiviewAttachments {
             array_layer_count: Some(2),
             ..Default::default()
         };
+        let msaa_view = (samples > 1).then(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("relic-xr-multiview-msaa"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: formats.color,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&array_view_desc)
+        });
         let depth_view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("relic-xr-multiview-depth"),
@@ -154,12 +171,13 @@ impl StereoMultiviewAttachments {
             width,
             height,
             formats: TargetFormats { samples, ..formats },
-            msaa_view: None,
+            msaa_view,
             depth_view,
         }
     }
 
-    /// Reallocates attachments only when `(width, height, formats)` changes.
+    /// Reallocates attachments only when `(width, height)` or normalized `formats` (including MSAA
+    /// sample count `1`, `2`, or `4`) changes.
     pub fn ensure_size(
         &mut self,
         device: &wgpu::Device,
@@ -168,8 +186,9 @@ impl StereoMultiviewAttachments {
         formats: TargetFormats,
     ) -> bool {
         let (w, h) = (width.max(1), height.max(1));
+        let samples = crate::normalize_multiview_samples(device, formats.samples);
         let norm = TargetFormats {
-            samples: 1,
+            samples,
             ..formats
         };
         if self.width == w && self.height == h && self.formats == norm {
@@ -722,5 +741,174 @@ mod tests {
             diff_pixels > 30,
             "multiview SkinnedMesh layers must exhibit stereo parallax (diff_pixels={diff_pixels})"
         );
+    }
+
+    #[test]
+    fn multiview_msaa_2x_and_4x_resolve_into_single_sample_array_swapchain() {
+        let Ok(gpu) = GpuContext::headless_with(GpuContextOptions::new().with_multiview(true))
+        else {
+            return;
+        };
+        if !supports_multiview(&gpu.device) || !crate::supports_multisample_array(&gpu.device) {
+            return;
+        }
+
+        let mut scene = Scene::new()
+            .with_background(0x081018)
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.3, 0.8, 0.4), 2.5));
+        scene.add_mesh(Mesh::new(
+            BoxGeometry::cube(1.2),
+            StandardMaterial::from_hex(0xe87830).with_roughness(0.35),
+        ));
+        scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::new(0.5, 1.4, 0.1),
+                StandardMaterial::from_hex(0x55cc66)
+                    .with_alpha_cutoff(0.5)
+                    .with_alpha_to_coverage(true),
+            )
+            .with_xyz(0.35, 0.0, 0.4),
+        );
+
+        let (w, h) = (64_u32, 64_u32);
+        let base_formats = TargetFormats::single_sample();
+        let color_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-mv-msaa-resolve-color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: base_formats.color,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_array_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(2),
+            ..Default::default()
+        });
+
+        let mut attachments = StereoMultiviewAttachments::new(&gpu.device, w, h, base_formats);
+        let mut renderer = Renderer::new(&gpu.device, base_formats);
+        let mask_verts = [[-4.0_f32, -4.0], [-2.5, -4.0], [-2.5, -2.5]];
+        let mask_indices = [0_u32, 1, 2];
+        renderer.set_hidden_area_masks(Some((&mask_verts, &mask_indices)), None);
+
+        let stereo_views = XrStereoViews::from_head_pose(
+            XrPose::from_position(Vec3::new(0.0, 0.0, 3.0)),
+            0.4,
+            1.0,
+            1.0,
+        );
+
+        for requested_samples in [2_u32, 4, 1] {
+            if !crate::supports_multiview_samples(&gpu.device, requested_samples) {
+                continue;
+            }
+            let req_formats = TargetFormats {
+                samples: requested_samples,
+                ..base_formats
+            };
+            assert!(attachments.ensure_size(&gpu.device, w, h, req_formats));
+            assert_eq!(attachments.formats().samples, requested_samples);
+            assert!(
+                renderer.can_encode_stereo_multiview_with_samples(
+                    &gpu.device,
+                    &scene,
+                    requested_samples,
+                )
+            );
+            renderer.configure_stereo_multiview(&gpu.device, req_formats);
+            let _ = renderer.warm_scene(
+                &gpu.device,
+                &gpu.queue,
+                &scene,
+                crate::WarmBudget::unlimited(),
+            );
+
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("test-mv-msaa-encoder"),
+                });
+            renderer.encode_stereo_multiview_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &scene,
+                &stereo_views,
+                attachments.target(&color_array_view),
+            );
+
+            let bpr = 256_u32;
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test-mv-msaa-readback"),
+                size: u64::from(bpr * h * 2),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            for layer in 0..2_u32 {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &color_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: u64::from(layer * bpr * h),
+                            bytes_per_row: Some(bpr),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            gpu.queue.submit([encoder.finish()]);
+
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                tx.send(res).expect("send map result");
+            });
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll device");
+            rx.recv().expect("map channel").expect("map buffer");
+
+            let mapped = slice.get_mapped_range().expect("mapped range");
+            let layer_bytes = (bpr * h) as usize;
+            let left = &mapped[..layer_bytes];
+            let right = &mapped[layer_bytes..layer_bytes * 2];
+            let count_lit = |buf: &[u8]| {
+                (0..h as usize)
+                    .flat_map(|y| (0..w as usize).map(move |x| y * bpr as usize + x * 4))
+                    .filter(|&o| buf[o] > 80 || buf[o + 1] > 80)
+                    .count()
+            };
+            assert!(
+                count_lit(left) > 50,
+                "left eye must resolve {requested_samples}x multiview MSAA"
+            );
+            assert!(
+                count_lit(right) > 50,
+                "right eye must resolve {requested_samples}x multiview MSAA"
+            );
+        }
     }
 }

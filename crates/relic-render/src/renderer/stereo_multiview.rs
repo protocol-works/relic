@@ -185,7 +185,8 @@ impl Renderer {
 
     /// Pre-configures internal pipeline caches (`SharedMeshPipelines`, `SkyboxPass`,
     /// `AtmosphereState`, `SkinnedMeshPass`, `ShaderPass`) for single-pass stereoscopic
-    /// `VK_KHR_multiview` (`multiview_mask = 0b11`) targeting `formats`.
+    /// `VK_KHR_multiview` (`multiview_mask = 0b11`) targeting `formats` (supporting `1×`, `2×`,
+    /// and `4×` MSAA when [`crate::supports_multisample_array`] is active on `device`).
     ///
     /// Call this (alongside [`Self::set_hdr_output`]`(false)` / [`Self::set_direct_exposure`] when
     /// rendering Direct LDR) before [`Self::warm_scene`] so startup and transition pre-warming
@@ -197,26 +198,37 @@ impl Renderer {
         formats: crate::context::TargetFormats,
     ) {
         if crate::supports_multiview(device) {
-            let single_sample = crate::context::TargetFormats {
-                samples: 1,
-                ..formats
-            };
-            self.ensure_formats_with_multiview(device, single_sample, STEREO_MULTIVIEW_MASK);
+            let samples = crate::normalize_multiview_samples(device, formats.samples);
+            let mv_formats = crate::context::TargetFormats { samples, ..formats };
+            self.ensure_formats_with_multiview(device, mv_formats, STEREO_MULTIVIEW_MASK);
         } else {
             self.ensure_formats(device, formats);
         }
     }
 
-    /// Returns `true` when `device` supports [`wgpu::Features::MULTIVIEW`], the renderer's active
-    /// target sample count is `1` (`wgpu` forbids `sample_count > 1` on `D2Array` textures), and
-    /// `scene` only uses render passes supported by [`Self::encode_stereo_multiview_into`]
-    /// (standard/instanced PBR meshes, skybox/atmosphere backdrop, and non-capturing water).
+    /// Returns `true` when `device` supports [`wgpu::Features::MULTIVIEW`] at the renderer's
+    /// active target sample count (`1×`, or `2×`/`4×` MSAA with
+    /// [`wgpu::Features::MULTISAMPLE_ARRAY`]), and `scene` only uses render passes supported by
+    /// [`Self::encode_stereo_multiview_into`] (standard/instanced PBR meshes, skinned meshes,
+    /// custom WGSL shaders, skybox/atmosphere backdrop, points, and non-capturing water).
     ///
     /// Callers can check this before choosing between single-pass stereo multiview and the
-    /// two-pass [`Self::encode_stereo_into`] fallback (for example when hardware MSAA, planar
-    /// mirrors, decals, ribbons, or screen-space refractive transmission are active).
+    /// two-pass [`Self::encode_stereo_into`] fallback (for example when planar mirrors, decals,
+    /// ribbons, or screen-space refractive transmission are active).
     pub fn can_encode_stereo_multiview(&self, device: &wgpu::Device, scene: &Scene) -> bool {
-        if !crate::supports_multiview(device) || self.formats.samples > 1 {
+        self.can_encode_stereo_multiview_with_samples(device, scene, self.formats.samples)
+    }
+
+    /// Like [`Self::can_encode_stereo_multiview`], checking support against an explicit candidate
+    /// MSAA `samples` count (`1`, `2`, or `4`) rather than the renderer's currently configured
+    /// [`crate::TargetFormats::samples`].
+    pub fn can_encode_stereo_multiview_with_samples(
+        &self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        samples: u32,
+    ) -> bool {
+        if !crate::supports_multiview_samples(device, samples) {
             return false;
         }
         if scene.box_bevel.abs() > 1e-6 {

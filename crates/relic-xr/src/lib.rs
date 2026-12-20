@@ -48,8 +48,8 @@ pub mod openxr_backend;
 
 pub use config::{
     DEFAULT_HEADLESS_EYE_EXTENT, VisibilityMaskMesh, XrActionProfile, XrActions, XrBlendMode,
-    XrConfig, XrError, XrFoveationLevel, XrFrame, XrPerformanceLevel, XrReferenceSpace,
-    XrSessionState,
+    XrConfig, XrError, XrFoveationLevel, XrFrame, XrPerformanceLevel, XrQuadLayer, XrQuadLayerId,
+    XrReferenceSpace, XrSessionState,
 };
 pub use mock::HeadlessXrBackend;
 #[cfg(feature = "openxr")]
@@ -520,6 +520,32 @@ mod tests {
             left_rgba, right_rgba,
             "left and right stereo frames must differ due to IPD parallax"
         );
+    }
+
+    #[test]
+    fn quad_layer_ray_intersection_maps_top_left_uv_and_rejects_backfaces_or_hidden() {
+        let pose = XrPose::new(Vec3::new(0.0, 1.4, -1.2), Quat::IDENTITY);
+        let quad = XrQuadLayer::new(pose, [0.8, 0.5]);
+
+        // Center hit -> (u = 0.5, v = 0.5) at distance 1.2 m.
+        let center_ray = XrPose::new(Vec3::new(0.0, 1.4, 0.0), Quat::IDENTITY).ray();
+        let (dist, [u, v]) = quad.intersect_ray(&center_ray).expect("center hit");
+        assert!((dist - 1.2).abs() < 1.0e-5);
+        assert!((u - 0.5).abs() < 1.0e-5 && (v - 0.5).abs() < 1.0e-5);
+
+        // Top-left corner (-0.4, +0.25) -> (u = 0.0, v = 0.0).
+        let tl_ray = XrPose::new(Vec3::new(-0.4, 1.65, 0.0), Quat::IDENTITY).ray();
+        let (_, [tu, tv]) = quad.intersect_ray(&tl_ray).expect("top-left hit");
+        assert!(tu.abs() < 1.0e-5 && tv.abs() < 1.0e-5);
+
+        // Hidden quad and backface ray must both return None.
+        assert!(quad.with_visible(false).intersect_ray(&center_ray).is_none());
+        let back_ray = XrPose::new(
+            Vec3::new(0.0, 1.4, -2.0),
+            Quat::from_rotation_y(std::f32::consts::PI),
+        )
+        .ray();
+        assert!(quad.intersect_ray(&back_ray).is_none());
     }
 
     #[cfg(feature = "openxr")]

@@ -411,7 +411,7 @@ impl XrConfig {
     }
 
     /// Sets the [`XrFoveationLevel`] requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
-    /// when compiled with `feature = "openxr-foveation"` and `samples == 1` (`Off` by default).
+    /// when compiled with `feature = "openxr-foveation"` (`Off` by default).
     #[inline]
     #[must_use]
     pub const fn with_foveation_level(mut self, level: XrFoveationLevel) -> Self {
@@ -617,5 +617,111 @@ impl XrFrame {
             eye_extent,
             color_format: DEFAULT_COLOR_FORMAT,
         }
+    }
+}
+
+/// Handle to an allocated OpenXR `XrCompositionLayerQuad` swapchain on [`crate::OpenXrBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct XrQuadLayerId(pub u32);
+
+/// Placement, physical meter dimensions, alpha mode, and visibility of an OpenXR
+/// `XrCompositionLayerQuad` overlay composited directly by the headset runtime after the 3D
+/// stereo projection layer.
+///
+/// The quad is centered at [`Self::pose`] in the session's reference space, spanning
+/// `[-width / 2, +width / 2]` along local `+X` (right) and `[-height / 2, +height / 2]` along
+/// local `+Y` (up), with its front face normal pointing along local `+Z` (toward the viewer).
+/// Top-left pixel `(0, 0)` of the uploaded `RGBA8` buffer maps to `(-width / 2, +height / 2)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XrQuadLayer {
+    /// Center pose of the quad in the XR session's reference space.
+    pub pose: XrPose,
+    /// Physical `[width, height]` of the quad in meters (`> 0.0` to display).
+    pub size_meters: [f32; 2],
+    /// Whether the XR compositor should display this quad layer on subsequent frames.
+    pub visible: bool,
+    /// Whether uploaded `RGBA8` pixels use straight / unpremultiplied alpha (`true`, default,
+    /// setting `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT`) or premultiplied alpha (`false`).
+    pub unpremultiplied_alpha: bool,
+}
+
+impl Default for XrQuadLayer {
+    fn default() -> Self {
+        Self {
+            pose: XrPose::IDENTITY,
+            size_meters: [0.6, 0.4],
+            visible: false,
+            unpremultiplied_alpha: true,
+        }
+    }
+}
+
+impl XrQuadLayer {
+    /// Creates a visible quad layer centered at `pose` with physical dimensions `size_meters`
+    /// (`[width_m, height_m]`) and straight / unpremultiplied source-alpha blending.
+    #[inline]
+    pub const fn new(pose: XrPose, size_meters: [f32; 2]) -> Self {
+        Self {
+            pose,
+            size_meters,
+            visible: true,
+            unpremultiplied_alpha: true,
+        }
+    }
+
+    /// Sets whether this quad layer is composited (`true`) or hidden (`false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Sets whether uploaded `RGBA8` pixels use straight / unpremultiplied alpha (`true`, default)
+    /// or premultiplied alpha (`false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_unpremultiplied_alpha(mut self, unpremultiplied: bool) -> Self {
+        self.unpremultiplied_alpha = unpremultiplied;
+        self
+    }
+
+    /// Intersects a pointing [`Ray`] (in the same reference space as [`Self::pose`]) against the
+    /// front (`+Z`) face of this quad when [`Self::visible`] is `true`.
+    ///
+    /// Returns `Some((distance_meters, [u, v]))` where `u` and `v` lie in `0.0..=1.0` with
+    /// `[0.0, 0.0]` at the top-left pixel `(0, 0)` and `[1.0, 1.0]` at the bottom-right pixel
+    /// `(width, height)`.
+    pub fn intersect_ray(&self, ray: &Ray) -> Option<(f32, [f32; 2])> {
+        let [w, h] = self.size_meters;
+        if !self.visible || !w.is_finite() || !h.is_finite() || w <= 1.0e-6 || h <= 1.0e-6 {
+            return None;
+        }
+        let rot = if self.pose.orientation.is_finite()
+            && self.pose.orientation.length_squared() > 1.0e-12
+        {
+            self.pose.orientation.normalize()
+        } else {
+            relic_core::glam::Quat::IDENTITY
+        };
+        let inv_rot = rot.conjugate();
+        let local_origin = inv_rot * (ray.origin - self.pose.position);
+        let local_dir = inv_rot * ray.dir;
+        // Front face normal is `+Z`; rays hitting from the front travel with `local_dir.z < 0`.
+        if local_dir.z >= -1.0e-6 {
+            return None;
+        }
+        let t = -local_origin.z / local_dir.z;
+        if !t.is_finite() || t <= 0.0 {
+            return None;
+        }
+        let hit = local_origin + local_dir * t;
+        let u = hit.x / w + 0.5;
+        let v = 0.5 - hit.y / h;
+        (0.0..=1.0)
+            .contains(&u)
+            .then_some(())
+            .filter(|_| (0.0..=1.0).contains(&v))
+            .map(|_| (t, [u, v]))
     }
 }

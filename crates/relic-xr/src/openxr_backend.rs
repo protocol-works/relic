@@ -5,6 +5,7 @@
 mod extensions;
 mod foveation;
 mod poses;
+mod quad;
 mod space_warp;
 mod visibility_mask;
 mod vulkan;
@@ -25,7 +26,7 @@ use self::vulkan::{
 use crate::{XrBackend, XrPerformanceLevel};
 use crate::config::{
     VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFoveationLevel, XrFrame,
-    XrSessionState, sanitize_sub_extent,
+    XrQuadLayer, XrQuadLayerId, XrSessionState, sanitize_sub_extent,
 };
 
 struct BoundActions {
@@ -60,6 +61,7 @@ pub struct OpenXrBackend {
     space: openxr::Space,
     blend_mode: openxr::EnvironmentBlendMode,
     swapchain: StereoSwapchain,
+    quad_layers: Vec<quad::QuadSwapchain>,
     space_warp: Option<space_warp::SpaceWarpSwapchains>,
     space_warp_extent: Option<[u32; 2]>,
     visibility_masks: visibility_mask::VisibilityMasks,
@@ -340,6 +342,7 @@ impl OpenXrBackend {
             space,
             blend_mode,
             swapchain,
+            quad_layers: Vec::new(),
             space_warp,
             space_warp_extent,
             visibility_masks,
@@ -529,6 +532,7 @@ fn end_projection_frame(
     space: &openxr::Space,
     blend_mode: openxr::EnvironmentBlendMode,
     layer_settings: Option<&openxr::sys::CompositionLayerSettingsFB>,
+    quad_layers: &[quad::QuadSwapchain],
     time: openxr::Time,
     proj_views: &[openxr::CompositionLayerProjectionView<'_, openxr::Vulkan>; 2],
 ) -> Result<(), XrError> {
@@ -544,8 +548,23 @@ fn end_projection_frame(
     } else {
         base
     };
+    if quad_layers.is_empty() {
+        return frame_stream
+            .end(time, blend_mode, &[&layer])
+            .map_err(runtime_err);
+    }
+    let quads: Vec<openxr::CompositionLayerQuad<'_, openxr::Vulkan>> = quad_layers
+        .iter()
+        .filter_map(|q| q.composition_layer(space))
+        .collect();
+    let mut layers: Vec<&openxr::CompositionLayerBase<'_, openxr::Vulkan>> =
+        Vec::with_capacity(1 + quads.len());
+    layers.push(&layer);
+    for quad in &quads {
+        layers.push(quad);
+    }
     frame_stream
-        .end(time, blend_mode, &[&layer])
+        .end(time, blend_mode, &layers)
         .map_err(runtime_err)
 }
 
@@ -758,6 +777,7 @@ impl OpenXrBackend {
             &self.space,
             self.blend_mode,
             self.layer_settings.as_ref(),
+            &self.quad_layers,
             time,
             &proj_views,
         )
@@ -806,6 +826,7 @@ impl OpenXrBackend {
             &self.space,
             self.blend_mode,
             self.layer_settings.as_ref(),
+            &self.quad_layers,
             time,
             &proj_views,
         )
@@ -848,9 +869,73 @@ impl OpenXrBackend {
             &self.space,
             self.blend_mode,
             self.layer_settings.as_ref(),
+            &self.quad_layers,
             time,
             &proj_views,
         )
+    }
+
+    /// Allocates a 1-layer sRGB `RGBA8` OpenXR swapchain of `(width, height)` pixels for crisp
+    /// compositor-sampled `XrCompositionLayerQuad` overlays (such as floating VR HUDs and settings
+    /// menus).
+    ///
+    /// Newly created quad layers start hidden (`visible == false`) and are composited after the 3D
+    /// stereo projection layer once pixels have been uploaded via [`Self::update_quad_layer_rgba`]
+    /// and [`XrQuadLayer::visible`] is set via [`Self::set_quad_layer`].
+    pub fn create_quad_layer(&mut self, width: u32, height: u32) -> Result<XrQuadLayerId, XrError> {
+        let quad = quad::QuadSwapchain::create(&self.session, &self.device, width, height)?;
+        let id = XrQuadLayerId(self.quad_layers.len() as u32);
+        self.quad_layers.push(quad);
+        Ok(id)
+    }
+
+    /// Uploads tight top-to-bottom sRGB `RGBA8` pixels (`width * height * 4` bytes) into `id`'s
+    /// OpenXR quad swapchain.
+    ///
+    /// Only needs to be called when the overlay's pixel contents actually change; the OpenXR
+    /// swapchain retains its last uploaded image across subsequent frames at zero GPU cost.
+    pub fn update_quad_layer_rgba(
+        &mut self,
+        id: XrQuadLayerId,
+        rgba: &[u8],
+    ) -> Result<(), XrError> {
+        let slot = self
+            .quad_layers
+            .get_mut(id.0 as usize)
+            .ok_or_else(|| XrError::Runtime(format!("invalid XrQuadLayerId({})", id.0)))?;
+        slot.write_rgba(&self.device, &self.queue, rgba)
+    }
+
+    /// Updates `id`'s 3D reference-space [`XrQuadLayer`] placement (`pose`, `size_meters`,
+    /// `visible`, and `unpremultiplied_alpha`) without re-uploading texture pixels.
+    pub fn set_quad_layer(&mut self, id: XrQuadLayerId, layer: XrQuadLayer) -> Result<(), XrError> {
+        let slot = self
+            .quad_layers
+            .get_mut(id.0 as usize)
+            .ok_or_else(|| XrError::Runtime(format!("invalid XrQuadLayerId({})", id.0)))?;
+        slot.state = layer;
+        Ok(())
+    }
+
+    /// Shows or hides `id`'s quad composition layer without altering its pose or pixels.
+    pub fn set_quad_layer_visible(
+        &mut self,
+        id: XrQuadLayerId,
+        visible: bool,
+    ) -> Result<(), XrError> {
+        let slot = self
+            .quad_layers
+            .get_mut(id.0 as usize)
+            .ok_or_else(|| XrError::Runtime(format!("invalid XrQuadLayerId({})", id.0)))?;
+        slot.state.visible = visible;
+        Ok(())
+    }
+
+    /// Returns the current [`XrQuadLayer`] descriptor and pixel `[width, height]` of `id`, if valid.
+    #[inline]
+    pub fn quad_layer(&self, id: XrQuadLayerId) -> Option<(XrQuadLayer, [u32; 2])> {
+        let slot = self.quad_layers.get(id.0 as usize)?;
+        Some((slot.state, slot.extent()))
     }
 
     /// Applies haptic vibration feedback to `hand`'s controller with an explicit LRA frequency in
@@ -1237,6 +1322,7 @@ impl XrBackend for OpenXrBackend {
             &self.space,
             self.blend_mode,
             self.layer_settings.as_ref(),
+            &self.quad_layers,
             time,
             &proj_views,
         )

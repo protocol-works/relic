@@ -546,7 +546,14 @@ impl Renderer {
         scene: &Scene,
         frame: u64,
     ) {
-        let formats = self.formats;
+        let formats = if self.multiview_mask.is_some() {
+            TargetFormats {
+                samples: 1,
+                ..self.formats
+            }
+        } else {
+            self.formats
+        };
         let max_size = device.limits().max_texture_dimension_2d;
         let registry = scene.offscreen_views_id();
         // A target removed from the scene gives its texture back at once.
@@ -704,7 +711,14 @@ impl Renderer {
             used[probe.index()] = true;
         }
 
-        let formats = self.formats;
+        let formats = if self.multiview_mask.is_some() {
+            TargetFormats {
+                samples: 1,
+                ..self.formats
+            }
+        } else {
+            self.formats
+        };
         for (id, cube) in scene.cube_cameras() {
             if !used.get(id.index()).is_some_and(|used| *used) {
                 continue;
@@ -802,7 +816,14 @@ impl Renderer {
         if scene.reflectors().is_empty() {
             return;
         }
-        let formats = self.formats;
+        let formats = if self.multiview_mask.is_some() {
+            TargetFormats {
+                samples: 1,
+                ..self.formats
+            }
+        } else {
+            self.formats
+        };
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         // The pass is taken out while the reflections render, so no view draws a mirror.
