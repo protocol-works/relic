@@ -95,6 +95,13 @@ impl SkinCache {
         false
     }
 
+    /// Whether `node` has buffers that were used in `frame`, whatever mesh they hold.
+    pub(super) fn used_in(&self, node: NodeId, frame: u64) -> bool {
+        self.entries
+            .get(&node)
+            .is_some_and(|uploaded| uploaded.last_used == frame)
+    }
+
     /// The slot of `entry`, marked as drawn in `frame`, recording `entry`'s current mesh and
     /// morph weights as uploaded: the caller must perform [`SkinSlot::upload`].
     pub(super) fn sync(&mut self, entry: &SkinnedMeshEntry, frame: u64) -> SkinSlot {

@@ -104,10 +104,11 @@ pub struct WarmProgress {
     pub uploaded_meshes: usize,
     /// Number of render pipelines compiled during this call.
     pub compiled_pipelines: usize,
-    /// Total remaining un-warmed textures, meshes, and pipelines for this scene.
+    /// Total remaining un-warmed textures, meshes, and pipelines for this scene. A mesh whose
+    /// place is taken by one in use is not counted: see [`Renderer::warm_scene`].
     pub remaining: usize,
-    /// `true` once every texture, mesh, and pipeline needed by the scene is resident on the GPU
-    /// (`remaining == 0`).
+    /// `true` once every texture, mesh, and pipeline that can be made ready ahead of the scene is
+    /// resident on the GPU (`remaining == 0`).
     pub complete: bool,
 }
 
@@ -206,6 +207,11 @@ impl Renderer {
     /// drop them while warming spans multiple frames, and do not consume `budget`. Call this once
     /// per frame until [`WarmProgress::complete`] is `true` to stream an upcoming scene onto the
     /// GPU without a single-frame hitch.
+    ///
+    /// Instanced, batched and skinned meshes are kept per [`NodeId`], and scenes number their
+    /// nodes from the start. Where another mesh under the same node was drawn by the last frame, or
+    /// warmed since, that one stays: the mesh of `scene` counts as done and is uploaded when
+    /// `scene` is first drawn.
     ///
     /// On native backends (`Metal`, `Vulkan`, `DX12`), multiple missing render pipelines within
     /// `budget` are compiled concurrently via [`std::thread::scope`]; on `wasm32`, compilation
@@ -381,7 +387,9 @@ impl Renderer {
                 frame,
                 &mut tracker,
             );
-            if !self.skinned_meshes.touch_current(entry, frame) {
+            if !self.skinned_meshes.touch_current(entry, frame)
+                && !self.skinned_meshes.used_in(entry.node, frame)
+            {
                 if tracker.uploaded_meshes < tracker.budget.max_meshes {
                     let _ = self.ensure_skinned_mesh(device, queue, entry, frame);
                     tracker.uploaded_meshes += 1;
@@ -637,6 +645,11 @@ impl Renderer {
         if let Some(batch) = self.batches.get_mut(&key) {
             if batch.geo_key == geo_key {
                 batch.last_used = frame;
+                return;
+            }
+            // Drawn in the last frame, so most likely in the next one too. Taking its place would
+            // have both scenes upload theirs again every frame, without end.
+            if batch.last_used == frame {
                 return;
             }
             self.batches.remove(&key);
@@ -1055,17 +1068,21 @@ mod tests {
             "Scene B must replace Scene A's pre-warmed geometry batch instead of reusing Sphere"
         );
 
-        // 3. Re-warming Scene A after Scene B must replace the batch back to Sphere.
-        let prog_a2 =
-            renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
-        assert!(prog_a2.complete);
-        assert_eq!(
-            renderer
-                .batches
-                .get(&GeoKey::Instanced(node_a))
-                .map(|b| b.geo_key),
-            Some(GeoKey::Sphere)
-        );
+        // 3. Re-warming Scene A leaves the batch to Scene B while that is on screen, and replaces
+        //    it back to Sphere once it is not.
+        for (on_screen, kept) in [(&scene_b, GeoKey::Box), (&Scene::new(), GeoKey::Sphere)] {
+            renderer.prepare(&gpu.device, &gpu.queue, on_screen, &camera);
+            let prog_a2 =
+                renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
+            assert!(prog_a2.complete);
+            assert_eq!(
+                renderer
+                    .batches
+                    .get(&GeoKey::Instanced(node_a))
+                    .map(|b| b.geo_key),
+                Some(kept)
+            );
+        }
     }
 
     #[test]
