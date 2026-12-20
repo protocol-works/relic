@@ -5,7 +5,7 @@ use std::ptr;
 
 use openxr::sys;
 
-use crate::config::XrPerformanceLevel;
+use crate::config::{XrConfig, XrPerformanceLevel};
 
 /// Optional OpenXR extensions that were available and enabled on this instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,16 +16,19 @@ pub(super) struct ActiveExtensions {
     pub(super) visibility_mask: bool,
     pub(super) space_warp: bool,
     pub(super) composition_layer_settings: bool,
+    pub(super) foveation: bool,
 }
 
 /// Enables optional performance, display refresh rate, color space, visibility mask, SpaceWarp,
-/// and (when SpaceWarp is not requested) composition layer settings extensions when offered by
-/// the runtime.
+/// Fixed Foveated Rendering, and (when SpaceWarp is not requested) composition layer settings
+/// extensions when offered by the runtime.
 pub(super) fn enable_optional(
     available: &openxr::ExtensionSet,
     enabled: &mut openxr::ExtensionSet,
     want_layer_sharpening: bool,
+    config: &XrConfig,
 ) -> ActiveExtensions {
+    let foveation = super::foveation::should_enable_openxr_exts(available, config);
     let active = ActiveExtensions {
         performance_settings: available.ext_performance_settings,
         display_refresh_rate: available.fb_display_refresh_rate,
@@ -33,6 +36,7 @@ pub(super) fn enable_optional(
         visibility_mask: available.khr_visibility_mask,
         space_warp: available.fb_space_warp,
         composition_layer_settings: want_layer_sharpening && available.fb_composition_layer_settings,
+        foveation,
     };
     enabled.ext_performance_settings = active.performance_settings;
     enabled.fb_display_refresh_rate = active.display_refresh_rate;
@@ -40,6 +44,7 @@ pub(super) fn enable_optional(
     enabled.khr_visibility_mask = active.visibility_mask;
     enabled.fb_space_warp = active.space_warp;
     enabled.fb_composition_layer_settings = active.composition_layer_settings;
+    super::foveation::set_openxr_exts(available, enabled, active.foveation);
     active
 }
 

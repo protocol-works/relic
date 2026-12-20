@@ -3,6 +3,7 @@
 //! zero-copy `wgpu-hal` Vulkan swapchain wrapping into [`relic_render::StereoTarget`].
 
 mod extensions;
+mod foveation;
 mod poses;
 mod space_warp;
 mod visibility_mask;
@@ -23,7 +24,8 @@ use self::vulkan::{
 };
 use crate::XrBackend;
 use crate::config::{
-    VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFrame, XrSessionState,
+    VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFoveationLevel, XrFrame,
+    XrSessionState, sanitize_sub_extent,
 };
 
 struct BoundActions {
@@ -70,6 +72,9 @@ pub struct OpenXrBackend {
         openxr::sys::PerfSettingsDomainEXT,
         openxr::sys::PerfSettingsNotificationLevelEXT,
     )>,
+    sub_extent: Option<[u32; 2]>,
+    is_foveated: bool,
+    active_foveation: XrFoveationLevel,
     config: XrConfig,
     state: XrSessionState,
     session_running: bool,
@@ -120,8 +125,12 @@ impl OpenXrBackend {
             enabled_exts.khr_android_create_instance = available_exts.khr_android_create_instance;
         }
         let want_layer_sharpening = config.layer_sharpening && !config.space_warp;
-        let active_exts =
-            extensions::enable_optional(&available_exts, &mut enabled_exts, want_layer_sharpening);
+        let active_exts = extensions::enable_optional(
+            &available_exts,
+            &mut enabled_exts,
+            want_layer_sharpening,
+            &config,
+        );
 
         let xr_instance = xr_entry
             .create_instance(
@@ -130,7 +139,10 @@ impl OpenXrBackend {
                     application_version: config.app_version,
                     engine_name: "Relic",
                     engine_version: 1,
-                    api_version: openxr::Version::new(1, 0, 0),
+                    // Report OpenXR 1.0.34 headers: every OpenXR 1.0/1.1 runtime accepts any 1.0.x
+                    // patch version, while Meta Horizon OS strips `XrSwapchainCreateInfo::next`
+                    // (disabling `XR_FB_foveation` swapchains) when `api_version < 1.0.23`.
+                    api_version: openxr::Version::new(1, 0, 34),
                 },
                 &enabled_exts,
                 &[],
@@ -157,16 +169,23 @@ impl OpenXrBackend {
             )));
         }
 
-        let (
+        let vulkan::SharedVulkanDevice {
             wgpu_instance,
             wgpu_adapter,
             device,
             queue,
             vk_instance_raw,
-            vk_phys_dev_raw,
+            vk_phys_raw: vk_phys_dev_raw,
             vk_device_raw,
             queue_family_index,
-        ) = init_shared_vulkan_wgpu(&xr_instance, system, &config, target_vk_version)?;
+            vulkan_fdm_enabled,
+        } = init_shared_vulkan_wgpu(
+            &xr_instance,
+            system,
+            &config,
+            target_vk_version,
+            active_exts.foveation,
+        )?;
 
         // SAFETY: `vk_instance_raw`, `vk_phys_dev_raw`, and `vk_device_raw` were created through
         // `XR_KHR_vulkan_enable2` for `system` and outlive `session` (owned by `_wgpu_instance`
@@ -211,14 +230,59 @@ impl OpenXrBackend {
         };
         let (eye_w, eye_h) = extent(&view_cfgs[0]);
         let (right_w, right_h) = extent(&view_cfgs[1]);
-        let swapchain = create_stereo_swapchain(
-            &session,
-            &device,
-            vk_color_format,
-            wgpu_color_format,
-            (eye_w, eye_h),
-            (right_w, right_h),
-        )?;
+        #[cfg(feature = "openxr-foveation")]
+        let (swapchain, is_foveated, active_foveation) = if active_exts.foveation
+            && vulkan_fdm_enabled
+            && (eye_w, eye_h) == (right_w, right_h)
+        {
+            match foveation::create_foveated_array_swapchain(
+                &xr_instance,
+                &session,
+                &device,
+                vk_color_format,
+                wgpu_color_format,
+                eye_w,
+                eye_h,
+                config.foveation_level,
+            ) {
+                Ok(fov_swap) => (fov_swap, true, config.foveation_level),
+                Err(err) => {
+                    eprintln!("relic-xr: XR_FB_foveation_vulkan fallback to Off: {err}");
+                    let fallback = create_stereo_swapchain(
+                        &session,
+                        &device,
+                        vk_color_format,
+                        wgpu_color_format,
+                        (eye_w, eye_h),
+                        (right_w, right_h),
+                    )?;
+                    (fallback, false, XrFoveationLevel::Off)
+                }
+            }
+        } else {
+            let swap = create_stereo_swapchain(
+                &session,
+                &device,
+                vk_color_format,
+                wgpu_color_format,
+                (eye_w, eye_h),
+                (right_w, right_h),
+            )?;
+            (swap, false, XrFoveationLevel::Off)
+        };
+        #[cfg(not(feature = "openxr-foveation"))]
+        let (swapchain, is_foveated, active_foveation) = {
+            let _ = vulkan_fdm_enabled;
+            let swap = create_stereo_swapchain(
+                &session,
+                &device,
+                vk_color_format,
+                wgpu_color_format,
+                (eye_w, eye_h),
+                (right_w, right_h),
+            )?;
+            (swap, false, XrFoveationLevel::Off)
+        };
 
         let formats = swapchain_target_formats(wgpu_color_format, config.samples);
         let attachments = StereoSwapchainAttachments::new(&device, eye_w, eye_h, formats);
@@ -285,6 +349,9 @@ impl OpenXrBackend {
             layer_settings,
             current_refresh_rate_hz,
             last_perf_notification: None,
+            sub_extent: None,
+            is_foveated,
+            active_foveation,
             config,
             state: XrSessionState::Idle,
             session_running: false,
@@ -520,6 +587,60 @@ impl OpenXrBackend {
         }
     }
 
+    /// Sets or clears the per-eye Dynamic Resolution Scaling sub-extent `[width, height]` in
+    /// pixels (`None` submits the full [`XrBackend::eye_extent`]).
+    ///
+    /// When `Some([w, h])`, the submitted `CompositionLayerProjectionView::sub_image.image_rect`
+    /// is anchored at `(0, 0)` and clamped to even dimensions within `1..=eye_extent` (inspect the
+    /// exact clamped extent via [`Self::active_sub_extent`]). Pair with
+    /// [`relic_render::MultiviewTarget::with_viewport`] or
+    /// [`relic_render::StereoTarget::with_viewport`] so rendered pixels match `image_rect`.
+    /// Application SpaceWarp's dedicated quarter-resolution swapchain extent is unaffected.
+    #[inline]
+    pub fn set_sub_extent(&mut self, extent: Option<[u32; 2]>) {
+        self.sub_extent = extent;
+    }
+
+    /// Active per-eye pixel extent `[width, height]` submitted in `SwapchainSubImage::image_rect`
+    /// (even-aligned and clamped to `1..=self.eye_extent()`).
+    #[inline]
+    pub fn active_sub_extent(&self) -> [u32; 2] {
+        sanitize_sub_extent(self.sub_extent, self.eye_extent())
+    }
+
+    /// Whether the stereo color swapchain was allocated with hardware Fixed Foveated Rendering
+    /// (`XR_FB_foveation_vulkan` + `VK_EXT_fragment_density_map`).
+    #[inline]
+    pub const fn is_foveated(&self) -> bool {
+        self.is_foveated
+    }
+
+    /// Active [`XrFoveationLevel`] applied to the stereo color swapchain (`XrFoveationLevel::Off`
+    /// when foveation was not enabled or is unsupported).
+    #[inline]
+    pub const fn foveation_level(&self) -> XrFoveationLevel {
+        self.active_foveation
+    }
+
+    /// Dynamically updates the active [`XrFoveationLevel`] on a foveated swapchain via
+    /// `xrCreateFoveationProfileFB` + `xrUpdateSwapchainFB`.
+    ///
+    /// Returns `Ok(true)` if the new profile was applied, or `Ok(false)` when this session's
+    /// swapchain is not foveated ([`Self::is_foveated`] is `false`).
+    pub fn set_foveation_level(&mut self, level: XrFoveationLevel) -> Result<bool, XrError> {
+        let applied = foveation::apply_foveation_level(
+            &self.xr_instance,
+            &self.session,
+            &self.swapchain,
+            self.is_foveated,
+            level,
+        )?;
+        if applied {
+            self.active_foveation = level;
+        }
+        Ok(applied)
+    }
+
     /// Ends `frame` with zero composition layers (`xrEndFrame(..., &[])`) so the OpenXR runtime
     /// keeps its system loading transition active while the app finishes background loading,
     /// without stalling the frame loop or switching projection modes mid-session.
@@ -583,8 +704,10 @@ impl OpenXrBackend {
             record,
         )?;
         let sw_infos = sw.layer_infos(app_space_delta_pose, frame.views.near, frame.views.far);
-        let proj_views =
-            space_warp::attach_space_warp(self.swapchain.projection_views(&raw_views), &sw_infos);
+        let proj_views = space_warp::attach_space_warp(
+            self.swapchain.projection_views(&raw_views, self.sub_extent),
+            &sw_infos,
+        );
         end_projection_frame(
             &mut self.frame_stream,
             &self.space,
@@ -629,8 +752,10 @@ impl OpenXrBackend {
         };
         sw.render_multiview(&mut self.swapchain, &self.device, &self.queue, record)?;
         let sw_infos = sw.layer_infos(app_space_delta_pose, frame.views.near, frame.views.far);
-        let proj_views =
-            space_warp::attach_space_warp(self.swapchain.projection_views(&raw_views), &sw_infos);
+        let proj_views = space_warp::attach_space_warp(
+            self.swapchain.projection_views(&raw_views, self.sub_extent),
+            &sw_infos,
+        );
         end_projection_frame(
             &mut self.frame_stream,
             &self.space,
@@ -672,7 +797,7 @@ impl OpenXrBackend {
         };
         self.swapchain
             .render_multiview(&self.device, &self.queue, record)?;
-        let proj_views = self.swapchain.projection_views(&raw_views);
+        let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
             &mut self.frame_stream,
             &self.space,
@@ -681,6 +806,58 @@ impl OpenXrBackend {
             time,
             &proj_views,
         )
+    }
+
+    /// Applies haptic vibration feedback to `hand`'s controller with an explicit LRA frequency in
+    /// Hz (`frequency_hz <= 0.0` or non-finite uses `XR_FREQUENCY_UNSPECIFIED`).
+    ///
+    /// For Quest 3 Touch Plus linear resonant actuators, short high-frequency ticks (`~180 Hz`)
+    /// feel crisp for hover/UI cues while lower-frequency pulses (`~80 Hz`) feel deeper for
+    /// grab, dock, and snap feedback.
+    pub fn trigger_haptic_hz(
+        &mut self,
+        hand: XrHand,
+        amplitude: f32,
+        duration_secs: f32,
+        frequency_hz: f32,
+    ) -> Result<(), XrError> {
+        if self.state != XrSessionState::Focused {
+            return Ok(());
+        }
+        let amp = if amplitude.is_finite() {
+            amplitude.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let nanos = if duration_secs.is_finite() && duration_secs > 0.0 {
+            (f64::from(duration_secs) * 1.0e9) as i64
+        } else {
+            0
+        };
+        let freq = if frequency_hz.is_finite() && frequency_hz > 0.0 {
+            frequency_hz
+        } else {
+            openxr::FREQUENCY_UNSPECIFIED
+        };
+        let event = openxr::HapticVibration::new()
+            .amplitude(amp)
+            .duration(openxr::Duration::from_nanos(nanos))
+            .frequency(freq);
+        self.actions
+            .haptic
+            .apply_feedback(&self.session, self.actions.hand_paths[hand.index()], &event)
+            .map_err(runtime_err)
+    }
+
+    /// Stops any active haptic feedback on `hand`'s controller (`xrStopHapticFeedback`).
+    pub fn stop_haptic(&mut self, hand: XrHand) -> Result<(), XrError> {
+        if self.state != XrSessionState::Focused {
+            return Ok(());
+        }
+        self.actions
+            .haptic
+            .stop_feedback(&self.session, self.actions.hand_paths[hand.index()])
+            .map_err(runtime_err)
     }
 
     fn sample_actions(&self, time: openxr::Time) -> XrActions {
@@ -828,6 +1005,17 @@ impl XrBackend for OpenXrBackend {
                                 &self.session,
                                 self.config.refresh_rate_hz,
                             );
+                        }
+                        if self.is_foveated
+                            && let Err(err) = foveation::apply_foveation_level(
+                                &self.xr_instance,
+                                &self.session,
+                                &self.swapchain,
+                                self.is_foveated,
+                                self.active_foveation,
+                            )
+                        {
+                            eprintln!("relic-xr: apply_foveation_level on READY failed: {err}");
                         }
                     }
                     openxr::SessionState::SYNCHRONIZED => {
@@ -996,7 +1184,7 @@ impl XrBackend for OpenXrBackend {
 
         self.swapchain
             .render_eyes(&self.device, &self.queue, &self.attachments, record)?;
-        let proj_views = self.swapchain.projection_views(&raw_views);
+        let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
             &mut self.frame_stream,
             &self.space,
@@ -1013,26 +1201,6 @@ impl XrBackend for OpenXrBackend {
         amplitude: f32,
         duration_secs: f32,
     ) -> Result<(), XrError> {
-        if self.state != XrSessionState::Focused {
-            return Ok(());
-        }
-        let amp = if amplitude.is_finite() {
-            amplitude.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let nanos = if duration_secs.is_finite() && duration_secs > 0.0 {
-            (f64::from(duration_secs) * 1.0e9) as i64
-        } else {
-            0
-        };
-        let event = openxr::HapticVibration::new()
-            .amplitude(amp)
-            .duration(openxr::Duration::from_nanos(nanos))
-            .frequency(openxr::FREQUENCY_UNSPECIFIED);
-        self.actions
-            .haptic
-            .apply_feedback(&self.session, self.actions.hand_paths[hand.index()], &event)
-            .map_err(runtime_err)
+        self.trigger_haptic_hz(hand, amplitude, duration_secs, openxr::FREQUENCY_UNSPECIFIED)
     }
 }

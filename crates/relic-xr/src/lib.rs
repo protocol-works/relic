@@ -48,7 +48,8 @@ pub mod openxr_backend;
 
 pub use config::{
     DEFAULT_HEADLESS_EYE_EXTENT, VisibilityMaskMesh, XrActionProfile, XrActions, XrBlendMode,
-    XrConfig, XrError, XrFrame, XrPerformanceLevel, XrReferenceSpace, XrSessionState,
+    XrConfig, XrError, XrFoveationLevel, XrFrame, XrPerformanceLevel, XrReferenceSpace,
+    XrSessionState,
 };
 pub use mock::HeadlessXrBackend;
 #[cfg(feature = "openxr")]
@@ -367,6 +368,30 @@ mod tests {
         assert!(cfg.clone().with_space_warp(true).space_warp);
         assert!(!cfg.layer_sharpening);
         assert!(cfg.clone().with_layer_sharpening(true).layer_sharpening);
+        assert_eq!(cfg.foveation_level, XrFoveationLevel::Off);
+        assert_eq!(
+            cfg.clone()
+                .with_foveation_level(XrFoveationLevel::HighTop)
+                .foveation_level,
+            XrFoveationLevel::HighTop
+        );
+        assert_eq!(
+            config::sanitize_sub_extent(None, [1680, 1760]),
+            [1680, 1760]
+        );
+        assert_eq!(
+            config::sanitize_sub_extent(Some([1345, 1409]), [1680, 1760]),
+            [1344, 1408]
+        );
+        assert_eq!(
+            config::sanitize_sub_extent(Some([0, 1]), [1680, 1760]),
+            [2, 2]
+        );
+        assert_eq!(
+            config::sanitize_sub_extent(Some([4000, 4000]), [1428, 1496]),
+            [1428, 1496]
+        );
+        assert_eq!(config::sanitize_sub_extent(Some([5, 5]), [1, 1]), [1, 1]);
         assert!(!VisibilityMaskMesh::default().is_non_empty());
         assert!(
             VisibilityMaskMesh {

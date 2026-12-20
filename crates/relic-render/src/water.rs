@@ -83,6 +83,8 @@ pub(crate) struct WaterInputs {
     pub(crate) environment: bool,
     /// Whether the target takes unbounded radiance (no highlight roll-off).
     pub(crate) hdr_output: bool,
+    /// Linear exposure multiplier applied before AgX tone mapping when `hdr_output` is `false`.
+    pub(crate) direct_exposure: f32,
     /// Whether the interactive 2D shallow-water ripple heightfield is bound and active.
     #[cfg(feature = "water-ripples")]
     pub(crate) ripples_sim: bool,
@@ -193,7 +195,16 @@ impl WaterUniforms {
                 surface.distortion.max(0.0),
             ],
             size_fog: [entry.size.x, entry.size.y, fog_near, fog_range],
-            fog_hdr: rgb(fog_color, f32::from(u8::from(inputs.hdr_output))),
+            fog_hdr: rgb(
+                fog_color,
+                if inputs.hdr_output {
+                    1.0
+                } else if inputs.direct_exposure.is_finite() && inputs.direct_exposure > 0.0 {
+                    -inputs.direct_exposure
+                } else {
+                    -1.0
+                },
+            ),
             axis_x,
             axis_y,
             axis_z,
@@ -705,6 +716,7 @@ mod tests {
                 scene_behind: true,
                 environment: true,
                 hdr_output: true,
+                direct_exposure: 1.0,
                 #[cfg(feature = "water-ripples")]
                 ripples_sim: false,
             },

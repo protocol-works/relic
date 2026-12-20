@@ -1348,6 +1348,7 @@ impl Renderer {
             textures: &self.textures,
             right_camera,
             hdr_output,
+            direct_exposure: self.direct_exposure,
             frame,
         };
         let main_view = self.offscreen.pass.is_none();
@@ -1513,6 +1514,7 @@ impl Renderer {
             queue,
             encoder.as_deref_mut(),
             camera,
+            right_camera,
             formats,
             fog,
             &lit,
@@ -1896,9 +1898,10 @@ impl Renderer {
             });
             entry.last_used = frame;
         } else {
+            let mv = self.multiview_mask;
             let points = self
                 .points
-                .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
+                .get_or_insert_with(|| PointsPass::new_with_multiview(device, formats, 1024, mv));
             let entry = self.points_bgs.entry(key).or_insert_with(|| {
                 Cached::new(
                     points.bind_texture(device, texture.view(), texture.sampler()),
@@ -2154,6 +2157,8 @@ mod skin_cache;
 mod stats;
 #[cfg(feature = "xr")]
 mod stereo;
+#[cfg(feature = "xr")]
+mod stereo_multiview;
 mod taa_signature;
 mod texture_cache;
 #[cfg(feature = "vat")]

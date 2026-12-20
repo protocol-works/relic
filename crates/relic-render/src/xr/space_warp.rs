@@ -15,6 +15,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::mesh::{GpuVertex, InstanceData};
+use crate::post::TaaPrevInstance;
 use crate::xr::STEREO_MULTIVIEW_MASK;
 
 /// Pixel format required by `XR_FB_space_warp` for motion-vector swapchains.
@@ -72,6 +73,12 @@ struct SpaceWarpPipelines {
     right: Option<[wgpu::RenderPipeline; 2]>,
     /// `[cull_back, double_sided]` for single-pass `VK_KHR_multiview` (`0b11`).
     multiview: Option<[wgpu::RenderPipeline; 2]>,
+    /// `[cull_back, double_sided]` per-object dynamic motion for left eye (2-pass).
+    dyn_left: Option<[wgpu::RenderPipeline; 2]>,
+    /// `[cull_back, double_sided]` per-object dynamic motion for right eye (2-pass).
+    dyn_right: Option<[wgpu::RenderPipeline; 2]>,
+    /// `[cull_back, double_sided]` per-object dynamic motion for single-pass multiview (`0b11`).
+    dyn_multiview: Option<[wgpu::RenderPipeline; 2]>,
     /// Far-plane sky motion pipeline for left eye (2-pass).
     sky_left: Option<wgpu::RenderPipeline>,
     /// Far-plane sky motion pipeline for right eye (2-pass).
@@ -112,6 +119,9 @@ impl SpaceWarpPipelines {
             left: None,
             right: None,
             multiview: None,
+            dyn_left: None,
+            dyn_right: None,
+            dyn_multiview: None,
             sky_left: None,
             sky_right: None,
             sky_multiview: None,
@@ -125,6 +135,7 @@ impl SpaceWarpPipelines {
         source: &str,
         vs_entry: &str,
         multiview_mask: Option<NonZeroU32>,
+        dynamic: bool,
     ) -> [wgpu::RenderPipeline; 2] {
         let _ = &self.bgl;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -153,7 +164,24 @@ impl SpaceWarpPipelines {
                 shader_location: 3,
             },
         ];
-        let buffers = [
+        let prev_instance_attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 6,
+            },
+        ];
+        let static_buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -165,6 +193,20 @@ impl SpaceWarpPipelines {
                 attributes: &instance_attrs,
             }),
         ];
+        let dynamic_buffers = [
+            static_buffers[0].clone(),
+            static_buffers[1].clone(),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<TaaPrevInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &prev_instance_attrs,
+            }),
+        ];
+        let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = if dynamic {
+            &dynamic_buffers
+        } else {
+            &static_buffers
+        };
         let targets = [Some(wgpu::ColorTargetState {
             format: SPACE_WARP_MOTION_FORMAT,
             blend: None,
@@ -178,7 +220,7 @@ impl SpaceWarpPipelines {
                     module: &shader,
                     entry_point: Some(vs_entry),
                     compilation_options: Default::default(),
-                    buffers: &buffers,
+                    buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -257,7 +299,7 @@ impl SpaceWarpPipelines {
         })
     }
 
-    fn ensure_eye(&mut self, device: &wgpu::Device, eye: XrEye) {
+    fn ensure_eye(&mut self, device: &wgpu::Device, eye: XrEye, need_dynamic: bool) {
         match eye {
             XrEye::Left => {
                 if self.left.is_none() {
@@ -267,6 +309,17 @@ impl SpaceWarpPipelines {
                         SPACE_WARP_SINGLE_WGSL,
                         "vs_left",
                         None,
+                        false,
+                    ));
+                }
+                if need_dynamic && self.dyn_left.is_none() {
+                    self.dyn_left = Some(self.build_pair(
+                        device,
+                        "relic-xr-spacewarp-dyn-left",
+                        SPACE_WARP_SINGLE_WGSL,
+                        "vs_dyn_left",
+                        None,
+                        true,
                     ));
                 }
                 if self.sky_left.is_none() {
@@ -288,6 +341,17 @@ impl SpaceWarpPipelines {
                         SPACE_WARP_SINGLE_WGSL,
                         "vs_right",
                         None,
+                        false,
+                    ));
+                }
+                if need_dynamic && self.dyn_right.is_none() {
+                    self.dyn_right = Some(self.build_pair(
+                        device,
+                        "relic-xr-spacewarp-dyn-right",
+                        SPACE_WARP_SINGLE_WGSL,
+                        "vs_dyn_right",
+                        None,
+                        true,
                     ));
                 }
                 if self.sky_right.is_none() {
@@ -304,7 +368,7 @@ impl SpaceWarpPipelines {
         }
     }
 
-    fn ensure_multiview(&mut self, device: &wgpu::Device) {
+    fn ensure_multiview(&mut self, device: &wgpu::Device, need_dynamic: bool) {
         if self.multiview.is_none() {
             self.multiview = Some(self.build_pair(
                 device,
@@ -312,6 +376,17 @@ impl SpaceWarpPipelines {
                 SPACE_WARP_MULTIVIEW_WGSL,
                 "vs_multiview",
                 STEREO_MULTIVIEW_MASK,
+                false,
+            ));
+        }
+        if need_dynamic && self.dyn_multiview.is_none() {
+            self.dyn_multiview = Some(self.build_pair(
+                device,
+                "relic-xr-spacewarp-dyn-multiview",
+                SPACE_WARP_MULTIVIEW_WGSL,
+                "vs_dyn_multiview",
+                STEREO_MULTIVIEW_MASK,
+                true,
             ));
         }
         if self.sky_multiview.is_none() {
@@ -355,6 +430,7 @@ impl SpaceWarpMotionState {
         curr_vp: [Mat4; 2],
         curr_sky_vp: [Mat4; 2],
         multiview: bool,
+        need_dynamic: bool,
     ) {
         let prev_vp = self.prev_view_proj.unwrap_or(curr_vp);
         let prev_sky = self.prev_sky_vp.unwrap_or(curr_sky_vp);
@@ -368,10 +444,10 @@ impl SpaceWarpMotionState {
             .pipelines
             .get_or_insert_with(|| SpaceWarpPipelines::new(device));
         if multiview {
-            pipes.ensure_multiview(device);
+            pipes.ensure_multiview(device, need_dynamic);
         } else {
-            pipes.ensure_eye(device, XrEye::Left);
-            pipes.ensure_eye(device, XrEye::Right);
+            pipes.ensure_eye(device, XrEye::Left, need_dynamic);
+            pipes.ensure_eye(device, XrEye::Right, need_dynamic);
         }
         let uniforms = SpaceWarpUniforms {
             curr_vp_left: curr_vp[0].to_cols_array_2d(),
@@ -392,6 +468,12 @@ impl SpaceWarpMotionState {
         self.pipelines.as_ref().and_then(|p| p.multiview.as_ref())
     }
 
+    pub(crate) fn dynamic_multiview_pipelines(&self) -> Option<&[wgpu::RenderPipeline; 2]> {
+        self.pipelines
+            .as_ref()
+            .and_then(|p| p.dyn_multiview.as_ref())
+    }
+
     pub(crate) fn sky_multiview_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
         self.pipelines
             .as_ref()
@@ -402,6 +484,13 @@ impl SpaceWarpMotionState {
         self.pipelines.as_ref().and_then(|p| match eye {
             XrEye::Left => p.left.as_ref(),
             XrEye::Right => p.right.as_ref(),
+        })
+    }
+
+    pub(crate) fn dynamic_eye_pipelines(&self, eye: XrEye) -> Option<&[wgpu::RenderPipeline; 2]> {
+        self.pipelines.as_ref().and_then(|p| match eye {
+            XrEye::Left => p.dyn_left.as_ref(),
+            XrEye::Right => p.dyn_right.as_ref(),
         })
     }
 
@@ -500,6 +589,46 @@ fn vs_right(v: VertIn) -> VertOut {
     return VertOut(curr, curr, prev);
 }
 
+struct DynVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) inst_pos_emissive: vec4<f32>,
+    @location(2) inst_scale_fog: vec4<f32>,
+    @location(3) inst_rot: vec4<f32>,
+    @location(4) prev_pos: vec4<f32>,
+    @location(5) prev_scale: vec4<f32>,
+    @location(6) prev_rot: vec4<f32>,
+};
+
+@vertex
+fn vs_dyn_left(v: DynVertIn) -> VertOut {
+    let curr_world = vec4<f32>(
+        v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale_fog.xyz),
+        1.0,
+    );
+    let prev_world = vec4<f32>(
+        v.prev_pos.xyz + quat_rotate(v.prev_rot, v.pos * v.prev_scale.xyz),
+        1.0,
+    );
+    let curr = u.curr_vp_left * curr_world;
+    let prev = u.prev_vp_left * prev_world;
+    return VertOut(curr, curr, prev);
+}
+
+@vertex
+fn vs_dyn_right(v: DynVertIn) -> VertOut {
+    let curr_world = vec4<f32>(
+        v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale_fog.xyz),
+        1.0,
+    );
+    let prev_world = vec4<f32>(
+        v.prev_pos.xyz + quat_rotate(v.prev_rot, v.pos * v.prev_scale.xyz),
+        1.0,
+    );
+    let curr = u.curr_vp_right * curr_world;
+    let prev = u.prev_vp_right * prev_world;
+    return VertOut(curr, curr, prev);
+}
+
 @fragment
 fn fs_motion(in: VertOut) -> @location(0) vec4<f32> {
     let curr_w = select(in.curr_clip.w, 1e-6, abs(in.curr_clip.w) < 1e-6);
@@ -585,6 +714,37 @@ fn vs_multiview(v: VertIn, @builtin(view_index) view_index: u32) -> VertOut {
     }
     let curr = curr_vp * world;
     let prev = prev_vp * world;
+    return VertOut(curr, curr, prev);
+}
+
+struct DynVertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) inst_pos_emissive: vec4<f32>,
+    @location(2) inst_scale_fog: vec4<f32>,
+    @location(3) inst_rot: vec4<f32>,
+    @location(4) prev_pos: vec4<f32>,
+    @location(5) prev_scale: vec4<f32>,
+    @location(6) prev_rot: vec4<f32>,
+};
+
+@vertex
+fn vs_dyn_multiview(v: DynVertIn, @builtin(view_index) view_index: u32) -> VertOut {
+    let curr_world = vec4<f32>(
+        v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale_fog.xyz),
+        1.0,
+    );
+    let prev_world = vec4<f32>(
+        v.prev_pos.xyz + quat_rotate(v.prev_rot, v.pos * v.prev_scale.xyz),
+        1.0,
+    );
+    var curr_vp = u.curr_vp_left;
+    var prev_vp = u.prev_vp_left;
+    if (view_index != 0u) {
+        curr_vp = u.curr_vp_right;
+        prev_vp = u.prev_vp_right;
+    }
+    let curr = curr_vp * curr_world;
+    let prev = prev_vp * prev_world;
     return VertOut(curr, curr, prev);
 }
 
@@ -875,6 +1035,45 @@ mod tests {
         assert!(
             m3[1] < -0.05,
             "camera moving +Y should produce negative Y NDC motion (+Y-up convention), got {m3:?}"
+        );
+
+        // Frame 4: camera stays completely stationary while the cube moves +0.35 in +X and +0.25
+        // in +Y -> per-object dynamic SpaceWarp pass must emit positive +X and +Y NDC motion!
+        if let Some(t) = scene.graph_mut().transform_mut(cube) {
+            t.position += Vec3::new(0.35, 0.25, 0.0);
+        }
+        {
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sw-f4"),
+                });
+            renderer.encode_stereo_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &scene,
+                &stereo_3,
+                StereoTarget::from_offscreen(&left_color, &right_color),
+            );
+            renderer.encode_space_warp_motion_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &stereo_3,
+                SpaceWarpMotionTarget::Stereo {
+                    left_motion: &lm_view,
+                    right_motion: &rm_view,
+                    left_depth: &ld_view,
+                    right_depth: &rd_view,
+                },
+            );
+            gpu.queue.submit([enc.finish()]);
+        }
+        let m4 = read_center_motion(&left_motion_tex);
+        assert!(
+            m4[0] > 0.04 && m4[1] > 0.02,
+            "moving object with stationary camera must emit positive +X/+Y NDC motion, got {m4:?}"
         );
     }
 }

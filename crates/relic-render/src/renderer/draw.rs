@@ -77,6 +77,29 @@ impl Renderer {
         self.direct_exposure
     }
 
+    /// Sets a base texture mip-level bias (`-2.0..=2.0`, default `0.0`) applied to material
+    /// texture lookups in the main view.
+    ///
+    /// A slight negative bias (for example `-0.5` paired with `4×–8×` anisotropic filtering)
+    /// sharpens textures in VR / sub-native render-scale modes at zero extra GPU pass cost.
+    pub fn set_texture_lod_bias(&mut self, bias: f32) {
+        self.lit_frame.base_texture_lod_bias = if bias.is_finite() {
+            bias.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Active base texture mip-level bias (see [`Self::set_texture_lod_bias`]).
+    #[expect(
+        clippy::misnamed_getters,
+        reason = "returns the caller-configured base_texture_lod_bias rather than the transient per-frame TAA upscaling bias"
+    )]
+    #[inline]
+    pub fn texture_lod_bias(&self) -> f32 {
+        self.lit_frame.base_texture_lod_bias
+    }
+
     /// Sets the square pixel dimension of the internal [`crate::ShadowAtlas`] (default
     /// [`crate::SHADOW_ATLAS_SIZE`] = `4096`, clamped to `2..=max_texture_dimension_2d`).
     ///
@@ -212,6 +235,7 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: crate::xr::EyeTarget<'_>,
+        viewport: Option<[u32; 2]>,
     ) -> bool {
         if !self.depth_prepass || !target.has_depth() || !self.opaque_draws.iter().any(|d| d.solid)
         {
@@ -221,6 +245,10 @@ impl Renderer {
         let Some(mut pass) = target.begin_depth_prepass(encoder, timestamps) else {
             return false;
         };
+        if let Some([vw, vh]) = viewport {
+            pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, vw, vh);
+        }
         self.record_depth_prepass_draws(&mut pass);
         true
     }

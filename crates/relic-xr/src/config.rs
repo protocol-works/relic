@@ -126,6 +126,24 @@ pub enum XrPerformanceLevel {
     Boost,
 }
 
+/// Fixed Foveated Rendering (FFR) peripheral coarsening level requested from the XR runtime via
+/// `XR_FB_foveation` + `XR_FB_foveation_configuration` when supported (`Off` by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrFoveationLevel {
+    /// Full `1:1` fragment shading across the entire eye viewport (`XR_FOVEATION_LEVEL_NONE_FB`).
+    #[default]
+    Off,
+    /// Mild peripheral coarsening (`XR_FOVEATION_LEVEL_LOW_FB`, `0°` vertical offset).
+    Low,
+    /// Balanced peripheral coarsening (`XR_FOVEATION_LEVEL_MEDIUM_FB`, `0°` vertical offset).
+    Medium,
+    /// Aggressive peripheral coarsening (`XR_FOVEATION_LEVEL_HIGH_FB`, `0°` vertical offset).
+    High,
+    /// Aggressive peripheral coarsening with the sharp foveal sweet spot shifted upward (`+5°`
+    /// vertical offset) so lower peripheral and ground tiles shade more coarsely.
+    HighTop,
+}
+
 /// Lifecycle state machine of an XR session (mirroring OpenXR `XrSessionState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum XrSessionState {
@@ -200,6 +218,9 @@ pub struct XrConfig {
     /// `XR_FB_composition_layer_settings` when supported and SpaceWarp is inactive (`false` by
     /// default).
     pub layer_sharpening: bool,
+    /// Fixed Foveated Rendering level requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
+    /// when compiled with `feature = "openxr-foveation"` and `samples == 1` (`Off` by default).
+    pub foveation_level: XrFoveationLevel,
     /// Optional [`wgpu::Features`] to enable where the adapter has them (none by default).
     pub optional_features: wgpu::Features,
     /// Fallback per-eye pixel extent `[width, height]` used by [`crate::HeadlessXrBackend`].
@@ -235,6 +256,7 @@ impl XrConfig {
             refresh_rate_hz: None,
             space_warp: false,
             layer_sharpening: false,
+            foveation_level: XrFoveationLevel::Off,
             optional_features: wgpu::Features::empty(),
             fallback_eye_extent: DEFAULT_HEADLESS_EYE_EXTENT,
             ipd_meters: DEFAULT_XR_IPD_METERS,
@@ -350,12 +372,21 @@ impl XrConfig {
     }
 
     /// Enables or disables hardware compositor super-sampling and quality sharpening via
-    /// `XR_FB_composition_layer_settings` (`NORMAL_SUPER_SAMPLING | QUALITY_SHARPENING`) when
-    /// supported by the runtime (`true` by default).
+    /// `XR_FB_composition_layer_settings` (`QUALITY_SHARPENING`) when supported by the runtime and
+    /// SpaceWarp is inactive (`false` by default).
     #[inline]
     #[must_use]
     pub const fn with_layer_sharpening(mut self, enabled: bool) -> Self {
         self.layer_sharpening = enabled;
+        self
+    }
+
+    /// Sets the [`XrFoveationLevel`] requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
+    /// when compiled with `feature = "openxr-foveation"` and `samples == 1` (`Off` by default).
+    #[inline]
+    #[must_use]
+    pub const fn with_foveation_level(mut self, level: XrFoveationLevel) -> Self {
+        self.foveation_level = level;
         self
     }
 
@@ -375,6 +406,30 @@ impl XrConfig {
         let scaled = (f64::from(recommended) * f64::from(self.render_scale)).round() as u32;
         scaled.clamp(1, max.max(1))
     }
+}
+
+/// Clamps an optional Dynamic Resolution Scaling sub-extent `requested` into `1..=max_extent`,
+/// aligning each axis down to an even pixel count (`>= 2` whenever `max_extent >= 2`) so stereo
+/// sub-viewports and OpenXR `SwapchainSubImage::image_rect` extents stay tile- and chroma-aligned.
+#[cfg(any(feature = "openxr", test))]
+pub(crate) fn sanitize_sub_extent(requested: Option<[u32; 2]>, max_extent: [u32; 2]) -> [u32; 2] {
+    let max_w = max_extent[0].max(1);
+    let max_h = max_extent[1].max(1);
+    let Some([req_w, req_h]) = requested else {
+        return [max_w, max_h];
+    };
+    let align_axis = |req: u32, max: u32| -> u32 {
+        let even_max = max & !1;
+        if even_max >= 2 {
+            (req.clamp(2, max) & !1).clamp(2, even_max)
+        } else {
+            1
+        }
+    };
+    [align_axis(req_w, max_w), align_axis(req_h, max_h)]
+}
+
+impl XrConfig {
 
     /// Sets the per-eye resolution `[width, height]` used by [`crate::HeadlessXrBackend`].
     #[inline]

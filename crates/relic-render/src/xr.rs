@@ -304,13 +304,20 @@ pub struct StereoTarget<'a> {
     pub left: EyeTarget<'a>,
     /// Right-eye render destination.
     pub right: EyeTarget<'a>,
+    /// Optional sub-viewport `[width, height]` in pixels (`(0, 0, vw, vh)`) for Dynamic
+    /// Resolution Scaling (`None` renders to each eye's full target extent).
+    pub viewport: Option<[u32; 2]>,
 }
 
 impl<'a> StereoTarget<'a> {
     /// Creates a [`StereoTarget`] from explicit left and right [`EyeTarget`]s.
     #[inline]
     pub const fn new(left: EyeTarget<'a>, right: EyeTarget<'a>) -> Self {
-        Self { left, right }
+        Self {
+            left,
+            right,
+            viewport: None,
+        }
     }
 
     /// Creates a [`StereoTarget`] backed by two Relic [`OffscreenTarget`]s.
@@ -319,6 +326,7 @@ impl<'a> StereoTarget<'a> {
         Self {
             left: EyeTarget::Offscreen(left),
             right: EyeTarget::Offscreen(right),
+            viewport: None,
         }
     }
 
@@ -348,7 +356,44 @@ impl<'a> StereoTarget<'a> {
         Self {
             left: EyeTarget::color_only_view(left_color, width, height, color_format),
             right: EyeTarget::color_only_view(right_color, width, height, color_format),
+            viewport: None,
         }
+    }
+
+    /// Restricts rendering on both eyes to a top-left sub-viewport `(0, 0, vw, vh)`, clamped to
+    /// `1..=eye_extent` for Dynamic Resolution Scaling.
+    #[inline]
+    #[must_use]
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        let max_w = self.left.width().min(self.right.width()).max(1);
+        let max_h = self.left.height().min(self.right.height()).max(1);
+        self.viewport = Some([width.clamp(1, max_w), height.clamp(1, max_h)]);
+        self
+    }
+
+    /// Clears any sub-viewport override, rendering to each eye's full target extent.
+    #[inline]
+    #[must_use]
+    pub const fn without_viewport(mut self) -> Self {
+        self.viewport = None;
+        self
+    }
+
+    /// Clamped sub-viewport `[vw, vh]` for `eye`, or `None` when rendering full-target.
+    #[inline]
+    pub fn clamped_viewport_for(self, eye: EyeTarget<'_>) -> Option<[u32; 2]> {
+        let max_w = eye.width().max(1);
+        let max_h = eye.height().max(1);
+        self.viewport
+            .map(|[w, h]| [w.clamp(1, max_w), h.clamp(1, max_h)])
+    }
+
+    /// Active pixel extent `[vw, vh]` rendered on the left eye this frame (clamped
+    /// [`Self::viewport`] when `Some`, otherwise `[self.width(), self.height()]`).
+    #[inline]
+    pub fn active_extent(self) -> [u32; 2] {
+        self.clamped_viewport_for(self.left)
+            .unwrap_or([self.width(), self.height()])
     }
 
     /// Left-eye pixel width.
@@ -631,6 +676,7 @@ impl StereoSwapchainAttachments {
                 height: self.height,
                 formats: self.formats,
             },
+            viewport: None,
         }
     }
 }

@@ -22,6 +22,10 @@ default = []
 # `wgpu-hal` Vulkan swapchain interop. Compiles on Linux, Windows, Android, and macOS without
 # requiring a link-time `libopenxr_loader` binary.
 openxr = ["dep:openxr", "dep:ash", "dep:wgpu-hal", "wgpu/vulkan"]
+# Hardware Fixed Foveated Rendering (`XR_FB_foveation` + `XR_FB_foveation_vulkan` +
+# `XR_FB_swapchain_update_state` + `VK_EXT_fragment_density_map`) via the patched `wgpu-hal`
+# `texture_from_raw_foveated` hook used by Quest builds.
+openxr-foveation = ["openxr"]
 # Forwards baseline WebGPU compute support (`GpuParticleSystem`, `GpuSpringCloth`, `FroxelFogConfig`).
 compute = ["relic-render/compute"]
 

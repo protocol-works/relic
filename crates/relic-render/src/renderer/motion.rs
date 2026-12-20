@@ -67,7 +67,10 @@ pub(super) struct MotionHistory {
 }
 
 /// Runs of consecutive indices in `sorted` that fall inside `range`.
-fn runs_within(sorted: &[u32], range: Range<u32>) -> impl Iterator<Item = Range<u32>> + '_ {
+pub(super) fn runs_within(
+    sorted: &[u32],
+    range: Range<u32>,
+) -> impl Iterator<Item = Range<u32>> + '_ {
     let first = sorted.partition_point(|&i| i < range.start);
     let last = sorted.partition_point(|&i| i < range.end);
     let inside = &sorted[first..last];
@@ -198,6 +201,32 @@ impl MotionHistory {
             batch.moved.push(index as u32);
         }
         batch.used = true;
+    }
+
+    /// Whether any opaque instanced mesh moved since the previous frame.
+    #[cfg(feature = "xr")]
+    #[inline]
+    pub(super) const fn has_moved(&self) -> bool {
+        self.enabled && self.moved
+    }
+
+    /// Uploads recorded previous-frame transforms for moved batches directly via `queue`.
+    #[cfg(feature = "xr")]
+    pub(super) fn upload_with_queue(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload(device, &mut uploader);
+    }
+
+    /// Returns the uploaded previous-instance buffer and ascending moved instance indices for
+    /// batch `key` when at least one instance in that batch moved this frame.
+    #[cfg(feature = "xr")]
+    pub(super) fn moved_batch(&self, key: &GeoKey) -> Option<(&wgpu::Buffer, &[u32])> {
+        let batch = self.batches.get(key)?;
+        if batch.moved.is_empty() {
+            return None;
+        }
+        let buf = batch.buffer.as_ref()?;
+        Some((buf, batch.moved.as_slice()))
     }
 
     /// Uploads the recorded placements of batches with motion, dropping batches that drew

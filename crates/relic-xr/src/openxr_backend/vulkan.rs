@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use ash::vk::{self, Handle};
 use relic_render::{StereoSwapchainAttachments, StereoTarget, TargetFormats};
 
-use crate::config::{XrBlendMode, XrConfig, XrError, XrReferenceSpace};
+use crate::config::{XrBlendMode, XrConfig, XrError, XrReferenceSpace, sanitize_sub_extent};
 
 pub(super) struct EyeSwapchain {
     pub(super) handle: openxr::Swapchain<openxr::Vulkan>,
@@ -172,6 +172,7 @@ impl StereoSwapchain {
     pub(super) fn projection_views<'a>(
         &'a self,
         raw_views: &[openxr::View; 2],
+        sub_extent: Option<[u32; 2]>,
     ) -> [openxr::CompositionLayerProjectionView<'a, openxr::Vulkan>; 2] {
         let rect = |width: u32, height: u32| openxr::Rect2Di {
             offset: openxr::Offset2Di { x: 0, y: 0 },
@@ -187,7 +188,8 @@ impl StereoSwapchain {
                 height,
                 ..
             } => {
-                let r = rect(*width, *height);
+                let [sub_w, sub_h] = sanitize_sub_extent(sub_extent, [*width, *height]);
+                let r = rect(sub_w, sub_h);
                 [
                     openxr::CompositionLayerProjectionView::new()
                         .pose(raw_views[0].pose)
@@ -209,26 +211,30 @@ impl StereoSwapchain {
                         ),
                 ]
             }
-            Self::Pair([left, right]) => [
-                openxr::CompositionLayerProjectionView::new()
-                    .pose(raw_views[0].pose)
-                    .fov(raw_views[0].fov)
-                    .sub_image(
-                        openxr::SwapchainSubImage::new()
-                            .swapchain(&left.handle)
-                            .image_array_index(0)
-                            .image_rect(rect(left.width, left.height)),
-                    ),
-                openxr::CompositionLayerProjectionView::new()
-                    .pose(raw_views[1].pose)
-                    .fov(raw_views[1].fov)
-                    .sub_image(
-                        openxr::SwapchainSubImage::new()
-                            .swapchain(&right.handle)
-                            .image_array_index(0)
-                            .image_rect(rect(right.width, right.height)),
-                    ),
-            ],
+            Self::Pair([left, right]) => {
+                let [lw, lh] = sanitize_sub_extent(sub_extent, [left.width, left.height]);
+                let [rw, rh] = sanitize_sub_extent(sub_extent, [right.width, right.height]);
+                [
+                    openxr::CompositionLayerProjectionView::new()
+                        .pose(raw_views[0].pose)
+                        .fov(raw_views[0].fov)
+                        .sub_image(
+                            openxr::SwapchainSubImage::new()
+                                .swapchain(&left.handle)
+                                .image_array_index(0)
+                                .image_rect(rect(lw, lh)),
+                        ),
+                    openxr::CompositionLayerProjectionView::new()
+                        .pose(raw_views[1].pose)
+                        .fov(raw_views[1].fov)
+                        .sub_image(
+                            openxr::SwapchainSubImage::new()
+                                .swapchain(&right.handle)
+                                .image_array_index(0)
+                                .image_rect(rect(rw, rh)),
+                        ),
+                ]
+            }
         }
     }
 }
@@ -238,28 +244,25 @@ fn runtime_err(err: impl std::fmt::Display) -> XrError {
     XrError::Runtime(err.to_string())
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "internal helper returning initialized wgpu objects alongside raw Vulkan FFI handles for xrCreateSession"
-)]
+pub(super) struct SharedVulkanDevice {
+    pub(super) wgpu_instance: wgpu::Instance,
+    pub(super) wgpu_adapter: wgpu::Adapter,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
+    pub(super) vk_instance_raw: u64,
+    pub(super) vk_phys_raw: u64,
+    pub(super) vk_device_raw: u64,
+    pub(super) queue_family_index: u32,
+    pub(super) vulkan_fdm_enabled: bool,
+}
+
 pub(super) fn init_shared_vulkan_wgpu(
     xr_instance: &openxr::Instance,
     system: openxr::SystemId,
     config: &XrConfig,
     target_vk_version: u32,
-) -> Result<
-    (
-        wgpu::Instance,
-        wgpu::Adapter,
-        wgpu::Device,
-        wgpu::Queue,
-        u64,
-        u64,
-        u64,
-        u32,
-    ),
-    XrError,
-> {
+    want_vulkan_fdm: bool,
+) -> Result<SharedVulkanDevice, XrError> {
     // SAFETY: Dynamically loads the system Vulkan loader (`libvulkan` / `vulkan-1.dll`).
     let vk_entry = unsafe { ash::Entry::load() }.map_err(|e| XrError::Vulkan(e.to_string()))?;
     let app_name_c =
@@ -367,6 +370,23 @@ pub(super) fn init_shared_vulkan_wgpu(
             }
         }
     }
+    #[cfg(feature = "openxr-foveation")]
+    let fdm_support = if want_vulkan_fdm {
+        super::foveation::query_vulkan_fdm_support(&vk_instance, vk_phys)
+    } else {
+        None
+    };
+    #[cfg(feature = "openxr-foveation")]
+    if let Some(sup) = fdm_support {
+        if !enabled_dev_exts.contains(&ash::ext::fragment_density_map::NAME) {
+            enabled_dev_exts.push(ash::ext::fragment_density_map::NAME);
+        }
+        if sup.fdm2_ext && !enabled_dev_exts.contains(&ash::ext::fragment_density_map2::NAME) {
+            enabled_dev_exts.push(ash::ext::fragment_density_map2::NAME);
+        }
+    }
+    #[cfg(not(feature = "openxr-foveation"))]
+    let _ = want_vulkan_fdm;
     let dev_ext_ptrs: Vec<*const std::ffi::c_char> =
         enabled_dev_exts.iter().map(|s| s.as_ptr()).collect();
     let mut phd_features = hal_exposed
@@ -394,6 +414,26 @@ pub(super) fn init_shared_vulkan_wgpu(
         }
         if !patched_16bit {
             vk_dev_info = vk_dev_info.push_next(&mut extra_16bit);
+        }
+    }
+    #[cfg(feature = "openxr-foveation")]
+    let mut extra_fdm = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
+    #[cfg(feature = "openxr-foveation")]
+    let mut extra_fdm2 = vk::PhysicalDeviceFragmentDensityMap2FeaturesEXT::default();
+    #[cfg(feature = "openxr-foveation")]
+    if let Some(sup) = fdm_support {
+        // SAFETY: `vk_dev_info.p_next` points to mutable Vulkan feature structs in scope.
+        let (patched_fdm, patched_fdm2) =
+            unsafe { super::foveation::patch_fdm_in_pnext(vk_dev_info.p_next, sup) };
+        if !patched_fdm {
+            extra_fdm = extra_fdm
+                .fragment_density_map(true)
+                .fragment_density_map_dynamic(sup.dynamic);
+            vk_dev_info = vk_dev_info.push_next(&mut extra_fdm);
+        }
+        if sup.fdm2_ext && !patched_fdm2 {
+            extra_fdm2.fragment_density_map_deferred = vk::Bool32::from(sup.deferred);
+            vk_dev_info = vk_dev_info.push_next(&mut extra_fdm2);
         }
     }
 
@@ -475,7 +515,12 @@ pub(super) fn init_shared_vulkan_wgpu(
         (inst, adapter, dev, q)
     };
 
-    Ok((
+    #[cfg(feature = "openxr-foveation")]
+    let vulkan_fdm_enabled = fdm_support.is_some();
+    #[cfg(not(feature = "openxr-foveation"))]
+    let vulkan_fdm_enabled = false;
+
+    Ok(SharedVulkanDevice {
         wgpu_instance,
         wgpu_adapter,
         device,
@@ -484,7 +529,8 @@ pub(super) fn init_shared_vulkan_wgpu(
         vk_phys_raw,
         vk_device_raw,
         queue_family_index,
-    ))
+        vulkan_fdm_enabled,
+    })
 }
 
 pub(super) fn select_blend_mode(

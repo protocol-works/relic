@@ -316,7 +316,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         var lit_uw = window_lit * (1.0 - fresnel_uw) + tir_lit * fresnel_uw;
         if u.fog_hdr.w < 0.5 {
-            lit_uw = tonemap_agx(max(lit_uw, vec3<f32>(0.0)));
+            let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
+            lit_uw = tonemap_agx(max(lit_uw * exp_s, vec3<f32>(0.0)));
         }
         var rgb = lit_uw + window_seen * (1.0 - fresnel_uw) + tir_seen * fresnel_uw;
 
@@ -326,7 +327,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let eye_tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-eye_path * 2.2));
         var uw_scatter = u.deep_shore.rgb * body_light;
         if u.fog_hdr.w < 0.5 {
-            uw_scatter = tonemap_agx(max(uw_scatter, vec3<f32>(0.0)));
+            let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
+            uw_scatter = tonemap_agx(max(uw_scatter * exp_s, vec3<f32>(0.0)));
         }
         rgb = mix(uw_scatter, rgb * eye_tint, eye_clear);
         return vec4<f32>(rgb, 1.0);
@@ -425,7 +427,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     // scene already has.
     var lit = lit_reflection * fresnel + glitter + scattered * (1.0 - fresnel);
     if u.fog_hdr.w < 0.5 {
-        lit = tonemap_agx(max(lit, vec3<f32>(0.0)));
+        let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
+        lit = tonemap_agx(max(lit * exp_s, vec3<f32>(0.0)));
     }
     var rgb = lit + seen_reflection * fresnel + seen_through * (1.0 - fresnel);
 

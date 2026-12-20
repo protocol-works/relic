@@ -24,9 +24,48 @@ pub struct MultiviewTarget<'a> {
     pub height: u32,
     /// Attachment formats of the multiview surface.
     pub formats: TargetFormats,
+    /// Optional sub-viewport `[width, height]` in pixels (`(0, 0, vw, vh)`) for Dynamic
+    /// Resolution Scaling (`None` renders to the full `(width, height)` target extent).
+    pub viewport: Option<[u32; 2]>,
 }
 
 impl<'a> MultiviewTarget<'a> {
+    /// Restricts rendering to a top-left sub-viewport `(0, 0, vw, vh)` clamped to
+    /// `1..=self.width` and `1..=self.height` for Dynamic Resolution Scaling.
+    #[inline]
+    #[must_use]
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        let max_w = self.width.max(1);
+        let max_h = self.height.max(1);
+        self.viewport = Some([width.clamp(1, max_w), height.clamp(1, max_h)]);
+        self
+    }
+
+    /// Clears any sub-viewport override, rendering to the full `(width, height)` target extent.
+    #[inline]
+    #[must_use]
+    pub const fn without_viewport(mut self) -> Self {
+        self.viewport = None;
+        self
+    }
+
+    /// Clamped sub-viewport `[vw, vh]` if configured, or `None` when rendering full-target.
+    #[inline]
+    pub fn clamped_viewport(self) -> Option<[u32; 2]> {
+        let max_w = self.width.max(1);
+        let max_h = self.height.max(1);
+        self.viewport
+            .map(|[w, h]| [w.clamp(1, max_w), h.clamp(1, max_h)])
+    }
+
+    /// Active pixel extent `[vw, vh]` rendered this frame (clamped [`Self::viewport`] when
+    /// `Some`, otherwise `[self.width.max(1), self.height.max(1)]`).
+    #[inline]
+    pub fn active_extent(self) -> [u32; 2] {
+        self.clamped_viewport()
+            .unwrap_or([self.width.max(1), self.height.max(1)])
+    }
+
     /// Begins a single-pass stereoscopic (`multiview_mask = 0b11`) render pass clearing color and
     /// depth, resolving MSAA into [`Self::color_view`] when multisampled, and discarding both
     /// transient MSAA color and depth on chip (`StoreOp::Discard`).
@@ -168,6 +207,7 @@ impl StereoMultiviewAttachments {
             width: self.width,
             height: self.height,
             formats: self.formats,
+            viewport: None,
         }
     }
 }
@@ -318,5 +358,200 @@ mod tests {
             diff_pixels > 40,
             "left and right multiview layers must exhibit stereo parallax (diff_pixels={diff_pixels})"
         );
+    }
+
+    #[test]
+    fn stereo_and_multiview_with_viewport_clamps_and_renders_sub_extent() {
+        let Ok(gpu) = GpuContext::headless_with(GpuContextOptions::new().with_multiview(true))
+        else {
+            return;
+        };
+
+        let (w, h) = (64_u32, 64_u32);
+        let formats = TargetFormats::single_sample();
+        let stereo_off = crate::xr::StereoOffscreenTargets::new(&gpu.device, w, h, formats);
+        let base_stereo = stereo_off.targets();
+        assert_eq!(base_stereo.viewport, None);
+        assert_eq!(base_stereo.active_extent(), [64, 64]);
+        assert_eq!(base_stereo.with_viewport(0, 0).viewport, Some([1, 1]));
+        assert_eq!(
+            base_stereo.with_viewport(999, 500).viewport,
+            Some([64, 64])
+        );
+        let sub_stereo = base_stereo.with_viewport(32, 24);
+        assert_eq!(sub_stereo.viewport, Some([32, 24]));
+        assert_eq!(sub_stereo.active_extent(), [32, 24]);
+        assert_eq!(sub_stereo.without_viewport().viewport, None);
+
+        let mv_att = StereoMultiviewAttachments::new(&gpu.device, w, h, formats);
+        let dummy_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-mv-clamp-color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: formats.color,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dummy_array_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(2),
+            ..Default::default()
+        });
+        let base_mv = mv_att.target(&dummy_array_view);
+        assert_eq!(base_mv.viewport, None);
+        assert_eq!(base_mv.active_extent(), [64, 64]);
+        assert_eq!(base_mv.with_viewport(0, 0).clamped_viewport(), Some([1, 1]));
+        assert_eq!(
+            base_mv.with_viewport(200, 300).clamped_viewport(),
+            Some([64, 64])
+        );
+        assert_eq!(
+            base_mv.with_viewport(32, 24).without_viewport().viewport,
+            None
+        );
+
+        // Large bright cube filling the entire frustum so full-extent rendering would paint all
+        // 64×64 pixels; with `.with_viewport(32, 32)`, pixels outside (0..32, 0..32) must stay at
+        // the dark clear color.
+        let mut scene = Scene::new()
+            .with_background(0x040608)
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 0.7, 0.6), 3.0));
+        let _ = scene.add_mesh(Mesh::new(
+            BoxGeometry::cube(6.0),
+            StandardMaterial::from_hex(0xf07828).with_roughness(0.4),
+        ));
+        let stereo_views = XrStereoViews::from_head_pose(
+            XrPose::from_position(Vec3::new(0.0, 0.0, 5.0)),
+            0.064,
+            1.0,
+            1.0,
+        );
+
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.set_depth_prepass(true);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-drs-stereo-encoder"),
+            });
+        renderer.encode_stereo_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &stereo_views,
+            stereo_off.targets().with_viewport(32, 32),
+        );
+        gpu.queue.submit([encoder.finish()]);
+
+        let left_rgba = stereo_off
+            .left
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("read left drs pixels");
+        let mut inside_bright = 0_usize;
+        let mut outside_bright = 0_usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let r = left_rgba[(y * w as usize + x) * 4];
+                if r > 60 {
+                    if x < 32 && y < 32 {
+                        inside_bright += 1;
+                    } else {
+                        outside_bright += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            inside_bright > 200,
+            "sub-viewport (0..32, 0..32) must render bright cube (got {inside_bright})"
+        );
+        assert_eq!(
+            outside_bright, 0,
+            "pixels outside sub-viewport must remain clear background"
+        );
+
+        if supports_multiview(&gpu.device) {
+            let mut mv_encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("test-drs-mv-encoder"),
+                    });
+            renderer.encode_stereo_multiview_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut mv_encoder,
+                &scene,
+                &stereo_views,
+                mv_att.target(&dummy_array_view).with_viewport(32, 32),
+            );
+            let bpr = 256_u32;
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test-drs-mv-readback"),
+                size: u64::from(bpr * h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            mv_encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &dummy_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            gpu.queue.submit([mv_encoder.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                tx.send(res).expect("send map result");
+            });
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll device");
+            rx.recv().expect("map channel").expect("map buffer");
+            let mapped = slice.get_mapped_range().expect("mapped range");
+            let mut mv_inside = 0_usize;
+            let mut mv_outside = 0_usize;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    if mapped[y * bpr as usize + x * 4] > 60 {
+                        if x < 32 && y < 32 {
+                            mv_inside += 1;
+                        } else {
+                            mv_outside += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                mv_inside > 200,
+                "multiview sub-viewport must render bright cube (got {mv_inside})"
+            );
+            assert_eq!(
+                mv_outside, 0,
+                "multiview pixels outside sub-viewport must remain clear background"
+            );
+        }
     }
 }

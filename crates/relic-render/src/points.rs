@@ -5,6 +5,7 @@
 //! constant screen-pixel (`size < 0.0`) diameters, 4× MSAA, soft circular disc anti-aliasing,
 //! custom particle textures, linear distance fog, and alpha or additive blending.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -146,6 +147,37 @@ impl PointsUniforms {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct PointsGpuUniforms {
+    base: PointsUniforms,
+    view_proj_right: [[f32; 4]; 4],
+    camera_pos_right: [f32; 4],
+}
+
+impl PointsGpuUniforms {
+    fn new(
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        viewport: [f32; 2],
+        fog: Option<Fog>,
+    ) -> Self {
+        let base = PointsUniforms::new(camera, viewport, fog);
+        let (view_proj_right, camera_pos_right) = match right_camera {
+            Some(right) => (
+                right.view_proj().to_cols_array_2d(),
+                [right.eye.x, right.eye.y, right.eye.z, 1.0],
+            ),
+            None => (base.view_proj, base.camera_pos),
+        };
+        Self {
+            base,
+            view_proj_right,
+            camera_pos_right,
+        }
+    }
+}
+
 /// Where the probe variant of the shader reads the scene's probes.
 const PROBE_SHADER: ProbeShader = ProbeShader::billboard(3);
 
@@ -162,6 +194,8 @@ struct PointsUniforms {
     camera_up: vec4<f32>,
     fog_color: vec4<f32>,
     viewport_fog: vec4<f32>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PointsUniforms;
@@ -270,15 +304,62 @@ pub struct PointsPass {
     count: u32,
 }
 
+fn patch_points_wgsl_for_multiview(src: &str) -> String {
+    src.replacen(
+        "    @location(2) color: vec4<f32>,",
+        "    @location(2) color: vec4<f32>,\n    @location(7) @interpolate(flat) view_index: u32,",
+        1,
+    )
+    .replacen(
+        "fn vs_main(v: VertIn) -> VertOut {",
+        "fn vs_main(v: VertIn, @builtin(view_index) view_index: u32) -> VertOut {\n    var vp_mat = u.view_proj;\n    if (view_index != 0u) {\n        vp_mat = u.view_proj_right;\n    }",
+        1,
+    )
+    .replacen(
+        "out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);",
+        "out.clip_pos = vp_mat * vec4<f32>(world_pos, 1.0);",
+        1,
+    )
+    .replacen(
+        "var clip = u.view_proj * vec4<f32>(world_center, 1.0);",
+        "var clip = vp_mat * vec4<f32>(world_center, 1.0);",
+        1,
+    )
+    .replacen(
+        "    out.color = v.inst_color;",
+        "    out.color = v.inst_color;\n    out.view_index = view_index;",
+        1,
+    )
+    .replacen(
+        "let dist = length(in.world_pos - u.camera_pos.xyz);",
+        "let cam_pos = select(u.camera_pos.xyz, u.camera_pos_right.xyz, in.view_index != 0u);\n        let dist = length(in.world_pos - cam_pos);",
+        1,
+    )
+}
+
 impl PointsPass {
     /// Builds a particle/point-cloud pass for `formats` with initial room for `capacity` points.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
+        Self::new_with_multiview(device, formats, capacity, None)
+    }
+
+    /// Builds a particle/point-cloud pass for `formats` and an optional multiview mask.
+    pub(crate) fn new_with_multiview(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        capacity: usize,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> Self {
         let shaders = [false, true].map(|probe| {
+            let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let source = if multiview_mask.is_some() {
+                patch_points_wgsl_for_multiview(&base)
+            } else {
+                base
+            };
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-points-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER).into(),
-                ),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
             })
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -359,7 +440,7 @@ impl PointsPass {
                 },
                 depth_stencil: formats.depth_state(depth_write, wgpu::CompareFunction::LessEqual),
                 multisample: formats.multisample(),
-                multiview_mask: None,
+                multiview_mask,
                 cache: None,
             })
         };
@@ -392,7 +473,7 @@ impl PointsPass {
         });
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-points-uniforms"),
-            contents: bytemuck::bytes_of(&PointsUniforms::zeroed()),
+            contents: bytemuck::bytes_of(&PointsGpuUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -522,11 +603,24 @@ impl PointsPass {
         fog: Option<Fog>,
         instances: &[PointInstance],
     ) -> u32 {
+        self.upload_with_right(uploader, camera, None, viewport, fog, instances)
+    }
+
+    /// Like [`Self::upload_with`], populating right-eye uniforms for single-pass stereo multiview.
+    pub(crate) fn upload_with_right(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        viewport: [f32; 2],
+        fog: Option<Fog>,
+        instances: &[PointInstance],
+    ) -> u32 {
         if !self.white_initialized {
             write_white_pixel(uploader.queue(), &self.white_texture);
             self.white_initialized = true;
         }
-        let uniforms = PointsUniforms::new(camera, viewport, fog);
+        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog);
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = instances.len().min(self.capacity);
         if n > 0 {
@@ -843,5 +937,53 @@ mod tests {
             green_tex_lit > 1100,
             "full-bleed 36x36 textured point should cover ~1296 px, got {green_tex_lit}"
         );
+    }
+
+    #[test]
+    fn points_multiview_wgsl_variants_have_unique_locations_and_compile() {
+        for probe in [false, true] {
+            let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let mv = patch_points_wgsl_for_multiview(&base);
+            assert!(
+                mv.contains("@location(7) @interpolate(flat) view_index: u32,"),
+                "probe={probe}: missing @location(7) view_index"
+            );
+            assert!(
+                mv.contains("@builtin(view_index) view_index: u32"),
+                "probe={probe}: missing @builtin(view_index)"
+            );
+            let vert_out = mv
+                .split("struct VertOut {")
+                .nth(1)
+                .and_then(|s| s.split("};").next())
+                .expect("VertOut block");
+            let mut seen = std::collections::HashSet::new();
+            for part in vert_out.split("@location(").skip(1) {
+                let loc: u32 = part
+                    .split(')')
+                    .next()
+                    .expect("closed @location")
+                    .parse()
+                    .expect("integer @location");
+                assert!(
+                    seen.insert(loc),
+                    "duplicate @location({loc}) in PointsPass VertOut (probe={probe}):\n{vert_out}"
+                );
+            }
+        }
+
+        let Ok(gpu) = crate::GpuContext::headless_with(
+            crate::GpuContextOptions::new().with_multiview(true),
+        ) else {
+            return;
+        };
+        if crate::supports_multiview(&gpu.device) {
+            let _pass = PointsPass::new_with_multiview(
+                &gpu.device,
+                TargetFormats::single_sample(),
+                16,
+                NonZeroU32::new(0b11),
+            );
+        }
     }
 }

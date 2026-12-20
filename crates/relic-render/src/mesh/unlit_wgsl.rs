@@ -77,12 +77,21 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let _unused_shadow_mode = shadow_mode;
 
     var rgb = albedo;
+    if (u.fog_color.w < 0.5) {
+        var exposed = albedo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+        let peak = max(exposed.r, max(exposed.g, exposed.b));
+        if (peak > 0.85) {
+            let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) * 1.5));
+            exposed *= compressed / peak;
+        }
+        rgb = exposed;
+    }
     let fog_near = u.env_params.w;
     let fog_range = u.counts.w;
     if (fog_range > 0.0001) && (in.emissive_fog_shadow_ao.y > 0.5) {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(albedo, fog_color_at(in.world_pos), fog);
+        rgb = mix(rgb, fog_color_at(in.world_pos), fog);
     }
     return vec4<f32>(rgb, alpha);
 }
@@ -106,12 +115,21 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let _unused_shadow_mode = shadow_mode;
 
     var rgb = albedo;
+    if (u.fog_color.w < 0.5) {
+        var exposed = albedo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+        let peak = max(exposed.r, max(exposed.g, exposed.b));
+        if (peak > 0.85) {
+            let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) * 1.5));
+            exposed *= compressed / peak;
+        }
+        rgb = exposed;
+    }
     let fog_near = u.env_params.w;
     let fog_range = u.counts.w;
     if (fog_range > 0.0001) && (in.emissive_fog_shadow_ao.y > 0.5) {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(albedo, fog_color_at(in.world_pos), fog);
+        rgb = mix(rgb, fog_color_at(in.world_pos), fog);
     }
     return vec4<f32>(rgb, alpha);
 }

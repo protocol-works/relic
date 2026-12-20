@@ -34,6 +34,9 @@ pub(super) struct LitFrameState {
     /// Mip bias of material textures in the main view: negative while TAA upscales a frame
     /// rendered below the output size (`EffectComposer::texture_lod_bias`), `0` otherwise.
     pub(super) texture_lod_bias: f32,
+    /// Caller-configured base mip bias (see [`Renderer::set_texture_lod_bias`]), added to
+    /// [`Self::texture_lod_bias`] on the main view (default `0.0`).
+    pub(super) base_texture_lod_bias: f32,
     /// Size of the output while TAA upscales the main view, which constant-size points measure
     /// their pixels in rather than the smaller target the scene renders into.
     pub(super) upscaled_output: Option<[f32; 2]>,
@@ -486,7 +489,7 @@ impl Renderer {
             gobo,
             fog_probe_light: scene.fog.is_some_and(|fog| fog.probe_light),
             texture_lod_bias: if main_view {
-                self.lit_frame.texture_lod_bias
+                self.lit_frame.base_texture_lod_bias + self.lit_frame.texture_lod_bias
             } else {
                 0.0
             },
@@ -526,7 +529,8 @@ impl Renderer {
             irradiance: shared_lit.irradiance.clone(),
             gobo: shared_lit.gobo.clone(),
             fog_probe_light: shared_lit.fog_probe_light,
-            texture_lod_bias: self.lit_frame.texture_lod_bias,
+            texture_lod_bias: self.lit_frame.base_texture_lod_bias
+                + self.lit_frame.texture_lod_bias,
         }
     }
 

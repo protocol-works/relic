@@ -19,6 +19,7 @@ impl Renderer {
         queue: &wgpu::Queue,
         encoder: Option<&mut wgpu::CommandEncoder>,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         formats: TargetFormats,
         fog: Option<Fog>,
         lit: &LitFrameBindings,
@@ -72,20 +73,22 @@ impl Renderer {
             fog,
         );
         if !self.point_instances.is_empty() {
+            let mv = self.multiview_mask;
             let points = self
                 .points
-                .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
+                .get_or_insert_with(|| PointsPass::new_with_multiview(device, formats, 1024, mv));
             points.ensure_capacity(device, self.point_instances.len());
-            points.upload_with(
+            points.upload_with_right(
                 &mut uploader,
                 camera,
+                right_camera,
                 point_viewport,
                 fog,
                 &self.point_instances,
             );
             points.set_probe_light(device, &mut uploader, volume, tint_fog);
         } else if let Some(points) = &mut self.points {
-            points.upload_with(&mut uploader, camera, point_viewport, fog, &[]);
+            points.upload_with_right(&mut uploader, camera, right_camera, point_viewport, fog, &[]);
             points.set_probe_light(device, &mut uploader, volume, tint_fog);
         }
     }

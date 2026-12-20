@@ -132,6 +132,7 @@ pub(super) struct WaterFrame<'a> {
     pub(super) textures: &'a TextureCache,
     pub(super) right_camera: Option<&'a Camera>,
     pub(super) hdr_output: bool,
+    pub(super) direct_exposure: f32,
     pub(super) frame: u64,
 }
 
@@ -274,6 +275,7 @@ impl WaterState {
             let mut views = pass.views(ripple_map.view());
             let mut inputs = WaterInputs {
                 hdr_output: frame.hdr_output,
+                direct_exposure: frame.direct_exposure,
                 ..WaterInputs::default()
             };
             let mirrored = self.reflected.iter().find(|(n, _)| n == node);
