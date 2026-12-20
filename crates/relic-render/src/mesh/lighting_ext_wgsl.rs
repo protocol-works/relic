@@ -23,7 +23,10 @@ fn sample_spot_gobo(
     dp1: vec3<f32>,
     dp2: vec3<f32>,
 ) -> vec3<f32> {
-    let slot = u.gobos[min(slot_idx, 7u)];
+    var slot = u.gobos[0];
+    if slot_idx != 0u {
+        slot = u.gobos[min(slot_idx, 7u)];
+    }
     let tile_size = slot.atlas_rect.z;
     if slot.atlas_rect.w < 0.5 || tile_size <= 0.0 {
         return vec3<f32>(1.0);
@@ -40,8 +43,12 @@ fn sample_spot_gobo(
     }
     let tile_min = slot.atlas_rect.xy;
     let base_uv = tile_min + local_uv * tile_size;
-    let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
     if tile_size >= 0.999 {
+        if textureNumLevels(spot_gobo_atlas) <= 1u {
+            let texel = textureSampleLevel(spot_gobo_atlas, spot_gobo_sampler, base_uv, 0.0);
+            return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
+        }
+        let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
         let dclip_dx = slot.light_view_proj * vec4<f32>(dp1, 0.0);
         let dclip_dy = slot.light_view_proj * vec4<f32>(dp2, 0.0);
         let dndc_dx = (dclip_dx.xy - ndc * dclip_dx.w) * inv_w;
@@ -53,6 +60,7 @@ fn sample_spot_gobo(
         let texel = textureSampleLevel(spot_gobo_atlas, spot_gobo_sampler, base_uv, mip);
         return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
     }
+    let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
     let half_texel = vec2<f32>(0.5) / dims;
     let clamped_uv = clamp(
         base_uv,
@@ -86,7 +94,10 @@ fn sample_spot_gobo(
     dp1: vec3<f32>,
     dp2: vec3<f32>,
 ) -> vec3<f32> {
-    let slot = u.gobos[min(slot_idx, 7u)];
+    var slot = u.gobos[0];
+    if slot_idx != 0u {
+        slot = u.gobos[min(slot_idx, 7u)];
+    }
     let tile_size = slot.atlas_rect.z;
     if slot.atlas_rect.w < 0.5 || tile_size <= 0.0 {
         return vec3<f32>(1.0);
@@ -103,8 +114,12 @@ fn sample_spot_gobo(
     }
     let tile_min = slot.atlas_rect.xy;
     let base_uv = tile_min + local_uv * tile_size;
-    let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
     if tile_size >= 0.999 {
+        if textureNumLevels(spot_gobo_atlas) <= 1u {
+            let texel = textureSampleLevel(spot_gobo_atlas, spot_gobo_sampler, base_uv, 0.0);
+            return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
+        }
+        let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
         let dclip_dx = slot.light_view_proj * vec4<f32>(dp1, 0.0);
         let dclip_dy = slot.light_view_proj * vec4<f32>(dp2, 0.0);
         let dndc_dx = (dclip_dx.xy - ndc * dclip_dx.w) * inv_w;
@@ -116,6 +131,7 @@ fn sample_spot_gobo(
         let texel = textureSampleLevel(spot_gobo_atlas, spot_gobo_sampler, base_uv, mip);
         return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
     }
+    let dims = vec2<f32>(max(textureDimensions(spot_gobo_atlas, 0), vec2<u32>(1u)));
     let half_texel = vec2<f32>(0.5) / dims;
     let clamped_uv = clamp(
         base_uv,

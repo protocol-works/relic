@@ -76,7 +76,8 @@ pub(super) fn within_draw_distance(
 /// view's index in it, so two scenes drawn by one renderer never share a capture.
 type ViewKey = (u64, u32);
 
-/// What a render target was last drawn from; a change redraws it whatever its refresh policy.
+/// What a render target was last drawn from; structural changes (and camera changes outside
+/// multi-frame [`RefreshPolicy::Interval`] throttling) redraw it immediately.
 #[derive(Debug)]
 struct TargetState {
     camera: Camera,
@@ -100,7 +101,9 @@ impl TargetState {
             (Some(drawn), Some(now)) => std::ptr::eq(drawn.as_ptr(), Arc::as_ptr(now)),
             _ => false,
         };
-        self.camera == *camera && self.revision == desc.revision() && same_scene
+        let camera_ok =
+            matches!(desc.refresh, RefreshPolicy::Interval(n) if n > 1) || self.camera == *camera;
+        camera_ok && self.revision == desc.revision() && same_scene
     }
 }
 
