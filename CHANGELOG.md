@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A morphed mesh is no longer drawn with the geometry, shadow or weights of another scene's mesh
+  under the same `NodeId` when one renderer draws both. `MeshEntry::morph_generation` and
+  `SkinnedMeshEntry::morph_generation` now come from one process-wide counter: compare them for
+  equality, as they no longer start at 0 or go up by one.
 - `reset_taa_history` (`EffectComposer`, `EmbeddedViewport`, `ViewportPool`, `RelicFrame`) now also
   starts temporal SSAO, VBGI, light shafts, froxel fog and volumetric clouds over, with TAA on or
   off. It used to drop only the TAA and SSR histories, so after a scene switch under a camera that
