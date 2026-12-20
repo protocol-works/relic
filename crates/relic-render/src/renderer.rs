@@ -1735,6 +1735,13 @@ impl Renderer {
         frame: u64,
     ) -> usize {
         let _ = generation;
+        // A batch is updated in place with the index buffer it has, so one whose triangles join
+        // other vertices (another scene's mesh on this node, say) has to make way.
+        if self.batches.get(&key).is_some_and(|batch| {
+            !Arc::ptr_eq(&batch.mesh, morphed_mesh) && batch.mesh.indices != morphed_mesh.indices
+        }) {
+            self.batches.remove(&key);
+        }
         let mesh_shared = &self.mesh_shared;
         let batch = match self.batches.get_mut(&key) {
             Some(batch) => {

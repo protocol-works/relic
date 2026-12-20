@@ -200,7 +200,10 @@ pub struct MeshEntry {
     pub morph_targets: Arc<[MorphTarget]>,
     /// Current weight per [`MorphTarget`].
     pub morph_weights: Vec<f32>,
-    /// Monotonic counter incremented whenever [`Self::morph_weights`] change via [`crate::Scene::set_morph_weights`].
+    /// Number renewed whenever [`Self::morph_weights`] change via
+    /// [`crate::Scene::set_morph_weights`], or the geometry or targets of a morphed mesh do. No
+    /// two meshes with morph targets share one, in this scene or another, except clones of one
+    /// scene until either changes. `0` for a mesh that never had any.
     pub morph_generation: u64,
     /// Whether [`crate::Scene::pick`] includes this mesh.
     pub pickable: bool,

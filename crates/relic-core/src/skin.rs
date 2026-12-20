@@ -2,6 +2,7 @@
 //! skinned meshes ([`SkinnedMesh`], [`SkinnedMeshEntry`]).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
@@ -42,6 +43,22 @@ impl MorphTarget {
     pub fn with_normal_deltas(mut self, normal_deltas: Vec<[f32; 3]>) -> Self {
         self.normal_deltas = normal_deltas;
         self
+    }
+}
+
+/// A morph generation no mesh of any scene has had before, so a renderer that draws several
+/// scenes tells their morphed meshes apart even where they share a [`NodeId`].
+pub(crate) fn next_morph_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The morph generation of a mesh being attached with `targets`: `0` without any.
+pub(crate) fn first_morph_generation(targets: &[MorphTarget]) -> u64 {
+    if targets.is_empty() {
+        0
+    } else {
+        next_morph_generation()
     }
 }
 
@@ -506,7 +523,10 @@ pub struct SkinnedMeshEntry {
     pub morph_targets: Arc<[MorphTarget]>,
     /// Current weight per [`MorphTarget`].
     pub morph_weights: Vec<f32>,
-    /// Monotonic counter incremented whenever [`Self::morph_weights`] change via [`crate::Scene::set_morph_weights`].
+    /// Number renewed whenever [`Self::morph_weights`] change via
+    /// [`crate::Scene::set_morph_weights`]. No two skinned meshes with morph targets share one,
+    /// in this scene or another, except clones of one scene until either changes. `0` for a mesh
+    /// that never had any.
     pub morph_generation: u64,
     /// Bound bone hierarchy and inverse-bind matrices.
     pub skeleton: Skeleton,
@@ -534,6 +554,7 @@ impl SkinnedMeshEntry {
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
         }
+        let morph_generation = first_morph_generation(&mesh.morph_targets);
         Self {
             node,
             base_mesh: mesh.base_mesh,
@@ -541,7 +562,7 @@ impl SkinnedMeshEntry {
             weights: mesh.weights,
             morph_targets: mesh.morph_targets,
             morph_weights: mesh.morph_weights,
-            morph_generation: 0,
+            morph_generation,
             skeleton: mesh.skeleton,
             material: mesh.material,
             cast_shadow: mesh.cast_shadow,

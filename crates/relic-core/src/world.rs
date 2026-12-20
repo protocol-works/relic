@@ -25,7 +25,9 @@ use crate::material::{
 };
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::scene::{NodeId, SceneGraph, Transform};
-use crate::skin::{SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas};
+use crate::skin::{
+    SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas, first_morph_generation,
+};
 #[cfg(feature = "terrain-clipmaps")]
 use crate::terrain::TerrainConfig;
 use crate::texture::{Texture2D, TextureId};
@@ -90,7 +92,6 @@ pub struct Scene {
     rect_area_lights: Vec<RectAreaLight>,
     outlined_nodes: Vec<NodeId>,
     pub(crate) offscreen: offscreen::OffscreenViews,
-    removed_morph_epoch: u64,
     /// Bumped whenever line or point data may have changed: see [`Self::primitives_revision`].
     primitives_revision: u64,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
@@ -172,7 +173,6 @@ impl Scene {
             rect_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),
             offscreen: offscreen::OffscreenViews::default(),
-            removed_morph_epoch: 0,
             primitives_revision: 0,
             key_to_node: HashMap::new(),
             node_to_key: Vec::new(),
@@ -398,13 +398,7 @@ impl Scene {
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
         }
-        let morph_generation = if !mesh.morph_targets.is_empty() && self.removed_morph_epoch > 0 {
-            let epoch = self.removed_morph_epoch;
-            self.removed_morph_epoch = self.removed_morph_epoch.wrapping_add(1).max(1);
-            epoch
-        } else {
-            0
-        };
+        let morph_generation = first_morph_generation(&mesh.morph_targets);
         let morph_max_deltas = compute_morph_max_deltas(&mesh.morph_targets);
         let idx = self.meshes.len();
         self.meshes.push(MeshEntry {
@@ -862,7 +856,7 @@ impl Scene {
     }
 
     /// Updates morph-target weights on the [`MeshEntry`] or [`SkinnedMeshEntry`] attached to `id`
-    /// in `O(1)`, incrementing its `morph_generation` whenever the effective weights change.
+    /// in `O(1)`, renewing its `morph_generation` whenever the effective weights change.
     ///
     /// Returns `false` if `id` is neither a mesh nor a skinned mesh.
     pub fn set_morph_weights(&mut self, id: NodeId, weights: &[f32]) -> bool {
@@ -1536,6 +1530,58 @@ mod tests {
         assert!(scene.extra_directional_lights().is_empty());
     }
 
+    /// A renderer that draws two scenes knows their morphed meshes apart by this number alone,
+    /// as both count their nodes from the start.
+    #[test]
+    fn no_two_morphed_meshes_share_a_generation() {
+        let cube = crate::geometry::box_mesh(Vec3::ONE);
+        let vertex_count = cube.vertices.len();
+        let targets = vec![MorphTarget::new("up", vec![[0.0, 1.0, 0.0]; vertex_count])];
+        let skinned = crate::skin::SkinnedMesh::new(
+            cube,
+            vec![[0; 4]; vertex_count],
+            vec![[1.0, 0.0, 0.0, 0.0]; vertex_count],
+            crate::skin::Skeleton::new(Vec::new(), Vec::new()),
+            StandardMaterial::gold(),
+        )
+        .with_morph_targets(targets.clone(), vec![1.0]);
+        let morphed = Mesh::new(BoxGeometry::cube(1.0), StandardMaterial::gold())
+            .with_morph_targets(targets, vec![1.0]);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut fresh = |scene: &Scene| {
+            seen.insert(scene.meshes()[0].morph_generation)
+                && seen.insert(scene.skinned_meshes()[0].morph_generation)
+        };
+        for _ in 0..2 {
+            let mut scene = Scene::new();
+            for _ in 0..2 {
+                let mesh = scene.add_mesh(morphed.clone());
+                let skin = scene.add_skinned_mesh(skinned.clone());
+                assert!(fresh(&scene), "attached");
+                for node in [mesh, skin] {
+                    assert!(scene.set_morph_weights(node, &[0.5]));
+                }
+                assert!(fresh(&scene), "other weights");
+
+                // A clone draws the same until one of the two changes.
+                let mut clone = scene.clone();
+                let of = |scene: &Scene| scene.meshes()[0].morph_generation;
+                assert_eq!(of(&clone), of(&scene));
+                for node in [mesh, skin] {
+                    assert!(clone.set_morph_weights(node, &[0.25]));
+                    assert!(scene.set_morph_weights(node, &[0.75]));
+                }
+                assert!(fresh(&clone) && fresh(&scene), "a clone that diverged");
+                scene.clear();
+            }
+        }
+
+        let mut plain = Scene::new();
+        plain.add_mesh(Mesh::new(BoxGeometry::cube(1.0), StandardMaterial::gold()));
+        assert_eq!(plain.meshes()[0].morph_generation, 0, "nothing to morph");
+    }
+
     #[test]
     fn morphed_mesh_updates_generation_and_raycast_bounds() {
         let mut scene = Scene::new();
@@ -1562,19 +1608,20 @@ mod tests {
 
         assert!(!scene.set_morph_weights(group_id, &[1.0]));
         assert_eq!(scene.morph_weights(group_id), None);
-        assert_eq!(scene.meshes()[0].morph_generation, 0);
+        let at_rest = scene.meshes()[0].morph_generation;
         assert!(scene.meshes()[0].morphed_mesh_data().is_none());
 
         let stretched_ray = Ray::new(Vec3::new(2.1, 0.0, 5.0), Vec3::NEG_Z);
         assert!(scene.pick(&stretched_ray).is_none());
 
-        // Setting weight to 1.0 stretches +X face from x=0.5 to x=2.5 and bumps generation once.
+        // Setting weight to 1.0 stretches +X face from x=0.5 to x=2.5 and renews the generation once.
         assert!(scene.set_morph_weights(mesh_id, &[1.0]));
-        assert_eq!(scene.meshes()[0].morph_generation, 1);
+        let stretched = scene.meshes()[0].morph_generation;
+        assert_ne!(stretched, at_rest);
         assert!(scene.set_morph_weights(mesh_id, &[1.0]));
         assert_eq!(
             scene.meshes()[0].morph_generation,
-            1,
+            stretched,
             "identical morph weights must not bump morph_generation"
         );
 
