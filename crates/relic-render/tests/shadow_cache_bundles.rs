@@ -1,11 +1,14 @@
 //! Regression tests for static shadow-atlas tile caching, opt-in amortized CSM cascade
 //! scheduling, and [`wgpu::RenderBundle`] static opaque batch replay.
 
+use std::sync::Arc;
+
 use glam::Vec3;
 use relic_core::{
-    BoxGeometry, Camera, CylinderGeometry, DirectionalLight, InstancedMesh, Mesh,
-    PerspectiveCamera, PlaneGeometry, Scene, SphereGeometry, SpotLight, StandardMaterial,
-    Texture2D, Transform,
+    Aabb, AmbientLight, BoxGeometry, Camera, CylinderGeometry, DirectionalLight, GeometryVideo,
+    GeometryVideoConfig, InstancedMesh, Mesh, MorphTarget, PerspectiveCamera, PlaneGeometry, Scene,
+    Skeleton, SkinnedMesh, SphereGeometry, SpotLight, StandardMaterial, Texture2D, Transform,
+    VatMesh, VatSource, pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -388,4 +391,140 @@ fn retained_instanced_shadow_cache_hits_and_invalidates() {
     // Next unchanged frame caches again.
     let _ = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
     assert_eq!(renderer.stats().cached_shadow_tiles, 1);
+}
+
+/// A floor under one shadow-casting spot light, to put a deforming caster over.
+fn caster_stage() -> Scene {
+    let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xffffff, 0.8));
+    scene.add_mesh(Mesh::new(
+        PlaneGeometry::new(16.0, 16.0),
+        StandardMaterial::dielectric_hex(0xdddddd, 0.8),
+    ));
+    let above = Vec3::new(0.0, 8.0, 0.0);
+    scene.add_spot_light(
+        SpotLight::new(above, Vec3::NEG_Y, 0xffffff, 40.0, 30.0, 0.7).with_cast_shadow(true),
+    );
+    scene
+}
+
+/// Draws `frames` in turn with one renderer, each twice. The first draw has to show what a
+/// renderer that draws nothing else shows, shadow included; the second finds its tile cached.
+fn assert_each_frame_casts_its_own_shadow(label: &str, frames: &[&Scene]) {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let formats = TargetFormats::default();
+    let target = OffscreenTarget::new(&gpu.device, 160, 120, formats);
+    let camera = PerspectiveCamera::new(0.9, target.aspect(), 0.1, 80.0)
+        .look_at(Vec3::new(0.0, 5.0, 8.0), Vec3::ZERO)
+        .into_camera();
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    for (index, scene) in frames.iter().enumerate() {
+        let got = render_frame(&gpu, &mut renderer, scene, &camera, &target);
+        let mut fresh = Renderer::new(&gpu.device, formats);
+        let want = render_frame(&gpu, &mut fresh, scene, &camera, &target);
+        assert_eq!(fresh.stats().shadow_tiles, 1);
+        let pixels = got.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0);
+        let wrong = pixels
+            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 2))
+            .count();
+        assert_eq!(wrong, 0, "{label}, frame {index}: {wrong} pixels are wrong");
+
+        let again = render_frame(&gpu, &mut renderer, scene, &camera, &target);
+        assert!(
+            again == got,
+            "{label}, frame {index}: a still frame changed"
+        );
+        assert_eq!(renderer.stats().cached_shadow_tiles, 1, "{label}: at rest");
+    }
+}
+
+/// A skinned box hovering at `x`, in its vertices and not by its node.
+fn skinned_box(x: f32) -> SkinnedMesh {
+    let mut mesh = BoxGeometry::cube(1.0).to_mesh_data();
+    for vertex in &mut mesh.vertices {
+        vertex.pos[0] += x;
+        vertex.pos[1] += 1.5;
+    }
+    let vertex_count = mesh.vertices.len();
+    SkinnedMesh::new(
+        mesh,
+        vec![[0; 4]; vertex_count],
+        vec![[1.0, 0.0, 0.0, 0.0]; vertex_count],
+        Skeleton::new(Vec::new(), Vec::new()),
+        StandardMaterial::dielectric_hex(0xde4e6a, 0.4),
+    )
+}
+
+/// Two scenes that share the node, triangle count and joints of a skinned mesh, not its shape.
+#[test]
+fn a_skinned_mesh_casts_the_shadow_of_the_scene_drawn() {
+    let [left, right] = [-2.0, 2.0].map(|x| {
+        let mut scene = caster_stage();
+        scene.add_skinned_mesh(skinned_box(x));
+        scene
+    });
+    assert_each_frame_casts_its_own_shadow("skinned, two scenes", &[&left, &right, &left]);
+}
+
+#[test]
+fn the_shadow_of_a_skinned_mesh_follows_its_morph_weights() {
+    let skinned = skinned_box(-2.0);
+    let deltas = vec![[4.0, 0.0, 0.0]; skinned.base_mesh.vertices.len()];
+    let slide = MorphTarget::new("slide", deltas);
+    let mut scene = caster_stage();
+    let node = scene.add_skinned_mesh(skinned.with_morph_targets(vec![slide], vec![0.1]));
+    let before = scene.clone();
+    assert!(scene.set_morph_weights(node, &[1.0]));
+    assert_each_frame_casts_its_own_shadow("skinned, morphed", &[&before, &scene]);
+}
+
+/// Two scenes whose VAT sheets differ in nothing but the positions in their texture.
+#[test]
+fn a_vat_mesh_casts_the_shadow_of_the_scene_drawn() {
+    let bounds = Aabb::new(Vec3::new(-4.0, 0.0, -2.0), Vec3::new(4.0, 2.0, 2.0));
+    let [left, right] = [-2.0, 2.0].map(|x| {
+        let mut scene = caster_stage();
+        let corners = [(-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)]
+            .map(|(dx, z)| Vec3::new(x + dx, 1.5, z));
+        let positions = scene.add_texture(pack_vat_position_texture(2, 2, bounds, &corners));
+        scene.add_vat_mesh(VatMesh::new(
+            VatSource::from_texture(positions, 2, 2, bounds),
+            StandardMaterial::dielectric_hex(0xde4e6a, 0.4),
+        ));
+        scene
+    });
+    assert_each_frame_casts_its_own_shadow("VAT, two scenes", &[&left, &right, &left]);
+}
+
+/// Each frame of a playing geometry video is decoded into the texture of the one before.
+#[test]
+fn the_shadow_of_a_geometry_video_moves_with_it() {
+    let side = 8_u32;
+    let sheet = |x: f32| -> Vec<Vec3> {
+        (0..side * side)
+            .map(|i| {
+                let at = |step: u32| (step as f32 / 7.0 - 0.5) * 1.4;
+                Vec3::new(x + at(i % side), 1.5, at(i / side))
+            })
+            .collect()
+    };
+    let slide: Vec<_> = (0..8_u8)
+        .map(|step| sheet(-2.0 + 4.0 * f32::from(step) / 7.0))
+        .collect();
+    let video = GeometryVideo::encode(side, side, &slide, GeometryVideoConfig::new());
+    let video = Arc::new(video.expect("encode the video"));
+    let [start, middle, end] = [0.0, 0.4, 0.8].map(|share| {
+        let mut scene = caster_stage();
+        let source = VatSource::Video {
+            video: Arc::clone(&video),
+            time: video.duration() * share,
+            frequency_cutoff: 1.0,
+        };
+        let paint = StandardMaterial::dielectric_hex(0xde4e6a, 0.4);
+        scene.add_vat_mesh(VatMesh::new(source, paint));
+        scene
+    });
+    let frames = [&start, &middle, &end, &start];
+    assert_each_frame_casts_its_own_shadow("geometry video", &frames);
 }

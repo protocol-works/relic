@@ -34,6 +34,8 @@ struct VideoVatCacheKey {
 #[derive(Debug)]
 struct CachedVideoVatTexture {
     key: VideoVatCacheKey,
+    /// Number of the decode `gpu_tex` holds, renewed whenever it is written.
+    decode: u64,
     _keep_alive: Arc<GeometryVideo>,
     gpu_tex: GpuTexture2D,
     last_used_frame: u64,
@@ -49,11 +51,14 @@ struct CachedVideoVatTexture {
 #[derive(Debug, Default)]
 pub(super) struct DecodedVideoVatCache {
     entries: Vec<CachedVideoVatTexture>,
+    /// Number of the last decode.
+    decodes: u64,
     decode_scratch: GeometryVideoDecodeScratch,
     rgba_scratch: Vec<u8>,
 }
 
 impl DecodedVideoVatCache {
+    /// The source holding `video` at `(time, frequency_cutoff)`, decoded and uploaded if needed.
     pub(super) fn resolve(
         &mut self,
         device: &wgpu::Device,
@@ -62,7 +67,7 @@ impl DecodedVideoVatCache {
         time: f32,
         frequency_cutoff: f32,
         frame: u64,
-    ) -> usize {
+    ) -> ResolvedVatSourceKey {
         let (tick, cut) = video.quantized_playback_key(time, frequency_cutoff);
         let key = VideoVatCacheKey {
             video_ptr: Arc::as_ptr(video) as usize,
@@ -71,8 +76,12 @@ impl DecodedVideoVatCache {
         };
 
         if let Some(hit_idx) = self.entries.iter().position(|e| e.key == key) {
-            self.entries[hit_idx].last_used_frame = frame;
-            return hit_idx;
+            let hit = &mut self.entries[hit_idx];
+            hit.last_used_frame = frame;
+            return ResolvedVatSourceKey::VideoCache {
+                index: hit_idx,
+                decode: hit.decode,
+            };
         }
 
         let (w, h) = video.decode_vat_rgba8_into(
@@ -81,6 +90,8 @@ impl DecodedVideoVatCache {
             &mut self.decode_scratch,
             &mut self.rgba_scratch,
         );
+        self.decodes += 1;
+        let decode = self.decodes;
 
         let reuse_idx = self
             .entries
@@ -96,9 +107,10 @@ impl DecodedVideoVatCache {
             let slot = &mut self.entries[idx];
             slot.gpu_tex.update_rgba8(queue, &self.rgba_scratch);
             slot.key = key;
+            slot.decode = decode;
             slot._keep_alive = Arc::clone(video);
             slot.last_used_frame = frame;
-            return idx;
+            return ResolvedVatSourceKey::VideoCache { index: idx, decode };
         }
 
         let desc = GpuTextureDesc::linear(w, h)
@@ -106,14 +118,15 @@ impl DecodedVideoVatCache {
             .with_wrap(GpuWrapMode::ClampToEdge)
             .with_filter(GpuFilterMode::Nearest);
         let gpu_tex = GpuTexture2D::new(device, queue, desc, &self.rgba_scratch);
-        let idx = self.entries.len();
+        let index = self.entries.len();
         self.entries.push(CachedVideoVatTexture {
             key,
+            decode,
             _keep_alive: Arc::clone(video),
             gpu_tex,
             last_used_frame: frame,
         });
-        idx
+        ResolvedVatSourceKey::VideoCache { index, decode }
     }
 
     #[inline]
@@ -132,6 +145,7 @@ impl DecodedVideoVatCache {
     }
 }
 
+/// The positions a VAT source slot holds: equal keys mean equal positions, in any view or scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ResolvedVatSourceKey {
     SceneTexture {
@@ -141,7 +155,9 @@ pub(super) enum ResolvedVatSourceKey {
         min_bits: [u32; 3],
         max_bits: [u32; 3],
     },
-    VideoCache(usize),
+    /// An entry of the [`DecodedVideoVatCache`], which is written again in place, and the number
+    /// of the decode it holds.
+    VideoCache { index: usize, decode: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,7 +336,7 @@ impl Renderer {
                 time,
                 frequency_cutoff,
             } => {
-                let cache_idx = self.video_vat_cache.resolve(
+                let key = self.video_vat_cache.resolve(
                     device,
                     queue,
                     video,
@@ -331,9 +347,7 @@ impl Renderer {
                 let c = video.cols();
                 let r = video.rows();
                 let uniforms = VatUniforms::new(c, r, video.bounds());
-                let slot = self
-                    .vat_state
-                    .intern_source(ResolvedVatSourceKey::VideoCache(cache_idx), uniforms);
+                let slot = self.vat_state.intern_source(key, uniforms);
                 Some((slot, c, r))
             }
         }
@@ -672,7 +686,7 @@ impl Renderer {
                 ResolvedVatSourceKey::SceneTexture { content_id, .. } => {
                     self.textures.get(Some(content_id)).map(GpuTexture2D::view)
                 }
-                ResolvedVatSourceKey::VideoCache(idx) => self.video_vat_cache.view(idx),
+                ResolvedVatSourceKey::VideoCache { index, .. } => self.video_vat_cache.view(index),
             };
             if let Some(view) = view_opt {
                 let shared = Arc::clone(self.mesh_shared.resources());

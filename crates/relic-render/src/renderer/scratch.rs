@@ -60,6 +60,8 @@ pub(super) struct AssignedCaster {
 #[derive(Clone, Debug)]
 pub(super) struct SkinnedItem {
     pub(super) mesh_id: u64,
+    /// Which upload of its vertices the mesh holds ([`super::skin_cache::SkinSlot::revision`]).
+    pub(super) revision: u64,
     pub(super) tri_count: u64,
     pub(super) uniforms: SkinnedDrawUniforms,
     pub(super) pipeline: MeshPipelineKey,

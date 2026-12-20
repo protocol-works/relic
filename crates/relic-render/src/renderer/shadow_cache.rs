@@ -530,6 +530,7 @@ impl Renderer {
                     if let Some(items) = skinned_items.get(range.clone()) {
                         for item in items {
                             h.mix_u64(item.mesh_id);
+                            h.mix_u64(item.revision);
                             h.mix_u64(item.tri_count);
                             h.write(bytemuck::bytes_of(&item.uniforms.joints));
                         }
@@ -542,7 +543,10 @@ impl Renderer {
             {
                 h.mix_u64(self.vat_state.shadow_draws[slot].len() as u64);
                 for d in &self.vat_state.shadow_draws[slot] {
-                    h.mix_u64(d.source_slot as u64);
+                    // What the slot holds: slots are filled anew for every view.
+                    if let Some((source, _)) = self.vat_state.sources.get(d.source_slot) {
+                        source.hash(&mut h);
+                    }
                     h.mix_u64(u64::from(d.carrier.sub_cols));
                     h.mix_u64(u64::from(d.carrier.sub_rows));
                     h.write_bool(d.double_sided);
