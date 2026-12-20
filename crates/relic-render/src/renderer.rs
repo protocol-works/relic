@@ -216,6 +216,7 @@ pub struct Renderer {
     depth_prepass: bool,
     shadow_quality: ShadowQuality,
     direct_exposure: f32,
+    direct_exposure_configured: bool,
     water_scene_capture: bool,
     box_capacity: usize,
     sphere_capacity: usize,
@@ -353,6 +354,7 @@ impl Renderer {
             depth_prepass: true,
             shadow_quality: ShadowQuality::High,
             direct_exposure: 1.0,
+            direct_exposure_configured: false,
             water_scene_capture: true,
             box_capacity,
             sphere_capacity,
@@ -593,8 +595,8 @@ impl Renderer {
         {
             self.vat_pass = None;
         }
-        if self.shader_pass.take().is_some() {
-            self.shader_meshes.clear();
+        if let Some(shader_pass) = &mut self.shader_pass {
+            shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
         }
         if self.sprites.take().is_some() {
             self.sprite_bgs.clear();
@@ -1528,6 +1530,10 @@ impl Renderer {
             };
             let relic_scene =
                 RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
+            let right_relic_scene = right_camera
+                .map(|rc| RelicScene::from_camera(rc, fog_color, fog_near, fog_far, scene.time));
+            let shader_direct_exposure =
+                (!self.hdr_output && self.direct_exposure_configured).then_some(self.direct_exposure);
             let meshes = scene.meshes();
             let calls: Vec<ShaderDrawCall<'_>> = scratch
                 .shader_items
@@ -1565,12 +1571,23 @@ impl Renderer {
                 encoder.as_deref_mut(),
                 queue,
             );
+            let multiview_mask = self.multiview_mask;
             let shader_pass = self
                 .shader_pass
-                .get_or_insert_with(|| ShaderPass::new(device, formats));
+                .get_or_insert_with(|| ShaderPass::new_with_multiview(device, formats, multiview_mask));
+            shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
             #[cfg(feature = "audio-reactive")]
             shader_pass.update_audio_spectrum_with(&mut uploader, scene.audio_spectrum());
-            shader_pass.prepare_lit_with(device, &mut uploader, &relic_scene, &calls, frame, &lit);
+            shader_pass.prepare_stereo_lit_with(
+                device,
+                &mut uploader,
+                &relic_scene,
+                right_relic_scene.as_ref(),
+                shader_direct_exposure,
+                &calls,
+                frame,
+                &lit,
+            );
         }
 
         // Ribbons.

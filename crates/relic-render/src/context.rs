@@ -451,7 +451,7 @@ pub fn supports_compute(device: &wgpu::Device) -> bool {
 }
 
 /// The attachment formats a pass renders into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetFormats {
     /// Color attachment format.
     pub color: wgpu::TextureFormat,

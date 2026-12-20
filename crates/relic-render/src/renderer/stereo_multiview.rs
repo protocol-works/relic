@@ -183,9 +183,8 @@ impl Renderer {
     /// (standard/instanced PBR meshes, skybox/atmosphere backdrop, and non-capturing water).
     ///
     /// Callers can check this before choosing between single-pass stereo multiview and the
-    /// two-pass [`Self::encode_stereo_into`] fallback (for example when hardware MSAA, custom
-    /// `ShaderPass` effects, planar mirrors, decals, ribbons, or screen-space refractive
-    /// transmission are active).
+    /// two-pass [`Self::encode_stereo_into`] fallback (for example when hardware MSAA, planar
+    /// mirrors, decals, ribbons, or screen-space refractive transmission are active).
     pub fn can_encode_stereo_multiview(&self, device: &wgpu::Device, scene: &Scene) -> bool {
         if !crate::supports_multiview(device) || self.formats.samples > 1 {
             return false;
@@ -230,10 +229,11 @@ impl Renderer {
         {
             return false;
         }
-        if scene.meshes().iter().any(|m| {
-            scene.graph().world_visible(m.node)
-                && (m.shader.is_some() || m.material.transmission > 0.0)
-        }) {
+        if scene
+            .meshes()
+            .iter()
+            .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
+        {
             return false;
         }
         if scene.instanced_meshes().iter().any(|m| {

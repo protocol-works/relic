@@ -64,6 +64,7 @@ impl Renderer {
     /// Ignored when rendering through [`crate::EffectComposer`] (which applies its own HDR
     /// exposure and tone-mapping operator).
     pub fn set_direct_exposure(&mut self, exposure: f32) {
+        self.direct_exposure_configured = true;
         self.direct_exposure = if exposure.is_finite() && exposure > 0.0 {
             exposure
         } else {
