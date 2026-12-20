@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts temporal SSAO, VBGI, light shafts, froxel fog and volumetric clouds over, with TAA on or
   off. It used to drop only the TAA and SSR histories, so after a scene switch under a camera that
   did not move, occlusion, beams and fog from the frames before still showed.
+- Instanced meshes no longer vanish, keep an old camera or show another scene's geometry when a
+  scene drawn or warmed (`Renderer::warm_scene`) by the same renderer holds a different mesh under
+  the same `NodeId`. The GPU culler now writes a batch's instances again when its instance buffer
+  was replaced, and an opaque render bundle recorded with a batch that is gone is never replayed.
 
 ### Performance — Mixed-Precision `f16` PBR BRDF, `subgroupOr` Scalarized Light Loop & `CoatedSurface` Profile
 

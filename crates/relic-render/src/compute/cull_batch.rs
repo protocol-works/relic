@@ -296,6 +296,8 @@ impl GpuCulledBatch {
             self.sync_bg = None;
             self.compact_early_bg = None;
             self.compact_late_bg = None;
+            // The new buffer is empty, whatever was last written to the old one.
+            reallocated = true;
         }
         if self.index_count != index_count {
             self.index_count = index_count;
