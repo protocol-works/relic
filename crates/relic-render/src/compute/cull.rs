@@ -15,7 +15,7 @@ use relic_core::{
 
 pub(crate) use super::cull_batch::{
     CompactUniforms, CullUniforms, EARLY_INDIRECT_OFFSET, GpuCullMode, GpuCullReadback,
-    GpuCulledBatch, GpuLocalInstance, LATE_INDIRECT_OFFSET, SyncUniforms,
+    GpuCulledBatch, GpuLocalInstance, LATE_INDIRECT_OFFSET, RetainedInstances, SyncUniforms,
 };
 use super::cull_batch::{GpuBatchSyncState, GpuSyncPlan, PendingSyncDispatch};
 use super::cull_wgsl::{CULL_COMPACT_WGSL, CULL_PASS_WGSL, CULL_SYNC_WGSL};
@@ -413,6 +413,9 @@ impl GpuInstanceCuller {
     /// (uploading `0` bytes when static or when only `world` / `material` / `receive_shadow`
     /// changed!) and queues `cs_sync_retained` dispatches when needed.
     ///
+    /// `retained` says what `retained_buf` holds. If that is [`RetainedInstances::Outdated`], every
+    /// instance is composed again, from the local instances this batch already has.
+    ///
     /// Returns `(world_aabb, uploaded_instances, changed)`.
     #[expect(
         clippy::too_many_arguments,
@@ -437,6 +440,7 @@ impl GpuInstanceCuller {
         local_aabb: Option<Aabb>,
         index_count: u32,
         retained_buf: &wgpu::Buffer,
+        retained: RetainedInstances,
         frame: u64,
     ) -> (Option<Aabb>, u32, bool) {
         let count = matrices.len();
@@ -458,7 +462,8 @@ impl GpuInstanceCuller {
             Some(prev)
                 if !reallocated && prev.index_id == index.id() && prev.geometry == geometry_key =>
             {
-                let same_world_mat = prev.world == world
+                let same_world_mat = retained == RetainedInstances::Current
+                    && prev.world == world
                     && prev.material == *material
                     && prev.receive_shadow == receive_shadow;
                 if prev.version == version {
