@@ -126,7 +126,7 @@ impl OpenXrBackend {
         {
             enabled_exts.khr_android_create_instance = available_exts.khr_android_create_instance;
         }
-        let want_layer_sharpening = config.layer_sharpening && !config.space_warp;
+        let want_layer_sharpening = config.layer_sharpening;
         let active_exts = extensions::enable_optional(
             &available_exts,
             &mut enabled_exts,
@@ -323,10 +323,13 @@ impl OpenXrBackend {
 
         let layer_settings = extensions::layer_sharpening_settings(
             active_exts.composition_layer_settings,
-            want_layer_sharpening && space_warp.is_none(),
+            want_layer_sharpening,
         );
         if layer_settings.is_some() {
-            eprintln!("relic-xr: XR_FB_composition_layer_settings enabled (QUALITY_SHARPENING)");
+            eprintln!(
+                "relic-xr: XR_FB_composition_layer_settings enabled (QUALITY_SHARPENING, space_warp={})",
+                space_warp.is_some(),
+            );
         }
 
         Ok(Self {
@@ -527,7 +530,7 @@ fn convert_fov(f: openxr::Fovf) -> XrFov {
     XrFov::new(f.angle_left, f.angle_right, f.angle_up, f.angle_down)
 }
 
-fn end_projection_frame(
+fn submit_projection_frame(
     frame_stream: &mut openxr::FrameStream<openxr::Vulkan>,
     space: &openxr::Space,
     blend_mode: openxr::EnvironmentBlendMode,
@@ -535,7 +538,7 @@ fn end_projection_frame(
     quad_layers: &[quad::QuadSwapchain],
     time: openxr::Time,
     proj_views: &[openxr::CompositionLayerProjectionView<'_, openxr::Vulkan>; 2],
-) -> Result<(), XrError> {
+) -> openxr::Result<()> {
     let base = openxr::CompositionLayerProjection::new()
         .space(space)
         .views(proj_views);
@@ -549,9 +552,7 @@ fn end_projection_frame(
         base
     };
     if quad_layers.is_empty() {
-        return frame_stream
-            .end(time, blend_mode, &[&layer])
-            .map_err(runtime_err);
+        return frame_stream.end(time, blend_mode, &[&layer]);
     }
     // Steady frames submit their quads from the stack; only more than `STACK_QUADS` visible
     // overlays fall back to the heap.
@@ -569,9 +570,7 @@ fn end_projection_frame(
         }
     }
     if count == 0 {
-        return frame_stream
-            .end(time, blend_mode, &[&layer])
-            .map_err(runtime_err);
+        return frame_stream.end(time, blend_mode, &[&layer]);
     }
     if overflow.is_empty() {
         let mut layers: [&openxr::CompositionLayerBase<'_, openxr::Vulkan>; STACK_QUADS + 1] =
@@ -579,9 +578,7 @@ fn end_projection_frame(
         for (dst, quad) in layers[1..].iter_mut().zip(quads.iter().flatten()) {
             *dst = quad;
         }
-        return frame_stream
-            .end(time, blend_mode, &layers[..=count])
-            .map_err(runtime_err);
+        return frame_stream.end(time, blend_mode, &layers[..=count]);
     }
     let mut layers: Vec<&openxr::CompositionLayerBase<'_, openxr::Vulkan>> =
         Vec::with_capacity(1 + count + overflow.len());
@@ -597,9 +594,51 @@ fn end_projection_frame(
             .iter()
             .map(|q| -> &openxr::CompositionLayerBase<'_, openxr::Vulkan> { q }),
     );
-    frame_stream
-        .end(time, blend_mode, &layers)
-        .map_err(runtime_err)
+    frame_stream.end(time, blend_mode, &layers)
+}
+
+fn end_projection_frame(
+    frame_stream: &mut openxr::FrameStream<openxr::Vulkan>,
+    space: &openxr::Space,
+    blend_mode: openxr::EnvironmentBlendMode,
+    layer_settings: &mut Option<openxr::sys::CompositionLayerSettingsFB>,
+    quad_layers: &[quad::QuadSwapchain],
+    time: openxr::Time,
+    proj_views: &[openxr::CompositionLayerProjectionView<'_, openxr::Vulkan>; 2],
+) -> Result<(), XrError> {
+    let mut retried = false;
+    loop {
+        match submit_projection_frame(
+            frame_stream,
+            space,
+            blend_mode,
+            layer_settings.as_ref(),
+            quad_layers,
+            time,
+            proj_views,
+        ) {
+            Ok(()) => return Ok(()),
+            // If a runtime already closed the frame on the rejected first call, a retry sees
+            // `ERROR_CALL_ORDER_INVALID`; `layer_settings` is now downgraded for future frames.
+            Err(openxr::sys::Result::ERROR_CALL_ORDER_INVALID) if retried => return Ok(()),
+            Err(err)
+                if layer_settings.is_some()
+                    && extensions::is_recoverable_layer_settings_error(err)
+                    && extensions::downgrade_layer_sharpening(layer_settings) =>
+            {
+                match layer_settings.as_ref() {
+                    Some(_) => eprintln!(
+                        "relic-xr: xrEndFrame rejected QUALITY_SHARPENING ({err:?}); falling back to NORMAL_SHARPENING"
+                    ),
+                    None => eprintln!(
+                        "relic-xr: xrEndFrame rejected NORMAL_SHARPENING ({err:?}); disabling XR_FB_composition_layer_settings"
+                    ),
+                }
+                retried = true;
+            }
+            Err(err) => return Err(runtime_err(err)),
+        }
+    }
 }
 
 impl OpenXrBackend {
@@ -810,7 +849,7 @@ impl OpenXrBackend {
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
-            self.layer_settings.as_ref(),
+            &mut self.layer_settings,
             &self.quad_layers,
             time,
             &proj_views,
@@ -859,7 +898,7 @@ impl OpenXrBackend {
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
-            self.layer_settings.as_ref(),
+            &mut self.layer_settings,
             &self.quad_layers,
             time,
             &proj_views,
@@ -902,7 +941,7 @@ impl OpenXrBackend {
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
-            self.layer_settings.as_ref(),
+            &mut self.layer_settings,
             &self.quad_layers,
             time,
             &proj_views,
@@ -1355,7 +1394,7 @@ impl XrBackend for OpenXrBackend {
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
-            self.layer_settings.as_ref(),
+            &mut self.layer_settings,
             &self.quad_layers,
             time,
             &proj_views,

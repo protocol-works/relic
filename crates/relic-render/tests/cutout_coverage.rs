@@ -237,3 +237,225 @@ fn coverage_cutouts_still_cast_a_cutout_shadow() {
         "the cut-away corner of the card casts none: {under_a_cut_corner} vs {open_floor}"
     );
 }
+
+#[test]
+fn lean_translucent_and_skinned_cutouts_smooth_edges_under_msaa_and_fall_back_at_1x() {
+    use relic_core::{Skeleton, SkinnedMesh};
+
+    let Some(gpu) = gpu() else { return };
+
+    // 1. `LeanTranslucent` (`translucency > 0` without extended physical lobes).
+    let translucent_scene = |alpha_to_coverage: bool| {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+        let disc = scene.add_texture(disc_texture());
+        scene.add(Mesh::new(
+            PlaneGeometry::new(2.0, 2.0),
+            StandardMaterial::dielectric([1.0, 1.0, 1.0], 0.6)
+                .with_rim(0.0)
+                .with_map(disc)
+                .with_translucency(0.45, 0xffffff)
+                .with_double_sided(true)
+                .with_alpha_cutoff(0.5)
+                .with_alpha_to_coverage(alpha_to_coverage),
+        ));
+        scene
+    };
+    let (tr_hard, tr_hard_area) = edge_and_area(&render(&gpu, &translucent_scene(false), 4));
+    let (tr_soft, tr_soft_area) = edge_and_area(&render(&gpu, &translucent_scene(true), 4));
+    let rim = std::f32::consts::TAU * DISC_RADIUS * SIZE as f32;
+    assert!(tr_hard < 8, "LeanTranslucent discard got {tr_hard}");
+    assert!(
+        tr_soft as f32 > 0.5 * rim,
+        "LeanTranslucent coverage should smooth the {rim:.0} px rim, got {tr_soft}"
+    );
+    assert!(
+        (tr_soft_area - tr_hard_area).abs() < 0.04 * tr_hard_area,
+        "LeanTranslucent area {tr_soft_area:.0} vs {tr_hard_area:.0}"
+    );
+    assert_eq!(
+        render(&gpu, &translucent_scene(false), 1),
+        render(&gpu, &translucent_scene(true), 1),
+        "LeanTranslucent 1x target must fall back cleanly to hard discard"
+    );
+
+    // 2. `SkinnedMeshPass` (`SkinnedFragmentProfile::Coverage` vs `Full`).
+    let skinned_scene = |alpha_to_coverage: bool| {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+        let disc = scene.add_texture(disc_texture());
+        let mesh = PlaneGeometry::new(2.0, 2.0).to_mesh_data();
+        let vcount = mesh.vertices.len();
+        scene.add_skinned_mesh(SkinnedMesh::new(
+            mesh,
+            vec![[0; 4]; vcount],
+            vec![[1.0, 0.0, 0.0, 0.0]; vcount],
+            Skeleton::new(Vec::new(), Vec::new()),
+            StandardMaterial::dielectric([1.0, 1.0, 1.0], 0.6)
+                .with_rim(0.0)
+                .with_map(disc)
+                .with_double_sided(true)
+                .with_alpha_cutoff(0.5)
+                .with_alpha_to_coverage(alpha_to_coverage),
+        ));
+        scene
+    };
+    let (sk_hard, sk_hard_area) = edge_and_area(&render(&gpu, &skinned_scene(false), 4));
+    let (sk_soft, sk_soft_area) = edge_and_area(&render(&gpu, &skinned_scene(true), 4));
+    assert!(sk_hard < 8, "SkinnedMesh discard got {sk_hard}");
+    assert!(
+        sk_soft as f32 > 0.5 * rim,
+        "SkinnedMesh coverage should smooth the {rim:.0} px rim, got {sk_soft}"
+    );
+    assert!(
+        (sk_soft_area - sk_hard_area).abs() < 0.04 * sk_hard_area,
+        "SkinnedMesh area {sk_soft_area:.0} vs {sk_hard_area:.0}"
+    );
+    assert_eq!(
+        render(&gpu, &skinned_scene(false), 1),
+        render(&gpu, &skinned_scene(true), 1),
+        "SkinnedMesh 1x target must fall back cleanly to hard discard"
+    );
+}
+
+#[cfg(feature = "xr")]
+#[test]
+fn multiview_2x_msaa_smooths_cutout_edges_across_both_stereo_eyes() {
+    use relic_core::{Skeleton, SkinnedMesh, XrPose, XrStereoViews};
+    use relic_render::{
+        GpuContextOptions, StereoMultiviewAttachments, supports_multiview_samples, wgpu,
+    };
+
+    let Ok(gpu) = GpuContext::headless_with(GpuContextOptions::new().with_multiview(true)) else {
+        return;
+    };
+    if !supports_multiview_samples(&gpu.device, 2) {
+        return;
+    }
+
+    let render_mv = |alpha_to_coverage: bool| -> (Vec<u8>, Vec<u8>) {
+        let mut scene = Scene::new()
+            .with_background(0x000000)
+            .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+        let disc = scene.add_texture(disc_texture());
+        let mesh = PlaneGeometry::new(2.0, 2.0).to_mesh_data();
+        let vcount = mesh.vertices.len();
+        scene.add_skinned_mesh(
+            SkinnedMesh::new(
+                mesh,
+                vec![[0; 4]; vcount],
+                vec![[1.0, 0.0, 0.0, 0.0]; vcount],
+                Skeleton::new(Vec::new(), Vec::new()),
+                StandardMaterial::dielectric([1.0, 1.0, 1.0], 0.6)
+                    .with_rim(0.0)
+                    .with_map(disc)
+                    .with_double_sided(true)
+                    .with_alpha_cutoff(0.5)
+                    .with_alpha_to_coverage(alpha_to_coverage),
+            )
+            .with_rotation(relic_core::glam::Quat::from_rotation_x(
+                std::f32::consts::FRAC_PI_2,
+            )),
+        );
+
+        let formats = TargetFormats {
+            samples: 2,
+            ..TargetFormats::default()
+        };
+        let color_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-mv-a2c-color"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: formats.color,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let array_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(2),
+            ..Default::default()
+        });
+        let attachments = StereoMultiviewAttachments::new(&gpu.device, SIZE, SIZE, formats);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        let views =
+            XrStereoViews::from_head_pose(XrPose::from_position(Vec3::new(0.0, 0.0, 1.6)), 0.06, 0.9, 0.9);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode_stereo_multiview_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &scene,
+            &views,
+            attachments.target(&array_view),
+        );
+
+        let bpr = SIZE * 4;
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-mv-a2c-readback"),
+            size: u64::from(bpr * SIZE * 2),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        for layer in 0..2_u32 {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: u64::from(layer * bpr * SIZE),
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(SIZE),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        gpu.queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            tx.send(res).expect("map result");
+        });
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        rx.recv().expect("channel").expect("map");
+        let mapped = slice.get_mapped_range().expect("range");
+        let n = (bpr * SIZE) as usize;
+        (mapped[..n].to_vec(), mapped[n..n * 2].to_vec())
+    };
+
+    let (hard_l, hard_r) = render_mv(false);
+    let (soft_l, soft_r) = render_mv(true);
+    let (hard_edge_l, _) = edge_and_area(&hard_l);
+    let (hard_edge_r, _) = edge_and_area(&hard_r);
+    let (soft_edge_l, _) = edge_and_area(&soft_l);
+    let (soft_edge_r, _) = edge_and_area(&soft_r);
+    assert!(hard_edge_l < 8 && hard_edge_r < 8);
+    assert!(
+        soft_edge_l > 40 && soft_edge_r > 40,
+        "2x multiview MSAA must smooth cutout edges in both eyes (left={soft_edge_l}, right={soft_edge_r})"
+    );
+}

@@ -229,10 +229,10 @@ fn fs_outline_mask() -> @location(0) vec4<f32> {
 }
 "#;
 
-pub(super) fn build_vat_pbr_wgsl() -> String {
+pub(super) fn build_vat_pbr_wgsl(coverage: bool) -> String {
     format!(
         "{MESH_COMMON_HEADER_WGSL}\n{VAT_BICUBIC_CORE_WGSL}\n{VAT_MAIN_VERTEX_WGSL}\n{}",
-        mesh_fragment_wgsl(false)
+        mesh_fragment_wgsl(coverage)
     )
 }
 

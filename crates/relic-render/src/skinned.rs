@@ -24,7 +24,7 @@ use wgpu::util::DeviceExt;
 pub use uniforms::SkinnedDrawUniforms;
 pub(crate) use uniforms::SkinnedFragmentProfile;
 
-use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
+use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
 use crate::irradiance_volume::LitFrameBindings;
 use crate::mesh::{
@@ -512,6 +512,11 @@ impl SkinnedMeshPass {
             } else {
                 Some(wgpu::Face::Back)
             };
+            let (blend, multisample) = if profile == SkinnedFragmentProfile::Coverage {
+                (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
+            } else {
+                (key.blend.to_blend_state(), self.formats.multisample())
+            };
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("relic-skinned-mesh-pipeline"),
@@ -526,7 +531,7 @@ impl SkinnedMeshPass {
                         module: shader,
                         entry_point: Some(profile.entry_point()),
                         compilation_options: Default::default(),
-                        targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                        targets: &color_target(self.formats.color, blend),
                     }),
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
@@ -535,7 +540,7 @@ impl SkinnedMeshPass {
                         ..Default::default()
                     },
                     depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                    multisample: self.formats.multisample(),
+                    multisample,
                     multiview_mask: self.multiview_mask,
                     cache: None,
                 })
@@ -808,7 +813,9 @@ impl SkinnedMeshPass {
             self.prepared.push(PreparedSkinDraw {
                 mesh_id: call.mesh_id,
                 key: call.key,
-                profile: call.uniforms.fragment_profile(call.key),
+                profile: call
+                    .uniforms
+                    .fragment_profile_for(call.key, self.formats.samples),
                 pool_slot: slot_idx,
                 material_bg: call.material_bg.cloned(),
                 cast_shadow: call.cast_shadow,
@@ -1666,7 +1673,7 @@ mod tests {
                 &gpu.device,
                 TargetFormats::single_sample(),
                 std::num::NonZeroU32::new(0b11),
-                shared,
+                Arc::clone(&shared),
             );
             for profile in [
                 SkinnedFragmentProfile::Full,
@@ -1676,6 +1683,21 @@ mod tests {
             ] {
                 let _ = pass.pipeline_for(MeshPipelineKey::OPAQUE, profile);
             }
+            if crate::supports_multiview_samples(&gpu.device, 2) {
+                let msaa_pass = SkinnedMeshPass::with_shared_resources_multiview(
+                    &gpu.device,
+                    TargetFormats {
+                        samples: 2,
+                        ..TargetFormats::default()
+                    },
+                    std::num::NonZeroU32::new(0b11),
+                    shared,
+                );
+                let _ = msaa_pass.pipeline_for(
+                    MeshPipelineKey::OPAQUE.with_alpha_to_coverage(true),
+                    SkinnedFragmentProfile::Coverage,
+                );
+            }
         }
     }
 
@@ -1684,7 +1706,7 @@ mod tests {
         let key = MeshPipelineKey::OPAQUE;
         let std_mat = StandardMaterial::dielectric_hex(0x4488cc, 0.45);
         assert_eq!(
-            SkinnedFragmentProfile::from_standard_material(&std_mat, key),
+            SkinnedFragmentProfile::from_standard_material(&std_mat, key, 1),
             SkinnedFragmentProfile::LeanSolid
         );
         let unlit_mat = StandardMaterial::dielectric_hex(0x22cc88, 0.5).with_emissive(-1.0);
@@ -1696,13 +1718,23 @@ mod tests {
         );
         let coated_mat = StandardMaterial::clearcoat_paint(0xaa3344, 0.4, 0.08);
         assert_eq!(
-            SkinnedFragmentProfile::from_standard_material(&coated_mat, key),
+            SkinnedFragmentProfile::from_standard_material(&coated_mat, key, 1),
             SkinnedFragmentProfile::PhysicalSolid
         );
         let cutout_mat = std_mat.with_alpha_cutoff(0.5);
         assert_eq!(
-            SkinnedFragmentProfile::from_standard_material(&cutout_mat, key),
+            SkinnedFragmentProfile::from_standard_material(&cutout_mat, key, 4),
             SkinnedFragmentProfile::Full
+        );
+        let cov_mat = cutout_mat.with_alpha_to_coverage(true);
+        let cov_key = key.with_alpha_to_coverage(true);
+        assert_eq!(
+            SkinnedFragmentProfile::from_standard_material(&cov_mat, cov_key, 1),
+            SkinnedFragmentProfile::Full
+        );
+        assert_eq!(
+            SkinnedFragmentProfile::from_standard_material(&cov_mat, cov_key, 2),
+            SkinnedFragmentProfile::Coverage
         );
 
         let Ok(gpu) = GpuContext::headless() else {

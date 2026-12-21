@@ -436,6 +436,7 @@ impl Renderer {
             let skin_profile = crate::skinned::SkinnedFragmentProfile::from_standard_material(
                 &entry.material,
                 skin_key,
+                self.formats.samples,
             );
             let formats = self.formats;
             let multiview_mask = self.multiview_mask;

@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::area_light::{LtcLut, brdf_ltc_lut_entry};
 use crate::context::{
-    TargetFormats, color_target, supports_shader_f16, supports_subgroups, uniform_entry,
+    COVERAGE_BLEND, TargetFormats, color_target, supports_shader_f16, supports_subgroups,
+    uniform_entry,
 };
 use crate::ibl::{DummyIbl, sampled_cube_entry};
 use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, irradiance_volume_entry};
@@ -585,14 +586,6 @@ impl SharedMeshResources {
         }
     }
 }
-
-/// Blend of a pipeline with coverage edges: the colour replaces what is there, as on any opaque
-/// pipeline, and the alpha that drove the coverage is composited over the alpha already stored,
-/// so a cutout edge leaves an opaque target opaque.
-const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
-    color: wgpu::BlendComponent::REPLACE,
-    alpha: wgpu::BlendComponent::OVER,
-};
 
 const STANDARD_PIPELINE_SLOTS: usize = 4 * MeshPipelineKey::KEY_COUNT;
 const SOLID_PIPELINE_SLOTS: usize = 8;

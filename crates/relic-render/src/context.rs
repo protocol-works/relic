@@ -602,6 +602,14 @@ impl TargetFormats {
     }
 }
 
+/// Blend of an opaque pipeline with alpha-to-coverage edges: RGB replaces what is there, while
+/// the fragment alpha driving sample coverage composites `OVER` destination alpha so a cutout edge
+/// leaves an opaque target's alpha channel opaque.
+pub(crate) const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent::REPLACE,
+    alpha: wgpu::BlendComponent::OVER,
+};
+
 /// Shared camera/scene uniform block bound at group 0, binding 0 (WGSL `Camera`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

@@ -20,8 +20,7 @@ pub(super) struct ActiveExtensions {
 }
 
 /// Enables optional performance, display refresh rate, color space, visibility mask, SpaceWarp,
-/// Fixed Foveated Rendering, and (when SpaceWarp is not requested) composition layer settings
-/// extensions when offered by the runtime.
+/// Fixed Foveated Rendering, and composition layer settings extensions when offered by the runtime.
 pub(super) fn enable_optional(
     available: &openxr::ExtensionSet,
     enabled: &mut openxr::ExtensionSet,
@@ -51,8 +50,10 @@ pub(super) fn enable_optional(
 /// Builds the `XrCompositionLayerSettingsFB` chain struct enabling hardware compositor quality
 /// sharpening (`QUALITY_SHARPENING`) when supported and requested.
 ///
-/// Only a single filter flag is set: Meta Horizon OS treats supersampling and sharpening flags as
-/// mutually exclusive on a projection layer and can drop the layer if both are set together.
+/// Only a single sharpening flag is set: Meta Horizon OS treats supersampling and sharpening flags
+/// as mutually exclusive on a projection layer (`XrCompositionLayerSettingsFB` chains onto
+/// `XrCompositionLayerProjection::next`, compatible with `XrCompositionLayerSpaceWarpInfoFB` on
+/// `XrCompositionLayerProjectionView::next`).
 pub(super) fn layer_sharpening_settings(
     extension_enabled: bool,
     requested: bool,
@@ -65,6 +66,38 @@ pub(super) fn layer_sharpening_settings(
         next: ptr::null(),
         layer_flags: sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING,
     })
+}
+
+/// Steps `settings` down one tier (`QUALITY_SHARPENING` -> `NORMAL_SHARPENING` -> `None`) when a
+/// runtime rejects the active `XrCompositionLayerSettingsFB` flags during `xrEndFrame`.
+///
+/// Returns `true` when `settings` was modified so the caller can retry or continue cleanly.
+pub(super) fn downgrade_layer_sharpening(
+    settings: &mut Option<sys::CompositionLayerSettingsFB>,
+) -> bool {
+    let Some(curr) = settings else {
+        return false;
+    };
+    if curr.layer_flags == sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING {
+        curr.layer_flags = sys::CompositionLayerSettingsFlagsFB::NORMAL_SHARPENING;
+        true
+    } else {
+        *settings = None;
+        true
+    }
+}
+
+/// Whether `err` indicates that the OpenXR runtime rejected composition layer parameters or
+/// extension flags (`ERROR_VALIDATION_FAILURE`, `ERROR_LAYER_INVALID`, or
+/// `ERROR_FEATURE_UNSUPPORTED`).
+#[inline]
+pub(super) fn is_recoverable_layer_settings_error(err: sys::Result) -> bool {
+    matches!(
+        err,
+        sys::Result::ERROR_VALIDATION_FAILURE
+            | sys::Result::ERROR_LAYER_INVALID
+            | sys::Result::ERROR_FEATURE_UNSUPPORTED
+    )
 }
 
 fn to_raw_perf_level(level: XrPerformanceLevel) -> Option<sys::PerfSettingsLevelEXT> {
@@ -193,14 +226,37 @@ mod tests {
     }
 
     #[test]
-    fn layer_sharpening_sets_single_quality_sharpening_flag() {
+    fn layer_sharpening_sets_single_quality_sharpening_flag_and_downgrades_cleanly() {
         assert!(layer_sharpening_settings(false, true).is_none());
         assert!(layer_sharpening_settings(true, false).is_none());
-        let settings = layer_sharpening_settings(true, true).expect("enabled settings");
-        assert_eq!(settings.ty, sys::CompositionLayerSettingsFB::TYPE);
+        let mut settings = layer_sharpening_settings(true, true);
+        let s = settings.expect("enabled settings");
+        assert_eq!(s.ty, sys::CompositionLayerSettingsFB::TYPE);
         assert_eq!(
-            settings.layer_flags,
+            s.layer_flags,
             sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING
         );
+
+        assert!(is_recoverable_layer_settings_error(
+            sys::Result::ERROR_VALIDATION_FAILURE
+        ));
+        assert!(is_recoverable_layer_settings_error(
+            sys::Result::ERROR_LAYER_INVALID
+        ));
+        assert!(is_recoverable_layer_settings_error(
+            sys::Result::ERROR_FEATURE_UNSUPPORTED
+        ));
+        assert!(!is_recoverable_layer_settings_error(
+            sys::Result::ERROR_SESSION_LOST
+        ));
+
+        assert!(downgrade_layer_sharpening(&mut settings));
+        assert_eq!(
+            settings.expect("downgraded to normal").layer_flags,
+            sys::CompositionLayerSettingsFlagsFB::NORMAL_SHARPENING
+        );
+        assert!(downgrade_layer_sharpening(&mut settings));
+        assert!(settings.is_none());
+        assert!(!downgrade_layer_sharpening(&mut settings));
     }
 }

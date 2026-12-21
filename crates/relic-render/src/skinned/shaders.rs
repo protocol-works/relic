@@ -700,6 +700,32 @@ fn fs_solid_physical(in: VertOut, @builtin(front_facing) front_facing: bool) -> 
     );
 }
 
+fn skinned_cutout_alpha(
+    raw_alpha: f32,
+    raw_cutoff: f32,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    lod_bias: f32,
+) -> vec2<f32> {
+    var cutoff = raw_cutoff;
+    var mip_scale = 0.0;
+    if (raw_cutoff < 0.0) {
+        let packed = -raw_cutoff;
+        let q = floor((packed - 1e-5) * 0.5);
+        cutoff = clamp(packed - q * 2.0, 0.0, 1.0);
+        mip_scale = q * (1.0 / 512.0);
+    }
+    let alb_size = vec2<f32>(textureDimensions(albedo_tex, 0));
+    let alb_texels = max(
+        dot(duv1 * alb_size, duv1 * alb_size),
+        dot(duv2 * alb_size, duv2 * alb_size),
+    );
+    let alb_mip = max(0.5 * log2(max(alb_texels, 1e-8)) + lod_bias, 0.0);
+    let kept = raw_alpha * (1.0 + mip_scale * alb_mip);
+    let sharp = clamp((kept - cutoff) / max(fwidth(kept), 1e-4) + 0.5, 0.0, 1.0);
+    return vec2<f32>(cutoff, sharp);
+}
+
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // Uniform unlit early-out (`skin` and `lightmap_params` are `@group(2)` / `@group(1)` uniforms):
@@ -718,24 +744,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let duv1_u = dpdx(in.uv);
         let duv2_u = dpdy(in.uv);
         let alpha_u = clamp(in.mat_params.z * albedo_u.a, 0.0, 1.0);
-        let raw_cutoff_u = skin.extra_params.y;
-        var cutoff_u = raw_cutoff_u;
-        var mip_scale_u = 0.0;
-        if (raw_cutoff_u < 0.0) {
-            let packed = -raw_cutoff_u;
-            let q = floor((packed - 1e-5) * 0.5);
-            cutoff_u = clamp(packed - q * 2.0, 0.0, 1.0);
-            mip_scale_u = q * (1.0 / 512.0);
-        }
-        let alb_size_u = vec2<f32>(textureDimensions(albedo_tex, 0));
-        let alb_texels_u = max(
-            dot(duv1_u * alb_size_u, duv1_u * alb_size_u),
-            dot(duv2_u * alb_size_u, duv2_u * alb_size_u),
-        );
-        let alb_mip_u = max(0.5 * log2(max(alb_texels_u, 1e-8)) + lod_bias_u, 0.0);
-        let kept_u = alpha_u * (1.0 + mip_scale_u * alb_mip_u);
-        let sharp_u = clamp((kept_u - cutoff_u) / max(fwidth(kept_u), 1e-4) + 0.5, 0.0, 1.0);
-        if (cutoff_u > 0.0 && sharp_u < 0.5) {
+        let ca_u = skinned_cutout_alpha(alpha_u, skin.extra_params.y, duv1_u, duv2_u, lod_bias_u);
+        if (ca_u.x > 0.0 && ca_u.y < 0.5) {
             discard;
         }
         return apply_skinned_unlit_tonemap_and_fog(
@@ -748,21 +758,51 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
 /*MATERIAL_SAMPLES*/
     let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    let raw_cutoff = skin.extra_params.y;
-    var alpha_cutoff = raw_cutoff;
-    var mip_scale = 0.0;
-    if (raw_cutoff < 0.0) {
-        let packed = -raw_cutoff;
-        let q = floor((packed - 1e-5) * 0.5);
-        alpha_cutoff = clamp(packed - q * 2.0, 0.0, 1.0);
-        mip_scale = q * (1.0 / 512.0);
+    let ca = skinned_cutout_alpha(alpha, skin.extra_params.y, duv1, duv2, lod_bias);
+    if (ca.x > 0.0 && ca.y < 0.5) {
+        discard;
     }
-    let alb_size = vec2<f32>(textureDimensions(albedo_tex, 0));
-    let alb_texels = max(dot(duv1 * alb_size, duv1 * alb_size), dot(duv2 * alb_size, alb_size * duv2));
-    let alb_mip = max(0.5 * log2(max(alb_texels, 1e-8)) + lod_bias, 0.0);
-    let kept_alpha = alpha * (1.0 + mip_scale * alb_mip);
-    let sharp_alpha = clamp((kept_alpha - alpha_cutoff) / max(fwidth(kept_alpha), 1e-4) + 0.5, 0.0, 1.0);
-    if (alpha_cutoff > 0.0 && sharp_alpha < 0.5) {
+    return shade_skinned_physical(
+        in, front_facing, mat_skip,
+        albedo_sample, normal_sample, roughness_sample, emissive_sample, ao_sample,
+        lightmap_sample, dp1, dp2, duv1, duv2, unit_world_n, dn1, dn2, alpha,
+    );
+}
+
+@fragment
+fn fs_coverage(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    if (skin.emissive_fog_shadow.x < 0.0) {
+        let mat_skip_u = u32(lightmap_params.z + 0.5);
+        var albedo_u = vec4<f32>(1.0);
+        let lod_bias_u = u.irr_fog.y;
+        if ((mat_skip_u & 2u) == 0u) {
+            if (lod_bias_u == 0.0) {
+                albedo_u = textureSample(albedo_tex, mat_sampler, in.uv);
+            } else {
+                albedo_u = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias_u);
+            }
+        }
+        let duv1_u = dpdx(in.uv);
+        let duv2_u = dpdy(in.uv);
+        let alpha_u = clamp(in.mat_params.z * albedo_u.a, 0.0, 1.0);
+        let ca_u = skinned_cutout_alpha(alpha_u, skin.extra_params.y, duv1_u, duv2_u, lod_bias_u);
+        let cov_u = select(ca_u.y, alpha_u, ca_u.x <= 0.0);
+        if (ca_u.x > 0.0 && cov_u <= 0.0) {
+            discard;
+        }
+        return apply_skinned_unlit_tonemap_and_fog(
+            in.world_pos,
+            in.emissive_fog_shadow.y,
+            in.color_metallic.rgb * albedo_u.rgb,
+            cov_u,
+        );
+    }
+
+/*MATERIAL_SAMPLES*/
+    let raw_alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+    let ca = skinned_cutout_alpha(raw_alpha, skin.extra_params.y, duv1, duv2, lod_bias);
+    let alpha = select(ca.y, raw_alpha, ca.x <= 0.0);
+    if (ca.x > 0.0 && alpha <= 0.0) {
         discard;
     }
     return shade_skinned_physical(

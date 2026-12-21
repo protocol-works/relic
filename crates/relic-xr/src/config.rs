@@ -219,12 +219,12 @@ pub struct XrConfig {
     /// Whether to allocate `XR_FB_space_warp` (Application SpaceWarp) motion-vector and depth
     /// swapchains when the runtime supports it (`false` by default).
     pub space_warp: bool,
-    /// Whether to request hardware compositor quality sharpening via
-    /// `XR_FB_composition_layer_settings` when supported and SpaceWarp is inactive (`false` by
-    /// default).
+    /// Whether to request hardware compositor contrast-adaptive sharpening via
+    /// `XR_FB_composition_layer_settings` (`QUALITY_SHARPENING`, with runtime fallback to
+    /// `NORMAL_SHARPENING` / off) when supported (`false` by default).
     pub layer_sharpening: bool,
     /// Fixed Foveated Rendering level requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
-    /// when compiled with `feature = "openxr-foveation"` and `samples == 1` (`Off` by default).
+    /// when compiled with `feature = "openxr-foveation"` (`Off` by default).
     pub foveation_level: XrFoveationLevel,
     /// Optional [`wgpu::Features`] to enable where the adapter has them (none by default).
     pub optional_features: wgpu::Features,
@@ -400,9 +400,10 @@ impl XrConfig {
         self
     }
 
-    /// Enables or disables hardware compositor super-sampling and quality sharpening via
-    /// `XR_FB_composition_layer_settings` (`QUALITY_SHARPENING`) when supported by the runtime and
-    /// SpaceWarp is inactive (`false` by default).
+    /// Enables or disables hardware compositor contrast-adaptive sharpening via
+    /// `XR_FB_composition_layer_settings` (`QUALITY_SHARPENING`, compatible with `XR_FB_space_warp`
+    /// and falling back automatically to `NORMAL_SHARPENING` / off if rejected by the runtime;
+    /// `false` by default).
     #[inline]
     #[must_use]
     pub const fn with_layer_sharpening(mut self, enabled: bool) -> Self {

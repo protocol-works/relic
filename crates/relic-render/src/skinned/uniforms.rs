@@ -32,10 +32,15 @@ pub(crate) enum SkinnedFragmentProfile {
     /// (`fs_unlit_solid`): omits `discard` (hardware Early-Z + TBDR LRZ writes), reads only
     /// `albedo_tex` when bound, and skips normals, lightmaps, IBL, shadows, and dynamic lights.
     UnlitSolid = 3,
+    /// Multisample alpha-to-coverage (`key.covers(samples)`) skinned fragment shader
+    /// (`fs_coverage`): boosts cutout alpha by mip level, sharpens across one pixel via `fwidth`,
+    /// early-discards completely empty (`<= 0.0`) fragments, and drives hardware MSAA sample
+    /// coverage for anti-aliased cutout silhouettes.
+    Coverage = 4,
 }
 
 impl SkinnedFragmentProfile {
-    pub(crate) const COUNT: usize = 4;
+    pub(crate) const COUNT: usize = 5;
 
     #[inline]
     pub(crate) const fn entry_point(self) -> &'static str {
@@ -44,12 +49,17 @@ impl SkinnedFragmentProfile {
             Self::PhysicalSolid => "fs_solid_physical",
             Self::LeanSolid => "fs_lean_solid",
             Self::UnlitSolid => "fs_unlit_solid",
+            Self::Coverage => "fs_coverage",
         }
     }
 
     #[inline]
-    pub(crate) fn from_standard_material(material: &StandardMaterial, key: MeshPipelineKey) -> Self {
-        SkinnedDrawUniforms::from_standard_material(&[], material).fragment_profile(key)
+    pub(crate) fn from_standard_material(
+        material: &StandardMaterial,
+        key: MeshPipelineKey,
+        samples: u32,
+    ) -> Self {
+        SkinnedDrawUniforms::from_standard_material(&[], material).fragment_profile_for(key, samples)
     }
 }
 
@@ -173,10 +183,17 @@ impl SkinnedDrawUniforms {
             || self.aniso_film[0].abs().max(self.aniso_film[1].abs()) > 1.0e-4
     }
 
-    /// Selects the specialized `discard`-free solid or full cutout fragment entry point for `key`.
+    /// Selects the specialized `discard`-free solid, hard-discard cutout, or multisample
+    /// alpha-to-coverage fragment entry point for `(key, samples)`.
     #[inline]
-    pub(crate) fn fragment_profile(&self, key: MeshPipelineKey) -> SkinnedFragmentProfile {
-        if key.alpha_to_coverage || self.extra_params[1] != 0.0 {
+    pub(crate) fn fragment_profile_for(
+        &self,
+        key: MeshPipelineKey,
+        samples: u32,
+    ) -> SkinnedFragmentProfile {
+        if key.covers(samples) {
+            SkinnedFragmentProfile::Coverage
+        } else if key.alpha_to_coverage || self.extra_params[1] != 0.0 {
             SkinnedFragmentProfile::Full
         } else if self.emissive_fog_shadow[0] < 0.0 {
             SkinnedFragmentProfile::UnlitSolid
@@ -185,6 +202,13 @@ impl SkinnedDrawUniforms {
         } else {
             SkinnedFragmentProfile::PhysicalSolid
         }
+    }
+
+    /// Selects the specialized fragment entry point for `key` on a single-sample (`1×`) target.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn fragment_profile(&self, key: MeshPipelineKey) -> SkinnedFragmentProfile {
+        self.fragment_profile_for(key, 1)
     }
 
     /// Applies a [`Material`] (`color`, `metallic`, `roughness`, `emissive`, `rim`).
