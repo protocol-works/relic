@@ -1090,6 +1090,40 @@ impl InstancedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
+        self.upload_lit_ibl_with_right(
+            device,
+            uploader,
+            camera,
+            None,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            instances,
+        )
+    }
+
+    /// Like [`Self::upload_lit_ibl_with`], also uploading an optional stereo `right_camera` for
+    /// `VK_KHR_multiview` batches that own a dedicated `@group(0)` uniform buffer (such as beveled
+    /// boxes or local reflection-probe batches).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "low-level upload binds left/right cameras, lighting, shadow atlas, IBL environment, and transmission grab explicitly"
+    )]
+    pub(crate) fn upload_lit_ibl_with_right(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        instances: &[InstanceData],
+    ) -> u32 {
         if !self.retained {
             self.ensure_capacity(device, instances.len());
         }
@@ -1100,12 +1134,13 @@ impl InstancedMeshPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         });
-        let (_, rebuilt) = self.shared.resources().update_lit_scene_bg(
+        let (_, rebuilt) = self.shared.resources().update_lit_scene_bg_with_right(
             device,
             uploader,
             uniform_buf,
             &mut self.cached_lit_scene_bg,
             camera,
+            right_camera,
             scene_lighting,
             shadow_view,
             shadow_sampler,

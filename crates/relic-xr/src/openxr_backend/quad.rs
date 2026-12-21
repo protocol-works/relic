@@ -80,8 +80,19 @@ pub(super) struct QuadSwapchain {
     height: u32,
     swizzle_rb: bool,
     swizzle_scratch: Vec<u8>,
+    /// Acquired & waited swapchain image index awaiting `COLOR_ATTACHMENT_OPTIMAL` layout sync on
+    /// the frame's command encoder and `xrReleaseSwapchainImage` after `queue.submit`.
+    pending_sync_idx: Option<usize>,
     has_image: bool,
     pub(super) state: XrQuadLayer,
+}
+
+impl Drop for QuadSwapchain {
+    fn drop(&mut self) {
+        if self.pending_sync_idx.take().is_some()
+            && let Err(_release_err) = self.handle.release_image()
+        {}
+    }
 }
 
 impl QuadSwapchain {
@@ -181,6 +192,7 @@ impl QuadSwapchain {
             height,
             swizzle_rb,
             swizzle_scratch: Vec::new(),
+            pending_sync_idx: None,
             has_image: false,
             state: XrQuadLayer::default(),
         })
@@ -191,15 +203,20 @@ impl QuadSwapchain {
         [self.width, self.height]
     }
 
-    /// Acquires the next quad swapchain image, uploads tight sRGB `RGBA8` pixels (`width * height *
-    /// 4` bytes, top-to-bottom), transitions the Vulkan image layout back to
-    /// `COLOR_ATTACHMENT_OPTIMAL`, and releases the swapchain image to the OpenXR compositor.
-    pub(super) fn write_rgba(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        rgba: &[u8],
-    ) -> Result<(), XrError> {
+    #[inline]
+    pub(super) const fn has_pending_sync(&self) -> bool {
+        self.pending_sync_idx.is_some()
+    }
+
+    /// Acquires the next quad swapchain image (reusing the already-acquired slot if updated
+    /// multiple times before the next frame submit) and queues tight sRGB `RGBA8` pixels
+    /// (`width * height * 4` bytes, top-to-bottom) via `queue.write_texture`.
+    ///
+    /// The `TRANSFER_DST_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL` barrier pass and
+    /// `xrReleaseSwapchainImage` are coalesced onto the upcoming frame [`wgpu::CommandEncoder`]
+    /// via [`encode_pending_layout_syncs`] + [`release_pending_images`] so all dirty overlays and
+    /// the 3D stereo pass execute in a single `vkQueueSubmit`.
+    pub(super) fn write_rgba(&mut self, queue: &wgpu::Queue, rgba: &[u8]) -> Result<(), XrError> {
         let expected = (self.width as usize)
             .saturating_mul(self.height as usize)
             .saturating_mul(4);
@@ -213,82 +230,99 @@ impl QuadSwapchain {
             )));
         }
 
-        let idx = self.handle.acquire_image().map_err(runtime_err)? as usize;
-        self.handle
-            .wait_image(openxr::Duration::INFINITE)
-            .map_err(runtime_err)?;
-
-        let upload_res = (|| -> Result<(), XrError> {
-            let tex = self.textures.get(idx).ok_or_else(|| {
-                XrError::Runtime(String::from("quad swapchain texture index out of bounds"))
-            })?;
-            let view = self.views.get(idx).ok_or_else(|| {
-                XrError::Runtime(String::from("quad swapchain view index out of bounds"))
-            })?;
-            let pixels: &[u8] = if self.swizzle_rb {
-                self.swizzle_scratch.clear();
-                self.swizzle_scratch.reserve(rgba.len());
-                for px in rgba.as_chunks::<4>().0 {
-                    self.swizzle_scratch
-                        .extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        let (idx, newly_acquired) = match self.pending_sync_idx {
+            Some(existing) => (existing, false),
+            None => {
+                let idx = self.handle.acquire_image().map_err(runtime_err)? as usize;
+                if let Err(err) = self.handle.wait_image(openxr::Duration::INFINITE) {
+                    if let Err(_release_err) = self.handle.release_image() {}
+                    return Err(runtime_err(err));
                 }
-                &self.swizzle_scratch
-            } else {
-                rgba
-            };
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.width * 4),
-                    rows_per_image: Some(self.height),
-                },
-                wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            // Transition the wrapped `VkImage` back from `TRANSFER_DST_OPTIMAL` to
-            // `COLOR_ATTACHMENT_OPTIMAL` so OpenXR `xrReleaseSwapchainImage` and future ring-buffer
-            // acquisitions agree with `wgpu`'s tracked `TextureUses::COLOR_TARGET` state.
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("relic-openxr-quad-upload"),
-            });
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-openxr-quad-layout-sync"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                (idx, true)
             }
-            queue.submit([encoder.finish()]);
-            Ok(())
-        })();
+        };
 
-        let release = self.handle.release_image();
-        upload_res?;
-        release.map_err(runtime_err)?;
-        self.has_image = true;
+        let Some(tex) = self.textures.get(idx) else {
+            if newly_acquired && let Err(_release_err) = self.handle.release_image() {}
+            return Err(XrError::Runtime(String::from(
+                "quad swapchain texture index out of bounds",
+            )));
+        };
+        if self.views.get(idx).is_none() {
+            if newly_acquired && let Err(_release_err) = self.handle.release_image() {}
+            return Err(XrError::Runtime(String::from(
+                "quad swapchain view index out of bounds",
+            )));
+        }
+
+        let pixels: &[u8] = if self.swizzle_rb {
+            self.swizzle_scratch.clear();
+            self.swizzle_scratch.reserve(rgba.len());
+            for px in rgba.as_chunks::<4>().0 {
+                self.swizzle_scratch
+                    .extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+            &self.swizzle_scratch
+        } else {
+            rgba
+        };
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.width * 4),
+                rows_per_image: Some(self.height),
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.pending_sync_idx = Some(idx);
+        Ok(())
+    }
+
+    fn encode_pending_layout_sync(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(idx) = self.pending_sync_idx else {
+            return;
+        };
+        let Some(view) = self.views.get(idx) else {
+            return;
+        };
+        // Transition the wrapped `VkImage` back from `TRANSFER_DST_OPTIMAL` to
+        // `COLOR_ATTACHMENT_OPTIMAL` so OpenXR `xrReleaseSwapchainImage` and future ring-buffer
+        // acquisitions agree with `wgpu`'s tracked `TextureUses::COLOR_TARGET` state.
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-openxr-quad-layout-sync"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+
+    fn release_pending_image(&mut self) -> Result<(), XrError> {
+        if self.pending_sync_idx.take().is_some() {
+            self.handle.release_image().map_err(runtime_err)?;
+            self.has_image = true;
+        }
         Ok(())
     }
 
@@ -334,4 +368,49 @@ impl QuadSwapchain {
                 }),
         )
     }
+}
+
+/// Records `COLOR_ATTACHMENT_OPTIMAL` layout-sync transitions for all dirty [`QuadSwapchain`]s
+/// onto an active frame `encoder` right before `queue.submit`.
+pub(super) fn encode_pending_layout_syncs(
+    quads: &[QuadSwapchain],
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    for quad in quads {
+        quad.encode_pending_layout_sync(encoder);
+    }
+}
+
+/// Releases all swapchain images whose layout-sync transitions were just submitted to `queue`.
+pub(super) fn release_pending_images(quads: &mut [QuadSwapchain]) -> Result<(), XrError> {
+    let mut first_err: Option<XrError> = None;
+    for quad in quads {
+        if let Err(err) = quad.release_pending_image()
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Flushes and releases any pending quad uploads in a single standalone submission when a frame
+/// ends without rendering 3D views (such as [`super::OpenXrBackend::end_empty_frame`]).
+pub(super) fn flush_pending_standalone(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    quads: &mut [QuadSwapchain],
+) -> Result<(), XrError> {
+    if !quads.iter().any(QuadSwapchain::has_pending_sync) {
+        return Ok(());
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("relic-openxr-quad-batch-upload"),
+    });
+    encode_pending_layout_syncs(quads, &mut encoder);
+    queue.submit([encoder.finish()]);
+    release_pending_images(quads)
 }

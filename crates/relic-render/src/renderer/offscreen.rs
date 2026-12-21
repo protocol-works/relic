@@ -164,8 +164,9 @@ pub(super) struct OffscreenViews {
     pub(super) water: WaterState,
     probe_baker: Option<ProbeBaker>,
     probe_used: Vec<bool>,
-    /// Per probed node: the key of the geometry its batch was built from, and its probe.
-    probed_geometry: HashMap<NodeId, (GeoKey, ViewKey)>,
+    /// Per probed `(scene_id, node)`: the key of the geometry its batch was built from, and its
+    /// probe.
+    probed_geometry: HashMap<(u64, NodeId), (GeoKey, ViewKey)>,
     next_key: u64,
     views: u32,
     #[cfg(any(feature = "reflector", feature = "water"))]
@@ -241,10 +242,10 @@ impl OffscreenViews {
     /// The probe environment that lights the batch `key`, if it is a probed mesh.
     #[inline]
     pub(super) fn probe_env(&self, key: &GeoKey) -> Option<&IblEnvironment> {
-        let GeoKey::Probed(node) = key else {
+        let GeoKey::Probed(scene_id, node) = *key else {
             return None;
         };
-        let (_, probe) = self.probed_geometry.get(node)?;
+        let (_, probe) = self.probed_geometry.get(&(scene_id, node))?;
         self.probes.get(probe).map(|slot| slot.probe.env())
     }
 
@@ -402,6 +403,7 @@ impl Renderer {
     /// unmorphed [`relic_core::StandardMaterial`] surface.
     pub(super) fn probed_key(
         &mut self,
+        scene_id: u64,
         node: NodeId,
         probe: Option<CubeCameraId>,
         key: GeoKey,
@@ -414,8 +416,11 @@ impl Renderer {
         if !plain || !self.offscreen.probes.contains_key(&probe) {
             return key;
         }
-        let probed = GeoKey::Probed(node);
-        let previous = self.offscreen.probed_geometry.insert(node, (key, probe));
+        let probed = GeoKey::Probed(scene_id, node);
+        let previous = self
+            .offscreen
+            .probed_geometry
+            .insert((scene_id, node), (key, probe));
         if previous.is_some_and(|(geometry, _)| geometry != key) {
             self.batches.remove(&probed);
         }

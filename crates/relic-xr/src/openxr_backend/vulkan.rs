@@ -52,6 +52,7 @@ impl StereoSwapchain {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         attachments: &StereoSwapchainAttachments,
+        quads: &mut [super::quad::QuadSwapchain],
         record: &mut dyn FnMut(
             &wgpu::Device,
             &wgpu::Queue,
@@ -70,6 +71,7 @@ impl StereoSwapchain {
                 handle
                     .wait_image(openxr::Duration::INFINITE)
                     .map_err(runtime_err)?;
+                let mut submitted = false;
                 let render_res = (|| -> Result<(), XrError> {
                     let left_view = left_views.get(idx).ok_or_else(|| {
                         XrError::Runtime(String::from("stereo swapchain index out of bounds"))
@@ -83,12 +85,20 @@ impl StereoSwapchain {
                             label: Some("relic-openxr-stereo-frame"),
                         });
                     record(device, queue, &mut encoder, stereo_target);
+                    super::quad::encode_pending_layout_syncs(quads, &mut encoder);
                     queue.submit([encoder.finish()]);
+                    submitted = true;
                     Ok(())
                 })();
                 let release = handle.release_image();
+                let quad_release = if submitted {
+                    super::quad::release_pending_images(quads)
+                } else {
+                    super::quad::flush_pending_standalone(device, queue, quads)
+                };
                 render_res?;
                 release.map_err(runtime_err)?;
+                quad_release?;
                 Ok(())
             }
             Self::Pair([left, right]) => {
@@ -101,6 +111,7 @@ impl StereoSwapchain {
                     .handle
                     .wait_image(openxr::Duration::INFINITE)
                     .map_err(runtime_err)?;
+                let mut submitted = false;
                 let render_res = (|| -> Result<(), XrError> {
                     let left_view = left.views.get(left_idx).ok_or_else(|| {
                         XrError::Runtime(String::from("left swapchain index out of bounds"))
@@ -114,14 +125,22 @@ impl StereoSwapchain {
                             label: Some("relic-openxr-stereo-frame"),
                         });
                     record(device, queue, &mut encoder, stereo_target);
+                    super::quad::encode_pending_layout_syncs(quads, &mut encoder);
                     queue.submit([encoder.finish()]);
+                    submitted = true;
                     Ok(())
                 })();
                 let release_left = left.handle.release_image();
                 let release_right = right.handle.release_image();
+                let quad_release = if submitted {
+                    super::quad::release_pending_images(quads)
+                } else {
+                    super::quad::flush_pending_standalone(device, queue, quads)
+                };
                 render_res?;
                 release_left.map_err(runtime_err)?;
                 release_right.map_err(runtime_err)?;
+                quad_release?;
                 Ok(())
             }
         }
@@ -131,6 +150,7 @@ impl StereoSwapchain {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        quads: &mut [super::quad::QuadSwapchain],
         record: &mut dyn FnMut(
             &wgpu::Device,
             &wgpu::Queue,
@@ -144,6 +164,7 @@ impl StereoSwapchain {
             ..
         } = self
         else {
+            super::quad::flush_pending_standalone(device, queue, quads)?;
             return Err(XrError::Runtime(String::from(
                 "multiview rendering requires a 2-layer array swapchain",
             )));
@@ -152,6 +173,7 @@ impl StereoSwapchain {
         handle
             .wait_image(openxr::Duration::INFINITE)
             .map_err(runtime_err)?;
+        let mut submitted = false;
         let render_res = (|| -> Result<(), XrError> {
             let array_view = array_views.get(idx).ok_or_else(|| {
                 XrError::Runtime(String::from("stereo array swapchain index out of bounds"))
@@ -160,12 +182,20 @@ impl StereoSwapchain {
                 label: Some("relic-openxr-multiview-frame"),
             });
             record(device, queue, &mut encoder, array_view);
+            super::quad::encode_pending_layout_syncs(quads, &mut encoder);
             queue.submit([encoder.finish()]);
+            submitted = true;
             Ok(())
         })();
         let release = handle.release_image();
+        let quad_release = if submitted {
+            super::quad::release_pending_images(quads)
+        } else {
+            super::quad::flush_pending_standalone(device, queue, quads)
+        };
         render_res?;
         release.map_err(runtime_err)?;
+        quad_release?;
         Ok(())
     }
 

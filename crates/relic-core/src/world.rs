@@ -97,6 +97,8 @@ pub struct Scene {
     pub(crate) offscreen: offscreen::OffscreenViews,
     /// Bumped whenever line or point data may have changed: see [`Self::primitives_revision`].
     primitives_revision: u64,
+    /// Memoized answer to [`Self::has_transmissive_materials`].
+    pub(crate) has_transmissive_materials: std::sync::OnceLock<bool>,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
     pub(crate) node_to_key: Vec<Option<Key3d>>,
     pub(crate) node_attachments: Vec<Option<NodeAttachment>>,
@@ -178,6 +180,7 @@ impl Scene {
             outlined_nodes: Vec::new(),
             offscreen: offscreen::OffscreenViews::default(),
             primitives_revision: 0,
+            has_transmissive_materials: std::sync::OnceLock::from(false),
             key_to_node: HashMap::new(),
             node_to_key: Vec::new(),
             node_attachments: Vec::new(),
@@ -398,7 +401,20 @@ impl Scene {
         node
     }
 
+    #[inline]
+    pub(crate) fn note_added_material(&mut self, material: &StandardMaterial) {
+        if material.transmission > 0.0 {
+            self.has_transmissive_materials = std::sync::OnceLock::from(true);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_transmissive_materials(&mut self) {
+        let _ = self.has_transmissive_materials.take();
+    }
+
     pub(crate) fn attach_mesh_on_node(&mut self, node: NodeId, mut mesh: Mesh) {
+        self.note_added_material(&mesh.material);
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
         }
@@ -464,6 +480,7 @@ impl Scene {
     }
 
     pub(crate) fn attach_skinned_mesh_on_node(&mut self, node: NodeId, mesh: SkinnedMesh) {
+        self.note_added_material(&mesh.material);
         let idx = self.skinned_meshes.len();
         self.skinned_meshes
             .push(SkinnedMeshEntry::from_skinned(node, mesh));
@@ -485,6 +502,7 @@ impl Scene {
 
     /// Mutable access to the [`SkinnedMeshEntry`] attached to `id` in `O(1)`.
     pub fn skinned_mesh_mut(&mut self, id: NodeId) -> Option<&mut SkinnedMeshEntry> {
+        self.invalidate_transmissive_materials();
         match self.node_attachment(id) {
             Some(NodeAttachment::SkinnedMesh(i)) => self.skinned_meshes.get_mut(i),
             _ => None,
@@ -493,6 +511,9 @@ impl Scene {
 
     /// Removes all [`SkinnedMeshEntry`] attachments (preserving vector capacity).
     pub fn clear_skinned_meshes(&mut self) {
+        if !self.skinned_meshes.is_empty() {
+            self.invalidate_transmissive_materials();
+        }
         for s in &self.skinned_meshes {
             if let Some(slot) = self.node_attachments.get_mut(s.node.index()) {
                 *slot = None;
@@ -581,6 +602,7 @@ impl Scene {
     }
 
     fn push_lod_entry(&mut self, parent: Option<Group>, lod: Lod) -> NodeId {
+        self.note_added_material(&lod.material);
         let node = match parent {
             Some(p) => self.graph.add_child(p, &lod.name, lod.transform),
             None => self.graph.add_root(&lod.name, lod.transform),
@@ -606,6 +628,7 @@ impl Scene {
 
     /// Mutable access to the [`LodEntry`] attached to `id` in `O(1)`.
     pub fn lod_mut(&mut self, id: NodeId) -> Option<&mut LodEntry> {
+        self.invalidate_transmissive_materials();
         match self.node_attachment(id) {
             Some(NodeAttachment::Lod(i)) => self.lods.get_mut(i),
             _ => None,
@@ -614,6 +637,9 @@ impl Scene {
 
     /// Removes all [`LodEntry`] attachments (preserving vector capacity).
     pub fn clear_lods(&mut self) {
+        if !self.lods.is_empty() {
+            self.invalidate_transmissive_materials();
+        }
         for l in &self.lods {
             if let Some(slot) = self.node_attachments.get_mut(l.node.index()) {
                 *slot = None;
@@ -822,8 +848,34 @@ impl Scene {
         &self.meshes
     }
 
+    /// Returns `true` if any registered [`MeshEntry`], [`InstancedMeshEntry`],
+    /// [`BatchedMeshEntry`], [`SkinnedMeshEntry`], or [`LodEntry`] has
+    /// `material.transmission > 0.0`.
+    ///
+    /// Memoized after first evaluation (`O(1)` in steady state) and invalidated automatically when
+    /// transmissive surfaces are added or materials are mutated.
+    pub fn has_transmissive_materials(&self) -> bool {
+        *self.has_transmissive_materials.get_or_init(|| {
+            self.meshes.iter().any(|m| m.material.transmission > 0.0)
+                || self
+                    .instanced_meshes
+                    .iter()
+                    .any(|m| m.mesh.material.transmission > 0.0)
+                || self
+                    .batched_meshes
+                    .iter()
+                    .any(|m| m.mesh.material.transmission > 0.0)
+                || self
+                    .skinned_meshes
+                    .iter()
+                    .any(|m| m.material.transmission > 0.0)
+                || self.lods.iter().any(|l| l.material.transmission > 0.0)
+        })
+    }
+
     /// Mutable access to the [`MeshEntry`] attached to `id` in `O(1)`.
     pub fn mesh_mut(&mut self, id: NodeId) -> Option<&mut MeshEntry> {
+        self.invalidate_transmissive_materials();
         match self.node_attachment(id) {
             Some(NodeAttachment::Mesh(i)) => self.meshes.get_mut(i),
             _ => None,
@@ -847,6 +899,7 @@ impl Scene {
 
     /// Mutates the [`StandardMaterial`] of the surface attached to `id` in `O(1)`.
     pub fn material_mut(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
+        self.invalidate_transmissive_materials();
         match self.node_attachment(id)? {
             NodeAttachment::Mesh(i) => self.meshes.get_mut(i).map(|m| &mut m.material),
             NodeAttachment::SkinnedMesh(i) => {
@@ -1907,5 +1960,36 @@ mod tests {
         let id = scene.node_id_of("stone").expect("stone node");
         let mat = scene.material_mut(id).expect("stone material");
         assert!((mat.wetness - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn has_transmissive_materials_tracks_additions_mutations_and_removals() {
+        let mut scene = Scene::new();
+        assert!(!scene.has_transmissive_materials());
+
+        let opaque = scene.add_mesh(Mesh::new(
+            BoxGeometry::cube(1.0),
+            StandardMaterial::default(),
+        ));
+        assert!(!scene.has_transmissive_materials());
+
+        let glass_mat = StandardMaterial {
+            transmission: 0.9,
+            ..StandardMaterial::default()
+        };
+        let glass = scene.add_mesh(Mesh::new(BoxGeometry::cube(1.0), glass_mat));
+        assert!(scene.has_transmissive_materials());
+
+        assert!(scene.remove_node(glass));
+        assert!(!scene.has_transmissive_materials());
+
+        scene
+            .material_mut(opaque)
+            .expect("opaque material")
+            .transmission = 0.85;
+        assert!(scene.has_transmissive_materials());
+
+        scene.clear();
+        assert!(!scene.has_transmissive_materials());
     }
 }

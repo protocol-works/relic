@@ -535,6 +535,13 @@ impl AtmosphereState {
             .retain(|entry| entry.last_used_frame.saturating_add(max_idle_frames) >= frame);
     }
 
+    pub(super) fn touch_ibl(&mut self, config: &AtmosphereConfig, sun_dir: Vec3, frame: u64) {
+        let key = config.cache_key(sun_dir);
+        if let Some(entry) = self.cached_ibls.iter_mut().find(|e| e.key == key) {
+            entry.last_used_frame = frame;
+        }
+    }
+
     #[inline]
     pub(super) const fn bake_count(&self) -> u64 {
         self.bake_count

@@ -103,10 +103,12 @@ pub fn supported_multiview_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & MULTIVIEW_FEATURES
 }
 
-/// Returns `true` when `device` was created with [`wgpu::Features::MULTIVIEW`] enabled.
+/// Returns `true` when `device` was created with [`wgpu::Features::MULTIVIEW`] enabled and
+/// `max_multiview_view_count >= 2`.
 #[inline]
 pub fn supports_multiview(device: &wgpu::Device) -> bool {
     device.features().contains(wgpu::Features::MULTIVIEW)
+        && device.limits().max_multiview_view_count >= 2
 }
 
 /// Normalizes a requested MSAA `samples` count (`1`, `2`, `4`) to the nearest sample count
@@ -443,11 +445,15 @@ impl GpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
+        let mut required_limits = base_limits.using_resolution(adapter.limits());
+        if required_features.contains(wgpu::Features::MULTIVIEW) {
+            required_limits.max_multiview_view_count = adapter.limits().max_multiview_view_count;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some(options.label()),
                 required_features,
-                required_limits: base_limits.using_resolution(adapter.limits()),
+                required_limits,
                 ..Default::default()
             })
             .await

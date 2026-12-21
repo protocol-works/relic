@@ -591,18 +591,21 @@ impl ShaderPass {
 
     /// Returns `true` if a compiled pipeline is already cached for
     /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
-    /// [`Self::multiview_mask`].
-    pub(crate) fn has_warm_pipeline(
-        &self,
+    /// [`Self::multiview_mask`], stamping `last_used_frame = frame` on both the cached shader
+    /// module and render pipeline so [`Self::evict_stale`] retains pre-warmed pipelines across
+    /// multi-scene streaming keepalives.
+    pub(crate) fn touch_warm_pipeline(
+        &mut self,
         wgsl: &str,
         is_fragment_only: bool,
         key: MeshPipelineKey,
         direct_enabled: bool,
+        frame: u64,
     ) -> bool {
         let is_multiview = self.multiview_mask.is_some();
         let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
         let slot = direct_mode.module_cache_slot(is_fragment_only, is_multiview);
-        let Some(module) = self.modules[slot].get(wgsl) else {
+        let Some(module) = self.modules[slot].get_mut(wgsl) else {
             return false;
         };
         let cache_key = PipelineCacheKey {
@@ -611,7 +614,25 @@ impl ShaderPass {
             formats: self.formats,
             multiview_mask: self.multiview_mask,
         };
-        self.pipelines.contains_key(&cache_key)
+        let Some(pipeline) = self.pipelines.get_mut(&cache_key) else {
+            return false;
+        };
+        module.last_used_frame = frame;
+        pipeline.last_used_frame = frame;
+        true
+    }
+
+    /// Returns `true` if GPU vertex and index buffers are already uploaded for `mesh_id`.
+    #[inline]
+    pub(crate) fn has_mesh(&self, mesh_id: u64) -> bool {
+        self.meshes.contains_key(&mesh_id)
+    }
+
+    /// Clears the per-view prepared draw list without uploading scene uniforms when a view draws
+    /// zero custom-shader meshes.
+    #[inline]
+    pub(crate) fn clear_prepared(&mut self) {
+        self.prepared.clear();
     }
 
     /// Pre-compiles and caches the shader module and pipeline for

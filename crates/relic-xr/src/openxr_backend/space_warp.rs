@@ -125,6 +125,7 @@ impl SpaceWarpSwapchains {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         attachments: &StereoSwapchainAttachments,
+        quads: &mut [super::quad::QuadSwapchain],
         record: &mut dyn FnMut(
             &wgpu::Device,
             &wgpu::Queue,
@@ -170,6 +171,7 @@ impl SpaceWarpSwapchains {
                 device,
                 queue,
                 attachments,
+                quads,
                 &mut |dev, q, enc, stereo_target| {
                     record(dev, q, enc, stereo_target, sw_target);
                 },
@@ -191,6 +193,7 @@ impl SpaceWarpSwapchains {
         color: &mut StereoSwapchain,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        quads: &mut [super::quad::QuadSwapchain],
         record: &mut dyn FnMut(
             &wgpu::Device,
             &wgpu::Queue,
@@ -232,7 +235,7 @@ impl SpaceWarpSwapchains {
                 })?,
                 extent: self.extent,
             };
-            color.render_multiview(device, queue, &mut |dev, q, enc, array_view| {
+            color.render_multiview(device, queue, quads, &mut |dev, q, enc, array_view| {
                 record(dev, q, enc, array_view, sw_target);
             })
         })();

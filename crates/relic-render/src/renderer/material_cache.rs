@@ -98,7 +98,7 @@ impl SurfaceDetailCache {
     }
 
     /// Drops the bind groups that no bind group in `live` uses any more.
-    pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+    pub(super) fn evict<T, S>(&mut self, live: &HashMap<MatTexKey, T, S>) {
         let before = self.groups.len();
         let used: std::collections::HashSet<DetailKey> =
             live.keys().filter_map(|key| key.detail).collect();
@@ -150,7 +150,7 @@ impl LightmapCache {
     }
 
     /// Drops the uniforms of bind groups that are no longer in `live`.
-    pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+    pub(super) fn evict<T, S: std::hash::BuildHasher>(&mut self, live: &HashMap<MatTexKey, T, S>) {
         self.params.retain(|key, _| live.contains_key(key));
     }
 

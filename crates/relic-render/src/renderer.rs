@@ -24,6 +24,7 @@
 //!    lines, point clouds, and ribbons.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -83,8 +84,17 @@ pub type SceneRenderer = Renderer;
 /// Frames a cached GPU resource (texture, bind group, geometry batch) may stay unused before
 /// it is evicted.
 const EVICT_AFTER_FRAMES: u64 = 240;
+/// Frames a compiled custom [`ShaderPass`] WGSL module and render pipeline may stay unused before
+/// eviction (~45–60 s at 60–80 Hz, avoiding synchronous Naga/driver recompiles when turning away
+/// from custom-shader surfaces in a room).
+const SHADER_PIPELINE_EVICT_FRAMES: u64 = 3_600;
 /// Points-pass viewport used until a target size is known (see [`Renderer::set_viewport_size`]).
 const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
+
+/// Fast deterministic `HashMap` avoiding per-lookup `SipHash-1-3` overhead on internal GPU cache
+/// keys (`GeoKey`, `MatTexKey`, `(u64, NodeId)`).
+type FastHashMap<K, V> =
+    HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
 type ShaderTexKey = [Option<u64>; 4];
@@ -140,6 +150,7 @@ struct MeshDraw {
     range: Range<u32>,
     pipeline: MeshPipelineKey,
     profile: MeshShadingProfile,
+    pipeline_bucket: u16,
     tex: MatTexKey,
     depth_bucket: u16,
     solid: bool,
@@ -210,6 +221,7 @@ pub struct Renderer {
     formats_generation: u64,
     hdr_output: bool,
     frame: u64,
+    last_scene_id: u64,
     viewport: [f32; 2],
     lit_frame: lighting::LitFrameState,
     light_culling: bool,
@@ -225,24 +237,24 @@ pub struct Renderer {
     depth_camera_bg: wgpu::BindGroup,
     mesh_shared: Arc<SharedMeshPipelines>,
     shared_lit_scene: SharedLitScene,
-    batches: HashMap<GeoKey, GeoBatch>,
+    batches: FastHashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
     scratch: PrepareScratch,
     instanced: instanced::InstancedCache,
-    morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
+    morphed_meshes: FastHashMap<(u64, NodeId), Cached<CachedMorphedMesh>>,
     #[cfg(feature = "skinned")]
     skinned_meshes: SkinCache,
     #[cfg(feature = "skinned")]
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
-    material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
+    material_bgs: FastHashMap<MatTexKey, Cached<wgpu::BindGroup>>,
     material_bg_generation: u64,
     lightmaps: material_cache::LightmapCache,
     surface_details: material_cache::SurfaceDetailCache,
-    sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
-    points_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
+    sprite_bgs: FastHashMap<u64, Cached<wgpu::BindGroup>>,
+    points_bgs: FastHashMap<u64, Cached<wgpu::BindGroup>>,
     edge_cache: EdgeCache,
-    shader_meshes: HashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
+    shader_meshes: FastHashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
     next_shader_mesh_id: u64,
     shadow_atlas: ShadowAtlas,
     shadow_cache: shadow_cache::ShadowAtlasCache,
@@ -348,6 +360,7 @@ impl Renderer {
             formats_generation: 0,
             hdr_output: false,
             frame: 0,
+            last_scene_id: 0,
             viewport: FALLBACK_VIEWPORT,
             lit_frame: lighting::LitFrameState::default(),
             light_culling: true,
@@ -363,24 +376,24 @@ impl Renderer {
             depth_camera_bg,
             mesh_shared,
             shared_lit_scene: SharedLitScene::default(),
-            batches: HashMap::new(),
+            batches: FastHashMap::default(),
             batch_order: Vec::new(),
             scratch: PrepareScratch::default(),
             instanced: instanced::InstancedCache::default(),
-            morphed_meshes: HashMap::new(),
+            morphed_meshes: FastHashMap::default(),
             #[cfg(feature = "skinned")]
             skinned_meshes: SkinCache::default(),
             #[cfg(feature = "skinned")]
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
-            material_bgs: HashMap::new(),
+            material_bgs: FastHashMap::default(),
             material_bg_generation: 0,
             lightmaps: material_cache::LightmapCache::default(),
             surface_details: material_cache::SurfaceDetailCache::default(),
-            sprite_bgs: HashMap::new(),
-            points_bgs: HashMap::new(),
+            sprite_bgs: FastHashMap::default(),
+            points_bgs: FastHashMap::default(),
             edge_cache: EdgeCache::default(),
-            shader_meshes: HashMap::new(),
+            shader_meshes: FastHashMap::default(),
             next_shader_mesh_id: 1,
             shadow_atlas: ShadowAtlas::new_lazy(device),
             shadow_cache: shadow_cache::ShadowAtlasCache::default(),
@@ -680,6 +693,7 @@ impl Renderer {
         let t_prepare = stats::FrameClock::start();
         let (is_stereo, is_secondary_eye) = eye_mode.flags();
         let right_camera = eye_mode.right_camera();
+        self.last_scene_id = scene.id();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
         if !is_secondary_eye {
@@ -740,6 +754,7 @@ impl Renderer {
         let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
         let mirror_pass = self.offscreen.is_mirror_pass();
         let max_draw_distance = self.offscreen.max_draw_distance();
+        let collect_shadow_casters = !is_secondary_eye && warm::scene_has_shadow_casters(scene);
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         self.collect_meshes(
@@ -750,6 +765,7 @@ impl Renderer {
             camera,
             &camera_frustum,
             mirror_pass,
+            collect_shadow_casters,
             max_draw_distance,
             frame,
             &mut scratch,
@@ -761,6 +777,7 @@ impl Renderer {
         self.collect_lods(
             (device, queue),
             (scene, camera, &camera_frustum),
+            collect_shadow_casters,
             (&mut caster_bounds, &mut plane_bounds),
             &mut scratch,
         );
@@ -776,6 +793,7 @@ impl Renderer {
             eye,
             forward,
             mirror_pass,
+            collect_shadow_casters,
             max_draw_distance,
             is_node_outlined,
             frame,
@@ -793,6 +811,7 @@ impl Renderer {
             &camera_frustum,
             eye,
             forward,
+            collect_shadow_casters,
             is_node_outlined,
             frame,
             &mut scratch.opaque_vat,
@@ -936,10 +955,9 @@ impl Renderer {
         //    batch_order, solid, alpha_to_coverage) first so identical static meshes automatically
         //    collapse into one contiguous hardware-instanced draw call, ordering instances within
         //    each batch by shadow-caster flag and quantized front-to-back depth for early-Z.
-        let samples = self.formats.samples;
         scratch.opaque.sort_unstable_by_key(|item| {
             (
-                pipeline_bucket(item.pipeline, item.profile, samples),
+                item.pipeline_bucket,
                 item.tex,
                 item.batch_order,
                 item.solid,
@@ -985,6 +1003,7 @@ impl Renderer {
                     range: start..start + 1,
                     pipeline: item.pipeline,
                     profile: item.profile,
+                    pipeline_bucket: item.pipeline_bucket,
                     tex: item.tex,
                     depth_bucket: item.depth_bucket,
                     solid: item.solid,
@@ -995,7 +1014,7 @@ impl Renderer {
         }
         self.opaque_draws.sort_unstable_by_key(|draw| {
             (
-                pipeline_bucket(draw.pipeline, draw.profile, samples),
+                draw.pipeline_bucket,
                 draw.tex,
                 draw.depth_bucket,
                 draw.range.start,
@@ -1038,6 +1057,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
                         profile: mesh.profile,
+                        pipeline_bucket: mesh.pipeline_bucket,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
@@ -1135,6 +1155,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
                         profile: mesh.profile,
+                        pipeline_bucket: mesh.pipeline_bucket,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
@@ -1272,6 +1293,7 @@ impl Renderer {
                 );
                 self.populate_shadow_draws_and_cache(
                     device,
+                    queue,
                     scene,
                     frame,
                     &shadow_frustums,
@@ -1422,10 +1444,11 @@ impl Renderer {
                             batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
                     }
                     batch.pass.set_frame_bindings(&lit);
-                    batch.pass.upload_lit_ibl_with(
+                    batch.pass.upload_lit_ibl_with_right(
                         device,
                         &mut uploader,
                         camera,
+                        right_camera,
                         &batch_lighting,
                         shadow_view,
                         shadow_sampler,
@@ -1526,7 +1549,7 @@ impl Renderer {
         );
 
         // Custom shader draws (opaque first, then transparent in sorted order).
-        if !scratch.shader_items.is_empty() || self.shader_pass.is_some() {
+        if !scratch.shader_items.is_empty() {
             let (fog_color, fog_near, fog_far) = match fog {
                 Some(f) => (f.color, f.near, f.far),
                 None => (bg, 0.0, 0.0),
@@ -1591,6 +1614,8 @@ impl Renderer {
                 frame,
                 &lit,
             );
+        } else if let Some(shader_pass) = &mut self.shader_pass {
+            shader_pass.clear_prepared();
         }
 
         // Ribbons.
@@ -1730,13 +1755,15 @@ impl Renderer {
     /// recomputation on frames where `entry.morph_generation` has not changed.
     fn resolve_morphed_mesh(
         &mut self,
+        scene_id: u64,
         entry: &MeshEntry,
         frame: u64,
     ) -> Option<(u64, Arc<MeshData>)> {
         if !entry.has_active_morphs() {
             return None;
         }
-        if let Some(cached) = self.morphed_meshes.get_mut(&entry.node)
+        let key = (scene_id, entry.node);
+        if let Some(cached) = self.morphed_meshes.get_mut(&key)
             && cached.value.generation == entry.morph_generation
         {
             cached.last_used = frame;
@@ -1744,7 +1771,7 @@ impl Renderer {
         }
         let morphed = Arc::new(entry.morphed_mesh_data()?);
         self.morphed_meshes.insert(
-            entry.node,
+            key,
             Cached::new(
                 CachedMorphedMesh {
                     generation: entry.morph_generation,
@@ -1935,8 +1962,12 @@ impl Renderer {
     fn evict_stale(&mut self) {
         let frame = self.frame;
         let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
+        let before_batches = self.batches.len();
         self.batches
             .retain(|key, b| key.is_persistent() || fresh(b.last_used));
+        if self.batches.len() != before_batches {
+            self.instanced.evict_stale(&self.batches);
+        }
         self.morphed_meshes.retain(|_, m| fresh(m.last_used));
         #[cfg(feature = "skinned")]
         {
@@ -1987,7 +2018,7 @@ impl Renderer {
         }
         self.atmosphere.evict_stale(frame, EVICT_AFTER_FRAMES);
         if let Some(shader_pass) = &mut self.shader_pass {
-            shader_pass.evict_stale(frame, EVICT_AFTER_FRAMES);
+            shader_pass.evict_stale(frame, SHADER_PIPELINE_EVICT_FRAMES);
         }
         #[cfg(feature = "vat")]
         if let Some(vat_pass) = &mut self.vat_pass {
@@ -2221,10 +2252,13 @@ mod tests {
         let mut scene_test = Scene::new();
         let n1 = scene_test.add_group("m1", relic_core::Transform::IDENTITY);
         let n2 = scene_test.add_group("m2", relic_core::Transform::IDENTITY);
-        assert_ne!(GeoKey::Morphed(n1), GeoKey::Morphed(n2));
+        assert_ne!(
+            GeoKey::Morphed(scene_test.id(), n1),
+            GeoKey::Morphed(scene_test.id(), n2)
+        );
         assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
         assert!(!GeoKey::of(&a).is_persistent());
-        assert!(!GeoKey::Morphed(n1).is_persistent());
+        assert!(!GeoKey::Morphed(scene_test.id(), n1).is_persistent());
     }
 
     #[test]

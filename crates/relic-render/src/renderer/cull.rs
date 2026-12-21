@@ -7,12 +7,12 @@ use relic_core::{Aabb, Camera, Frustum, Geometry, MeshData, NodeId, Scene, trans
 
 use super::geo_key::{GeoKey, base_scale};
 use super::pipeline_key::{
-    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, quantized_front_to_back_depth,
-    shader_pipeline_key,
+    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
+    quantized_front_to_back_depth, shader_pipeline_key,
 };
 use super::scratch::{
-    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, ShaderItem, SortedItem,
-    SortedKind, TransmissiveItem, TransmissiveKind,
+    AssignedCaster, Bounds, MeshItem, OffscreenCaster, OffscreenCasterKind, PrepareScratch,
+    ShaderItem, SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
 };
 use super::{NO_SHADER_TEXTURES, Renderer, ShadowBatchDraw, draw, offscreen};
 use crate::mesh::InstanceData;
@@ -24,7 +24,7 @@ const CULL_TILE: usize = 64;
 /// `Quat::from_mat3`) when the node sits at the scene root or under an identity parent with
 /// positive scale and normalized rotation.
 #[inline]
-fn decompose_world(
+pub(super) fn decompose_world(
     scene: &Scene,
     worlds: &[Mat4],
     node: NodeId,
@@ -62,6 +62,7 @@ impl Renderer {
         camera: &Camera,
         camera_frustum: &Frustum,
         mirror_pass: bool,
+        collect_shadow_casters: bool,
         max_draw_distance: Option<f32>,
         frame: u64,
         scratch: &mut PrepareScratch,
@@ -72,6 +73,8 @@ impl Renderer {
         if meshes.is_empty() {
             return;
         }
+        let scene_id = scene.id();
+        let samples = self.formats.samples;
         let eye = camera.eye;
         let forward = camera.forward();
         let has_outlines = !scene.outlined_nodes().is_empty();
@@ -118,7 +121,7 @@ impl Renderer {
                     .copied()
                     .unwrap_or(Mat4::IDENTITY);
                 let morphed = if entry.has_active_morphs() {
-                    self.resolve_morphed_mesh(entry, frame)
+                    self.resolve_morphed_mesh(scene_id, entry, frame)
                 } else {
                     None
                 };
@@ -188,7 +191,8 @@ impl Renderer {
 
                 if !in_camera[slot] {
                     self.stats.culled_meshes += 1;
-                    if entry.shader.is_none()
+                    if collect_shadow_casters
+                        && entry.shader.is_none()
                         && !entry.material.wireframe
                         && !entry.material.is_transparent()
                         && !entry.material.is_transmissive()
@@ -201,50 +205,12 @@ impl Renderer {
                                 caster_bounds.add_aabb(wb);
                             }
                         }
-                        let (key, geom_scale) = match &morphed {
-                            Some(_) => (GeoKey::Morphed(entry.node), Vec3::ONE),
-                            None => (GeoKey::of(&entry.geometry), base_scale(&entry.geometry)),
-                        };
-                        let plain = morphed.is_none();
-                        let key = self.probed_key(entry.node, probe, key, plain);
-                        let (world_scale, world_rot, world_pos) =
-                            decompose_world(scene, worlds, entry.node, world);
-                        let instance = InstanceData::for_material(
-                            &entry.material,
-                            entry.receive_shadow,
-                            world_pos,
-                            (world_scale, geom_scale),
-                            world_rot,
-                        );
-                        let cutout = entry.material.is_alpha_masked().then(|| {
-                            let tex = self.resolve_material_textures(
-                                device,
-                                queue,
-                                scene,
-                                &entry.material,
-                                frame,
-                            );
-                            (tex, entry.material.double_sided)
-                        });
-                        let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
-                            last_batch_cache = None;
-                            self.ensure_morphed_batch(
-                                device, queue, key, mesh_arc, morph_gen, frame,
-                            )
-                        } else if let Some((cached_key, cached_order)) = last_batch_cache
-                            && cached_key == key
-                        {
-                            cached_order
-                        } else {
-                            let order = self.ensure_batch(device, key, &entry.geometry, frame);
-                            last_batch_cache = Some((key, order));
-                            order
-                        };
                         scratch.offscreen_casters.push(OffscreenCaster {
-                            key,
-                            batch_order,
-                            instance,
-                            cutout,
+                            kind: OffscreenCasterKind::Mesh {
+                                entry_index: entry_index as u32,
+                                probe,
+                                morphed,
+                            },
                             frustum_culled: entry.frustum_culled,
                             world_aabb,
                         });
@@ -253,12 +219,12 @@ impl Renderer {
                 }
 
                 let (key, geom_scale) = match &morphed {
-                    Some(_) => (GeoKey::Morphed(entry.node), Vec3::ONE),
+                    Some(_) => (GeoKey::Morphed(scene_id, entry.node), Vec3::ONE),
                     None => (GeoKey::of(&entry.geometry), base_scale(&entry.geometry)),
                 };
                 let plain =
                     entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
-                let key = self.probed_key(entry.node, probe, key, plain);
+                let key = self.probed_key(scene_id, entry.node, probe, key, plain);
 
                 let center =
                     world_aabb.map_or_else(|| world.w_axis.truncate(), |b| (b.min + b.max) * 0.5);
@@ -344,6 +310,7 @@ impl Renderer {
                 let depth = (center - eye).dot(forward);
                 let pipeline = mesh_pipeline_key(material);
                 let profile = mesh_shading_profile(material, pipeline, tex);
+                let pipe_bucket = pipeline_bucket(pipeline, profile, samples);
                 let outlined = has_outlines && draw::is_node_outlined(scene, entry.node);
                 let item = MeshItem {
                     node: entry.node,
@@ -352,6 +319,7 @@ impl Renderer {
                     instance,
                     pipeline,
                     profile,
+                    pipeline_bucket: pipe_bucket,
                     tex,
                     depth_bucket: quantized_front_to_back_depth(depth),
                     solid: is_solid_opaque(material, pipeline, 0.0),
@@ -518,5 +486,70 @@ mod tests {
         assert_eq!(stats.instances, 0);
         assert_eq!(stats.draw_calls, 0);
         assert_eq!(stats.cached_batches, 0);
+    }
+
+    #[test]
+    fn frustum_culled_meshes_skip_batch_allocation_unless_inside_active_shadow_frustum() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let cam = PerspectiveCamera::new(0.8, 1.0, 0.1, 50.0)
+            .look_at(Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, 1.0, -5.0))
+            .into_camera();
+        let target = OffscreenTarget::new(&gpu.device, 32, 32, TargetFormats::single_sample());
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::single_sample());
+
+        // 1. Unshadowed scene: off-camera custom meshes behind the camera (+Z = 40 m) must
+        //    allocate zero GPU geometry batches.
+        let mut unshadowed = Scene::new().with_directional_light(
+            relic_core::DirectionalLight::new(Vec3::new(0.2, 1.0, 0.3), 1.5)
+                .with_cast_shadow(false),
+        );
+        for i in 0..16_u32 {
+            unshadowed.add_mesh(
+                Mesh::new(
+                    Geometry::custom(relic_core::box_mesh(Vec3::ONE)),
+                    StandardMaterial::default(),
+                )
+                .with_xyz(i as f32 * 2.0, 1.0, 40.0),
+            );
+        }
+        renderer.render(&gpu.device, &gpu.queue, &unshadowed, &cam, &target);
+        assert_eq!(renderer.stats().culled_meshes, 16);
+        assert_eq!(
+            renderer.stats().cached_batches,
+            0,
+            "unshadowed scene must not allocate batches for frustum-culled meshes"
+        );
+
+        // 2. Shadowed 20 m CSM scene: far off-camera casters (200 m away) must still allocate
+        //    zero batches, while a near off-camera caster (6 m behind eye) allocates its 1 batch.
+        let mut shadowed = Scene::new().with_directional_light(
+            relic_core::DirectionalLight::new(Vec3::new(0.2, 1.0, 0.3), 1.5)
+                .with_cast_shadow(true)
+                .with_csm(1, 20.0),
+        );
+        for i in 0..8_u32 {
+            shadowed.add_mesh(
+                Mesh::new(
+                    Geometry::custom(relic_core::box_mesh(Vec3::ONE)),
+                    StandardMaterial::default(),
+                )
+                .with_xyz(i as f32 * 3.0, 1.0, 220.0),
+            );
+        }
+        shadowed.add_mesh(
+            Mesh::new(
+                Geometry::custom(relic_core::box_mesh(Vec3::ONE)),
+                StandardMaterial::default(),
+            )
+            .with_xyz(0.0, 2.0, 11.0),
+        );
+        renderer.render(&gpu.device, &gpu.queue, &shadowed, &cam, &target);
+        assert_eq!(
+            renderer.stats().cached_batches,
+            1,
+            "only the off-camera caster inside the 20 m CSM frustum should allocate a batch"
+        );
     }
 }

@@ -1,7 +1,5 @@
 //! Per-frame [`RenderStats`] tallying for [`Renderer`].
 
-use std::collections::HashMap;
-
 use crate::mesh::{MAX_LIGHTS, SceneLighting};
 #[cfg(feature = "skinned")]
 use crate::skinned::SkinnedMeshPass;
@@ -10,7 +8,7 @@ use crate::vat::VatMeshPass;
 
 #[cfg(feature = "skinned")]
 use super::SkinnedItem;
-use super::{GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
+use super::{FastHashMap, GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
 
 /// Zero-allocation CPU frame-phase timings (in microseconds) and frame-level cache telemetry
 /// recorded on [`RenderStats::cpu`].
@@ -248,7 +246,7 @@ impl Renderer {
         let mut draw_calls = 0_u32;
         let mut triangles = 0_u64;
 
-        let batch_tris = |key: &GeoKey, batches: &HashMap<GeoKey, GeoBatch>| -> u64 {
+        let batch_tris = |key: &GeoKey, batches: &FastHashMap<GeoKey, GeoBatch>| -> u64 {
             batches
                 .get(key)
                 .map_or(0, |b| (b.mesh.indices.len() / 3) as u64)

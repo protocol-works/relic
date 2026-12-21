@@ -200,6 +200,7 @@ fn coverage_cutouts_still_cast_a_cutout_shadow() {
     // shadow falls half a unit to the left of it, where the camera sees the floor.
     let mut scene = Scene::new()
         .with_background(0x000000)
+        .with_studio_fill_intensity(0.0)
         .with_ambient_light(AmbientLight::new(0xffffff, 0.2))
         .with_directional_light(
             DirectionalLight::new(Vec3::new(0.5, 1.0, 0.0), 1.0).with_cast_shadow(true),
@@ -342,23 +343,24 @@ fn multiview_2x_msaa_smooths_cutout_edges_across_both_stereo_eyes() {
         let disc = scene.add_texture(disc_texture());
         let mesh = PlaneGeometry::new(2.0, 2.0).to_mesh_data();
         let vcount = mesh.vertices.len();
-        scene.add_skinned_mesh(
-            SkinnedMesh::new(
-                mesh,
-                vec![[0; 4]; vcount],
-                vec![[1.0, 0.0, 0.0, 0.0]; vcount],
-                Skeleton::new(Vec::new(), Vec::new()),
-                StandardMaterial::dielectric([1.0, 1.0, 1.0], 0.6)
-                    .with_rim(0.0)
-                    .with_map(disc)
-                    .with_double_sided(true)
-                    .with_alpha_cutoff(0.5)
-                    .with_alpha_to_coverage(alpha_to_coverage),
-            )
-            .with_rotation(relic_core::glam::Quat::from_rotation_x(
+        let bone = scene.add_group(
+            "root",
+            relic_core::Transform::IDENTITY.with_rotation(relic_core::glam::Quat::from_rotation_x(
                 std::f32::consts::FRAC_PI_2,
             )),
         );
+        scene.add_skinned_mesh(SkinnedMesh::new(
+            mesh,
+            vec![[0; 4]; vcount],
+            vec![[1.0, 0.0, 0.0, 0.0]; vcount],
+            Skeleton::new(vec![bone], vec![relic_core::glam::Mat4::IDENTITY]),
+            StandardMaterial::dielectric([1.0, 1.0, 1.0], 0.6)
+                .with_rim(0.0)
+                .with_map(disc)
+                .with_double_sided(true)
+                .with_alpha_cutoff(0.5)
+                .with_alpha_to_coverage(alpha_to_coverage),
+        ));
 
         let formats = TargetFormats {
             samples: 2,

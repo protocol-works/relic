@@ -112,6 +112,7 @@ impl Scene {
     }
 
     fn attach_instanced_mesh_on_node(&mut self, node: NodeId, mesh: InstancedMesh) {
+        self.note_added_material(&mesh.material);
         let idx = self.instanced_meshes.len();
         self.instanced_meshes
             .push(InstancedMeshEntry { node, mesh });
@@ -133,6 +134,7 @@ impl Scene {
 
     /// Mutable access to the [`InstancedMesh`] attached to `id` in `O(1)`.
     pub fn instanced_mesh_mut(&mut self, id: NodeId) -> Option<&mut InstancedMesh> {
+        self.invalidate_transmissive_materials();
         match self.node_attachment(id) {
             Some(NodeAttachment::InstancedMesh(i)) => {
                 self.instanced_meshes.get_mut(i).map(|e| &mut e.mesh)
@@ -143,6 +145,7 @@ impl Scene {
 
     /// Material of the instanced mesh stored at `index`.
     pub(super) fn instanced_material_mut(&mut self, index: usize) -> Option<&mut StandardMaterial> {
+        self.invalidate_transmissive_materials();
         self.instanced_meshes
             .get_mut(index)
             .map(|e| &mut e.mesh.material)
@@ -161,9 +164,14 @@ impl Scene {
             && let Some(NodeAttachment::InstancedMesh(idx)) = self.node_attachment(id)
             && let Some(entry) = self.instanced_meshes.get_mut(idx)
         {
+            let trans_changed =
+                (entry.mesh.material.transmission > 0.0) != (material.transmission > 0.0);
             entry.mesh.set_geometry(geometry);
             entry.mesh.material = material;
             entry.mesh.set_instance_count(count);
+            if trans_changed {
+                self.invalidate_transmissive_materials();
+            }
             return NodeMut { scene: self, id };
         }
         if !is_new {

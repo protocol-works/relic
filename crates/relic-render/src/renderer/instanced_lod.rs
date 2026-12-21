@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3, Vec4};
 use relic_core::{
-    Aabb, Camera, Frustum, Geometry, InstancedMesh, NodeId, Scene, bounding_sphere_of_aabb,
+    Aabb, Camera, Frustum, Geometry, InstancedMesh, Scene, bounding_sphere_of_aabb,
     projected_screen_height, transform_aabb,
 };
 
@@ -63,6 +63,7 @@ impl Renderer {
         let tex = self.resolve_material_textures(device, queue, scene, material, frame);
         let pipeline = mesh_pipeline_key(material);
         let profile = mesh_shading_profile(material, pipeline, tex);
+        let pipe_bucket = super::pipeline_bucket(pipeline, profile, self.formats.samples);
 
         if opaque && part.cast_shadow {
             match world_aabb {
@@ -287,15 +288,8 @@ impl Renderer {
                 continue;
             }
             let tier_geo = lod_mesh.lod_geometry(tier);
-            let batch_key = self.upload_instanced_lod_tier(
-                device,
-                queue,
-                part.node,
-                tier as u32,
-                tier_geo,
-                bucket,
-                frame,
-            );
+            let batch_key = GeoKey::InstancedLod(scene.id(), part.node, tier as u32);
+            self.upload_instanced_lod_tier(device, queue, batch_key, tier_geo, bucket, frame);
             let range = 0..bucket.len() as u32;
             if outlined {
                 self.outline_mesh_draws.push((batch_key, range.clone()));
@@ -305,6 +299,7 @@ impl Renderer {
                 range,
                 pipeline,
                 profile,
+                pipeline_bucket: pipe_bucket,
                 tex,
                 depth_bucket,
                 solid,
@@ -335,13 +330,11 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        node: NodeId,
-        tier: u32,
+        batch_key: GeoKey,
         geometry: &Geometry,
         instances: &[InstanceData],
         frame: u64,
-    ) -> GeoKey {
-        let batch_key = GeoKey::InstancedLod(node, tier);
+    ) {
         let geo_key = GeoKey::of(geometry);
         if self
             .instanced
@@ -384,7 +377,6 @@ impl Renderer {
         batch.pass.retain_instances(device, instances.len());
         batch.pass.write_instances(queue, 0, instances);
         self.stats.uploaded_instances += instances.len() as u32;
-        batch_key
     }
 }
 
@@ -441,7 +433,7 @@ mod tests {
 
         let mut tier_counts = [0_u32; 3];
         for draw in &renderer.opaque_draws {
-            if let GeoKey::InstancedLod(n, tier) = draw.key
+            if let GeoKey::InstancedLod(_, n, tier) = draw.key
                 && n == node
             {
                 tier_counts[tier as usize] += draw.range.len() as u32;

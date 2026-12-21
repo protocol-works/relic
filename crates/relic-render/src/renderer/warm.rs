@@ -15,9 +15,9 @@ use super::atmosphere::{AtmosphereIblBaker, AtmosphereSkyPass, AtmosphereState};
 use super::geo_key::{GeoKey, base_mesh};
 use super::pipeline_key::{
     is_coated_surface_material, is_lean_standard_material, is_lean_translucent_material,
-    is_solid_opaque, is_unlit_material, mesh_pipeline_key,
+    is_solid_opaque, is_unlit_material, mesh_pipeline_key, shader_pipeline_key,
 };
-use super::{GeoBatch, Renderer};
+use super::{Cached, GeoBatch, Renderer};
 use crate::mesh::{
     InstancedMeshPass, MeshColorMode, MeshPipelineKey, MeshShadingProfile, OpaqueColorMode,
     SharedMeshPipelines,
@@ -186,7 +186,7 @@ impl WarmTracker {
     }
 }
 
-fn scene_has_shadow_casters(scene: &Scene) -> bool {
+pub(super) fn scene_has_shadow_casters(scene: &Scene) -> bool {
     std::iter::once(&scene.directional_light)
         .chain(scene.extra_directional_lights())
         .any(|l| l.intensity > 0.0 && l.cast_shadow)
@@ -209,10 +209,10 @@ impl Renderer {
     /// per frame until [`WarmProgress::complete`] is `true` to stream an upcoming scene onto the
     /// GPU without a single-frame hitch.
     ///
-    /// Instanced, batched and skinned meshes are kept per [`NodeId`], and scenes number their
-    /// nodes from the start. Where another mesh under the same node was drawn by the last frame, or
-    /// warmed since, that one stays: the mesh of `scene` counts as done and is uploaded when
-    /// `scene` is first drawn.
+    /// Instanced, batched, morphed, probed, and skinned GPU mesh caches are scoped by
+    /// `(scene.id(), NodeId)`, so multiple pre-warmed resident scenes coexist simultaneously
+    /// without colliding or ping-pong evicting each other's geometry buffers across recycled node
+    /// indices.
     ///
     /// On native backends (`Metal`, `Vulkan`, `DX12`), multiple missing render pipelines within
     /// `budget` are compiled concurrently via [`std::thread::scope`]; on `wasm32`, compilation
@@ -236,6 +236,7 @@ impl Renderer {
         parallel: bool,
     ) -> WarmProgress {
         let frame = self.frame;
+        let scene_id = scene.id();
         let mut tracker = WarmTracker::new(budget);
 
         // 1. Regular meshes (textures, geometry batches, pipelines).
@@ -254,14 +255,52 @@ impl Renderer {
                         &mut tracker,
                     );
                 }
-                let key = mesh_pipeline_key(&entry.material);
+                let key = shader_pipeline_key(shader);
                 let formats = self.formats;
                 let multiview_mask = self.multiview_mask;
-                let pass = self
-                    .shader_pass
-                    .get_or_insert_with(|| crate::ShaderPass::new_with_multiview(device, formats, multiview_mask));
+                if !entry.geometry.is_empty() {
+                    let geo_key = GeoKey::of(&entry.geometry);
+                    let next_id = &mut self.next_shader_mesh_id;
+                    let shader_meshes = &mut self.shader_meshes;
+                    let shader_pass = &mut self.shader_pass;
+                    let pass = shader_pass.get_or_insert_with(|| {
+                        crate::ShaderPass::new_with_multiview(device, formats, multiview_mask)
+                    });
+                    if let Some(cached) = shader_meshes.get_mut(&geo_key) {
+                        cached.last_used = frame;
+                        let (mesh_id, _, ref mesh_arc) = cached.value;
+                        if !pass.has_mesh(mesh_id) {
+                            if tracker.uploaded_meshes < tracker.budget.max_meshes {
+                                pass.upload_mesh(device, mesh_id, mesh_arc);
+                                tracker.uploaded_meshes += 1;
+                                tracker.pending_meshes.remove(&geo_key);
+                            } else {
+                                tracker.pending_meshes.insert(geo_key);
+                            }
+                        }
+                    } else if tracker.uploaded_meshes < tracker.budget.max_meshes {
+                        let mesh_id = *next_id;
+                        *next_id += 1;
+                        let mesh_arc = base_mesh(&entry.geometry);
+                        pass.upload_mesh(device, mesh_id, &mesh_arc);
+                        shader_meshes.insert(geo_key, Cached::new((mesh_id, 0, mesh_arc), frame));
+                        tracker.uploaded_meshes += 1;
+                        tracker.pending_meshes.remove(&geo_key);
+                    } else {
+                        tracker.pending_meshes.insert(geo_key);
+                    }
+                }
+                let pass = self.shader_pass.get_or_insert_with(|| {
+                    crate::ShaderPass::new_with_multiview(device, formats, multiview_mask)
+                });
                 pass.ensure_formats_with_multiview(formats, multiview_mask);
-                if !pass.has_warm_pipeline(&shader.wgsl, shader.is_fragment_only, key, direct_shader) {
+                if !pass.touch_warm_pipeline(
+                    &shader.wgsl,
+                    shader.is_fragment_only,
+                    key,
+                    direct_shader,
+                    frame,
+                ) {
                     if tracker.compiled_pipelines < tracker.budget.max_pipelines {
                         pass.warm_pipeline(
                             device,
@@ -344,7 +383,7 @@ impl Renderer {
                 &mut tracker,
             );
             if entry.mesh.lod_levels().is_empty() {
-                let key = GeoKey::Instanced(entry.node);
+                let key = GeoKey::Instanced(scene_id, entry.node);
                 self.warm_geometry_batch(
                     device,
                     key,
@@ -355,7 +394,7 @@ impl Renderer {
                 );
             } else {
                 for tier in 0..entry.mesh.lod_tier_count() {
-                    let lod_key = GeoKey::InstancedLod(entry.node, tier as u32);
+                    let lod_key = GeoKey::InstancedLod(scene_id, entry.node, tier as u32);
                     self.warm_geometry_batch(
                         device,
                         lod_key,
@@ -388,7 +427,7 @@ impl Renderer {
                 if let Some(part) = batch.part(g)
                     && !part.matrices().is_empty()
                 {
-                    let key = GeoKey::Batched(entry.node, g);
+                    let key = GeoKey::Batched(scene_id, entry.node, g);
                     self.warm_geometry_batch(
                         device,
                         key,
@@ -422,11 +461,11 @@ impl Renderer {
                 frame,
                 &mut tracker,
             );
-            if !self.skinned_meshes.touch_current(entry, frame)
-                && !self.skinned_meshes.used_in(entry.node, frame)
+            if !self.skinned_meshes.touch_current(scene_id, entry, frame)
+                && !self.skinned_meshes.used_in(scene_id, entry.node, frame)
             {
                 if tracker.uploaded_meshes < tracker.budget.max_meshes {
-                    let _ = self.ensure_skinned_mesh(device, queue, entry, frame);
+                    let _ = self.ensure_skinned_mesh(device, queue, scene_id, entry, frame);
                     tracker.uploaded_meshes += 1;
                 } else {
                     tracker.pending_skinned.insert(entry.node);
@@ -488,9 +527,16 @@ impl Renderer {
             }
         }
 
-        // 7. Procedural atmosphere sky dome & IBL baker pipelines.
+        // 7. HDRI IBL cache keepalive & procedural atmosphere sky dome / IBL baker pipelines.
+        if let Some(cfg) = scene.environment()
+            && let Some(cache) = self.ibl_cache.get_mut()
+        {
+            cache.touch(cfg.map.content_id(), frame);
+        }
         #[cfg(feature = "atmosphere")]
-        if scene.atmosphere.is_some() {
+        if let Some(ref atmo) = scene.atmosphere {
+            self.atmosphere
+                .touch_ibl(atmo, scene.directional_light.direction, frame);
             if !self.atmosphere.is_sky_warm(self.formats, self.multiview_mask) {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
                     tracker
@@ -728,7 +774,9 @@ impl Renderer {
             let bevel = key == GeoKey::Box
                 || (matches!(
                     key,
-                    GeoKey::Instanced(_) | GeoKey::InstancedLod(_, _) | GeoKey::Batched(_, _)
+                    GeoKey::Instanced(_, _)
+                        | GeoKey::InstancedLod(_, _, _)
+                        | GeoKey::Batched(_, _, _)
                 ) && geo_key == GeoKey::Box);
             let pass = InstancedMeshPass::with_shared(
                 device,
@@ -1109,71 +1157,100 @@ mod tests {
             renderer.warm_scene(&gpu.device, &gpu.queue, &scene_lod, WarmBudget::unlimited());
         assert!(prog.complete);
         assert!(
-            !renderer.batches.contains_key(&GeoKey::Instanced(lod_node)),
+            !renderer
+                .batches
+                .contains_key(&GeoKey::Instanced(scene_lod.id(), lod_node)),
             "LOD instanced mesh must not warm an unused GeoKey::Instanced batch"
         );
         assert_eq!(
             renderer
                 .batches
-                .get(&GeoKey::InstancedLod(lod_node, 0))
+                .get(&GeoKey::InstancedLod(scene_lod.id(), lod_node, 0))
                 .map(|b| b.geo_key),
             Some(GeoKey::Sphere)
         );
         assert_eq!(
             renderer
                 .batches
-                .get(&GeoKey::InstancedLod(lod_node, 1))
+                .get(&GeoKey::InstancedLod(scene_lod.id(), lod_node, 1))
                 .map(|b| b.geo_key),
             Some(GeoKey::Box)
         );
 
-        // 2. Plain instanced mesh warmed in Scene A (never rendered, so `instanced.states` is empty),
-        //    then Scene B renders a different geometry at the exact same NodeId.
+        // 2. Distinct scenes sharing NodeId(0) must coexist simultaneously in `renderer.batches`
+        //    without ping-pong evicting each other during multi-zone streaming keepalives.
         let mut scene_a = Scene::new();
-        let inst_a =
-            InstancedMesh::new(SphereGeometry::new(0.5, 16), StandardMaterial::default(), 1);
-        let node_a = scene_a.add_instanced_mesh(inst_a);
+        let node_a = scene_a
+            .upsert_instanced_mesh(
+                "inst",
+                SphereGeometry::new(0.5, 16),
+                StandardMaterial::default(),
+                1,
+            )
+            .id();
         let prog_a =
             renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
         assert!(prog_a.complete);
         assert_eq!(
             renderer
                 .batches
-                .get(&GeoKey::Instanced(node_a))
+                .get(&GeoKey::Instanced(scene_a.id(), node_a))
                 .map(|b| b.geo_key),
             Some(GeoKey::Sphere)
         );
 
         let mut scene_b = Scene::new();
-        let inst_b = InstancedMesh::new(BoxGeometry::cube(1.0), StandardMaterial::default(), 1);
-        let node_b = scene_b.add_instanced_mesh(inst_b);
+        let node_b = scene_b
+            .upsert_instanced_mesh(
+                "inst",
+                BoxGeometry::cube(1.0),
+                StandardMaterial::default(),
+                1,
+            )
+            .id();
         assert_eq!(node_a, node_b, "fresh scenes start with the same NodeId");
 
         renderer.prepare(&gpu.device, &gpu.queue, &scene_b, &camera);
         assert_eq!(
             renderer
                 .batches
-                .get(&GeoKey::Instanced(node_b))
+                .get(&GeoKey::Instanced(scene_b.id(), node_b))
                 .map(|b| b.geo_key),
             Some(GeoKey::Box),
-            "Scene B must replace Scene A's pre-warmed geometry batch instead of reusing Sphere"
+            "Scene B must get its own (scene_id, node) geometry batch"
+        );
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::Instanced(scene_a.id(), node_a))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Sphere),
+            "Scene A's pre-warmed batch must stay resident without ping-pong eviction"
         );
 
-        // 3. Re-warming Scene A leaves the batch to Scene B while that is on screen, and replaces
-        //    it back to Sphere once it is not.
-        for (on_screen, kept) in [(&scene_b, GeoKey::Box), (&Scene::new(), GeoKey::Sphere)] {
-            renderer.prepare(&gpu.device, &gpu.queue, on_screen, &camera);
-            let prog_a2 =
-                renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
-            assert!(prog_a2.complete);
-            assert_eq!(
-                renderer
-                    .batches
-                    .get(&GeoKey::Instanced(node_a))
-                    .map(|b| b.geo_key),
-                Some(kept)
-            );
-        }
+        // 3. Mutating Scene A's geometry in place under the same `(scene_a.id(), node_a)` replaces
+        //    the stale Sphere batch with Box.
+        let rebuilt_node = scene_a
+            .upsert_instanced_mesh(
+                "inst",
+                BoxGeometry::cube(1.0),
+                StandardMaterial::default(),
+                1,
+            )
+            .id();
+        assert_eq!(rebuilt_node, node_a);
+        renderer.prepare(&gpu.device, &gpu.queue, &Scene::new(), &camera);
+        let prog_rebuilt =
+            renderer.warm_scene(&gpu.device, &gpu.queue, &scene_a, WarmBudget::unlimited());
+        assert!(prog_rebuilt.complete);
+        assert_eq!(
+            renderer
+                .batches
+                .get(&GeoKey::Instanced(scene_a.id(), rebuilt_node))
+                .map(|b| b.geo_key),
+            Some(GeoKey::Box),
+            "in-place geometry update must replace stale geometry under the same (scene_id, node)"
+        );
     }
 
     #[test]
@@ -1306,6 +1383,83 @@ mod tests {
             par_scene_ms,
             par_post_ms,
             par_scene_ms + par_post_ms,
+        );
+    }
+
+    #[test]
+    fn warm_scene_stamps_custom_shader_pipelines_and_meshes_across_keepalive_frames() {
+        use relic_core::{BlendMode, ShaderMaterial};
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::single_sample());
+        renderer.set_hdr_output(false);
+        renderer.set_direct_exposure(1.1);
+
+        let camera = PerspectiveCamera::new(0.7, 16.0 / 9.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO)
+            .into_camera();
+        let active_scene = Scene::new();
+
+        let mut streamed_scene = Scene::new();
+        let shader = ShaderMaterial::from_fragment(
+            "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> { return vec4<f32>(in.uv, 0.5, 0.4); }",
+        )
+        .with_blend_mode(BlendMode::Additive)
+        .with_depth_write(false)
+        .with_double_sided(true);
+        streamed_scene.add_mesh(Mesh::from_shader(
+            Geometry::custom(relic_core::box_mesh(Vec3::ONE)),
+            shader,
+        ));
+
+        let initial = renderer.warm_scene(
+            &gpu.device,
+            &gpu.queue,
+            &streamed_scene,
+            WarmBudget::unlimited(),
+        );
+        assert!(initial.complete);
+        assert_eq!(initial.compiled_pipelines, 1);
+        assert_eq!(initial.uploaded_meshes, 1);
+
+        // Render 400 frames of `active_scene` (well past `EVICT_AFTER_FRAMES == 240`) with a
+        // periodic keepalive `warm_scene` every 90 frames: zero recompiles or re-uploads may occur.
+        for f in 1..=400_u32 {
+            renderer.prepare(&gpu.device, &gpu.queue, &active_scene, &camera);
+            if f.is_multiple_of(90) {
+                let keepalive = renderer.warm_scene(
+                    &gpu.device,
+                    &gpu.queue,
+                    &streamed_scene,
+                    WarmBudget::new()
+                        .with_max_textures(2)
+                        .with_max_meshes(4)
+                        .with_max_pipelines(1),
+                );
+                assert!(keepalive.complete);
+                assert_eq!(
+                    keepalive.compiled_pipelines, 0,
+                    "keepalive at frame {f} must stamp warm ShaderPass pipeline instead of recompiling"
+                );
+                assert_eq!(
+                    keepalive.uploaded_meshes, 0,
+                    "keepalive at frame {f} must stamp warm shader mesh buffers instead of re-uploading"
+                );
+            }
+        }
+
+        // Entering `streamed_scene` must bind the exact pre-warmed additive/double-sided pipeline
+        // without compiling a second pipeline.
+        renderer.prepare(&gpu.device, &gpu.queue, &streamed_scene, &camera);
+        assert_eq!(
+            renderer
+                .shader_pass
+                .as_ref()
+                .map(crate::ShaderPass::cached_pipeline_count),
+            Some(1),
+            "entering pre-warmed custom-shader scene must reuse the exact warmed pipeline key"
         );
     }
 }

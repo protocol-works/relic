@@ -13,10 +13,12 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Frustum, Scene};
 
 use super::Renderer;
-use super::geo_key::GeoKey;
+use super::cull::decompose_world;
+use super::geo_key::{GeoKey, base_scale};
 #[cfg(feature = "skinned")]
 use super::scratch::SkinnedItem;
-use super::scratch::{AssignedCaster, PrepareScratch};
+use super::scratch::{AssignedCaster, OffscreenCasterKind, PrepareScratch};
+use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
 use crate::mesh::GpuBlendMode;
 use crate::shadow::MAX_SHADOW_MAPS;
@@ -374,6 +376,7 @@ impl Renderer {
     pub(super) fn populate_shadow_draws_and_cache(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         scene: &Scene,
         frame: u64,
         shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
@@ -382,30 +385,146 @@ impl Renderer {
         if self.shadow_count > 0 {
             self.shadow_atlas.ensure_atlas(device);
             self.shadow_last_used_frame = frame;
-            scratch.offscreen_casters.sort_by_key(|c| c.batch_order);
-            for off in &scratch.offscreen_casters {
-                let any_slot = (0..self.shadow_count).any(|slot| {
-                    !off.frustum_culled
-                        || off
-                            .world_aabb
-                            .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
-                });
-                if !any_slot {
-                    continue;
+            if !scratch.offscreen_casters.is_empty() {
+                let scene_id = scene.id();
+                let meshes = scene.meshes();
+                let lods = scene.lods();
+                let worlds = scene.graph().world_matrices_slice();
+                let mut last_batch_cache: Option<(GeoKey, usize)> = None;
+                for off in scratch.offscreen_casters.drain(..) {
+                    let any_slot = (0..self.shadow_count).any(|slot| {
+                        !off.frustum_culled
+                            || off
+                                .world_aabb
+                                .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
+                    });
+                    if !any_slot {
+                        continue;
+                    }
+                    let (key, batch_order, instance, cutout) = match off.kind {
+                        OffscreenCasterKind::Mesh {
+                            entry_index,
+                            probe,
+                            morphed,
+                        } => {
+                            let Some(entry) = meshes.get(entry_index as usize) else {
+                                continue;
+                            };
+                            let world = worlds
+                                .get(entry.node.index())
+                                .copied()
+                                .unwrap_or(Mat4::IDENTITY);
+                            let (raw_key, geom_scale) = match &morphed {
+                                Some(_) => (GeoKey::Morphed(scene_id, entry.node), Vec3::ONE),
+                                None => {
+                                    (GeoKey::of(&entry.geometry), base_scale(&entry.geometry))
+                                }
+                            };
+                            let key = self.probed_key(
+                                scene_id,
+                                entry.node,
+                                probe,
+                                raw_key,
+                                morphed.is_none(),
+                            );
+                            let (world_scale, world_rot, world_pos) =
+                                decompose_world(scene, worlds, entry.node, world);
+                            let instance = InstanceData::for_material(
+                                &entry.material,
+                                entry.receive_shadow,
+                                world_pos,
+                                (world_scale, geom_scale),
+                                world_rot,
+                            );
+                            let cutout = entry.material.is_alpha_masked().then(|| {
+                                let tex = self.resolve_material_textures(
+                                    device,
+                                    queue,
+                                    scene,
+                                    &entry.material,
+                                    frame,
+                                );
+                                (tex, entry.material.double_sided)
+                            });
+                            let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
+                                last_batch_cache = None;
+                                self.ensure_morphed_batch(
+                                    device, queue, key, mesh_arc, morph_gen, frame,
+                                )
+                            } else if let Some((cached_key, cached_order)) = last_batch_cache
+                                && cached_key == key
+                            {
+                                cached_order
+                            } else {
+                                let order = self.ensure_batch(device, key, &entry.geometry, frame);
+                                last_batch_cache = Some((key, order));
+                                order
+                            };
+                            (key, batch_order, instance, cutout)
+                        }
+                        OffscreenCasterKind::Lod {
+                            lod_index,
+                            primary_level,
+                        } => {
+                            let Some(lod) = lods.get(lod_index as usize) else {
+                                continue;
+                            };
+                            let Some(level) = lod.levels.get(primary_level as usize) else {
+                                continue;
+                            };
+                            let primary_geo = &level.geometry;
+                            let world = worlds
+                                .get(lod.node.index())
+                                .copied()
+                                .unwrap_or(Mat4::IDENTITY);
+                            let key = GeoKey::of(primary_geo);
+                            let geom_scale = base_scale(primary_geo);
+                            let (world_scale, world_rot, w_pos) =
+                                world.to_scale_rotation_translation();
+                            let instance = InstanceData::for_material(
+                                &lod.material,
+                                lod.receive_shadow,
+                                w_pos,
+                                (world_scale, geom_scale),
+                                world_rot,
+                            );
+                            let cutout = lod.material.is_alpha_masked().then(|| {
+                                let tex = self.resolve_material_textures(
+                                    device,
+                                    queue,
+                                    scene,
+                                    &lod.material,
+                                    frame,
+                                );
+                                (tex, lod.material.double_sided)
+                            });
+                            let batch_order = if let Some((cached_key, cached_order)) =
+                                last_batch_cache
+                                && cached_key == key
+                            {
+                                cached_order
+                            } else {
+                                let order = self.ensure_batch(device, key, primary_geo, frame);
+                                last_batch_cache = Some((key, order));
+                                order
+                            };
+                            (key, batch_order, instance, cutout)
+                        }
+                    };
+                    let Some(batch) = self.batches.get_mut(&key) else {
+                        continue;
+                    };
+                    let inst_idx = batch.instances.len() as u32;
+                    batch.instances.push(instance);
+                    scratch.assigned_casters.push(AssignedCaster {
+                        key,
+                        batch_order,
+                        inst_idx,
+                        cutout,
+                        frustum_culled: off.frustum_culled,
+                        world_aabb: off.world_aabb,
+                    });
                 }
-                let Some(batch) = self.batches.get_mut(&off.key) else {
-                    continue;
-                };
-                let inst_idx = batch.instances.len() as u32;
-                batch.instances.push(off.instance);
-                scratch.assigned_casters.push(AssignedCaster {
-                    key: off.key,
-                    batch_order: off.batch_order,
-                    inst_idx,
-                    cutout: off.cutout,
-                    frustum_culled: off.frustum_culled,
-                    world_aabb: off.world_aabb,
-                });
             }
 
             scratch
@@ -507,10 +626,10 @@ impl Renderer {
                 h.mix_u64(u64::from(draw.range.end));
                 draw.cutout.hash(&mut h);
 
-                if let GeoKey::Morphed(node) = draw.key {
+                if let GeoKey::Morphed(scene_id, node) = draw.key {
                     let morph_gen = self
                         .morphed_meshes
-                        .get(&node)
+                        .get(&(scene_id, node))
                         .map_or(0, |c| c.value.generation);
                     h.mix_u64(morph_gen);
                 }

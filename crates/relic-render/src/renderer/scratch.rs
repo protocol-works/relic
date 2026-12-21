@@ -1,8 +1,10 @@
 //! Reusable per-view preparation scratch buffers, transient sort items, and shadow-caster bounds
 //! for [`super::Renderer`].
 
+use std::sync::Arc;
+
 use glam::{Mat4, Vec3};
-use relic_core::{Aabb, NodeId};
+use relic_core::{Aabb, CubeCameraId, MeshData, NodeId};
 
 use super::geo_key::GeoKey;
 use super::material_cache::MatTexKey;
@@ -23,6 +25,7 @@ pub(super) struct MeshItem {
     pub(super) instance: InstanceData,
     pub(super) pipeline: MeshPipelineKey,
     pub(super) profile: MeshShadingProfile,
+    pub(super) pipeline_bucket: u16,
     pub(super) tex: MatTexKey,
     pub(super) depth_bucket: u16,
     pub(super) solid: bool,
@@ -33,13 +36,26 @@ pub(super) struct MeshItem {
     pub(super) outlined: bool,
 }
 
+/// Source entry for an off-camera opaque PBR shadow caster whose transform decomposition,
+/// [`InstanceData`] packing, material texture resolution, and batch lookup are deferred until its
+/// world AABB actually intersects an active shadow frustum.
+#[derive(Clone, Debug)]
+pub(super) enum OffscreenCasterKind {
+    Mesh {
+        entry_index: u32,
+        probe: Option<CubeCameraId>,
+        morphed: Option<(u64, Arc<MeshData>)>,
+    },
+    Lod {
+        lod_index: u32,
+        primary_level: u32,
+    },
+}
+
 /// Off-camera opaque PBR shadow caster skipped by camera culling but eligible for shadow slots.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct OffscreenCaster {
-    pub(super) key: GeoKey,
-    pub(super) batch_order: usize,
-    pub(super) instance: InstanceData,
-    pub(super) cutout: Option<(MatTexKey, bool)>,
+    pub(super) kind: OffscreenCasterKind,
     pub(super) frustum_culled: bool,
     pub(super) world_aabb: Option<Aabb>,
 }

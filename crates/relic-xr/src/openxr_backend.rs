@@ -788,6 +788,7 @@ impl OpenXrBackend {
         if !self.session_running {
             return Err(XrError::SessionNotRunning);
         }
+        quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
         if !frame.should_render {
             return Ok(());
         }
@@ -823,6 +824,7 @@ impl OpenXrBackend {
         }
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
+            quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
             self.frame_stream
                 .end(time, self.blend_mode, &[])
                 .map_err(runtime_err)?;
@@ -838,6 +840,7 @@ impl OpenXrBackend {
             &self.device,
             &self.queue,
             &self.attachments,
+            &mut self.quad_layers,
             record,
         )?;
         let sw_infos = sw.layer_infos(app_space_delta_pose, frame.views.near, frame.views.far);
@@ -878,6 +881,7 @@ impl OpenXrBackend {
         }
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
+            quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
             self.frame_stream
                 .end(time, self.blend_mode, &[])
                 .map_err(runtime_err)?;
@@ -888,7 +892,13 @@ impl OpenXrBackend {
                 "XR_FB_space_warp",
             )));
         };
-        sw.render_multiview(&mut self.swapchain, &self.device, &self.queue, record)?;
+        sw.render_multiview(
+            &mut self.swapchain,
+            &self.device,
+            &self.queue,
+            &mut self.quad_layers,
+            record,
+        )?;
         let sw_infos = sw.layer_infos(app_space_delta_pose, frame.views.near, frame.views.far);
         let proj_views = space_warp::attach_space_warp(
             self.swapchain.projection_views(&raw_views, self.sub_extent),
@@ -929,13 +939,14 @@ impl OpenXrBackend {
         }
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
+            quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
             self.frame_stream
                 .end(time, self.blend_mode, &[])
                 .map_err(runtime_err)?;
             return Ok(());
         };
         self.swapchain
-            .render_multiview(&self.device, &self.queue, record)?;
+            .render_multiview(&self.device, &self.queue, &mut self.quad_layers, record)?;
         let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
             &mut self.frame_stream,
@@ -976,7 +987,7 @@ impl OpenXrBackend {
             .quad_layers
             .get_mut(id.0 as usize)
             .ok_or_else(|| XrError::Runtime(format!("invalid XrQuadLayerId({})", id.0)))?;
-        slot.write_rgba(&self.device, &self.queue, rgba)
+        slot.write_rgba(&self.queue, rgba)
     }
 
     /// Updates `id`'s 3D reference-space [`XrQuadLayer`] placement (`pose`, `size_meters`,
@@ -1298,6 +1309,7 @@ impl XrBackend for OpenXrBackend {
         let time = xr_state.predicted_display_time;
 
         if !xr_state.should_render {
+            quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
             self.last_located_views = None;
             self.frame_stream
                 .end(time, self.blend_mode, &[])
@@ -1381,14 +1393,20 @@ impl XrBackend for OpenXrBackend {
         }
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
+            quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
             self.frame_stream
                 .end(time, self.blend_mode, &[])
                 .map_err(runtime_err)?;
             return Ok(());
         };
 
-        self.swapchain
-            .render_eyes(&self.device, &self.queue, &self.attachments, record)?;
+        self.swapchain.render_eyes(
+            &self.device,
+            &self.queue,
+            &self.attachments,
+            &mut self.quad_layers,
+            record,
+        )?;
         let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
             &mut self.frame_stream,

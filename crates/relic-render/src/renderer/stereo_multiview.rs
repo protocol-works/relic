@@ -320,9 +320,6 @@ impl Renderer {
         if !crate::supports_multiview_samples(device, samples) {
             return false;
         }
-        if scene.box_bevel.abs() > 1e-6 {
-            return false;
-        }
         if scene.cube_cameras().next().is_some() {
             return false;
         }
@@ -357,31 +354,45 @@ impl Renderer {
         {
             return false;
         }
-        if scene
-            .meshes()
-            .iter()
-            .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
-        {
-            return false;
-        }
-        if scene.instanced_meshes().iter().any(|m| {
-            scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0
-        }) {
-            return false;
-        }
         if scene.waters().iter().any(|w| {
             scene.graph().world_visible(w.node)
                 && (self.water_scene_capture || w.surface.planar_reflection)
         }) {
             return false;
         }
-        #[cfg(feature = "skinned")]
-        if scene
-            .skinned_meshes()
-            .iter()
-            .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
-        {
-            return false;
+        if scene.has_transmissive_materials() {
+            if scene
+                .meshes()
+                .iter()
+                .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
+            {
+                return false;
+            }
+            if scene.instanced_meshes().iter().any(|m| {
+                scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0
+            }) {
+                return false;
+            }
+            if scene.batched_meshes().iter().any(|m| {
+                scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0
+            }) {
+                return false;
+            }
+            if scene
+                .lods()
+                .iter()
+                .any(|l| scene.graph().world_visible(l.node) && l.material.transmission > 0.0)
+            {
+                return false;
+            }
+            #[cfg(feature = "skinned")]
+            if scene
+                .skinned_meshes()
+                .iter()
+                .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
+            {
+                return false;
+            }
         }
         #[cfg(feature = "vat")]
         if scene
