@@ -298,9 +298,10 @@ impl IrradianceVolumeCache {
                 base_size[1]
             },
         ];
-        let current = self.atlas.as_ref().is_some_and(|atlas| {
-            atlas.content_id == volume.content_id() && atlas.size == gpu_size
-        });
+        let current = self
+            .atlas
+            .as_ref()
+            .is_some_and(|atlas| atlas.content_id == volume.content_id() && atlas.size == gpu_size);
         if !current {
             self.upload(device, queue, volume, gpu_size, has_mean_face);
         }

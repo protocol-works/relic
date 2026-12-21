@@ -34,7 +34,8 @@ pub(super) fn enable_optional(
         color_space: available.fb_color_space,
         visibility_mask: available.khr_visibility_mask,
         space_warp: available.fb_space_warp,
-        composition_layer_settings: want_layer_sharpening && available.fb_composition_layer_settings,
+        composition_layer_settings: want_layer_sharpening
+            && available.fb_composition_layer_settings,
         foveation,
     };
     enabled.ext_performance_settings = active.performance_settings;
@@ -186,8 +187,11 @@ pub(super) fn configure_refresh_rate(
     target_hz: Option<f32>,
 ) -> Option<f32> {
     let supported = session.enumerate_display_refresh_rates().ok();
-    let requested = target_hz
-        .and_then(|target| supported.as_deref().and_then(|s| pick_nearest_refresh_rate(s, target)));
+    let requested = target_hz.and_then(|target| {
+        supported
+            .as_deref()
+            .and_then(|s| pick_nearest_refresh_rate(s, target))
+    });
     let req_res = requested.map(|chosen| session.request_display_refresh_rate(chosen));
     let current = session.get_display_refresh_rate().ok();
     eprintln!(
@@ -220,7 +224,10 @@ mod tests {
         assert_eq!(pick_nearest_refresh_rate(&quest3, 85.0), Some(90.0));
         assert_eq!(pick_nearest_refresh_rate(&quest3, 144.0), Some(120.0));
         assert_eq!(pick_nearest_refresh_rate(&[], 90.0), None);
-        assert_eq!(pick_nearest_refresh_rate(&[0.0, -60.0, f32::NAN], 90.0), None);
+        assert_eq!(
+            pick_nearest_refresh_rate(&[0.0, -60.0, f32::NAN], 90.0),
+            None
+        );
         assert_eq!(pick_nearest_refresh_rate(&quest3, f32::NAN), None);
         assert_eq!(pick_nearest_refresh_rate(&quest3, 0.0), None);
     }

@@ -88,7 +88,14 @@ impl Renderer {
             );
             points.set_probe_light(device, &mut uploader, volume, tint_fog);
         } else if let Some(points) = &mut self.points {
-            points.upload_with_right(&mut uploader, camera, right_camera, point_viewport, fog, &[]);
+            points.upload_with_right(
+                &mut uploader,
+                camera,
+                right_camera,
+                point_viewport,
+                fog,
+                &[],
+            );
             points.set_probe_light(device, &mut uploader, volume, tint_fog);
         }
     }

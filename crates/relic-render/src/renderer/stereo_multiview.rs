@@ -5,8 +5,8 @@
 use glam::Vec3;
 use relic_core::{Camera, Scene, XrEye, XrStereoViews};
 
-use super::{GeoBatch, Renderer};
 use super::shadow_cache::PrepareEyeMode;
+use super::{GeoBatch, Renderer};
 use crate::xr::{
     MultiviewTarget, STEREO_MULTIVIEW_MASK, SpaceWarpMotionTarget, begin_space_warp_pass,
 };
@@ -20,10 +20,9 @@ const SPACE_WARP_MIN_ANGULAR_RADIUS: f32 = 0.0035;
 /// Whether instance `index` of `batch` is a sub-texel speck seen from `eye`: its bounding sphere
 /// about the instance origin subtends less than [`SPACE_WARP_MIN_ANGULAR_RADIUS`].
 fn sub_texel_instance(batch: &GeoBatch, index: u32, eye: Vec3) -> bool {
-    let (Some(instance), Some(aabb)) = (
-        batch.instances.get(index as usize),
-        batch.mesh.local_aabb(),
-    ) else {
+    let (Some(instance), Some(aabb)) =
+        (batch.instances.get(index as usize), batch.mesh.local_aabb())
+    else {
         return false;
     };
     subtends_under_half_texel(
@@ -144,67 +143,66 @@ impl Renderer {
             return;
         };
 
-        let draw_opaque_and_sky = |pass: &mut wgpu::RenderPass<'_>,
-                                   pipes: &[wgpu::RenderPipeline; 2],
-                                   dyn_pipes: Option<&[wgpu::RenderPipeline; 2]>,
-                                   sky_pipe: Option<&wgpu::RenderPipeline>| {
-            let mut active_ds: Option<bool> = None;
-            let mut active_batch_ptr: usize = 0;
-            pass.set_bind_group(0, bg, &[]);
-            for &(ds, order, start, end) in &runs {
-                let Some(batch) = self
-                    .batch_order
-                    .get(order as usize)
-                    .and_then(|key| self.batches.get(key))
-                else {
-                    continue;
-                };
-                if active_ds != Some(ds) {
-                    pass.set_pipeline(&pipes[usize::from(ds)]);
-                    active_ds = Some(ds);
-                }
-                batch
-                    .pass
-                    .draw_shadow_tracked(pass, start..end, &mut active_batch_ptr);
-            }
-            if has_moved
-                && let Some(dyn_p) = dyn_pipes
-            {
-                let mut dyn_ds: Option<bool> = None;
-                let mut dyn_batch_ptr: usize = 0;
-                for draw in &self.opaque_draws {
-                    if !draw.solid {
-                        continue;
-                    }
-                    let (Some(batch), Some((prev_buf, moved))) = (
-                        self.batches.get(&draw.key),
-                        self.motion.moved_batch(&draw.key),
-                    ) else {
+        let draw_opaque_and_sky =
+            |pass: &mut wgpu::RenderPass<'_>,
+             pipes: &[wgpu::RenderPipeline; 2],
+             dyn_pipes: Option<&[wgpu::RenderPipeline; 2]>,
+             sky_pipe: Option<&wgpu::RenderPipeline>| {
+                let mut active_ds: Option<bool> = None;
+                let mut active_batch_ptr: usize = 0;
+                pass.set_bind_group(0, bg, &[]);
+                for &(ds, order, start, end) in &runs {
+                    let Some(batch) = self
+                        .batch_order
+                        .get(order as usize)
+                        .and_then(|key| self.batches.get(key))
+                    else {
                         continue;
                     };
-                    let mut moved_runs =
-                        super::motion::runs_within(moved, draw.range.clone()).peekable();
-                    if moved_runs.peek().is_none() {
-                        continue;
+                    if active_ds != Some(ds) {
+                        pass.set_pipeline(&pipes[usize::from(ds)]);
+                        active_ds = Some(ds);
                     }
-                    let ds = draw.pipeline.double_sided;
-                    if dyn_ds != Some(ds) {
-                        pass.set_pipeline(&dyn_p[usize::from(ds)]);
-                        dyn_ds = Some(ds);
-                    }
-                    pass.set_vertex_buffer(2, prev_buf.slice(..));
-                    for run in moved_runs {
-                        batch
-                            .pass
-                            .draw_shadow_tracked(pass, run, &mut dyn_batch_ptr);
+                    batch
+                        .pass
+                        .draw_shadow_tracked(pass, start..end, &mut active_batch_ptr);
+                }
+                if has_moved && let Some(dyn_p) = dyn_pipes {
+                    let mut dyn_ds: Option<bool> = None;
+                    let mut dyn_batch_ptr: usize = 0;
+                    for draw in &self.opaque_draws {
+                        if !draw.solid {
+                            continue;
+                        }
+                        let (Some(batch), Some((prev_buf, moved))) = (
+                            self.batches.get(&draw.key),
+                            self.motion.moved_batch(&draw.key),
+                        ) else {
+                            continue;
+                        };
+                        let mut moved_runs =
+                            super::motion::runs_within(moved, draw.range.clone()).peekable();
+                        if moved_runs.peek().is_none() {
+                            continue;
+                        }
+                        let ds = draw.pipeline.double_sided;
+                        if dyn_ds != Some(ds) {
+                            pass.set_pipeline(&dyn_p[usize::from(ds)]);
+                            dyn_ds = Some(ds);
+                        }
+                        pass.set_vertex_buffer(2, prev_buf.slice(..));
+                        for run in moved_runs {
+                            batch
+                                .pass
+                                .draw_shadow_tracked(pass, run, &mut dyn_batch_ptr);
+                        }
                     }
                 }
-            }
-            if let Some(sky) = sky_pipe {
-                pass.set_pipeline(sky);
-                pass.draw(0..3, 0..1);
-            }
-        };
+                if let Some(sky) = sky_pipe {
+                    pass.set_pipeline(sky);
+                    pass.draw(0..3, 0..1);
+                }
+            };
 
         match target {
             SpaceWarpMotionTarget::Multiview {
@@ -368,14 +366,18 @@ impl Renderer {
             {
                 return false;
             }
-            if scene.instanced_meshes().iter().any(|m| {
-                scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0
-            }) {
+            if scene
+                .instanced_meshes()
+                .iter()
+                .any(|m| scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0)
+            {
                 return false;
             }
-            if scene.batched_meshes().iter().any(|m| {
-                scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0
-            }) {
+            if scene
+                .batched_meshes()
+                .iter()
+                .any(|m| scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0)
+            {
                 return false;
             }
             if scene
@@ -460,11 +462,8 @@ impl Renderer {
         self.last_stereo_shadow_passes = u32::from(shadow_will_render);
 
         if self.hidden_area_mask.is_active() {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                Some(encoder),
-                queue,
-            );
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
             self.hidden_area_mask.prepare(
                 device,
                 &mut uploader,
@@ -519,7 +518,12 @@ mod tests {
         coalesce_space_warp_runs(&mut runs);
         assert_eq!(
             runs,
-            [(false, 1, 0, 2), (false, 1, 5, 6), (false, 3, 0, 9), (true, 3, 9, 12)]
+            [
+                (false, 1, 0, 2),
+                (false, 1, 5, 6),
+                (false, 3, 0, 9),
+                (true, 3, 9, 12)
+            ]
         );
     }
 

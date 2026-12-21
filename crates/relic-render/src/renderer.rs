@@ -93,8 +93,7 @@ const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 
 /// Fast deterministic `HashMap` avoiding per-lookup `SipHash-1-3` overhead on internal GPU cache
 /// keys (`GeoKey`, `MatTexKey`, `(u64, NodeId)`).
-type FastHashMap<K, V> =
-    HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
 type ShaderTexKey = [Option<u64>; 4];
@@ -1558,8 +1557,8 @@ impl Renderer {
                 RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
             let right_relic_scene = right_camera
                 .map(|rc| RelicScene::from_camera(rc, fog_color, fog_near, fog_far, scene.time));
-            let shader_direct_exposure =
-                (!self.hdr_output && self.direct_exposure_configured).then_some(self.direct_exposure);
+            let shader_direct_exposure = (!self.hdr_output && self.direct_exposure_configured)
+                .then_some(self.direct_exposure);
             let meshes = scene.meshes();
             let calls: Vec<ShaderDrawCall<'_>> = scratch
                 .shader_items
@@ -1598,9 +1597,9 @@ impl Renderer {
                 queue,
             );
             let multiview_mask = self.multiview_mask;
-            let shader_pass = self
-                .shader_pass
-                .get_or_insert_with(|| ShaderPass::new_with_multiview(device, formats, multiview_mask));
+            let shader_pass = self.shader_pass.get_or_insert_with(|| {
+                ShaderPass::new_with_multiview(device, formats, multiview_mask)
+            });
             shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
             #[cfg(feature = "audio-reactive")]
             shader_pass.update_audio_spectrum_with(&mut uploader, scene.audio_spectrum());

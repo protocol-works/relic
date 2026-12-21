@@ -11,8 +11,8 @@ use crate::light_clusters::LIGHT_CLUSTER_BINDING;
 
 use super::super::depth_wgsl::MeshColorMode;
 use super::super::{
-    MeshPipelineKey, MeshUniforms, SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING,
-    SceneBindGroupKey, SceneLighting,
+    MeshPipelineKey, MeshUniforms, SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING, SceneBindGroupKey,
+    SceneLighting,
 };
 use super::SharedMeshResources;
 
@@ -74,7 +74,10 @@ impl SharedMeshResources {
         let _ = right_camera;
         #[cfg_attr(
             not(feature = "xr"),
-            expect(unused_mut, reason = "mutated when `xr` multiview right-eye camera is set")
+            expect(
+                unused_mut,
+                reason = "mutated when `xr` multiview right-eye camera is set"
+            )
         )]
         let mut uniforms = MeshUniforms::from_scene_lighting_with_ibl(
             camera,

@@ -23,11 +23,11 @@ use self::vulkan::{
     StereoSwapchain, create_reference_space, create_stereo_swapchain, init_shared_vulkan_wgpu,
     select_blend_mode, select_swapchain_format, swapchain_target_formats,
 };
-use crate::{XrBackend, XrPerformanceLevel};
 use crate::config::{
     VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFoveationLevel, XrFrame,
     XrQuadLayer, XrQuadLayerId, XrSessionState, sanitize_sub_extent,
 };
+use crate::{XrBackend, XrPerformanceLevel};
 
 struct BoundActions {
     action_set: openxr::ActionSet,
@@ -561,7 +561,10 @@ fn submit_projection_frame(
         std::array::from_fn(|_| None);
     let mut overflow: Vec<openxr::CompositionLayerQuad<'_, openxr::Vulkan>> = Vec::new();
     let mut count = 0;
-    for quad in quad_layers.iter().filter_map(|q| q.composition_layer(space)) {
+    for quad in quad_layers
+        .iter()
+        .filter_map(|q| q.composition_layer(space))
+    {
         if let Some(slot) = quads.get_mut(count) {
             *slot = Some(quad);
             count += 1;
@@ -684,12 +687,7 @@ impl OpenXrBackend {
         self.config.performance_level = cpu;
         self.config.gpu_performance_level = gpu;
         if self.session_running && self.active_exts.performance_settings {
-            extensions::apply_domain_performance_levels(
-                &self.xr_instance,
-                &self.session,
-                cpu,
-                gpu,
-            );
+            extensions::apply_domain_performance_levels(&self.xr_instance, &self.session, cpu, gpu);
         }
     }
 
@@ -945,8 +943,12 @@ impl OpenXrBackend {
                 .map_err(runtime_err)?;
             return Ok(());
         };
-        self.swapchain
-            .render_multiview(&self.device, &self.queue, &mut self.quad_layers, record)?;
+        self.swapchain.render_multiview(
+            &self.device,
+            &self.queue,
+            &mut self.quad_layers,
+            record,
+        )?;
         let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
             &mut self.frame_stream,
@@ -1425,6 +1427,11 @@ impl XrBackend for OpenXrBackend {
         amplitude: f32,
         duration_secs: f32,
     ) -> Result<(), XrError> {
-        self.trigger_haptic_hz(hand, amplitude, duration_secs, openxr::FREQUENCY_UNSPECIFIED)
+        self.trigger_haptic_hz(
+            hand,
+            amplitude,
+            duration_secs,
+            openxr::FREQUENCY_UNSPECIFIED,
+        )
     }
 }

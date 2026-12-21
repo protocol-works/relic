@@ -402,7 +402,9 @@ impl PointsPass {
         });
 
         let pipelines = std::array::from_fn(|_| {
-            std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())))
+            std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()))
+            })
         });
 
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -571,8 +573,8 @@ impl PointsPass {
 
     #[inline]
     pub(crate) fn has_pipeline(&self, key: PointsPipelineKey) -> bool {
-        self.pipelines[usize::from(key.probe)][usize::from(key.textured)]
-            [usize::from(key.additive)][usize::from(key.depth_write)]
+        self.pipelines[usize::from(key.probe)][usize::from(key.textured)][usize::from(key.additive)]
+            [usize::from(key.depth_write)]
         .get()
         .is_some()
     }
@@ -1046,9 +1048,9 @@ mod tests {
             }
         }
 
-        let Ok(gpu) = crate::GpuContext::headless_with(
-            crate::GpuContextOptions::new().with_multiview(true),
-        ) else {
+        let Ok(gpu) =
+            crate::GpuContext::headless_with(crate::GpuContextOptions::new().with_multiview(true))
+        else {
             return;
         };
         if crate::supports_multiview(&gpu.device) {

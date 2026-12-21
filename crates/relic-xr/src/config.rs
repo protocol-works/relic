@@ -460,7 +460,6 @@ pub(crate) fn sanitize_sub_extent(requested: Option<[u32; 2]>, max_extent: [u32;
 }
 
 impl XrConfig {
-
     /// Sets the per-eye resolution `[width, height]` used by [`crate::HeadlessXrBackend`].
     #[inline]
     #[must_use]

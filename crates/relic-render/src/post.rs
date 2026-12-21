@@ -79,7 +79,6 @@ pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
 };
-pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
 pub use film::{FilmGrainConfig, VignetteConfig};
 pub use froxel::{
@@ -93,6 +92,7 @@ pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 pub use relic_core::{
     MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
 };
+pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
     MAX_LIGHT_SHAFT_STEPS,

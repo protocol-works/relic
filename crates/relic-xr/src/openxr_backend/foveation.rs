@@ -30,7 +30,9 @@ pub(super) struct VulkanFdmSupport {
 /// Maps [`XrFoveationLevel`] to OpenXR `(XrFoveationLevelFB, vertical_offset_degrees)`.
 #[cfg(any(feature = "openxr-foveation", test))]
 #[inline]
-pub(super) const fn map_foveation_level(level: XrFoveationLevel) -> (openxr::FoveationLevelFB, f32) {
+pub(super) const fn map_foveation_level(
+    level: XrFoveationLevel,
+) -> (openxr::FoveationLevelFB, f32) {
     match level {
         XrFoveationLevel::Off => (openxr::FoveationLevelFB::NONE, 0.0),
         XrFoveationLevel::Low => (openxr::FoveationLevelFB::LOW, 0.0),
@@ -147,8 +149,7 @@ pub(super) unsafe fn patch_fdm_in_pnext(
         } else if s_type == vk::StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT {
             // SAFETY: `s_type` uniquely identifies `VkPhysicalDeviceFragmentDensityMap2FeaturesEXT`.
             unsafe {
-                let node =
-                    &mut *cur.cast::<vk::PhysicalDeviceFragmentDensityMap2FeaturesEXT<'_>>();
+                let node = &mut *cur.cast::<vk::PhysicalDeviceFragmentDensityMap2FeaturesEXT<'_>>();
                 if support.deferred {
                     node.fragment_density_map_deferred = vk::TRUE;
                 }

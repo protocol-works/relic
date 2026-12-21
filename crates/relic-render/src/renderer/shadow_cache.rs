@@ -18,9 +18,9 @@ use super::geo_key::{GeoKey, base_scale};
 #[cfg(feature = "skinned")]
 use super::scratch::SkinnedItem;
 use super::scratch::{AssignedCaster, OffscreenCasterKind, PrepareScratch};
-use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
 use crate::mesh::GpuBlendMode;
+use crate::mesh::InstanceData;
 use crate::shadow::MAX_SHADOW_MAPS;
 
 /// Controls whether [`Renderer::prepare_for_mode`] runs as a normal monocular view or shares
@@ -416,9 +416,7 @@ impl Renderer {
                                 .unwrap_or(Mat4::IDENTITY);
                             let (raw_key, geom_scale) = match &morphed {
                                 Some(_) => (GeoKey::Morphed(scene_id, entry.node), Vec3::ONE),
-                                None => {
-                                    (GeoKey::of(&entry.geometry), base_scale(&entry.geometry))
-                                }
+                                None => (GeoKey::of(&entry.geometry), base_scale(&entry.geometry)),
                             };
                             let key = self.probed_key(
                                 scene_id,

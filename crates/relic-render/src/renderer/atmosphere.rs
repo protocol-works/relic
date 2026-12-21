@@ -634,8 +634,9 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
             ),
         };
         let backdrop = if cfg.render_skybox {
-            let pass = skybox
-                .get_or_insert_with(|| SkyboxPass::new_with_multiview(device, formats, multiview_mask));
+            let pass = skybox.get_or_insert_with(|| {
+                SkyboxPass::new_with_multiview(device, formats, multiview_mask)
+            });
             pass.ensure_formats_with_multiview(device, formats, multiview_mask);
             let mut uploader = crate::upload::BufferUploader::new(belt, encoder, queue);
             pass.prepare_with_right(

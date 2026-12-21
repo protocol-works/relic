@@ -743,7 +743,10 @@ impl Renderer {
         if let Some(ref atmo) = scene.atmosphere {
             self.atmosphere
                 .touch_ibl(atmo, scene.directional_light.direction, frame);
-            if !self.atmosphere.is_sky_warm(self.formats, self.multiview_mask) {
+            if !self
+                .atmosphere
+                .is_sky_warm(self.formats, self.multiview_mask)
+            {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
                     tracker
                         .queued_pipelines
@@ -839,7 +842,10 @@ impl Renderer {
                 );
                 self.warm_mesh_pipeline_mode(
                     base_key,
-                    MeshColorMode::new(OpaqueColorMode::Standard, MeshShadingProfile::CoatedSurface),
+                    MeshColorMode::new(
+                        OpaqueColorMode::Standard,
+                        MeshShadingProfile::CoatedSurface,
+                    ),
                     &mut tracker,
                 );
                 if any_alpha_to_coverage {
@@ -1866,13 +1872,13 @@ mod tests {
     #[cfg(feature = "xr")]
     #[test]
     fn warm_scene_unlimited_eliminates_first_frame_wetness_and_space_warp_compiles() {
-        use relic_core::{
-            BlendMode, EnvironmentConfig, EnvironmentMap, Points, PointsMaterial, Water, XrPose,
-            XrStereoViews,
-        };
         use crate::{
             GpuContextOptions, SpaceWarpMotionTarget, StereoMultiviewAttachments,
             supports_multiview_samples,
+        };
+        use relic_core::{
+            BlendMode, EnvironmentConfig, EnvironmentMap, Points, PointsMaterial, Water, XrPose,
+            XrStereoViews,
         };
 
         let Ok(gpu) = GpuContext::headless_with(GpuContextOptions::new().with_multiview(true))

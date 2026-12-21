@@ -372,13 +372,18 @@ mod tests {
             cfg.clone().with_refresh_rate(Some(90.0)).refresh_rate_hz,
             Some(90.0)
         );
-        assert_eq!(cfg.clone().with_refresh_rate(Some(0.0)).refresh_rate_hz, None);
+        assert_eq!(
+            cfg.clone().with_refresh_rate(Some(0.0)).refresh_rate_hz,
+            None
+        );
         assert_eq!(
             cfg.clone().with_refresh_rate(Some(-72.0)).refresh_rate_hz,
             None
         );
         assert_eq!(
-            cfg.clone().with_refresh_rate(Some(f32::NAN)).refresh_rate_hz,
+            cfg.clone()
+                .with_refresh_rate(Some(f32::NAN))
+                .refresh_rate_hz,
             None
         );
         assert!(!cfg.space_warp);
@@ -539,7 +544,11 @@ mod tests {
         assert!(tu.abs() < 1.0e-5 && tv.abs() < 1.0e-5);
 
         // Hidden quad and backface ray must both return None.
-        assert!(quad.with_visible(false).intersect_ray(&center_ray).is_none());
+        assert!(
+            quad.with_visible(false)
+                .intersect_ray(&center_ray)
+                .is_none()
+        );
         let back_ray = XrPose::new(
             Vec3::new(0.0, 1.4, -2.0),
             Quat::from_rotation_y(std::f32::consts::PI),

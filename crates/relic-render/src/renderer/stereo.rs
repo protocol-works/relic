@@ -226,11 +226,8 @@ impl Renderer {
         self.last_stereo_shadow_passes = u32::from(shadow_will_render);
 
         if self.hidden_area_mask.is_active() {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                Some(encoder),
-                queue,
-            );
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
             self.hidden_area_mask.prepare(
                 device,
                 &mut uploader,
@@ -293,11 +290,8 @@ impl Renderer {
             );
         }
         if self.hidden_area_mask.is_active() && targets.right.formats() != targets.left.formats() {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                Some(encoder),
-                queue,
-            );
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
             self.hidden_area_mask.prepare(
                 device,
                 &mut uploader,
@@ -724,11 +718,8 @@ impl Renderer {
         let hdr_output = self.hdr_output;
         let bg = scene.background;
         {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                Some(encoder),
-                queue,
-            );
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
             self.camera_binding
                 .write_with(&mut uploader, &SceneUniforms::new(camera, bg, scene.time));
         }
@@ -779,11 +770,8 @@ impl Renderer {
         };
         let main_view = self.offscreen.pass.is_none();
         {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                Some(encoder),
-                queue,
-            );
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
             self.offscreen.water.upload(
                 device,
                 &mut uploader,

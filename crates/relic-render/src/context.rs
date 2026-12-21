@@ -86,7 +86,9 @@ pub fn supported_multisample_array_features(adapter: &wgpu::Adapter) -> wgpu::Fe
 /// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is also enabled).
 #[inline]
 pub fn supports_multisample_array(device: &wgpu::Device) -> bool {
-    device.features().contains(wgpu::Features::MULTISAMPLE_ARRAY)
+    device
+        .features()
+        .contains(wgpu::Features::MULTISAMPLE_ARRAY)
 }
 
 /// Optional [`wgpu::Features`] flags enabling single-pass stereoscopic multiview rendering

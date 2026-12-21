@@ -465,8 +465,14 @@ mod tests {
         assert_eq!(infos[1].motion_vector_sub_image.image_array_index, 1);
         assert_eq!(infos[0].depth_sub_image.image_array_index, 0);
         assert_eq!(infos[1].depth_sub_image.image_array_index, 1);
-        assert_eq!(infos[0].motion_vector_sub_image.image_rect.extent.width, 420);
-        assert_eq!(infos[0].motion_vector_sub_image.image_rect.extent.height, 440);
+        assert_eq!(
+            infos[0].motion_vector_sub_image.image_rect.extent.width,
+            420
+        );
+        assert_eq!(
+            infos[0].motion_vector_sub_image.image_rect.extent.height,
+            440
+        );
         assert!((infos[0].min_depth - 0.0).abs() < 1.0e-6);
         assert!((infos[0].max_depth - 1.0).abs() < 1.0e-6);
         assert!((infos[0].near_z - 0.05).abs() < 1.0e-6);

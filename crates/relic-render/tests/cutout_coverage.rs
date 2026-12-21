@@ -388,8 +388,12 @@ fn multiview_2x_msaa_smooths_cutout_edges_across_both_stereo_eyes() {
         });
         let attachments = StereoMultiviewAttachments::new(&gpu.device, SIZE, SIZE, formats);
         let mut renderer = Renderer::new(&gpu.device, formats);
-        let views =
-            XrStereoViews::from_head_pose(XrPose::from_position(Vec3::new(0.0, 0.0, 1.6)), 0.06, 0.9, 0.9);
+        let views = XrStereoViews::from_head_pose(
+            XrPose::from_position(Vec3::new(0.0, 0.0, 1.6)),
+            0.06,
+            0.9,
+            0.9,
+        );
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_stereo_multiview_into(
             &gpu.device,

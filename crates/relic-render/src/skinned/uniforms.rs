@@ -59,7 +59,8 @@ impl SkinnedFragmentProfile {
         key: MeshPipelineKey,
         samples: u32,
     ) -> Self {
-        SkinnedDrawUniforms::from_standard_material(&[], material).fragment_profile_for(key, samples)
+        SkinnedDrawUniforms::from_standard_material(&[], material)
+            .fragment_profile_for(key, samples)
     }
 }
 

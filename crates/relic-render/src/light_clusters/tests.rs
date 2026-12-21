@@ -519,7 +519,10 @@ fn stereo_multiview_clusters_cover_both_asymmetric_and_canted_eyes() {
                 }
             }
         }
-        assert!(checked > 1000, "expected >1000 stereo samples, got {checked}");
+        assert!(
+            checked > 1000,
+            "expected >1000 stereo samples, got {checked}"
+        );
 
         // Verify sparse culling still rejects distant disjoint lights rather than setting all bits.
         let non_full = grid
@@ -554,7 +557,14 @@ fn light_clusters_skip_upload_below_min_clustered_lights_threshold() {
     let mut clusters = LightClusters::default();
     assert!(
         clusters
-            .update_with_right(&gpu.device, &gpu.queue, &cam, None, &lights[..4], [512, 512])
+            .update_with_right(
+                &gpu.device,
+                &gpu.queue,
+                &cam,
+                None,
+                &lights[..4],
+                [512, 512]
+            )
             .is_none(),
         "fewer than MIN_CLUSTERED_LIGHTS (5) cullable lights must skip cluster upload"
     );

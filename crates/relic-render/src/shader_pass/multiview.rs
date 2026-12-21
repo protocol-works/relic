@@ -88,7 +88,9 @@ impl DirectShaderMode {
         is_fragment_only: bool,
         is_multiview: bool,
     ) -> usize {
-        (if is_fragment_only { 6 } else { 0 }) + (if is_multiview { 3 } else { 0 }) + (self as usize)
+        (if is_fragment_only { 6 } else { 0 })
+            + (if is_multiview { 3 } else { 0 })
+            + (self as usize)
     }
 }
 
@@ -227,9 +229,8 @@ pub(crate) fn transform_custom_wgsl(
                 let orig_ret = src[arrow_end..fs.body_open].trim();
                 let stripped_ret = strip_leading_wgsl_attrs(orig_ret).trim();
                 let (stripped_params, call_args) = strip_fn_params(orig_params);
-                let helper_header = format!(
-                    "fn _relic_user_fs_main({stripped_params}) -> {stripped_ret} {{"
-                );
+                let helper_header =
+                    format!("fn _relic_user_fs_main({stripped_params}) -> {stripped_ret} {{");
                 edits.push((fs.attr_start..fs.body_open + 1, helper_header));
 
                 let outer_params = if multiview && has_scene {
@@ -754,9 +755,9 @@ fn fs_main(in: LampOut, @builtin(front_facing) above: bool,) -> @location(0) vec
 
     #[test]
     fn shader_pass_multiview_renders_distinct_eyes_for_fragment_and_full_shaders_with_direct_agx() {
-        let Ok(gpu) = GpuContext::headless_with(
-            crate::GpuContextOptions::default().with_multiview(true),
-        ) else {
+        let Ok(gpu) =
+            GpuContext::headless_with(crate::GpuContextOptions::default().with_multiview(true))
+        else {
             return;
         };
         if !crate::supports_multiview(&gpu.device) {
@@ -1006,8 +1007,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
                 1.0,
                 w as f32 / h as f32,
             );
-            let attachments =
-                crate::StereoMultiviewAttachments::new(&gpu.device, w, h, formats);
+            let attachments = crate::StereoMultiviewAttachments::new(&gpu.device, w, h, formats);
             let mut mv_enc = gpu.device.create_command_encoder(&Default::default());
             renderer.encode_stereo_multiview_into(
                 &gpu.device,

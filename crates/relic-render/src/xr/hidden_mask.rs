@@ -184,8 +184,11 @@ impl HiddenAreaMaskState {
             let start_idx = self.cpu_indices.len() as u32;
             let usable = indices.len() - (indices.len() % 3);
             self.cpu_vertices.extend_from_slice(verts);
-            self.cpu_indices
-                .extend(indices[..usable].iter().map(|&i| i.saturating_add(base_vertex)));
+            self.cpu_indices.extend(
+                indices[..usable]
+                    .iter()
+                    .map(|&i| i.saturating_add(base_vertex)),
+            );
             self.right_indices = start_idx..(start_idx + usable as u32);
         }
 
@@ -413,12 +416,7 @@ mod tests {
         let mut renderer = Renderer::new(&gpu.device, formats);
 
         // Mask covering the entire left half of the tangent-space plane (`tan_x <= 0.0`).
-        let left_half_verts = [
-            [-4.0_f32, -4.0],
-            [0.0, -4.0],
-            [0.0, 4.0],
-            [-4.0, 4.0],
-        ];
+        let left_half_verts = [[-4.0_f32, -4.0], [0.0, -4.0], [0.0, 4.0], [-4.0, 4.0]];
         // Include an overlapping triangle (`0, 1, 3`) to verify `LessEqual` (`0.0 <= 0.0`) passes
         // cleanly across overlapping hidden-area mask polygons while preserving monotonic LRZ.
         let quad_indices = [0_u32, 1, 2, 0, 2, 3, 0, 1, 3];
@@ -448,10 +446,23 @@ mod tests {
         // Left eye: left quarter (x=8, y=32) must be masked out (stays clear black), while right
         // quarter (x=54, y=32) renders the bright orange cube.
         let px = |buf: &[u8], x: usize, y: usize| buf[(y * 64 + x) * 4];
-        assert_eq!(px(&left_rgba, 8, 32), 0, "masked pixel must be rejected by early-Z");
-        assert!(px(&left_rgba, 54, 32) > 80, "unmasked pixel must render the cube");
+        assert_eq!(
+            px(&left_rgba, 8, 32),
+            0,
+            "masked pixel must be rejected by early-Z"
+        );
+        assert!(
+            px(&left_rgba, 54, 32) > 80,
+            "unmasked pixel must render the cube"
+        );
         // Right eye had no mask, so both sides render the cube.
-        assert!(px(&right_rgba, 8, 32) > 80, "unmasked right eye left side must render");
-        assert!(px(&right_rgba, 54, 32) > 80, "unmasked right eye right side must render");
+        assert!(
+            px(&right_rgba, 8, 32) > 80,
+            "unmasked right eye left side must render"
+        );
+        assert!(
+            px(&right_rgba, 54, 32) > 80,
+            "unmasked right eye right side must render"
+        );
     }
 }

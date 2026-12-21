@@ -1139,10 +1139,7 @@ mod tests {
         // Frame 3: camera moves +Y (up) and yaws left -> static cube shifts -Y (down) in +Y-up NDC,
         // and far-plane sky pixels at corner (1, 1) pick up positive +X rotational motion.
         let stereo_3 = XrStereoViews::from_head_pose(
-            XrPose::new(
-                Vec3::new(0.4, 0.4, 4.0),
-                glam::Quat::from_rotation_y(0.15),
-            ),
+            XrPose::new(Vec3::new(0.4, 0.4, 4.0), glam::Quat::from_rotation_y(0.15)),
             0.064,
             1.0,
             1.0,

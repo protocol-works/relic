@@ -5,13 +5,13 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use relic_core::{Frustum, MeshData, NodeId, Scene, SkinnedMeshEntry, Vertex};
 
-use super::{FastHashMap, Renderer};
 use super::material_cache::NO_TEXTURES;
 use super::offscreen;
 use super::pipeline_key::mesh_pipeline_key;
 use super::scratch::{
     Bounds, PrepareScratch, SkinnedItem, SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
 };
+use super::{FastHashMap, Renderer};
 use crate::skinned::{GpuSkinVertex, SkinnedDrawUniforms, SkinnedMeshPass};
 
 /// GPU work a [`SkinnedMeshEntry`] needs before it can be drawn this frame.
@@ -109,12 +109,7 @@ impl SkinCache {
 
     /// The slot of `entry`, marked as drawn in `frame`, recording `entry`'s current mesh and
     /// morph weights as uploaded: the caller must perform [`SkinSlot::upload`].
-    pub(super) fn sync(
-        &mut self,
-        scene_id: u64,
-        entry: &SkinnedMeshEntry,
-        frame: u64,
-    ) -> SkinSlot {
+    pub(super) fn sync(&mut self, scene_id: u64, entry: &SkinnedMeshEntry, frame: u64) -> SkinSlot {
         let tri_count = (entry.base_mesh.indices.len() / 3) as u64;
         if let Some(uploaded) = self.entries.get_mut(&(scene_id, entry.node)) {
             uploaded.last_used = frame;

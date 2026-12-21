@@ -1662,9 +1662,9 @@ mod tests {
             );
         }
 
-        let Ok(gpu) = crate::GpuContext::headless_with(
-            crate::GpuContextOptions::new().with_multiview(true),
-        ) else {
+        let Ok(gpu) =
+            crate::GpuContext::headless_with(crate::GpuContextOptions::new().with_multiview(true))
+        else {
             return;
         };
         if crate::supports_multiview(&gpu.device) {
@@ -1780,9 +1780,12 @@ mod tests {
         };
 
         // Compare LeanSolid against Full (forced via tiny alpha_cutoff = 1e-4 on opaque alpha=1.0).
-        let base_u = SkinnedDrawUniforms::from_standard_material(&[Mat4::IDENTITY; 2], &std_mat)
-            .unfogged();
-        assert_eq!(base_u.fragment_profile(key), SkinnedFragmentProfile::LeanSolid);
+        let base_u =
+            SkinnedDrawUniforms::from_standard_material(&[Mat4::IDENTITY; 2], &std_mat).unfogged();
+        assert_eq!(
+            base_u.fragment_profile(key),
+            SkinnedFragmentProfile::LeanSolid
+        );
         let full_u = base_u.with_alpha_cutoff(1.0e-4);
         assert_eq!(full_u.fragment_profile(key), SkinnedFragmentProfile::Full);
         let px_lean = render_with(&mut pass, base_u);

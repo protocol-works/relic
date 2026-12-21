@@ -1181,8 +1181,7 @@ impl SkyboxPass {
         // A clip plane skews depth, and the shader finds each pixel's ray between the near and
         // far planes: take them from the plain frustum.
         let inv_vp = camera.unclipped_view_proj().inverse();
-        let inv_vp_right = right_camera
-            .map_or(inv_vp, |r| r.unclipped_view_proj().inverse());
+        let inv_vp_right = right_camera.map_or(inv_vp, |r| r.unclipped_view_proj().inverse());
         let u = SkyboxUniforms {
             inv_view_proj: inv_vp.to_cols_array_2d(),
             inv_view_proj_right: inv_vp_right.to_cols_array_2d(),

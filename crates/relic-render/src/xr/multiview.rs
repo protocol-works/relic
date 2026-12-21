@@ -187,10 +187,7 @@ impl StereoMultiviewAttachments {
     ) -> bool {
         let (w, h) = (width.max(1), height.max(1));
         let samples = crate::normalize_multiview_samples(device, formats.samples);
-        let norm = TargetFormats {
-            samples,
-            ..formats
-        };
+        let norm = TargetFormats { samples, ..formats };
         if self.width == w && self.height == h && self.formats == norm {
             return false;
         }
@@ -393,10 +390,7 @@ mod tests {
         assert_eq!(base_stereo.viewport, None);
         assert_eq!(base_stereo.active_extent(), [64, 64]);
         assert_eq!(base_stereo.with_viewport(0, 0).viewport, Some([1, 1]));
-        assert_eq!(
-            base_stereo.with_viewport(999, 500).viewport,
-            Some([64, 64])
-        );
+        assert_eq!(base_stereo.with_viewport(999, 500).viewport, Some([64, 64]));
         let sub_stereo = base_stereo.with_viewport(32, 24);
         assert_eq!(sub_stereo.viewport, Some([32, 24]));
         assert_eq!(sub_stereo.active_extent(), [32, 24]);
@@ -816,13 +810,11 @@ mod tests {
             };
             assert!(attachments.ensure_size(&gpu.device, w, h, req_formats));
             assert_eq!(attachments.formats().samples, requested_samples);
-            assert!(
-                renderer.can_encode_stereo_multiview_with_samples(
-                    &gpu.device,
-                    &scene,
-                    requested_samples,
-                )
-            );
+            assert!(renderer.can_encode_stereo_multiview_with_samples(
+                &gpu.device,
+                &scene,
+                requested_samples,
+            ));
             renderer.configure_stereo_multiview(&gpu.device, req_formats);
             let _ = renderer.warm_scene(
                 &gpu.device,

@@ -742,12 +742,13 @@ mod tests {
         assert!(patched.contains("out.view_index = view_index;"));
         assert!(patched.contains("u.view_proj_right"));
         assert!(patched.contains("u.camera_right.xyz"));
-        assert!(patched.contains(
-            "select(u.camera_right.xyz, u.camera_distortion.xyz, in.view_index == 0u)"
-        ));
+        assert!(
+            patched.contains(
+                "select(u.camera_right.xyz, u.camera_distortion.xyz, in.view_index == 0u)"
+            )
+        );
         let full_wgsl = format!("{}\n{patched}", crate::post::TONEMAP_AGX_WGSL);
-        let module =
-            wgpu::naga::front::wgsl::parse_str(&full_wgsl).expect("parse water multiview");
+        let module = wgpu::naga::front::wgsl::parse_str(&full_wgsl).expect("parse water multiview");
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::MULTIVIEW,
@@ -755,9 +756,9 @@ mod tests {
         .validate(&module)
         .expect("validate water multiview WGSL");
         #[cfg(feature = "xr")]
-        if let Ok(gpu) = crate::GpuContext::headless_with(
-            crate::GpuContextOptions::new().with_multiview(true),
-        ) && crate::supports_multiview(&gpu.device)
+        if let Ok(gpu) =
+            crate::GpuContext::headless_with(crate::GpuContextOptions::new().with_multiview(true))
+            && crate::supports_multiview(&gpu.device)
         {
             let _pass = WaterPass::new_with_multiview(
                 &gpu.device,

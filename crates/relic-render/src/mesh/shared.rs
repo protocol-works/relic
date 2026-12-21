@@ -46,8 +46,8 @@ use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
 #[cfg(feature = "xr")]
 use super::multiview_wgsl::patch_mesh_wgsl_for_multiview;
 use super::{
-    GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey,
-    SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING, VERTEX_ATTRS, wgsl,
+    GpuVertex, INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, MeshPipelineKey, SPOT_GOBO_BINDING,
+    SPOT_GOBO_SAMPLER_BINDING, VERTEX_ATTRS, wgsl,
 };
 
 /// Pipeline layout & vertex-buffer binding tier for [`SharedMeshPipelines`].
@@ -423,7 +423,12 @@ impl SharedMeshResources {
     }
 
     #[cfg(feature = "xr")]
-    fn create_shader_source(&self, label: &str, src: String, multiview: bool) -> wgpu::ShaderModule {
+    fn create_shader_source(
+        &self,
+        label: &str,
+        src: String,
+        multiview: bool,
+    ) -> wgpu::ShaderModule {
         let src = if multiview {
             patch_mesh_wgsl_for_multiview(&src)
         } else {
@@ -684,11 +689,10 @@ impl LeanPipelineSet {
 
     fn has(&self, key: MeshPipelineKey, opaque: OpaqueColorMode, coverage: bool) -> bool {
         match opaque {
-            OpaqueColorMode::Standard => {
-                self.standard[key.index() + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT)]
-                    .get()
-                    .is_some()
-            }
+            OpaqueColorMode::Standard => self.standard
+                [key.index() + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT)]
+                .get()
+                .is_some(),
             OpaqueColorMode::Solid => self.solid
                 [SharedMeshPipelines::lean_solid_slot(key.double_sided, false)]
             .get()
@@ -896,9 +900,7 @@ impl SharedMeshPipelines {
                 .get()
                 .is_some(),
             },
-            MeshShadingProfile::LeanTextured => {
-                self.lean_textured.has(key, mode.opaque, coverage)
-            }
+            MeshShadingProfile::LeanTextured => self.lean_textured.has(key, mode.opaque, coverage),
             MeshShadingProfile::LeanTranslucent => {
                 self.lean_translucent.has(key, mode.opaque, coverage)
             }
@@ -1116,7 +1118,8 @@ impl SharedMeshPipelines {
                 };
                 match mode.opaque {
                     OpaqueColorMode::Standard => {
-                        let idx = key.index() + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT);
+                        let idx =
+                            key.index() + (usize::from(coverage) * MeshPipelineKey::KEY_COUNT);
                         set.standard[idx].get_or_init(|| {
                             let (blend, multisample) = self.standard_blend_and_msaa(key, coverage);
                             self.build_lit_pipeline(

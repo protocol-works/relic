@@ -393,10 +393,14 @@ pub(super) fn init_shared_vulkan_wgpu(
             wgpu::Features::empty()
         };
     let base_features = wanted_features & hal_exposed.features;
-    let unlock_alu_f16 = config.optional_features.contains(wgpu::Features::SHADER_F16)
+    let unlock_alu_f16 = config
+        .optional_features
+        .contains(wgpu::Features::SHADER_F16)
         && !base_features.contains(wgpu::Features::SHADER_F16)
         && supports_alu_f16(&vk_instance, vk_phys);
-    let mut enabled_dev_exts = hal_exposed.adapter.required_device_extensions(base_features);
+    let mut enabled_dev_exts = hal_exposed
+        .adapter
+        .required_device_extensions(base_features);
     if unlock_alu_f16 {
         for ext in [
             ash::khr::shader_float16_int8::NAME,
