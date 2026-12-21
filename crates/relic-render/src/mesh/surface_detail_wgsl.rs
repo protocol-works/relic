@@ -39,8 +39,16 @@ pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sampl
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
     let unit_world_n = normalize(in.world_normal);
-    let dn1 = dpdx(unit_world_n);
-    let dn2 = dpdy(unit_world_n);"#;
+    // Specular AA: the shading normal varies across a pixel with the surface's curvature and
+    // with the normal map's relief. The perturbed normal is only built inside per-instance
+    // branches, so its relief enters through the tangent-space slope derivatives (decoded
+    // `* 2 - 1`, times `normal_scale`), taken here in uniform control flow. Only the squared
+    // lengths are read, so each part keeps its own components.
+    let curve1 = dpdx(unit_world_n);
+    let curve2 = dpdy(unit_world_n);
+    let relief_k = 2.0 * in.mat_params.w;
+    let dn1 = vec3<f32>(length(curve1), dpdx(normal_sample.xy) * relief_k);
+    let dn2 = vec3<f32>(length(curve2), dpdy(normal_sample.xy) * relief_k);"#;
 
 /// The base albedo.
 pub(crate) const BASE_ALBEDO_WGSL: &str =
@@ -474,6 +482,24 @@ mod tests {
                     !body.contains(implicit),
                     "`{function}` uses `{implicit}`:\n{body}"
                 );
+            }
+        }
+    }
+
+    /// Specular AA sees the normal map's relief as well as the surface curvature, and takes both
+    /// derivatives with the other reads: before the first per-instance branch or `discard`.
+    #[test]
+    fn specular_aa_variance_includes_normal_map_relief_in_uniform_control_flow() {
+        for coverage in [false, true] {
+            let base = build_mesh_wgsl_variant(coverage, false);
+            let fs = &base[base.find("fn fs_main(").unwrap_or(0)..];
+            let relief = fs
+                .find("dpdx(normal_sample.xy)")
+                .unwrap_or_else(|| panic!("the base shader ignores normal-map relief:\n{fs}"));
+            for branch in ["if glow", "discard;"] {
+                if let Some(at) = fs.find(branch) {
+                    assert!(relief < at, "relief derivative taken after `{branch}`");
+                }
             }
         }
     }

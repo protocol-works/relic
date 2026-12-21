@@ -410,6 +410,9 @@ pub(crate) struct SpaceWarpMotionState {
     prev_view_proj: Option<[Mat4; 2]>,
     prev_sky_vp: Option<[Mat4; 2]>,
     pipelines: Option<SpaceWarpPipelines>,
+    /// Retained per-frame static draw list `(double_sided, batch_order, start, end)`, reused so
+    /// coalescing the motion pass's draws never allocates in steady state.
+    pub(crate) runs: Vec<(bool, u32, u32, u32)>,
 }
 
 impl SpaceWarpMotionState {

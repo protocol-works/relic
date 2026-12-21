@@ -553,16 +553,50 @@ fn end_projection_frame(
             .end(time, blend_mode, &[&layer])
             .map_err(runtime_err);
     }
-    let quads: Vec<openxr::CompositionLayerQuad<'_, openxr::Vulkan>> = quad_layers
-        .iter()
-        .filter_map(|q| q.composition_layer(space))
-        .collect();
-    let mut layers: Vec<&openxr::CompositionLayerBase<'_, openxr::Vulkan>> =
-        Vec::with_capacity(1 + quads.len());
-    layers.push(&layer);
-    for quad in &quads {
-        layers.push(quad);
+    // Steady frames submit their quads from the stack; only more than `STACK_QUADS` visible
+    // overlays fall back to the heap.
+    const STACK_QUADS: usize = 8;
+    let mut quads: [Option<openxr::CompositionLayerQuad<'_, openxr::Vulkan>>; STACK_QUADS] =
+        std::array::from_fn(|_| None);
+    let mut overflow: Vec<openxr::CompositionLayerQuad<'_, openxr::Vulkan>> = Vec::new();
+    let mut count = 0;
+    for quad in quad_layers.iter().filter_map(|q| q.composition_layer(space)) {
+        if let Some(slot) = quads.get_mut(count) {
+            *slot = Some(quad);
+            count += 1;
+        } else {
+            overflow.push(quad);
+        }
     }
+    if count == 0 {
+        return frame_stream
+            .end(time, blend_mode, &[&layer])
+            .map_err(runtime_err);
+    }
+    if overflow.is_empty() {
+        let mut layers: [&openxr::CompositionLayerBase<'_, openxr::Vulkan>; STACK_QUADS + 1] =
+            [&layer; STACK_QUADS + 1];
+        for (dst, quad) in layers[1..].iter_mut().zip(quads.iter().flatten()) {
+            *dst = quad;
+        }
+        return frame_stream
+            .end(time, blend_mode, &layers[..=count])
+            .map_err(runtime_err);
+    }
+    let mut layers: Vec<&openxr::CompositionLayerBase<'_, openxr::Vulkan>> =
+        Vec::with_capacity(1 + count + overflow.len());
+    layers.push(&layer);
+    layers.extend(
+        quads
+            .iter()
+            .flatten()
+            .map(|q| -> &openxr::CompositionLayerBase<'_, openxr::Vulkan> { q }),
+    );
+    layers.extend(
+        overflow
+            .iter()
+            .map(|q| -> &openxr::CompositionLayerBase<'_, openxr::Vulkan> { q }),
+    );
     frame_stream
         .end(time, blend_mode, &layers)
         .map_err(runtime_err)
