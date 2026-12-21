@@ -1119,6 +1119,15 @@ impl SkyboxPass {
         self.formats
     }
 
+    #[inline]
+    pub(crate) fn matches_target(
+        &self,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) -> bool {
+        self.formats == formats && self.multiview_mask == multiview_mask
+    }
+
     /// Rebuilds the skybox pipeline in place if `formats` differs from [`Self::formats`].
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         self.ensure_formats_with_multiview(device, formats, self.multiview_mask);

@@ -128,8 +128,8 @@ impl SpaceWarpPipelines {
         }
     }
 
-    fn build_pair(
-        &self,
+    fn build_pair_with_layout(
+        layout: &wgpu::PipelineLayout,
         device: &wgpu::Device,
         label: &str,
         source: &str,
@@ -137,7 +137,6 @@ impl SpaceWarpPipelines {
         multiview_mask: Option<NonZeroU32>,
         dynamic: bool,
     ) -> [wgpu::RenderPipeline; 2] {
-        let _ = &self.bgl;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -215,7 +214,7 @@ impl SpaceWarpPipelines {
         let build = |double_sided: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&self.layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some(vs_entry),
@@ -248,8 +247,29 @@ impl SpaceWarpPipelines {
         [build(false), build(true)]
     }
 
-    fn build_sky(
+    fn build_pair(
         &self,
+        device: &wgpu::Device,
+        label: &str,
+        source: &str,
+        vs_entry: &str,
+        multiview_mask: Option<NonZeroU32>,
+        dynamic: bool,
+    ) -> [wgpu::RenderPipeline; 2] {
+        let _ = &self.bgl;
+        Self::build_pair_with_layout(
+            &self.layout,
+            device,
+            label,
+            source,
+            vs_entry,
+            multiview_mask,
+            dynamic,
+        )
+    }
+
+    fn build_sky_with_layout(
+        layout: &wgpu::PipelineLayout,
         device: &wgpu::Device,
         label: &str,
         source: &str,
@@ -268,7 +288,7 @@ impl SpaceWarpPipelines {
         })];
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
-            layout: Some(&self.layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some(vs_entry),
@@ -297,6 +317,26 @@ impl SpaceWarpPipelines {
             multiview_mask,
             cache: None,
         })
+    }
+
+    fn build_sky(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        source: &str,
+        vs_entry: &str,
+        fs_entry: &str,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> wgpu::RenderPipeline {
+        Self::build_sky_with_layout(
+            &self.layout,
+            device,
+            label,
+            source,
+            vs_entry,
+            fs_entry,
+            multiview_mask,
+        )
     }
 
     fn ensure_eye(&mut self, device: &wgpu::Device, eye: XrEye, need_dynamic: bool) {
@@ -502,6 +542,107 @@ impl SpaceWarpMotionState {
             XrEye::Left => p.sky_left.as_ref(),
             XrEye::Right => p.sky_right.as_ref(),
         })
+    }
+
+    pub(crate) fn compiled_pipeline_count(&self) -> usize {
+        let Some(p) = &self.pipelines else {
+            return 0;
+        };
+        let pairs = usize::from(p.left.is_some())
+            + usize::from(p.right.is_some())
+            + usize::from(p.multiview.is_some())
+            + usize::from(p.dyn_left.is_some())
+            + usize::from(p.dyn_right.is_some())
+            + usize::from(p.dyn_multiview.is_some());
+        let skies = usize::from(p.sky_left.is_some())
+            + usize::from(p.sky_right.is_some())
+            + usize::from(p.sky_multiview.is_some());
+        pairs * 2 + skies
+    }
+
+    pub(crate) fn ensure_layout(&mut self, device: &wgpu::Device) -> &wgpu::PipelineLayout {
+        &self
+            .pipelines
+            .get_or_insert_with(|| SpaceWarpPipelines::new(device))
+            .layout
+    }
+
+    #[inline]
+    pub(crate) fn has_multiview_static(&self) -> bool {
+        self.multiview_pipelines().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_multiview_dynamic(&self) -> bool {
+        self.dynamic_multiview_pipelines().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_multiview_sky(&self) -> bool {
+        self.sky_multiview_pipeline().is_some()
+    }
+
+    pub(crate) fn build_multiview_static(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+    ) -> [wgpu::RenderPipeline; 2] {
+        SpaceWarpPipelines::build_pair_with_layout(
+            layout,
+            device,
+            "relic-xr-spacewarp-multiview",
+            SPACE_WARP_MULTIVIEW_WGSL,
+            "vs_multiview",
+            STEREO_MULTIVIEW_MASK,
+            false,
+        )
+    }
+
+    pub(crate) fn build_multiview_dynamic(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+    ) -> [wgpu::RenderPipeline; 2] {
+        SpaceWarpPipelines::build_pair_with_layout(
+            layout,
+            device,
+            "relic-xr-spacewarp-dyn-multiview",
+            SPACE_WARP_MULTIVIEW_WGSL,
+            "vs_dyn_multiview",
+            STEREO_MULTIVIEW_MASK,
+            true,
+        )
+    }
+
+    pub(crate) fn build_multiview_sky(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+    ) -> wgpu::RenderPipeline {
+        SpaceWarpPipelines::build_sky_with_layout(
+            layout,
+            device,
+            "relic-xr-spacewarp-sky-multiview",
+            SPACE_WARP_MULTIVIEW_WGSL,
+            "vs_sky_multiview",
+            "fs_sky_multiview",
+            STEREO_MULTIVIEW_MASK,
+        )
+    }
+
+    pub(crate) fn install_multiview_static(&mut self, pipes: [wgpu::RenderPipeline; 2]) {
+        if let Some(p) = &mut self.pipelines {
+            p.multiview = Some(pipes);
+        }
+    }
+
+    pub(crate) fn install_multiview_dynamic(&mut self, pipes: [wgpu::RenderPipeline; 2]) {
+        if let Some(p) = &mut self.pipelines {
+            p.dyn_multiview = Some(pipes);
+        }
+    }
+
+    pub(crate) fn install_multiview_sky(&mut self, pipe: wgpu::RenderPipeline) {
+        if let Some(p) = &mut self.pipelines {
+            p.sky_multiview = Some(pipe);
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use crate::post::{EffectComposer, PostProcessConfig};
 use crate::target::OffscreenTarget;
 
 pub use self::composite::{StereoCompositePass, StereoDisplayMode};
-pub(crate) use self::hidden_mask::HiddenAreaMaskState;
+pub(crate) use self::hidden_mask::{HiddenAreaMaskState, HiddenMaskPipeline};
 pub(crate) use self::multiview::STEREO_MULTIVIEW_MASK;
 pub use self::multiview::{MultiviewTarget, StereoMultiviewAttachments};
 pub use self::space_warp::SpaceWarpMotionTarget;

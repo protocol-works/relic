@@ -161,6 +161,78 @@ impl WaterState {
         self.draws.len() as u32
     }
 
+    pub(super) fn compiled_pipeline_count(&self) -> usize {
+        let base = usize::from(self.pass.is_some());
+        #[cfg(feature = "water-ripples")]
+        let base = base + usize::from(self.ripple_sim_pass.is_some());
+        base
+    }
+
+    #[inline]
+    pub(super) fn touch(&mut self, frame: u64) {
+        self.last_used = frame;
+    }
+
+    #[inline]
+    pub(super) fn is_pass_warm(
+        &self,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) -> bool {
+        self.pass
+            .as_ref()
+            .is_some_and(|pass| pass.draws_into(formats, multiview_mask))
+    }
+
+    pub(super) fn build_pass(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) -> WaterPass {
+        WaterPass::new_with_multiview(device, formats, multiview_mask)
+    }
+
+    pub(super) fn install_pass(&mut self, pass: WaterPass) {
+        self.pass = Some(pass);
+    }
+
+    #[inline]
+    pub(super) fn has_ripples(&self) -> bool {
+        self.ripples.is_some()
+    }
+
+    pub(super) fn ensure_ripples(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &TextureCache,
+    ) {
+        if self.ripples.is_none() {
+            self.ripples = Some(textures.upload(
+                device,
+                queue,
+                "relic-water-ripples",
+                &relic_core::ripple_normal_map(RIPPLE_MAP_SIZE),
+            ));
+        }
+    }
+
+    #[cfg(feature = "water-ripples")]
+    #[inline]
+    pub(super) fn is_ripple_sim_warm(&self) -> bool {
+        self.ripple_sim_pass.is_some()
+    }
+
+    #[cfg(feature = "water-ripples")]
+    pub(super) fn build_ripple_sim(device: &wgpu::Device) -> WaterRippleSimPass {
+        WaterRippleSimPass::new(device)
+    }
+
+    #[cfg(feature = "water-ripples")]
+    pub(super) fn install_ripple_sim(&mut self, pass: WaterRippleSimPass) {
+        self.ripple_sim_pass = Some(pass);
+    }
+
     /// Releases what has not been used since a frame that is no longer `fresh`.
     pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
         self.surfaces.retain(|_, slot| fresh(slot.last_used));
@@ -362,6 +434,11 @@ impl WaterState {
     }
 
     pub(super) fn draw_count(&self) -> u32 {
+        0
+    }
+
+    #[inline]
+    pub(super) const fn compiled_pipeline_count(&self) -> usize {
         0
     }
 

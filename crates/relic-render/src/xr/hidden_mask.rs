@@ -26,7 +26,7 @@ struct HiddenMaskUniforms {
 }
 
 #[derive(Debug)]
-struct HiddenMaskPipeline {
+pub(crate) struct HiddenMaskPipeline {
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     pipeline: wgpu::RenderPipeline,
@@ -203,17 +203,23 @@ impl HiddenAreaMaskState {
         !self.left_indices.is_empty() || !self.right_indices.is_empty()
     }
 
-    /// Uploads mesh buffers (only when dirty), ensures the pipeline matches `(formats,
-    /// multiview_mask)`, and writes the current left/right eye projection matrices.
-    pub(crate) fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        uploader: &mut crate::upload::BufferUploader<'_>,
+    #[inline]
+    pub(crate) fn is_warm(
+        &self,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
-        proj_left: Mat4,
-        proj_right: Mat4,
-    ) {
+    ) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|p| p.formats == formats && p.multiview_mask == multiview_mask)
+    }
+
+    #[inline]
+    pub(crate) fn compiled_pipeline_count(&self) -> usize {
+        usize::from(self.pipeline.is_some())
+    }
+
+    pub(crate) fn ensure_buffers_uploaded(&mut self, device: &wgpu::Device) {
         if !self.is_active() {
             return;
         }
@@ -236,6 +242,35 @@ impl HiddenAreaMaskState {
             });
             self.dirty = false;
         }
+    }
+
+    pub(crate) fn build_pipeline(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> HiddenMaskPipeline {
+        HiddenMaskPipeline::new(device, formats, multiview_mask)
+    }
+
+    pub(crate) fn install_pipeline(&mut self, pipeline: HiddenMaskPipeline) {
+        self.pipeline = Some(pipeline);
+    }
+
+    /// Uploads mesh buffers (only when dirty), ensures the pipeline matches `(formats,
+    /// multiview_mask)`, and writes the current left/right eye projection matrices.
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+        proj_left: Mat4,
+        proj_right: Mat4,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        self.ensure_buffers_uploaded(device);
         let pipe = self
             .pipeline
             .get_or_insert_with(|| HiddenMaskPipeline::new(device, formats, multiview_mask));

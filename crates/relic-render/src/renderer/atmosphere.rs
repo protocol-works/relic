@@ -407,6 +407,11 @@ impl AtmosphereState {
         self.ibl_baker = Some(baker);
     }
 
+    #[inline]
+    pub(super) fn compiled_pipeline_count(&self) -> usize {
+        usize::from(self.sky_pass.is_some()) + usize::from(self.ibl_baker.is_some())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "atmosphere sky preparation takes explicit GPU context, uploader, formats, multiview mask, stereo cameras, config, and lighting"
@@ -562,6 +567,11 @@ impl AtmosphereState {
 
     #[inline]
     pub(super) const fn bake_count(&self) -> u64 {
+        0
+    }
+
+    #[inline]
+    pub(super) const fn compiled_pipeline_count(&self) -> usize {
         0
     }
 }
